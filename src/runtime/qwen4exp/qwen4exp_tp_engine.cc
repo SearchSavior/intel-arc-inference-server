@@ -20,7 +20,7 @@
 #include "runtime/qwen4exp/qwen4exp_sizes.h"
 #include "runtime/qwen4exp/qwen4exp_tp_card.h"
 
-// qwen4exp_tp_engine.cc - plan 21-QFN-v2b Task 2: the header has the contract.
+// qwen4exp_tp_engine.cc - the header has the contract.
 namespace runtime::qwen4exp {
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -73,11 +73,10 @@ Qwen4ExpTpEngine::Qwen4ExpTpEngine(l0::Context& d0, l0::Context& d1, loader::Q4L
     // card 1 gathers its embedding row from card 0's table (peer access), unless it holds its own
     c.binding.embed = (model_.parts[r].embed ? model_.parts[r].embed : model_.parts[0].embed)->ptr();
   }
-  if (mtp) {   // Task 5 Step 0: the head's buffers on card 1, the draft steps' event and card 0's draft Control
+  if (mtp) {   // the head's buffers on card 1, the draft steps' event and card 0's draft Control
     mtp_ = std::make_unique<Qwen4ExpMtpBuffers>(d1, d, max_len);
     mtp_bind_.bufs = mtp_.get();
     mtp_bind_.embed = model_.parts[0].embed->ptr();   // card 0's table: the head reads it over peer access
-    mtp_bind_.single = runtime::qwen4exp::mtp_norm() == MtpNorm::Single;
     draft_ev_ = std::make_unique<l0::SyncEvent>(d0, std::vector<const l0::Context*>{&d0, &d1});
     Card& c0 = *cards_[0];
     c0.dctl = std::make_unique<l0::Mem>(d0, l0::MemKind::Shared, tp_card_sizes(d, true, true).dctl);
@@ -119,14 +118,14 @@ Qwen4ExpTpEngine::Qwen4ExpTpEngine(l0::Context& d0, l0::Context& d1, loader::Q4L
         ListSpec ls;
         ls.kind = ListKind::Draft;
         ls.draft = i;
-        ls.select = i == 0;   // decision 5: steps 1.. reuse step 0's selection
+        ls.select = i == 0;   // steps 1.. reuse step 0's selection
         c.drafts.push_back(build(c.ctx, model_, model_.parts[r], c.buffers, nullptr, nullptr, nullptr, ls, &mtp_bind_,
                                  &c.binding));
       }
       ListSpec ls;
       ls.kind = ListKind::GdnFlush;
       c.flush.emplace(build(c.ctx, model_, model_.parts[r], c.buffers, nullptr, nullptr, nullptr, ls, nullptr,
-                            &c.binding));   // PERF-51
+                            &c.binding));
     }
   // One warm-up step: a list's first submission makes every host allocation its kernels reach resident (the expert
   // mirrors, the PLE table), which can hold one card past the other's bounded wait. Its result is discarded; a
@@ -145,7 +144,6 @@ Qwen4ExpTpEngine::Qwen4ExpTpEngine(l0::Context& d0, l0::Context& d1, loader::Q4L
 // (q4_expert_check with the host indirect-access flag, as the MoE launches reach the mirrors), held to the
 // checkpoint's halves. B70_Q4_EXPERT_CHECK=off skips it (tests only).
 void Qwen4ExpTpEngine::expert_check() {
-  if (!model_.expert_table) return;
   if (const char* v = std::getenv("B70_Q4_EXPERT_CHECK"); v && std::string(v) == "off") return;
   for (uint32_t r = 0; r < 2; ++r) {
     const loader::Q4DevicePart& P = model_.parts[r];
@@ -219,7 +217,7 @@ void Qwen4ExpTpEngine::ple_init() {
 }
 
 void Qwen4ExpTpEngine::reset() {
-  // Spec 39 (here: Card is private to the engine): the card's own allocations are TpCardSizes', one of each name.
+  // here: Card is private to the engine: the card's own allocations are TpCardSizes', one of each name.
   static_assert(gs::buffers_problem<l0::Mem, Card, TpCardSizes>().empty(), gs::buffers_problem<l0::Mem, Card, TpCardSizes>());
   static_assert(gs::buffers_problem<l0::Mem, Qwen4ExpTpEngine>().empty(),
                 gs::buffers_problem<l0::Mem, Qwen4ExpTpEngine>());
@@ -235,7 +233,7 @@ void Qwen4ExpTpEngine::reset() {
   }
   for (auto& c : cards_) {
     c->buffers.zero(c->imm);
-    c->zero_own();   // spec 39: the crossings' landings and counters, the state words, the draft Control
+    c->zero_own();   // the crossings' landings and counters, the state words, the draft Control
   }
   if (cpu_) cpu_->reset();
   if (mtp_) {
@@ -422,7 +420,7 @@ std::vector<double> Qwen4ExpTpEngine::profile_verify(uint32_t card, uint32_t k, 
 
 }  // namespace runtime::qwen4exp
 
-// --- plan 21v2b Task 5: the snapshots and the server's calls ------------------------------------------------------
+// --- the snapshots and the server's calls ------------------------------------------------------
 namespace runtime::qwen4exp {
 namespace {
 // A K / V run: each card's rows are one contiguous range, copied through a host stage and interleaved there (a
@@ -453,7 +451,7 @@ std::vector<Qwen4ExpTpEngine::Piece> Qwen4ExpTpEngine::pieces(const SnapRun& r, 
     case SnapTensor::PleRing:   // replicated: card 0's on save, both cards' on load
       for (uint32_t c = 0; c < (load ? 2u : 1u); ++c) out.push_back({c, base(c) + r.offset, 0, r.bytes});
       return out;
-    case SnapTensor::GdnState: {   // a layer's v-heads: card 0's then card 1's (PERF-51: save_state flushes first)
+    case SnapTensor::GdnState: {   // a layer's v-heads: card 0's then card 1's (save_state flushes first)
       const size_t S = gdn_state_bytes_per_layer(d), H = S / 2;
       contract_assert(r.offset % S == 0 && r.bytes % S == 0);   // a GDN state run of whole layers
       for (size_t i = 0; i < r.bytes / S; ++i)
@@ -519,7 +517,7 @@ void Qwen4ExpTpEngine::save_state(void* host) {
 
 void Qwen4ExpTpEngine::load_state(const void* host, uint32_t p) {
   if (broken_) reset();   // a failed crossing: the restore below rewrites what the session reads
-  for (auto& c : cards_) c->ctl->gdn_pend = 0;   // PERF-51: no committed rows over a loaded state
+  for (auto& c : cards_) c->ctl->gdn_pend = 0;   // no committed rows over a loaded state
   verify_k_ = kNoVerify;
   const auto* h = static_cast<const uint8_t*>(host);
   for (const SnapRun& r : state_runs(model_.desc, model::Q4Placement::one(model_.desc), p, mtp())) {
@@ -590,7 +588,7 @@ float* Qwen4ExpTpEngine::host_rows(size_t floats) {
   return host_rows_->as<float>();
 }
 
-// --- Task 5 Step 0: the MTP head - spec 8's draft / verify / commit (Qwen4ExpEngine's, both cards) ----------------
+// --- the MTP head - draft / verify / commit (Qwen4ExpEngine's, both cards) ----------------
 void Qwen4ExpTpEngine::require_mtp(const char* what) const {
   if (!mtp_)
     throw std::runtime_error(std::string("runtime::qwen4exp::Qwen4ExpTpEngine::") + what +
@@ -652,7 +650,7 @@ void Qwen4ExpTpEngine::draft(uint32_t k, const std::function<uint32_t(uint32_t)>
     draft_ids_.push_back(d);
     for (auto& c : cards_) c->ctl->cur_token[1 + i] = d;
     if (more) {
-      // Open-work 49: the two halves' softmax (max m_c, normaliser s_c) merged - p = exp(m_win - M) / sum s_c exp(m_c - M)
+      // the two halves' softmax (max m_c, normaliser s_c) merged - p = exp(m_win - M) / sum s_c exp(m_c - M)
       // at the merged winner, M the larger max (the winner's own value: m_win = M).
       float m0, s0, m1, s1;
       std::memcpy(&m0, &h0->draft_stat[0], 4);
@@ -706,7 +704,7 @@ void Qwen4ExpTpEngine::verify(uint32_t k) {
     submit(&cards_[0]->verify_cpu[k], &cards_[1]->verify_cpu[k]);
   else
     submit(&cards_[0]->verify[k], &cards_[1]->verify[k]);
-  // PERF-51: the lists replayed the committed rows; a second replay must not (gdn_step.cl, DEFERRED)
+  // the lists replayed the committed rows; a second replay must not (gdn_step.cl, DEFERRED)
   for (auto& c : cards_) c->ctl->gdn_pend &= ~0xFFu;
 }
 
@@ -716,7 +714,7 @@ void Qwen4ExpTpEngine::commit(uint32_t j, uint32_t next_token) {
     throw std::runtime_error("runtime::qwen4exp::Qwen4ExpTpEngine::commit: j " + std::to_string(j) +
                              (verify_k_ == kNoVerify ? " with no verify() pending"
                                                      : " exceeds the last verify's k " + std::to_string(verify_k_)));
-  // PERF-51: rows 0..j are what the next launch replays into the GDN state on both cards - they sit in the parity the
+  // rows 0..j are what the next launch replays into the GDN state on both cards - they sit in the parity the
   // verify wrote, the other one (gdn_step.cl, DEFERRED). Row j's pre-mixer H (hh row 1 + j) is the next iteration's
   // R_{pos-1}.
   for (auto& c : cards_) {

@@ -1,12 +1,12 @@
 // The W4A8 probe.
 //
-// ONE shape, design §4: gate||up, K = 5120, N = 34816, M = 2048 -- 730.1 GFLOP,
+// ONE shape: gate||up, K = 5120, N = 34816, M = 2048 -- 730.1 GFLOP,
 // against the two-pass bf16 control already measured at 5.341 ms / 136.72
 // TFLOP/s. Break-even 5.341 ms; the
 // probe is worth a study at <= 3.5 ms (>= 1.53x) and the instruction's nominal
 // promise is 2.67 ms (2.00x). Below 1.53x the probe is REJECTED and recorded.
 //
-// TWO MODES, because design §5 requires real weights and real activations and
+// TWO MODES, because the probe requires real weights and real activations and
 // the model is 19 GB:
 //
 //   --capture <snapshot> <ids-file> <out-file> [layer]
@@ -23,7 +23,7 @@
 //       the bf16 two-pass control (the production pf_dequant_slab + pf_gemm_T0
 //       binaries, launch for launch as runtime::prefill::linear_l0 issues
 //       them), the W4A8 GEMM, and the activation quantiser alone. Then the
-//       error characterisation of §5 against the control's own fp32 output.
+//       error characterisation against the control's own fp32 output.
 //
 // PROBE-ONLY: no production file is edited. The control runs the production
 // binaries themselves; the two new kernels live in tools/probe/probe_w4a8.cl
@@ -77,7 +77,7 @@ constexpr uint32_t kDefaultLayer = 63;
 // 730.1 GFLOP per call (derived: 2 x 2048 x 5120 x 34816).
 constexpr double kGflop = 2.0 * double(kM) * double(kK) * double(kN) / 1e9;
 
-// Design §4, restated before any measurement and unchanged since.
+// Stated before any measurement and unchanged since.
 constexpr double kBreakEvenMs = 5.341;   // the same-shape two-pass bf16 control
 constexpr double kStudyMs = 3.5;         // <= this (>= 1.53x) is worth a study
 constexpr double kPromiseMs = 2.67;      // the instruction's nominal 2.00x
@@ -323,7 +323,7 @@ int capture_down(const std::string& snap, const std::string& ids_path,
 }
 
 // --------------------------------------------------------------------------
-// the error characterisation of design §5
+// the error characterisation
 // --------------------------------------------------------------------------
 struct ErrStat {
   double max_rel = 0.0, max_rel_ref = 0.0, max_rel_got = 0.0;
@@ -449,7 +449,7 @@ int main(int argc, char** argv) {
 
     runtime::prefill::Context cx(ctx);
 
-    // --- the activation dynamic range (design §5) -------------------------
+    // --- the activation dynamic range -------------------------
     std::vector<double> dyn(kM);
     {
       std::vector<float> a(kK);
@@ -561,7 +561,7 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
 
     // --- an integer-exact CPU oracle over a slice -------------------------
-    // Proves the kernel computes design §3's arithmetic (and, with it, that the
+    // Proves the kernel computes the W4A8 arithmetic (and, with it, that the
     // DPAS operand layouts this kernel assumes are the ones the hardware uses):
     // a transposed or mis-packed operand cannot agree to a few ulp by accident.
     std::vector<int8_t> xq_h(size_t(kM) * kK);
@@ -630,7 +630,7 @@ int main(int argc, char** argv) {
                 kBreakEvenMs, kStudyMs, kPromiseMs, w4_total, kPromiseMs);
     std::fflush(stdout);
 
-    // --- error (design §5) -------------------------------------------------
+    // --- error -------------------------------------------------
     ErrStat e;
     {
       constexpr uint32_t kRowBlock = 128;
@@ -684,7 +684,7 @@ int main(int argc, char** argv) {
       std::printf("| per-token int8 scale max|x|/127: min / max | %.6g / %.6g |\n", lo, hi);
     }
 
-    // --- §7 decision rule --------------------------------------------------
+    // --- decision rule --------------------------------------------------
     const double mult = t_ctl.sum_ms / w4_total;
     std::printf("\n## design §7 decision rule\n\n");
     std::printf("W4A8 total %.3f ms = **%.3fx** the %.3f ms control (bars: 1.53x / 2.00x).\n",

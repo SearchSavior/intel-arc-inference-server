@@ -1,4 +1,4 @@
-// df_attn.cl - spec 19b: the DFlash drafter's attention (spec 19 §2, §5 "Kernels"): the M block rows' queries over the
+// df_attn.cl - the DFlash drafter's attention: the M block rows' queries over the
 // context ring (target-derived K / V of committed positions) plus the block's own K / V, non-causal inside the block.
 // Twin: tests/kernels/dflash_ref.h attention() (same order; FP_CONTRACT off; the same exp, df_exp = attn_exp): bitwise.
 //
@@ -17,7 +17,7 @@
 //                   d), m over the blocks then the keys, l and acc merged blocks-ascending then keys-ascending,
 //                   out = bf16(acc / l) at attn_out[r][h·HD + d]
 //
-// The block's K / V (df_qkv_prep's kb / vb, fp32) are read here and never written to the ring (Review Focus 2).
+// The block's K / V (df_qkv_prep's kb / vb, fp32) are read here and never written to the ring.
 #pragma OPENCL FP_CONTRACT OFF
 
 #if !defined(NH) || !defined(NKV) || !defined(HD) || !defined(RING) || !defined(WIN) || !defined(PB)
@@ -59,7 +59,7 @@ inline float bf16f(ushort h) { return as_float(((uint)h) << 16); }
 
 // The softmax's exp - NOT the device's `exp`, which is not libm's (on the card it differed from the host's expf in
 // ~45 % of the softmax arguments by 1-2 fp32 ulps, and an output cancelling toward 0 turned that into up to 45 bf16
-// ulps against the twin - spec 19f). Cephes' expf from + - x, rint and an exponent-field scale: bitwise the twin's
+// ulps against the twin). Cephes' expf from + - x, rint and an exponent-field scale: bitwise the twin's
 // dfref::attn_exp, within 2 fp32 ulps of exp. Domain x <= 0 (larger x handled to 88); below -86 it is 0, so the
 // result is always a normal float; NaN passes through.
 inline float df_exp(float x) {

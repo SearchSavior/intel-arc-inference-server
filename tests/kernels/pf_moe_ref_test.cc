@@ -1,4 +1,4 @@
-// Spec 15d: the prefill MoE host reference (tests/kernels/pf_moe_ref.h) on the host - the
+// the prefill MoE host reference (tests/kernels/pf_moe_ref.h) on the host - the
 // reference tests/kernels/pf_moe_test.cc holds the kernels to must itself route, sort,
 // combine and multiply as the design says. Host only, no device.
 //
@@ -9,7 +9,7 @@
 //      ascending token order within the expert; padding rows are NONE and only at an
 //      expert's end; the shared expert's row Rs + t is token t; empty experts own no tile;
 //      the table past the used tiles is NONE; the header's counts are the pairs';
-//   3. row independence (spec 15d Review Focus 1): permuting the rows inside every tile -
+//   3. row independence: permuting the rows inside every tile -
 //      and moving rows across tiles of the same expert - leaves every row's grouped-GEMM
 //      output (gate||up + SiLU, and down) bitwise unchanged;
 //   4. the combine is decode's: combine_token over the sorted rows equals moe_ref::combine
@@ -437,7 +437,7 @@ void test_chunk_vs_decode() {
   std::puts("  chunk boundary: 70 tokens as one chunk and as 37 + 33, bitwise equal");
 }
 
-// Plan 2026-11-12 Task 2: the blocked walk (pf_moe_sort_mw.cl's) == the serial one, every buffer, at Ornith's
+// The blocked walk (pf_moe_sort_mw.cl's) == the serial one, every buffer, at Ornith's
 // shape and Flash-Next's (512 experts, top 10): random routes, every token on the same top_k experts, one-row
 // experts (the tile bound's adversary), and C = 1 / 37 / 2048 / 4096 / 16384.
 void test_sort_blocked() {

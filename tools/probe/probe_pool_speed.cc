@@ -1,4 +1,4 @@
-// probe_pool_speed - spec 13c (plan 13c Task 5): the decode speed of runtime::Engine's sequence slots, through the
+// probe_pool_speed - the decode speed of runtime::Engine's sequence slots, through the
 // engine API (host writes, submit, fence - what the server pays per step, without HTTP and the scheduler).
 //
 //   probe_pool_speed <snapshot> [--kv bf16|int8] [--seqs 4] [--cap 32768] [--depth 4096] [--steps 48] [--rounds 3]
@@ -7,16 +7,16 @@
 // --seqs / --cap: the engine's sequences and each one's cap; they share a KV page pool of seqs x cap positions.
 // --depths: each slot's prefill length (default every slot `depth`) - e.g. slot 0 deep beside short slots.
 // --arms: only the arms of these names (as printed, e.g. "1 plain|4 K=1,1,1,1"), in the order below.
-// --profile-rows N (plan 31 Task 13): instead of the arms, the row list at 2 / 4 / 6 / 8 rows (slots 0 and 1, M / 2 - 1
+// --profile-rows N: instead of the arms, the row list at 2 / 4 / 6 / 8 rows (slots 0 and 1, M / 2 - 1
 //   drafts each) built with per-launch events and replayed N times: ms a step per kernel (its variant with the M taken
 //   out, summed over the layers) at each M - where rows past 4 cost. Events add a flush each: shares, not times.
 //
-// --wide N (plan 40a Task 3): instead of the arms, T(W) - one row step across the slots at W = 8 / 16 / 32 rows (every
+// --wide N: instead of the arms, T(W) - one row step across the slots at W = 8 / 16 / 32 rows (every
 //   slot K = W / S - 1 drafts: ids of the prompt file, not the head's), against slot 0's plain step (its own verify(0)),
 //   interleaved, N steps an arm a round: each step's verify_rows (the staging, the replay, the wait) timed; then every
 //   run committed whole ("all": its k + 1 rows pending - the next step replays them, the served case) or at its pending
 //   id ("0": one row). Medians over the rounds, and x the plain step. The MTP head's KV fill rides in every row list.
-// --moe-ab (PERF-120, with --wide on a MoE model): the 16- and 32-row arms twice - the engine's lists (the union read)
+// --moe-ab (with --wide on a MoE model): the 16- and 32-row arms twice - the engine's lists (the union read)
 //   and rebuilt with the per-row MoE block (Engine::probe_rows_moe_union) - each round both halves, A B then B A.
 //
 // One engine (Qwen3.8, its MTP head, the int8 lm_head - the served form) with the given sequences (default 4 up to
@@ -254,8 +254,8 @@ int main(int argc, char** argv) {
       uint32_t rows = 0;   // 0: slot 0's plain step
       bool all = false;
       std::vector<double> ms;
-      bool via16 = false;    // PERF-120: the step on the 16-row list (Engine::probe_rows_wide_from)
-      bool per_row = false;  // PERF-120 --moe-ab: the lists with the per-row MoE block
+      bool via16 = false;    // the step on the 16-row list (Engine::probe_rows_wide_from)
+      bool per_row = false;  // --moe-ab: the lists with the per-row MoE block
     };
     std::vector<W> ws{{0, false, {}}};
     moe_ab = moe_ab && e.model().desc->is_moe() && e.max_rows() > Engine::kMaxRows;
@@ -326,7 +326,7 @@ int main(int argc, char** argv) {
                   w.rows ? (w.all ? "all" : "0") : "-",
                   w.via16 ? "the 16-row list" : w.per_row ? "per-row MoE" : "engine",
                   median(w.ms), median(w.ms) / base);
-    // PERF-120 (Ornith): the distinct routed experts a step of W rows reads, mean a layer, from the route rows of one
+    // Ornith: the distinct routed experts a step of W rows reads, mean a layer, from the route rows of one
     // step at each width (moe.cl reads every row's TOP_K experts on its own: W x TOP_K expert reads a layer)
     if (const model::ModelDesc& d = *e.model().desc; d.is_moe()) {
       const runtime::MoeScratchLayout ml = runtime::moe_scratch_layout(d);
@@ -352,7 +352,7 @@ int main(int argc, char** argv) {
         std::printf("| %u | %.1f | %u |\n", w.rows, sum / d.layers, w.rows * d.moe.top_k);
       }
     }
-    // PERF-120: the key blocks' arithmetic - one step of 8 and of 32 rows from the same state, each count against
+    // the key blocks' arithmetic - one step of 8 and of 32 rows from the same state, each count against
     // the engine's lists
     {
       std::vector<l0::Mem> st;
@@ -512,7 +512,7 @@ int main(int argc, char** argv) {
   for (uint32_t n = 2; n <= S; ++n) {
     arms.push_back(rows_arm(std::vector<uint32_t>(n, 0), false));
     for (uint32_t k = 1; k <= 3; ++k)
-      if (n * (k + 1) <= e.max_rows()) {   // plan 40a Task 5: 16 rows (K 3 x 4) where the wide lists exist
+      if (n * (k + 1) <= e.max_rows()) {   // 16 rows (K 3 x 4) where the wide lists exist
         arms.push_back(rows_arm(std::vector<uint32_t>(n, k), false));
         if (k == 1) arms.push_back(rows_arm(std::vector<uint32_t>(n, k), true));
       }
@@ -526,7 +526,7 @@ int main(int argc, char** argv) {
     arms.push_back(rows_arm({3, 1, 0, 0}, false));
     arms.push_back(rows_arm({3, 0, 0, 0}, false));
   }
-  // Plan 31 Task 13: the scheduler's deal (scheduler.cc: every row its pending id, the drafts one at a time round the
+  // the scheduler's deal (scheduler.cc: every row its pending id, the drafts one at a time round the
   // rows, each up to K 3) at a row budget of 6 and 7 - the arms a smaller budget runs, beside the 8-row ones above.
   for (const uint32_t budget : {6u, 7u})
     for (uint32_t n = 2; n <= S; ++n) {

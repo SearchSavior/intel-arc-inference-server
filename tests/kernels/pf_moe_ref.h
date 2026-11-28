@@ -1,7 +1,7 @@
 #pragma once
-// CPU reference for spec 15d's prefill MoE block - src/kernels/prefill/pf_moe.cl and
+// CPU reference for prefill MoE block - src/kernels/prefill/pf_moe.cl and
 // pf_moe_gemm.cl - every function with a twin in a kernel; the two must be edited
-// together. Built on tests/kernels/moe_ref.h (spec 15c's decode reference), which it
+// together. Built on tests/kernels/moe_ref.h (decode reference), which it
 // includes and does not change: the route row, the shape, rne / f32 and the decode
 // combine are moe_ref's, so "prefill and decode combine by one rule" is a comparison
 // between two functions of this directory (pf_moe_ref_test.cc), not a claim.
@@ -121,7 +121,7 @@ inline std::vector<uint32_t> items(const Sorted& st, const Shape& s, uint32_t C,
   return it;
 }
 
-// pf_moe_sort_mw.cl's walk (plan 2026-11-12 Task 2): per block of `tb` tokens the experts' counts, a prefix over the
+// pf_moe_sort_mw.cl's walk: per block of `tb` tokens the experts' counts, a prefix over the
 // blocks per expert (an expert's first row of each block), then each block's pairs scattered in ascending (token,
 // slot) order. pf_moe_ref_test holds it equal to sort() - the reason the kernel is bitwise the one-work-group sort.
 inline Sorted sort_blocked(const uint32_t* route, uint32_t C, const Shape& s, uint32_t tb = 64) {

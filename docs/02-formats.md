@@ -122,7 +122,7 @@ showed 2.79 % relative L2 error against the bf16 result (worst-row cosine 0.9976
 
 So the same checkpoint serves both regimes, and by default the activation path is the same too. Symmetric checkpoints are
 still preferable, since an asymmetric one forfeits the mixed DPAS path outright and needs a zero-point stream in
-every kernel, but that preference no longer rests on a performance claim.
+every kernel, but that preference rests on no performance claim.
 
 ## Group size costs traffic
 
@@ -142,11 +142,10 @@ measuring per model rather than assuming smaller is better. This project runs g6
 bytes than the g128 default, and it matches a tile 64 elements deep in K with the f16 scales inline. Pick the group
 size your kernels' tile geometry wants.
 
-## What the engine serves today
+## What the engine serves
 
 Every supported model runs from an int4 checkpoint in this one format family: AutoRound, GPTQ packing,
-symmetric, group 64, re-quantised by us (Qwen3.8, Ornith, Kolibri-1). The loader also reads the g128 spelling
-(Intel's interim Flash-Next checkpoint) through an exact expansion to g64.
+symmetric, group 64, re-quantised by us (Qwen3.8, Qwen3.8-Flash-Next, Ornith, Kolibri-1).
 
 On top of that format, three choices are made per run, not per file. The output head (`lm_head`) is quantised at
 load to int8 with one scale per row. The KV cache, the stored keys and values of every earlier token, is bf16 or,

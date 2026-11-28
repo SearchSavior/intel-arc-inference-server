@@ -38,7 +38,7 @@ PrefillSizes prefill_sizes(uint32_t max_len, uint32_t rows, bool draft, bool tap
   s.conv = 2 * m * (tp.kv_n() + D::hidden) * f32;
   s.full_taps = 2 * m * 64 * f32;
   s.attention = m * tp.q_n() * bf16;
-  for (uint32_t n = 1; n <= std::min<uint32_t>(rows, kPrefillAttentionRows); ++n)   // PERF-12's partials
+  for (uint32_t n = 1; n <= std::min<uint32_t>(rows, kPrefillAttentionRows); ++n)   // partials
     s.split_parts = std::max(s.split_parts,
                              size_t(attention_spans(n, UINT32_MAX)) * n * (tp.q_n() / D::head_dim) * (D::head_dim + 2) * f32);
   // the widest K a prompt linear reads: the controllers' 2 x hidden, or the DFlash 2 drafter's fc over four taps
@@ -58,7 +58,7 @@ PrefillSizes prefill_sizes(uint32_t max_len, uint32_t rows, bool draft, bool tap
   s.expert_output = sorted * D::hidden * f32;
   s.prelude_trace = D::core_start * D::hidden * f32;
   if (taps) s.draft_taps = 4 * m * D::hidden * bf16;
-  // DFlash 2 (plan 41k): the chunk's in-window rows through fc (fp32), hidden_norm (bf16) and a layer's k / v (fp32)
+  // DFlash 2: the chunk's in-window rows through fc (fp32), hidden_norm (bf16) and a layer's k / v (fp32)
   if (draft) s.draft_projection = m * (D::hidden * (dflash ? f32 + bf16 : bf16) + 2 * D::kv_n * f32);
   if (tp.on()) {
     s.tp_part = m * D::hidden * f32;

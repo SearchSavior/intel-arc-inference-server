@@ -32,7 +32,7 @@ size_t moe_chunk_launches(const model::ModelDesc& d, PrefillBackend b) {
   // router GEMM + moe_route + combine, the sort's three launches, the down GEMM; gate||up: the routed rows' gather
   // and one GEMM (l0), or l0's GEMM for the shared expert (its rows read from x) and the W4A8 quantiser, gather and
   // GEMM for the routed ones (l0-int8).
-  // Phase 3 Task 2: the router is the dense GEMM (its B slab made once, by prepare_prefill), on both backends.
+  // the router is the dense GEMM (its B slab made once, by prepare_prefill), on both backends.
   return 3 + 3 + 1 + (b == PrefillBackend::L0Int8 ? 4 : 2);
 }
 
@@ -76,8 +76,8 @@ void moe_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::Mo
   require(rw.kind == model::WeightKind::Bf16 && rw.shape.N == m.router_n() && rw.shape.K == H,
           "the router is not bf16 [router_n][hidden]");
   {
-    // Phase 3 Task 2: the router by the dense GEMM (judged by the f32 judge; its last bits are not decode's), rows
-    // at pitch gemm_pitch, and moe_route built at that pitch. Open-work 35: on l0-int8 too - its GEMV form
+    // the router by the dense GEMM (judged by the f32 judge; its last bits are not decode's), rows
+    // at pitch gemm_pitch, and moe_route built at that pitch. On l0-int8 too - its GEMV form
     // (pf_route.cl) left Ornith's served tool-call row on a 0.05-ulp tie the f32 judge rejects.
     float* glog = at<float>(*s.moe, L.gemm_out_off);
     tiled_gemm(cx, kc, tiled_slab(cx, kc, s, rw.mem.ptr(), m.router_n(), H), m.router_n(), H, s.x.as<uint16_t>(), C,
@@ -88,7 +88,7 @@ void moe_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::Mo
   }
   profile_wait(cx, Phase::kMoeRoute);
   // 2. The sort: the header, the tile table padded to tmax, the rows and the work items - pf_moe_sort_mw's
-  //    histogram, scan and scatter over 64-token blocks (plan 2026-11-12 Task 2: bitwise the one-work-group sort).
+  //    histogram, scan and scatter over 64-token blocks (bitwise the one-work-group sort).
   {
     const std::string sv = kernels::pf_moe_sort_mw_variant(E, m.top_k);
     uint32_t* cnt = at<uint32_t>(*s.moe, L.cnt_off);
@@ -107,12 +107,12 @@ void moe_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::Mo
   //    t), so the gather writes the routed rows only.
   const std::string guv = kernels::pf_moe_q4gemm_variant(H, NG, true) + "_SHX";
   if (backend == PrefillBackend::L0Int8) {
-    // Open-work 16: the shared expert is a dense linear and stays bf16 - l0's GEMM over its items only (a null W
+    // the shared expert is a dense linear and stays bf16 - l0's GEMM over its items only (a null W
     // skips the routed ones), bitwise l0's shared rows of h.
     cx.launch(kc(guv, "pf_moe_q4gemm"), NG / kernels::pf_moe::kQ4WgN, ibound, 1,
               {PtrArg(items), PtrArg(xg), PtrArg(nullptr), PtrArg(w.gate_up.as<uint32_t>() + size_t(E) * gu_words),
                PtrArg(h), PtrArg(s.x.ptr()), PtrArg(hdr)});
-    // W4A8 (D1 revised) for the routed experts: the chunk's rows to int8 per token and 64-k
+    // W4A8 for the routed experts: the chunk's rows to int8 per token and 64-k
     // group (pf_quant_g64, no rotation), gathered with their group scales, x the int4 blocks as the s4 DPAS
     // operand, int32 a group, fp32 rescaled by the block's group scale x the row's. A null W_sh skips the shared
     // expert's items.
@@ -143,7 +143,7 @@ void moe_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::Mo
   profile_wait(cx, Phase::kMoeGemm);
 
   // 5. The weighted sum in fixed slot order, the shared expert by its gate, the residual
-  //    fold - moe_down's epilogue over the sorted rows. Phase 3 Task 5: with the next layer's input-norm weight,
+  //    fold - moe_down's epilogue over the sorted rows. With the next layer's input-norm weight,
   //    one work-group a row also runs that layer's pf_res_norm (S_PREV 0) into x, bitwise the two launches.
   if (next_norm)
     cx.launch(kc(kernels::pf_moe_combine_norm_variant(E, m.top_k, H, I, PrefillScratch::kNormGroups),

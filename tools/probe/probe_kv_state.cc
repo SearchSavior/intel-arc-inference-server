@@ -1,4 +1,4 @@
-// Open-work 3o: the prompt's state after prefill, saved and swapped between KV forms, to tell where l0-int8 prefill
+// The prompt's state after prefill, saved and swapped between KV forms, to tell where l0-int8 prefill
 // x int8 KV leaves the other configurations. One decision row of a forced context (probe_row_taps' numbering).
 //   probe_kv_state <snapshot> <prompt ids> <force ids> <row> <stem> [--prefill-backend l0|l0-int8] [--lm-head bf16|int8]
 //                  [--max-len N] [--restore STEM2 [--from bf16|int8]]

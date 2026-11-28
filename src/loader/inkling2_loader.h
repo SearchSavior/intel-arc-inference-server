@@ -35,7 +35,7 @@ struct Inkling2WeightLayout {
 class Inkling2Checkpoint {
  public:
   using Sink = std::function<void(uint32_t arena, size_t offset, std::span<const std::byte>)>;
-  // `dflash`: a DFlash 2 drafter's folder (incoai/Inkling-2-Mini-DFlash2, plan 41k) loaded in place of the release's
+  // `dflash`: a DFlash 2 drafter's folder (incoai/Inkling-2-Mini-DFlash2) loaded in place of the release's
   // DSpark head (mtp.safetensors) - one drafter, never both; desc().draft is then that drafter's (dflash()). Its 81
   // tensors in the draft arena by their checkpoint names, in df_prep's forms (runtime/dflash/dflash_capture.cc): the
   // linears int8 at load (one fp32 scale a row), or packed int4 g64 for a GPTQ export; q || k || v as

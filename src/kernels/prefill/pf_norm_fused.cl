@@ -1,4 +1,4 @@
-// pf_norm_fused.cl - phase 2 Task 5: the
+// pf_norm_fused.cl - the
 // residual fold and the RMSNorm of one row in ONE launch, BITWISE pf_prep.cl's pf_res_fold + pf_norm_finish.
 //
 // One work-group of 256 lanes owns a whole row (grid (1, M)), so the norm's sum never leaves the work-group:
@@ -11,9 +11,9 @@
 //      rstd = 1 / sqrt(mean + 1e-6f), x = rne(f32(r) * rstd * w[k]).
 // No sum is re-associated and no rounding point moves, so x and the residual are the two-launch walk's
 // bytes; tests/prefill/pf_prep_test.cc compares every byte. The group sums are not written: the
-// pipeline-parallel hand-off (spec 16c), which ships them, keeps the two-launch walk.
+// pipeline-parallel hand-off, which ships them, keeps the two-launch walk.
 //
-// PERF-85, the MTP head's prompt pass (runtime/prefill/step.cc step_mtp_kv), two more forms of the same text:
+// the MTP head's prompt pass (runtime/prefill/step.cc step_mtp_kv), two more forms of the same text:
 //   ZERO_RESID (S_PREV 1): pf_res_fold's _Z fold - the residual starts at the partials, rne(0.0f + partials) -
 //      then the norm: the head's input_layernorm over fc's output, bitwise pf_res_fold _Z + pf_norm_finish.
 //   MTP_FRONT (S_PREV 0): kernel pf_mtp_front, grid (1, M, 2) - pf_embed_gather of ids[m] and the two pre-fc norms
@@ -28,7 +28,7 @@
 #define S_PREV 0
 #endif
 #if S_PREV > 1
-#error "pf_norm_fused: S_PREV is 0 or 1 (plan 6b ruling R1)"
+#error "pf_norm_fused: S_PREV is 0 or 1"
 #endif
 #ifndef FOLD_G
 #define FOLD_G 20

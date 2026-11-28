@@ -1,33 +1,33 @@
-// probe_mtp_steps - spec 8 plan 8b: the production MTP lists' wall time per call.
+// probe_mtp_steps - the production MTP lists' wall time per call.
 //
 //   probe_mtp_steps <snapshot> [depth = 4096] [calls = 32] [rounds = 3] [lm_head = bf16]
 //                   [max_len = 16384] [max_m = 4] [mode = default]
 //
-// `mode` vattn (spec 28c, plan 28c Task 7; max_m 8, int8 head): per M = 2..8 the verify list over the 8-slot
+// `mode` vattn (max_m 8, int8 head): per M = 2..8 the verify list over the 8-slot
 // MtpBuffers built three times - forced to v2, by the capture's rule and forced to DPAS (runtime::CaptureOptions::
 // force_attn; no environment variable) - timed as interleaved chunks -
 // the in-list check of the verify-attention table (S1) and verify(8)'s attention saving (S2); nothing else runs.
 //
-// `mode` wide16 (spec 32, plan 32a Task 1; max_m 4, int8 head): the engine's built 16-row list in place (and the
+// `mode` wide16 (max_m 4, int8 head): the engine's built 16-row list in place (and the
 // 32- and 64-row ones, where built) - Engine::verify(k) with k file ids in Control::wide_cur / deep_cur, then commit(0) or
 // commit(k) (the next launch replays 1 or k + 1 rows, as in a run) - as interleaved pairs against verify(0) + commit(0), pos rewound to `depth` before every
 // chunk, the pair's order alternating by round, after a warm-up; median over rounds with the range.
 //
-// `lm_head` (spec 9 H2): bf16 (the checkpoint's) or int8; the draft list reads it too.
+// `lm_head`: bf16 (the checkpoint's) or int8; the draft list reads it too.
 //
-// `max_len` (spec 8 §12, validation queue row 6): the engine's length - 16384 as before by default;
+// `max_len`: the engine's length - 16384 as before by default;
 // the cost table at depth runs e.g. `... 32768 32 3 int8 65536` and `... 120000 32 3 int8 131072`. It must leave room for the drift below (depth + 1024 <= max_len).
 //
 // One engine with the head, `depth` ids of tests/golden/prompts/long32k.ids prefilled
 // (the file repeated past its end; cwd = the source tree). Arms, timed as the engine API runs them (host writes, submit,
-// fence wait - what 8c's loop pays): verify(k) + commit(0) for k = 0..3, i.e. the verify
+// fence wait - what the MTP loop pays): verify(k) + commit(0) for k = 0..3, i.e. the verify
 // list at M = k + 1, and draft(k) for k = 1..3. Each round runs every arm `calls` times,
 // arms in a rotated order, after a warm-up pass; the median over rounds of each arm's
 // mean ms/call is printed. commit(0) advances pos by one per call, so a round moves the
 // depth by 4 x calls positions (0.8% of 4096 at the defaults) - the same drift for every
 // arm, as the order rotates.
 //
-// `max_m` (spec 19a, plan 19a Task 4: DFlash's verify cost): 4 is everything above,
+// `max_m` (DFlash's verify cost): 4 is everything above,
 // unchanged. 5..8 adds verify arms at M = 5..max_m - Qwen3.8 with the int8 head only, a
 // build with B70_VERIFY_M8 (the default). The engine's own verify lists stay M = 1..4 over
 // its 4 GDN slots; the M = 5..8 lists are runtime::build_verify over a SECOND, probe-owned
@@ -94,8 +94,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "max_m %u is outside [4, %u]\n", max_m, runtime::MtpDims::kMaxSlots);
     return 2;
   }
-  const bool wide = max_m > 4;   // spec 19a: the M = 5..8 arms
-  // Spec 28c (plan 28c Task 7): an 8th positional `mode` - default | vattn.
+  const bool wide = max_m > 4;   // the M = 5..8 arms
+  // an 8th positional `mode` - default | vattn.
   const std::string mode = argc > 8 ? argv[8] : "default";
   if (mode != "default" && mode != "vattn" && mode != "wide16" && mode != "wideprof") {
     std::fprintf(stderr, "mode %s: default, vattn, wide16 or wideprof\n", mode.c_str());
@@ -129,7 +129,7 @@ int main(int argc, char** argv) {
   e.prefill(ids);
   using Clock = std::chrono::steady_clock;
 
-  // Spec 19a: the M = 5..max_m verify lists over a probe-owned 8-slot MtpBuffers.
+  // the M = 5..max_m verify lists over a probe-owned 8-slot MtpBuffers.
   std::unique_ptr<runtime::MtpBuffers> mtp8;
   std::vector<runtime::CapturedStep> wide_lists;   // [M - 5]
   std::unique_ptr<l0::Queue> wq;
@@ -173,7 +173,7 @@ int main(int argc, char** argv) {
   };
 
   if (vattn) {
-    // Spec 28c: per M = 2..8 the verify list built three times over the probe's 8-slot MtpBuffers -
+    // per M = 2..8 the verify list built three times over the probe's 8-slot MtpBuffers -
     // force_attn V2, Auto (the rule) and Dpas (runtime::CaptureOptions, given to each build_verify). Pos rewound
     // to `depth` before each chunk; interleaved pairs (v2, rule) and (v2, dpas), the pair's order alternating by
     // round, after a warm-up; median over rounds with the range.
@@ -258,7 +258,7 @@ int main(int argc, char** argv) {
   }
 
   if (mode == "wide16") {
-    // Spec 32 (plan 32a Task 1): the built 16-row list (and the 32- / 64-row ones where built) against the plain step,
+    // the built 16-row list (and the 32- / 64-row ones where built) against the plain step,
     // interleaved pairs; commit(0) and the full commit (the next launch replays every row).
     if (!e.wide_built()) {
       std::fprintf(stderr, "wide16: the engine built no 16-row list (int8 head, bf16 KV, one slot)\n");
@@ -314,7 +314,7 @@ int main(int argc, char** argv) {
   }
 
   if (mode == "wideprof") {
-    // Spec 32e: the 16-, 32- and 64-row lists with per-launch events (CaptureOptions::profile at profile_m rows,
+    // the 16-, 32- and 64-row lists with per-launch events (CaptureOptions::profile at profile_m rows,
     // recaptured per width), summed by kernel family; every round runs the three widths in turn after a warm-up, pos
     // rewound to `depth`, verify(k) + commit(0); median over rounds. Instrumented lists price shares, not the step.
     if (!e.deep_built(runtime::Engine::kDeepK64)) {
@@ -404,7 +404,7 @@ int main(int argc, char** argv) {
     arms.push_back({"verify M=" + std::to_string(k + 1), k, false, {}});
   for (uint32_t k = 1; k <= 3; ++k) arms.push_back({"draft k=" + std::to_string(k), k, true, {}});
   auto run = [&](Arm& a, uint32_t n) {
-    if (wide) ctl->pos = depth;   // spec 19a mode: every arm at the same depth
+    if (wide) ctl->pos = depth;   // mode: every arm at the same depth
     const auto t0 = Clock::now();
     for (uint32_t i = 0; i < n; ++i) {
       if (a.draft) {
@@ -445,7 +445,7 @@ int main(int argc, char** argv) {
   }
 
   if (wide) {
-    // Interleaved pairs (spec 19a): verify M = 1 and verify M back to back, the order
+    // Interleaved pairs: verify M = 1 and verify M back to back, the order
     // alternating by round, `calls` each; the ratio of the pair; median over rounds.
     std::printf("interleaved pairs (verify M=1 and verify M back to back, order alternating by"
                 " round, %u calls each, median of %u):\n", calls, rounds);

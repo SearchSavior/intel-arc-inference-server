@@ -5,7 +5,7 @@
 #include "loader/qwen4exp_repack.h"
 #include "model/qwen4exp.h"
 
-// Plan 21-QFN-v2b Task 1: one tensor-parallel card's half of a Qwen3.8-Flash-Next layer, cut from the one-card repack
+// one tensor-parallel card's half of a Qwen3.8-Flash-Next layer, cut from the one-card repack
 // (loader::Q4Checkpoint::repack_layer's device layouts) - host only, so every device byte of a card is a byte of the
 // one-card block (tests/loader/qwen4exp_synth_host_test.cc joins the halves back, bitwise). Qwen3.8's TP rules
 // (loader::tp_columns) at this family's widths; the card's shapes are model::q4_tp_card's:
@@ -18,7 +18,7 @@
 //   the experts      gate||up     the 16-column interleave's first / second half: gate and up columns [320r, + 320) -
 //                                 layout-1 n-tiles [40r, + 40), one contiguous half of each block    2560 x 640
 //                    down         K groups [5r, + 5) of every n-tile (its 320 of the 640)               320 x 2560
-//                    shared       the same two cuts (int4 layout-1 blocks, or Intel's bf16 tiles)
+//                    shared       the same two cuts (int4 layout-1 blocks)
 //   the GDN small    conv taps of its q, k, v channels (5120), -exp(A_log) / dt_bias of its v-heads; the gated norm
 //   whole            both hyper-connections, the router, the indexer, the QSA small block, the PLE block
 //

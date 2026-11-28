@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""An opencode-like request log, synthetic (spec 7 C3's machinery, plan 7c Task 4).
+"""An opencode-like request log, synthetic (machinery).
 
     make_synth_log.py <out dir> [--turns 12] [--repo .]
 

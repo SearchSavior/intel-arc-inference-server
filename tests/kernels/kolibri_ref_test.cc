@@ -1,6 +1,6 @@
-// Spec 20c Task 4: tests/kernels/kolibri_ref.h (the Kolibri-1 kernels' host twin) against
+// tests/kernels/kolibri_ref.h (the Kolibri-1 kernels' host twin) against
 // tools/oracle/kolibri_ref.py's own outputs (tests/kernels/kolibri_fixture.h) and against the
-// semantics' properties (plan 20c Review Focus 1-4). Host only, headers only.
+// semantics' properties. Host only, headers only.
 //
 //   (a) the norm: coarse rows bitwise for w = 1, 0, 2, random; a fine row within 1 ulp (Σx²'s order);
 //       post_add: a zero post-norm weight leaves the residual unchanged, 2 doubles the contribution,
@@ -69,7 +69,7 @@ void test_norm() {
   std::printf("  norm: coarse rows bitwise (w = 1, 0, 2, random); fine row %zu of %u one ulp apart (Σx² order)\n",
               diff, H);
 
-  // post_add (Review Focus 1): the sub-block's own normalised output, then the add.
+  // post_add: the sub-block's own normalised output, then the add.
   std::vector<float> sa(G);
   std::vector<uint16_t> a = xf;
   prep_ref::res_fold(nullptr, a.data(), sa.data(), 1, H, 0, G);   // prep_res_fold ..._Z's sums over a
@@ -112,7 +112,7 @@ void test_prep() {
   const std::vector<uint16_t> qn = kr::hex16(fx::kQNormed), kn = kr::hex16(fx::kKNormed);
   const std::vector<uint16_t> qr = kr::hex16(fx::kQRoped), krr = kr::hex16(fx::kKRoped);
   const std::vector<uint16_t> cs = kr::hex16(fx::kRopeCos), sn = kr::hex16(fx::kRopeSin);
-  // NoPE (a full layer): the normed heads, whatever the position (Review Focus 4)
+  // NoPE (a full layer): the normed heads, whatever the position
   const kr::Prep full = kr::attn_prep(part.data(), 1, 0, 2, qkn.data(), nullptr);
   for (uint32_t d = 0; d < HD; ++d) {
     CHECK(rne(full.q[d]) == qn[d]);
@@ -246,13 +246,13 @@ void test_attention() {
     }
     // The fp64 form (flash's reference on the card) against the reference's bf16 eager output: the
     // eager chain rounds every probability to bf16, so near-cancelling outputs (513 coarse keys of
-    // either sign) part by more than spec 6 K1's 0.99999 - that bar is flash vs fp64, on the card.
+    // either sign) part by more than 0.99999 - that bar is flash vs fp64, on the card.
     CHECK(worst_cos >= 0.999);
     std::printf("  eager attention %s at %u (keys %u..%u): scores and probabilities bitwise; outputs %zu of 1536 "
                 "one ulp apart; the fp64 form's worst cosine %.7f\n", sliding ? "sliding" : "full", c.query, lo, hi,
                 o_diff, worst_cos);
   }
-  // The ring (Review Focus 2): key pos - 512 visible, pos - 513 not; wrapped slots in key order.
+  // The ring: key pos - 512 visible, pos - 513 not; wrapped slots in key order.
   for (uint32_t pos : {0u, 1u, 511u, 512u, 513u, 4095u, 4096u, 4097u, 9000u}) {
     const std::vector<uint32_t> rows = kr::ring_rows(pos, true);
     CHECK(rows.size() == std::min(pos + 1, 513u));

@@ -12,11 +12,11 @@
 #include "l0/memory.h"
 #include "runtime/dflash/dflash_control.h"   // DFlashDraftOut: a plain struct, no link dependency
 
-// Spec 19c: a speculative proposer fed by the target's own hidden states - DFlash (spec 19 §2, §5). The Engine
+// a speculative proposer fed by the target's own hidden states - DFlash. The Engine
 // (runtime/engine.h) knows a drafter only through this interface, because the drafter's code (runtime/dflash,
 // b70_dflash_runtime) links b70_runtime and not the other way round. runtime::dflash::DFlashDrafter implements it.
 //
-// What the Engine does with one (spec 19 §5 "Per iteration", "Prefill"):
+// What the Engine does with one:
 //   - its verify lists at M = k + 1 rows also copy the TAPS of every row - the target's residual stream at the output
 //     of each layer in tap_layers() (the input of the layer after it: vLLM's target_layer_id + 1), bf16, into taps()
 //     laid out [row][tap][hidden] (runtime/capture.h, build_verify_taps);
@@ -27,7 +27,7 @@
 //     rows at once (project_wide), or where that is not built at most kernels' 8 rows a replay through the same
 //     projection(pos, n) with taps() refilled per group;
 //   - Engine::reset() calls reset(): the drafter's ring holds no position afterwards (a cold drafter);
-//   - spec 19d (decision 5, as ruled there): Engine::save_state / load_state carry the ring - save_ring / load_ring,
+//   - (as ruled there): Engine::save_state / load_state carry the ring - save_ring / load_ring,
 //     ring_bytes() of it after the target's state - so a prefix-cache restore resumes the drafter exactly where the
 //     snapshot left it; and key() names the drafter in the prefix store's keys (server::store_root).
 // Everything runs on the Engine's queue. A deferred commit's projection may precede the next draft and verify
@@ -41,7 +41,7 @@ class Context;
 class KernelCache;
 }
 
-// Spec 23f / 26c: the target engine's side of a drafter, apart from the proposer's - what an engine's verify lists,
+// The target engine's side of a drafter, apart from the proposer's - what an engine's verify lists,
 // commit, prefill, reset and snapshots need (the methods below up to key()). runtime::kolibri::KolibriEngine holds a
 // TapSink (its drafter is runtime::dflash::DSparkDrafter); runtime::Engine and runtime::PipelineEngine hold the TapDrafter below, which adds the Qwen3.8 proposer's calls.
 class TapSink {
@@ -63,7 +63,7 @@ class TapSink {
   // Device bytes the drafter holds - its weights and its buffers (Engine::memory_use's `drafter`).
   virtual size_t bytes() const = 0;
 
-  // Spec 19d (spec 19 decision 5): the drafter's share of a session snapshot - its whole ring (every slot of every
+  // the drafter's share of a session snapshot - its whole ring (every slot of every
   // layer's K and V, as the device holds it), so the ring after load_ring is bitwise the ring at save_ring. Both copy
   // on `imm` (a synchronous immediate list) with nothing in flight; host memory of ring_bytes().
   virtual size_t ring_bytes() const = 0;
@@ -83,7 +83,7 @@ class TapDrafter : public TapSink {
   // Throws unless the drafter can draft k at e's pos (k <= e.max_verify_k()).
   virtual const dflash::DFlashDraftOut& draft(Engine& e, uint32_t k, float temperature, uint64_t seed) = 0;
 
-  // Spec 19d (--parallel pp, runtime::PipelineEngine): the same proposer beside a target that is not a runtime::Engine.
+  // --parallel pp, runtime::PipelineEngine: the same proposer beside a target that is not a runtime::Engine.
   // attach_target captures the draft list once against `target` (its embedding and head on the drafter's device) and
   // that device's Control block `control` (the anchor pos / cur_token[0]; the drafts go to its cur_token[1..k]); the drafter's buffers must be at `max_len`.
   // draft_with drafts k ids (1 .. max_k(); the caller bounds k by its own max_verify_k) by handing the draft list to
@@ -105,26 +105,26 @@ class TapDrafter : public TapSink {
   // the readback cannot carry) - a sampled request then decodes plainly.
   virtual bool samples() const = 0;
 
-  // Plan 19v3b, a drafter beside n sequence slots (runtime::Engine's): add_sessions(n) gives it a session per slot -
+  // a drafter beside n sequence slots (runtime::Engine's): add_sessions(n) gives it a session per slot -
   // its own ring, taps, control block, readback and lists, the weights and scratch shared - and select(q) makes slot q's
   // the one every call above acts on (Engine::select forwards; reset() then zeroes that session only). One session
   // (never added to) is today's drafter.
   virtual void add_sessions(l0::Context& ctx, uint32_t n) = 0;
   virtual void select(uint32_t slot) = 0;
-  // Plan 19v3b, Engine::verify_rows beside the drafter: every row list copies its rows' taps into rows_taps()
+  // Engine::verify_rows beside the drafter: every row list copies its rows' taps into rows_taps()
   // ([8][taps][hidden] bf16, row r at row r), and the committed rows of several slots go into their own sessions' rings
   // in one replay of the list rows_projection returns (each commit: slot, its first row, rows committed, first pos).
   struct RowsCommit {
     uint32_t slot = 0, row0 = 0, n = 0, pos = 0;
   };
   virtual l0::Mem& rows_taps() = 0;
-  // PERF-123: the drafter's 2-bit copy of the target's int8 head (gemm_sm's layout 3) when it has one, which the
+  // the drafter's 2-bit copy of the target's int8 head (gemm_sm's layout 3) when it has one, which the
   // engine's greedy verify lists read too (loader::LoadedModel::cand_head); null otherwise.
   virtual std::shared_ptr<const loader::DeviceWeight> candidate_head2() const { return nullptr; }
   virtual l0::CmdList& rows_projection(const std::vector<RowsCommit>& commits) = 0;
-  // Plan 19v3b, the batched draft: ONE pass of the block's 8 rows shared by the runs - each run a slot's block of k + 1
+  // the batched draft: ONE pass of the block's 8 rows shared by the runs - each run a slot's block of k + 1
   // rows (its anchor cur_token[0] at its pos, k drafts, 1 <= k <= its max_verify_k(); greedy at temperature 0, else
-  // the Gumbel walk keyed by `seed`), in run order, at most draft_rows_max() rows (plan 40a Task 4: past 8, a pass of
+  // the Gumbel walk keyed by `seed`), in run order, at most draft_rows_max() rows (past 8, a pass of
   // up to four blocks of 8 - each run its own block - where the drafter has one; the row steps' commits then reach
   // that many rows too). Each slot's drafts land in its Control's
   // cur_token[1..k] (what Engine::verify_rows reads) and its session's readback (readback(slot)). Any deferred
@@ -139,10 +139,10 @@ class TapDrafter : public TapSink {
   virtual const dflash::DFlashDraftOut& readback(uint32_t slot) = 0;
 };
 
-// Spec 19 v3c: a tap drafter split over the two cards of `--parallel tp` (runtime::dflash::TpDFlashDrafter), as the
+// a tap drafter split over the two cards of `--parallel tp` (runtime::dflash::TpDFlashDrafter), as the
 // target is - each card holds its half (its heads of the attention, its half of the MLP, its vocabulary half of the
 // candidate head; the rest replicated) and runtime::TpEngine drives both. TpEngine knows it through this interface (the
-// drafter's code links b70_runtime, not the other way round). A round is two phases (spec 19 v3 §6.2 C4):
+// drafter's code links b70_runtime, not the other way round). A round is two phases:
 //   draft_lists(k, T, seed)  each card's draft list (the block over its half, ten all-reduces with the other card, its
 //                            vocabulary half's top 16 with exact scores); TpEngine submits both - after any deferred
 //                            projection - and waits;

@@ -107,7 +107,7 @@ void Inkling2Checkpoint::open_draft(const std::string& file) {
   }
 }
 
-// Plan 41k: the DFlash 2 drafter's tensors, its descriptor held to its kernels (model::check_inkling_dflash2).
+// the DFlash 2 drafter's tensors, its descriptor held to its kernels (model::check_inkling_dflash2).
 void Inkling2Checkpoint::add_dflash(const std::string& dir) {
   const auto d = model::dflash_desc_from_config(read_json(dir + "config.json"));
   model::check_inkling_dflash2(d);
@@ -344,7 +344,7 @@ void Inkling2Checkpoint::stream(const Sink& write, bool with_draft, unsigned thr
       emit(w.arena, w.offset, out);
     } else {
       const uint32_t live = name == kHead ? D::vocab_used : uint32_t(source.shape[0]);
-      // PERF-111: a head-width tensor's tiles are k-major across its whole N (loader::int8_k_major), so it is
+      // a head-width tensor's tiles are k-major across its whole N (loader::int8_k_major), so it is
       // quantised whole; the others in 1024-row slices (n-major: a slice's tiles are contiguous).
       const uint32_t kRows = int8_k_major(w.N) ? w.N : 1024;
       for (uint32_t row = 0; row < w.N; row += kRows) {
@@ -436,7 +436,7 @@ void Inkling2Checkpoint::stream(const Sink& write, bool with_draft, unsigned thr
   const auto& fb = layout_.weights.at("markov_head.fold.bias");
   const auto* head = data(kHead, sources_.at(kHead));
   // Every head row's fold is its own (the same sums in the same order whatever the threads); the int8 head layout is
-  // written whole (PERF-111: k-major across its 200,064 rows).
+  // written whole (k-major across its 200,064 rows).
   std::vector<uint16_t> folded(size_t(D::head_rows) * D::markov_rank);
   std::vector<float> folded_bias(D::head_rows);
   constexpr uint32_t kRows = 256;

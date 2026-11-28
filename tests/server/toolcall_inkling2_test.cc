@@ -1,4 +1,4 @@
-// Spec 41f Task 2: Inkling 2 Mini's reasoning, text and JSON tool-call blocks (server/toolcall_inkling2.h).
+// Inkling 2 Mini's reasoning, text and JSON tool-call blocks (server/toolcall_inkling2.h).
 //   toolcall_inkling2_test <tests/tokenizer>
 // Every parse is checked whole, byte at a time and in random 1-7 byte pieces (the deltas of any split concatenate to
 // the whole-text parse). Cases:

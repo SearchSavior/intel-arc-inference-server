@@ -34,10 +34,10 @@ l0::Kernel& dequant_kernel(KernelCache& kc, PrefillScratch& s, const loader::Dev
   return kc(kernels::pf_dequant_slab_variant(sh.K, sh.N, sh.layout, wide), "pf_dequant_slab");
 }
 
-// Open-work 18: a chunk wider than 2048 rows walks with the block-store conversion and the
+// a chunk wider than 2048 rows walks with the block-store conversion and the
 // N-fastest GEMM order - both bit-identical to the plain pair, which a 2048-row chunk keeps (past
 // one wave of work-groups a slab, the plain order reads each row block of x once a wave instead
-// of once a slab). Ornith's 4096-row chunk too (research 2026-11-18, D1): its x of 16.8 MB (K 2048)
+// of once a slab). Ornith's 4096-row chunk too (research 2026-11-18): its x of 16.8 MB (K 2048)
 // or 33.5 MB (K 4096) does not stay in the L2 across the two waves.
 bool wide_chunk(uint32_t M) { return pad256(M) > PrefillScratchDims::kCDefault; }
 }  // namespace
@@ -59,14 +59,14 @@ void linear_l0(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::De
   const auto at_col = [&](uint32_t n0) {
     return bf16_out ? reinterpret_cast<float*>(reinterpret_cast<uint16_t*>(out) + n0) : out + n0;
   };
-  // Open-work 3b: a short chunk reads the int4 words directly - one launch, no slab, the same bits.
+  // A short chunk reads the int4 words directly - one launch, no slab, the same bits.
   if (const PfSmallTile* t = pf_q4_tile(M, /*silu=*/false)) {
     gemm_q4(cx, kc, *t, sh.layout, false, M, sh.K, sh.N, x, sh.K, w.mem.ptr(), scales, out, sh.N);
     profile_wait(cx, Phase::kSlabGemm);
     return;
   }
   const bool wide = wide_chunk(M);
-  // Open-work 38: a linear make_dense_slabs unpacked at load - the same slabs, one after another, so no dequant.
+  // a linear make_dense_slabs unpacked at load - the same slabs, one after another, so no dequant.
   if (const l0::Mem* r = s.find_gemm_slab(w.mem.ptr())) {
     for (uint32_t n0 = 0; n0 < sh.N; n0 += kNs) {
       const GemmBatch b{M, sh.K, kNs, 1, sh.K, kNs, sh.N, 0, 0, 0};
@@ -104,7 +104,7 @@ void linear_l0_silu(Context& cx, KernelCache& kc, PrefillScratch& s,
   static_assert(kNs % 32 == 0, "the slab width must keep the gate||up 32-column phase");
 
   const void* scales = sh.layout == 0 ? w.scales->ptr() : nullptr;
-  if (const PfSmallTile* t = pf_q4_tile(M, /*silu=*/true)) {   // open-work 3b, as linear_l0
+  if (const PfSmallTile* t = pf_q4_tile(M, /*silu=*/true)) {   // as linear_l0
     gemm_q4(cx, kc, *t, sh.layout, true, M, sh.K, sh.N, x, sh.K, w.mem.ptr(), scales, out, ldx);
     profile_wait(cx, Phase::kSlabGemm);
     return;

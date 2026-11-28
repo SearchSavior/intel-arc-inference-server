@@ -33,7 +33,7 @@ compute block; 8 of them make one Xe-core, which the driver calls a subslice.
 The `memory_bus_width` field reports 64-bit, which is wrong: it contradicts the measured bandwidth by 4x. Do not
 use it.
 
-The maximum core clock is 2.8 GHz over 32 Xe-cores. The matrix-engine section below derives its peak from that pair.
+The maximum core clock is 2.8 GHz over 32 Xe-cores. The matrix-engine section below computes its peak from that pair.
 
 ## Memory bandwidth
 
@@ -96,7 +96,7 @@ data type, or 2048 bf16 FLOP per Xe-core per cycle. Deepening the multiply from 
 is not. So the table shows no difference in rate between types, only one constant issue rate seen through three
 values of K.
 
-The bf16 peak derived from the clock is 32 Xe-cores x 2048 FLOP/clk x 2.8 GHz = 183.50 TFLOP/s. The measured
+The bf16 peak is 32 Xe-cores x 2048 FLOP/clk x 2.8 GHz = 183.50 TFLOP/s. The measured
 183.45 is 99.97 % of it, so the ratios in the table are ratios of the matrix pipe itself and not of some other
 bottleneck.
 
@@ -131,7 +131,7 @@ no W4A8 win could come from the math pipe.
 That prediction was tested with a real kernel on real weights and activations, and W4A8 was rejected for
 Qwen3.8's dense layers. The per-group rescale costs more than the 2x instruction rate buys, and the activation
 outliers cost 2.79 % relative L2 error against the bf16 result ([02-formats.md](02-formats.md) has the numbers).
-The one place W4A8 runs today is the expert layers of MoE (mixture-of-experts) models under the optional int8
+The one place W4A8 runs is the expert layers of MoE (mixture-of-experts) models under the optional int8
 prompt pass, `--prefill-backend l0-int8` ([16-int8-prefill.md](16-int8-prefill.md)).
 
 The one DPAS lever on this device worth more than 2x is 4-bit by 4-bit, at 4.000x. W4A4 does not reach acceptable
@@ -142,7 +142,7 @@ outliers across a vector before quantising it), double Qwen3.8's output error ag
 ### FP4 and FP8 are not available
 
 - **FP4 is refused by the backend.** `e2m1_e2m1_matrix_mad_k64` type-checks, then the backend rejects it by name:
-  `FP4 Dpas instruction is not supported on this device!` So MXFP4 buys nothing on this card today. An FP4 path
+  `FP4 Dpas instruction is not supported on this device!` So MXFP4 buys nothing on this card. An FP4 path
   would have to decode `e2m1` in the ALU and issue the int4 or bf16 form anyway, which makes it int4 with extra
   work.
 - **Every `scaled_matrix_mad` form crashes the compiler**: the bf16, fp16, hf8, bf8 and e2m1 variants alike. That
@@ -173,11 +173,11 @@ read hits DRAM.
 
 The subgroup sizes are 16 and 32. A subgroup is the set of lanes that execute one instruction together, the
 counterpart of a CUDA warp. Matrix tile shapes and the GDN kernel's lane assignment must be built around these
-sizes, not the 32 assumed by code derived from CUDA. For reference, an existing SIMD16 GEMV works this way, and
+sizes, not the 32 assumed by code ported from CUDA. For reference, an existing SIMD16 GEMV works this way, and
 `vllm-xpu-kernels`' GDN decode kernel is SIMD32 with 256-thread groups.
 
 There are 256 EUs over 32 subslices. The persistent-kernel grid of the grouped GEMM in `vllm-xpu-kernels` is
-`sm_count * 8`; the equivalent constant here has to be derived from `gpu_subslice_count`, not copied.
+`sm_count * 8`; the equivalent constant here has to come from `gpu_subslice_count`, not copied.
 
 The subgroup, not the work-group, is the unit of occupancy. A bit-identical rewrite that gave a kernel 4x the
 work-groups at an unchanged subgroup count bought exactly nothing; splitting the same work across 16x the
@@ -238,4 +238,4 @@ kernel target depends on that stamp, so a new compiler recompiles every kernel.
 
 The rates in this document were measured on earlier driver stacks. The hardware rates (DPAS, bandwidth) are
 properties of the silicon and are not expected to move. Kernel timings can move with the compiler; the current speed
-numbers are in the [README](../README.md#speed).
+numbers are in the [README](../README.md#performance).

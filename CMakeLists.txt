@@ -9,7 +9,7 @@ if(NOT CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX})
   endif()
   set(CMAKE_CXX_COMPILER ${B70_GXX})
 endif()
-project(b70_inference_server VERSION 1.2.1 LANGUAGES CXX)
+project(b70_inference_server VERSION 1.2.2 LANGUAGES CXX)
 if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_VERSION VERSION_LESS 16)
   message(FATAL_ERROR "${CMAKE_CXX_COMPILER} is ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}: this build "
                       "needs GCC 16 (C++26 with -freflection), e.g. ${B70_GXX}")
@@ -36,7 +36,7 @@ add_compile_options(-Wall -Wextra -Werror)
 # compared bitwise).
 add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-march=broadwell> $<$<COMPILE_LANGUAGE:C,CXX>:-ffp-contract=off>)
 # Static reflection (C++26 P2996 + P3394 annotations) in every C++ target: runtime/gpu_state.h's annotated state
-# structs (spec 39) sit in headers most targets include.
+# structs sit in headers most targets include.
 add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-freflection>)
 # C++26 contracts (pre / post / contract_assert) state the engine's bounds in its interfaces. Enforced in every build
 # type, Release included (contracts do not follow NDEBUG): a violation is a bug in the caller, never a request's input,
@@ -52,6 +52,9 @@ include(cmake/tokenizer.cmake)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(ZE REQUIRED IMPORTED_TARGET level-zero)
 include(cmake/ocloc.cmake)
+# The models' kernel tables (cmake/kernel_table.cmake): generated headers every target may include.
+include(cmake/kernel_table.cmake)
+include_directories(${B70_GENERATED_DIR})
 
 # kernels::compiled_kernel_dir() (src/kernels/kernels.h) names the compiled device binaries' directory as compiled
 # in; src/kernels/kernel_dir.cc resolves what the binaries actually read (the compiled-in path, else the one beside
@@ -66,12 +69,12 @@ function(b70_target_kernel_dir TARGET)
   target_link_libraries(${TARGET} PRIVATE b70_kernel_dir)
 endfunction()
 
-# spec §10 asks for `make golden`. The oracle cannot run from this build tree:
+# `make golden` regenerates the golden sets. The oracle cannot run from this build tree:
 # it needs the reference container, ~61 GiB of RAM and ~17 minutes on a large-memory
 # Linux host. A target that shelled out to docker from CMake would be a lie on
 # every machine that cannot satisfy that. So this one PRINTS the exact invocation and points at the committed scripts
 # that do the work (tools/oracle/{golden,check}.sh) - which is the honest way
-# to satisfy §10's "`make golden` regenerates": one command that tells you the
+# to satisfy "`make golden` regenerates": one command that tells you the
 # one command, with the recipe under version control rather than in a shell
 # history. Run `cmake --build build --target golden` (or `make golden`).
 add_custom_target(golden

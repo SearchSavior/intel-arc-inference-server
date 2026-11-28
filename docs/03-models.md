@@ -10,7 +10,7 @@ A general engine cannot hardcode the things this one hardcodes. Specialising to 
 
 Qwen3.8-27B, used for agentic coding, comes first; Qwen3.8-Flash-Next is next in line. Ornith 1.5, Kolibri-1 and
 Qwen3.8-Flash-Next (`qwen4_exp`) each have their own engine, specialised the same way. Muse-Glimmer and Agnes 3.0
-Flash were dropped and are no longer supported.
+Flash were dropped and are not supported.
 
 | model | in short |
 |---|---|
@@ -180,7 +180,7 @@ the keys and values of every earlier token); plus `position`
 ### Byte accounting
 
 `W`, the bytes read per decode token, is the number the performance model divides by, so it is measured from the
-files rather than estimated. The index manifest lists 2399 tensors across 6 files, with no duplicated names, 20.03
+files rather than assumed. The index manifest lists 2399 tensors across 6 files, with no duplicated names, 20.03
 GB on disk:
 
 | Group | Tensors | GB |

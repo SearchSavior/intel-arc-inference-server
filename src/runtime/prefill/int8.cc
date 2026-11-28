@@ -55,7 +55,7 @@ void check_walk(const loader::DeviceWeight& w, uint32_t M, uint32_t max_k, uint3
 // All on cx's in-order list; no host wait except the instrument's.
 template <class COut>
 void walk(Context& cx, KernelCache& kc, Int8State& q, const loader::DeviceWeight& w,
-          const uint16_t* x, uint32_t M, bool silu, COut c_at, uint32_t ldc) {
+          const uint16_t* x, uint32_t M, bool silu, COut c_at, uint32_t ldc, bool resid = false) {
   const model::GemvShape& sh = w.shape;
   const std::pair<l0::Mem, l0::Mem>& sc = q.scales(cx, kc, w);   // cached after the first call
   const uint32_t Mp = pad256(M);
@@ -65,7 +65,7 @@ void walk(Context& cx, KernelCache& kc, Int8State& q, const loader::DeviceWeight
   const l0::Mem& bits = q.sign_bits(Kq);
   l0::Kernel& quant = kc(kernels::pf_quant_had_variant(sh.K), "pf_quant_had");
   l0::Kernel& requant = kc(kernels::pf_requant_rot_variant(sh.layout, sh.K != int8_padded_k(sh.K)), "pf_requant_rot");
-  l0::Kernel& gemm = kc(kernels::pf_gemm_i8_variant(silu), "pf_gemm_i8");
+  l0::Kernel& gemm = kc(kernels::pf_gemm_i8_variant(silu, resid), "pf_gemm_i8");
   const void* scales = sh.layout == 0 ? w.scales->ptr() : nullptr;
   const float* ws = sc.first.as<float>();
   l0::Mem& w8 = q.w8_slab();
@@ -84,7 +84,7 @@ void walk(Context& cx, KernelCache& kc, Int8State& q, const loader::DeviceWeight
     profile_wait(cx, Phase::kI8Requant);
     cx.launch(gemm, Mp / 256, wn / kernels::kPfGemmI8WgN, 1,
               {PtrArg(q.xq().ptr()), PtrArg(q.xs().ptr()), PtrArg(w8.ptr()), PtrArg(ws + n0),
-               PtrArg(c_at(n0)), arg_val(Mp), arg_val(Kq), arg_val(wn), arg_val(ldxq),
+               PtrArg(c_at(n0)), arg_val(resid ? M : Mp), arg_val(Kq), arg_val(wn), arg_val(ldxq),
                arg_val(wn), arg_val(ldc)});
     profile_wait(cx, Phase::kI8Gemm);
   }
@@ -96,7 +96,7 @@ Int8State::Int8State(l0::Context& ctx, uint32_t max_k, uint32_t chunk_cap)
       max_k_(max_k),
       chunk_cap_(chunk_cap),
       imm_(l0::CmdList::immediate(ctx)),
-      // runtime/buffer_sizes.h (spec 6 §10, plan 5d): int8 [chunk_cap][max_k], fp32
+      // runtime/buffer_sizes.h: int8 [chunk_cap][max_k], fp32
       // [chunk_cap], u32 [max_k / 4][kNs] - the sizes the memory planner adds up.
       xq_(ctx, l0::MemKind::Device, int8_scratch_sizes(max_k, chunk_cap).xq),
       xs_(ctx, l0::MemKind::Device, int8_scratch_sizes(max_k, chunk_cap).xs),
@@ -146,7 +146,7 @@ const std::pair<l0::Mem, l0::Mem>& Int8State::compute_scales(Context& cx, Kernel
             {PtrArg(qw), PtrArg(scales), PtrArg(bits.ptr()), PtrArg(colmax.ptr()),
              arg_val(0u), arg_val(sh.N), arg_val(sh.K)});
   // Profiled, its own bucket: a bare wait left these launches to the walk's first phase wait
-  // (73.9 of the 114.3 ms "norm" row at 4k l0-int8, phase 2 Task 1's trace). Unprofiled, cx.wait().
+  // (73.9 of the 114.3 ms "norm" row at 4k l0-int8, trace). Unprofiled, cx.wait().
   timed_wait(cx, Phase::kSetup);
   std::vector<uint32_t> mx(sh.N);
   imm_.copy(mx.data(), colmax.ptr(), mx.size() * 4);
@@ -181,9 +181,14 @@ size_t linear_i8_launches(const model::GemvShape& sh, uint32_t max_k) {
 }
 
 void linear_i8(Context& cx, KernelCache& kc, PrefillScratch& s, Int8State& q,
-               const loader::DeviceWeight& w, const uint16_t* x, uint32_t M, float* out) {
+               const loader::DeviceWeight& w, const uint16_t* x, uint32_t M, float* out, uint16_t* resid) {
   check_walk(w, M, q.max_k(), std::min(q.chunk_cap(), s.chunk_cap()));
   const model::GemvShape& sh = w.shape;
+  if (resid) {   // the sums folded into the bf16 residual in the store, `partials` untouched
+    require(!out, "the residual fold replaces partials, not a tensor-parallel output");
+    walk(cx, kc, q, w, x, M, /*silu=*/false, [resid](uint32_t n0) { return resid + n0; }, sh.N, /*resid=*/true);
+    return;
+  }
   require(out != nullptr || s.partials.size() >= size_t(pad256(M)) * sh.N * 4,
           "`partials` is smaller than the [pad256(M)][N] fp32 this linear writes");
   if (!out) out = s.partials.as<float>();

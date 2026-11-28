@@ -12,7 +12,7 @@ dequant.py's rule, the engine's arithmetic). Per position: the fp32 logits (head
 KL(P_bf16 || P_quant) in nats, whether the argmaxes agree, and both models' NLL of the next token.
 
 Reported per set and per language - DE = de_wiki + de_chat (token-weighted), EN = en_chat, code -
-as mean KL, top-1 agreement and perplexity, with spec 20 §3.1's bars: KL DE < 0.060 (target, the
+as mean KL, top-1 agreement and perplexity, with bars: KL DE < 0.060 (target, the
 official FP8), < 0.069 (minimum, the community GPTQ), KL EN <= 0.013. The bf16 pass is cached as
 final hidden states (eval/bf16_<set>.pt), so arms can be added later. Writes eval/eval.json and
 prints the table.

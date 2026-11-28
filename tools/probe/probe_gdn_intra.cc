@@ -1,4 +1,4 @@
-// probe_gdn_intra - phase 2 Task 1: the
+// probe_gdn_intra - the
 // GDN intra-chunk stages on REAL inputs, today's four kernels (control: pf_gdn_A, pf_gdn_solve,
 // pf_gdn_wu, pf_gdn_A2_hilo) against the one-launch DPAS arm D-a (pf_gdn_intra.cl).
 //
@@ -194,7 +194,7 @@ Err err(size_t n, const std::vector<double>& ref, F get) {
   return e;
 }
 
-// --synth K,V,C (PERF-19, Qwen3.8-Flash-Next without its weights): inputs made on the host in the dump's layouts, what
+// --synth K,V,C (Qwen3.8-Flash-Next without its weights): inputs made on the host in the dump's layouts, what
 // pf_gdn_front and pf_gdn_gate write from gdn_chunk_test's fixture - q / k l2-normed per head and v as bf16 words; g the
 // ascending fp32 sum over each 64-row sub-chunk of negA * softplus(a + dt_bias), beta = sigmoid(b) (a, b bf16 words,
 // negA in [-4, -1]). An even call: dt_bias -4 (long memory, the fixture's); an odd call: dt_bias 0 (fast decay).

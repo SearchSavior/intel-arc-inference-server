@@ -1,4 +1,4 @@
-// probe_verify_attn - spec 28c (plan 28c Task 3): the verify step's attention, today's v2 pair against
+// probe_verify_attn - the verify step's attention, today's v2 pair against
 // attn_verify_dpas lever arms, on real q / KV at M rows: numerics (N1, N2a, N2b, repeatability) and
 // interleaved paired timing.
 //
@@ -32,7 +32,7 @@
 // same in every trial.
 // --time: --rounds rounds of --reps launch pairs per arm, the arms interleaved in an order rotated per round after
 // a warm-up round, per-kernel L0 timestamps; median (range) per arm and the median paired ratio v2 / arm with its
-// range; the verdict line of plan 28c Task 4 (dpas when the paired median >= 1.03 and its low end > 1.00).
+// range; the verdict line of (dpas when the paired median >= 1.03 and its low end > 1.00).
 //
 // PROBE-ONLY: no production file is edited.
 #include <algorithm>

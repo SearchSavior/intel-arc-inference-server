@@ -1,4 +1,4 @@
-// Plan 13b Task 4 (Review Focus 1, 3, 6; B2 / B4 on the host): the server's scheduler path over HTTP -
+// 3, 6; B2 / B4 on the host: the server's scheduler path over HTTP -
 // server::Server with a cli::ReplicaEngine over two mock cards (tests/server/mock.h StateMockEngine, whose ids
 // depend on its state AND its KV cache) - against today's serial server on one such card. Every response under
 // the replica server must be the serial server's for the same request (content, ids, finish reason), alone and
@@ -276,7 +276,7 @@ void test_concurrent() {
   std::printf("concurrent: two clients at once, each reply the serial server's (streamed too)\n");
 }
 
-// Review Focus 6: a client that hangs up mid-stream frees its card; a full queue is a 503.
+// a client that hangs up mid-stream frees its card; a full queue is a 503.
 void test_disconnect_and_busy() {
   {
     Fixture rep(true, 0, false);
@@ -403,7 +403,7 @@ void test_request_log() {
 
 }  // namespace
 
-// Review (plan 13b): a request whose text rules throw - mid-generation (on_token) or at its end (on_done) - fails
+// Review: a request whose text rules throw - mid-generation (on_token) or at its end (on_done) - fails
 // with a 500 instead of hanging its client; the other card's request and the next requests are served.
 void test_text_rules_throw() {
   Fixture rep(true, size_t(1) << 20, false);

@@ -1,12 +1,12 @@
 // The prefill path's runtime-`M` embedding gather and between-linear kernels
-// (src/kernels/prefill/pf_embed.cl, pf_prep.cl) -- plan 6b Task 3.
+// (src/kernels/prefill/pf_embed.cl, pf_prep.cl) -.
 //
 // Three bars, and they are deliberately different bars:
 //
 //   1. **M = 1, bit-identical to the decode binary.** These kernels are decode's
 //      with `M` moved from a `-D` to an argument, so at one row they must
 //      produce the same bits, not merely close ones. `memcmp`, no tolerance.
-//      `pf_silu_mul` folds ONE slice (ruling R1) where `prep_silu_mul_M1` folds
+//      `pf_silu_mul` folds ONE slice where `prep_silu_mul_M1` folds
 //      eight, so the decode side is driven with an eight-slice rectangle whose
 //      slices 1..7 are `+0.0f`: `Sigma_s` then reduces to slice 0 exactly.
 //      That is exact only while nothing in slice 0 is `-0.0f`

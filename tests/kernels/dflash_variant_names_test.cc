@@ -1,9 +1,9 @@
-// Spec 19b: every binary the DFlash lists bind (kernels::dflash::draft_variants, every drafter form x head form x
-// both drafter versions) is built, and the Spec 19b CMake block builds nothing they do not bind. Also:
-// kernels::dflash::kQwen38 - the shapes the names spell - is z-lab/Qwen3.8-27B-DFlash2's config beside Qwen3.8.
-// Host only (names, no device).
+// Every binary the DFlash lists bind (kernels::dflash::draft_variants, every drafter form x head form x both drafter
+// versions) is compiled, and every row of the DFlash kernel table (kernels::dflash::kVariants) is bound by a drafter's
+// lists. Also: kernels::dflash::kQwen38 - the shapes the names spell - is z-lab/Qwen3.8-27B-DFlash2's config beside
+// Qwen3.8. Host only (names, no device).
 //
-//   dflash_variant_names_test <config.json> kernel_<new>... -- kernel_<reused>...
+//   dflash_variant_names_test <config.json>
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -26,10 +26,10 @@ int main(int argc, char** argv) {
   CHECK_EQ(defaults.dflash_attn_heads, 1u);
   CHECK_EQ(defaults.dflash_attn_rows, 4u);
   CHECK(defaults.dflash_attn_dpas);
-  CHECK_EQ(defaults.dflash_attn_ks, 4u);
+  CHECK_EQ(defaults.dflash_attn_ks, 2u);
   const auto default_names = kd::draft_variants(true, 1u, true, kernels::LinearKind::SmallM, kernels::LinearKind::SmallM);
   CHECK(std::find(default_names.begin(), default_names.end(), kd::attn_variant(kd::kQwen38, 1, 4)) != default_names.end());
-  CHECK(argc > 2);
+  CHECK(argc == 2);
   std::ifstream f(argv[1]);
   std::stringstream ss;
   ss << f.rdbuf();
@@ -41,17 +41,6 @@ int main(int argc, char** argv) {
   CHECK(d.sel_top_k == kd::kTopK && d.block == kd::kM && d.taps.size() == 5);
   CHECK(s.ring % kd::kAttnPb == 0 && kd::kTopK * kd::kQs == kd::kWg && s.rank % kd::kQs == 0);
 
-  std::set<std::string> fresh, reused;
-  bool after = false;
-  for (int i = 2; i < argc; ++i) {
-    const std::string a = argv[i];
-    if (a == "--") {
-      after = true;
-      continue;
-    }
-    CHECK(a.rfind("kernel_", 0) == 0);
-    (after ? reused : fresh).insert(a.substr(7));
-  }
   std::set<std::string> bound;
   for (const auto& shape : {std::array<unsigned, 3>{5120, 6144, 4}, {4096, 5120, 4}, {5120, 34816, 8},
                             {17408, 5120, 4}, {25600, 5120, 8}, {5120, 2048, 8}, {5120, 1280, 16}, {5120, 256, 16}}) {
@@ -59,7 +48,7 @@ int main(int argc, char** argv) {
     CHECK_EQ(kd::int4_slices(K, N), S);
     const auto* t = kernels::small_m_tuning(K, N, S, 1);
     CHECK(t && kernels::gemm_sm_out_s(*t) == S);
-    CHECK((kernels::gemm_sm_built_m(*t) == std::vector<unsigned>{8, 32}));   // plan 40a Task 4: the batched pass's 32
+    CHECK((kernels::gemm_sm_built_m(*t) == std::vector<unsigned>{8, 32}));   // the batched pass's 32
     CHECK_EQ(kd::linear_variant(2u, 8, K, N), kernels::gemm_sm_variant(8, *t));
   }
   for (const auto& [K, N, S] : {std::array<unsigned, 3>{2304, 6144, 4}, {4096, 2304, 4}, {2304, 13824, 4},
@@ -70,7 +59,7 @@ int main(int argc, char** argv) {
   for (bool v2 : {true, false})
     for (unsigned fmt : {0u, 1u, 2u})
       for (bool int8_head : {true, false})
-        for (kernels::LinearKind k : {kernels::LinearKind::SmallM, kernels::LinearKind::Gemv})   // spec 28d + the override
+        for (kernels::LinearKind k : {kernels::LinearKind::SmallM, kernels::LinearKind::Gemv})   // the override
           for (const auto& [heads, rows] : {std::pair<unsigned, unsigned>{0, 0}, {1, 1}, {1, 2}, {1, 4}})
             for (const auto& v : kd::draft_variants(v2, fmt, int8_head, k, k, heads, rows))
               bound.insert(v);
@@ -79,7 +68,7 @@ int main(int argc, char** argv) {
   for (bool v2 : {false, true})
     for (unsigned fmt : {0u, 1u, 2u})
       for (auto k : {kernels::LinearKind::SmallM, kernels::LinearKind::Gemv})
-        for (auto [bits, c] : {std::pair<unsigned, unsigned>{4, 64}, {2, 80}}) {   // spec 19 v3d: 2 / 80 the default
+        for (auto [bits, c] : {std::pair<unsigned, unsigned>{4, 64}, {2, 80}}) {   // 2 / 80 the default
           const auto names = kd::draft_variants(v2, fmt, true, k, k, 0, 0, true, false, 1, bits, c);
           CHECK(std::find(names.begin(), names.end(), kd::candidate_topk_variant(c)) != names.end());
           CHECK(std::find(names.begin(), names.end(), kd::rerank_variant(c)) != names.end());
@@ -87,7 +76,7 @@ int main(int argc, char** argv) {
           bound.insert(names.begin(), names.end());
         }
   bound.insert(kd::proj_wide_variant());   // DFlashDrafter::project_wide
-  {   // spec 19 v3d Task 6: the DPAS part beside the H1 / B4 reduce
+  {   // the DPAS part beside the H1 / B4 reduce
     for (unsigned ks : {1u, 2u, 4u}) {
       const auto names = kd::draft_variants(true, 1u, true, kernels::LinearKind::SmallM, kernels::LinearKind::SmallM,
                                             1, 4, true, true, ks);
@@ -95,19 +84,44 @@ int main(int argc, char** argv) {
       bound.insert(names.begin(), names.end());
     }
   }
+  for (bool split : {false, true}) {
+    const auto names = kd::seqs_variants(kd::kM, split);
+    bound.insert(names.begin(), names.end());
+  }
+  const auto wide = kd::seqs_variants(kd::kSeqsRows, true);
+  bound.insert(wide.begin(), wide.end());
   int bad = 0;
   for (const std::string& v : bound)
-    if (!fresh.count(v) && !reused.count(v)) {
-      std::fprintf(stderr, "the DFlash lists bind %s, which no CMake block builds\n", v.c_str());
+    if (!std::ifstream(kernels::path(v)).good()) {
+      std::fprintf(stderr, "the DFlash lists bind %s, which is missing from the kernel directory\n", v.c_str());
       ++bad;
     }
-  for (const std::string& b : fresh)
-    if (!bound.count(b)) {
-      std::fprintf(stderr, "%s is built by the Spec 19b block but nothing binds it\n", b.c_str());
+  // The table's rows against every drafter's lists: Qwen3.8's above, its tp halves, Flash-Next's, Inkling's and DSpark's;
+  // the two part builds tools/probe/probe_df_attn_seqs.cc compares against are bound by name there.
+  std::set<std::string> all = bound;
+  for (unsigned fmt : {1u, 2u})
+    for (unsigned rank : {0u, 1u})
+      for (unsigned c : {64u, 80u})
+        for (const auto& v : kd::tp_draft_variants(fmt, rank, 2, c)) all.insert(v);
+  for (bool int8 : {false, true})
+    for (const auto& v : kd::flash_next_draft_variants(int8)) all.insert(v);
+  for (bool int4 : {false, true})
+    for (const auto& v : kd::inkling_dflash2_variants(int4)) all.insert(v);
+  for (unsigned rank : {0u, 1u}) {
+    all.insert(kd::inkling_tp_candidate_variant(rank));
+    all.insert(kd::inkling_tp_rerank_variant(rank));
+  }
+  for (bool int8 : {false, true})
+    for (const auto& v : kd::dspark_draft_variants(int8)) all.insert(v);
+  for (const char* probe : {"df_attn_M8_Q32KV8_D128_R2048_W2048_P128_dpas_k4", "df_attn_M8_Q32KV8_D128_R2048_W2048_P128_dpas_g256"})
+    all.insert(probe);
+  for (const auto& v : kd::kVariants)
+    if (!all.count(std::string(v.name))) {
+      std::fprintf(stderr, "%.*s is a row of the DFlash kernel table but no drafter's list binds it\n", int(v.name.size()),
+                   v.name.data());
       ++bad;
     }
-  if (bad) return 1;
-  std::printf("dflash_variant_names_test OK: %zu bound names (%zu built by the 19b block, %zu reused)\n", bound.size(),
-              fresh.size(), reused.size());
+  CHECK_EQ(bad, 0);
+  std::printf("dflash_variant_names_test OK: %zu bound names, %zu table rows\n", bound.size(), std::size(kd::kVariants));
   return 0;
 }

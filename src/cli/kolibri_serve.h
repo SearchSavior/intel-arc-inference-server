@@ -1,22 +1,21 @@
 #pragma once
-// Spec 20e: Kolibri-1 behind b70-serve - runtime::kolibri::KolibriEngine as a server::EngineIface, the
+// Kolibri-1 behind b70-serve - runtime::kolibri::KolibriEngine as a server::EngineIface, the
 // adapter of a family with its own engine. b70-serve instantiates it
 // over KolibriEngine (one card or two: the engine holds the placement); the template exists so the host
 // test (tests/runtime/kolibri_snapshot_test.cc) runs the same adapter over a device-free engine with
 // Kolibri's real ring and KV layouts. This header names no Level Zero type.
 //
 // What it forwards, and what Kolibri does not have:
-//   - prefill / step / reset / pos / max_len / ingest: KolibriEngine's (20d's chunked prefill on l0; greedy
+//   - prefill / step / reset / pos / max_len / ingest: KolibriEngine's (Kolibri's chunked prefill on l0; greedy
 //     = the device argmax; sampled = the logits row read back and filtered as every model's
 //     (server::filter_probs at the tokenizer's id count), the drawn id written by set_token on every device);
 //   - the ids the tokenizer does not define: the head has 128000 rows, tokenizer.json defines 127998 ids
-//     (0..127997; rows 127998 and 127999 have no token - measured on the release's tokenizer.json, 20e
-//     Task 1). Sampling masks them (vocab_used = the tokenizer's count); a greedy device argmax that lands
+//     (0..127997; rows 127998 and 127999 have no token - measured on the release's tokenizer.json). Sampling masks them (vocab_used = the tokenizer's count); a greedy device argmax that lands
 //     on one is replaced by the host argmax of the masked row, so the server never streams an id it cannot
-//     detokenise (plan 20e Review Focus 3). No kernel changes: the device argmax still ranks every row;
+//     detokenise. No kernel changes: the device argmax still ranks every row;
 //   - the FIRST id after a prefill is sampled too when the request samples (the logits row the prefill's
 //     head left), not left at the device argmax - Kolibri samples by default (T 1.0, top-p 0.97, top-k 128);
-//   - spec 7's prefix cache: the rings' last 512 positions as the state, the full layers' KV as the blocks
+//   - prefix cache: the rings' last 512 positions as the state, the full layers' KV as the blocks
 //     (runtime/kolibri/kolibri_sizes.h), the block hook on KolibriEngine::prefill (chunks end at block
 //     ends), ingest for --prefix-split-last; the store keyed by Kolibri's own root (kKolibriStoreKey), so no
 //     entry another model's engine made can ever hit;
@@ -27,7 +26,7 @@
 //     Gumbel-samples at the request's T with a seed drawn from the request's RNG, q_j = softmax(scores_j / T) over row j's
 //     16 candidates (server::dflash_q), then server::accept_sparse against the filtered p - lossless whatever q is. The
 //     commit is deferred to the next call that touches the engine (truncate_to may commit fewer). Without spec_k every path
-//     is 20e's (mtp_k() 0); there is no MTP head (--spec mtp refused) and no prompt lookup.
+//     is Kolibri's (mtp_k() 0); there is no MTP head (--spec mtp refused) and no prompt lookup.
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -44,7 +43,9 @@
 #include <utility>
 #include <vector>
 
+#include "cli/bench_prompt.h"
 #include "runtime/dflash/dflash_control.h"   // Kolibri DSpark: DFlashDraftOut (a plain struct)
+#include "server/adaptive_k.h"
 #include "server/deps.h"
 #include "server/spec_accept.h"
 
@@ -64,7 +65,7 @@ struct KolibriDraftHooks {
   bool on() const { return static_cast<bool>(draft); }
 };
 // An engine with KolibriEngine's speculative calls (verify / commit / ...): runtime::kolibri::KolibriEngine and the spec
-// tests' fakes; 20e's snapshot fakes have none, and the adapter steps them plainly.
+// tests' fakes; Kolibri's snapshot fakes have none, and the adapter steps them plainly.
 template <class E, class = void>
 struct HasVerify : std::false_type {};
 template <class E>
@@ -109,7 +110,10 @@ struct KolibriEngineAdapterT : server::EngineIface {
   uint32_t step(const server::Sampling& sampling) override {
     flush_commit();
     settle_first(sampling);
+    const uint32_t n = eng.pos();
+    const auto t = std::chrono::steady_clock::now();
     const uint32_t id = eng.generate(1)[0];
+    time_verify(n, 1, t);   // the plain step
     if (!sampling.greedy) sample_into_pending(sampling, false, {&id, 1});   // id: not yet in `seen`
     else mask_pending();
     ++gen_tokens_;
@@ -118,7 +122,7 @@ struct KolibriEngineAdapterT : server::EngineIface {
 
   uint32_t max_len() override { return eng.max_len(); }
   uint32_t pos() override { return pending_ ? pending_pos_ + pending_j_ + 1 : eng.pos(); }
-  // PERF-91: with no deferred commit, the pending id step() and step_many return first - the first id settled here
+  // with no deferred commit, the pending id step() and step_many return first - the first id settled here
   // after a prefill / ingest (sampled or masked), as the call would settle it.
   std::optional<uint32_t> pending_id(const server::Sampling& sampling) override {
     if (pending_) return std::nullopt;
@@ -152,13 +156,70 @@ struct KolibriEngineAdapterT : server::EngineIface {
     const uint32_t m = p - pending_pos_ - 1;
     gen_tokens_ -= pending_j_ - m;
     pending_ = false;
-    if constexpr (kSpec) eng.commit(m, m < pending_j_ ? pending_drafts_[m] : pending_next_);
+    if constexpr (kSpec) {
+      const auto t = std::chrono::steady_clock::now();
+      eng.commit(m, m < pending_j_ ? pending_drafts_[m] : pending_next_);
+      time_verify(pending_pos_, pending_rows_, t, pending_ms_);
+    }
   }
 
   void flush_commit() {
     if (!pending_) return;
     pending_ = false;
-    if constexpr (kSpec) eng.commit(pending_j_, pending_next_);
+    if constexpr (kSpec) {
+      const auto t = std::chrono::steady_clock::now();
+      eng.commit(pending_j_, pending_next_);
+      time_verify(pending_pos_, pending_rows_, t, pending_ms_);
+    }
+  }
+
+  // --- the round costs measured as the server serves (server::LiveCost), as EngineAdapter's -------------
+  void set_live_costs(server::LiveCost* live) { live_ = live; }
+
+  std::pair<std::array<double, server::LiveCost::kRows>, double> measure_costs(server::LiveCost& live) {
+    constexpr uint32_t kDepth = server::LiveCost::kFirstDepth, kTimed = 8;
+    std::vector<uint32_t> ids(kDepth);
+    for (uint32_t i = 0; i < kDepth; ++i) ids[i] = cli::kBenchPrompt[i % cli::kBenchPromptLen];
+    reset();
+    eng.prefill(ids);
+    std::array<double, server::LiveCost::kRows> ms{};
+    double draft_ms = 0;
+    const auto since = [](auto t) {
+      return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+    };
+    const uint32_t kMeas = std::min<uint32_t>(server::LiveCost::kRows, eng.max_verify_k() + 1);
+    for (uint32_t rows = 1; rows <= kMeas; ++rows) {
+      const uint32_t k = rows - 1;
+      std::vector<uint32_t> d(k);
+      for (uint32_t i = 0; i < k; ++i) d[i] = cli::kBenchPrompt[i % cli::kBenchPromptLen];
+      for (uint32_t i = 0; i <= kTimed; ++i) {
+        const auto t = std::chrono::steady_clock::now();
+        if (k == 0) eng.verify(nullptr, 0);
+        else eng.verify(d.data(), k);
+        eng.commit(0, cli::kBenchPrompt[i % cli::kBenchPromptLen]);   // one id: the round's commit
+        if (i) ms[rows - 1] += since(t) / kTimed;
+      }
+    }
+    for (uint32_t rows = kMeas + 1; rows <= server::LiveCost::kRows; ++rows)
+      ms[rows - 1] = ms[kMeas - 1] + (ms[kMeas - 1] - ms[kMeas - 2]) * (rows - kMeas);
+    for (uint32_t i = 0; k_ > 0 && i <= kTimed; ++i) {
+      const auto t = std::chrono::steady_clock::now();
+      (void)df_.draft(std::min(k_, kMaxK), 0.0f, 0);
+      if (i) draft_ms += since(t) / kTimed;
+    }
+    reset();
+    if (k_ > 0) live.seed(kDepth, ms, draft_ms);
+    return {ms, draft_ms};
+  }
+
+  void time_verify(uint32_t pos, uint32_t rows, std::chrono::steady_clock::time_point t, double more_ms = 0) {
+    if (live_)
+      live_->verify(pos, rows,
+                    more_ms + std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count());
+  }
+  void time_draft(uint32_t pos, uint32_t k, std::chrono::steady_clock::time_point t) {
+    if (live_)
+      live_->draft(pos, k, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count());
   }
 
   uint64_t drafter_key() override {
@@ -169,7 +230,7 @@ struct KolibriEngineAdapterT : server::EngineIface {
   uint64_t spec_accepted() const { return accepted_; }
   uint64_t spec_drafted() const { return drafted_; }
 
-  // --- spec 7 (plan 20e Review Focus 4) -------------------------------------------------------------
+  // --- snapshots ----------------------------------------------------------
   uint32_t block() override { return Engine::kBlock; }
   size_t state_bytes() override { return eng.state_bytes(); }
   size_t kv_bytes(uint32_t n) override { return eng.kv_bytes(n); }
@@ -185,7 +246,7 @@ struct KolibriEngineAdapterT : server::EngineIface {
     eng.load_state(host, p);
     fresh_ = false;
   }
-  // PERF-92 (EngineAdapter's): the prompt pass's last logits row (fp32, vocab) then the pending id as the head left it
+  // EngineAdapter's: the prompt pass's last logits row (fp32, vocab) then the pending id as the head left it
   // (the device argmax, not yet masked or sampled) - read in the prompt-end hook. load_head puts the id back on every
   // device and the row into host_logits_, so the first id is settled from it as after that prefill. DSpark drafts from
   // the pending id and its ring, which the state carries.
@@ -232,7 +293,7 @@ struct KolibriEngineAdapterT : server::EngineIface {
 
   // The first id after a prefill / ingest: the head's row of the last prompt position is still in the logits buffer -
   // sample it rather than keep the device argmax (greedy: masked). Once a request, by whichever call reads it first.
-  // PERF-92: after load_head that row is in host_logits_ already (`head_host_`).
+  // after load_head that row is in host_logits_ already (`head_host_`).
   void settle_first(const server::Sampling& sampling) {
     if (!fresh_) return;
     const bool host = std::exchange(head_host_, false);
@@ -300,7 +361,9 @@ struct KolibriEngineAdapterT : server::EngineIface {
       T = server::dflash_temperature(sampling);
       seed = rng_();
     }
+    const auto td = std::chrono::steady_clock::now();
     const runtime::dflash::DFlashDraftOut& o = df_.draft(k, T, seed);
+    time_draft(n, k, td);
     std::vector<uint32_t> drafts(k);
     for (uint32_t j = 0; j < k; ++j) drafts[j] = o.ids[j];
     for (uint32_t j = 0; j < k; ++j)
@@ -311,7 +374,11 @@ struct KolibriEngineAdapterT : server::EngineIface {
     ++iters_at_k_[k];
     if (k == 0) return {step(sampling)};
     drafts.resize(k);
+    const auto tv = std::chrono::steady_clock::now();
     eng.verify(drafts.data(), k);
+    pending_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv).count();
+    pending_rows_ = k + 1;
+    pending_pos_ = n;
     server::AcceptResult a{};
     if (sampling.greedy) {
       a = server::accept_greedy(eng.verify_ids(), drafts.data(), k);
@@ -350,7 +417,7 @@ struct KolibriEngineAdapterT : server::EngineIface {
   std::mt19937_64 rng_;
   bool rng_seeded_ = false;
   bool fresh_ = false;   // a prefill / ingest left the pending id; no step since
-  bool head_host_ = false;   // PERF-92: host_logits_ holds that pending id's row (load_head)
+  bool head_host_ = false;   // host_logits_ holds that pending id's row (load_head)
   uint32_t gen_tokens_ = 0;
   uint64_t masked_ = 0;
   std::chrono::steady_clock::time_point gen_start_{};
@@ -363,6 +430,10 @@ struct KolibriEngineAdapterT : server::EngineIface {
   std::vector<uint32_t> pending_drafts_;
   uint64_t iters_ = 0, drafted_ = 0, accepted_ = 0;
   uint64_t iters_at_k_[kMaxK + 1] = {};
+  // The round costs this adapter times into `live_` (server::LiveCost) as the server serves (EngineAdapter's).
+  server::LiveCost* live_ = nullptr;
+  uint32_t pending_rows_ = 0;
+  double pending_ms_ = 0;
 };
 
 }  // namespace cli::kolibri

@@ -3,8 +3,8 @@
 
 #include "kernels/shape_suffix.h"
 
-// Spec 13a (plan 13a Task 2) / 13c: the row builds' device binaries by name - the host half of src/kernels/
-// CMakeLists.txt's "rows of different sequences" block (built by default since plan 13c), in its own header so
+// The row builds' device binaries by name - the host half of src/kernels/
+// CMakeLists.txt's "rows of different sequences" block (built by default), in its own header so
 // kernels.h is not edited (dflash_kernels.h's arrangement). Define-free, so the host test (tests/runtime/batch_rows_test.cc) includes it without a kernel dir.
 //
 // A `_ROWS` binary is its production twin with -DBATCH_ROWS: the per-sequence quantities - the position, the KV base,
@@ -23,7 +23,7 @@ inline constexpr unsigned kKvBase = 1;   // BROW_KVB
 inline constexpr unsigned kSrc = 2;      // BROW_SRC
 inline constexpr unsigned kDst = 3;      // BROW_DST
 inline constexpr unsigned kSlot = 4;     // BROW_SLOT
-inline constexpr unsigned kPend = 5;     // BROW_PEND (plan 40a): the run's sequence's pending count | parity << 8
+inline constexpr unsigned kPend = 5;     // BROW_PEND: the run's sequence's pending count | parity << 8
 }  // namespace batch_row
 
 // gdn_step's row build: SPEC_SLOT_STRIDE (one whole-model GDN state) and RING_SLOT_STRIDE (one whole-model conv
@@ -33,28 +33,28 @@ inline std::string gdn_step_rows_variant(unsigned M, unsigned gdn_layers, unsign
   return "gdn_step_rows_M" + std::to_string(M) + (gdn_layers == 48 ? std::string() : "_G" + std::to_string(gdn_layers)) +
          gdn_suffix(gdn_k, gdn_v);
 }
-// Plan 40a Task 2: the DEFERRED row build (BROW_PEND, PEND_SEQ - the shapes kernels::gdn_defer_built names; PERF-120:
+// the DEFERRED row build (BROW_PEND, PEND_SEQ - the shapes kernels::gdn_defer_built names;
 // Ornith's `_G30_GK16V32` too).
 inline std::string gdn_step_rows_defer_variant(unsigned M, unsigned gdn_layers = 48, unsigned gdn_k = kRefGdnKHeads,
                                                unsigned gdn_v = kRefGdnVHeads) {
   return "gdn_step_rows_defer_M" + std::to_string(M) +
          (gdn_layers == 48 ? std::string() : "_G" + std::to_string(gdn_layers)) + gdn_suffix(gdn_k, gdn_v);
 }
-// Plan 40a Task 3: the 16- and 32-row lists' delta-net step - the M 8 deferred build over chunks of whole runs
+// the 16- and 32-row lists' delta-net step - the M 8 deferred build over chunks of whole runs
 // (gdn_step.cl, WIDE_ROWS 32), a chunk a sequence a launch at most (grid dimension 2).
 inline std::string gdn_step_rows_wide_variant(unsigned gdn_layers = 48, unsigned gdn_k = kRefGdnKHeads,
                                               unsigned gdn_v = kRefGdnVHeads) {
   return "gdn_step_rows_defer_M8_W32" + (gdn_layers == 48 ? std::string() : "_G" + std::to_string(gdn_layers)) +
          gdn_suffix(gdn_k, gdn_v);
 }
-// Plan 40a Task 3: the 16- and 32-row lists' attention - attn_verify_dpas.cl's M 8 line (BATCH_ROWS: a run a
+// the 16- and 32-row lists' attention - attn_verify_dpas.cl's M 8 line (BATCH_ROWS: a run a
 // work-group's grid dimension 2) writing the partials of attn_v2_rows_variant(8, ...)'s groups for its reduce. Paged
 // only (kv_paged's _PG suffix after it).
 inline std::string attn_verify_dpas_rows_variant(unsigned T, bool kv8, unsigned q = kRefFaQHeads,
                                                  unsigned kv = kRefFaKvHeads) {
   return "attn_verify_dpas_M8_T" + std::to_string(T) + fa_suffix(q, kv) + (kv8 ? "_KV8" : "") + "_ROWS";
 }
-// PERF-120: the 16- and 32-row lists' MoE block reading each routed expert once for its rows (moe.cl, MOE_UNION):
+// the 16- and 32-row lists' MoE block reading each routed expert once for its rows (moe.cl, MOE_UNION):
 // moe_variant's name with `_U` - moe_route, moe_union_plan, moe_gate_up_union and moe_down_union over (the plan's
 // most items x their n-tile groups), moe_finish over (hidden / 16, M). The down's n-tiles a work-group (moe.cl's NTW),
 // the pairs an item (UR), the plan's items at most (MAX_ITEMS) and its words (moe.cl's plan layout).

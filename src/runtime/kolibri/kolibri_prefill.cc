@@ -9,6 +9,7 @@
 #include "kernels/kolibri_kernels.h"
 #include "kernels/prefill/pf_kernels.h"
 #include "runtime/control.h"
+#include "runtime/kolibri/kolibri_walk.h"
 #include "runtime/prefill/gemm.h"
 #include "runtime/prefill/gemm_l0.h"
 #include "runtime/prefill/profile.h"
@@ -40,15 +41,15 @@ static_assert(model::Kolibri1Desc::kRing >= kPfC + 513 - 1,
 void require(bool ok, const std::string& what) {
   if (!ok) throw std::runtime_error("runtime::kolibri::prefill_chunk: " + what);
 }
-uint8_t* at(const l0::Mem& m, size_t off) { return static_cast<uint8_t*>(m.ptr()) + off; }
-const float* fat(const l0::Mem& m, size_t floats) { return static_cast<const float*>(m.ptr()) + floats; }
+using walk::at;
+using walk::fat;
 
 class Walk {
  public:
   Walk(prefill::Context& cx, prefill::KernelCache& kc, KolibriPrefillScratch& s, const loader::KolDevicePart& part,
-       const model::Kolibri1Desc& d, KolibriBuffers& b, uint32_t pos, uint32_t C, bool eager, l0::Mem* tap, TapAt tap_at,
+       const model::Kolibri1Desc& d, KolibriBuffers& b, uint32_t pos, uint32_t C, l0::Mem* tap, TapAt tap_at,
        const PrefillTaps* dtaps)
-      : cx_(cx), kc_(kc), s_(s), part_(part), d_(d), b_(b), pos_(pos), C_(C), eager_(eager), tap_(tap), tap_at_(tap_at),
+      : cx_(cx), kc_(kc), s_(s), part_(part), d_(d), b_(b), pos_(pos), C_(C), tap_(tap), tap_at_(tap_at),
         dtaps_(dtaps) {}
 
   void run() {
@@ -71,11 +72,7 @@ class Walk {
   void check() {
     require(C_ > 0 && C_ <= kPfC, "C = " + std::to_string(C_) + " is outside (0, kPfC]");
     require(size_t(pos_) + C_ <= b_.max_len, "pos + C exceeds max_len");
-    require(d_.hidden == kk::kHidden && d_.q_heads == kk::kQHeads && d_.kv_heads == kk::kKvHeads &&
-                d_.head_dim == kk::kHd && d_.experts == kk::kExperts && d_.top_k == kk::kTopK &&
-                d_.router_n() == kk::kRouterN && d_.moe_inter == kk::kInter && d_.shared_inter == kk::kInter &&
-                d_.window == kk::kWindow && model::Kolibri1Desc::kRing == kk::kRing,
-            "the descriptor is not Kolibri-1's shape (" + d_.name + "); the kernels bake it");
+    require(walk::kernels_shape(d_), "the descriptor is not Kolibri-1's shape (" + d_.name + "); the kernels bake it");
     require(&s_.desc == &d_ || s_.desc.layers == d_.layers, "the prefill scratch was sized for another descriptor");
     require(part_.device == b_.device && part_.first == b_.placement.first(b_.device) &&
                 part_.end == b_.placement.end(b_.device),
@@ -159,7 +156,7 @@ class Walk {
             PtrArg(kvv)});
     prefill::profile_wait(cx_, Phase::kAttnPrep);
     // kol_pf_flash_attn(q, kv_k, kv_v, out, pos, C) - grid (ceil(C / RPW), kv heads, GQA / HPW)
-    launch(kc_(kk::pf_flash_variant(sliding, eager_), "kol_pf_flash_attn"), (C_ + kk::kPfRpw - 1) / kk::kPfRpw,
+    launch(kc_(kk::pf_flash_variant(sliding), "kol_pf_flash_attn"), (C_ + kk::kPfRpw - 1) / kk::kPfRpw,
            d_.kv_heads, d_.gqa() / kk::kPfHpw,
            {PtrArg(s_.attn_q.ptr()), PtrArg(kvk), PtrArg(kvv), PtrArg(s_.attn_out.ptr()), arg_val(pos_), arg_val(C_)});
     prefill::profile_wait(cx_, Phase::kAttnFlash);
@@ -265,7 +262,6 @@ class Walk {
   const model::Kolibri1Desc& d_;
   KolibriBuffers& b_;
   const uint32_t pos_, C_;
-  const bool eager_;
   l0::Mem* tap_;
   const TapAt tap_at_;
   const PrefillTaps* dtaps_;   // Kolibri DSpark: null without a drafter
@@ -299,16 +295,15 @@ KolibriPrefillScratch::KolibriPrefillScratch(l0::Context& ctx, const model::Koli
 
 size_t KolibriPrefillScratch::bytes() const { return gs::buffer_bytes<l0::Mem, PrefillSizes>(*this); }
 
-bool prefill_attn_eager() { return kolibri_attn() == KolAttn::Eager; }   // one parser, kolibri_sizes.cc
 
 void prefill_chunk(prefill::Context& cx, prefill::KernelCache& kc, KolibriPrefillScratch& s,
                    const loader::KolDevicePart& part, const model::Kolibri1Desc& d, KolibriBuffers& b, uint32_t pos,
-                   uint32_t C, bool eager, l0::Mem* tap, TapAt tap_at, const PrefillTaps* taps) {
+                   uint32_t C, l0::Mem* tap, TapAt tap_at, const PrefillTaps* taps) {
   if (tap && tap->size() < size_t(part.end - part.first) * kPfC * d.hidden * 2)
     throw std::runtime_error("runtime::kolibri::prefill_chunk: the tap is smaller than [layers][kPfC][hidden] bf16");
   if (taps && (!taps->dst || !taps->layers || taps->layers->empty()))
     throw std::runtime_error("runtime::kolibri::prefill_chunk: the drafter's prefill taps without a staging / layers");
-  Walk(cx, kc, s, part, d, b, pos, C, eager, tap, tap_at, taps).run();
+  Walk(cx, kc, s, part, d, b, pos, C, tap, tap_at, taps).run();
 }
 
 void prefill_head(prefill::Context& cx, prefill::KernelCache& kc, KolibriPrefillScratch& s,

@@ -1,5 +1,5 @@
-// replay_determinism_test - spec §8.7, and the acceptance for every kernel in
-// plan 3: the captured decode list, replayed, is a pure function of the state
+// replay_determinism_test - the acceptance for every kernel in
+// the captured decode list, replayed, is a pure function of the state
 // it reads. A kernel that breaks this is rejected whatever else it does
 // (doc 04's capture-safety rule).
 //
@@ -25,12 +25,11 @@
 //      prove no step reads scratch it has not first written. Do NOT "clean this
 //      up" by zeroing scratch too: that would delete exactly the coverage this
 //      run adds.
-//   3. **Structure.** kernel_count == 774 (spec §9.1 as amended, plus spec
-//      1.5's lever L1), one module per distinct variant, every generated id <
+//   3. **Structure.** kernel_count == 774, one module per distinct variant, every generated id <
 //      kVocabUsed, and no NaN or Inf anywhere in the residual trace.
 //
 // It does NOT judge output quality - whether the continuation reads like
-// English is Task 8's golden gate, which compares against the oracle. What is
+// English is golden gate, which compares against the oracle. What is
 // asserted here is that whatever the engine computes, it computes it the same
 // way every time.
 //
@@ -60,8 +59,8 @@ using model::Qwen35;
 // The first 16 ids of tests/golden/prompts/prose.txt under the checkpoint's own
 // tokenizer - "The harbour at dawn was quiet enough to hear the ropes creak
 // against the bollards" (tools/oracle/tokenize.py, oracle-out/prose.ids,
-// 2026-08-25). Literal here on purpose: Task 8 is what commits the .ids files,
-// and this test must not wait on it. If the committed prose.ids ever disagrees
+// 2026-08-25). Literal here on purpose: the .ids files are committed later,
+// and this test must not wait on them. If the committed prose.ids ever disagrees
 // with this prefix, this list is the one to change.
 constexpr uint32_t kPrompt[] = {760, 72103, 506, 37119, 557, 11012, 3213, 310,
                                 6512, 279, 61789, 272, 1072, 2272, 279, 197616};
@@ -70,9 +69,9 @@ constexpr size_t kPromptLen = sizeof(kPrompt) / sizeof(kPrompt[0]);
 constexpr int kGen = 8;             // generated tokens per run
 constexpr uint32_t kCapM = 1;       // the captured list's M (only M = 1 compiles)
 // The residual tap: bf16 [64 layers][M][5120], one buffer per step.
-// Spec 14: the layer count is the loaded model's, set in main() before anything reads it.
+// the layer count is the loaded model's, set in main() before anything reads it.
 uint32_t kLayers = 0;
-uint32_t kHidden = 0;   // the loaded descriptor's (spec 15b), set beside kLayers
+uint32_t kHidden = 0;   // the loaded descriptor's, set beside kLayers
 size_t kTapElems = 0, kTapBytes = 0;
 
 // Everything that survives a token boundary (runtime::DecodeBuffers' first
@@ -118,7 +117,7 @@ bool bf16_finite(uint16_t w) { return (w & 0x7F80u) != 0x7F80u; }
 
 int main(int argc, char** argv) {
   const std::string arg = argc > 1 ? argv[1] : "urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ";
-  // argv[2] (spec 9): the lm_head form, bf16 (the checkpoint's; default) or int8.
+  // argv[2]: the lm_head form, bf16 (the checkpoint's; default) or int8.
   loader::LmHeadForm lm_head = loader::LmHeadForm::Checkpoint;
   if (argc > 2) CHECK(loader::parse_lm_head_form(argv[2], lm_head));
   std::printf("lm_head: %s\n", loader::lm_head_form_name(lm_head));
@@ -136,33 +135,33 @@ int main(int argc, char** argv) {
               cap.kernel_count, cap.modules.size(), b.max_len,
               b.persistent_bytes() / 1e9);
   // 48 GDN layers x 12 + 16 FA layers x 12 + 6 token-boundary kernels
-  // (embed_gather, the final norm's two launches, lm_head, argmax x2) - spec
-  // §9.1's 645 (x 10, x 10, 5) plus the 129 launches spec 1.5's lever L1 added
+  // (embed_gather, the final norm's two launches, lm_head, argmax x2) -
+  // 645 (x 10, x 10, 5) plus the 129 launches added
   // by splitting every `prep_res_norm` site into `prep_res_fold` +
   // `prep_norm_finish`. A layer holds two of those sites (the input/pre-mixer
   // norm and the MLP's post norm) so it gains 2, and the boundary holds one
   // (the final norm) so it gains 1: 129 sites = 2 x 64 + 1.
   // 576 + 192 + 6 = 774 = 645 + 129.
-  CHECK_EQ(cap.kernel_count, size_t(12) * kLayers + 6);   // 774 Qwen3.8 (spec 14)
+  CHECK_EQ(cap.kernel_count, size_t(12) * kLayers + 6);   // 774 Qwen3.8
   // One Module per distinct variant: embed_gather, 2 prep_res_fold (SP0/SP16),
   // 1 prep_norm_finish (it does not read `partials`, so the two prep modes
   // share it), silu_mul, gated_head, gdn_step, 3 attn, 5 int4 gemv, 2 bf16
-  // gemv, 2 argmax. That is 19 - the 18 of plan 3 with the 2 `prep_res_norm`
+  // gemv, 2 argmax. That is 19 - the earlier 18 with the 2 `prep_res_norm`
   // modules replaced by the pair's 3.
   //
   // **19 on BOTH checkpoints, and that is arithmetic rather than luck**
-  // (spec 1.6 §5.1). An int4 `lm_head` swaps one module for another -
+  // An int4 `lm_head` swaps one module for another -
   // `gemv_bf16_M1_K5120_N248320` out, `gemv_M1_K5120_N248320_S1_L1` in - so
   // the bf16 gemv count falls 2 -> 1 and the int4 gemv count rises 5 -> 6.
   // Nothing else in the walk depends on the checkpoint, so if this ever fires
   // on one checkpoint and not the other, the swap is not one-for-one any more
   // and the reason belongs in the message, not in a widened number.
-  // Spec 10 (plan 10b): decode attention v2 is ONE module (attn_decode_v2 and
+  // decode attention v2 is ONE module (attn_decode_v2 and
   // attn_reduce_v2 share attn_v2_M1_T32), so the v2 walk has 18; the kernel count is
   // unchanged (two launches per FA layer either way).
-  // Spec 9: the int8 head (`--lm-head int8`) is the same one-for-one swap, to
+  // the int8 head (`--lm-head int8`) is the same one-for-one swap, to
   // `gemv_i8w_M1_K5120_N248320`, so the count stays 19 (v1) / 18 (v2) on every head form.
-  // Spec 12b: the int8 KV cache (the _kv8 twin, B70_KV_CACHE=int8) is the same one-for-one
+  // the int8 KV cache (the _kv8 twin, B70_KV_CACHE=int8) is the same one-for-one
   // swap again - attn_prep_M1 and attn_v2_M1_T32 for their `_KV8` binaries - and decodes
   // through v2, so 18 holds and the v2 module carries the suffix. (v1, 19 modules, was removed
   // in the zero-config cleanup.)
@@ -186,11 +185,11 @@ int main(int argc, char** argv) {
   l0::CmdList imm = l0::CmdList::immediate(ctx);
   runtime::Control* c = b.control.as<runtime::Control>();
 
-  // --- the raw decode loop (spec §8.4/§8.5) ---------------------------------
-  // Task 7's Engine wraps exactly this; the test drives it itself so this task
+  // --- the raw decode loop ---------------------------------
+  // Engine wraps exactly this; the test drives it itself so this task
   // stands alone. Note where the engine-layer precondition lives: every
   // attention kernel's bound assumes `pos + n_active <= max_len`, and the
-  // *caller* of the list is what guarantees it (Task 5 ruling). Here the caller
+  // *caller* of the list is what guarantees it. Here the caller
   // is this loop, so the check is here.
   auto step = [&]() {
     CHECK(size_t(c->pos) + size_t(c->n_active) <= size_t(b.max_len));

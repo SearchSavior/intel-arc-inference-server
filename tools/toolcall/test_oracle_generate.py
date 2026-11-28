@@ -1,4 +1,4 @@
-"""oracle_generate.py's MoE greedy loop (Ornith, spec 15e) without a model.
+"""oracle_generate.py's MoE greedy loop (Ornith) without a model.
 
     python3 tools/toolcall/test_oracle_generate.py     (pytest also collects it, where installed)
 
@@ -131,7 +131,7 @@ def test_compare_ref():
 
 
 def test_args_kolibri():
-    """Spec 20e: --model kolibri / --device anywhere around the three paths; Kolibri takes the MoE loop."""
+    """--model kolibri / --device anywhere around the three paths; Kolibri takes the MoE loop."""
     a = parse_args(["--model", "kolibri", "--device", "cuda", "/snap", "set", "out", "--new-tokens", "256"])
     assert (a["model"], a["device"], a["snapshot"], a["set_dir"], a["out"], a["new_tokens"]) == \
         ("kolibri", "cuda", "/snap", "set", "out", 256)
@@ -162,7 +162,7 @@ def _fake_set(d, ids):
 
 
 def test_args_qwen4exp():
-    """Spec 21-QFN-v1e: --model qwen4exp; qwen4_exp (and a text-only export's qwen4_exp_text) take the MoE loop; the memory
+    """--model qwen4exp; qwen4_exp (and a text-only export's qwen4_exp_text) take the MoE loop; the memory
     plan reads its config (layer types, the 4 streams, 512 experts)."""
     import oracle_generate as og
     a = parse_args(["--model", "qwen4exp", "/snap", "set", "out", "--new-tokens", "192"])
@@ -182,7 +182,7 @@ def test_args_qwen4exp():
 
 
 def test_model_check_qwen4exp():
-    """Spec 21-QFN-v1e: `--model qwen4exp` refuses a snapshot of another model_type before anything loads."""
+    """`--model qwen4exp` refuses a snapshot of another model_type before anything loads."""
     import json
     import tempfile
     import oracle_generate as og
@@ -204,7 +204,7 @@ def test_model_check_qwen4exp():
 
 
 def test_qwen4exp_tiny_one_scenario():
-    """Spec 21-QFN-v1e: the tiny model (Q4EXP_TINY_SNAP: a snapshot directory with a tokenizer.json - the original's - beside
+    """the tiny model (Q4EXP_TINY_SNAP: a snapshot directory with a tokenizer.json - the original's - beside
     the tiny's weights; transformers 5.19.0 first on PYTHONPATH) runs one scenario to its .bf16.{ids,txt,gap}.
     Skipped (printed) without the environment: run it in agnes-ref-img with the qwen4exp site."""
     snap = os.environ.get("Q4EXP_TINY_SNAP")

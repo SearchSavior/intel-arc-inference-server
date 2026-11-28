@@ -1,4 +1,4 @@
-// prefill_turns_test - 3l (2): short turns deep in a session, judged by the f32 judge.
+// prefill_turns_test - short turns deep in a session, judged by the f32 judge.
 //
 //   prefill_turns_test <snapshot> <bf16|int8> [depths=16000,32000]
 //

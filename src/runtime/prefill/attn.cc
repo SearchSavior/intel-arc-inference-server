@@ -23,11 +23,11 @@ void require(bool ok, const std::string& what) {
 
 
 std::atomic<int> g_mode{int(AttnMode::Flash)};   // the flash attention unless a test sets Composed
-std::atomic<int> g_split{int(FlashSplit::Auto)};  // 3l (2): the rule unless a test sets Off / On
+std::atomic<int> g_split{int(FlashSplit::Auto)};  // the rule unless a test sets Off / On
 
 constexpr uint32_t kTile = 64;   // pf_flash_attn's KT: spans are whole tiles
 
-// 3l (2): the split-K rule, from flash_split_test --time ("3l (2)"; 16 FA layers, interleaved, card 1). Today's grid is ceil(C / 8) x kv-heads work-groups, each
+// The split-K rule, from flash_split_test --time (16 FA layers, interleaved, card 1). Today's grid is ceil(C / 8) x kv-heads work-groups, each
 // walking every key; the card keeps ~5 of these 96-lane 256-GRF work-groups per Xe core resident (32 cores).
 // The key range [0, pos) is cut into n = max(64 / row blocks, 16) spans - ~256 work-groups for one or two
 // row blocks, 16 spans for more - never a span under 256 keys (below it the merge and the per-span setup
@@ -40,7 +40,7 @@ constexpr uint32_t kTile = 64;   // pf_flash_attn's KT: spans are whole tiles
 constexpr uint32_t kSplitMaxRows = 128;
 constexpr uint32_t kSplitMinPos = 1024;
 constexpr uint32_t kSplitMinSpan = 256;
-// Ornith's 16 / 2 heads (PERF-12; flash_split_test --ornith --time, 10 FA layers, card 0, against the pair form with
+// Ornith's 16 / 2 heads (flash_split_test --ornith --time, 10 FA layers, card 0, against the pair form with
 // the gate fused that its walk ran before). Half Qwen3.8's kv-heads, so twice the spans for the same work-groups:
 // n = max(128 / row blocks, 32), within pf_o's room and cut to whole waves of kOrnithWave work-groups (the card holds
 // 128 of these 128-lane 256-GRF work-groups at once - 32 Xe cores x 4): a partial last wave costs a whole one, 64
@@ -52,7 +52,7 @@ constexpr uint32_t kOrnithSplitMaxRows = 256;
 constexpr uint32_t kOrnithWideMinPos = 8192;     // chunks over kSplitMaxRows
 constexpr uint32_t kOrnithMinSpan = 512;         // chunks over 32 rows
 constexpr uint32_t kOrnithWave = 128;
-// PERF-12 follow-up (flash_split_test --time, 16 FA layers, card 0, bf16): Qwen3.8's 24 / 4 heads at C > 32 take
+// Follow-up (flash_split_test --time, 16 FA layers, card 0, bf16): Qwen3.8's 24 / 4 heads at C > 32 take
 // pf_o's room cut to whole waves of kOrnithWave work-groups too - 64 rows at 128k keys 98.6 -> 82.8 ms (16 -> 24
 // spans), 128 rows 180.0 -> 166.5 (13 -> 12) and at 64k 92.5 -> 87.4; shallower than kQwenWaveMinPos the old rule
 // stays (8192 keys: 7.1 ms at 16 or 10 spans alike).
@@ -61,7 +61,7 @@ constexpr uint32_t kQwenWaveMinPos = 16384;
 // widening alone is ~1 ms a layer at 32k); above it, kv8_widen + the raw split (its tiles convert nothing).
 constexpr uint32_t kSplitInPlaceMaxRows = 64;
 
-// 3l (2): where a split chunk's spans go - pf_o past its `rows` rows: the unnormalised O
+// Where a split chunk's spans go - pf_o past its `rows` rows: the unnormalised O
 // [n][q-heads][c8][256], then m and l [n][q-heads][c8] each.
 struct SplitArea {
   uint32_t n;
@@ -84,7 +84,7 @@ void launch_merge(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t C, u
             {PtrArg(a.part), PtrArg(a.ml), PtrArg(s.pf_o.ptr()), arg_val(C), arg_val(rows), arg_val(a.n)});
 }
 
-// PERF-114: kv8.cl KV8_I8S's q scales, fp32 [C][q-heads], in pf_q past its int8 rows at the chunk cap (pf_q is
+// kv8.cl KV8_I8S's q scales, fp32 [C][q-heads], in pf_q past its int8 rows at the chunk cap (pf_q is
 // bf16 [kC][q-heads][256], so its second half is free once q is int8).
 float* kv8_q_scales(PrefillScratch& s) {
   return reinterpret_cast<float*>(s.pf_q.as<int8_t>() + size_t(s.chunk_cap()) * s.desc().fa_q_heads * kHeadDim);
@@ -144,7 +144,7 @@ const char* attn_mode_name(AttnMode m) { return m == AttnMode::Flash ? "flash" :
 void attn_prep_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t C, void* ctrl,
                      const float* qkv_partials, const float* fa_small, const float* rope,
                      uint16_t* kv_k, uint16_t* kv_v, const void* pages, bool kv_only) {
-  // Spec 15b: grid (q-heads + kv-heads, C) - 28 work-groups per row on Qwen3.8; kv_only (PERF-85) kv-heads.
+  // grid (q-heads + kv-heads, C) - 28 work-groups per row on Qwen3.8; kv_only kv-heads.
   const uint32_t q_heads = s.desc().fa_q_heads, kv_heads = s.desc().fa_kv_heads;
   const uint32_t gx = kv_only ? kv_heads : q_heads + kv_heads;
   auto name = [&](std::string v) { return kv_only ? kernels::kv_only(v) : v; };
@@ -152,7 +152,7 @@ void attn_prep_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t C
   // is read from `qkv_partials` by `pf_attn_gate`). Null rather than a spare
   // buffer, so a build that DID write it would fault at once instead of
   // silently filling scratch nobody reads.
-  if (pages) {   // plan 19v3b Task 0: a slot's paged KV
+  if (pages) {   // a slot's paged KV
     cx.launch(kc(name(kernels::kv_paged(kernels::pf_attn_prep_q16_variant(q_heads, kv_heads))), "pf_attn_prep"),
               gx, C, 1,
               {PtrArg(ctrl), PtrArg(qkv_partials), PtrArg(fa_small), PtrArg(rope), PtrArg(s.pf_q.ptr()),
@@ -168,7 +168,7 @@ bool attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, u
                 const uint16_t* q, const uint16_t* kv_k, const uint16_t* kv_v,
                 PrefillBackend backend, const float* gate_src, uint16_t* gate_out, const void* pages) {
   require(C > 0 && C <= s.chunk_cap(), "C = " + std::to_string(C) + " is outside (0, " + std::to_string(s.chunk_cap()) + "], the scratch's chunk cap");
-  // Spec 15b: the head counts are the descriptor's (Qwen3.8: 24 q-heads, 4 kv-heads,
+  // the head counts are the descriptor's (Qwen3.8: 24 q-heads, 4 kv-heads,
   // groups of 6). Row pitches, named so a GemmBatch field says which buffer it
   // belongs to: pf_q [C][q-heads][256] (6144) and the cache [pos][kv-heads][256] (1024).
   const uint32_t q_heads = s.desc().fa_q_heads, kv_heads = s.desc().fa_kv_heads;
@@ -184,18 +184,18 @@ bool attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, u
   // over them contributes nothing, and it never READS a score there, so whatever the QK^T
   // GEMM computed out of unwritten cache rows cannot reach a number.
   if (attn_mode() == AttnMode::Flash) {
-    // Spec 6: one launch for all four kv groups, no score scratch. pf_o's layout is the
+    // one launch for all four kv groups, no score scratch. pf_o's layout is the
     // composed path's ([24][rows][256], stride rows * 256, rows = pad256(C)), so
     // pf_attn_gate is unchanged. The kernel reads the cache rows [0, pos + C) only and masks
     // past `depth` itself, so neither max_len's padding nor stale cache rows can reach it.
-    // Spec 6c: RPW 8, grid (ceil(C / 8), 4, 1); phase 3 Task 7: RPW 32 for Ornith below.
+    // RPW 8, grid (ceil(C / 8), 4, 1); RPW 32 for Ornith below.
     // The WG size comes from the kernel's reqd_work_group_size (Context::launch).
     const uint32_t rows = attn_rows(C, backend);
     require(s.pf_o.size() >= size_t(q_heads) * rows * kHeadDim * sizeof(float),
             "pf_o is undersized");
-    if (const uint32_t span = flash_split_span(s.desc(), pos, C)) {   // 3l (2): a short chunk deep in the cache
+    if (const uint32_t span = flash_split_span(s.desc(), pos, C)) {   // a short chunk deep in the cache
       const SplitArea a = split_area(s, pos, C, span);
-      if (pages)   // plan 19v3b Task 0: a slot's paged KV
+      if (pages)   // a slot's paged KV
         cx.launch(kc(kernels::kv_paged(kernels::pf_flash_attn_split_variant(q_heads, kv_heads)), "pf_flash_attn"),
                   (C + 7u) / 8u, kv_heads, a.n,
                   {PtrArg(q), PtrArg(kv_k), PtrArg(kv_v), PtrArg(a.part), arg_val(pos), arg_val(C), arg_val(rows),
@@ -221,10 +221,10 @@ bool attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, u
     // and Ornith's 16 / 2 heads - bitwise the RPW 8 binary, which a paged KV and the TP card's 12 / 2 keep.
     const bool pair = !pages && ((q_heads == 24 && kv_heads == 4) || (q_heads == 16 && kv_heads == 2));
     const size_t qkv_n = size_t(2 * q_heads + 2 * kv_heads) * kHeadDim;   // a gate source row (pf_flash_attn's QKV_N)
-    if (pages) {   // plan 19v3b Task 0: a slot's paged KV
+    if (pages) {   // a slot's paged KV
       require((q_heads == 24 && kv_heads == 4) || (q_heads == 16 && kv_heads == 2),
               "a paged KV (sequence slots) is Qwen3.8's or Ornith's: no other paged flash is built");
-      // Plan 31 Task 12: Ornith's slots gate in the 8-row form's epilogue (bitwise the one-slot walk's pairg).
+      // Ornith's slots gate in the 8-row form's epilogue (bitwise the one-slot walk's pairg).
       const bool gated = gate_out && q_heads == 16;
       require(!gated || gate_src != nullptr, "the fused gate needs qkv_partials");
       for (uint32_t r = 0; r < C; r += kPairLaunchRows) {   // launched as the pair form is (attn_chunk_launches)
@@ -273,7 +273,7 @@ bool attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, u
     return gated;
   }
   require(!pages, "a paged KV (sequence slots) prefills through the flash attention only");
-  // Spec 2.1 §3.4: the depth pads to 256 -- pf_gemm's tile -- and every per-head slot is
+  // the depth pads to 256 -- pf_gemm's tile -- and every per-head slot is
   // strided by the 256-padded row count.
   const uint32_t rows = attn_rows(C, backend);
   const uint32_t npad = pad256(depth);
@@ -289,7 +289,7 @@ bool attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, u
                                       " x " + std::to_string(ld) + " = " + std::to_string(stride_l) +
                                       " exceeds the softmax's uint32 argument; use a smaller chunk or max_len");
   const size_t stride_h = size_t(rows) * kHeadDim;     // one q-head of pf_o
-  // Spec 6: the score scratch is lazy -- allocated here, on the first composed call.
+  // the score scratch is lazy -- allocated here, on the first composed call.
   l0::Mem& pf_s = s.pf_s_buffer();
   l0::Mem& pf_p = s.pf_p_buffer();
   require(pf_s.size() >= size_t(group) * stride_l * sizeof(float), "pf_s is undersized");
@@ -299,7 +299,7 @@ bool attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, u
   uint16_t* P = pf_p.as<uint16_t>();
   float* O = s.pf_o.as<float>();
 
-  // Spec S3 (`2026-09-22-prefill-parity-program-design.md` §3): row `m`
+  // Row `m`
   // is the query at absolute position `pos + m`, so the causal bound puts every
   // score it can use in columns [0, pos + m]. One GEMM of N = `npad` therefore
   // computes, on the second chunk, roughly half its columns for the mask to
@@ -358,7 +358,7 @@ bool attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, u
     profile_wait(cx, Phase::kAttnSm);
 
     // O[l][m][d] = sum_n P[l][m][n] . v[n][j][d]; K is the padded depth, whose extra P columns
-    // the softmax wrote as exact +0.0 (spec §3.4's invariant on the KV rows they multiply).
+    // the softmax wrote as exact +0.0 (invariant on the KV rows they multiply).
     // ONE launch -- see the occupancy measurement above.
     GemmBatch pv{};
     pv.M = C;  pv.K = npad;  pv.N = kHeadDim;  pv.L = group;
@@ -374,13 +374,13 @@ bool attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, u
 
 void attn_gate_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t C, uint32_t rows,
                      const float* qkv_partials, uint16_t* out) {
-  const uint32_t stride_h = uint32_t(size_t(rows) * kHeadDim);   // pf_o's head slot (§3.4)
+  const uint32_t stride_h = uint32_t(size_t(rows) * kHeadDim);   // pf_o's head slot
   const uint32_t q_heads = s.desc().fa_q_heads;                    // grid (q-heads, C)
   cx.launch(kc(kernels::pf_attn_variant(q_heads, s.desc().fa_kv_heads), "pf_attn_gate"), q_heads, C, 1,
             {PtrArg(s.pf_o.ptr()), PtrArg(qkv_partials), PtrArg(out), arg_val(stride_h)});
 }
 
-// --- spec 12b: the int8 KV cache -------------------------------------------------------
+// --- the int8 KV cache -------------------------------------------------------
 
 void require_kv8_path(PrefillBackend) {
   if (attn_mode() != AttnMode::Flash)
@@ -394,7 +394,7 @@ void attn_prep_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32
                          const KvLayer& kv, const void* pages, bool int8_q, bool own) {
   require(kv.int8(), "attn_prep_chunk_kv8 needs the int8 cache's scales");
   const uint32_t q_heads = s.desc().fa_q_heads, kv_heads = s.desc().fa_kv_heads;
-  if (int8_q && pages) {   // PERF-114: the same launch with q as int8 and its scales (KV8_I8S)
+  if (int8_q && pages) {   // the same launch with q as int8 and its scales (KV8_I8S)
     cx.launch(kc(kernels::kv_paged(kernels::pf_attn_prep_kv8_i8s_variant(q_heads, kv_heads)), "attn_prep_kv8"),
               q_heads + kv_heads, C, 1, {PtrArg(ctrl), PtrArg(qkv_partials), PtrArg(fa_small), PtrArg(rope), PtrArg(s.pf_q.ptr()),
                   PtrArg(nullptr), PtrArg(kv.k), PtrArg(kv.v), PtrArg(kv.ks), PtrArg(kv.vs), PtrArg(kv8_q_scales(s)),
@@ -409,7 +409,7 @@ void attn_prep_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32
   }
   // kv8.cl's attn_prep_kv8 at PF = 1: grid (q-heads + kv-heads, C), no gate (null, as for
   // pf_attn_prep_q16), bf16 rotated q into pf_q, the int8 rows and scales.
-  if (own) {   // PERF-107: also the chunk's rows as bf16 into the widened scratch (kv8.cl KV8_OWN; a tp card, unpaged)
+  if (own) {   // also the chunk's rows as bf16 into the widened scratch (kv8.cl KV8_OWN; a tp card, unpaged)
     auto* kr = s.kv8_raw_buffer().as<uint16_t>();
     auto* vr = kr + size_t(s.kv8_len) * kv_heads * kHeadDim;
     cx.launch(kc(kernels::pf_attn_prep_kv8_variant(q_heads, kv_heads, true), "attn_prep_kv8"), q_heads + kv_heads, C, 1,
@@ -417,7 +417,7 @@ void attn_prep_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32
                PtrArg(nullptr), PtrArg(kv.k), PtrArg(kv.v), PtrArg(kv.ks), PtrArg(kv.vs), PtrArg(kr), PtrArg(vr)});
     return;
   }
-  if (pages) {   // plan 19v3b Task 0: a slot's paged KV
+  if (pages) {   // a slot's paged KV
     cx.launch(kc(kernels::kv_paged(kernels::pf_attn_prep_kv8_variant(q_heads, kv_heads)), "attn_prep_kv8"),
               q_heads + kv_heads, C, 1,
               {PtrArg(ctrl), PtrArg(qkv_partials), PtrArg(fa_small), PtrArg(rope), PtrArg(s.pf_q.ptr()),
@@ -444,7 +444,7 @@ void attn_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t po
   // flash still applies K's scale to scores and V's scale to probabilities, bit for bit.
   const uint32_t rows = attn_rows(C, backend);
   require(s.pf_o.size() >= size_t(q_heads) * rows * kHeadDim * sizeof(float), "pf_o is undersized");
-  // 3j: pos is slot-relative (the layer's K / V are at the slot's kv_base), so the widened rows fit one sequence's
+  // pos is slot-relative (the layer's K / V are at the slot's kv_base), so the widened rows fit one sequence's
   // positions - kv8_len, the longest slot - and V starts there.
   require(pos + C <= s.kv8_len, "pos + C = " + std::to_string(pos + C) + " exceeds the widening scratch's " +
                                     std::to_string(s.kv8_len) + " positions");
@@ -453,10 +453,10 @@ void attn_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t po
   auto* v = k + size_t(s.kv8_len) * kv_heads * kHeadDim;
   const uint32_t count = (pos + C) * kv_heads * kHeadDim;
   const uint32_t span = flash_split_span(s.desc(), pos, C);
-  // Plan 19v3b Task 0: a slot's paged KV binds every launch below in its paged twin (the merge and the widened rows
+  // a slot's paged KV binds every launch below in its paged twin (the merge and the widened rows
   // are the sequence's own, unpaged).
   const auto pg = [&](const std::string& v) { return pages ? kernels::kv_paged(v) : v; };
-  if (kv8_int8_scores(s.desc(), backend, pos, C)) {   // PERF-114: kv8_widen keeping K int8, then the int8-score pair, as below
+  if (kv8_int8_scores(s.desc(), backend, pos, C)) {   // kv8_widen keeping K int8, then the int8-score pair, as below
     const auto i8s = pg(kernels::pf_flash_attn_kv8_raw_pair_i8s_variant(q_heads, kv_heads));
     if (pages)
       cx.launch(kc(i8s, "kv8_widen"), (count + 4095u) / 4096u, 1, 1,
@@ -484,11 +484,11 @@ void attn_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t po
     profile_wait(cx, Phase::kAttnFlash);
     return;
   }
-  // PERF-107: the int8 pass's split chunk (kv8_own_rows) reads its own rows [pos, pos + C) as the bf16 its writer put
+  // the int8 pass's split chunk (kv8_own_rows) reads its own rows [pos, pos + C) as the bf16 its writer put
   // into the scratch (attn_prep_chunk_kv8's `own`), so only the rows before them are widened; every other chunk reads
   // every row from int8. A paged chunk (a pooled card) keeps the int8 reads: the own twins are unpaged.
   const bool own = !pages && kv8_own_rows(s.desc(), backend, pos, C);
-  if (span && kv8_split_in_place(s.desc(), pos, C)) {   // 3l (2): a short chunk deep in the cache, read in place
+  if (span && kv8_split_in_place(s.desc(), pos, C)) {   // a short chunk deep in the cache, read in place
     const SplitArea a = split_area(s, pos, C, span);
     l0::Kernel& kk = kc(pg(kernels::pf_flash_attn_kv8_split_variant(q_heads, kv_heads, own)), "pf_flash_attn_kv8");
     if (own)   // the tiles reaching pos take the own keys from the scratch
@@ -515,7 +515,7 @@ void attn_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t po
   else
     cx.launch(kc(variant, "kv8_widen"), (widened + 4095u) / 4096u, 1, 1,
               {PtrArg(kv.k), PtrArg(kv.v), PtrArg(k), PtrArg(v), arg_val(widened)});
-  if (span) {   // 3l (2): a short chunk deep in the cache, over the widened rows
+  if (span) {   // a short chunk deep in the cache, over the widened rows
     const SplitArea a = split_area(s, pos, C, span);
     l0::Kernel& kk = kc(pg(kernels::pf_flash_attn_kv8_raw_split_variant(q_heads, kv_heads, own)), "pf_flash_attn_kv8");
     if (own)
@@ -534,7 +534,7 @@ void attn_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t po
     profile_wait(cx, Phase::kAttnFlash);
     return;
   }
-  // PERF-64: Ornith's 16 / 2 heads take the pair over a slot's paged KV too (its scales by page; bitwise the paged raw
+  // Ornith's 16 / 2 heads take the pair over a slot's paged KV too (its scales by page; bitwise the paged raw
   // binary); Qwen3.8's slots keep the 8-row raw form.
   const bool ornith = q_heads == 16 && kv_heads == 2;
   if (pages && !ornith)

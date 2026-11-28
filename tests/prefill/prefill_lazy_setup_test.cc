@@ -1,4 +1,4 @@
-// 3g only: record cold/warm short prefill and later fallback for bytewise before/after comparison.
+// Record cold/warm short prefill and later fallback for bytewise before/after comparison.
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -56,7 +56,7 @@ int main(int argc, char** argv) {
     dump.write(reinterpret_cast<const char*>(header), sizeof header);
     dump.write(reinterpret_cast<const char*>(logits.data()), std::streamsize(logits.size() * sizeof(float)));
     CHECK(dump.good());
-    std::printf("3g case=%zu kv=%s rows=%u wall_ms=%.6f lazy_bytes=%zu prefill_bytes=%zu id=%u\n",
+    std::printf("lazy-setup case=%zu kv=%s rows=%u wall_ms=%.6f lazy_bytes=%zu prefill_bytes=%zu id=%u\n",
                 i, argv[2], M, ms, lazy, eng.memory_use().prefill_scratch, header[1]);
   }
   dump.close();

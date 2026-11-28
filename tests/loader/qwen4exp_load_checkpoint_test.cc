@@ -1,8 +1,8 @@
-// Spec 21-QFN-v1b Task 6: load_qwen4exp on the card (GPU only; label `checkpoint;qwen4exp`), one device.
+// load_qwen4exp on the card (GPU only; label `checkpoint;qwen4exp`), one device.
 //   qwen4exp_load_checkpoint_test <snapshot> [layers] [mtp]       (the PLE file: <snapshot>-ple-int8/)
-// Loads the checkpoint (a synthetic one from tools/quantize/qwen4exp/make_synth.py + ple_int8.py, or Intel's
+// Loads the checkpoint (a synthetic one from tools/quantize/qwen4exp/make_synth.py + ple_int8.py, or our export
 // truncated to its first `layers` - development mode), prints the report (one line per device and one for
-// the pinned PLE table: its bytes, the time to pin it, MemAvailable before / after - spec 22 P0.5's starting
+// the pinned PLE table: its bytes, the time to pin it, MemAvailable before / after.5's starting
 // numbers), and asserts: zero unconsumed tensors; the part's bytes equal to q4_device_weight_bytes (the
 // planner's figure); the RoPE table's size; device bytes read back against a fresh host repack at the edges a
 // wrong stride breaks (the last layer's last expert's gate||up and down blocks at q4_gate_up_offset /
@@ -35,7 +35,7 @@ std::vector<uint8_t> readback(l0::CmdList& imm, const l0::Mem& m, size_t off, si
 }  // namespace
 
 int main(int argc, char** argv) {
-  const std::string arg = argc > 1 ? argv[1] : "Intel/Qwen3.8-Flash-Next-W4A16-AutoRound";
+  const std::string arg = argc > 1 ? argv[1] : "urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ";
   const uint32_t layers = argc > 2 ? uint32_t(std::stoul(argv[2])) : 0;
   const bool mtp = argc > 3 && std::string(argv[3]) == "mtp";
   std::string snap, ple;
@@ -54,7 +54,7 @@ int main(int argc, char** argv) {
   loader::Q4LoadedModel m =
       loader::load_qwen4exp(devs, snap, max_len, model::Q4Placement::one(pre), loader::LmHeadForm::Int8, layers, mtp);
   const model::Qwen4ExpDesc& d = m.desc;
-  CHECK(d.layers == pre.layers && d.forms.dense == pre.forms.dense && d.forms.expert_group == pre.forms.expert_group);
+  CHECK(d.layers == pre.layers && d.forms.dense == pre.forms.dense);
   CHECK_EQ(m.unconsumed, size_t(0));
   CHECK_EQ(m.parts.size(), size_t(1));
   const loader::Q4DevicePart& P = m.parts[0];
@@ -120,9 +120,9 @@ int main(int argc, char** argv) {
     }
     CHECK(m.ple.tag_checksum != 0 && m.ple.bytes == f.bytes());
   }
-  std::printf("qwen4exp_load_checkpoint_test OK: %u layers, dense %s, experts g%u%s, %zu B of weights, the PLE table "
+  std::printf("qwen4exp_load_checkpoint_test OK: %u layers, dense %s, experts g64%s, %zu B of weights, the PLE table "
               "%zu B pinned in %.1f s (MemAvailable %.1f -> %.1f GB)\n",
-              d.layers, model::q4_form_name(d.forms.dense), d.forms.expert_group, mtp ? ", MTP head" : "", P.bytes,
+              d.layers, model::q4_form_name(d.forms.dense), mtp ? ", MTP head" : "", P.bytes,
               m.ple.bytes, m.ple.seconds, m.ple.mem_before / 1e9, m.ple.mem_after / 1e9);
   return 0;
 }

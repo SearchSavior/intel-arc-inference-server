@@ -12,8 +12,8 @@
 #include "runtime/prefill/context.h"
 #include "runtime/prefill/kernels.h"
 
-// Spec 20d: Kolibri-1's prefill - one chunk of at most kPfC positions through one device's layers on
-// the Level Zero list (spec 20 §4), no host wait inside it.
+// Kolibri-1's prefill - one chunk of at most kPfC positions through one device's layers on
+// the Level Zero list, no host wait inside it.
 // The walk, per chunk on a device (kolibri_sizes.h counts it):
 //
 //   device 0     pf_embed_gather (the chunk's ids), pf_res_fold SP0 (Σ resid² for layer 0's norm)       2
@@ -27,7 +27,7 @@
 //                (kol_pf_dequant_gu + pf_moe_gemm SiLU) · down: 2 x (kol_pf_dequant_dn + pf_moe_gemm)
 //                · kol_pf_moe_combine (into mo) · pf_res_fold SP0 (Σmo²) + kol_post_add (post_ffn_norm) 45
 //
-// 2252 launches per chunk at 50 layers, the same at every C and on one card or two (the cut is 16b's:
+// 2252 launches per chunk at 50 layers, the same at every C and on one card or two (the cut is the pipeline split's:
 // device 0 ends with layer s-1's kol_post_add, whose rows and sums cross - the engine's copies, outside
 // this walk - and device 1 starts with layer s's norm). The tail (prefill_head) is decode's binaries over
 // the last row: 5.
@@ -38,7 +38,7 @@
 // kol_moe_down's epilogue over sorted rows. What differs from decode is where the GEMMs' sums are formed
 // (DPAS over bf16-dequantised weights against the int4 GEMVs' split-K order) and the attention's softmax
 // walk (64-key flash tiles against decode's blocks) - so prefill's KV and routes are decode's to a
-// cosine bar and near-ties, not bitwise (plan 20d Review Focus 4).
+// cosine bar and near-ties, not bitwise.
 namespace runtime::kolibri {
 
 // Every allocation runtime::kolibri::prefill_sizes names, exactly those (allocated by the first
@@ -53,10 +53,6 @@ struct KolibriPrefillScratch {
 };
 static_assert(gs::buffers_problem<l0::Mem, KolibriPrefillScratch, PrefillSizes>().empty(),
               gs::buffers_problem<l0::Mem, KolibriPrefillScratch, PrefillSizes>());
-
-// B70_KOLIBRI_ATTN=eager selects the reference-rounding attention in prefill as in decode - one parser,
-// runtime::kolibri::kolibri_attn() (kolibri_sizes.h); KolibriEngine reads it once, at construction.
-bool prefill_attn_eager();
 
 // ONE chunk at absolute position `pos`, C rows, through device `part.device`'s layers. The caller has
 // uploaded the ids into device 0's s.ids, set every device's Control::{pos = pos, n_active = C}
@@ -77,7 +73,7 @@ struct PrefillTaps {
 };
 void prefill_chunk(prefill::Context& cx, prefill::KernelCache& kc, KolibriPrefillScratch& s,
                    const loader::KolDevicePart& part, const model::Kolibri1Desc& d, KolibriBuffers& b, uint32_t pos,
-                   uint32_t C, bool eager, l0::Mem* tap = nullptr, TapAt tap_at = TapAt::LayerOut,
+                   uint32_t C, l0::Mem* tap = nullptr, TapAt tap_at = TapAt::LayerOut,
                    const PrefillTaps* taps = nullptr);
 
 // The tail only the LAST chunk runs, on the last device: the final norm of row `last_row` into the decode

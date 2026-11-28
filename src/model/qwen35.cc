@@ -1,6 +1,6 @@
 #include "model/qwen35.h"
 
-// The per-layer small-tensor tables moved to model/model_desc.cc (spec 15b):
+// The per-layer small-tensor tables moved to model/model_desc.cc:
 // their element counts and block offsets follow each model's hidden size and
 // GDN heads, so they are built per descriptor (`ModelDesc::small_tensors`).
 

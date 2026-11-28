@@ -1,6 +1,6 @@
-// Spec 20c Task 5: Kolibri-1's planner, launch counts and the split by bytes as device-free
+// Kolibri-1's planner, launch counts and the split by bytes as device-free
 // arithmetic (runtime/kolibri/kolibri_sizes.h). Host only. Every number below is DERIVED from the
-// descriptor (plan 20c Task 5 Step 1; docs: spec 20 §11).
+// descriptor (docs).
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -16,7 +16,6 @@
 #include "runtime/pipeline_plan.h"
 
 namespace {
-using runtime::kolibri::KolAttn;
 template <class F>
 bool throws(F f) {
   try {
@@ -33,17 +32,16 @@ int main() {
   const model::Kolibri1Desc& d = model::kolibri1();
   const model::KolPlacement one = model::KolPlacement::one(d), two = model::KolPlacement::two(d, 25);
 
-  // --- launches: 15 / 17 a layer, + embed + fold, + 4 at the head; the cut adds nothing ----------------
+  // --- launches: 15 a layer, + embed + fold, + 4 at the head; the cut adds nothing -------------------
   for (const model::KolPlacement* p : {&one, &two}) {
-    CHECK_EQ(rk::decode_launches(d, *p, KolAttn::Flash), size_t(756));
-    CHECK_EQ(rk::decode_launches(d, *p, KolAttn::Eager), size_t(856));
+    CHECK_EQ(rk::decode_launches(d, *p), size_t(756));
   }
-  CHECK_EQ(rk::device_launches(d, two, 0, KolAttn::Flash), size_t(2 + 25 * 15));
-  CHECK_EQ(rk::device_launches(d, two, 1, KolAttn::Flash), size_t(25 * 15 + 4));
+  CHECK_EQ(rk::device_launches(d, two, 0), size_t(2 + 25 * 15));
+  CHECK_EQ(rk::device_launches(d, two, 1), size_t(25 * 15 + 4));
 
   // --- the per-device plan at 262144, int4 attention, int8 head, split 25 ------------------------------
   const uint32_t L = 262144;
-  const std::vector<rk::DevicePlan> pl = rk::plan(d, two, L, /*int8_head=*/true, false, KolAttn::Flash);
+  const std::vector<rk::DevicePlan> pl = rk::plan(d, two, L, /*int8_head=*/true, false);
   CHECK_EQ(pl.size(), size_t(2));
   CHECK_EQ(pl[0].weights, size_t(21280844800ull));
   CHECK_EQ(pl[1].weights, size_t(20953687040ull));
@@ -54,13 +52,13 @@ int main() {
   }
   CHECK_EQ(rk::full_kv_bytes_per_pos(d), size_t(20480));
   CHECK_EQ(rk::ring_bytes_per_layer(d), size_t(8388608));
-  CHECK_EQ(size_t(40) * rk::ring_bytes_per_layer(d), size_t(335544320ull));   // spec 20 §11's 335.5 MB
+  CHECK_EQ(size_t(40) * rk::ring_bytes_per_layer(d), size_t(335544320ull));   // 335.5 MB
   CHECK(pl[0].link == rk::link_bytes(d, 0) && pl[1].link == rk::link_bytes(d, 1) && pl[1].link > pl[0].link);
   CHECK_EQ(rk::plan(d, one, 4096, true)[0].link, size_t(0));
 
-  // --- the split: runtime::pp_balance over pp_layer_bytes, 16b's rule and no second one ----------------
+  // --- the split: runtime::pp_balance over pp_layer_bytes, the pipeline-parallel rule and no second one ----------------
   {
-    const runtime::PpBalance b = rk::pp_split(d, L, true, KolAttn::Flash);
+    const runtime::PpBalance b = rk::pp_split(d, L, true);
     CHECK_EQ(b.split, 25u);
     const std::vector<size_t> lb = rk::pp_layer_bytes(d, L);
     CHECK_EQ(lb.size(), size_t(50));
@@ -78,7 +76,7 @@ int main() {
     CHECK_EQ(pl[1].total(), b.dev1);
     std::printf("split 25 at 262144 (int8 head): device 0 %.3f GB, device 1 %.3f GB", b.dev0 / 1e9, b.dev1 / 1e9);
     for (uint32_t s : {24u, 26u}) {
-      const std::vector<rk::DevicePlan> q = rk::plan(d, model::KolPlacement::two(d, s), L, true, false, KolAttn::Flash);
+      const std::vector<rk::DevicePlan> q = rk::plan(d, model::KolPlacement::two(d, s), L, true, false);
       std::printf("; split %u: %.3f / %.3f GB", s, q[0].total() / 1e9, q[1].total() / 1e9);
       CHECK(std::max(q[0].total(), q[1].total()) > std::max(b.dev0, b.dev1));
     }
@@ -88,7 +86,7 @@ int main() {
   // --- max_len and the fit ---------------------------------------------------------------------------
   const size_t card = size_t(32530000000ull), reserve = size_t(1.5e9);
   const std::array<size_t, runtime::kPpDevices> cards{card, card};
-  CHECK_EQ(rk::max_len_that_fits(d, two, true, cards, reserve), 262144u);   // capped by decision 3
+  CHECK_EQ(rk::max_len_that_fits(d, two, true, cards, reserve), 262144u);   // capped
   {
     const runtime::PpChoice c = rk::pp_split_and_len(d, true, cards, reserve);
     CHECK(c.max_len == 262144u && c.split == 25u);
@@ -115,15 +113,12 @@ int main() {
   // a placement outside [1, layers - 1] throws
   CHECK(throws([&] { (void)rk::plan(d, model::KolPlacement::two(d, 0), 4096, true); }));
   CHECK(throws([&] { (void)rk::plan(d, model::KolPlacement::two(d, 50), 4096, true); }));
-  // eager's score row is planned only under eager
-  CHECK_EQ(rk::attn_scores_bytes(d, 4096, KolAttn::Flash), size_t(0));
-  CHECK_EQ(rk::attn_scores_bytes(d, 4096, KolAttn::Eager), size_t(48) * 4096 * 4);
   // an empty group still allocates a line (a 3-layer prefix has no full layer)
   model::Kolibri1Desc s3 = d;
   s3.layers = 3;
   CHECK_EQ(rk::persistent_sizes(s3, model::KolPlacement::one(s3), 0, 4096).full_k, size_t(64));
 
-  // --- spec 20d: the prefill chunk -------------------------------------------------------------------
+  // --- the prefill chunk -------------------------------------------------------------------
   // launches: 45 a layer + embed + fold on device 0, the same sum on one card and on two
   CHECK_EQ(rk::prefill_chunk_launches(d, one), size_t(2252));
   CHECK_EQ(rk::prefill_chunk_launches(d, two), size_t(2252));
@@ -166,17 +161,17 @@ int main() {
     CHECK_EQ(ps.total(), size_t(904632800ull));
     std::printf("prefill scratch per device: %.3f GB (the 512 MiB weight batch its largest term; derived)\n",
                 ps.total() / 1e9);
-    // the two-card hand-off at chunk size: 10.5 MB of rows + 160 KB of sums (16b's layout)
+    // the two-card hand-off at chunk size: 10.5 MB of rows + 160 KB of sums (the pipeline-parallel layout)
     const runtime::PpLandingLayout ll = rk::pf_landing_layout(d);
     CHECK_EQ(ll.resid_bytes, C * 2560 * 2);
     CHECK_EQ(ll.sumsq_bytes, size_t(20) * C * 4);
     CHECK(rk::pf_link_bytes(d, 1) >= ll.resid_bytes + ll.sumsq_bytes && rk::pf_link_bytes(d, 0) == 0);
     // planned only when a run prefills, on both devices
-    const std::vector<rk::DevicePlan> pp = rk::plan(d, two, L, true, false, KolAttn::Flash, true);
+    const std::vector<rk::DevicePlan> pp = rk::plan(d, two, L, true, false, true);
     CHECK_EQ(pp[0].prefill_scratch, ps.total() + rk::pf_link_bytes(d, 0));
     CHECK_EQ(pp[1].prefill_scratch, ps.total() + rk::pf_link_bytes(d, 1));
     CHECK_EQ(pl[0].prefill_scratch, size_t(0));
-    CHECK_EQ(rk::plan(s5, model::KolPlacement::one(s5), 4096, false, false, KolAttn::Flash, true)[0].prefill_scratch,
+    CHECK_EQ(rk::plan(s5, model::KolPlacement::one(s5), 4096, false, false, true)[0].prefill_scratch,
              ps.total() - size_t(45) * C * 32 * 4);   // 5 layers' route rows, not 50; no link on one card
   }
   // max_len with the prefill scratch planned: still the trained context on two cards
@@ -184,7 +179,7 @@ int main() {
   {
     const runtime::PpChoice c = rk::pp_split_and_len(d, true, cards, reserve, 0, true);
     CHECK(c.max_len == 262144u && c.split == 25u);
-    const runtime::PpBalance b = rk::pp_split(d, L, true, KolAttn::Flash, true);
+    const runtime::PpBalance b = rk::pp_split(d, L, true, true);
     CHECK_EQ(b.split, 25u);
     std::printf("with prefill planned: max_len 262144 on two cards, split 25 (device 0 %.3f GB, device 1 %.3f GB)\n",
                 b.dev0 / 1e9, b.dev1 / 1e9);

@@ -1,5 +1,5 @@
-// pf_bf16_slab.cl - one 1024-column slab of a bf16 linear, untiled for pf_gemm (spec 8,
-// plan 8b Task 3: the MTP head's KV fill during prefill).
+// pf_bf16_slab.cl - one 1024-column slab of a bf16 linear, untiled for pf_gemm (
+// the MTP head's KV fill during prefill).
 //
 //   pf_bf16_slab(w, out, n0)
 //     w    bf16, gemv_bf16's tiled layout (common::repack_bf16_tiled):

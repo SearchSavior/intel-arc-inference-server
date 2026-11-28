@@ -1,4 +1,4 @@
-// Spec 7 C4 (plan 7c Task 2): the request path with the prefix cache, over HTTP, on a
+// the request path with the prefix cache, over HTTP, on a
 // mock engine whose output depends on its state AND its KV cache (tests/server/mock.h,
 // StateMockEngine). Every sequence runs against two servers, the cache on and the cache
 // off (--prefix-cache-gb 0, today's reset() + full prefill); the responses must be equal,
@@ -155,7 +155,7 @@ void test_conversation() {
 }
 
 void test_failure() {
-  // Review Focus 3: a request that fails mid-prefill leaves the resident session unknown;
+  // a request that fails mid-prefill leaves the resident session unknown;
   // the next request cannot continue from the half-written state. Here the failing
   // request itself continues the resident session (turn 1's prompt + answer) and throws
   // after three ids, so a server that still trusted the resident ids would continue the
@@ -184,7 +184,7 @@ void test_failure() {
 }
 
 void test_sampling() {
-  // Review Focus 4: the stored state is the prefill's, the request-end snapshot covers
+  // the stored state is the prefill's, the request-end snapshot covers
   // the ids actually generated (sampled), not the argmax.
   Pair t;
   json conv = json::array({msg("system", words("sys", 30)), msg("user", "sample please")});
@@ -203,7 +203,7 @@ void test_sampling() {
 }
 
 void test_same_prompt() {
-  // Review Focus 5: the same prompt twice. The second restores at len - 1 from the
+  // the same prompt twice. The second restores at len - 1 from the
   // prompt-end snapshot and feeds exactly one id; cached_tokens == len - 1.
   Pair t;
   const json conv = json::array({msg("system", words("sys", 13)), msg("user", "again")});

@@ -15,7 +15,7 @@
 # (https://github.com/Aleph-Alpha/aleph-alpha-inference, Apache-2.0, Copyright 2026 Aleph Alpha GmbH),
 # `aleph_alpha_inference/config.py` @ 049a6a7b: `Kolibri1Config(Qwen3MoeConfig)` with
 # `model_type = "kolibri1"`. This file is a standalone transformers (5.x) config with the same fields,
-# written for spec 20a of b70-inference-server (no transformers release implements Kolibri 1).
+# written for b70-inference-server (no transformers release implements Kolibri 1).
 """Kolibri 1 configuration (transformers 5.x, trust_remote_code)."""
 
 from huggingface_hub.dataclasses import strict

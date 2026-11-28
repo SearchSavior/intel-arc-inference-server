@@ -1,4 +1,4 @@
-// Spec 19b Task 2 on the card: every df_* kernel at z-lab/Qwen3.8-27B-DFlash2's shapes (the binaries the draft and
+// on the card: every df_* kernel at z-lab/Qwen3.8-27B-DFlash2's shapes (the binaries the draft and
 // projection lists bind, kernels::dflash::kQwen38) against the host twin tests/kernels/dflash_ref.h, on random data -
 // no checkpoint.
 //
@@ -8,13 +8,13 @@
 //   df_silu_mul    within 1 bf16 ulp (exp)
 //   df_qkv_prep    q / k / v at positions 2041..2048 and 131065..131072: bitwise
 //   df_ctx_store   5 rows at proj_pos 2045 (slots 2045, 2046, 2047, 0, 1: the ring's wrap) bitwise; the 3 rows past
-//                  proj_n and every other slot untouched (Review Focus 1)
+//                  proj_n and every other slot untouched
 //   df_w_*         the projection at prefill width (df_proj_wide.cl): the int8 / bf16 slabs exact; df_w_norm and
 //                  df_w_ctx_store (11 rows from 2040 across the wrap, scaled and plain) bitwise the same twin
 //   df_attn        at p 5, 2046, 2047, 2048, 2049, 4100, 131000 and K 7 / 3 / 1: bitwise the twin (both use df_exp /
-//                  dfref::attn_exp, not the device's exp - spec 19f: outputs that cancel toward 0 turned the device
+//                  dfref::attn_exp, not the device's exp - outputs that cancel toward 0 turned the device
 //                  exp's 1-2 fp32 ulps into up to 45 bf16 ulps), rows past K zero
-//   df_attn_dpas   (spec 19 v3d Task 6) df_attn_part on DPAS + the H1 / B4 reduce, the same cases: cosine >= 0.99999
+//   df_attn_dpas df_attn_part on DPAS + the H1 / B4 reduce, the same cases: cosine >= 0.99999
 //                  per (head, row) against the twin (q and p carried as bf16 hi + lo, DPAS's sums - not bitwise), rows
 //                  past K zero, and property R: a row bitwise unchanged when every other row's q changes
 //   df_topk        the full head (248320, the mask at 248077, planted ties / NaN / -inf rows): ids and values exact
@@ -539,7 +539,7 @@ int check_attn(Dev& d, Bins& b) {
   return bad;
 }
 
-// Spec 19 v3d Task 6: df_attn_dpas.cl's part with `b`'s reduce (the H1 / B4 binary production pairs it with).
+// df_attn_dpas.cl's part with `b`'s reduce (the H1 / B4 binary production pairs it with).
 int check_attn_dpas(Dev& d, Bins& b, unsigned ks = 1) {
   int bad = 0;
   l0::Module dpas(d.ctx, kernels::path(kd::attn_dpas_variant(S, ks)));
@@ -621,7 +621,7 @@ int check_attn_dpas(Dev& d, Bins& b, unsigned ks = 1) {
   return bad;
 }
 
-// Spec 19 v3d: the DPAS part's masks, where random keys cannot see a one-key error (it moves a row's cosine ~1e-7).
+// the DPAS part's masks, where random keys cannot see a one-key error (it moves a row's cosine ~1e-7).
 // One dominant key (its k along every q's shared direction, its v far from the others') at a time, at p 4100 (every
 // ring position is context): the window's edge (position p - 2047, visible to row 0 only) and just before it (p -
 // 2048, visible to none), the ring's wrap (slots 2047 and 0) and block 5's KS slice boundaries (offsets 31 / 32, 63 /

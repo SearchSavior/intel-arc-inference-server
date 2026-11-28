@@ -11,29 +11,28 @@ namespace l0 {
 class CmdList;
 }
 
-// Spec 21-QFN-v1c: one device's Qwen3.8-Flash-Next decode allocations (runtime/qwen4exp/qwen4exp_sizes.h sizes every
+// one device's Qwen3.8-Flash-Next decode allocations (runtime/qwen4exp/qwen4exp_sizes.h sizes every
 // one; the constructor allocates exactly those): the persistent group of the device's layers - the QSA layers'
 // KV, compressed indexer keys and tail rings, the GDN layers' state and conv rings, the PLE layer's rings - and
 // the whole decode scratch. Kolibri's KolibriBuffers arrangement.
 //
-// Spec 21-QFN-v1e (`mtp`): the scratch holds kVerifyRows rows (the verify lists run at M = k + 1 <= 4; the per-layer rows
+// `mtp`: the scratch holds kVerifyRows rows (the verify lists run at M = k + 1 <= 4; the per-layer rows
 // - routes, selections, diagnostics - are strided by `rows`), gdn_pend holds the verify's pending GDN rows of every
-// GDN layer of the device (PERF-51; LAYER-major: layer i's parity p at gdn_pend + (2 i + p) x gdn_pend_layer_bytes -
+// GDN layer of the device (LAYER-major: layer i's parity p at gdn_pend + (2 i + p) x gdn_pend_layer_bytes -
 // gdn_step_defer_M<M>_G1 bakes one layer's rows as its parity stride), and the PLE layer's device holds the verify's
 // PLE rows (q4_pf_ple at C = 4). The head's own buffers are Qwen4ExpMtpBuffers (the last device).
 //
-// Spec 39: every buffer here is named as a member of PersistentSizes, ScratchSizes or VerifySizes (Qwen4ExpMtpBuffers':
+// every buffer here is named as a member of PersistentSizes, ScratchSizes or VerifySizes (Qwen4ExpMtpBuffers':
 // MtpSizes), whose annotations say how it is planned, reset and snapshotted - a static_assert below refuses a buffer
 // without one, and bytes(), zero() and snap_mem() walk them by reflection.
 //
-// Plan 21-QFN-v2b Task 5 (`scratch`, a tensor-parallel card that holds the MTP head): the decode scratch sized for that
+// `scratch`, a tensor-parallel card that holds the MTP head: the decode scratch sized for that
 // descriptor (one card's widths: the head's layer runs whole), the persistent groups for `d` (the card's halves).
 namespace runtime::qwen4exp {
 
 struct Qwen4ExpBuffers {
   Qwen4ExpBuffers(l0::Context& ctx, const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t device,
-                  uint32_t max_len, Q4Attn attn = q4_attn(), bool mtp = false,
-                  const model::Qwen4ExpDesc* scratch = nullptr);
+                  uint32_t max_len, bool mtp = false, const model::Qwen4ExpDesc* scratch = nullptr);
 
   // --- persistent: zeroed by zero() (Qwen4ExpEngine::reset) -------------------------------------------------
   l0::Mem control;      // runtime::Control, shared memory
@@ -48,7 +47,7 @@ struct Qwen4ExpBuffers {
   //     written once at construction) -------------------------------------------------------------------------
   l0::Mem H, xn, x, partials, down_f32, inj, ab, gdn_o, idx_f32, idx_q, scores, list, diag, attn_q, attn_gate,
       attn_part, attn_out, logits_r, routes, moe_h, y, ple_e, ple_kv, ple_ids, ple_consts, logits, argmax_part;
-  // --- spec 21-QFN-v1e, with the MTP head (null without): the verify's pending GDN rows (PERF-51; never zeroed: rows
+  // --- with the MTP head (null without): the verify's pending GDN rows (never zeroed: rows
   //     are read only after a verify wrote them - Control::gdn_pend is 0 after reset / load_state) and the PLE rows -
   std::unique_ptr<l0::Mem> gdn_pend;        // [its GDN layers][2][gdn_pend_layer_bytes]
   std::unique_ptr<l0::Mem> ple_gated, ple_gn;   // bf16 [kVerifyRows][10240] each (the PLE layer's device)
@@ -56,7 +55,6 @@ struct Qwen4ExpBuffers {
   const model::Qwen4ExpDesc& desc;
   model::Q4Placement placement;
   uint32_t device, max_len;
-  Q4Attn attn;
   uint32_t rows;        // kM, or kVerifyRows with the MTP head
 
   bool holds(uint32_t layer) const { return layer >= placement.first(device) && layer < placement.end(device); }
@@ -70,7 +68,7 @@ struct Qwen4ExpBuffers {
   void* tail_layer(uint32_t layer) const;      // [8][128]
   void* gdn_state_layer(uint32_t layer) const;
   void* conv_ring_layer(uint32_t layer) const;
-  // PERF-51: GDN layer `layer`'s pending rows (parity 0; gdn_step_defer_M<M>_G1 adds the parity stride).
+  // GDN layer `layer`'s pending rows (parity 0; gdn_step_defer_M<M>_G1 adds the parity stride).
   void* gdn_pend_layer(uint32_t layer) const;
   void* ple_ids_ring() const { return ple.ptr(); }
   void* ple_conv_ring() const { return static_cast<uint8_t*>(ple.ptr()) + kPleConvOff; }
@@ -78,13 +76,13 @@ struct Qwen4ExpBuffers {
   size_t route_off(uint32_t layer) const { return route_at_r(layer, rows); }
   size_t list_off(uint32_t qsa_index) const { return list_at_r(qsa_index, rows); }
   size_t diag_off(uint32_t qsa_index) const { return diag_at_r(qsa_index, rows); }
-  // The allocated bytes of the buffers in gpu_state group g (spec 39: memory_line's kv, decode state's state / scratch).
+  // The allocated bytes of the buffers in gpu_state group g (memory_line's kv, decode state's state / scratch).
   size_t bytes(gs::Group g) const;
   // Every zero_on_reset buffer (control, then n_active = 1 is the caller's; the KV, keys, tails, GDN state, rings).
   void zero(l0::CmdList& imm);
 };
 
-// Spec 21-QFN-v1e: the MTP head's buffers on the last device (runtime/qwen4exp/qwen4exp_sizes.h MtpSizes).
+// the MTP head's buffers on the last device (runtime/qwen4exp/qwen4exp_sizes.h MtpSizes).
 struct Qwen4ExpMtpBuffers {
   Qwen4ExpMtpBuffers(l0::Context& ctx, const model::Qwen4ExpDesc& d, uint32_t max_len);
   // persistent (zeroed by zero()): the head's Control, its KV, compressed keys, tail ring, the R rows
@@ -116,7 +114,7 @@ static_assert(gs::buffers_problem<l0::Mem, Qwen4ExpBuffers, PersistentSizes, Scr
 static_assert(gs::buffers_problem<l0::Mem, Qwen4ExpMtpBuffers, MtpSizes>().empty(),
               gs::buffers_problem<l0::Mem, Qwen4ExpMtpBuffers, MtpSizes>());
 
-// The allocation a snapshot run of tensor t addresses - the buffer whose sizes member claims t (spec 39): b's, else
+// The allocation a snapshot run of tensor t addresses - the buffer whose sizes member claims t: b's, else
 // the head's (mtp: null without it, or off its device); null when neither holds it.
 const l0::Mem* snap_mem(const Qwen4ExpBuffers& b, const Qwen4ExpMtpBuffers* mtp, SnapTensor t);
 

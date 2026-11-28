@@ -1,7 +1,7 @@
-// flash_long_test - spec 6 K3, long context end to end (plan 6b Tasks 4 and 5).
+// flash_long_test - long context end to end.
 //
 //   flash_long_test <snapshot> <long32k.ids> [<oracle last_logits.safetensors>]
-//       K3a, as redefined by the 2026-09-26 ruling: at max_len 32768, on l0-int8
+//       K3a, as redefined on 2026-09-26: at max_len 32768, on l0-int8
 //       and on l0, prefill each prefix length the oracle file holds (4096, 8192, 16384,
 //       32704; tools/oracle/last_logits.py, the CPU oracle chunked through one cache) in
 //       FLASH and in COMPOSED mode, and take the last-row logits cosine against the oracle.
@@ -9,8 +9,8 @@
 //       the oracle than the composed reference. Every logit finite. Printed as INFORMATION,
 //       no longer a bar: the flash-vs-composed cosine at 32704 and the first differing step
 //       of 64 greedy tokens (the original K3a; measured 0.999662 on l0-int8, split at step
-//       10 -- the bf16 rounding of unnormalised exp(s - m) against normalised P, spec 6
-//       §3.1, amplified by the model, the near-tie class of spec 5 §8).
+//       10 -- the bf16 rounding of unnormalised exp(s - m) against normalised P
+//       amplified by the model, the near-tie class).
 //       WITHOUT the oracle file (the registered form): the 32704-id prefill in both modes on
 //       both backends, every logit finite, the flash-vs-composed figures printed. The 32k
 //       CPU oracle is not affordable on the GPU machine: tools/oracle/last_logits.py measured 3799 s
@@ -25,7 +25,7 @@
 // The 32k CPU oracle is last-row logits only (tools/oracle/last_logits.py); at 128k there
 // is none, and determinism and passkey retrieval carry the gate.
 //   flash_long_test <snapshot> --sweep <ids>   diagnostic: flash vs composed by depth.
-//   flash_long_test <snapshot> --kv8 <ids> [<oracle>]   spec 12b Q3: int8 KV against bf16
+//   flash_long_test <snapshot> --kv8 <ids> [<oracle>]   int8 KV against bf16
 //       KV at 32k (registered as flash_long_kv8_test; see kv8() below).
 #include <algorithm>
 #include <chrono>
@@ -128,7 +128,7 @@ int k3a(const std::string& snap, const std::string& ids_path, const std::string&
   const uint32_t max_len = 32768;
   CHECK(size_t(at[npts - 1]) + 64 <= max_len && size_t(at[npts - 1]) <= all.size());
   if (have_oracle)
-    std::printf("K3a (2026-09-26 ruling): last-row logits cosine against the CPU oracle (%s) at"
+    std::printf("K3a (as redefined 2026-09-26): last-row logits cosine against the CPU oracle (%s) at"
                 " %zu prefix lengths of %s; bar per backend: mean(flash) >= mean(composed) - 1e-6\n",
                 oracle_path.c_str(), npts, ids_path.c_str());
   else
@@ -177,7 +177,7 @@ int k3a(const std::string& snap, const std::string& ids_path, const std::string&
     if (have_oracle) std::printf("  %s: mean cos vs oracle flash %.9f, composed %.9f (flash - composed %+.3e) -- %s\n",
                 runtime::prefill_backend_name(b), mean[0], mean[1], mean[0] - mean[1],
                 pass ? "PASS" : "FAIL");
-    // Information, not a bar (dropped by the ruling): flash against composed directly.
+    // Information, not a bar (dropped on 2026-09-26): flash against composed directly.
     size_t div = last[0].gen.size();
     for (size_t i = 0; i < last[0].gen.size(); ++i)
       if (last[0].gen[i] != last[1].gen[i]) { div = i; break; }
@@ -229,11 +229,11 @@ int k3b(const std::string& snap, const std::string& ids_path) {
   return 0;
 }
 
-// Spec 12b Q3 at 32k: the int8 KV cache against the bf16 one, flash mode (int8 has no
+// at 32k: the int8 KV cache against the bf16 one, flash mode (int8 has no
 // composed path), on l0-int8 and l0, at max_len 32768. Each prefix length (4096, 8192,
 // 16384, 32704, or the oracle file's) is prefilled in a bf16-KV engine and then in an
 // int8-KV engine - one engine at a time: two do not fit beside each other.
-//   bar (from the Qwen3.8 repeat of 12a): last-row
+//   bar (from the Qwen3.8 repeat of the KV int8 probe): last-row
 //   logits 1 - cos(int8, bf16) <= 2e-3 at every depth and <= 5e-4 averaged over the depths,
 //   every logit finite; with the oracle file, also mean cos vs oracle drop (bf16 - int8)
 //   <= 5e-4. One row's 1 - cos has a heavy tail (the repeat's rotkv: 7.7e-5 at the 4096 row,
@@ -241,7 +241,7 @@ int k3b(const std::string& snap, const std::string& ids_path) {
 //   bar only catches breakage and the mean carries the 5e-4.
 //   Information: the argmax at each depth and the first differing step of 64 greedy ids.
 int kv8(const std::string& snap, const std::string& ids_path, const std::string& oracle_path) {
-  constexpr double kRowTol = 2e-3, kTol = 5e-4;   // the Qwen3.8 repeat of 12a (spec 12 §8)
+  constexpr double kRowTol = 2e-3, kTol = 5e-4;   // the Qwen3.8 repeat of the KV int8 probe
   std::unique_ptr<golden::Golden> oracle;
   size_t vocab = 0;
   std::vector<int32_t> at = {4096, 8192, 16384, 32704};
@@ -257,7 +257,7 @@ int kv8(const std::string& snap, const std::string& ids_path, const std::string&
   const std::vector<uint32_t> all = golden::read_ids(ids_path);
   const uint32_t max_len = 32768;
   CHECK(size_t(at.back()) + 64 <= max_len && size_t(at.back()) <= all.size());
-  std::printf("Q3 (spec 12b): int8 KV against bf16 KV at %zu prefix lengths of %s, flash, max_len %u;"
+  std::printf("Q3: int8 KV against bf16 KV at %zu prefix lengths of %s, flash, max_len %u;"
               " bar 1 - cos <= %g per depth, <= %g mean%s\n",
               at.size(), ids_path.c_str(), max_len, kRowTol, kTol, oracle ? ", and the oracle drop" : "");
   l0::Context ctx(0);
@@ -326,13 +326,13 @@ int kv8(const std::string& snap, const std::string& ids_path, const std::string&
     std::fflush(stdout);
   }
   CHECK(ok);
-  std::puts("flash_long_test OK -- Q3 (spec 12b): int8 KV within tolerance of bf16 KV at 32k");
+  std::puts("flash_long_test OK -- Q3: int8 KV within tolerance of bf16 KV at 32k");
   return 0;
 }
 
 // Diagnostic (not a gate): flash vs composed, and yardsticks for what a harmless
 // perturbation costs at the same depth. One engine at max_len 32768, modes switched in
-// place (prefill_smoke_test's Review Focus pins that as bitwise equal to fresh engines).
+// place (prefill_smoke_test pins that as bitwise equal to fresh engines).
 int sweep(const std::string& snap, const std::string& ids_path) {
   const std::vector<uint32_t> all = golden::read_ids(ids_path);
   const uint32_t max_len = 32768;

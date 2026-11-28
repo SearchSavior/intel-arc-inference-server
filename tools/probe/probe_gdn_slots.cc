@@ -1,4 +1,4 @@
-// Spec 19 v3d Task 3 Step 1: where the GDN step's excess at 8 rows goes - the row chain or the per-row snapshots.
+// where the GDN step's excess at 8 rows goes - the row chain or the per-row snapshots.
 // probe_gdn_slots [--calls 16] [--rounds 5] [--ref-dir DIR] [--variant NAME]...
 // One list of 48 gdn_step launches (Qwen3.8's GDN layers, each at its own slice of a 48-layer state, ring and
 // slots, from live slot 0) per arm, interleaved by round after a warm-up:
@@ -11,10 +11,10 @@
 // of a gdn_step change in the same rounds. --variant adds an M = 8 slots arm from another binary of this build,
 // compared with slots_M8 (Step 2's store forms - block writes, LSC cache controls - measured this way 2026-11-13:
 // none saved more than 0.08 ms, the uncached ones cost 8-15 ms; removed).
-// Open-work 28 adds the same pair at 16 rows (probe builds over a 32-deep conv ring; every arm's ring slice is 32 deep):
+// The same pair is added at 16 rows (probe builds over a 32-deep conv ring; every arm's ring slice is 32 deep):
 //   plain_M16  probe_gdn_plain_M16      the chain over 16 rows, the state written once
 //   slots_M16  probe_gdn_slots_M16_N16  16 snapshot slots
-// Spec 32e (plan 32e Task 3): plain_M16_n1, the 16-row chain at n_active 1 - with plain_M16 (n_active 16) the link's
+// plain_M16_n1, the 16-row chain at n_active 1 - with plain_M16 (n_active 16) the link's
 // fixed part, the intercept of the per-row line (GDN_LINK_SPLIT).
 #include <algorithm>
 #include <chrono>

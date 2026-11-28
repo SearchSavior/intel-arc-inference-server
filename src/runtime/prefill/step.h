@@ -13,27 +13,27 @@
 
 namespace runtime::prefill {
 
-class Int8State;   // runtime/prefill/int8.h, spec 5's h8 path
+class Int8State;   // runtime/prefill/int8.h, h8 path
 
-// ONE chunk of at most `s.chunk_cap()` positions (plan 5d), at absolute position
+// ONE chunk of at most `s.chunk_cap()` positions, at absolute position
 // `pos`. The caller has already uploaded the chunk's ids into `s.ids` and set
 // `Control::{pos, n_active}` (after a `wait()`, because the L0 list is
 // asynchronous). This function walks all 64 layers, appending to the L0 list
-// (pure appending: every op is an L0 launch, spec 2.1).
+// (pure appending: every op is an L0 launch).
 //
 // The four persistent `l0::Mem&` are passed rather than reached through an
 // `Engine`, so this function holds no engine reference and is unit-testable.
 //
-// `q` (spec 5) is the int8 path's state and must be non-null iff `backend` is
+// `q` is the int8 path's state and must be non-null iff `backend` is
 // L0Int8. Every int4 linear's column scales must already be in it (`Engine::prefill`
 // builds them before the first chunk): `Int8State::scales` on a new weight waits on
 // the host, which a recorded chunk must never contain.
 //
-// `kv` (spec 12b) is kv_k_mem / kv_v_mem's layout (PersistentBuffers::kv_lay): at int8 the
+// `kv` is kv_k_mem / kv_v_mem's layout (PersistentBuffers::kv_lay): at int8 the
 // FA layers write the int8 rows and scales through attn_prep_kv8, then widen the raw
 // integers once and run flash with the original scale arithmetic.
 //
-// `taps` (spec 19c, a drafter - runtime/tap_drafter.h): after the input fold of layer s (`resid` = layer s - 1's
+// `taps` (a drafter - runtime/tap_drafter.h): after the input fold of layer s (`resid` = layer s - 1's
 // output) the chunk's rows r0 .. C - 1 of every tap whose site is s go to `dst` laid out [row - r0][tap][hidden]
 // bf16 (one 2D copy per tap: Context::copy_2d), i.e. the prefill's taps of the positions the drafter's ring will
 // read. Null (the default) is the walk above, unchanged. A tap of the LAST layer's output is not built here (its
@@ -45,11 +45,11 @@ struct PrefillTaps {
   uint32_t r0 = 0;
 };
 //
-// `slot` (spec 13c, an engine with sequence slots): the chunk belongs to that slot - its GDN state and conv ring
+// `slot` (an engine with sequence slots): the chunk belongs to that slot - its GDN state and conv ring
 // (one whole-model state / ring each, in place of gdn_state_mem / conv_ring_mem, which then only size-check the
 // layout) and its KV range from `kv_base` (every layer's rows and scales moved there, KvLayout::at_base: the
 // attention writes and reads the slot's positions only). `pos` is the slot's own position. Null is the walk
-// above, unchanged. Plan 19v3b Task 0: `pages` set (the slot's KV page table, its first entry), the KV range is
+// above, unchanged. `pages` set (the slot's KV page table, its first entry), the KV range is
 // paged - the attention's paged twins (runtime/prefill/attn.h) over each layer's whole cache; kv_base moves no
 // pointer then.
 struct PrefillSlot {
@@ -57,7 +57,7 @@ struct PrefillSlot {
   void* conv_ring = nullptr;
   uint32_t kv_base = 0;
   const void* pages = nullptr;
-  // Spec 31: the page table's positions (a KV page pool's sequences each own a region of kv_pages(cap) entries, so
+  // the page table's positions (a KV page pool's sequences each own a region of kv_pages(cap) entries, so
   // kv_base + pos may pass the allocation's max_len); 0: max_len.
   uint32_t positions = 0;
 };
@@ -74,7 +74,7 @@ void step_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::L
   pre(!taps || (taps->dst && taps->sites && taps->sites->size() == size_t(m.desc->layers) + 1 &&
                 taps->sites->back().empty()));
 
-// Spec 16c (pipeline parallel prefill across two B70s): step_chunk restricted to one pipeline
+// pipeline parallel prefill across two B70s: step_chunk restricted to one pipeline
 // stage's layers [st.first, st.last), on the device `cx` / `s` / `m` belong to - `m` a stage
 // model (runtime/pipeline_place.h: its layer_small / moe hold the stage's layers, indexed by
 // layer - first) and the four state buffers the stage's own (PersistentBuffers' stage
@@ -92,7 +92,7 @@ void step_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::L
 // pos / n_active (the pipeline keeps one per chunk in flight). Throws, by name, for another
 // attention or cache path; the bounds below are its contract.
 //
-// `taps` (spec 19d, a drafter across the split): step_chunk's, for the sites this stage walks - each device writes
+// `taps` (a drafter across the split): step_chunk's, for the sites this stage walks - each device writes
 // its own taps' columns of the one staging ([row - r0][tap][hidden], on the drafter's device: device 0's copies go
 // into the other card's memory). Null is the walk above, unchanged.
 void step_stage(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::LoadedModel& m,
@@ -109,7 +109,7 @@ void step_stage(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::L
   pre(!taps || (taps->dst && taps->sites && taps->sites->size() == size_t(m.desc->layers) + 1 &&
                 taps->sites->back().empty()));
 
-// Spec 17c (tensor parallel prefill, runtime::TpEngine::prefill - runtime/prefill/tp_prefill.cc): one TP card's
+// tensor parallel prefill, runtime::TpEngine::prefill - runtime/prefill/tp_prefill.cc: one TP card's
 // chunk as 2 x layers UNITS, so the units of two chunks in flight can interleave with the crossings between them.
 // Unit u is layer u / 2's mixer (u even) or MLP (u odd), on the card's slice (model::tp_card_desc, loader::load_tp):
 //
@@ -138,16 +138,16 @@ void step_tp_unit(Context& cx, KernelCache& kc, PrefillScratch& s, const loader:
                   l0::Mem& conv_ring_mem, l0::Mem& kv_k_mem, l0::Mem& kv_v_mem, const KvLayout& kv,
                   const TpUnitIo& io, PrefillBackend backend = PrefillBackend::L0, Int8State* q = nullptr);
 // After the last unit of the prompt's last chunk: the last row's fold (p0 / p1 / resid_row at that row), the final
-// norm, the card's int8 vocabulary half of lm_head (17b's gemv_i8w binary) and tp.cl's argmax over it, whose ids
+// norm, the card's int8 vocabulary half of lm_head (the tensor-parallel gemv_i8w binary) and tp.cl's argmax over it, whose ids
 // start at `id_base` with `vocab_used` real rows - the winner's id and value into ctrl (out_token / out_value,
 // cur_token, pos += n_active). The caller merges the two cards' winners, as TpEngine's decode step does.
-// Spec 17d: `normed_row` non-null when the last row's fold and final norm were already run (step_tp_final, with the
+// `normed_row` non-null when the last row's fold and final norm were already run (step_tp_final, with the
 // MTP head): the fold and the norm are skipped and lm_head reads it (p0 / p1 / resid_row unused).
 void step_tp_head(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::LoadedModel& m, void* ctrl,
                   const float* p0, const float* p1, void* resid_row, uint32_t vocab_used, uint32_t id_base,
                   const void* normed_row = nullptr);
 
-// Spec 17d: the MTP head's KV for a TP card's chunk (runtime/prefill/tp_prefill.cc). The head is whole on each card
+// the MTP head's KV for a TP card's chunk (runtime/prefill/tp_prefill.cc). The head is whole on each card
 // (loader::load_tp's `mtp`), so its front runs at the head's own shapes (`head`: the one-card descriptor) in the
 // card's scratch. step_tp_final first: the last unit's two halves (p0 card 0's, p1 card 1's) folded into every row of
 // `resid` and the final norm of every row into `hid` rows 1..C (step_mtp_kv's step 1 with the TP fold). Then
@@ -172,13 +172,13 @@ void step_tp_mtp_kv(Context& cx, KernelCache& kc, PrefillScratch& s, const loade
 // the `Control` handoff. `last_row` is the row of the last chunk that holds the
 // final position.
 //
-// `normed_row` (spec 8): non-null when the final norm of the last row has already been
+// `normed_row`: non-null when the final norm of the last row has already been
 // written there (step_mtp_kv normalises every row); the two norm launches are skipped
 // and lm_head reads it. Null is the walk above, unchanged.
 void step_head(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::LoadedModel& m,
                void* ctrl, uint32_t last_row, const void* normed_row = nullptr);
 
-// Spec 8 §3.2 (plan 8b Task 3): after `step_chunk`, the MTP head's K/V for the chunk.
+// after `step_chunk`, the MTP head's K/V for the chunk.
 // First the main model's final norm on EVERY row r into `hid` row 1 + r (bf16
 // [chunk_cap + 1][5120]; row 0 is h_{pos-1}, the caller's copy of MtpBuffers::hh row 0).
 // Then the head over the pairs (hid[r], ids[r]) = (h_{pos-1+r}, x[pos+r]) at positions
@@ -188,8 +188,8 @@ void step_head(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::Lo
 // input_layernorm, the k||v slabs of q||k||v, attn_prep), which is all a later draft
 // reads. `hctl` must hold pos = max(pos, 1) - 1 and n_active = the row count (the
 // caller sets both, like Control before step_chunk). L0 backends only (pf_gemm).
-// `kv` is the head's one layer (MtpBuffers::kv_lay.layer(...)): bf16, or (spec 12b) the
-// int8 rows and scales, written by attn_prep_chunk_kv8. Plan 19v3b Task 0: `pages` a slot's KV page table (the
+// `kv` is the head's one layer (MtpBuffers::kv_lay.layer(...)): bf16, or the
+// int8 rows and scales, written by attn_prep_chunk_kv8. `pages` a slot's KV page table (the
 // layer whole), as PrefillSlot's.
 void step_mtp_kv(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::LoadedModel& m,
                  void* hctl, uint32_t pos, uint32_t C, uint16_t* hid, const KvLayer& kv,
@@ -202,17 +202,17 @@ size_t step_mtp_kv_launches(uint32_t pos, uint32_t C);
 // what `Context::launches()` advances by. `C` is the chunk width: since the parity
 // program's S3 the composed attention issues its QK^T GEMM per 256-row block, so a chunk's
 // launch count depends on it there (Qwen3.8: 945 at C = 64, 8753 at C = 2048; step.cc's closing block).
-// Spec 6: the count follows `attn_mode()`; in Flash mode (the default) attention is one
+// the count follows `attn_mode()`; in Flash mode (the default) attention is one
 // launch per FA layer; int8 KV adds one exact raw-widening launch per FA layer.
-// Spec 14: per model - the layer counts and the gate||up slab count are the descriptor's.
-// 3l (2): `pos` is the chunk's first position - a short chunk deep in the cache splits its
+// per model - the layer counts and the gate||up slab count are the descriptor's.
+// `pos` is the chunk's first position - a short chunk deep in the cache splits its
 // attention (flash_split_span) and adds the merge per FA layer.
 // `one_card`: step_chunk's walk (false: the tp card's four-launch GDN form; a pipeline's two stages add up to true).
 size_t step_chunk_launches(const model::ModelDesc& d, PrefillBackend b, uint32_t C,
                            KvCache kv = KvCache::Bf16, uint32_t pos = 0, bool one_card = true);
 inline constexpr size_t kStepHeadLaunches = 5;   // 2 norm + lm_head + 2 argmax
-// PERF-88: on a dense model's one-card walk (and a pipeline stage's; step_tp_unit keeps h8) l0-int8's linears (the
-// MLP's, and since PERF-113 the mixer's: walk_layers) take the bf16 l0 walk on a chunk of at most this many rows
+// on a dense model's one-card walk (and a pipeline stage's; step_tp_unit keeps h8) l0-int8's linears (the
+// MLP's, and the mixer's: walk_layers) take the bf16 l0 walk on a chunk of at most this many rows
 // - pf_gemm_q4, or the slab walk with pf_gemm_small - instead of the h8 walk, whose per-chunk rotated int8
 // rebuild of every weight costs a full chunk's time whatever the rows (tools/probe/probe_int8_short.cc). Not
 // bitwise: those rows' MLP is bf16 math. The chunk is then l0's launch for launch. The probe's one layer's MLP,
@@ -223,17 +223,17 @@ inline constexpr uint32_t kInt8Bf16MlpMaxRows = 640;
 inline PrefillBackend dense_mlp_backend(PrefillBackend b, uint32_t C) {
   return b == PrefillBackend::L0Int8 && C <= kInt8Bf16MlpMaxRows ? PrefillBackend::L0 : b;
 }
-// Spec 16c: one layer's launches, and a stage's: its
+// one layer's launches, and a stage's: its
 // layers, the embed on stage 0 and the cut's fold, less the fold stage 1 resumes after - so
 // the two stages add up to step_chunk_launches plus step_cut_extra_launches (the pipeline
-// asserts it). `pos` as there (3l (2)).
+// asserts it). `pos` as there.
 size_t step_layer_launches(const model::ModelDesc& d, PrefillBackend b, uint32_t C,
                            model::LayerKind kind, KvCache kv = KvCache::Bf16, uint32_t pos = 0);
 size_t step_stage_launches(const model::ModelDesc& d, PrefillBackend b, uint32_t C,
                            const PpStage& st, KvCache kv = KvCache::Bf16, uint32_t pos = 0);
 // What the cut adds over one card: the input norm is one fused pf_res_norm on one card, at the cut the
 // fold on stage 0 plus the norm-finish on stage 1 - one launch more; and on a MoE model stage 0's last
-// combine runs without the next layer's norm (phase 3 Task 5) - one more.
+// combine runs without the next layer's norm - one more.
 size_t step_cut_extra_launches(const model::ModelDesc& d);
 
 }  // namespace runtime::prefill

@@ -1,4 +1,4 @@
-// Plan 41h Task 2 (one card): Inkling's full-visit decode / verify attention at depth, kernels only - the
+// one card: Inkling's full-visit decode / verify attention at depth, kernels only - the
 // production kol_attn pair beside probe builds of it (tools/probe/CMakeLists.txt). One arm is one list of `visits`
 // launch pairs (decode + reduce), each visit on its OWN cache over incompressible random data, timed as interleaved
 // rounds after a warm-up; the medians, the bytes the visits' caches hold over the time, and each arm's ratio to the
@@ -7,7 +7,7 @@
 //   probe_ink_attn_depth <M> <visits> <depths,...> <binary> [<binary> ...]
 // The binary's name gives its form: _KV8 the int8 cache, _T<n>_ its key blocks (the partial table's TGT).
 //   probe_ink_attn_depth pf<rows> <visits> <depths,...> <binary> [<binary> ...]
-// Task 3: the prompt flash (kol_pf_flash_attn, a full visit's PAIR form) over a <rows>-row turn at each depth; a
+// the prompt flash (kol_pf_flash_attn, a full visit's PAIR form) over a <rows>-row turn at each depth; a
 // *_SPLIT binary walks the keys in runtime::inkling2::attention_spans' spans, a *_VERIFY one in 32 spans from the
 // Control block (the deep verify's form), then kol_pf_flash_merge.
 #include <algorithm>

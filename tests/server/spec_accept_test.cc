@@ -1,4 +1,4 @@
-// Host-only (spec 8 M4, plan 8c Task 1): the speculative acceptance rule over
+// Host-only: the speculative acceptance rule over
 // synthetic logits rows. No device.
 #include <algorithm>
 #include <cmath>
@@ -109,7 +109,7 @@ void chi_square_case(const Sampling& s, const char* name) {
   CHECK(chi2_pvalue(second, server::filter_probs(p.data() + V, V, s), n1.c_str()) >= 0.01);
 }
 
-// Spec 19e (plan 19e Review Focus 1): deterministic drafts (prompt lookup, q a point mass).
+// deterministic drafts (prompt lookup, q a point mass).
 // 1e6 iterations whose drafts cycle through a likely id, an unlikely one, one the filter
 // drops (p = 0) and the argmax; the emitted tokens must be distributed as filtered p_0 and,
 // given d_1 kept, p_1 - the drafts never move the distribution. The kept rate of a draft d
@@ -192,7 +192,7 @@ int main() {
     chi_square_case(s, "top_k 12, top_p 0.8, T 0.7");
     ++cases;
   }
-  // 4. Review Focus 3: one candidate left after filtering, and q(d) = 0.
+  // 4. One candidate left after filtering, and q(d) = 0.
   {
     constexpr uint32_t V = 20;
     Sampling s;
@@ -245,7 +245,7 @@ int main() {
     }
     ++cases;
   }
-  // 5. Review Focus 4: seeded reproducibility of whole iterations (drafts, then
+  // 5. Seeded reproducibility of whole iterations (drafts, then
   // uniforms, then the correction/bonus), over varying k.
   {
     constexpr uint32_t V = 40;
@@ -273,7 +273,7 @@ int main() {
     CHECK(a != c);
     ++cases;
   }
-  // 6. Spec 19e: a point-mass proposal (prompt lookup), without and with the filter; the
+  // 6. a point-mass proposal (prompt lookup), without and with the filter; the
   // one-hot edges; seeded reproducibility.
   {
     Sampling s;

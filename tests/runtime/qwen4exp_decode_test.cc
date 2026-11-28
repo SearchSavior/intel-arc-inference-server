@@ -1,5 +1,5 @@
-// qwen4exp_decode_test - spec 21-QFN-v1c Task 3, F4 on decode: Qwen3.8-Flash-Next's engine (runtime::qwen4exp) on a
-// checkpoint (the synthetic real-width ones: tools/oracle/qwen4exp_ref.py synth-ckpt; Intel's at
+// qwen4exp_decode_test - on decode: Qwen3.8-Flash-Next's engine (runtime::qwen4exp) on a
+// checkpoint (the synthetic real-width one: tools/oracle/qwen4exp_ref.py synth-ckpt; our export at
 // --layers N), no golden set needed.
 //
 //   1. plan == allocation: every device's memory_use() components equal runtime::qwen4exp::plan's (model, KV +
@@ -9,7 +9,7 @@
 //      row, every QSA layer's selection and its 512th / 513th diagnostic, every layer's persistent bytes (KV, the
 //      compressed indexer keys, the 8-slot tail rings, the GDN state and conv rings, the PLE id and conv rings) and
 //      the PLE ids, compared after the prompt and after the generation
-//   3. the injected capture (spec 21-QFN-v1 F3's debug input): its launch count printed (2 fewer a QSA layer); fed the
+//   3. the injected capture (debug input): its launch count printed (2 fewer a QSA layer); fed the
 //      free run's own selections step by step, it reproduces the free run bitwise (logits and every state) - the
 //      injection path changes where the lists come from, nothing else
 //
@@ -54,7 +54,7 @@ int main(int argc, char** argv) {
   std::string why;
   const std::string snap = qwen4exp_rig::qwen4exp_snapshot(argv[1], &why);
   if (snap.empty()) {
-    std::printf("SKIP: %s (the synthetic checkpoints: qwen4exp_oracle.sh synth-ckpt; Intel's: r31.ple_convert)\n", why.c_str());
+    std::printf("SKIP: %s (the synthetic checkpoint: qwen4exp_oracle.sh synth-ckpt; our export and its PLE file)\n", why.c_str());
     return 77;
   }
   std::vector<uint32_t> ids = qwen4exp_rig::read_ids(argv[2], 248320);
@@ -83,10 +83,10 @@ int main(int argc, char** argv) {
     CHECK_EQ(m.kv, plan[dev].kv);
     CHECK_EQ(m.decode_state, plan[dev].decode_state);
   }
-  CHECK_EQ(eng.launches(), rq::decode_launches(d, p, eng.attention()));
-  std::printf("%s: %u layers on %u device(s), %zu launches a token (%s attention), %zu with injected selections; the "
+  CHECK_EQ(eng.launches(), rq::decode_launches(d, p));
+  std::printf("%s: %u layers on %u device(s), %zu launches a token (flash attention), %zu with injected selections; the "
               "PLE table's %zu host pages read back by the device; prompt %zu ids\n", snap.c_str(), d.layers,
-              eng.devices(), eng.launches(), rq::q4_attn_name(eng.attention()), eng.injected_launches(),
+              eng.devices(), eng.launches(), eng.injected_launches(),
               eng.ple_pages_checked(), ids.size());
 
   // --- 2. two runs bitwise -----------------------------------------------------------------------------------------

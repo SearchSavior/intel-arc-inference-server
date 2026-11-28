@@ -1,16 +1,34 @@
+// Every row of Inkling's kernel tables (kernels::inkling2::kVariants, kPrefillVariants: the b70_variant rows of
+// src/kernels/CMakeLists.txt) is a binary the engine binds, and every name it binds is a row. Host only.
 #include <set>
+#include <span>
 #include <string>
 #include "check.h"
 #include "kernels/inkling2_kernels.h"
+#include "kernels/prefill/pf_kernels.h"
 
-int main(int argc, char** argv) {
+namespace {
+
+bool same(const char* what, const std::set<std::string>& want, std::span<const kernels::Variant> table) {
+  std::set<std::string> built;
+  for (const auto& v : table) built.emplace(v.name);
+  for (const auto& n : want)
+    if (!built.contains(n)) std::fprintf(stderr, "Missing Inkling %s kernel %s\n", what, n.c_str());
+  for (const auto& n : built)
+    if (!want.contains(n)) std::fprintf(stderr, "Unexpected Inkling %s kernel %s\n", what, n.c_str());
+  std::printf("Inkling %s kernel names: %zu variants\n", what, want.size());
+  return want == built;
+}
+
+}  // namespace
+
+int main() {
   namespace ink = kernels::inkling2;
   std::set<std::string> want;
   for (unsigned m = 1; m <= 8; ++m) {
     for (const auto& [k, n] : ink::kInt8Linears) want.insert(ink::int8(m, k, n));
     for (const auto& [k, n] : ink::kBf16Linears) want.insert(kernels::gemv_bf16_variant(m, k, n, {64, 1}));
     want.insert(ink::qkv(m));
-    want.insert(ink::qkv(m) + "_FULL");
     want.insert(ink::controller(m, true));
     want.insert(ink::controller(m, false));
     want.insert(ink::embed(m));
@@ -63,11 +81,37 @@ int main(int argc, char** argv) {
   for (const auto& [k, n] : ink::kDraftBf16Linears) want.insert(ink::bf16_linear(8, k, n));
   want.insert(ink::int8(1, 256, ink::D::head_rows));
   for (auto n : {ink::kDraftPrep, ink::kDraftWindow, ink::kGlue, ink::kPrep, ink::kDraftGlobal, ink::kDraftGlobalDpas, ink::kDraftRecurrent}) want.emplace(n);
-  std::set<std::string> built(argv + 1, argv + argc);
-  for (const auto& n : want)
-    if (!built.contains(n)) std::fprintf(stderr, "Missing Inkling kernel %s\n", n.c_str());
-  for (const auto& n : built)
-    if (!want.contains(n)) std::fprintf(stderr, "Unexpected Inkling kernel %s\n", n.c_str());
-  CHECK(want == built);
-  std::printf("Inkling kernel names: %zu variants\n", want.size());
+  for (const char* form : {"_PAIR_VERIFY", "_KV8_PAIR_VERIFY"}) want.insert(ink::prefill_attn(false) + form);   // deep verify
+  CHECK(same("decode", want, ink::kVariants));
+
+  // The prompt pass, one card and tp.
+  std::set<std::string> prompt;
+  for (const auto format : {common::ExpertFpFormat::Nvfp4, common::ExpertFpFormat::Mxfp8})
+    for (bool gate_up : {false, true}) {
+      prompt.insert(ink::prefill_expert(format, gate_up));
+      prompt.insert(ink::tp_prefill_expert(format, gate_up));
+    }
+  for (const std::string_view n : {ink::kPrefillGlue, ink::kTpPrefillGlue, ink::kPrefillMoe, ink::kTpPrefillMoe})
+    prompt.emplace(n);
+  for (const std::string_view prep : {ink::kPrefillPrep, ink::kTpPrefillPrep}) {
+    prompt.emplace(prep);
+    prompt.insert(std::string(prep) + "_KV8");
+  }
+  for (bool local : {false, true}) {
+    prompt.insert(ink::prefill_attn(local));   // the 8-row form: inkling2_pf_attn_test's yardstick for the pair
+    prompt.insert(ink::prefill_attn(local) + "_PAIR");
+    prompt.insert(ink::tp_prefill_attn(local) + "_PAIR");
+  }
+  for (const char* form : {"_KV8", "_KV8_PAIR", "_KV8_I8S_PAIR", "_PAIR_SPLIT", "_KV8_PAIR_SPLIT", "_KV8_I8S_PAIR_SPLIT"})
+    prompt.insert(ink::prefill_attn(false) + form);
+  for (const char* form : {"_KV8_PAIR", "_KV8_I8S_PAIR"}) prompt.insert(ink::tp_prefill_attn(false) + form);
+  prompt.emplace(ink::kPrefillSort);
+  prompt.emplace(ink::kDraftContextPrefill);
+  prompt.emplace(ink::kTpDraftContextPrefill);
+  for (unsigned k : {ink::D::hidden, 3072u, 1536u}) prompt.insert("ink_int8_K" + std::to_string(k));   // the int8 pass
+  for (unsigned sn : {2u, 4u}) prompt.insert(kernels::pf_gemm_small_variant(2, 2, sn, false) + (sn == 2 ? "_INK" : ""));
+  for (const std::string& n : {kernels::pf_gemm_variant(false), std::string("pf_gemm_T0_CS"), std::string("pf_ink_slab"),
+                               kernels::pf_gemm_i8_variant(false)})
+    prompt.insert(n);
+  CHECK(same("prompt", prompt, ink::kPrefillVariants));
 }

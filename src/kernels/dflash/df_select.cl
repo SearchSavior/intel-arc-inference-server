@@ -1,4 +1,4 @@
-// df_select.cl - spec 19b: DFlash 2's candidate selector walk (spec 19 §2 "The walk"), or DFlash v1's per-row pick,
+// df_select.cl - DFlash 2's candidate selector walk, or DFlash v1's per-row pick,
 // over df_topk's candidates - one work-group, K sequential rows. Twin: tests/kernels/dflash_ref.h edge_scores() /
 // choose(); the semantics are dflash_ref.py's score_edges / selector_walk (vLLM dflash2/speculator.py).
 //
@@ -12,10 +12,10 @@
 //           (seed, position, token) always draws the same uniform; the salt keeps draft noise off the target's)
 //     write the readback (`out`, runtime/dflash/dflash_control.h's DFlashDraftOut words): ids[j], chosen[j], the
 //           row's candidates, unary and realized scores S; and ctrl.cur_token[1 + j] = the id - the verify list's
-//           draft rows (spec 8 / 19e: Engine::verify reads cur_token[1..k]).
+//           draft rows (Engine::verify reads cur_token[1..k]).
 //
 // hid is the selector's hidden_projection over the block's rows, [M][RANK]: row j + 1 is mask row j's.
-// SEL_CAP (plan 41k, V2): S[c] = SEL_CAP · tanh((unary[j][c] + Σ) / SEL_CAP) - selector_softcap_mode after_correction,
+// SEL_CAP: S[c] = SEL_CAP · tanh((unary[j][c] + Σ) / SEL_CAP) - selector_softcap_mode after_correction,
 // the unary logits uncapped (df_topk_stage2's softcap 0); without it S[c] as above.
 #pragma OPENCL FP_CONTRACT OFF
 
@@ -77,9 +77,9 @@ inline float murmur3_uniform(uint seed_lo, uint seed_hi, uint pos, uint key) {
   return (float)(h >> 16) * 0x1p-16f + ((float)(h & 0xFFFFu) + 0.5f) * 0x1p-32f;
 }
 
-// SEQS (plan 19v3b, the batched draft): grid (blocks) - block z of the row table (df_prep.cl's `seqs`) walks its own
+// SEQS (the batched draft): grid (blocks) - block z of the row table (df_prep.cl's `seqs`) walks its own
 // rows: its anchor, pos, K, temperature and seed from the table, its candidates at head rows row0 + j (hid row
-// row0 + j + 1), its drafts into its slot's Control (ctrl<z>) and readback (out<z>). ROWS (plan 40a Task 4): the
+// row0 + j + 1), its drafts into its slot's Control (ctrl<z>) and readback (out<z>). ROWS: the
 // table's and the selector projection's rows (32: four blocks of up to MAXR), MAXR's by default.
 #ifndef ROWS
 #define ROWS MAXR
@@ -104,7 +104,7 @@ __kernel void df_select(__global uint* restrict ctrl, __global const uint* restr
                         __global const float* restrict hid, __global const ushort* restrict pred,
                         __global const ushort* restrict succ, __global uint* restrict out) {
 #endif
-#ifdef FOLD   // spec 19v2: the int4 selector projection's split-K slices, folded once a row for every candidate
+#ifdef FOLD   // the int4 selector projection's split-K slices, folded once a row for every candidate
   __local float folded[RANK];
 #endif
   __local float part[TOPK * QS];
@@ -177,7 +177,7 @@ __kernel void df_select(__global uint* restrict ctrl, __global const uint* restr
     if (lid < TOPK) {
       float t = 0.0f;
       for (uint q = 0; q < QS; ++q) t = t + part[lid * QS + q];
-#ifdef SEL_CAP   // plan 41k: the softcap after the correction (Inkling's drafter; its unary arrives raw)
+#ifdef SEL_CAP   // the softcap after the correction (Inkling's drafter; its unary arrives raw)
       s[lid] = SEL_CAP * tanh((uj[lid] + t) / SEL_CAP);
 #else
       s[lid] = uj[lid] + t;

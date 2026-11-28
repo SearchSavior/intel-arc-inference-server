@@ -1,4 +1,4 @@
-// Spec 8 §3.2 (plan 8b Task 3, Review Focus 2): prefill fills the MTP head's KV.
+// prefill fills the MTP head's KV.
 //
 // The head's K/V at position p is a function of (h_p, x[p+1], p) only. The GATE isolates
 // what this task wrote - the chunked head fill - from the main model: the prefill's own
@@ -12,10 +12,10 @@
 // steps, main model at M = 1 too). That comparison includes the main model's own
 // prefill-vs-decode difference, which is not this plan's: on 2026-09-28 it measured median
 // 0.99971 with 15 rows below 0.9 - rows where the main hidden itself differs (h cosine
-// 0.27 at row 2091). Plan 8b's text asked for the per-row 0.9999 bar against that run;
-// the spec 8 amendment records why the gate moved to the isolating reference above.
+// 0.27 at row 2091). text asked for the per-row 0.9999 bar against that run;
+// the gate moved to the isolating reference above.
 //
-// Review Focus 2: row n-1 has no next id during prefill. After the prefill, one MTP
+// row n-1 has no next id during prefill. After the prefill, one MTP
 // iteration: draft(3) fills row n-1 at M = 1 (the reference fill) and verify(3)'s head
 // rows rewrite it at M = 4 from the same inputs; the two must agree at >= 0.9999.
 //
@@ -41,7 +41,7 @@
 
 namespace {
 constexpr size_t kRow = 4 * 256;   // one position of the head's K (or V), bf16
-const size_t H = model::qwen38().hidden;   // spec 15b: the descriptor's
+const size_t H = model::qwen38().hidden;   // the descriptor's
 
 double cos_bf16(const uint16_t* a, const uint16_t* b, size_t n) {
   double ab = 0, aa = 0, bb = 0;
@@ -88,7 +88,7 @@ Cmp compare(const HeadKv& a, const HeadKv& b, uint32_t rows, double bar) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  b70test::take_chunk_cap_arg(argc, argv);   // plan 5d: --chunk-cap 4096 (the test seam)
+  b70test::take_chunk_cap_arg(argc, argv);   // --chunk-cap 4096 (the test seam)
   const std::string snap = argc > 1 ? argv[1] : "urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ";
   std::vector<uint32_t> ids = golden::read_ids("tests/golden/prompts/long32k.ids");
   const uint32_t n = 4096;
@@ -122,7 +122,7 @@ int main(int argc, char** argv) {
     const uint32_t pending = ctl->cur_token[0];
     const HeadKv got = read_head(imm, e, n);
 
-    // Review Focus 2: row n-1 by the first draft (M = 1), then by verify(3) (M = 4).
+    // row n-1 by the first draft (M = 1), then by verify(3) (M = 4).
     e.draft(3);
     const HeadKv d1 = read_head(imm, e, n);
     e.verify(3);

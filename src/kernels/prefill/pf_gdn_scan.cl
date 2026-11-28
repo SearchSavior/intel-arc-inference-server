@@ -1,9 +1,9 @@
 // pf_gdn_scan.cl - `gdn_chunk` part C: the chunk-to-chunk sequential state
-// scan. Three entry points share one file: `pf_gdn_scan` (ruling A27's vector
-// kernel, the default until 2026-09-23), the D3 entry `pf_gdn_scan_dpas_split` - the walk's scan since 2026-09-23 (its
+// scan. Three entry points share one file: `pf_gdn_scan` (vector
+// kernel, the default until 2026-09-23), the split-bf16 entry `pf_gdn_scan_dpas_split` - the walk's scan since 2026-09-23 (its
 // selector, B70_PREFILL_GDN_SCAN, went in the zero-config cleanup; the vector entry
-// stays compiled, unbound). Since open-work 3n the split entry reads `A2` as the packed
-// hi / lo words `pf_gdn_A2_hilo` writes; its pre-3n text, which split `A2` itself, is
+// stays compiled, unbound). Since the packed-A2 change the split entry reads `A2` as the packed
+// hi / lo words `pf_gdn_A2_hilo` writes; its earlier text, which split `A2` itself, is
 // kept as `pf_gdn_scan_dpas_split_staged` for the bitwise tests (the vector entries
 // still read `pf_gdn_A2`'s fp32 tile).
 // It is the only kernel in the GDN family that touches `gdn_state`.
@@ -11,8 +11,8 @@
 // ---------------------------------------------------------------------------
 // THE DPAS REWRITE WAS BUILT, MEASURED AND REVERTED (2026-09-05)
 // ---------------------------------------------------------------------------
-// A27's verdict on this kernel was "under 1.5 ms needs DPAS, not another vector
-// mapping" (27% FMA density x 0.52 instructions/XVE/clock). Ruling A28 option
+// The verdict on this kernel was "under 1.5 ms needs DPAS, not another vector
+// mapping" (27% FMA density x 0.52 instructions/XVE/clock). Option
 // (c) made that its own task; `pf_gdn_scan_dpas` was the result (launched by nothing,
 // removed 2026-11-15; git keeps it) and docs/prefill-gdn-scan-dpas-2026-09-05.md is its record.
 //
@@ -35,7 +35,7 @@
 //     (prompt, checkpoint) cosines did not move at all; this is a single-point
 //     sensitivity, as is the token flip on the OTHER checkpoint.
 //
-// **The cause is D2's own arithmetic and not a defect.** DPAS takes bf16
+// **The cause is the single-bf16 form's own arithmetic and not a defect.** DPAS takes bf16
 // operands, and the fp32 quantities this kernel contracts are the recurrent
 // state and the intermediates built from it, so feeding them to DPAS means
 // rounding them: R1 (`S` into `w.S`), R2 (`vn` into the A2 term), R3 (`vn *
@@ -47,19 +47,19 @@
 // (max rel 3.506e-02 -> 3.534e-02, +0.8%) while one real prompt's 60th GDN layer
 // lost 6.84x of `1 - cos` and one token flipped on the other checkpoint.
 //
-// The separately pre-registered D3 split-bf16 experiment carries `S`, `D` and
+// The separately pre-registered split-bf16 experiment carries `S`, `D` and
 // (since the 2026-09-23 fix) `A2` as bf16 hi/lo pairs (`hi = rne(x)`,
 // `lo = rne(x - hi)`) so the DPAS operands retain residual information.  Its
 // bounded opt-in arithmetic, gates and evidence are in
 // docs/12-kernels.md ("How the prefill kernels got here") and
 // docs/12-kernels.md ("How the prefill kernels got here").  **R2, the single bf16
-// rounding of `vn` in the `A2*vn` term, is the one D2 rounding D3 keeps** - a
+// rounding of `vn` in the `A2*vn` term, is the one single-bf16 rounding the split form keeps** - a
 // 2x2 on the golden gate measured its effect as nil while `A2`'s was the whole
-// failure (entry (3)'s block below).  None of this alters the D2 result or the
+// failure (entry (3)'s block below).  None of this alters the single-bf16 result or the
 // vector default, which is still what `gdn.cc` binds.
 //
 // ---------------------------------------------------------------------------
-// The tile mapping of `pf_gdn_scan` - ruling A25/A27, unchanged
+// The tile mapping of `pf_gdn_scan` - unchanged
 // ---------------------------------------------------------------------------
 // The grid is (48 v-heads, 4 state-column chunks) = 192 work-groups of 256 = 16
 // subgroups of 16 lanes. Work-group `(h, c)` owns state columns `[32c, 32c+32)`
@@ -73,7 +73,7 @@
 // band-tree reductions each, five barriers per tree, with only `sgid == 0` - 16
 // of 256 work-items - running the epilogue. That is 640 barriers per 64-position
 // sub-chunk and it measured **15.071 ms per GDN layer per chunk**, 35.1% of the
-// whole `--parallel 4096` walk. Ruling A25's rewrite:
+// whole `--parallel 4096` walk. The rewrite:
 //
 //   * the chunk-START `S` tile is staged **once per sub-chunk** into
 //     `Ss[128][32]` fp32 (16 KB SLM), written straight out of the work-items'
@@ -119,10 +119,10 @@
 // of `exp(g_j)`. This is a named source of the state band that
 // `tests/prefill/gdn_chunk_test.cc` records, and it is a far smaller term than
 // Q1-Q4's four bf16 roundings in `pf_gdn_wu`
-// (docs/prefill-l1-preregistration-2026-09-05.md §2.2).
+// (docs/prefill-l1-preregistration-2026-09-05.md).
 //
 // **The SECOND source, new with A25 and pre-registered before it was built**
-// (docs/prefill-gdn-scan-2026-09-05.md §1.3): both 128-term contractions above
+// (docs/prefill-gdn-scan-2026-09-05.md): both 128-term contractions above
 // now run as ONE ascending-k `fma` chain per output instead of
 // `gdn_step.cl:52-65`'s 16-band tree. Algebraically identical, differently
 // rounded, and it is why A22's 3.506e-02 is not this kernel's bar. The token
@@ -137,7 +137,7 @@
 //      = 24.5 KB.
 
 // Unset GDN_K_HEADS / GDN_V_HEADS (every Qwen3.8 and Agnes command line) these are
-// Qwen3.8's, token for token; spec 15d: -DGDN_K_HEADS / -DGDN_V_HEADS give another
+// Qwen3.8's, token for token; -DGDN_K_HEADS / -DGDN_V_HEADS give another
 // model's (Ornith 16 / 32), named `_GK<k>V<v>`.
 #ifndef GDN_V_HEADS
 #define HEADS 48
@@ -177,7 +177,7 @@
 #define SB_LD 17          /* SbW / VNbW row stride in UINTS (34 ushorts): odd */
 #define DT_LD 33          /* DtW row stride in UINTS (66 ushorts): odd */
 #define A2_BLKS 10        /* the live (nt, kb) blocks of A2^T: kb <= nt */
-/* Open-work 3n: `pf_gdn_A2_hilo`'s packed A2 per (sub-chunk, head), in uints - the hi words of the
+/* `pf_gdn_A2_hilo`'s packed A2 per (sub-chunk, head), in uints - the hi words of the
    A2_BLKS blocks, then the lo words. pf_gdn_wy.cl and src/runtime/prefill/gdn_a2_pack.h say the same. */
 #define A2HL_LO (A2_BLKS * SG * DM)       /* 1,280: the lo words' offset */
 #define A2HL_WORDS (2 * A2HL_LO)          /* 2,560 uints = 10,240 B */
@@ -218,7 +218,7 @@ void __builtin_IB_lsc_prefetch_global_uint(const __global uint* base, int off, e
 #endif
 
 // ---------------------------------------------------------------------------
-// (3) `pf_gdn_scan_dpas_split` - D3's opt-in split-BF16 probe.
+// (3) `pf_gdn_scan_dpas_split` - the opt-in split-BF16 probe.
 //
 // `S`, the update `D` and (since 2026-09-23) the intra-chunk `A2` each have
 // independent hi/lo BF16 DPAS chains, while the master state and every chain
@@ -228,7 +228,7 @@ void __builtin_IB_lsc_prefetch_global_uint(const __global uint* base, int off, e
 // for the fix below.
 //
 // **Why `A2` is split and `vn` is not (MEASURED, not argued).**  As shipped on
-// 2026-09-20 this entry left `A2*vn` as D2's single-BF16 "controlled variable",
+// 2026-09-20 this entry left `A2*vn` as the single-BF16 "controlled variable",
 // both operands rounded once.  That term is a DIRECT additive contributor to
 // `o` (the formula ~line 99), and `o` is what every later layer reads, so it
 // fails the golden gate: `prefill_gate_l0_test` 92/93 with the code prompt's
@@ -251,7 +251,7 @@ void __builtin_IB_lsc_prefetch_global_uint(const __global uint* base, int off, e
 // in each product (bf16 x bf16 -> fp32) and the two chains are combined once,
 // in fp32, after the last position block - the treatment `S` and `D` get.
 //
-// **Open-work 3n (2026-11-10): `A2`'s limbs come from global, packed.**  The
+// **`A2`'s limbs come from global, packed (2026-11-10).**  The
 // entry used to stage `A2`'s fp32 tile into two SLM arrays every sub-chunk -
 // `hi = rne(x)`, `lo = rne(x - hi)`, two bf16 per uint in the DPAS B-operand
 // order - which cost 10,240 B of SLM (40,448 B a work-group: 3 resident per
@@ -433,7 +433,7 @@ __kernel void pf_gdn_scan_dpas_split(__global const ushort* restrict xb,
         const float vnv = live ? (bf16f(ua[m]) - (hf[m] + lf[m])) : 0.0f;
         const float d = vnv * sc;
         const ushort dh = rne_bf16(d);
-        vb[m] = rne_bf16(vnv);  // controlled D2 A2*vn operand
+        vb[m] = rne_bf16(vnv);  // controlled single-bf16 A2*vn operand
         dthi[(size_t)m * (2 * DT_LD)] = dh;
         dtlo[(size_t)m * (2 * DT_LD)] = rne_bf16(d - bf16f(dh));
       }
@@ -591,7 +591,7 @@ __kernel void pf_gdn_scan_dpas_split(__global const ushort* restrict xb,
 }
 
 // ---------------------------------------------------------------------------
-// (3b) `pf_gdn_scan_dpas_split` EXACTLY as it stood before open-work 3n, kept as
+// (3b) `pf_gdn_scan_dpas_split` EXACTLY as it stood before the packed-A2 change, kept as
 //      the bitwise reference for `tests/prefill/gdn_chunk_test.cc` (case 7) and
 //      `gdn_scan_split_test`, and launched by nothing else. It reads `A2` as
 //      `pf_gdn_A2`'s fp32 tiles and splits them into hi / lo limbs in its own
@@ -702,7 +702,7 @@ __kernel void pf_gdn_scan_dpas_split_staged(__global const ushort* restrict xb,
         const float vnv = live ? (bf16f(ua[m]) - (hf[m] + lf[m])) : 0.0f;
         const float d = vnv * sc;
         const ushort dh = rne_bf16(d);
-        vb[m] = rne_bf16(vnv);  // controlled D2 A2*vn operand
+        vb[m] = rne_bf16(vnv);  // controlled single-bf16 A2*vn operand
         dthi[(size_t)m * (2 * DT_LD)] = dh;
         dtlo[(size_t)m * (2 * DT_LD)] = rne_bf16(d - bf16f(dh));
       }

@@ -150,7 +150,7 @@ void same(const Run& one, const Run& pp, const char* what) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  // A last argument dflash=DIR (plan 41k): the DFlash 2 drafter in DSpark's place, on card 1 under pp.
+  // A last argument dflash=DIR: the DFlash 2 drafter in DSpark's place, on card 1 under pp.
   std::string dflash;
   if (argc >= 4 && std::string_view(argv[argc - 1]).starts_with("dflash=")) dflash = argv[--argc] + 7;
   CHECK(argc == 3 || (argc == 4 && (std::string_view(argv[3]) == "kv8" || std::string_view(argv[3]) == "int8")));

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks for ornith_ref.py (spec 15a). CPU, tiny random weights, ~1 min (most of it building
+"""Checks for ornith_ref.py. CPU, tiny random weights, ~1 min (most of it building
 stream.py's C++ dequant on first use).
 
     test_ornith_ref.py [test_name ...]

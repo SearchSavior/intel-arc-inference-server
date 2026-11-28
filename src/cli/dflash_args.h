@@ -1,9 +1,9 @@
 #pragma once
-// Spec 19c: `--spec dflash` - speculative decoding with a DFlash drafter (spec 19 §5) - for b70-serve and b70-decode
-// (--ids), the Qwen3.5 family's engine (runtime::Engine); spec 19d: and b70-serve --parallel pp (runtime::PipelineEngine,
+// `--spec dflash` - speculative decoding with a DFlash drafter - for b70-serve and b70-decode
+// (--ids), the Qwen3.5 family's engine (runtime::Engine); and b70-serve --parallel pp (runtime::PipelineEngine,
 // the drafter on device 1 beside lm_head). The flags (cli/spec_args.h has --spec itself):
 //
-//   --spec dflash          the proposer is the drafter (spec 19 decision 3: one per server; the MTP head is not
+//   --spec dflash          the proposer is the drafter (one per server; the MTP head is not
 //                          loaded)
 //   --draft-model PATH     the drafter, required (it takes VRAM from the context, so
 //                          the model is a deliberate choice, no default): a snapshot directory or a repo id in the
@@ -12,7 +12,7 @@
 //                          here
 //   --spec-max K           the deepest block, 1..7 (default 7: DFlash 2's block of 8 - 1)
 // The drafter's linears are int4 g64 for an AutoRound int4 export, the default (its own packed linears,
-// resolve_format), else int8 (spec 19 decision 2: per-row RTN at load; --draft-format went in the zero-config cleanup -
+// resolve_format), else int8 (per-row RTN at load; --draft-format went in the zero-config cleanup -
 // Args::format stays the tests' seam). Its AdaptiveK cost table is MtpCost::dflash's (--spec-cost went with it).
 //
 // What is refused here, by name, before the device (each is a later stage's, or has no binaries):
@@ -44,8 +44,11 @@ namespace cli::dflash {
 
 // Our packed int4 drafter (the probes name it; check_flags' message offers it).
 inline constexpr const char* kPackedDrafter = "urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound";
-// Plan 19v3b: the requests at once a card serves with --spec dflash (its sequence slots, one batched draft for the
-// active ones). BENCHMARKS "Slots (spec 19 v3b)": the served record gives four requests 0.97 of MTP's throughput
+// The bf16 release it was exported from (loads as int8); b70-serve's --spec auto takes it when the packed one is not
+// in the HF cache.
+inline constexpr const char* kBf16Drafter = "z-lab/Qwen3.8-27B-DFlash2";
+// the requests at once a card serves with --spec dflash (its sequence slots, one batched draft for the
+// active ones). BENCHMARKS "Slots": the served record gives four requests 0.97 of MTP's throughput
 // (the rule: 4 at >= 0.92 of MTP, else 2).
 inline constexpr uint32_t kDflashSlots = 4;
 
@@ -68,7 +71,7 @@ inline void check_flags(const Args& a) {
     throw std::runtime_error("--spec-max with --spec dflash expects 1..7 (the drafter's block of 8)");
 }
 
-// The engine's refusals (see the header). Spec 19d: `pipeline_served` - the caller serves two cards with the drafter
+// The engine's refusals (see the header). `pipeline_served` - the caller serves two cards with the drafter
 // (b70-serve).
 inline void check_engine(const Args& a, bool pipeline, runtime::KvCache, bool pipeline_served = false) {
   if (!a.on) return;
@@ -83,7 +86,7 @@ inline void resolve_format(Args& a) {
   if (a.on && loader::DFlashCheckpoint(a.model).packed()) a.format = loader::DraftFormat::Int4G64;
 }
 
-// Spec 19v2 C3: int8 heads use the 2-bit candidate head with exact rescore.
+// int8 heads use the 2-bit candidate head with exact rescore.
 inline bool candidate_head(bool int8_head) {
   return int8_head;
 }
@@ -106,7 +109,7 @@ struct Loaded {
   uint32_t head_rows = 0;
   runtime::DrafterPlan plan;
 };
-// Spec 19d (two cards): the planner's term before the drafter is loaded - read off its checkpoint (config.json, the
+// two cards: the planner's term before the drafter is loaded - read off its checkpoint (config.json, the
 // shards' shapes) against the WHOLE target as loaded on device 0, so the split and max_len account for it; the
 // weights are then loaded onto device 1 beside the stage model (load(), below).
 inline runtime::DrafterPlan plan_only(const Args& a, const loader::LoadedModel& target) {
@@ -131,7 +134,7 @@ inline Loaded load(l0::Context& ctx, const Args& a, const loader::LoadedModel& t
   return l;
 }
 
-// PERF-123: with the MTP head (`mtp_on`) over Qwen3.8's or Ornith's int8 head on one card, the head's 2-bit copy the
+// with the MTP head (`mtp_on`) over Qwen3.8's or Ornith's int8 head on one card, the head's 2-bit copy the
 // greedy verify lists scan for candidates (loader::LoadedModel::cand_head), built before the plan so its bytes are in
 // the model's total. A DFlash drafter brings its own (runtime::TapDrafter::candidate_head2); nothing to do then.
 inline void main_candidate_head(l0::Context& ctx, loader::LoadedModel& m, bool mtp_on) {

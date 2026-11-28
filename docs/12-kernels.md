@@ -69,7 +69,7 @@ Three instruments produce the numbers in this doc:
 - timing loops inside a kernel's own test, for the two token-boundary kernels whose cost is a few microseconds.
   Those loops print and never assert.
 
-Figures are measured unless the text says they are derived (arithmetic over measured inputs) or estimated.
+Figures are measured unless the text says they are computed (arithmetic over measured inputs) or projected.
 
 Weight buffers in every probe are filled with random nibbles, never a repeated value. The B70 losslessly
 compresses device-local memory, so a buffer of one repeated word reads back faster than the 638 GB/s peak, and
@@ -77,8 +77,8 @@ any timing taken from it is fiction ([01-hardware.md](01-hardware.md)). Real wei
 cache line, and so is the probes' data.
 
 Most per-kernel numbers were taken on the first driver stack, on one card at a context depth of 4096. They are
-kept as evidence for why a kernel is shaped as it is, not as today's speed. Today's speeds are in the
-[README](../README.md#speed).
+kept as evidence for why a kernel is shaped as it is, not as the current speed. The current speeds are in the
+[README](../README.md#performance).
 
 ---
 
@@ -234,7 +234,7 @@ What it showed, and what still holds:
    while layout 1 reaches 559. The cause is presumably DRAM channel or bank aliasing on the power-of-two stride.
    That is an inference from the data, not a measured cause, since nothing in this project reads a
    memory-controller counter. What is measured is that the penalty is real, reproducible and confined to N = 2^k,
-   and that is why `qkv‖z` is layout 1 today.
+   and that is why `qkv‖z` is layout 1.
 2. Split-K is worth about 2× exactly at N = 5120 (259 to 533 GB/s, and 261 to 531, at `S = 16` in that run) and is
    not universal: at N = 14336 and 16384 splitting costs a few percent.
 3. The `S` curve is not monotonic (`out_proj` read 259 / 451 / 467 / 453 / 533 across S = 1..16), and one cell of
@@ -254,7 +254,7 @@ reproduced in this doc.
 - Shuffle-broadcast of the activations (hold `x` in registers and broadcast to all lanes) instead of the plain
   `vload8` whose 16 lanes read one cache line: not measured. `x` is 10 KB and stays in L1, against a weight stream
   three orders of magnitude larger. The 533 to 584 GB/s the linears reach (90 to 99% of the measured 590 GB/s; 83
-  to 92% of the 638 GB/s peak, derived) is consistent with that, though not proof. It is the first thing to try
+  to 92% of the 638 GB/s peak, computed) is consistent with that, though not proof. It is the first thing to try
   if a profile ever disagrees.
 - SIMD32: not measured; it halves the sub-group count where the fill is already the problem.
 - fp32 against half accumulation: fp32 was chosen because the partials are summed by another kernel and the bf16
@@ -318,7 +318,7 @@ split one 16-column tile's K, each into its own accumulator, merged through SLM.
 and `{16, 16}` otherwise.
 
 `lm_head` (N = 248320) needs neither knob: 3880 work-groups, 584 GB/s in the probe (99% of the 590 GB/s the
-bandwidth probe measures through the same launch path; 92% of the 638 GB/s peak, derived). There is nothing to
+bandwidth probe measures through the same launch path; 92% of the 638 GB/s peak, computed). There is nothing to
 recover.
 
 ### a‖b, and the lesson it taught
@@ -390,7 +390,7 @@ drafter's int8 linears.
 before, so plain decode did not change. M >= 2 binds `gemm_sm` for the shapes that have a row in
 `kernels::kSmallMTuning`, and `gemv` for the rest. There is no user flag (`CaptureOptions::force_linear` exists
 for tests and probes). The consequence is the one the golden gate documents
-([14-golden-gate.md](14-golden-gate.md)): verify rows are no longer bitwise a plain step's rows, so speculative
+([14-golden-gate.md](14-golden-gate.md)): verify rows are not bitwise a plain step's rows, so speculative
 output is judged against an f32 reference.
 
 ### Tuning
@@ -570,13 +570,13 @@ chain the host reproduces exactly, and only the final product carries `exp`'s sl
   the kernel.
 
 The 2-ulp bar is a contract, not an observation. OpenCL allows 3 ulp on `exp` where the host's `expf` is about
-0.5, and today's driver matches the host on every value tested. The bar stays so that a driver update may change
+0.5, and the driver matches the host on every value tested. The bar stays so that a driver update may change
 `exp` without failing the test, while a change in the arithmetic still will.
 
 The `resid` check has a known weakness, found by mutating the kernel. `resid` bit-identity is a necessary but weak
 check of the order of stage A's `s = 0 … S_PREV-1` fold: reversing that loop did not fail `prep_test`, because the
 fp32 sum is rounded to bf16 immediately, and an fp32 last-ulp reordering only survives if it lands on a bf16
-rounding boundary (estimated at about 0.3 expected crossings over 5120 elements, usually none). `prep_res_norm` is
+rounding boundary (about 0.3 expected crossings over 5120 elements, usually none). `prep_res_norm` is
 still run against a reference with the same loop text, and the golden gate walks 64 layers of real rows, which pin
 the order, but an edit to stage A's `s` loop alone is not covered. Closing the gap would mean checking the fp32 sum
 before it is rounded.
@@ -1202,7 +1202,7 @@ What was tried and dropped, each on a number:
 
 - Fusing the int4 dequant into the GEMM mainloop. Both variants were bitwise identical to the two-pass path over
   all 71,303,168 outputs, and both were slower. The dequant pass already runs at about 546 GB/s (93% of the measured
-  590; 86% of the 638 GB/s peak, derived), so only 0.826 ms is in it at that shape, while doing the same arithmetic
+  590; 86% of the 638 GB/s peak, computed), so only 0.826 ms is in it at that shape, while doing the same arithmetic
   in the mainloop cost 2.759 ms even issued once per weight.
 - W4A8 on the mixed 4-bit by 8-bit DPAS: 1.017× the bf16 control (0.965× counting the activation quantiser),
   against a bar of 1.53×, and 2.79% relative L2 error from activation outliers (see
@@ -1464,7 +1464,7 @@ run.
 built, all `memcmp`-equal to the default: `register` (T in its own SLM array with zero row barriers), `private`
 (zero barriers, with a per-lane array lowered to scratch memory) and `1bar` (in place, with one barrier a row). Per
 layer and chunk they measured: default 0.7656 ms, `register` 1.2073 (+57.7%, its 32 KiB of SLM halves occupancy),
-`private` 0.8708 (+13.7%), `1bar` 0.7479 (−2.3%). All 128 barriers together are worth about 3.4 ms (derived), 4.6%
+`private` 0.8708 (+13.7%), `1bar` 0.7479 (−2.3%). All 128 barriers together are worth about 3.4 ms (computed), 4.6%
 of the row; the row is the serialised recurrence and its SLM traffic. Any future attempt has to change the
 algorithm (a block-recursive inversion, a different numerical approach), not the synchronisation.
 
@@ -1491,7 +1491,7 @@ The question was how to make `pf_flash_attn` faster. It took 116.3 ms for the at
 - The structural ceiling is operand bandwidth. With 8 rows per sub-group every K and V B-operand serves one
   `dpas.8x8`: 576 B of operands per DPAS, against the production GEMM's 192 B. Going past vLLM needs 16 or 32 rows
   per sub-group, which at head_dim 256 forces O to be split on the dimension across sub-groups with P exchanged
-  through SLM (what oneDNN does); whether that is needed was left to a probe. Estimated remaining levers:
+  through SLM (what oneDNN does); whether that is needed was left to a probe. Remaining levers, by projection:
   cooperative 2D prefetch of the next K and current V plus a split barrier per tile (1.1× to 1.3×), the split
   dimension (1.3× to 1.8× beyond that), and larger K messages (1.0× to 1.1×).
 - What shipped: 8 rows per work-group first (attention 101 ms, from 117), then `exp2` as well (81 ms). The `exp2`

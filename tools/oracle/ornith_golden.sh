@@ -1,6 +1,6 @@
 #!/bin/bash
-# tools/oracle/ornith_golden.sh - spec 15a's Ornith reference ON THE MAC, from the int4 checkpoint
-# (tools/oracle/ornith_ref.py; plan 15a "The reference from the int4 checkpoint").
+# tools/oracle/ornith_golden.sh - Ornith reference ON THE MAC, from the int4 checkpoint
+# (tools/oracle/ornith_ref.py).
 #
 #   tools/oracle/ornith_golden.sh            # from the repo (or worktree) root; detached
 #   tools/oracle/ornith_golden.sh --status   # where it is
@@ -9,14 +9,14 @@
 # g++ / ninja for stream.py's C++ dequant), capped at 28 GB like every Mac oracle run (the page
 # cache over the 23 GB checkpoint counts against the cap; uncapped, the VM grows and macOS swaps -
 # tools/oracle/README.md "The Mac path"). It runs `facts` first (stops if the checkpoint is not
-# the one spec 15 §13 read), then prose, code, cjk serially into $B70_DATA/oracle-out/ornith/golden/
+# the expected one), then prose, code, cjk serially into $B70_DATA/oracle-out/ornith/golden/
 # (<p>.golden.safetensors, <p>.log) with the MTP head's M1 reference into $B70_DATA/oracle-out/ornith/mtp-head/
 # (m1/<p>.mtp.safetensors, <p>.cont256.ids). Resumable: a prompt whose golden file and M1 file
 # both exist is skipped. Detached (`docker run -d`): it outlives the terminal; poll with --status.
 #
 # Needs: the checkpoint in the HF cache, complete -
 #   uvx --from huggingface_hub hf download urakozz/Ornith-1.5-35B-A3B-W4A16-AutoRound-GPTQ
-# (22.99 GB; plan 15a). Refuses to start while another agnes-ref-img container runs (the
+# (22.99 GB). Refuses to start while another agnes-ref-img container runs (the
 # Mac is shared: a second 28 GB oracle would swap), unless FORCE=1.
 #
 # Env: ORACLE_THREADS (default 12), MEM (default 28g), OUT_DIR, MTP_OUT_DIR, PROMPTS
@@ -45,7 +45,7 @@ if [ "${1:-}" = "--status" ]; then
 fi
 
 snap=$(ls -d "$HF/hub/$MODEL/snapshots/"*/ 2>/dev/null | head -1)
-[ -n "$snap" ] || { echo "no snapshot of $MODEL under $HF/hub (download it first, plan 15a)" >&2; exit 2; }
+[ -n "$snap" ] || { echo "no snapshot of $MODEL under $HF/hub (download it first)" >&2; exit 2; }
 if ls "$HF/hub/$MODEL/blobs/"*.incomplete > /dev/null 2>&1; then
   echo "the download is not complete ($HF/hub/$MODEL/blobs/*.incomplete)" >&2; exit 2
 fi

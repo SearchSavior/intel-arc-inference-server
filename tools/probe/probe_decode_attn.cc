@@ -1,4 +1,4 @@
-// probe_decode_attn - spec 10 P0 and P1: decode attention at depth.
+// probe_decode_attn - decode attention at depth.
 //
 //
 //   probe_decode_attn capture <snapshot> <ids> <outdir> [--steps 8] [--depths a,b,...] [--rows 4]
@@ -13,7 +13,7 @@
 //   * then (after every depth is profiled) runs R = --rows (4) plain steps from pos = depth and keeps
 //     the last FA layer's attn_q, attn_gate and attn_out after each: the q of rows
 //     m = 0..3 of an M = 4 verify at `depth`, and production's own M = 1 output for each.
-// Finally it writes that layer's KV (FA index 15) for positions [0, deepest + R) (spec 28c: R up to 8, the q of an M = 8 verify).
+// Finally it writes that layer's KV (FA index 15) for positions [0, deepest + R) (R up to 8, the q of an M = 8 verify).
 //
 // arms (P1): standalone, no checkpoint. Arm 0 is src/kernels/attn.cl's attn_decode +
 // attn_reduce compiled at the probe's M (pda_v1_M<M>); every other arm is

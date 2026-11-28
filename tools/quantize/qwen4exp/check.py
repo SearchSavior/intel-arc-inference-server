@@ -1,28 +1,26 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""Would the engine accept this Qwen3.8-Flash-Next export? (spec 21-QFN-v1b Task 1; 21q's `check` stage.)
+"""Would the engine accept this Qwen3.8-Flash-Next export? (the `check` stage of quantize_qwen4exp.sh.)
 
     check.py <checkpoint> [--ple <int8 dir>] [--sample 64]
 
 src/loader/quant.cc's rules in Python (loader::QuantConfig::parse, LinearSrc::classify,
-assert_quant_invariants) plus what spec 21-QFN-v1 §5 / plan 21-QFN-v1b fix for this family:
+assert_quant_invariants) plus what is fixed for this family:
 
-  quantization_config  bits 4, group_size 64 (ours) or 128 (Intel's), sym, desc_act false or absent,
+  quantization_config  bits 4, group_size 64, sym, desc_act false or absent,
                        quant_method auto-round | gptq, packing_format auto_round:auto_gptq; every
-                       extra_config entry bits 16, or bits 4 at g64 / g128 symmetric
-  names                exactly qwen4exp_ref.expected_names(text config, form, mtp, head_q, mtp_q) - the form
-                       read from the names (layer 0's linear_attn.in_proj_qkv.qweight: ours, .weight: intel),
-                       head_q from lm_head.qweight and mtp_q from the MTP head's expert 0 gate_proj.qweight
+                       extra_config entry bits 16, or bits 4 at g64 symmetric
+  names                exactly qwen4exp_ref.expected_names(text config, "ours", mtp, head_q, mtp_q) - head_q
+                       from lm_head.qweight and mtp_q from the MTP head's expert 0 gate_proj.qweight
                        (tools/quantize/quantize_qwen4exp.sh's export: both int4 g64); visual tensors ignored
                        (the engine skips the tower)
   dtypes / shapes      every tensor against make_synth's table of the real widths; int4 linears qweight
-                       I32 [K/8, N], scales F16 [K/g, N] (g 64; 128 for Intel's routed experts), qzeros I32
-                       [K/g, N/8] all 0x77777777, scales finite; no g_idx
+                       I32 [K/8, N], scales F16 [K/64, N], qzeros I32 [K/64, N/8] all 0x77777777, scales finite; no g_idx
   PLE                  the three I64 tensors equal the formula (qwen4exp_facts) for the config's
                        ngram_vocab_size_base / seed / vocab
   --ple <dir>          ple_int8.py's file: per head ple.h<h>.q I8 [prime_h][160] and ple.h<h>.s
                        (one scale dtype), the I64 tensors = the formula; --sample rows a head (and each
-                       head's first and last row) re-quantised from the checkpoint's shards by spec 9's
+                       head's first and last row) re-quantised from the checkpoint's shards by the engine's
                        rule: q and s equal bit for bit
 
 Exit 0 and "ACCEPTED", or exit 1 with every violation listed (the first 20).
@@ -44,14 +42,13 @@ import ple_int8 as PI  # noqa: E402
 QZ = 0x77777777
 
 
-def parse_quant_config(cfg: dict, form: str, errs: list) -> None:
+def parse_quant_config(cfg: dict, errs: list) -> None:
     q = cfg.get("quantization_config")
     if not q:
         errs.append("config.json has no quantization_config")
         return
-    want_g = 64 if form == "ours" else 128
-    if q.get("bits") != 4 or q.get("group_size") != want_g or q.get("sym") is not True:
-        errs.append(f"quantization_config: the {form} form needs bits 4, group_size {want_g}, sym true; got bits "
+    if q.get("bits") != 4 or q.get("group_size") != 64 or q.get("sym") is not True:
+        errs.append(f"quantization_config: the export needs bits 4, group_size 64, sym true; got bits "
                     f"{q.get('bits')}, group_size {q.get('group_size')}, sym {q.get('sym')}")
     if q.get("desc_act") not in (None, False):
         errs.append(f"quantization_config.desc_act {q.get('desc_act')}: activation order is not supported")
@@ -63,8 +60,8 @@ def parse_quant_config(cfg: dict, form: str, errs: list) -> None:
         b = rule.get("bits", q.get("bits"))
         if b == 16:
             continue
-        if b != 4 or rule.get("group_size", q.get("group_size")) not in (64, 128) or rule.get("sym", q.get("sym")) is not True:
-            errs.append(f"extra_config[{mod!r}] = {rule}: only bits 16, or int4 g64 / g128 sym")
+        if b != 4 or rule.get("group_size", q.get("group_size")) != 64 or rule.get("sym", q.get("sym")) is not True:
+            errs.append(f"extra_config[{mod!r}] = {rule}: only bits 16, or int4 g64 sym")
 
 
 def spec_table(t: dict, s: MS.Shape, mtp: bool) -> dict:
@@ -110,11 +107,11 @@ def check(ckpt: str, ple_dir: str | None = None, sample: int = 64, seed: int = 0
     t = MS.text_of(cfg)
     tm = PI.tensor_map(ckpt)
     names = {n for n in tm if not n.startswith("model.visual.")}
-    form = "ours" if MS.P + "layers.0.linear_attn.in_proj_qkv.qweight" in names else "intel"
+    form = "ours"
     mtp = any(n.startswith("mtp.") for n in names)
     head_q = "lm_head.qweight" in names
     mtp_q = "mtp.layers.0.mlp.experts.0.gate_proj.qweight" in names
-    parse_quant_config(cfg, form, errs)
+    parse_quant_config(cfg, errs)
     r = MS.ref()
     tc = r.text_config(ckpt, raw=cfg)
     want = set(r.expected_names(tc, form, mtp=mtp, head_q=head_q, mtp_q=mtp_q))
@@ -129,7 +126,7 @@ def check(ckpt: str, ple_dir: str | None = None, sample: int = 64, seed: int = 0
         if n.endswith((".qweight", ".scales", ".qzeros")):
             base = n.rsplit(".", 1)[0]
             N, K = shapes[base + ".weight"]
-            g = 128 if (form == "intel" and ".mlp.experts." in n) else 64
+            g = 64
             exp = {".qweight": ("I32", [K // 8, N]), ".scales": ("F16", [K // g, N]),
                    ".qzeros": ("I32", [K // g, N // 8])}["." + n.rsplit(".", 1)[1]]
             if [e["dtype"], e["shape"]] != list(exp):
@@ -192,7 +189,7 @@ def check_ple(ckpt: str, ple_dir: str, t: dict, sample: int, seed: int) -> list:
             got_s = got_s.view(torch.bfloat16) if scale == "bf16" else got_s
             if not torch.equal(torch.from_numpy(np.asarray(q[r]).copy()), wq[0]) or not torch.equal(got_s, ws):
                 errs.append(f"{ple_dir}: head {h} row {r} (global {g}, shard {g // rows_per} row {g % rows_per}) "
-                            f"is not spec 9's quantisation of the source row")
+                            f"is not the row-int8 quantisation of the source row")
                 break
     return errs
 

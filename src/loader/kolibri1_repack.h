@@ -9,16 +9,16 @@
 #include "loader/safetensors.h"
 #include "model/kolibri1.h"
 
-// Spec 20c: the host half of the Kolibri-1 loader - a checkpoint's tensors repacked into the
+// the host half of the Kolibri-1 loader - a checkpoint's tensors repacked into the
 // device layouts loader/kolibri1_layout.h sizes, with NO Level Zero, so tests/loader/
 // kolibri1_repack_test.cc runs it on any host over a synthetic checkpoint in Kolibri's naming.
 // loader::load_kolibri1 (kolibri1_loader.h) uploads what this produces, one layer at a time,
 // straight onto the layer's device (no load-then-place: the model is ~42 GB).
 //
-// **One weight format** (spec 20 §3.1): AutoRound int4 g64 symmetric in the auto_round:auto_gptq
+// **One weight format**: AutoRound int4 g64 symmetric in the auto_round:auto_gptq
 // packing - `.qweight` I32 [K/8, N], `.scales` F16 [K/64, N], `.qzeros` (0x77777777, proved by
 // assert_quant_invariants, never read), no `.g_idx` (allowed when the identity) - for every routed
-// expert, the shared expert (our export) and, in decision 2's
+// expert, the shared expert (our export) and, in the head-first order's
 // int4 arm, the attention projections; bf16 `.weight` for everything else. No compressed-tensors names, no asymmetric zero points.
 //
 // **Refusals are by name.** check_names holds the checkpoint's tensor list to kol_expected_names
@@ -28,7 +28,7 @@ namespace loader {
 
 // The attention arm from the tensor names: layer 0's `self_attn.q_proj.qweight` (Int4) or
 // `.weight` (Bf16); every q/k/v/o projection of every layer of `d` must agree, else throws
-// naming the first tensor that does not (spec 20c Task 3).
+// naming the first tensor that does not.
 model::KolAttnForm kol_attn_form(const SafetensorsSet& st, const model::Kolibri1Desc& d);
 
 // Every tensor the AutoRound export of `d` in arm `a` ships, by name - kolibri_ref.expected_names
@@ -83,9 +83,5 @@ class KolCheckpoint {
   const SafetensorsSet& set_;
   std::set<std::string> consumed_;
 };
-
-// The checks load_kolibri1 runs on config.json before any tensor is read: model::kolibri1_desc
-// (the structure, at the checkpoint's layer count) and QuantConfig::parse.
-QuantConfig check_kolibri1_checkpoint_config(const common::json::Value& config);
 
 }  // namespace loader

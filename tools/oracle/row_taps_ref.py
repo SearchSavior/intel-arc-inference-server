@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Spec 28 (the special-token logit gap): a CPU reference of single rows of Qwen3.8's forced contexts, per layer, for a
+"""(the special-token logit gap): a CPU reference of single rows of Qwen3.8's forced contexts, per layer, for a
 bisection against the engine's plain row (tools/probe/probe_row_taps.cc).
 
     row_taps_ref.py <snapshot> --cases FILE --out DIR [--dtype bf16|f32] [--exact-dequant] [--pfi8] [--batch-tokens N]

@@ -1,34 +1,34 @@
-// Spec 21-QFN-v1e Task 3 Step 3 (spec 21-QFN-v1 F5; plan 21-QFN-v1e Review Focus 2, 3, 4): Qwen3.8-Flash-Next's MTP head and spec 8's draft /
-// verify / commit on the card - GPU only (labels checkpoint;qwen4exp). The synthetic checkpoints (21-QFN-v1b's make_synth.py
-// --mtp: 4 real-width layers and the head, its bf16 experts RTN int4 g64 at load) carry it; Intel's --layers 18 when
-// present.
+// 3, 4: Qwen3.8-Flash-Next's MTP head and draft /
+// verify / commit on the card - GPU only (labels checkpoint;qwen4exp). The synthetic checkpoints (make_synth.py
+// --mtp: 4 real-width layers and the head, its bf16 experts RTN int4 g64 at load) carry it; our export's --layers 18
+// when present.
 //
 //   qwen4exp_mtp_test <checkpoint> <fixture dir> <ids> [m1] [m2] [m3] [cost] [pp2[:split]] [layers:N] [int8] [ingest]
-//                     [rows] (rows: the verify lists' per-row MoE, open-work item 48's pair against the union-read one)
+//                     [rows] (rows: the verify lists' per-row MoE, the pair against the union-read one)
 //
-// (no mode: all four). <fixture dir> holds tools/oracle/qwen4exp_mtp_fixture.py's mtp_{single,per_stream}.safetensors
-// for this checkpoint (validation: r34.fixture); without them M1 SKIPs and the rest runs.
-//   M1  the head against 21-QFN-v1a's port (tools/oracle/qwen4exp_mtp.py MtpHead, vLLM's form, the engine-format experts:
-//       RTN int4 g64 dequantised), both pre_fc_norm_hidden forms (B70_Q4_MTP_NORM): per fixture sample i the engine
+// (no mode: all four). <fixture dir> holds tools/oracle/qwen4exp_mtp_fixture.py's mtp_single.safetensors
+// for this checkpoint (validation: r34.fixture); without it M1 SKIPs and the rest runs.
+//   M1  the head against port (tools/oracle/qwen4exp_mtp.py MtpHead, vLLM's form, the engine-format experts:
+//       RTN int4 g64 dequantised): per fixture sample i the engine
 //       at pos 1 (one id prefilled), R_0 replaced by the fixture's R_i (write_mtp_R), the pending id t_i, draft(3) -
-//       steps at positions 0, 1, 2, steps 1 and 2 on step 0's list (decision 5) - against chain(R_i, [t_i], 3):
+//       steps at positions 0, 1, 2, steps 1 and 2 on step 0's list - against chain(R_i, [t_i], 3):
 //       every step's logits cosine >= 0.9999 (PROPOSED), its id tie-aware equal (golden_decision; the comparison
 //       stops at the first legitimate divergence), the last step's pre-mixer H cosine >= 0.9999 (PROPOSED);
-//   M2  (F5, Review Focus 2) verify rows are decode rows: from S0 (a prompt prefilled - a short one, and 2100 ids so
+//   M2  (F5) verify rows are decode rows: from S0 (a prompt prefilled - a short one, and 2100 ids so
 //       the selection is active) the reference is 4 plain steps (verify(0) + commit(0)); for k = 1..3 the restored S0
 //       verifies the true greedy drafts at M = k + 1 and row r is BITWISE step r: logits, route rows, every QSA
-//       layer's selection, K / V written at pos + r, the GDN state after commit(r) (PERF-51: the verify writes no
+//       layer's selection, K / V written at pos + r, the GDN state after commit(r) (the verify writes no
 //       per-row state - row r's is the committed state of a verify(k) + commit(r) from S0, against the plain step's
 //       after its commit); then commit(k) and 8 more plain ids equal the reference's;
-//   M3  (F5) greedy lossless: 64 ids by draft / verify / commit at K = 1, 2, 3 (spec 8's greedy acceptance) equal
+//   M3  (F5) greedy lossless: 64 ids by draft / verify / commit at K = 1, 2, 3 (greedy acceptance) equal
 //       generate(64) with the head - and with the head off (a second engine): the short and the 2100-id prompts;
 //   cost the verify's cost: ms a draft step and a verify at K = 0..3 (median of 16 iterations, interleaved), and per
-//       layer the union of experts over the verify rows at K = 3 (read_verify_routes: spec 22 P0.6's MTP term) -
+//       layer the union of experts over the verify rows at K = 3 (read_verify_routes.6's MTP term) -
 //       recorded, no bar.
-// Spec 28d: the verify lists' dense int4 projections and int8 head run gemm_sm at M = 2..4 (runtime::gemv_kind), so
-// their rows are no longer bitwise the M = 1 steps (spec 28 §3). M2, M3 and cost run twice: the `gemv` arm (the lists
-// forced onto gemv / gemv_i8w, CaptureOptions::force_linear - the pre-28d gates above, BITWISE, unchanged) and the
-// `gemm_sm` arm (the default) under spec 28's rules as ruled 2026-11-03 for a context without an f32 judge (none
+// the verify lists' dense int4 projections and int8 head run gemm_sm at M = 2..4 (runtime::gemv_kind), so
+// their rows are no longer bitwise the M = 1 steps. M2, M3 and cost run twice: the `gemv` arm (the lists
+// forced onto gemv / gemv_i8w, CaptureOptions::force_linear - the earlier gates above, BITWISE, unchanged) and the
+// `gemm_sm` arm (the default) under rules as ruled 2026-11-03 for a context without an f32 judge (none
 // exists for the synthetics): N4 - every verify row's logits cosine >= 0.99999 against the plain step's; N6 - the ids
 // (a verify row's argmax, the 8 after commit, M3's 64) identical to the plain run's or first differing at a near-tie
 // by the golden tie rule (tests/server/greedy_tie.h: the plain row's runner-up within 1 bf16 ulp; the comparison
@@ -57,7 +57,7 @@ namespace {
 namespace rq = runtime::qwen4exp;
 using Ids = std::vector<uint32_t>;
 constexpr uint32_t kMaxLen = 8192;
-constexpr double kCos = 0.9999;   // PROPOSED (plan 21-QFN-v1e Task 3 Step 3)
+constexpr double kCos = 0.9999;   // PROPOSED
 
 double cosine(const float* a, const float* b, size_t n) {
   double ab = 0, aa = 0, bb = 0;
@@ -89,7 +89,7 @@ Ids cycle(const Ids& base, size_t n) {
   return v;
 }
 
-// Spec 28d: `ingest` (a test flag) fills the prompts one replay per id (Engine::ingest: the plain step with the head's
+// `ingest` (a test flag) fills the prompts one replay per id (Engine::ingest: the plain step with the head's
 // KV pass) instead of prefill - for when the prefill is the thing under repair (r33.prefill: the head pass's launch
 // count throws on main as of 2026-11-04). M2 / M3 / cost compare runs filled the same way, so the gates hold either way.
 bool g_ingest = false;
@@ -101,24 +101,15 @@ void fill(E& e, const Ids& ids) {
     e.prefill(ids);
 }
 
-void set_env(const char* k, const char* v) {
-#ifdef _WIN32
-  _putenv_s(k, v);
-#else
-  setenv(k, v, 1);
-#endif
-}
-
 // --- M1 -----------------------------------------------------------------------------------------------------------
 int run_m1(qwen4exp_rig::Rig& rig, const std::string& snap, qwen4exp_rig::Options o, const std::string& fixdir) {
   int bad = 0, ran = 0;
-  for (const char* norm : {"single", "per_stream"}) {
+  for (const char* norm : {"single"}) {
     const std::string path = fixdir + "/mtp_" + norm + ".safetensors";
     if (!golden::exists(path)) {
       std::printf("M1 %s: SKIP (no %s: tools/oracle/qwen4exp_mtp_fixture.py, r34.fixture)\n", norm, path.c_str());
       continue;
     }
-    set_env("B70_Q4_MTP_NORM", norm);
     o.mtp = true;
     qwen4exp_rig::build(rig, snap, o);
     rq::Qwen4ExpEngine& e = *rig.eng;
@@ -174,7 +165,6 @@ int run_m1(qwen4exp_rig::Rig& rig, const std::string& snap, qwen4exp_rig::Option
                 "logits cosine min %.6f, pre-mixer H cosine min %.6f%s\n", norm, S,
                 K, steps, undetermined, diverged, worst, worst_h, bad ? "" : " - PASS");
   }
-  set_env("B70_Q4_MTP_NORM", "single");
   if (ran == 0) std::printf("M1: SKIP (no fixture)\n");
   return bad;
 }
@@ -185,7 +175,7 @@ struct StepRef {
   std::vector<uint32_t> routes;                     // [layers][32]
   std::vector<std::vector<uint32_t>> sel;           // per QSA layer
   std::vector<std::vector<uint16_t>> k, v;          // per QSA layer: the row written at pos + r
-  std::vector<std::vector<float>> gdn;              // per GDN layer: the committed state after the step (PERF-51)
+  std::vector<std::vector<float>> gdn;              // per GDN layer: the committed state after the step
   uint32_t id = 0;
 };
 
@@ -209,7 +199,7 @@ StepRef record(rq::Qwen4ExpEngine& e, uint32_t r, uint32_t M, uint32_t n) {
   s.id = e.verify_ids()[r];
   return s;
 }
-// PERF-51: every GDN layer's committed state (read_gdn_state replays the rows the last commit left first).
+// every GDN layer's committed state (read_gdn_state replays the rows the last commit left first).
 std::vector<std::vector<float>> gdn_states(rq::Qwen4ExpEngine& e) {
   std::vector<std::vector<float>> v;
   for (uint32_t l = 0; l < e.model().desc.layers; ++l)
@@ -227,7 +217,7 @@ std::string first_diff(const StepRef& a, const StepRef& b) {
   return "";
 }
 
-// Spec 28d: the plain row that decided id `p` of the greedy run from `prompt` (p >= 1; prefill, then p plain steps),
+// the plain row that decided id `p` of the greedy run from `prompt` (p >= 1; prefill, then p plain steps),
 // for the tie rule at a divergence. The row's top-1 must be that id (greedy_tie::classify checks it).
 greedy_tie::RefStep plain_row(rq::Qwen4ExpEngine& e, const Ids& prompt, size_t p) {
   e.reset();
@@ -255,7 +245,7 @@ double cos_u16(const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) {
   return a.size() == b.size() && !a.empty() ? cosine_bf16(a.data(), b.data(), a.size()) : 0.0;
 }
 
-// `bitwise`: the gemv arm (the pre-28d gate); else the gemm_sm arm's N4 / N6 (the header).
+// `bitwise`: the gemv arm (the earlier gate); else the gemm_sm arm's N4 / N6 (the header).
 int run_m2(rq::Qwen4ExpEngine& e, const Ids& base, bool bitwise) {
   int bad = 0;
   const char* arm = bitwise ? "gemv" : "gemm_sm";
@@ -290,7 +280,7 @@ int run_m2(rq::Qwen4ExpEngine& e, const Ids& base, bool bitwise) {
         for (uint32_t i = 0; i < k; ++i) e.set_draft_input(i, g[1 + i]);
         e.verify(k);
       };
-      // row r's GDN state: the committed state after verify(k) + commit(r) from S0 (PERF-51: no per-row state)
+      // row r's GDN state: the committed state after verify(k) + commit(r) from S0 (no per-row state)
       std::vector<std::vector<std::vector<float>>> row_gdn;
       for (uint32_t r = 0; r <= k; ++r) {
         from_s0();
@@ -348,13 +338,13 @@ int run_m2(rq::Qwen4ExpEngine& e, const Ids& base, bool bitwise) {
     std::printf("M2 [%s] prompt of %zu ids (pos %u): verify rows at M = 2, 3, 4 %s\n", arm, len, n,
                 bitwise ? (bad ? "DIFFER from M = 1's steps (logits, routes, selections, K / V, GDN states, ids)"
                                : "bitwise M = 1's steps (logits, routes, selections, K / V, GDN states, ids)")
-                        : (bad ? "FAIL spec 28's N4 / N6 (lines above)" : "pass spec 28's N4 / N6 (lines above)"));
+                        : (bad ? "FAIL the f32 judge (lines above)" : "pass the f32 judge (lines above)"));
   }
   return bad;
 }
 
 // --- M3 -----------------------------------------------------------------------------------------------------------
-// spec 8's greedy loop: draft k, verify, accept the drafts while they equal the verify's argmax, commit.
+// greedy loop: draft k, verify, accept the drafts while they equal the verify's argmax, commit.
 Ids speculative(rq::Qwen4ExpEngine& e, uint32_t K, uint32_t n, uint64_t* drafted = nullptr, uint64_t* accepted = nullptr) {
   Ids out;
   while (out.size() < n) {
@@ -411,7 +401,7 @@ int run_m3(qwen4exp_rig::Rig& rig, const std::string& snap, qwen4exp_rig::Option
       const Ids got = speculative(e, K, 64, &dr, &ac);
       std::string how = got == plain[pi] ? "bitwise" : "DIFFER from";
       bool ok = got == plain[pi];
-      if (!ok && !bitwise) {   // spec 28d: N6 under the tie rule (no f32 judge for the synthetics)
+      if (!ok && !bitwise) {   // N6 under the tie rule (no f32 judge for the synthetics)
         const greedy_tie::Result tv = tie_verdict(e, prompt, 0, plain[pi], got);
         ok = tv.v != greedy_tie::Verdict::Diverged;
         char b[160];
@@ -421,7 +411,7 @@ int run_m3(qwen4exp_rig::Rig& rig, const std::string& snap, qwen4exp_rig::Option
       }
       bad += ok ? 0 : 1;
       std::printf("M3 [%s] prompt %zu, K %u: 64 ids %s the plain run (drafts accepted %llu / %llu - a truncated or "
-                  "synthetic model's acceptance means nothing, spec 22 measures it)\n", arm, len, K, how.c_str(),
+                  "synthetic model's acceptance means nothing, the real checkpoint measures it)\n", arm, len, K, how.c_str(),
                   (unsigned long long)ac, (unsigned long long)dr);
     }
     ++pi;
@@ -453,15 +443,15 @@ void run_cost(rq::Qwen4ExpEngine& e, const Ids& base, const char* arm) {
     std::sort(x.begin(), x.end());
     return x.empty() ? 0.0 : x[x.size() / 2];
   };
-  std::printf("cost [%s] (%u layers, %u device(s), %s attention): verify M = 1 %.3f ms", arm, d.layers, e.devices(),
-              rq::q4_attn_name(e.attention()), median(v[0]));
+  std::printf("cost [%s] (%u layers, %u device(s), flash attention): verify M = 1 %.3f ms", arm, d.layers, e.devices(),
+              median(v[0]));
   for (uint32_t k = 1; k <= rq::kMaxDraft; ++k)
     std::printf(", M = %u %.3f ms (x%.2f)", k + 1, median(v[k]), median(v[k]) / median(v[0]));
   std::printf("; a draft step %.3f ms (step 0 selects)\n", median(dr[1]));
   std::printf("cost: launches - verify M = 1..4: %zu %zu %zu %zu, draft steps %zu %zu %zu, plain %zu\n",
               e.verify_list_launches(1), e.verify_list_launches(2), e.verify_list_launches(3), e.verify_list_launches(4),
               e.draft_list_launches(0), e.draft_list_launches(1), e.draft_list_launches(2), e.launches());
-  // the per-layer union of experts over the 4 verify rows (spec 22 P0.6's MTP term)
+  // the per-layer union of experts over the 4 verify rows (the MTP term)
   e.set_draft_input(0, e.pending());
   e.set_draft_input(1, e.pending());
   e.set_draft_input(2, e.pending());
@@ -529,7 +519,7 @@ int main(int argc, char** argv) {
   int bad = 0;
   try {
     if (m1) bad += run_m1(rig, snapdir, o, fixdir);
-    // spec 28d: the gemv arm (the pre-28d binding, bitwise gates) then the gemm_sm arm (the default)
+    // the gemv arm (the earlier binding, bitwise gates) then the gemm_sm arm (the default)
     for (const runtime::LinearForce arm : {runtime::LinearForce::Gemv, runtime::LinearForce::Auto}) {
       o.force_linear = arm;
       const bool bitwise = arm == runtime::LinearForce::Gemv;
@@ -538,7 +528,7 @@ int main(int argc, char** argv) {
         qwen4exp_rig::build(rig, snapdir, o);
         std::printf("engine [%s]: %u layers, %u device(s), the head (%s norm, %s selection); verify launches M = 1..4: "
                     "%zu %zu %zu %zu; draft steps %zu / %zu\n", bitwise ? "gemv" : "gemm_sm", rig.eng->model().desc.layers,
-                    rig.eng->devices(), rq::mtp_norm_name(rig.eng->mtp_norm()), "reuse",
+                    rig.eng->devices(), "single", "reuse",
                     rig.eng->verify_list_launches(1), rig.eng->verify_list_launches(2), rig.eng->verify_list_launches(3),
                     rig.eng->verify_list_launches(4), rig.eng->draft_list_launches(0), rig.eng->draft_list_launches(1));
         if (m2) bad += run_m2(*rig.eng, base, bitwise);

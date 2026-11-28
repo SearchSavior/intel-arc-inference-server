@@ -10,7 +10,7 @@
 
 namespace runtime::prefill {
 
-// The COMPOSED prefill attention of ruling A14, at L1: two GEMMs and one
+// The COMPOSED prefill attention, at L1: two GEMMs and one
 // bandwidth-bound softmax, per kv group.
 //
 //   S = Q K^T   gemm_l0(L = 6, transB, strideB = 0)
@@ -18,10 +18,10 @@ namespace runtime::prefill {
 //   O = P V     gemm_l0(L = 6, strideB = 0)
 //   out = O . sigmoid(gate)                       pf_attn_gate
 //
-// **Label, everywhere this is timed: "L1 functional, untuned."** Plan 6d owns
-// the tuned version and its 85-100 ms/chunk pre-registration. What this file
+// **Label, everywhere this is timed: "L1 functional, untuned."** The tuned version
+// and its 85-100 ms/chunk pre-registration are separate. What this file
 // does NOT do, deliberately: no head tiling beyond one kv group (`Lh` = 6,
-// ruling A15's recorded design fact), no depth-adaptive `Lh`, no fusion of the
+// recorded design fact), no depth-adaptive `Lh`, no fusion of the
 // softmax's three passes, no reuse of `S` between the two GEMMs.
 //
 // **GQA is a kv-head loop with the six sharing q-heads folded into the batch**
@@ -29,21 +29,21 @@ namespace runtime::prefill {
 // kv-head's cache rows are read by all six without a copy, `transB` for QK^T so
 // the `[pos][4][256]` cache IS the operand at `ldb = 1024`.
 //
-// **They do not synchronise** (spec 2.1 S3): both GEMMs are `pf_gemm` on
+// **They do not synchronise**: both GEMMs are `pf_gemm` on
 // the same in-order immediate list as the softmax, so the whole group is
 // `blocks + 2` launches (parity-program S3 blocks QK^T by rows) with no host
 // wait between them and none after the loop. The timed
 // path pays zero waits per FA layer; `profile_wait` still inserts the
 // diagnostic ones when B70_PREFILL_PROFILE=1.
-// Spec 15b: the head counts are the model descriptor's (PrefillScratch::desc()):
+// the head counts are the model descriptor's (PrefillScratch::desc()):
 // q-heads (24 on Qwen3.8), kv-heads (4), and one GQA group - the q-heads that
-// share kv-head j, ruling A15's `Lh` - is PrefillScratch::s_heads() (6). The
+// share kv-head j, `Lh` - is PrefillScratch::s_heads() (6). The
 // head dim is shared.
 namespace attn {
 inline constexpr uint32_t kHeadDim = model::Qwen35::kFaHeadDim;   // 256
 }  // namespace attn
 
-// Spec 2.1 §3.4: every attention buffer's per-head slot is strided by the 256-padded row
+// every attention buffer's per-head slot is strided by the 256-padded row
 // count, never by C -- a batched pf_gemm launch computes every head's padded rows at once,
 // and a C-row stride would let head l's padding overwrite head l+1's rows. The same on both
 // backends (the argument is kept for the call sites that name it).
@@ -55,10 +55,10 @@ inline uint32_t attn_rows(uint32_t C, PrefillBackend) { return pad256(C); }
 // blocked -- attn.cc records the occupancy measurement that rejected it.
 inline uint32_t attn_row_blocks(uint32_t C, PrefillBackend b) { return attn_rows(C, b) / kPfGemmTile; }
 
-// Spec 6 (plan 6b): which prefill attention `attn_chunk` runs.
-//   Flash    - `pf_flash_attn` (pfa_KT64_R8_H6 + exp2, spec 6c), ONE launch per FA layer for
+// which prefill attention `attn_chunk` runs.
+//   Flash    - `pf_flash_attn` (pfa_KT64_R8_H6 + exp2), ONE launch per FA layer for
 //              all four kv groups, no score scratch. The default.
-//   Composed - the QK^T / softmax / PV path below (ruling A14), kept as the correctness
+//   Composed - the QK^T / softmax / PV path below, kept as the correctness
 //              reference the tests grade flash against (attn_chunk_test, flash_long_test,
 //              prefill_smoke_test, probe_flash_attn). `pf_s` / `pf_p` exist only once it has
 //              run (PrefillScratch::pf_s_buffer()). Since the zero-config cleanup (2026-11-06)
@@ -66,12 +66,12 @@ inline uint32_t attn_row_blocks(uint32_t C, PrefillBackend b) { return attn_rows
 enum class AttnMode { Flash, Composed };
 // The process-wide mode: Flash, unless a test has set it.
 AttnMode attn_mode();
-// Test-only override (Review Focus: one engine prefills in both modes). A replay recording
+// Test-only override (one engine prefills in both modes). A replay recording
 // is keyed by the mode it was captured in (engine_prefill.cc), so switching is safe.
 void set_attn_mode_for_test(AttnMode m);
 const char* attn_mode_name(AttnMode m);
 
-// 3l (2): the split-K flash for a short chunk deep in the cache. `flash_split_span` is the rule:
+// The split-K flash for a short chunk deep in the cache. `flash_split_span` is the rule:
 // 0 runs today's one-pass launch (bitwise as before); otherwise the key range [0, pos) is cut
 // into flash_split_count(pos, span) spans of `span` keys (a multiple of the 64-key tile), one
 // work-group each per 8 rows and kv head, folded by pf_flash_merge (attn.cc has the measurement
@@ -91,12 +91,12 @@ bool kv8_split_in_place(const model::ModelDesc& d, uint32_t pos, uint32_t C);
 // (1) q/k RMSNorm, partial RoPE, and the chunk's K/V written into the cache at
 //     absolute positions [pos, pos + C). Reads `pos` and `n_active` out of the
 //     shared `Control` block, which the caller has already set (and waited for).
-//     Writes `s.pf_q` -- bf16 [C][24][256], ruling A9 -- and the two caches.
+//     Writes `s.pf_q` -- bf16 [C][24][256] -- and the two caches.
 //     ONE launch (`pf_attn_prep_q16`, grid (28, C)).
-//     Plan 19v3b Task 0: `pages` (a sequence slot's KV page table, its first entry - runtime/buffer_sizes.h) set,
+//     `pages` (a sequence slot's KV page table, its first entry - runtime/buffer_sizes.h) set,
 //     kv_k / kv_v are the layer's whole cache and the paged twin writes the slot's rows through the table; the same
 //     for every call below that takes it (Qwen3.8's flash forms only).
-//     PERF-85: `kv_only` launches the kv heads' work-groups only (grid (4, C), the KV_ONLY build): the K / V
+//     `kv_only` launches the kv heads' work-groups only (grid (4, C), the KV_ONLY build): the K / V
 //     written as above, `s.pf_q` not at all - for a caller that never reads it (the MTP head's prompt pass).
 void attn_prep_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t C, void* ctrl,
                      const float* qkv_partials, const float* fa_small, const float* rope,
@@ -105,7 +105,7 @@ void attn_prep_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t C
 // (2) Causal attention of the C queries over the cache rows [0, pos + C).
 //     Writes `s.pf_o` -- fp32 [24][rows][256], per-head stride `rows * 256`
 //     with `rows = attn_rows(C, backend)`, which is what `attn_gate_chunk` and
-//     the tests read it at. In Flash mode (the default, spec 6): ONE
+//     the tests read it at. In Flash mode (the default): ONE
 //     `pf_flash_attn` launch, grid (ceil(C / 8), 4, 1), writing the same pf_o
 //     layout, so `attn_gate_chunk` is unchanged. Otherwise the composed path, per kv group: one
 //     pf_gemm per QK^T ROW BLOCK (spec S3), one softmax, one P·V, and no wait --
@@ -118,7 +118,7 @@ bool attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, u
                 PrefillBackend backend, const float* gate_src = nullptr, uint16_t* gate_out = nullptr,
                 const void* pages = nullptr);
 
-// (3) The output gate (ruling A16): `out[m][h*256+d] =
+// (3) The output gate: `out[m][h*256+d] =
 //     rne_bf16(f32(rne_bf16(o)) . sigmoid(f32(rne_bf16(gate))))`, with the gate
 //     read straight out of `qkv_partials`. ONE launch, grid (24, C). `rows` is
 //     `pf_o`'s per-head slot stride in rows -- `attn_rows(C, backend)`, the same
@@ -126,7 +126,7 @@ bool attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, u
 void attn_gate_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t C, uint32_t rows,
                      const float* qkv_partials, uint16_t* out);
 
-// Spec 12b (`--kv-cache int8`): the same three steps over the int8 KV cache, one launch
+// `--kv-cache int8`: the same three steps over the int8 KV cache, one launch
 // each, from src/kernels/kv8.cl. `kv` is one FA layer's int8 rows and fp16 scales
 // (KvLayout::layer). The writer is pf_attn_prep_q16's chain then rotkv's rotation and
 // quantiser (pf_q holds the ROTATED q); the attention is pf_flash_attn's over int8 + scales
@@ -134,12 +134,12 @@ void attn_gate_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t C
 // int8 form of the composed path: `require_kv8_path` refuses it, so an int8 cache is never
 // read as bf16.
 void require_kv8_path(PrefillBackend backend);
-// PERF-114 (l0-int8 over the int8 cache): whether the chunk at `pos` scores by int8 DPAS (kv8.cl
+// l0-int8 over the int8 cache: whether the chunk at `pos` scores by int8 DPAS (kv8.cl
 // KV8_I8S) - a whole chunk on Qwen3.8's heads or a tensor-parallel card's 12 / 2 (the pair form); a split chunk keeps
 // the bf16 scores. The writer then stores q as int8 with its fp32 scales (kv8_q_scales) and attn_chunk_kv8 reads them: both ask
 // this with the same backend, pos and C.
 bool kv8_int8_scores(const model::ModelDesc& d, PrefillBackend b, uint32_t pos, uint32_t C);
-// PERF-107 (l0-int8 over the int8 cache): whether the chunk at `pos` reads its own rows as bf16 (kv8.cl KV8_OWN) - a
+// l0-int8 over the int8 cache: whether the chunk at `pos` reads its own rows as bf16 (kv8.cl KV8_OWN) - a
 // split chunk on a tensor-parallel card's 12 / 2, the one bf16-score chunk the int8 linears feed (a whole chunk scores
 // by int8, kv8_int8_scores; one card and pp run a split chunk's layer on the l0 walk, dense_mlp_backend). The writer
 // then also stores the chunk's rotated K / V rows as bf16 into the widened scratch at their positions and
@@ -155,7 +155,7 @@ void attn_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t po
 void attn_gate_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t C,
                          uint32_t rows, const float* qkv_partials, uint16_t* out);
 
-// The L0 launches each appends. Task 14's launch arithmetic reads these.
+// The L0 launches each appends. launch arithmetic reads these.
 inline constexpr size_t kAttnPrepLaunches = 1;
 inline constexpr size_t kAttnGateLaunches = 1;
 
@@ -164,21 +164,21 @@ inline constexpr size_t kAttnGateLaunches = 1;
 // launch count a function of C. At C <= 256 there is one block and the count is what it was
 // before S3.
 //
-// Spec 6: in Flash mode the whole thing is ONE `pf_flash_attn` launch and
+// in Flash mode the whole thing is ONE `pf_flash_attn` launch and
 // the count stops depending on C. `attn_chunk_launches_composed` is the composed count
 // whatever the mode, for the arithmetic that states the difference.
 inline size_t attn_chunk_launches_composed(const model::ModelDesc& d, uint32_t C,
                                            PrefillBackend b) {
   return size_t(d.fa_kv_heads) * (2 + size_t(attn_row_blocks(C, b)));
 }
-// PERF-98: a whole chunk's pair form runs as launches of at most this many rows (rows r.. as their own chunk at pos + r,
+// a whole chunk's pair form runs as launches of at most this many rows (rows r.. as their own chunk at pos + r,
 // q and the outputs offset by r: every row's walk, value and order is the one launch's, bitwise). One 4096-row
 // launch keeps three times the work-groups of the card in flight that drift apart over the long causal walk;
 // tools/probe/probe_pf_attn_long --sub, card 0, ratio to the 8-row kernel, one 4096-row launch -> 2048-row launches:
 // Qwen3.8 at 64k keys 0.733 -> 0.668, 128k 0.706 -> 0.677; Ornith at 128k 0.704 -> 0.606-0.618. 1024-row launches
 // time as 2048 (Ornith 128k 0.617, Qwen3.8 C 2048 at 128k 0.616 vs 0.626 whole), 512 lose (0.804): too few work-groups.
 constexpr uint32_t kPairLaunchRows = 2048;
-// 3l (2): a split chunk (flash_split_span at `pos`) adds the merge. A whole chunk on Qwen3.8's or Ornith's heads (pair
+// A split chunk (flash_split_span at `pos`) adds the merge. A whole chunk on Qwen3.8's or Ornith's heads (pair
 // form, paged or int8 cache alike) is ceil(C / kPairLaunchRows) launches, any other chunk one.
 inline size_t attn_chunk_launches(const model::ModelDesc& d, uint32_t C, PrefillBackend b,
                                   AttnMode mode, uint32_t pos = 0, KvCache kv = KvCache::Bf16) {
@@ -186,7 +186,7 @@ inline size_t attn_chunk_launches(const model::ModelDesc& d, uint32_t C, Prefill
   if (flash_split_span(d, pos, C)) return 2;
   const bool rowed = (d.fa_q_heads == 24 && d.fa_kv_heads == 4) || (d.fa_q_heads == 16 && d.fa_kv_heads == 2) ||
                      (d.fa_q_heads == 12 && d.fa_kv_heads == 2 && kv == KvCache::Int8 &&
-                      b == PrefillBackend::L0Int8);   // PERF-114: the int8-score pair on a tp card
+                      b == PrefillBackend::L0Int8);   // the int8-score pair on a tp card
   return rowed ? (C + kPairLaunchRows - 1) / kPairLaunchRows : 1;
 }
 inline size_t attn_chunk_launches(const model::ModelDesc& d, uint32_t C, PrefillBackend b, uint32_t pos = 0,

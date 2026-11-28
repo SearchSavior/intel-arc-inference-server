@@ -1,6 +1,6 @@
 // Engine routes for f32-judged replay. Tool arguments only; no injected engine routing.
 // checkpoint ids original-f32-dump output layers [pp2|tp] [prompt-length=4500] [gen=32]
-// tp (plan 21v2b Task 4): Qwen4ExpTpEngine with each card's tier as the CLI plans it; its decode is pp's bit for bit,
+// tp: Qwen4ExpTpEngine with each card's tier as the CLI plans it; its decode is pp's bit for bit,
 // its prefill its own - the prefill path's routes are what the f32 companion replays. No layer states for tp.
 #include <algorithm>
 #include <array>

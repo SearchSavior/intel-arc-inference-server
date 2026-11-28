@@ -1,4 +1,4 @@
-// Spec 15e Task 1, host only: the server over Ornith 1.5's chat template - the real
+// host only: the server over Ornith 1.5's chat template - the real
 // renderer (chat::Template on the checkpoint's chat_template.jinja + tokenizer_config.json,
 // vendored at tests/tokenizer/ornith/) behind the OpenAI endpoint, a scripted engine and
 // the mock tokenizer. What b70-serve does for Ornith that it did not do for Qwen3.8 is

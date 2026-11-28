@@ -9,7 +9,7 @@
 //      `prep_res_fold` at SP4). These are probe-only binaries; no runtime
 //      variant helper names them. This is the battery whose 360.888-473.221 ms
 //      per chunk T6 first composed -- and it was the wrong battery, because the
-//      prefill path runs S = 1 (plan 6b ruling R1) and those two rows therefore
+//      prefill path runs S = 1 and those two rows therefore
 //      carry 8x and 4x the traffic prefill will generate.
 //   2. **prefill S=1**: the PRODUCTION prefill binaries from
 //      src/kernels/prefill/, at runtime `M` -- the same objects
@@ -47,7 +47,7 @@
 
 namespace {
 
-constexpr uint32_t kM = 2048;          // PrefillScratch::kC (ruling A13)
+constexpr uint32_t kM = 2048;          // PrefillScratch::kC
 constexpr uint32_t kReplays = 8;
 constexpr uint32_t kDropped = 3;
 constexpr uint32_t kHidden = 5120;
@@ -130,7 +130,7 @@ double time_case(l0::Context& ctx, l0::Queue& queue, l0::Fence& fence, l0::Event
       ptr(b.attn_q); ptr(b.attn_gate); ptr(b.kv_k); ptr(b.kv_v);
       break;
     // `resid` IS the a||b activation rectangle: bf16 [M][5120], the stride
-    // ruling R2 says the producer writes and this consumer reads.
+    // the producer writes and this consumer reads.
     case Kind::AbProj:     ptr(b.ab_w); ptr(b.resid); ptr(b.ab_out); break;
   }
   if (c.runtime_m) kernel.arg<uint32_t>(next, kM);
@@ -179,7 +179,7 @@ int main() {
     // The largest reader is gate||up's EIGHT fp32 split-K planes -- decode's
     // rectangle, kept so the decode-S battery is measured on the real thing.
     // Every S = 1 kernel reads the first plane of the same buffer, which is
-    // exactly the [C][N] fp32 rectangle L2's GEMM will emit (ruling R1).
+    // exactly the [C][N] fp32 rectangle L2's GEMM will emit.
     l0::Mem partials(ctx, l0::MemKind::Device, size_t(8) * kM * kGateUp * sizeof(float));
     l0::Mem resid(ctx, l0::MemKind::Device, size_t(kM) * kHidden * sizeof(uint16_t));
     l0::Mem sumsq(ctx, l0::MemKind::Device, size_t(kFoldGroups) * kM * sizeof(float));

@@ -37,7 +37,7 @@ struct TemplateIface {
   // arguments with `| items`, so the order is part of the prompt - transformers' and vLLM's (Python dicts) keep it.
   virtual std::string render(const nlohmann::ordered_json& messages, const nlohmann::ordered_json& tools,
                              bool enable_thinking) = 0;
-  // Spec 18d: with the request's chat_template_kwargs as template variables beside
+  // with the request's chat_template_kwargs as template variables beside
   // enable_thinking (Kolibri-1's reasoning_effort; server/chat_format.h says
   // which models get them). The default ignores them.
   virtual std::string render_with_kwargs(const nlohmann::ordered_json& messages, const nlohmann::ordered_json& tools,
@@ -47,7 +47,7 @@ struct TemplateIface {
   }
 };
 
-// Spec 24e (decision 1): the distinct token ids of one request's prompt and output so far - what HF's repetition penalty
+// the distinct token ids of one request's prompt and output so far - what HF's repetition penalty
 // is applied to. A bit set over the ids (a vocabulary is at most 2^20 ids) plus the list in insertion order.
 class SeenIds {
  public:
@@ -75,7 +75,7 @@ struct Sampling {
   float top_p = 0.95f;
   uint64_t seed = 0;
   bool has_seed = false;
-  // Spec 23e (spec 23 §6.4): a model's logit transform before temperature / top-k / top-p, applied on the host
+  // a model's logit transform before temperature / top-k / top-p, applied on the host
   // inside server::filter_probs (so sampling and every acceptance path see the same p): z' = logit_mult x z, then
   // with softcap > 0, softcap x tanh(z' / softcap) - fp32, monotone (greedy, the device argmax over the raw row, is
   // unchanged). No served model sets it today (1 and 0: filter_probs untransformed).
@@ -105,21 +105,21 @@ struct EngineIface {
   virtual uint32_t step(const Sampling& s) = 0;
   virtual uint32_t max_len() = 0;
   virtual uint32_t pos() = 0;
-  // PERF-91: the pending id - what the next step(), step_many() or proposer iteration returns first - read without
+  // the pending id - what the next step(), step_many() or proposer iteration returns first - read without
   // running a decode step. After a prefill or ingest it is the first generated id, which the server then sends before
   // that call runs; a request that samples draws it here from the prompt's last logits row, as that call would.
   // std::nullopt (the default) where the engine cannot say: the server learns it from the call.
   virtual std::optional<uint32_t> pending_id(const Sampling&) { return std::nullopt; }
 
-  // Spec 7 (plan 7c): the prefix cache's engine calls, runtime::Engine's (plan 7b) behind
+  // the prefix cache's engine calls, runtime::Engine's behind
   // EngineAdapter. Defaults throw, so an engine without them runs with the cache off only.
   using BlockHook = std::function<void(uint32_t end_pos, bool is_block_end)>;
   virtual uint32_t block() { return 2048; }                  // runtime::Engine::kBlock
   virtual size_t state_bytes() { return unsupported<size_t>(); }
   virtual size_t kv_bytes(uint32_t) { return unsupported<size_t>(); }
-  // Spec 12b: the KV cache's form (0 = bf16, 1 = int8), which keys the prefix cache.
+  // the KV cache's form (0 = bf16, 1 = int8), which keys the prefix cache.
   virtual uint64_t kv_form() { return 0; }
-  // Spec 19d: the drafter whose ring save_state carries (runtime::TapDrafter::key), 0 without one - keys the
+  // the drafter whose ring save_state carries (runtime::TapDrafter::key), 0 without one - keys the
   // prefix cache beside kv_form (server::store_root), so a snapshot is restored only beside the drafter it was
   // written with.
   virtual uint64_t drafter_key() { return 0; }
@@ -128,7 +128,7 @@ struct EngineIface {
   virtual void save_kv(uint32_t, uint32_t, void*) { unsupported<int>(); }
   virtual void load_kv(uint32_t, uint32_t, const void*) { unsupported<int>(); }
   virtual void set_block_hook(BlockHook) { unsupported<int>(); }
-  // PERF-92: what the first decode call reads beyond the state and the KV once a prefill has ended - the last
+  // what the first decode call reads beyond the state and the KV once a prefill has ended - the last
   // prompt row's logits (a sampled first id draws from them) and the pending id. head_bytes() == 0 (the default):
   // none kept, a prompt is never restored whole. save_head runs in the prompt-end hook after save_state and save_kv;
   // load_head after load_state and load_kv at that same pos, and then leaves the engine as that prefill did - the
@@ -140,9 +140,9 @@ struct EngineIface {
   // feeds the last prompt id this way so that the prompt-end snapshot sits at len - 1.
   virtual void ingest(const std::vector<uint32_t>&) { unsupported<int>(); }
 
-  // Spec 8 §3.6 (plan 8c): speculative decoding. mtp_k() == 0 (the default) means the
+  // speculative decoding. mtp_k() == 0 (the default) means the
   // server calls step() only, exactly as before. Otherwise step_many(s, k) runs one
-  // draft/verify/accept iteration with k drafts (k <= mtp_k(); spec 8 §10: `--spec mtp`
+  // draft/verify/accept iteration with k drafts (k <= mtp_k(); `--spec mtp`
   // chooses k per iteration, k = 0 is one plain step) and returns 1 .. k + 1 ids in
   // order, the first being what step() would have returned; pos() then counts all of
   // them. When the server keeps fewer (a stop, EOS or max_tokens inside the run),
@@ -158,7 +158,7 @@ struct EngineIface {
   // unsure of (Inkling's DFlash 2: the walk's confidence). The policy learns from the drafts that were verified.
   virtual uint32_t drafted(uint32_t k) { return k; }
 
-  // Open-work 13 (`--spec mtp` with auto K, greedy requests): the drafts chosen as they are made (server::StepK).
+  // `--spec mtp` with auto K, greedy requests: the drafts chosen as they are made (server::StepK).
   // chooses_drafts() == false (the default) means the server never calls step_chosen(). Otherwise step_chosen(s, k,
   // choose) is step_many(s, k) whose MTP head drafts one at a time and, after draft j (1-based), calls choose(j, p)
   // with the head's probability p for it: < 0 drafts another (up to k; the engine may stop sooner near max_len, and
@@ -171,7 +171,7 @@ struct EngineIface {
     return step_many(s, k);
   }
 
-  // Spec 19e (spec 19 §3 C): verify drafts proposed OUTSIDE the engine
+  // Verify drafts proposed OUTSIDE the engine
   // (prompt lookup). verify_k() == 0 (the default) means the engine cannot, and the server
   // never calls step_drafts(). Otherwise step_drafts(s, propose) runs one iteration:
   //   1. it calls propose(x) exactly once, with x the pending id (what step() would return
@@ -189,7 +189,7 @@ struct EngineIface {
     return {step(s)};
   }
 
-  // Spec 19f (spec 19 §13.1): prompt lookup inside DFlash. dflash_window() == 0 (the default)
+  // prompt lookup inside DFlash. dflash_window() == 0 (the default)
   // means the engine has no tap drafter, and the server never calls step_drafts_or_many(); otherwise it is the
   // drafter's window (the positions its ring holds back from the pending one). step_drafts_or_many(s, k, propose) runs
   // one iteration: it calls propose(x) exactly once, with x the pending id, and then
@@ -204,7 +204,7 @@ struct EngineIface {
     return step_many(s, k);
   }
 
-  // Open-work 27 (prompt lookup inside MTP, `--spec auto` / `mtp`): mtp_lookup() == false (the default) means the
+  // prompt lookup inside MTP, `--spec auto` / `mtp`: mtp_lookup() == false (the default) means the
   // server never calls step_drafts_or_chosen(). Otherwise step_drafts_or_chosen(s, k, propose, choose) runs one
   // iteration as step_drafts_or_many() does - propose(x) exactly once; drafts d_1 .. d_m (m <= mtp_k()) verified
   // exactly as step_drafts() verifies them, the head's draft lists skipped (the verify rewrites the head's KV and
@@ -217,7 +217,7 @@ struct EngineIface {
     (void)choose;
     return step_many(s, k);
   }
-  // Open-work 28 (one card, the engine's wide verify list): lookup_wide_k() is the deepest lookup verify the engine
+  // one card, the engine's wide verify list: lookup_wide_k() is the deepest lookup verify the engine
   // takes (runtime::Engine::kWideK, 15; 0: none - the server's policy then never proposes past mtp_k()).
   // step_drafts_or_confirmed is step_drafts_or_chosen that may also take a lookup run the MTP head confirms: when
   // propose(x) gave no drafts and `choose` is set, it asks confirm.candidate() once; with a candidate, the head's first
@@ -229,9 +229,9 @@ struct EngineIface {
     std::function<void()> confirmed;
   };
   virtual uint32_t lookup_wide_k() { return 0; }
-  // Spec 32: the deepest lookup verify beside it (runtime::Engine::widest_k: 31 or 63; 0: none).
+  // the deepest lookup verify beside it (runtime::Engine::widest_k: 31 or 63; 0: none).
   virtual uint32_t lookup_deep_k() { return 0; }
-  // Spec 32e: the most lookup drafts this iteration's verify checks (the engine's deepest list at this position, 16
+  // the most lookup drafts this iteration's verify checks (the engine's deepest list at this position, 16
   // rows for a sampled request); the server cuts a proposal to it, so the policy observes what was verified.
   virtual uint32_t lookup_cap(const Sampling& s) {
     (void)s;

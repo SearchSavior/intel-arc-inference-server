@@ -1,5 +1,5 @@
-// moe.cl - spec 15c: the mixture-of-experts block of one decode step (spec 15 §4.1,
-// §4.2 and §9's "shared expert as the ninth slot"). Three entry points in one file,
+// moe.cl - the mixture-of-experts block of one decode step (the
+// shared expert is the ninth slot). Three entry points in one file,
 // as prep.cl's, so one binary per (M, shape) carries all three:
 //
 //   moe_route(logits, route)            grid (1, M),               WG EXPERTS (256)
@@ -11,11 +11,11 @@
 // logits, the shared expert's gate logit at column EXPERTS, zero padding. So a MoE
 // block is FOUR launches - router GEMV, route, gate||up, down - with the expert ids
 // produced and consumed on the device: nothing returns to the host and the captured
-// list is fixed (spec 15 decision 3).
+// list is fixed.
 //
 // **The reference this follows** (transformers 5.18.0, modeling_qwen3_5_moe.py,
 // Qwen3_5MoeTopKRouter / Qwen3_5MoeSparseMoeBlock, with transformers' default
-// `grouped_mm` experts - integrations/moe.py grouped_mm_experts_forward; 15a pins the
+// `grouped_mm` experts - integrations/moe.py grouped_mm_experts_forward; Ornith's golden set pins the
 // oracle's settings), op by op, each torch op rounded where torch rounds it:
 //
 //   l_b   = rne(router GEMV)                      F.linear in bf16: the linear's output
@@ -506,7 +506,7 @@ __kernel void moe_down(__global const uint* restrict route,
 }
 
 // ---------------------------------------------------------------------------
-// MOE_UNION (PERF-120; undefined on every other command line): the row lists of 16 and 32 rows across sequences
+// MOE_UNION (undefined on every other command line): the row lists of 16 and 32 rows across sequences
 // read each routed expert ONCE for (up to UR of) the rows routed to it - a 16-row step routes ~56 distinct experts a
 // layer for its 128 per-row reads, a 32-row step ~84 for 256 (Ornith, depth 4096). Five launches instead of three:
 //

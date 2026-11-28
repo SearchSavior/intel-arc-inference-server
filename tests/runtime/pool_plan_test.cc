@@ -1,17 +1,17 @@
-// Spec 13c / spec 31: the planner's sequences of one card on the host - runtime::plan_pool and runtime::pool_that_fits
+// the planner's sequences of one card on the host - runtime::plan_pool and runtime::pool_that_fits
 // (--max-num-seqs N: N requests sharing a KV page pool). No device: the sizes are runtime/buffer_sizes.h's functions,
 // the weights memory_plan_test's derived byte counts.
 //
 // Pinned:
 //   1. SlotDims and MtpDims at one sequence add nothing to plan();
-//   2. four sequences over 229376 positions (int8 KV, MTP; spec 13 §9.1's 131072 + 3 x 32768) reconcile byte for byte
-//      with spec 13 §9.1's method (runtime::batch_memory) - plan_pool also counts the RoPE table at the pool's
+//   2. four sequences over 229376 positions (int8 KV, MTP; 131072 + 3 x 32768) reconcile byte for byte
+//      with method (runtime::batch_memory) - plan_pool also counts the RoPE table at the pool's
 //      positions (the engine loads one table at max_len; batch_memory's at the longest slot), the further sequences'
 //      hh rows and the row lists' (MtpDims::hh_rows), SlotDims' control blocks and the page table - and its total to
-//      §9.1's printed precision. Int8 prefill's raw widening scratch is at the cap in both (3j: one sequence prefills
+//      the printed precision. Int8 prefill's raw widening scratch is at the cap in both (3j: one sequence prefills
 //      at a time, so the engine sizes it at PrefillScratch::kv8_len; 3e had it at the pool's positions);
 //   3. the pool (plan_pool, pool_that_fits): check_pool's comment;
-//   4. plan 31 Task 12 / 14, Ornith's pool: check_ornith's comment.
+//   4. Ornith's pool: check_ornith's comment.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -43,7 +43,7 @@ void check_one_sequence() {
   const model::ModelDesc& q = model::qwen38();
   // SlotDims and MtpDims at one sequence: nothing more than today.
   CHECK_EQ(runtime::SlotDims::sizes(q, 1, true).total(), size_t{0});
-  CHECK_EQ(runtime::MtpDims::hh_rows(1), runtime::DecodeScratchDims::kDeepM + 1);   // spec 32
+  CHECK_EQ(runtime::MtpDims::hh_rows(1), runtime::DecodeScratchDims::kDeepM + 1);
   CHECK_EQ(runtime::MtpDims::sizes(16384, q, KvCache::Bf16, 4, 1).total(),
            runtime::MtpDims::sizes(16384, q).total());
 }
@@ -58,15 +58,15 @@ void check_decided_layout() {
                                                        KvCache::Int8, kQwenInt8Weights, kMtpWeights);
   // The engine sizes RoPE at the summed positions; its raw-widening buffer at the longest slot, as batch_memory (3j).
   const size_t rope = model::Qwen35::rope_table_bytes(229376) - model::Qwen35::rope_table_bytes(131072);
-  // spec 32: one sequence's hh rows (65) now outnumber four slots' (60)
+  // one sequence's hh rows (65) now outnumber four slots' (60)
   const int64_t hh = (int64_t(runtime::MtpDims::hh_rows(4)) - runtime::MtpDims::hh_rows(1)) * q.hidden * 2;
   const size_t ctl = runtime::SlotDims::sizes(q, 4, true).controls;
-  CHECK_EQ(ctl, size_t{10} * 768 + 3 * 1024);   // Control 768 B (spec 32), a row table 32 rows (plan 40a Task 3)
-  // Plan 40a Task 3: the decode scratch at the 32-row lists' rows, not the 16 one sequence's int8 plan has
+  CHECK_EQ(ctl, size_t{10} * 768 + 3 * 1024);   // Control 768 B, a row table 32 rows
+  // the decode scratch at the 32-row lists' rows, not the 16 one sequence's int8 plan has
   const size_t wide = runtime::DecodeScratchDims::sizes(229376, q, 32).total() - runtime::DecodeScratchDims::sizes(229376, q).total();
   const size_t pages = size_t(runtime::pool_table_pages(s)) * 4;   // the page table, 4 x 64 entries
   CHECK_EQ(runtime::SlotDims::sizes(q, 4, true, 256).pages, pages);
-  // spec 32: one sequence carries the deferred GDN rows (EngineSizes::gdn_pend); plan 31 Task 13: with MTP several
+  // one sequence carries the deferred GDN rows (EngineSizes::gdn_pend); with MTP several
   // carry their own each
   const size_t deep = runtime::EngineDims::sizes(q, KvCache::Int8, 1, true, false).gdn_pend;
   const size_t deep4 = runtime::EngineDims::sizes(q, KvCache::Int8, 4, true, false).gdn_pend;
@@ -78,14 +78,14 @@ void check_decided_layout() {
            size_t{402653184});
   CHECK_EQ(p.kv, b.kv - (runtime::MtpDims::sizes(229376, q, KvCache::Int8).kv_k * 2));   // the head's KV is MTP's
   // The further slots' state: 3 x (4 GDN states + a ring) + the hh rows + the controls.
-  // (spec 39: the deferred rows are plan()'s `deep`, not the slots' state)
+  // (the deferred rows are plan()'s `deep`, not the slots' state)
   CHECK_EQ(p.slot_state, size_t(int64_t(size_t{3} * (4 * size_t{150994944} + 31457280) + ctl + pages) + hh));
   CHECK_EQ(p.deep, deep4);
-  // §9.1: "total 29.10 GB, 1.93 GB spare" (l0-int8); on the l0 default 0.087 GB less (batch_rows_test's 29.01).
+  // "total 29.10 GB, 1.93 GB spare" (l0-int8); on the l0 default 0.087 GB less (batch_rows_test's 29.01).
   // + the a||b's dense GEMM slabs (0.126 GB).
   CHECK_NEAR(p.total() / kGB,
              29.119 + double(size_t{131072} * 4 * 256 * 2 * 2 + runtime::route_slab_bytes(q, 0, q.layers) + deep4 + wide) / kGB,
-             0.01);   // + the four sequences' deferred GDN rows (plan 31 Task 13)
+             0.01);   // + the four sequences' deferred GDN rows
   std::printf("plan_pool 4 up to 131072 in 229376 positions, int8 KV, MTP: %.3f GB (batch_memory %.3f + RoPE %.3f + hh %.6f + "
               "controls %zu B + page table %zu B), spare %.3f GB\n",
               p.total() / kGB, b.total() / kGB, rope / kGB, hh / kGB, ctl, pages,
@@ -101,7 +101,7 @@ void check_decided_layout() {
   CHECK_EQ(nb.total() - nb.slot_state, runtime::plan(q, 229376, false, kQwenInt8Weights, {}, KvCache::Bf16).total());
 }
 
-// Spec 31 (plan 31 Task 4): the KV page pool. Its KV is plan()'s at the pool's positions; the pool that fits is the
+// the KV page pool. Its KV is plan()'s at the pool's positions; the pool that fits is the
 // most pages that fit; the sizes at 2 / 3 / 4 requests, bf16 and int8, are printed (the startup lines' numbers).
 void check_pool() {
   const model::ModelDesc& q = model::qwen38();
@@ -155,7 +155,7 @@ void check_pool() {
   CHECK_EQ(capped.cap, 32768u);
   CHECK_EQ(capped.pages, 2u * 16);
 }
-// Plan 31 Task 12 / 14: Ornith's pool - bf16 KV, MTP (its MoE head). A further sequence's state: its four GDN states
+// Ornith's pool - bf16 KV, MTP (its MoE head). A further sequence's state: its four GDN states
 // and its conv ring; the pools at 2..4 requests are printed (the startup lines' numbers).
 void check_ornith() {
   const model::ModelDesc& o = model::ornith();

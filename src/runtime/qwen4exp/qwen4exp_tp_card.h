@@ -29,7 +29,7 @@ struct Qwen4ExpTpEngine::Card {
        bool head = false)
       : ctx(c),
         desc(model::q4_tp_card(one, rank)),
-        buffers(c, desc, model::Q4Placement::one(desc), 0, max_len, Q4Attn::Flash, mtp, head ? &one : nullptr),
+        buffers(c, desc, model::Q4Placement::one(desc), 0, max_len, mtp, head ? &one : nullptr),
         queue(c),
         fence(queue),
         imm(l0::CmdList::immediate(c)),
@@ -57,16 +57,16 @@ struct Qwen4ExpTpEngine::Card {
   Q4TpBinding binding;
   std::optional<CapturedStep> step;
   bool pending = false;
-  // Task 5 Step 0 (the MTP head): the verify lists at M = 1..kVerifyRows and the draft steps (the head's card: spec
-  // 21e's step on its half of the head; the other card: its half of the head over the peer's row, into dctl)
+  // the MTP head: the verify lists at M = 1..kVerifyRows and the draft steps (the head's card: spec
+  // the tp step on its half of the head; the other card: its half of the head over the peer's row, into dctl)
   std::vector<CapturedStep> verify, drafts;
-  // PERF-124: the plain and verify lists with the CPU's hand-offs (CpuExperts::on(M) picks them per step)
+  // the plain and verify lists with the CPU's hand-offs (CpuExperts::on(M) picks them per step)
   std::optional<CapturedStep> step_cpu;
   std::vector<CapturedStep> verify_cpu;
-  std::optional<CapturedStep> flush;   // PERF-51: the GDN flush list (the committed rows into the state)
+  std::optional<CapturedStep> flush;   // the GDN flush list (the committed rows into the state)
   std::unique_ptr<l0::Mem> dctl;   // runtime::Control, shared: the card without the head's draft winner
 
-  // Spec 39: every allocation above of TpCardSizes' names (memory_line's), and reset's zeroing of the zero_on_reset ones.
+  // every allocation above of TpCardSizes' names (memory_line's), and reset's zeroing of the zero_on_reset ones.
   size_t own_bytes() const { return gs::buffer_bytes<l0::Mem, TpCardSizes>(*this); }
   void zero_own() {
     gs::zero<l0::Mem, TpCardSizes>(*this, [&](l0::Mem& m) {

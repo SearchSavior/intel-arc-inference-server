@@ -5,7 +5,7 @@
 #include "runtime/prefill/context.h"
 
 // Per-phase diagnostic timing of the prefill walk, off unless
-// `B70_PREFILL_PROFILE=1` is in the environment. `=2` (phase 2 Task 1) also names every
+// `B70_PREFILL_PROFILE=1` is in the environment. `=2` also names every
 // launch: the report adds a trace of (phase, entry) rows - launches and device ms - so a
 // launch timed in another phase's bucket (one with no `profile_wait` of its own lands in the
 // next phase's) is seen by name.
@@ -25,7 +25,7 @@ enum class Phase : uint32_t {
   kNorm,        // pf_res_fold + pf_norm_finish
   kDequant,     // pf_dequant_tile
   kGemm,        // the four int4 linears' gemm_bf16
-  // Spec 2.1's L0 linear, itemised into its two kernels. Their sum is the row
+  // L0 linear, itemised into its two kernels. Their sum is the row
   // earlier records call `linear_l0`. Split because the GEMM's DPAS floor is
   // derivable (2.M.SUM(K.N) / the measured rate) but the dequant round-trip's
   // cost was not measured, and that residual is the largest unattributed block
@@ -34,7 +34,7 @@ enum class Phase : uint32_t {
   // L0_gpu_ms column of these two rows is meant to be read.
   kSlabDequant, // pf_dequant_slab, one 1024-column slab
   kSlabGemm,    // pf_gemm over that slab
-  // Spec 5's h8 linear (runtime/prefill/int8.cc), itemised the same way: the
+  // h8 linear (runtime/prefill/int8.cc), itemised the same way: the
   // rotating activation quantiser once per linear, then per slab the rotating
   // requant and the i8 x i8 GEMM.
   kI8Quant,     // pf_quant_had
@@ -53,9 +53,9 @@ enum class Phase : uint32_t {
   kAttnSm,      // pf_softmax_causal
   kAttnPv,      // the PV batched GEMM
   kAttnGate,    // pf_attn_gate
-  kAttnFlash,   // pf_flash_attn (spec 6), in place of QK^T + softmax + PV
+  kAttnFlash,   // pf_flash_attn, in place of QK^T + softmax + PV
   kHead,        // step_head: final norm, lm_head, both argmax stages
-  // Spec 15d: a MoE layer's FFN on the prefill path (runtime/prefill/moe.cc).
+  // a MoE layer's FFN on the prefill path (runtime/prefill/moe.cc).
   kMoeRoute,    // the router || shared-gate GEMV over the chunk + moe_route
   kMoeSort,     // pf_moe_sort_mw: histogram, prefix, scatter, tile table
   kMoeGather,   // pf_moe_gather (bf16) / pf_moe_gather_i8g (+ the W4A8 quantiser)
@@ -66,7 +66,7 @@ enum class Phase : uint32_t {
   // the DFlash drafter's projection of the tapped rows (project_wide or the 8-row projection lists).
   kMtpKv,
   kDraftProj,
-  // Phase 2 Task 1: the one-time setup outside the measured call (l0-int8's pf_colmax_rot
+  // the one-time setup outside the measured call (l0-int8's pf_colmax_rot
   // scale pass, Int8State::compute_scales). Closed by its own wait so it no longer lands in
   // the walk's first bucket (it was 73 of the 114 ms "norm" row at 4k l0-int8).
   kSetup,

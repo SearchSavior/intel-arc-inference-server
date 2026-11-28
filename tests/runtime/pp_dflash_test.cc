@@ -1,5 +1,5 @@
-// Spec 19d on two cards: a DFlash drafter across the split (b70-serve --spec dflash --pp 2) is BITWISE the
-// single-card drafter on device 0 (spec 19c), exactly as spec 16d holds MTP across the split to one card's: the same
+// on two cards: a DFlash drafter across the split (b70-serve --spec dflash --pp 2) is BITWISE the
+// single-card drafter on device 0, exactly as MTP holds across the split to one card's: the same
 // kernels in the same order on the same data, plus the hand-off's and the taps' copies.
 //
 //   reference  one card (runtime::Engine on device 0 with the int8 drafter, the int8 head, bf16 KV): a 3000-id

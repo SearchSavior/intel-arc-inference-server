@@ -1,4 +1,4 @@
-// probe_tp - spec 17a (plan 17a): the tensor-parallel P0 on two B70s, Qwen3.8 first (spec 17 §R2).
+// probe_tp - the tensor-parallel P0 on two B70s, Qwen3.8 first.
 //
 //   probe_tp facts                                   both cards: name, PCI address and max link, memory, peer access
 //                                                    and P2P properties both ways, whether a device allocation can be
@@ -23,14 +23,14 @@
 //                                                    (skip-data) or dropped (skip-all) write by card 1 must be caught
 //   probe_tp step [--model qwen38] [--card 0] [--rounds 5] [--launches 40] [--shape all|qkvz,...]
 //                                                    one card: each linear at its one-card shape (the production
-//                                                    binary) against its per-card TP shape (spec 17 §R2.5, ptp_*
+//                                                    binary) against its per-card TP shape (ptp_*
 //                                                    binaries from the production sources and cells), M = 1,
 //                                                    interleaved; the per-token GEMV sum both ways
 //
 // Every wait is bounded: a fence that does not signal within --timeout seconds prints the arm and exits 1; every
 // kernel spin is bounded and records why it stopped (tp_protocol.h's state words). Exit 1 on any failure.
 //
-// Routes (spec 17 §R2.6; tp_protocol.h has the protocol):
+// Routes (tp_protocol.h has the protocol):
 //   p2p-push   each card's tp_send writes its row into the PEER's landing buffer (a device allocation on the peer)
 //   p2p-pull   each card writes its own exposed buffer; the peer's tp_wait reads it over PCIe
 //   host-mbox  each card writes a pinned host mailbox; the peer reads it (no CPU in the loop) - recorded, not gating
@@ -187,7 +187,7 @@ void wait_fence(l0::Fence& f, const Opts& o, const std::string& arm) {
 
 // --- the two cards -------------------------------------------------------------------------------------------------
 struct Card {
-  std::unique_ptr<l0::Context> owned;   // card 0 owns the context; card 1 is a view in it (spec 16 decision 1)
+  std::unique_ptr<l0::Context> owned;   // card 0 owns the context; card 1 is a view in it
   l0::Context* ctx = nullptr;
   std::unique_ptr<l0::Queue> q;
   std::unique_ptr<l0::Fence> f;
@@ -207,7 +207,7 @@ void open_cards(Card (&c)[2], bool kernels_too) {
 }
 
 // --- device memory the CPU maps through the BAR ----------------------------------------------------------------------
-// Candidate (spec 17 §R2.6): a device allocation exported as a dma-buf, the fd mmapped by the CPU. Its pages are VRAM;
+// Candidate: a device allocation exported as a dma-buf, the fd mmapped by the CPU. Its pages are VRAM;
 // with a 32 GB BAR every page is CPU-visible, so the CPU's stores go over PCIe straight into the card's memory.
 struct BarMem {
   ze_context_handle_t ctx = nullptr;
@@ -809,7 +809,7 @@ uint32_t inject_kind(const std::string& s) {
 }
 
 int run_ar(const Opts& o) {
-  // --model inkling (plan 41j): Inkling 2 Mini's crossing, 2304-wide fp32 rows, two all-reduces a visit over 48 visits.
+  // --model inkling: Inkling 2 Mini's crossing, 2304-wide fp32 rows, two all-reduces a visit over 48 visits.
   const bool inkling = o.model == "inkling";
   tp::Shapes sh;
   if (inkling) {

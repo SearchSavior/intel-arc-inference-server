@@ -7,7 +7,7 @@
 #include "common/parallel_for.h"
 #include "loader/qwen4exp_layout.h"
 
-// qwen4exp_tp_split.cc - plan 21-QFN-v2b Task 1: the header has the cuts in one table.
+// qwen4exp_tp_split.cc - the header has the cuts in one table.
 namespace loader {
 namespace {
 
@@ -192,23 +192,13 @@ Q4HostLayer q4_tp_layer(const Qwen4ExpDesc& one, uint32_t layer, const Q4HostLay
     l1_halves(&full.gate_up[e * gu1], &full.down[e * dn1], one, one.moe_inter, rank, &o.gate_up[e * guc],
               &o.down[e * dnc]);
   });
-  // The shared expert: int4 the experts' cuts; Intel's bf16 tiles {2560, 1280} gate||up interleave16 (the card's
-  // n-tiles a contiguous half, as layout 1's) then {640, 2560} by K.
+  // The shared expert: the experts' cuts (int4 layout-1 blocks).
   const size_t sg1 = q4_shared_gate_up_bytes(one), sgc = q4_shared_gate_up_bytes(card);
   o.shared.assign(sgc + q4_shared_down_bytes(card), 0);
   o.shared_gate_up = sgc;
-  if (one.forms.shared == model::Q4Form::Int4) {
-    l1_halves(reinterpret_cast<const uint32_t*>(full.shared.data()),
-              reinterpret_cast<const uint32_t*>(full.shared.data() + sg1), one, one.shared_inter, rank,
-              reinterpret_cast<uint32_t*>(o.shared.data()), reinterpret_cast<uint32_t*>(o.shared.data() + sgc));
-  } else {
-    const uint32_t H = one.hidden, I = one.shared_inter;
-    std::memcpy(o.shared.data(), full.shared.data() + rank * sgc, sgc);   // n-tiles [40r, + 40): contiguous
-    std::vector<uint16_t> dn(size_t(I) * H);
-    std::memcpy(dn.data(), full.shared.data() + sg1, dn.size() * 2);
-    const std::vector<uint16_t> half = q4_tiles_krows(dn, I, H, rank * (I / 2), I / 2);
-    std::memcpy(o.shared.data() + sgc, half.data(), half.size() * 2);
-  }
+  l1_halves(reinterpret_cast<const uint32_t*>(full.shared.data()),
+            reinterpret_cast<const uint32_t*>(full.shared.data() + sg1), one, one.shared_inter, rank,
+            reinterpret_cast<uint32_t*>(o.shared.data()), reinterpret_cast<uint32_t*>(o.shared.data() + sgc));
   const Q4LayerBytes want = q4_layer_bytes(card, layer), got = o.bytes();
   require(got.total() == want.total() && got.experts() == want.experts() && got.shared() == want.shared(),
           "layer " + std::to_string(layer) + "'s card bytes are not q4_layer_bytes(q4_tp_card)'s");

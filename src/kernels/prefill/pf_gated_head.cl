@@ -25,10 +25,10 @@
 
 #define GATED_S 1
 #if GATED_S != 1
-#error "pf_gated_head: the prefill path folds ONE slice (plan 6b ruling R1)"
+#error "pf_gated_head: the prefill path folds ONE slice"
 #endif
-// Unset GDN_K_HEADS / GDN_V_HEADS: Qwen3.8's, token for token. Spec 15d: another
-// model's heads (prep.cl's prep_gated_head pair, spec 15c), named `_GK<k>V<v>`.
+// Unset GDN_K_HEADS / GDN_V_HEADS: Qwen3.8's, token for token. another
+// model's heads (prep.cl's prep_gated_head pair), named `_GK<k>V<v>`.
 #ifndef GDN_V_HEADS
 #define GATED_HEADS 48
 #define HEAD_DIM 128
@@ -50,9 +50,9 @@
 
 inline float silu_f32(float x) { return x / (1.0f + exp(-x)); }
 
-// Spec 21-QFN-v1d: Qwen3.8-Flash-Next's gated norm multiplies by sigmoid(z) (`output_gate_type: sigmoid`) where Qwen3.5 /
+// Qwen3.8-Flash-Next's gated norm multiplies by sigmoid(z) (`output_gate_type: sigmoid`) where Qwen3.5 /
 // Ornith multiply by silu(z): -DGDN_GATE_SIGMOID=1 builds pf_gated_head_SIG with the sigmoid as
-// 1 / (1 + exp_torch(-z)) (Sleef's expf u10 step for step - prep.cl's _SIG twin, 21-QFN-v1c; the host twin is
+// 1 / (1 + exp_torch(-z)) (Sleef's expf u10 step for step - prep.cl's _SIG twin; the host twin is
 // tests/kernels/qwen4exp_ref.h gated_head_sig) and FP_CONTRACT off from here on in that binary only. Unset (every
 // other binary), GATED_ACT(z) is `silu_f32(z)`: the preprocessed source of every existing binary is token for token
 // what it was (commit 6499948's rule).

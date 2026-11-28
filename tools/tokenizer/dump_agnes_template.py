@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reference renders of a checkpoint's chat template on a cases file (spec 15e).
+"""Reference renders of a checkpoint's chat template on a cases file.
 
     dump_agnes_template.py <snapshot-dir> [<prefix> <cases.json>]
 
@@ -12,7 +12,7 @@ tests/tokenizer/template_test.cc compares the engine's renderer against them.
 Ornith's: `dump_agnes_template.py tests/tokenizer/ornith ornith ornith_template_cases.json`
 (the two snapshot files vendored there, no tokenizer.json, so render_jinja_template).
 The defaults (prefix `agnes`, agnes_template_cases.json) render the fixtures
-tests/tokenizer/agnes_template_*.txt: written for Agnes 3.0 Flash (spec 14, dropped
+tests/tokenizer/agnes_template_*.txt: written for Agnes 3.0 Flash (dropped
 2026-11-07), whose template is byte-identical to Qwen3.8's - Qwen3.8-Flash-Next's and
 Ornith's tests read them, so the script and the fixture names stay.
 """

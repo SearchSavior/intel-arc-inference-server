@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Spec 21-QFN-v1e Task 3: the M1 data for qwen4exp_mtp_test - 21-QFN-v1a's MTP port (qwen4exp_mtp.py MtpHead, vLLM's form) on the
+"""the M1 data for qwen4exp_mtp_test - MTP port (qwen4exp_mtp.py MtpHead, vLLM's form) on the
 engine-format head, both pre_fc_norm_hidden forms.
 
     PYTHONPATH=<5.19.0 site> python3 tools/oracle/qwen4exp_mtp_fixture.py <checkpoint> <out dir>
@@ -9,11 +9,11 @@ Per sample i: R_i (bf16 [10240], the main model's pre-mixer 4-stream H of prompt
 reference's own forward of the first `samples` prompt ids, layer-streamed - or a seeded normal draw under --R
 random) and t_i (the next prompt id, the head's step-0 token), then chain(R_i, [t_{i-1}, t_i], k=3, share_sel=True):
 the head's steps at positions 0, 1, 2 on an empty head cache - step 0 on (R_i, t_i), steps 1 and 2 on their own
-pre-mixer H and the previous step's argmax, attending step 0's selection (decision 5, the ruled form) - exactly what
+pre-mixer H and the previous step's argmax, attending step 0's selection (the ruled form) - exactly what
 the engine runs after one prefilled id with R_0 replaced (Qwen4ExpEngine::write_mtp_R) and draft(3).
 
 The head is the ENGINE's: its routed experts are the checkpoint's bf16 experts RTN-quantised to int4 g64 at load
-(loader::rtn_int4_g64, spec 15e's rule) - here quantised and dequantised the same way (ornith_ref.rtn_int4_g64's
+(loader::rtn_int4_g64, rule) - here quantised and dequantised the same way (ornith_ref.rtn_int4_g64's
 formula: per output row and 64-group, s16 = f16(2 amax / 15), q = clamp(rint(w / s16) + 8, 0, 15)); its dense and
 shared arms stay bf16 (loader::q4_mtp_desc).
 

@@ -1,4 +1,4 @@
-// Spec 16c: the two-card prefill pipeline's order (runtime/pipeline_prefill_plan.h) run by
+// the two-card prefill pipeline's order (runtime/pipeline_prefill_plan.h) run by
 // its ONE executor (pp_prefill_run - the engine's too) over two host threads standing in
 // for the two devices: each thread drains an in-order queue (an immediate command list),
 // events are signalled by one "device" and waited on by the other (unbounded, as a list
@@ -13,12 +13,12 @@
 //
 // What it proves: the rows of every chunk reach device 1 intact and in order; device 0 never starts chunk j before
 // device 1 has finished chunk j - 2 (the back-pressure rule), measured with a slowed device
-// 1; spec 7's hooks run in order, after both devices finished their chunk, read the shadows
+// 1; hooks run in order, after both devices finished their chunk, read the shadows
 // while the next chunk runs, and a throwing hook leaves the state at its end; a lost hand-off
 // is a bounded throw, the waiting device is released and a fresh run works; and (without
 // ThreadSanitizer) an order that drops the waits corrupts a slot, which the stamps catch -
 // the test can see what it guards against. What it does not: Level Zero's events on two
-// cards, the copy engine, PCIe (the validation queue, row 23).
+// cards, the copy engine, PCIe.
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -365,7 +365,7 @@ int main() {
   const Run s = run_case("copy, device 1 slowed 3 ms a chunk", 64 * 24, 64, false, slow);
   CHECK(s.waited1_ms > 24 * 2.0);   // the host really waited on device 1
   CHECK_EQ(s.max_ahead, 2u);        // and device 0 really ran ahead by the two slots
-  // Spec 7: a hook at every block end (block 64 here, chunk 64: every chunk), in order, each
+  // a hook at every block end (block 64 here, chunk 64: every chunk), in order, each
   // from the shadows while the next chunk runs.
   const Run h = run_case("copy, hooks at every block end", 64 * 20 + 7, 64, true, base);
   CHECK_EQ(h.hooks.size(), size_t{20});

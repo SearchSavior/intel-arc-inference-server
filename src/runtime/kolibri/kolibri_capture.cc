@@ -10,6 +10,7 @@
 #include "kernels/kolibri_kernels.h"
 #include "loader/kolibri1_layout.h"
 #include "runtime/control.h"
+#include "runtime/kolibri/kolibri_walk.h"
 
 // kolibri_capture.cc - one device's Kolibri-1 decode list (kolibri_capture.h has the walk in one
 // table). Every binding site names the kernel it honours; argument orders are each __kernel's, in
@@ -27,8 +28,8 @@ static_assert(offsetof(Control, pos) == kernels::ctrl_index::kPos * 4 &&
               "runtime::Control and CTRL_DEFINES disagree");
 static_assert(kM == 1, "the Kolibri binaries are M = 1 only");
 
-uint8_t* at(const l0::Mem& m, size_t off) { return static_cast<uint8_t*>(m.ptr()) + off; }
-const float* fat(const l0::Mem& m, size_t floats) { return static_cast<const float*>(m.ptr()) + floats; }
+using walk::at;
+using walk::fat;
 
 void require(bool ok, const std::string& what) {
   if (!ok) throw std::runtime_error("runtime::kolibri::build: " + what);
@@ -58,24 +59,23 @@ class Walk {
     const uint32_t dev = part_.device;
     if (dev == 0) {
       embed();
-      fold(nullptr, *s_.resid, *s_.sumsq_r, kk::fold_variant(M_), "embed's");
+      fold(nullptr, *s_.resid, *s_.sumsq_r, kk::fold_variant(M_));
     }
     if (link_ && dev == 1) handoff_in();
     for (uint32_t l = part_.first; l < part_.end; ++l) {
       layer_ = int(l);
       layer(l);
-      if (tap_ && tap_at_ == TapAt::LayerOut) step_.list.copy(at(*tap_, size_t(l) * kM * d_.hidden * 2), s_.resid->ptr(), size_t(kM) * d_.hidden * 2);
+      if (tap_ && tap_at_ == TapAt::LayerOut) tap_row(l);
       if (v_ && v_->taps) drafter_taps(l);
     }
     layer_ = -1;
     if (link_ && dev == 0) handoff_out();
     if (dev + 1 == b_.placement.devices) head();
-    const size_t want = v_ ? verify_device_launches(d_, b_.placement, dev, M_) : device_launches(d_, b_.placement, dev, b_.attn);
+    const size_t want = v_ ? verify_device_launches(d_, b_.placement, dev, M_) : device_launches(d_, b_.placement, dev);
     require(step_.kernel_count == want, "device " + std::to_string(dev) + "'s " + (v_ ? "verify" : "decode") + " list at M " +
                                             std::to_string(M_) + " has " + std::to_string(step_.kernel_count) +
                                             " launches, not the " + std::to_string(want) +
-                                            " runtime::kolibri::device_launches / verify_device_launches give (" +
-                                            kol_attn_name(b_.attn) + " attention)");
+                                            " runtime::kolibri::device_launches / verify_device_launches give");
     require(step_.kernels.size() == step_.kernel_count, "a Kernel was created but never launched");
     require(step_.labels.size() == step_.kernel_count, "a launch went unlabelled");
     step_.list.close();
@@ -85,10 +85,7 @@ class Walk {
  private:
   void check() {
     // The kernels' shapes are Kolibri-1's (kernels::kolibri); a descriptor may differ only in layers.
-    require(d_.hidden == kk::kHidden && d_.q_heads == kk::kQHeads && d_.kv_heads == kk::kKvHeads &&
-                d_.head_dim == kk::kHd && d_.experts == kk::kExperts && d_.top_k == kk::kTopK &&
-                d_.router_n() == kk::kRouterN && d_.moe_inter == kk::kInter && d_.shared_inter == kk::kInter &&
-                d_.vocab == kk::kVocab && d_.window == kk::kWindow && model::Kolibri1Desc::kRing == kk::kRing,
+    require(walk::kernels_shape(d_) && d_.vocab == kk::kVocab,
             "the descriptor is not Kolibri-1's shape (" + d_.name + "); the kernels bake it");
     require(&b_.desc == &d_ || b_.desc.layers == d_.layers, "the buffers were sized for another descriptor");
     require(part_.device == b_.device, "the part is device " + std::to_string(part_.device) + ", the buffers device " +
@@ -113,12 +110,10 @@ class Walk {
     require(ss.attn_part == size_t(d_.q_heads) * kk::kAttnTgt * std::min(rows, kAttnRowsMax) * kk::kAttnPart * 4,
             "attn_part's geometry moved");
     require(kAttnRowsMax == kk::kAttnMaxM && kVerifyRows == kk::kVerifyRows, "the verify rows' bounds moved");
-    require(bool(b_.attn_scores) == (b_.attn == KolAttn::Eager), "eager's score row exists exactly under eager");
     if (tap_) require(!v_ && tap_->size() >= tap_bytes(d_), "the tap is smaller than [layers][M][hidden] bf16 (a verify "
                                                             "list takes none)");
     if (v_) {
       require(M_ >= 1 && M_ <= kVerifyRows, "a verify list holds 1..8 rows, not " + std::to_string(M_));
-      require(b_.attn == KolAttn::Flash, "the verify lists run the flash attention only (B70_KOLIBRI_ATTN=eager)");
       if (v_->taps) {
         require(v_->tap_layers && !v_->tap_layers->empty(), "the drafter's taps without tap layers");
         for (uint32_t t : *v_->tap_layers)
@@ -132,7 +127,7 @@ class Walk {
     if (d_.attn == model::KolAttnForm::Int4) require(d_.qkv_s == 2 && d_.oproj_s == 4, "the int4 cells moved from S2 / S4");
     const bool int8 = part_.lm_head ? part_.lm_head->kind == model::WeightKind::Int8 : false;
     const std::vector<std::string> need = M_ > 1 ? kk::verify_variants(d_.attn, int8, M_)
-                                                 : kk::decode_variants(d_.attn, int8, b_.attn == KolAttn::Eager);
+                                                 : kk::decode_variants(d_.attn, int8);
     for (const std::string& v : need)   // a missing binary is named before a command is appended
       require(std::ifstream(kernels::path(v)).good(),
               v + " is not compiled (" + kernels::path(v) + "): build with B70_KOLIBRI=ON");
@@ -169,7 +164,7 @@ class Walk {
 
   // prep_res_fold(partials, row, sumsq) - prep.cl stage A, grid (G, M): SP0 re-reads `row` and reduces
   // its Σ²; the _Z builds write rne(Σ partials) into `row` first.
-  void fold(const void* partials, const l0::Mem& row, const l0::Mem& sumsq, const std::string& variant, const char*) {
+  void fold(const void* partials, const l0::Mem& row, const l0::Mem& sumsq, const std::string& variant) {
     l0::Kernel& k = kernel(variant, "prep_res_fold", kk::kNormWg);
     k.arg_ptr(0, partials ? partials : s_.partials->ptr());
     k.arg_ptr(1, row.ptr());
@@ -244,16 +239,12 @@ class Walk {
       k.arg_ptr(6, kv_v);
       launch(k, d_.q_heads + 2 * d_.kv_heads, M_);
     }
-    if (b_.attn == KolAttn::Eager) {
-      attention_eager(sliding, kv_k, kv_v);
-    } else {
-      attention_flash(sliding, kv_k, kv_v, 0);
-      if (kk::verify_attn_rows(M_, 1) != 0) attention_flash(sliding, kv_k, kv_v, 1);   // rows 4..M-1 at pos + 4
-    }
+    attention_flash(sliding, kv_k, kv_v, 0);
+    if (kk::verify_attn_rows(M_, 1) != 0) attention_flash(sliding, kv_k, kv_v, 1);   // rows 4..M-1 at pos + 4
     linear(*L.oproj, s_.attn_out->ptr(), *s_.partials);
-    fold(s_.partials->ptr(), *s_.a, *s_.sumsq_a, kk::fold_zero_variant(M_, L.oproj->shape.S), "o_proj's");
+    fold(s_.partials->ptr(), *s_.a, *s_.sumsq_a, kk::fold_zero_variant(M_, L.oproj->shape.S));
     post_add(*s_.a, fat(nw, d_.norm_off_post_attn()));
-    if (tap_ && tap_at_ == TapAt::AfterAttn) step_.list.copy(at(*tap_, size_t(l) * kM * d_.hidden * 2), s_.resid->ptr(), size_t(kM) * d_.hidden * 2);
+    if (tap_ && tap_at_ == TapAt::AfterAttn) tap_row(l);
     // --- the MoE block -------------------------------------------------------------------------------
     norm(fat(nw, d_.norm_off_post_attention()));
     require(L.router->shape.N == d_.router_n() && L.router->shape.K == d_.hidden, "the router is not [router_n][hidden]");
@@ -288,7 +279,7 @@ class Walk {
       k.arg_ptr(4, s_.mo->ptr());
       launch(k, d_.hidden / 16, M_);
     }
-    fold(nullptr, *s_.mo, *s_.sumsq_a, kk::fold_variant(M_), "the MoE's");
+    fold(nullptr, *s_.mo, *s_.sumsq_a, kk::fold_variant(M_));
     post_add(*s_.mo, fat(nw, d_.norm_off_post_ffn()));
   }
 
@@ -297,7 +288,7 @@ class Walk {
   // Kolibri DSpark: `half` 1 is a verify's rows 4..M-1 - the M - 4 build over the second Control block (pos + 4, M - 4 rows,
   // KolibriEngine::verify writes it), attn_q / attn_out from row 4 on; the parts are reused after half 0's reduce.
   // TODO(card): ocloc reports kol_attn_decode at M 3 / 4 spilling (3-6 registers); time the two halves against the M = 1
-  // list - a verify-shaped attention (spec 28c's) is the lever if they cost more than the rows' KV reads.
+  // list - a verify-shaped attention is the lever if they cost more than the rows' KV reads.
   void attention_flash(bool sliding, void* kv_k, void* kv_v, uint32_t half) {
     const uint32_t rows = kk::verify_attn_rows(M_, half);
     const std::string v = kk::attn_variant(rows, sliding);
@@ -318,48 +309,6 @@ class Walk {
       k.arg_ptr(1, s_.attn_part->ptr());
       k.arg_ptr(2, at(*s_.attn_out, row0 * d_.q_n() * 2));
       launch(k, d_.q_heads, rows);
-    }
-  }
-  // B70_KOLIBRI_ATTN=eager: kol_attn_eager.cl's four kernels, the score row between.
-  //   kol_attn_eager_score  (ctrl, attn_q, kv_k, attn_s, stride)      grid (kv heads, TGT)
-  //   kol_attn_eager_softmax(ctrl, attn_s, stride)                    grid (q heads, M)
-  //   kol_attn_eager_pv     (ctrl, attn_s, kv_v, attn_part, stride)   grid (kv heads, TGT)
-  //   kol_attn_eager_reduce (ctrl, attn_part, attn_out)               grid (q heads, M)
-  void attention_eager(bool sliding, void* kv_k, void* kv_v) {
-    const std::string v = kk::attn_eager_variant(kM, sliding);
-    void* sc = b_.attn_scores->ptr();
-    const uint32_t stride = b_.max_len;
-    {
-      l0::Kernel& k = kernel(v, "kol_attn_eager_score", kk::kAttnWg);
-      k.arg_ptr(0, b_.control.ptr());
-      k.arg_ptr(1, b_.attn_q.ptr());
-      k.arg_ptr(2, kv_k);
-      k.arg_ptr(3, sc);
-      k.arg<uint32_t>(4, stride);
-      launch(k, d_.kv_heads, kk::kAttnTgt);
-    }
-    {
-      l0::Kernel& k = kernel(v, "kol_attn_eager_softmax", kk::kAttnWg);
-      k.arg_ptr(0, b_.control.ptr());
-      k.arg_ptr(1, sc);
-      k.arg<uint32_t>(2, stride);
-      launch(k, d_.q_heads, kM);
-    }
-    {
-      l0::Kernel& k = kernel(v, "kol_attn_eager_pv", kk::kAttnWg);
-      k.arg_ptr(0, b_.control.ptr());
-      k.arg_ptr(1, sc);
-      k.arg_ptr(2, kv_v);
-      k.arg_ptr(3, b_.attn_part.ptr());
-      k.arg<uint32_t>(4, stride);
-      launch(k, d_.kv_heads, kk::kAttnTgt);
-    }
-    {
-      l0::Kernel& k = kernel(v, "kol_attn_eager_reduce", kk::kAttnWg);
-      k.arg_ptr(0, b_.control.ptr());
-      k.arg_ptr(1, b_.attn_part.ptr());
-      k.arg_ptr(2, b_.attn_out.ptr());
-      launch(k, d_.q_heads, kM);
     }
   }
 
@@ -393,6 +342,11 @@ class Walk {
     require(kk::argmax_groups() <= kk::kArgmaxWg, "argmax_stage2 folds at most 256 groups");
   }
 
+  // The debug tap: `resid` into tap row l.
+  void tap_row(uint32_t l) {
+    step_.list.copy(at(*tap_, size_t(l) * kM * d_.hidden * 2), s_.resid->ptr(), size_t(kM) * d_.hidden * 2);
+  }
+
   // Kolibri DSpark: after layer l's last kol_post_add (its output in resid), every row into the drafter's taps
   // [row][tap][hidden] when l is a tap layer - one copy a row; device 0's land in the last device's buffer (peer access,
   // the hand-off's), in its list BEFORE the barrier that signals device 1.
@@ -405,7 +359,7 @@ class Walk {
       step_.list.copy(at(*v_->taps, (size_t(r) * tl.size() + t) * row), at(*s_.resid, size_t(r) * row), row);
   }
 
-  // --- the hand-off (spec 16b's: capture.cc handoff_out / handoff_in) -----------------------------------
+  // --- the hand-off (as capture.cc handoff_out / handoff_in) -----------------------------------
   // Kolibri DSpark: a verify list moves its M rows and their [kNormG][M] sums through the verify link (a landing for 8).
   size_t resid_bytes() const { return size_t(M_) * d_.hidden * 2; }
   size_t sumsq_bytes() const { return size_t(kk::kNormG) * M_ * 4; }

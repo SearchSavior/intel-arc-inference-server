@@ -1,4 +1,4 @@
-// Open-work 27 under --parallel replica, host only: prompt lookup inside MTP on each card (server::Scheduler over
+// under --parallel replica, host only: prompt lookup inside MTP on each card (server::Scheduler over
 // cli::ReplicaEngine over two scripted MTP cards with lookup inside them) against the serial server on one such card.
 //   - each request's reply, and every iteration its card ran (the pending ids, the lookup proposals - wide ones and
 //     confirmed entries included - the per-step chosen MTP iterations), equal the same request alone on the serial
@@ -27,7 +27,7 @@ using json = nlohmann::json;
 constexpr uint32_t kK = 3;
 constexpr uint32_t kWide = 15;   // runtime::Engine::kWideK
 
-// MockEngine with open-work 28's engine side: lookup runs up to kWide drafts, and with `choose` a candidate the head
+// MockEngine with engine side: lookup runs up to kWide drafts, and with `choose` a candidate the head
 // confirms (the mock head drafts the script, so it agrees when the candidate's first two ids are the script's next).
 struct Card : MockEngine {
   size_t confirmed = 0, wide_runs = 0;
@@ -183,7 +183,7 @@ void one_at_a_time() {
       CHECK_EQ(got.chosen, size_t(0));   // AdaptiveK's step_many, as on one card
     } else {
       CHECK_EQ(got.chosen, got.mtp);     // every MTP iteration per-step chosen
-      CHECK(got.confirmed > 0 && got.wide > 0);   // open-work 28's entry and wide runs on the card
+      CHECK(got.confirmed > 0 && got.wide > 0);   // entry and wide runs on the card
     }
     CHECK(rep.c1.proposals.empty());
     std::printf("one request (%s): equal to the serial server, %zu lookup iterations (%zu wide, %zu confirmed), "

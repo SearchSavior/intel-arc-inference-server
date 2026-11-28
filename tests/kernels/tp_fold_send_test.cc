@@ -1,4 +1,4 @@
-// PERF-44 on Qwen3.8 tp: the folded crossing with tp_send as the row-parallel linear's tail (gemv _TF at M 1, gemm_sm
+// on Qwen3.8 tp: the folded crossing with tp_send as the row-parallel linear's tail (gemv _TF at M 1, gemm_sm
 // _tf at the verify rows M 2..8: TP_FOLD_SEND, src/kernels/tp_fold_send.h) is BITWISE today's path (the plain linear,
 // tp_send, tp_res_fold) on one card: two "cards" A (rank 0) and B (rank 1) on the same device, each its own random int4
 // weights and rows at a TP card's out_proj / o_proj (3072 x 5120) and down (8704 x 5120), S 4, each sending into the

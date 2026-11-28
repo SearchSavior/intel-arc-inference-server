@@ -1,8 +1,8 @@
-// Plan 21-QFN-v2b Task 2: Qwen3.8-Flash-Next on `--parallel tp` against `--parallel pp` (GPU only; label
+// Qwen3.8-Flash-Next on `--parallel tp` against `--parallel pp` (GPU only; label
 // checkpoint;qwen4exp;tp), at --layers N with every expert resident, or the whole model with each engine's tier. One engine a process (each pins the 51.8 GB PLE
 // table; two do not fit beside a CPU job), so a comparison is two runs and a ratio is interleaved runs:
 //   qwen4exp_tp_test <checkpoint> <ids> pp|tp <rows file> [layers 18] [steps 10000] [bench 4] [profile replays]
-//   (pp-kv8 / tp-kv8, plan 21-QFN-v3a: the same with the int8 KV cache on both sides)
+//   (pp-kv8 / tp-kv8: the same with the int8 KV cache on both sides)
 //   (a) the first 32 ids forced one a replay: pp writes each row's logits to <rows file>; tp reads them and holds each
 //       row's argmax equal to pp's, or different only inside the near-tie window (pp's logit of tp's id within 2 bf16
 //       ulps of pp's top), printing each row's logits cosine and max difference and counting the rows whose logits are pp's
@@ -74,7 +74,7 @@ int main(int argc, char** argv) {
   const uint32_t max_len = 16384;
   std::string mode = argv[3];
   const std::string rows_path = argv[4];
-  const bool kv8 = mode.size() > 4 && mode.compare(mode.size() - 4, 4, "-kv8") == 0;   // plan 21-QFN-v3a: the int8 KV cache
+  const bool kv8 = mode.size() > 4 && mode.compare(mode.size() - 4, 4, "-kv8") == 0;   // the int8 KV cache
   if (kv8) mode.resize(mode.size() - 4);
   const model::Qwen4ExpDesc d = loader::qwen4exp_checkpoint_desc(snap, layers, kv8);
   const std::vector<uint32_t> ids = qwen4exp_rig::read_ids(argv[2], d.vocab);
@@ -127,8 +127,8 @@ int main(int argc, char** argv) {
     std::printf("tp: pp at %u layers, %zu launches (both devices)\n", layers, pp->launches());
   }
 
-  // force:<ids> (the f32 judge's rows, plan 21-QFN-v3a): <ids> cycled to 4500 positions fed one a replay (the f32
-  // reference's prompt, qwen4exp_oracle.sh intel-f32), then the reference's 32 forced ids; each of the 33 decision rows'
+  // force:<ids> (the f32 judge's rows): <ids> cycled to 4500 positions fed one a replay (the f32
+  // reference's prompt, qwen4exp_oracle.sh f32), then the reference's 32 forced ids; each of the 33 decision rows'
   // logits -> <rows file> (pp) / <rows file>.tp (tp), judged by serve_judge.py rows against the reference's `logits`.
   // forcepf:<ids>: the 4500 ids in one prefill (the int8 cache's prompt-pass writer and reader), then the same rows.
   const std::string force_arg = argc > 8 ? argv[8] : "";

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plan 2026-11-12 (Ornith MoE prefill) Task 1, numerics: the expert GEMM forms against f32, on REAL activations.
+"""Ornith MoE prefill, numerics: the expert GEMM forms against f32, on REAL activations.
 
 One f32 prompt forward of the Ornith reference (tools/oracle/ornith_ref.py, the f32 judge's model: the int4
 checkpoint dequantised by the repo's rule, f32 math) captures, at the chosen layers, the MoE block's input rows
@@ -27,7 +27,7 @@ Each W4A8 form is also reported as "<form>+bf16dn": its gate||up with l0's down 
 
 Metrics per tensor: relative L2 (sqrt(sum err^2 / sum ref^2)), the worst and the mean row cosine, and the ratio of
 the form's relative L2 to l0's (l0 = the engine's distance to f32 today). Bar of the tensor study (this project's
-tensor bar, tests/golden/golden_common.h): worst row cosine >= 0.999. The engine gate (the f32 judge, Task 5) is
+tensor bar, tests/golden/golden_common.h): worst row cosine >= 0.999. The engine gate (the f32 judge) is
 separate.
 
     python3 tools/probe/moe_w4a8_accuracy.py <snapshot> --prompt tests/golden/prompts/prose.ids

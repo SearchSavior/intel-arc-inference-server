@@ -52,32 +52,32 @@ struct Options {
   size_t queue_depth = 4;
   bool tcp_nodelay = true;
   std::vector<uint32_t> eos_ids;
-  // Spec 18d: the model's chat format (template variables, reasoning tags, tool-call syntax);
+  // the model's chat format (template variables, reasoning tags, tool-call syntax);
   // b70-serve sets it from config.json's model_type. The default is the Qwen path.
   ChatFormat chat_format;
-  // Spec 20e: what a request that names no temperature / top_p / top_k samples with (parse_request's
+  // what a request that names no temperature / top_p / top_k samples with (parse_request's
   // defaults). b70-serve sets it for Kolibri-1 only, from generation_config.json (T 1.0, top-p 0.97,
   // top-k 128, sampled); unset = Sampling{} (greedy unless the request says otherwise), as before.
   std::optional<Sampling> sampling_defaults;
-  // Spec 23e: generation_config.json's stop_strings (server::generation_stop_strings), applied to every request beside
+  // generation_config.json's stop_strings (server::generation_stop_strings), applied to every request beside
   // its own `stop` (content only, as every stop string). b70-serve sets them from the snapshot's file.
   std::vector<std::string> stop_strings;
-  // Non-empty: write DIR/NNNNNN.json per served request (spec 7 P0): timings, the
+  // Non-empty: write DIR/NNNNNN.json per served request: timings, the
   // request body, prompt and generated ids, the generated text.
   std::string log_requests_dir;
-  // Spec 7: the prefix cache's byte budget (0 = off: reset() and a full prefill per
+  // the prefix cache's byte budget (0 = off: reset() and a full prefill per
   // request, exactly the server before it) and the pinned host allocator it draws from.
   size_t prefix_cache_bytes = 0;
   HostAlloc* prefix_alloc = nullptr;
   // Opt-in: chat requests feed the last prompt id by a decode replay so that the
   // prompt-end snapshot sits at len - 1 (PrefixSession::begin). Completions never do.
   bool prefix_split_last = false;
-  // Spec 8 §10 (`--spec mtp`): with an MTP engine (mtp_k() > 0), choose each iteration's K
+  // `--spec mtp`: with an MTP engine (mtp_k() > 0), choose each iteration's K
   // per request (server::AdaptiveK, K <= min(mtp_adaptive.max_k, mtp_k())). Off: every
   // iteration drafts mtp_k(), as before.
   bool mtp_auto = false;
   AdaptiveKOptions mtp_adaptive;
-  // Spec 19e (external drafts): prompt-lookup speculative decoding. Each iteration's drafts
+  // external drafts: prompt-lookup speculative decoding. Each iteration's drafts
   // are the continuation of the longest earlier match (>= lookup_min_match ids) of the
   // request's own ids (server::PromptLookup over the prompt and every id kept so far),
   // verified by EngineIface::step_drafts; K per iteration from a per-request
@@ -92,14 +92,14 @@ struct Options {
   // reused across requests from the common prefix.
   uint32_t lookup_history = 0;
   AdaptiveKOptions lookup_adaptive;
-  // Spec 19f (spec 19 §13.1): prompt lookup inside DFlash. Each iteration first asks
+  // prompt lookup inside DFlash. Each iteration first asks
   // server::LookupInDFlash (ENTER >= 8 ids beyond the drafter's window, STAY >= 3 kept) over the request's matcher
   // (indexed as external lookup's, lookup_history 0): its drafts, when it has any, are verified at K up to mtp_k() with
   // the drafter's draft pass skipped; otherwise the iteration is a DFlash one at K from mtp_auto's AdaptiveK (which
   // only DFlash iterations feed). Through EngineIface::step_drafts_or_many; needs an engine with mtp_k() > 0 and
   // dflash_window() > 0, and not spec_lookup - the Server constructor refuses anything else. Off: nothing here runs.
   bool spec_dflash_lookup = false;
-  // Open-work 27 (under `--spec auto` / `mtp`): prompt lookup inside MTP. spec_dflash_lookup's policy
+  // under `--spec auto` / `mtp`: prompt lookup inside MTP. spec_dflash_lookup's policy
   // with no window (the head attends to the whole context: any earlier source counts) and K up to mtp_k(); without
   // lookup drafts the iteration is an MTP one - the per-step draft choice (server::StepK) for greedy requests where
   // mtp_auto has it, AdaptiveK otherwise, each fed only by its own iterations. Through
@@ -134,7 +134,7 @@ class LoadingListener {
 
 class Server {
  public:
-  // Plan 13b (spec 13 §11, b70-serve --parallel replica): with `batch` (an engine of more than one slot, e.g.
+  // b70-serve --parallel replica: with `batch` (an engine of more than one slot, e.g.
   // cli::ReplicaEngine - one engine per card) every request goes through server::Scheduler: up to slots() at once,
   // each granted a slot, its prefix cache per slot (PrefixSlots over the one host store), --prefix-split-last,
   // MTP / prompt lookup per request, the request log, a client disconnect cancelling its request. `deps.engine`
@@ -162,7 +162,7 @@ class Server {
     // (restore + prefill).
     double t_generate = 0, t_rendered = 0, t_encoded = 0, t_stored = 0, t_begun = 0;
     PrefixSession::Report prefix;
-    int slot = -1;         // plan 13b: the slot (card) that served it under the scheduler; -1 on the serial path
+    int slot = -1;         // the slot (card) that served it under the scheduler; -1 on the serial path
     bool cancelled = false;   // the client hung up: generation stopped early
   };
   struct Impl;
@@ -173,7 +173,7 @@ class Server {
   Outcome generate(const Request& r, const std::function<void(const Delta&)>& emit,
                    const std::function<bool()>& gone);
   std::string render_prompt(const Request& r);
-  // Plan 13b: the scheduler path - submit (throws BadRequest, or Busy when the queue is full), then wait for the
+  // the scheduler path - submit (throws BadRequest, or Busy when the queue is full), then wait for the
   // request's deltas; `emit` returns false, or `gone` (polled while nothing arrives) true, when the client is gone (the
   // request is then cancelled).
   struct BatchedRun;

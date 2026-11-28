@@ -1,4 +1,4 @@
-// Plan 41j Task 5: the tp prompt pass, two chunks in flight with the all-reduces on the copy engine.
+// the tp prompt pass, two chunks in flight with the all-reduces on the copy engine.
 //
 // A chunk's walk is recorded in units (Engine::record_prefill_part): unit 0 runs up to the first all-reduce's part,
 // unit i (1..96) starts with all-reduce i - 1's sum and runs to the next part (or, the last, to the chunk's end and
@@ -182,7 +182,7 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
             const size_t off = size_t(first) * D::hidden * sizeof(float);
             const void* mine = static_cast<const std::byte*>(x.part) + off;
             const void* theirs = landing + off;
-            e.launch(list, k::tp_prefill_glue(e.bf16_glue_), "ink_tp_sum", 128, D::hidden / 128, rows,
+            e.launch(list, std::string(k::kTpPrefillGlue), "ink_tp_sum", 128, D::hidden / 128, rows,
                      r == 0 ? mine : theirs, r == 0 ? theirs : mine, static_cast<std::byte*>(x.sum) + off);
           }
         }

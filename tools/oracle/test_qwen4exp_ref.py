@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""F1 for qwen4exp_ref.py (spec 21-QFN-v1a Task 3): the streamed port against transformers 5.19.0 un-streamed.
+"""F1 for qwen4exp_ref.py: the streamed port against transformers 5.19.0 un-streamed.
 
     PYTHONPATH=<5.19.0 site> python3 tools/oracle/test_qwen4exp_ref.py [test_name ...]   (pytest collects it too)
 
 The tiny model is qikp/tiny-random-Qwen4-Exp_Qwen3.8-Flash-Next: $Q4EXP_TINY, else $B70_DATA/oracle-out/flash-next/tiny,
 else the HF cache (`$HF_HOME/hub/models--qikp--...`); every test that needs it SKIPs when it is absent.
-Everything is BITWISE (Review Focus 2): logits and every layer's 4-stream residual, prompt and cached
-decode, bf16 and fp32, at prompt lengths that cross the QSA cut (2051). One test per trap of spec 21-QFN-v1 §2:
+Everything is BITWISE: logits and every layer's 4-stream residual, prompt and cached
+decode, bf16 and fp32, at prompt lengths that cross the QSA cut (2051). One test per trap:
 the HC rounding chain, the PLE ids (EOS history, padding, a decode boundary, the I64 constants), the
 indexer cache at 2047..2060 and every (p + 1) % 4 == 0 there, the sigmoid gate, the v-head map h // 3,
-router ties, --layers N, int4 experts at g64 / g128, the int8 PLE table, the original's fused experts,
-the trace (Task 7), the CLI.
+router ties, --layers N, int4 experts at g64, the int8 PLE table, the original's fused experts,
+the trace, the CLI.
 """
 import glob
 import json
@@ -184,7 +184,7 @@ def test_chunked_prefill_equals_hf():
 
 
 def test_indexer_cache_bitwise():
-    """Review Focus 3: the port's cached block keys vs transformers' per-query recomputation - the selection
+    """the port's cached block keys vs transformers' per-query recomputation - the selection
     masks, the QSA attention output and the recorded 512th / 513th gap, rows 2047..2060 (each (p + 1) % 4
     == 0 there: 2047, 2051, 2055, 2059), in one prefill and as cached decode steps across the boundary."""
     hf, (pm, _, _, tc) = hf_model(BF), port_model(BF)
@@ -319,7 +319,7 @@ def _hcw(hc):
 
 
 def test_ple_ids():
-    """Review Focus 5: PleTable.ids (ref.ple_hash_ids) equals Qwen4ExpTextNGramEmbedding's ids exactly -
+    """PleTable.ids (ref.ple_hash_ids) equals Qwen4ExpTextNGramEmbedding's ids exactly -
     EOS at 0, 1, 5 and twice, left padding, across a cached decode boundary - and the multipliers / primes /
     offsets recomputed from the formula equal the tiny checkpoint's I64 tensors."""
     snap = tiny_snapshot()
@@ -477,7 +477,7 @@ def test_indexer_gaps_small_budget():
 
 
 def test_layers_truncation():
-    """--layers N (spec 21-QFN-v1's development mode): on an 8-layer tiny (lllqlllq), text_config(layers=4) equals
+    """--layers N (development mode): on an 8-layer tiny (lllqlllq), text_config(layers=4) equals
     transformers built with num_hidden_layers=4 bitwise (prompt + cached decode); layers=2 equals it on an
     uncached forward (transformers 5.19.0's DynamicCache needs an indexed_attention layer for the sequence
     length - cache_utils.py:1566 - so a cached run needs N >= 4, which run / hfcheck / trace require); layers=1
@@ -514,10 +514,10 @@ def test_layers_truncation():
 
 
 def test_int4_experts():
-    """Intel's / our per-expert int4 (auto_round:auto_gptq bytes, qzeros 0x77777777) at g128 and g64: the
-    dequant is (q - 8) x scale (stream.py's rule, held to dequant.py), and the port on the int4 checkpoint
-    equals transformers on its dequantised twin, bitwise; `ours` also quantises the dense linears."""
-    for form, g in (("intel", 128), ("ours", 64)):
+    """Our per-expert int4 (auto_round:auto_gptq bytes, qzeros 0x77777777) at g64: the dequant is (q - 8) x
+    scale (stream.py's rule, held to dequant.py), and the port on the int4 checkpoint equals transformers on its
+    dequantised twin, bitwise; `ours` also quantises the dense linears."""
+    for form, g in (("ours", 64),):
         d, twin = os.path.join(TMP, f"i4-{form}"), os.path.join(TMP, f"i4-{form}-hf")
         if not os.path.exists(d):
             mk.make(d, hidden=128, layer_types="lllq", experts=8, topk=2, form=form, group=g, twin=twin)
@@ -550,7 +550,7 @@ def test_fused_experts():
 
 
 def test_ple_int8():
-    """21-QFN-v1b's int8 file: the rows equal clamp(rne(w / s), -127, 127) with s = max|w| / 127 and dequantise to
+    """int8 file: the rows equal clamp(rne(w / s), -127, 127) with s = max|w| / 127 and dequantise to
     bf16(q x s); the forward on it equals transformers with the dequantised table, bitwise."""
     snap = tiny_snapshot()
     hf = ref.hf_reference(snap, BF)
@@ -597,12 +597,12 @@ def test_expected_names_tiny():
 
 
 def test_real_names():
-    """expected_names(tc, "bf16") / ("intel") equal the real checkpoints' index (vision excluded) - read from
-    directories holding their config.json + model.safetensors.index.json: Q4EXP_ORIG_INDEX / Q4EXP_INTEL_INDEX,
-    default $B70_DATA/oracle-out/flash-next/meta/{orig,intel} (small files only; SKIP when absent)."""
+    """expected_names(tc, "bf16") equals the original's index (vision excluded) - read from a directory holding
+    its config.json + model.safetensors.index.json: Q4EXP_ORIG_INDEX, default
+    $B70_DATA/oracle-out/flash-next/meta/orig (small files only; SKIP when absent)."""
     import json
     done = 0
-    for form, env, sub in (("bf16", "Q4EXP_ORIG_INDEX", "orig"), ("intel", "Q4EXP_INTEL_INDEX", "intel")):
+    for form, env, sub in (("bf16", "Q4EXP_ORIG_INDEX", "orig"),):
         d = os.environ.get(env) or os.path.join(os.environ.get("B70_DATA", "/nonexistent"), "oracle-out", "flash-next", "meta", sub)
         if not os.path.exists(os.path.join(d, "model.safetensors.index.json")):
             continue
@@ -614,11 +614,11 @@ def test_real_names():
         print(f"  {form}: {len(names)} text tensors = expected_names (+ {len(wm) - len(names)} vision)")
         done += 1
     if not done:
-        _skip("no real index (Q4EXP_ORIG_INDEX / Q4EXP_INTEL_INDEX)")
+        _skip("no real index (Q4EXP_ORIG_INDEX)")
 
 
 def test_trace_equals_run():
-    """Task 7: the trace's routes are the sequential forward's (route.ids sorted ascending), and three
+    """the trace's routes are the sequential forward's (route.ids sorted ascending), and three
     sources batched layer-major equal each alone; p is the router's pre-cast fp32 renormalised value and
     onorm the routed expert's output norm."""
     pm, pf, _, tc = port_model(BF)
@@ -840,7 +840,7 @@ def test_run_resumes_from_checkpoint():
 
 
 def test_cli_kv8():
-    """`kv8` (plan 21-QFN-v3a Task 0 Step 3): the three arms over 2060 ids (across the QSA cut) with a continuation;
+    """`kv8`: the three arms over 2060 ids (across the QSA cut) with a continuation;
     the int8 arm's attention reads kv8_fq's K / V (it moves the logits), the bf16 arm is the plain forward."""
     import subprocess
     snap = tiny_snapshot()

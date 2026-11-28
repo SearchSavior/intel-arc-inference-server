@@ -1,7 +1,7 @@
-// Spec 15d: the prefill MoE kernels on the card at Ornith's shape (256 experts, top-8,
+// the prefill MoE kernels on the card at Ornith's shape (256 experts, top-8,
 // hidden 2048, expert 512) - src/kernels/prefill/pf_moe.cl and pf_moe_gemm.cl - against
 // tests/kernels/pf_moe_ref.h and against the DENSE prefill GEMMs the grouped ones are
-// built from. Needs a B70; no checkpoint. Written blind on the Mac (validation queue row 12).
+// built from. Needs a B70; no checkpoint. Written blind on the Mac.
 //
 // One chunk is walked exactly as runtime/prefill/moe.cc walks it (router GEMV, decode's
 // moe_route, sort, gather, weights, grouped GEMMs, combine), on random weights, then:
@@ -20,15 +20,15 @@
 //        bf16 down vs rne(pf_gemm_T0) over the expert's sorted h rows -
 //      the same dpas sequence per row, so equality is the expectation, and a 1-ulp
 //      difference is a finding (not a tolerance);
-//   5. row independence (Review Focus 1): the chunk with its tokens in REVERSE order puts
+//   5. row independence: the chunk with its tokens in REVERSE order puts
 //      every row at another position of its tiles (and in other tiles); every (token,
 //      slot)'s h (both paths), y and the combined residual are bitwise the forward run's;
 //   6. the combine: exactly pf_moe_ref::combine_token over the device's y and route rows;
 //   7. replay: the whole walk again from the same inputs, every buffer bitwise;
 //   8. a ragged chunk (C = 37: most experts empty or one row) through 4 and 6;
-//   9. combine_norm (phase 3 Task 5): pf_moe_combine_norm's residual and x every byte pf_moe_combine then
+//   9. combine_norm: pf_moe_combine_norm's residual and x every byte pf_moe_combine then
 //      pf_res_norm (S_PREV 0), at C 2048 and 37, and the rows past C untouched.
-//  10. router_gemm (phase 3 Task 2): the router by runtime::prefill::route_slab + tiled_gemm (the B slab, the dense GEMM - what
+//  10. router_gemm: the router by runtime::prefill::route_slab + tiled_gemm (the B slab, the dense GEMM - what
 //      moe_chunk binds on l0) at C 2048 and 37 - the slab exactly the weight with zero columns past 272, every logit
 //      of a row < C within 1e-5 x sum|w x| of the host's double sum of the same bf16 operands, and moe_route at row
 //      pitch 512 with the pad columns poisoned (NaN) every route word decode's moe_route gives on the same logits at
@@ -398,7 +398,7 @@ uint32_t expert_of(const Run& r, uint32_t t, uint32_t k) {
   return k < kS.top_k ? r.route[size_t(t) * 32 + k] : kS.shared_block();
 }
 
-// 4b. plan 2026-11-12 Task 3: pf_moe_q4gemm (B straight from the int4 blocks, over the sort's work items) ==
+// 4b. pf_moe_q4gemm (B straight from the int4 blocks, over the sort's work items) ==
 // today's grouped GEMM over pf_moe_dequant_*'s bf16 blocks, every used row bitwise - gate||up + SiLU on the walk's
 // gathered rows, down on the walk's bf16 h.
 void fused_vs_grouped(Dev& d, Layer& L, Bufs& b, const Run& r) {
@@ -461,7 +461,7 @@ void fused_vs_grouped(Dev& d, Layer& L, Bufs& b, const Run& r) {
   CHECK_EQ(bs, size_t(0));
 }
 
-// 4c. plan 2026-11-12 Task 5: l0-int8's W4A8 gate||up (pf_moe_w4a8.cl). The quantiser's codes and scales exactly
+// 4c. l0-int8's W4A8 gate||up (pf_moe_w4a8.cl). The quantiser's codes and scales exactly
 // the host's (s = max|x| / 127 a token and 64-k group, rint(x / s)); the gather exactly the host gather; the GEMM's
 // h on every row of the first and the last item (a routed expert, the shared one) against the host's integer sums
 // rescaled in the kernel's fma order and the SiLU chain - within one bf16 ulp (std::exp against the device's exp),
@@ -876,7 +876,7 @@ int main() {
   // 2. the walk's sort on the device routes
   check_sort(a.route, a);
   std::puts("  2. the sort: header, padded tile table, pair_row, rows exactly the host walk's");
-  // 2b. plan 2026-11-12 Task 2: pf_moe_sort_mw (hist + scan + scatter) - every buffer exactly the host walk's,
+  // 2b. pf_moe_sort_mw (hist + scan + scatter) - every buffer exactly the host walk's,
   // and its work items the host's, on the device routes, the crafted ones, C = 1 / 37, and random routes past the old KC (4096,
   // 16384), in its own buffers
   {

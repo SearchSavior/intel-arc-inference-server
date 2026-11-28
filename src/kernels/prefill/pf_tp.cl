@@ -1,4 +1,4 @@
-// pf_tp.cl - spec 17c: tensor-parallel PREFILL's residual fold (`b70-decode --parallel tp --prefill`). A new source,
+// pf_tp.cl - tensor-parallel PREFILL's residual fold (`b70-decode --parallel tp --prefill`). A new source,
 // so every existing binary keeps its bytes.
 //
 // After a row-parallel linear (out_proj, o_proj, down) each card holds its half of the output, the product of its K
@@ -14,7 +14,7 @@
 // pf_res_fold's chain at S_PREV 1 with its one slice replaced by the two parts' fp32 sum (acc = 0 + p0, + p1: the
 // order its slice loop would add two slices in), then the same RNE steps, `fma` square-accumulate and `red[WG]`
 // tree - so pf_norm_finish downstream is unchanged. Not bitwise one card (the K split changes the GEMM's chain; the
-// result is judged, plan 17c), but bitwise between the cards.
+// result is judged), but bitwise between the cards.
 #ifndef K
 #define K 5120
 #endif

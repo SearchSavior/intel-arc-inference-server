@@ -5,6 +5,7 @@
 // rows past Kolibri's tokenizer, the verify's attention halves are kol_attn.cl's M <= 4 builds. No device.
 #include <cstdio>
 #include <fstream>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -24,10 +25,18 @@ int main() {
     }
     ++n;
   };
+  std::set<std::string> verify;
   for (unsigned M = 2; M <= kk::kVerifyRows; ++M)
     for (model::KolAttnForm a : {model::KolAttnForm::Int4, model::KolAttnForm::Bf16})
       for (bool int8 : {false, true})
-        for (const std::string& v : kk::verify_variants(a, int8, M)) built(v);
+        for (const std::string& v : kk::verify_variants(a, int8, M)) {
+          built(v);
+          verify.insert(v);
+        }
+  for (const auto& v : kk::kDecodeVariants) verify.erase(std::string(v.name));
+  std::set<std::string> verify_rows;
+  for (const auto& v : kk::kVerifyVariants) verify_rows.emplace(v.name);
+  CHECK(verify == verify_rows);
   for (bool int8 : {false, true})
     for (const std::string& v : kd::dspark_draft_variants(int8)) built(v);
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Spec 19 v2 G-accept: GPU and CPU drafts on the engine's taps and the same anchors.
+"""Acceptance: GPU and CPU drafts on the engine's taps and the same anchors.
 
   dflash_engine_accept.py --engine DIR --drafter SNAPSHOT --target SNAPSHOT [--out FILE] [--threads 16]
   dflash_engine_accept.py --engine DIR --baseline ORIGINAL_ACCEPTANCE_JSON [--out FILE]
@@ -91,7 +91,7 @@ def compare_baseline(engine_dir, baseline_path, out_path):
         if abs(row['baseline_E'] - baseline['corpora'][corpus][str(k)]['engine_E']) > 1e-9:
             raise ValueError(f'{corpus} K={k}: original acceptance does not calibrate on these taps/greedy ids')
         # Signed (engine - baseline).  the 16-anchor corpora cannot resolve a row below one
-        # anchor (0.0625), so a row is recorded and the gate is pooled - one-sided, as spec 19 v3 §3.2 words it.
+        # anchor (0.0625), so a row is recorded and the gate is pooled - one-sided.
         row['gap'] = row['engine_E'] - row['baseline_E']
         weighted += row['gap'] * row['anchors']
         anchors += row['anchors']

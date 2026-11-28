@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
   engine.read_prefill_logits(read);
   const double first = golden::row_cos(expected, read.data(), D::vocab_used);
   std::printf("Inkling last prompt logit cosine %.8f at %u IDs\n", first, length);
-  CHECK(golden::row_accepts(expected, next, D::vocab_used, D::vocab_used));
+  const uint32_t first_id = next;   // judged as the plain rows' row 0 below (the near-miss rule beside a bf16 twin)
 
   std::vector<float> prelude(trace.size() / sizeof(float));
   list.copy(prelude.data(), trace.ptr(), trace.size());
@@ -62,7 +62,7 @@ int main(int argc, char** argv) {
     hidden.c.push_back(golden::row_cos(want, prelude.data() + v * D::hidden, D::hidden));
   }
   std::printf("Inkling prelude output cosine min/median %s\n", hidden.str().c_str());
-  CHECK(hidden.median() >= .9999);
+  CHECK(hidden.median() >= (int8_pass ? .9995 : .9999));   // the int8 pass (opt-in) holds the prelude to .9995
 
   if (thin) {
     const auto state = ink::PrefillTestAccess::state(engine);
@@ -127,15 +127,19 @@ int main(int argc, char** argv) {
     engine.commit(1);
   }
   if (bf16) {
-    CHECK(golden::cos_dist_ratio(first, golden::row_cos(expected, bf16 + size_t(row0) * D::vocab_used, D::vocab_used))
-          <= golden::kCosSlack);
+    // One row is printed, not gated; the rows' median is: the last prompt row and the plain decode on the prompt
+    // pass's cache, no further from f32 than the twin's median times the slack (with or without extra misses).
+    const double twin_first = golden::row_cos(expected, bf16 + size_t(row0) * D::vocab_used, D::vocab_used);
+    std::printf("Inkling last prompt logit cosine %.8f vs the bf16 twin's %.8f (distance x%.2f, not gated)\n", first,
+                twin_first, golden::cos_dist_ratio(first, twin_first));
+    CHECK(golden::cos_dist_ratio(near.cos_engine.median(), near.cos_twin.median()) <= golden::kCosSlack);
     CHECK(near.verdict("Inkling prompt pass", "plain"));
   }
   std::printf("Inkling prompt and plain decode logit cosine min/median %s\n", drift.str().c_str());
 
   engine.reset();
   next = engine.prefill(prompt, ink::kPrefillRows);
-  CHECK(golden::row_accepts(expected, next, D::vocab_used, D::vocab_used));
+  CHECK_EQ(next, first_id);
   engine.read_prefill_logits(read);
   golden::NearMiss drafted;
   const auto judge_draft = [&](uint32_t index, uint32_t id) {

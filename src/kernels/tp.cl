@@ -1,4 +1,4 @@
-// tp.cl - spec 17b's tensor-parallel decode kernels (`--parallel tp`): the all-reduce after each row-parallel linear
+// tp.cl - tensor-parallel decode kernels (`--parallel tp`): the all-reduce after each row-parallel linear
 // and the vocabulary half's argmax. A new source (every existing binary keeps its bytes); one family per define:
 //
 //   TP_CROSS   tp_send       right after out_proj / o_proj / down: this card's part of the linear's output into the
@@ -28,7 +28,7 @@
 //                 against the fp32 wire the sums are not bitwise - judged, not bitwise.
 //
 // The protocol (runtime/tp_protocol.h is the host mirror, line for line; tests/runtime/tp_protocol_test.cc runs it on
-// threads). Spec 17a's route (P), the only one that works on this machine: every
+// threads). route (P), the only one that works on this machine: every
 // crossing lands in the READER's own VRAM, written by the peer with plain stores, published by a plain flag store
 // after a system-scope release fence; the reader polls its own memory with system-scope acquire loads and reads the
 // data with system-scope loads. Two slots a direction (call n uses slot n & 1): a writer at call n + 2 has consumed the
@@ -45,7 +45,7 @@
 // Chunk j = g x TP_MROWS + m: work-group (g, m) of either kernel - the K range [g CHUNK, + CHUNK) of row m, every slice.
 // Call numbers come from per-chunk counters in device memory advanced by the kernels (send's and fold's own), so a
 // replayed list with frozen arguments progresses; work-group (g, 0) also advances the counters of rows M .. 7, so lists
-// of different M (17d's verify) keep every chunk's count equal. Bounded: lane 0 spins at most `spin_limit` loads; a
+// of different M (the tensor-parallel verify) keep every chunk's count equal. Bounded: lane 0 spins at most `spin_limit` loads; a
 // failure (timeout 1, stale trailer 2) is recorded once in `state` (shared memory, read by the host after the fence) and
 // every later wait on the card skips its spin - a lost peer costs one bound, not 128. The list finishes on garbage; the
 // host throws and the engine stays failed until reset().
@@ -89,7 +89,7 @@
 #define CHUNK ((K + FOLD_G - 1) / FOLD_G)
 #define DATA_WORDS (S_MSG * TP_MROWS * K)
 #ifdef TP_WIRE_COLS
-// PERF-44: the sender is a linear with the send folded in (gemv.cl GEMV_TP_SEND): the landing's chunks are its
+// the sender is a linear with the send folded in (gemv.cl GEMV_TP_SEND): the landing's chunks are its
 // work-groups, TP_WIRE_COLS columns of one slice - chunk c = s x WIRE_G + column group, J = WIRE_G x S_MSG x TP_MROWS.
 // Only tp_sum is built; its work-group (g, m) waits for the WIRE_WAITS chunks under its K range, then sums as before.
 #if !defined(TP_SUM) || FOLDED || K % TP_WIRE_COLS != 0 || CHUNK % TP_WIRE_COLS != 0 || K != FOLD_G * CHUNK
@@ -244,7 +244,7 @@ __kernel void tp_res_fold(__global const float* restrict mine, __global const ui
 #endif  // !TP_WIRE_COLS
 
 #ifdef TP_SUM
-// Spec 19 v3c: the DFlash drafter's all-reduce - tp_res_fold's wait and its fixed order (card 0's part first), the sum
+// the DFlash drafter's all-reduce - tp_res_fold's wait and its fixed order (card 0's part first), the sum
 // written whole in fp32 into `out` slice 0 ([M][K]: the conv's finish side folds it into the drafter's fp32 residual)
 // and zeros into slices 1 .. TP_SUM - 1 (a consumer that folds TP_SUM split-K slices then reads the sum, + 0 exactly).
 __attribute__((reqd_work_group_size(WG, 1, 1)))

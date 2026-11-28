@@ -41,7 +41,7 @@
 // with `stride = 64, 32, …, 1`: `r[i] += r[i + stride]`.
 //
 // ---------------------------------------------------------------------------
-// Rounding discipline (plan 3 Task 2's preamble, applied op by op)
+// Rounding discipline (preamble, applied op by op)
 // ---------------------------------------------------------------------------
 //   * `raw_b` - the qkv linear's output, rounded to bf16 once. It is also what
 //     the conv ring stores, exactly as the reference's `conv_states` hold the
@@ -57,7 +57,7 @@
 //   * `a`/`b` are rounded to bf16 (they are the a‖b linear's outputs) and β, g
 //     are computed from them in fp32 - the reference's `.float()` path;
 //   * the recurrence is pure fp32 and rounds nothing;
-//   * `gdn_o` is written fp32: `prep_gated_head` (Task 2) does that rounding.
+//   * `gdn_o` is written fp32: `prep_gated_head` does that rounding.
 //
 // `1.0f / sqrt(x)` rather than `rsqrt(x)`, and explicit `fma`, are the same two
 // spellings prep_ref.h pins, for the same reason (docs/12-kernels.md,
@@ -84,7 +84,7 @@ constexpr uint32_t kQkvzS = 1;           // qkv‖z split-K slices; gdn_step.cl 
 constexpr uint32_t kConvRows = 10240;    // the qkv channels the depthwise conv covers
 constexpr uint32_t kConvTaps = 4;
 constexpr uint32_t kQOff = 0, kKOff = 2048, kVOff = 4096;   // flat qkv channel bases
-constexpr uint32_t kRing = 32;           // conv ring depth (>= M + 3; 32 since open-work 28)
+constexpr uint32_t kRing = 32;           // conv ring depth (>= M + 3; 32 now)
 constexpr uint32_t kNegAOff = 40960;     // gdn_small, in floats: 163840 / 4
 constexpr uint32_t kDtBiasOff = 41008;   //                       164032 / 4
 constexpr uint32_t kAbStride = 128;      // ab_out row: a at [0,48), b at [48,96)

@@ -1,9 +1,9 @@
 // The server's chat prompt ids against transformers' (Qwen3.8), over HTTP: the real renderer (chat::Template on the
 // snapshot's chat_template.jinja), the real tokenizer (tokenizer.json) and a scripted engine. Two halves:
 //
-//   1. the committed sets: every request of tests/golden/toolcall (A4) and tests/golden/edit-copy (spec 19f), sent as
+//   1. the committed sets: every request of tests/golden/toolcall (A4) and tests/golden/edit-copy, sent as
 //      a client sends it, must come back with exactly the set's <name>.ids - the ids
-//      transformers' apply_chat_template gives for the same messages and tools (spec 19f's open question: they did not,
+//      transformers' apply_chat_template gives for the same messages and tools (open question: they did not,
 //      because the request was held key-sorted and the template prints tools with tojson and arguments with | items);
 //   2. one agentic session per case of tests/server/prompt_order_cases.json (tools/tokenizer/dump_prompt_order.py):
 //      turn N (a history whose tool calls carry arguments as a JSON string, keys not alphabetical), the engine writes

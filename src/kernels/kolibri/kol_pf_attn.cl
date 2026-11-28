@@ -1,22 +1,22 @@
-// kol_pf_attn.cl - spec 20d: Kolibri-1's prefill attention - spec 6's flash
+// kol_pf_attn.cl - Kolibri-1's prefill attention - flash
 // attention carried to head_dim 128, at GQA 12, with Kolibri's two layer kinds and no output gate:
 //
 //   kol_pf_flash_attn(q, kv_k, kv_v, out, pos, C)   grid (ceil(C / RPW), KV_HEADS, GQA / HPW), 256 GRF
 //     q      fp32 [kPfC][Q_HEADS][128]   kol_attn_prep's q (bf16 values: q/k head norm, RoPE in a sliding
-//                                       layer) - 20c's decode prep kernel at M = kPfC, S = 1
+//                                       layer) - Kolibri's decode prep kernel at M = kPfC, S = 1
 //     kv_k   bf16 [rows][KV_HEADS][128]  this layer's keys: SLIDING the 4096-slot ring (key k at row
 //     kv_v                              k & (RING - 1)), else the growing cache (key k at row k); the
 //                                       chunk's own rows were written by kol_attn_prep first
 //     out    bf16 [C][Q_HEADS x 128]     rne(o / l) - o_proj's A operand (no gate: Kolibri has none)
 //
-// **The window** (spec 20 §1, 20a pinned: 513 keys INCLUDING the query). Row t of a chunk at `pos` sits
+// **The window** (pinned: 513 keys INCLUDING the query). Row t of a chunk at `pos` sits
 // at p = pos + t and sees keys k with k <= p and, SLIDING, k > p - WINDOW (i.e. k >= p - 512) - some
 // from the ring (positions before pos, the previous chunks' writes) and some from this chunk. A sub-
 // group's 8 rows start at p0 = pos + r0; its key tiles run from KT x floor(max(0, p0 - (WINDOW - 1)) /
 // KT) (SLIDING; 0 for a full layer) up to its last row: ABSOLUTE multiples of KT, and RING % KT == 0, so
 // every tile is KT contiguous ring rows and no 2D block read crosses the ring's end. A chunk of kPfC =
 // 2048 rows needs keys [pos - 512, pos + 2047]: 2560 < 4096 slots, so this chunk's writes never
-// overwrite a key one of its rows still reads (the reason for 20c's 4096-slot ring).
+// overwrite a key one of its rows still reads (the reason for Kolibri's 4096-slot ring).
 //
 // **A wholly masked tile adds exact zeros.** Every tile a row walks lies within its group's span, but a
 // row's FIRST tile may hold none of ITS keys (the group's first row reaches further back): the online
@@ -30,18 +30,11 @@
 // float8 (8 rows x 128 dims) in registers; S for one KV tile is KT/16 float8 with the row in the
 // component and the key in the lane - the bf16 DPAS A-operand layout, so P goes to P·V with no data
 // movement; K^T through the transposed 32-bit 2D read, V through the VNNI-transform read; the fp32
-// online softmax; P as the P·V operand (the default path: two bf16 halves, KOL_PV_HL; eager: the reference's
-// bf16 p); q read from the prep's fp32 rows once (a row
+// online softmax; P as the P·V operand (two bf16 halves, KOL_PV_HL); q read from the prep's fp32 rows once (a row
 // past C reads row C - 1: finite, never written); the scale 1 / sqrt(128).
-//
-// **EAGER (B70_KOLIBRI_ATTN=eager, the switch 20c's decode reads too - one parser,
-// runtime::kolibri::kolibri_attn()).** Two passes: pass 1 the running max and sum (fp32,
-// online), pass 2 p = rne(exp(s - m) / l) - the softmax's bf16 output - and o += p·V; s = rne(f32(rne(
-// q·k)) x 128^-0.5); the epilogue rounds o once (p already normalised). The reference's ROUNDING POINTS
-// (tests/kernels/kolibri_pf_ref.h eager_window), not its sum orders (DPAS, the tile walk).
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
-// KV8 (PERF-102, `--kv-cache int8`; undefined on every other command line): Inkling's FULL layer over the int8 cache
+// KV8 (`--kv-cache int8`; undefined on every other command line): Inkling's FULL layer over the int8 cache
 // (kv8_scheme.h at head_dim 128, written by ink_prep.cl's INK_KV8 prefill build): Kc / Vc int8 [rows][KV_HEADS][128],
 // their fp16 scales Ks / Vs [rows][KV_HEADS] after them; Q is the ROTATED q. kv8.cl's flash rule: K's int8 is the bf16
 // DPAS operand as is (exact) and the dot is multiplied by the key's scale before the score scale; V's int8 likewise,
@@ -68,11 +61,8 @@
 #if Q_HEADS % KV_HEADS != 0 || (Q_HEADS / KV_HEADS) % HPW != 0
 #error "kol_pf_attn: q-heads must be a multiple of kv-heads, and the GQA group of HPW"
 #endif
-#if !defined(EXP2) || !defined(EAGER) || !defined(WINDOW) || !defined(RING)
-#error "kol_pf_attn: EXP2, EAGER, WINDOW and RING must be defined (WINDOW 0 / RING 0: a full layer)"
-#endif
-#if EAGER && EXP2
-#error "kol_pf_attn: the eager-mirroring path uses natural exp (EXP2 0), as the reference's softmax"
+#if !defined(EXP2) || !defined(WINDOW) || !defined(RING)
+#error "kol_pf_attn: EXP2, WINDOW and RING must be defined (WINDOW 0 / RING 0: a full layer)"
 #endif
 #define SLIDING (WINDOW > 0)
 #if SLIDING && (RING == 0 || (RING & (RING - 1)) != 0 || RING % KT != 0 || RING < 2048 + WINDOW - 1)
@@ -81,16 +71,16 @@
 #if !SLIDING && RING != 0
 #error "kol_pf_attn: a full layer has no ring (RING 0)"
 #endif
-#if KV8 && (SLIDING || EAGER || !INK_PREFILL)
+#if KV8 && (SLIDING || !INK_PREFILL)
 #error "kol_pf_attn KV8: Inkling's full layers (INK_PREFILL, WINDOW 0, the default path)"
 #endif
 #ifndef PAIR
 #define PAIR 0
 #endif
-#if PAIR && (EAGER || !INK_PREFILL || KT != 64 || RPW != 16)
-#error "kol_pf_attn PAIR: Inkling's default path (INK_PREFILL, not EAGER), KT 64, RPW 16"
+#if PAIR && (!INK_PREFILL || KT != 64 || RPW != 16)
+#error "kol_pf_attn PAIR: Inkling's default path (INK_PREFILL), KT 64, RPW 16"
 #endif
-// PAIR_K2D / PAIR_V2D (PERF-98 for Inkling; undefined on every other command line): the bf16 PAIR form's K and V
+// PAIR_K2D / PAIR_V2D (for Inkling; undefined on every other command line): the bf16 PAIR form's K and V
 // operands by 2D block reads instead of one row a lane / one 64-dim row a key - K a key atom's 16 dims in one transposed
 // 32-bit read (lane = key, the words of pf_flash_attn's PAIR), V two key atoms x two dim atoms in one VNNI-transform
 // read. The same words reach the same DPAS in the same order: bitwise. Rows past the surface read as zeros (keys past
@@ -111,7 +101,7 @@
 #if KV8_SHARE && !(PAIR && KV8 && HPW == 3)
 #error "kol_pf_attn KV8_SHARE: the KV8 PAIR form at HPW 3 (six sub-groups widen each tile once)"
 #endif
-// KV8_I8S (plan 41e Task 3, the int8 prompt pass `--prefill-backend l0-int8` on the int8 cache; undefined on every other
+// KV8_I8S (the int8 prompt pass `--prefill-backend l0-int8` on the int8 cache; undefined on every other
 // command line): int8 scores, kv8.cl's KV8_I8S rule at head_dim 128. Each row's rotated q is rounded to bf16 (as the
 // bf16 score's operand), then quantised per row and head over its 128 dims - s = amax / 127 (fp32), q8 = s == 0 ? 0 :
 // clamp(rint(q / s), -127, 127) - in the registers of the work-group that reads it; K's int8 rows are the int8 DPAS B
@@ -124,7 +114,7 @@
 #if KV8_I8S && !KV8_SHARE
 #error "kol_pf_attn KV8_I8S: the KV8_SHARE PAIR form"
 #endif
-// SPLIT=1 (PERF-12, plan 41h): the split-K form for short chunks deep in the cache, on the full layers' PAIR form.
+// SPLIT=1: the split-K form for short chunks deep in the cache, on the full layers' PAIR form.
 // Grid (ceil(C / 16), KV_HEADS, (GQA / HPW) x n): work-group span i walks keys [i span, i span + span) only, the
 // last span to its rows' causal end, so every span but the last holds keys below pos, which every row sees. Each
 // span starts from no key (m -INF, l 0, no sink) and writes its unnormalised O, m and l to `part` [n][C][Q_HEADS]
@@ -136,7 +126,7 @@
 #if SPLIT && (!PAIR || SLIDING || EXP2)
 #error "kol_pf_attn SPLIT: the full layers' PAIR form, natural exp"
 #endif
-// VERIFY=1 (plan 41h Task 2): the SPLIT form as a decode list's verify attention at depth - pos and the rows read
+// VERIFY=1: the SPLIT form as a decode list's verify attention at depth - pos and the rows read
 // from the Control block (ctrl[CTRL_POS], ctrl[CTRL_NACT], at most 16 rows: one row group), the span from pos and
 // the grid's spans, so a recorded list replays at every position; the merge likewise. The rows' q, relative query,
 // sinks, gate and output in kol_attn's layouts, which are the prompt pass's at C = n_active.
@@ -176,17 +166,13 @@ inline uint i8_bf16(char c) { return as_uint((float)c) >> 16; }
 // One score as the walk uses it: the default path scales the fp32 dot; the eager one rounds the dot (the
 // bf16 matmul's output) and the scaled score (the bf16 multiply).
 inline float score_of(float dot) {
-#if EAGER
-  return bf16f(rne_bf16(bf16f(rne_bf16(dot)) * SSCALE));
-#else
   return dot * SCORE_SCALE;
-#endif
 }
 // The online softmax's reference point: m itself, or 0 while a row has seen no key (m = -INF).
 inline float8 m_safe(float8 m) { return select(m, (float8)(0.0f), isequal(m, (float8)(-INFINITY))); }
 
 #if PAIR
-// PAIR=1 (PERF-10 / PERF-11 at head_dim 128, plan 41d Task 3; bf16 or KV8): pf_flash_attn.cl's PAIR form - two
+// PAIR=1 (at head_dim 128; bf16 or KV8): pf_flash_attn.cl's PAIR form - two
 // sub-groups share 16 query rows of one head, so every K / V operand (and KV8's widening of it) feeds two row blocks'
 // DPAS instead of one. Who computes what changes; no value, operand or order does (bitwise the 8-row form below):
 //   S     sub-group k scores key atoms 2k, 2k + 1 for both row blocks: the same DPAS chain over the dims (KV8: then the
@@ -251,7 +237,7 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
   __local ushort* const sp = (__local ushort*)(sa + 256);   // [half][rb * 4 + b][r * 16 + lane]: P's hi / lo, bf16
   __local float sl[HPW * 16];        // [pair][16 rows]: l after the walk
 #if KV8_SHARE
-  // KV8_SHARE=1 (plan 41d, after Task 3): the work-group's six sub-groups widen each K / V tile ONCE into SLM for the
+  // KV8_SHARE=1: the work-group's six sub-groups widen each K / V tile ONCE into SLM for the
   // three heads (bitwise: the same bf16 words, the same DPAS order). A widened unit is 16 words a lane, [z][lane]:
   // K unit 4 p + a = key atom a x dims 32 p .. 32 p + 31 (units 0-7 in kvw, 8-15 in sbuf, free until the softmax);
   // V unit 8 hv + da = dim atom da x keys 32 hv .. 32 hv + 31, all in kvw (sbuf holds P then). 16 KB more SLM: 32 KB a
@@ -1093,7 +1079,6 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
   }
 #endif
 
-#if !EAGER
   // The default path: the online softmax, P = EXPF(s - m) as hi + lo bf16 halves for P·V (KOL_PV_HL), O / l
   // last. A single bf16 P (2^-9 per weight against the fp32 l) moved Kolibri-1's real-checkpoint prefill off
   // decode's fp32-P attention: the code prompt's layer-16 attention rows to cosine 0.974, the residual medians
@@ -1119,32 +1104,6 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
     for (uint dd = 0; dd < NDA; ++dd) o[dd] *= corr;
     KOL_PV_HL(t0)
   }
-#else
-  // Pass 1: the row's max and Σ exp(s - max) over its keys (fp32, online).
-  for (uint t0 = tstart; t0 < last; t0 += KT) {
-    KOL_SCORES(t0)
-    KOL_ROWMAX()
-    const float8 corr = exp(m - msafe);
-    float8 psum = (float8)(0.0f);
-#pragma unroll
-    for (uint b = 0; b < NKA; ++b) psum += exp(sacc[b] - msafe);
-    KOL_ROWSUM(psum, rsum)
-    lsum = lsum * corr + rsum;
-    m = mnew;
-  }
-  // Pass 2: p = rne(exp(s - m) / l), the softmax's bf16 output; O = Σ p v in fp32. Every row saw its own
-  // key, so m is finite here.
-  for (uint t0 = tstart; t0 < last; t0 += KT) {
-    KOL_SCORES(t0)
-    short8 pa[NKA];
-#pragma unroll
-    for (uint b = 0; b < NKA; ++b) {
-      const float8 p = exp(sacc[b] - m) / lsum;
-      KOL_CV(0) KOL_CV(1) KOL_CV(2) KOL_CV(3) KOL_CV(4) KOL_CV(5) KOL_CV(6) KOL_CV(7)
-    }
-    KOL_PV(t0)
-  }
-#endif
 #undef KOL_SCORES
 #undef KOL_BIAS
 #undef KOL_BIAS_ROW
@@ -1206,11 +1165,7 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
   // The epilogue: per element (row r0 + r, dim 16 dd + lane), bf16 [C][Q_HEADS x 128].
 #pragma unroll
   for (uint dd = 0; dd < NDA; ++dd) {
-#if EAGER
-    const float8 w = o[dd];                      // already normalised
-#else
     const float8 w = o[dd] / lsum;
-#endif
     float wv[8];
     vstore8(w, 0, wv);
     for (uint r = 0; r < 8; ++r) {
@@ -1229,7 +1184,7 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
 #endif  // PAIR
 
 #if SPLIT
-// kol_pf_flash_merge (PERF-12): row `row`'s spans of q head h folded into out - grid (Q_HEADS, C), work-group 128,
+// kol_pf_flash_merge: row `row`'s spans of q head h folded into out - grid (Q_HEADS, C), work-group 128,
 // work-item d = dim d. kol_attn_reduce's rule: from the sink (mx = sink, sm = 1), the spans ascending, a span that saw
 // no key (m -INF) skipped; rne(O / l) gated (KV8: un-rotated first).
 __attribute__((reqd_work_group_size(HD, 1, 1)))

@@ -1,6 +1,6 @@
 #pragma once
 
-// Inkling 2 Mini's reasoning, text and tool calls in the generated text (spec 41f Task 2, spec 41 §1.3).
+// Inkling 2 Mini's reasoning, text and tool calls in the generated text.
 //
 // The prompt ends with the last message's <|end_message|>: the model opens its own blocks. A reply is a list of
 // blocks, each opened by <|message_model|> and closed by <|end_message|> (all special tokens, present in the text

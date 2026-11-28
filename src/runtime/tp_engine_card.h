@@ -1,5 +1,5 @@
 #pragma once
-// Spec 17c: TpEngine::Card's definition, shared by runtime/tp_engine.cc (the decode half, b70_runtime) and
+// TpEngine::Card's definition, shared by runtime/tp_engine.cc (the decode half, b70_runtime) and
 // runtime/prefill/tp_prefill.cc (the prefill half, b70_prefill_host). Internal to the two; nothing else includes it.
 #include <memory>
 #include <optional>
@@ -34,7 +34,7 @@ struct TpEngine::Card {
         state(c, l0::MemKind::Shared, sizes(L, folded, tap_on).state),
         own(folded ? std::make_unique<l0::Mem>(c, l0::MemKind::Device, sizes(L, folded, tap_on).own) : nullptr),
         tap(tap_on ? std::make_unique<l0::Mem>(c, l0::MemKind::Device, sizes(L, folded, tap_on).tap) : nullptr) {}
-  // Spec 39: the card's own allocations' sizes (TpCardSizes, runtime/tp_plan.h); df_slots is made by TpEngine.
+  // the card's own allocations' sizes (TpCardSizes, runtime/tp_plan.h); df_slots is made by TpEngine.
   TpCardSizes sizes(const tp::Layout& L, bool folded, bool tap_on) const {
     return tp_card_sizes(*model.desc, L, folded, tap_on, false);
   }
@@ -54,17 +54,17 @@ struct TpEngine::Card {
   std::unique_ptr<l0::Mem> own;    // folded: this card's folded row
   std::unique_ptr<l0::Mem> tap;    // debug_resid
   std::optional<CapturedStep> step;
-  // Spec 17d: the MTP head's buffers and lists (null / empty without the head), and the link the lists were captured
-  // with (kept for spec 28c's deep lists).
+  // the MTP head's buffers and lists (null / empty without the head), and the link the lists were captured
+  // with (kept for deep lists).
   TpLink link;
   std::unique_ptr<MtpBuffers> mtp;
   Control* hctl = nullptr;
   std::vector<CapturedStep> drafts;                          // [kMaxDraft]
-  std::vector<CapturedStep> draft_probs;                     // [kMaxDraft], open-work 13: drafts ending in draft_prob
+  std::vector<CapturedStep> draft_probs;                     // [kMaxDraft]: drafts ending in draft_prob
   std::vector<CapturedStep> verifies;                        // [M - 1], M = 1..kSlots, by the rule at row 0's key 1
   std::vector<std::unique_ptr<CapturedStep>> verify_deep;    // [M - 1]: DPAS bound where the rule switches by depth
   std::vector<uint32_t> verify_deep_from;
-  // Spec 19 v3c: with a drafter, its GDN state slots 1..7 at the card's shapes and what the tap verify lists (in
+  // with a drafter, its GDN state slots 1..7 at the card's shapes and what the tap verify lists (in
   // `verifies` / `verify_deep`, M = 1..max_k + 1) bind.
   std::unique_ptr<l0::Mem> df_slots;
   TapVerify tv;
@@ -76,9 +76,9 @@ struct TpEngine::Card {
     return const_cast<uint8_t*>(spec) + size_t(live - 1) * persist.gdn_state.size();
   }
 
-  // Spec 39: every allocation above of TpCardSizes' names (the crossing, the tap, the drafter's slots).
+  // every allocation above of TpCardSizes' names (the crossing, the tap, the drafter's slots).
   size_t bytes() const { return gs::buffer_bytes<l0::Mem, TpCardSizes>(*this); }
-  // Every zero_on_reset one: the crossing's landing, counters and state words, and (spec 39: reset left them before)
+  // Every zero_on_reset one: the crossing's landing, counters and state words, and (reset left them before)
   // the drafter's slots.
   void zero() {
     gs::zero<l0::Mem, TpCardSizes>(*this, [&](l0::Mem& m) {

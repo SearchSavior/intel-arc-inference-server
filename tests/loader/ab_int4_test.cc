@@ -1,4 +1,4 @@
-// Spec 15 §13: the GDN a||b projection in the form the checkpoint ships it (loader/ab.h),
+// the GDN a||b projection in the form the checkpoint ships it (loader/ab.h),
 // host-only.
 //
 // The published Ornith int4 checkpoint (urakozz/Ornith-1.5-35B-A3B-W4A16-AutoRound-GPTQ)
@@ -22,7 +22,7 @@
 //      the padded rows; i.e. the bf16 rounding of the very weights decode multiplies by;
 //   4. the refusals: bf16 parts handed to the int4 map, too many columns for the row, an
 //      interleaved row that would need padding;
-//   5. spec 20 §9: the same a / b as compressed-tensors pack-quantized take the same
+//   5. The same a / b as compressed-tensors pack-quantized take the same
 //      LinearSrc::classify conversion and give the same device bytes and prefill copy.
 #include <cmath>
 #include <cstdint>
@@ -227,7 +227,7 @@ void check_int4(const fs::path& root) {
   CHECK(nonzero > size_t(sh.K) * 2 * V / 2);   // the fixture is not degenerate
   std::printf("  prefill copy: 64 x %u rne_bf16 weights equal, 64 zero rows\n", sh.K);
 
-  // 5. Spec 20 §9: the same a / b written as compressed-tensors pack-quantized (weight_packed
+  // 5. The same a / b written as compressed-tensors pack-quantized (weight_packed
   // [N][K/8], weight_scale [N][K/64], weight_shape) go through the same classify - the one
   // conversion point - and repack to the same device bytes and the same prefill copy.
   std::map<std::string, Tensor> ct;

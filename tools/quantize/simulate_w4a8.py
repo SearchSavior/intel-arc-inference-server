@@ -36,7 +36,7 @@ import sys
 import torch
 
 # The four int4 linears per layer, as the loader classifies them. lm_head stays
-# bf16 in the engine (ruling A33) and must never be wrapped; norms, embeddings
+# bf16 in the engine and must never be wrapped; norms, embeddings
 # and every GDN internal op are outside the int4 path too.
 TARGET = re.compile(r"(q_proj|k_proj|v_proj|qkv|qkvz|o_proj|out_proj|gate_proj|up_proj|gate_up|down_proj)$")
 SKIP = re.compile(r"(lm_head|visual|vision)")

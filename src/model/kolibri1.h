@@ -7,8 +7,8 @@
 #include "common/json.h"
 #include "model/qwen35.h"   // GemvShape, WeightKind, Fuse - the shared vocabulary, nothing else
 
-// Spec 20c: Aleph Alpha's Kolibri-1 (`Kolibri1ForCausalLM`, config.json model_type `kolibri1`)
-// as data - a third model BESIDE qwen3_5 (spec 20 §4: its own table, loader,
+// Aleph Alpha's Kolibri-1 (`Kolibri1ForCausalLM`, config.json model_type `kolibri1`)
+// as data - a third model BESIDE qwen3_5 (its own table, loader,
 // kernels and engine). Every number of `kolibri1()` is the checkpoint's
 // (Aleph-Alpha/Kolibri-1-BF16 config.json, index and shard headers):
 //
@@ -20,7 +20,7 @@
 //   attention 48 q / 4 kv heads x 128 (GQA 12), q/k RMSNorm per head; RoPE (neox rotate_half,
 //          theta 1e4, all 128 dims) in the sliding layers only, the full layers NoPE; no bias, no gate
 //   MoE    384 routed experts top 6 (intermediate 512, SiLU) + one UNGATED shared expert (512, int4 as the
-//          routed ones in our export - ruling 2026-10-31);
+//          routed ones in our export);
 //          router mlp.gate bf16 [384][2560] with fp32 logits, selection on logit + expert_bias,
 //          weights sigmoid(logit) NOT renormalised, ties to the lower id; the combine in ascending
 //          id in fp32, + the shared expert, one rounding
@@ -33,7 +33,7 @@
 // make_synth.py) or `--layers N` holds the first `layers` of the real pattern.
 namespace model {
 
-// Spec 20 decision 2 (open): the checkpoint's attention arm. The loader reads it from the
+// open: the checkpoint's attention arm. The loader reads it from the
 // tensor names (q_proj.qweight: Int4; q_proj.weight: Bf16) - both arms are built and gated.
 enum class KolAttnForm { Int4, Bf16 };
 const char* kol_attn_form_name(KolAttnForm a);
@@ -51,7 +51,7 @@ struct KolLinear {
 
 struct Kolibri1Desc;
 
-// Layers [0, split) on device 0, [split, layers) on device 1 (spec 16b's cut). One device:
+// Layers [0, split) on device 0, [split, layers) on device 1 (cut). One device:
 // devices == 1 and split == layers. `layers` is the descriptor's (the plan's two-field form
 // {devices, split} cannot say where device 1 ends, so the count travels with the split).
 struct KolPlacement {
@@ -80,7 +80,7 @@ struct Kolibri1Desc {
   float rms_eps = 0;
   KolAttnForm attn = KolAttnForm::Int4;
   // The int4 arm's split-K (gemv.cl S; layout 0). PROVISIONAL - q||k||v S2 and o_proj S4 are
-  // copied from the measured-nearest cells of a model of the same shapes until Task 8's sweep.
+  // copied from the measured-nearest cells of a model of the same shapes until sweep.
   uint32_t qkv_s = 0, oproj_s = 0;
 
   bool is_sliding(uint32_t l) const { return l % full_every != full_every - 1; }
@@ -95,7 +95,7 @@ struct Kolibri1Desc {
   uint32_t router_n() const;                       // 512
   static constexpr uint32_t kRouteLanes = 256;     // the route work-group (the Mac's cap too)
   uint32_t route_epl() const { return router_n() / kRouteLanes; }   // 2 experts per lane
-  // Sliding-ring slots per layer: a power of two >= a prefill chunk (2048, spec 20d) + window - 1,
+  // Sliding-ring slots per layer: a power of two >= a prefill chunk (2048) + window - 1,
   // so a chunk's own keys and the window before it never collide.
   static constexpr uint32_t kRing = 4096;
   KolLinear linear(KolLinearId id) const;          // throws on kCount
@@ -114,7 +114,7 @@ struct Kolibri1Desc {
   uint32_t norm_floats() const { return 4 * hidden + 2 * head_dim; }
 };
 
-// The published model, int4 attention (decision 2's proposal). A process-lifetime singleton.
+// The published model, int4 attention (proposal). A process-lifetime singleton.
 const Kolibri1Desc& kolibri1();
 // config.json -> the descriptor: layers and layer_types read (a prefix of the real pattern), the
 // attention form the loader found in the tensor names, everything else held to kolibri1()

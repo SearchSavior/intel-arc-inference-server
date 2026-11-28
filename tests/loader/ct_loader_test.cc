@@ -1,4 +1,4 @@
-// Spec 20 §9: the compressed-tensors symmetric `pack-quantized` loader (loader/quant.h),
+// the compressed-tensors symmetric `pack-quantized` loader (loader/quant.h),
 // host only. docs/13-loader.md "compressed-tensors symmetric checkpoints".
 //
 // The test WRITES its fixtures - small checkpoints with one linear quantised from known

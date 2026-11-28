@@ -1,4 +1,4 @@
-// draft_prob.cl - how sure the MTP head is of its draft (open-work 13: the per-step guess count): the softmax
+// draft_prob.cl - how sure the MTP head is of its draft (the per-step guess count): the softmax
 // maximum and normaliser of one draft list's logits row, so the host reads the draft's probability
 // p = 1 / sum_k exp(l_k - max) as two floats instead of the 1 MB row.
 //

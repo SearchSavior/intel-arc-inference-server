@@ -16,7 +16,7 @@
 
 // Kolibri DSpark: the DSpark drafter (intuit/Kolibri-1-dspark, model::DFlashForm::DSpark) on Kolibri-1's last card, beside
 // the target's lm_head, reading an embedding replica there - its bf16
-// weights (loader::load_drafter's target-shape overload: the DFlash v1 body plus the Markov head as pred / succ), 19b's
+// weights (loader::load_drafter's target-shape overload: the DFlash v1 body plus the Markov head as pred / succ), DFlash's
 // buffers (runtime::dflash::DFlashBuffers at sizes(): `hid` holds ones) and its two lists, each captured once:
 //
 // **The draft list** (draft_launches: 66 for the published drafter): one 8-row block at the anchor's position p =
@@ -29,7 +29,7 @@
 //   pred = markov_w1, succ = markov_w2 and the hidden rows of ones - S[c] = logit[c] + markov_w2[c] . markov_w1[prev], prev
 //   the anchor then the row before's pick (greedy at T 0, else Gumbel at T) - drafts into ctrl.cur_token[1..7] and the
 //   readback (DFlashDraftOut: ids, candidates, their head logits, the walk's realized scores).
-// **The projection list** (19b's, project_launches: 8): dctl.proj_n <= 8 tap rows (taps(): bf16 [8][5 x 2560]) at positions
+// **The projection list** (DFlash's, project_launches: 8): dctl.proj_n <= 8 tap rows (taps(): bf16 [8][5 x 2560]) at positions
 // dctl.proj_pos .. into the ring - fc, df_norm (hidden_norm), per layer the k||v rows of its q||k||v weight, df_ctx_store
 // (k_norm, RoPE, ring slot pos % 2048).
 //

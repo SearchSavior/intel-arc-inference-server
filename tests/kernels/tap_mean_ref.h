@@ -1,5 +1,5 @@
 #pragma once
-// The host twin of kernels/tap_mean.cl (plan 21-QFN-v3e Task 1): tap row r is the mean of the row's HC
+// The host twin of kernels/tap_mean.cl: tap row r is the mean of the row's HC
 // hyper-connection streams - an fp32 sum in stream order, then one rounding to bf16 (the division by HC is exact
 // in fp32, HC a power of two). The card test compares the kernel against this, bitwise. `in` bf16 [rows][HC*H],
 // stream k at the row's offset k*H; `out` bf16 [rows][H].

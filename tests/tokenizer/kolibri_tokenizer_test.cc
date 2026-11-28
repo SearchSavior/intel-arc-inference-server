@@ -1,4 +1,4 @@
-// Spec 20e: Kolibri-1's tokenizer through the engine's (the Rust `tokenizers` crate behind
+// Kolibri-1's tokenizer through the engine's (the Rust `tokenizers` crate behind
 // tok::Tokenizer) against Hugging Face's, from tools/tokenizer/dump_kolibri.py's facts:
 //   kolibri_tokenizer_test <tests/tokenizer> <template dir> <tokenizer.json>
 // <template dir> holds the checkpoint's tokenizer_config.json (its "chat_template" is the template)
@@ -11,7 +11,7 @@
 //   - a varied text set (German prose with umlauts, ß, „…“ quotes and long compounds, code, digits,
 //     emoji, the tags inline, empty): encode without and with special tokens (identical: no BOS is
 //     ever added), decode with and without them, and the streamer's pieces concatenating to the
-//     decode (plan 20e Review Focus 5);
+//     decode;
 //   - tests/tokenizer/corpus.txt's 10240 lines: FNV-1a digests of the ids and the decodes, in 10
 //     chunks (so a mismatch names its chunk);
 //   - three chat renders (plain, tool_call_history, german): the engine's renderer + encode equal

@@ -1,5 +1,5 @@
 #pragma once
-// Spec 17b: `b70-decode --parallel tp` - Qwen3.8 with every layer split over two B70s (runtime::TpEngine).
+// `b70-decode --parallel tp` - Qwen3.8 with every layer split over two B70s (runtime::TpEngine).
 // b70_decode.cc validates every flag first (cli/pipeline_args.h check_tp) and hands over here before it opens a
 // device:
 //
@@ -9,10 +9,10 @@
 //      at the asked max_len, or at a small one under --max-len auto;
 //   3. --max-len auto: the largest length both cards fit (runtime::tp_max_len_that_fits over the loaded bytes),
 //      then both RoPE tables re-tabled; an explicit length is held to each card's plan;
-//   4. the prompt by decode replays, or (spec 17c, --prefill / --bench --prefill-length) by TpEngine::prefill - the
+//   4. the prompt by decode replays, or (--prefill / --bench --prefill-length) by TpEngine::prefill - the
 //      wavefront of both cards' prefill walks with the crossings on the copy engines; then generate (--ids) or time
 //      --tg ids (--bench; with --prefill-length the pp row too, one card's columns);
-//   5. spec 17d: --spec mtp / auto (--ids): the MTP head loaded whole on each card, planned on each, and the ids by
+//   5. --spec mtp / auto (--ids): the MTP head loaded whole on each card, planned on each, and the ids by
 //      b70-decode's greedy speculative loop (generate_mtp over TpEngine's draft / verify / commit).
 #include <array>
 #include <chrono>
@@ -51,10 +51,10 @@ struct TpDecodeArgs {
   std::function<void(uint32_t)> check_len;   // b70-decode's prompt + n <= max_len bound
   model::TpCrossing crossing = runtime::kTpDefaultCrossing;
   runtime::PrefillBackend backend = runtime::PrefillBackend::L0;
-  bool prefill = false;         // spec 17c: the prompt by prefill
+  bool prefill = false;         // the prompt by prefill
   bool bench_prefill = false;   // --prefill-length: print the pp row
   uint32_t chunk = 0;           // --prefill-chunk (0: the cap)
-  bool mtp = false;             // spec 17d: --spec mtp / auto
+  bool mtp = false;             // --spec mtp / auto
   std::function<int(runtime::TpEngine&)> run_mtp;   // b70_decode.cc's generate_mtp
 };
 
@@ -71,7 +71,7 @@ int run_tp_decode(const TpDecodeArgs& a) {
         "every crossing writes the other card's VRAM. Peer access needs the P2P-capable kernel and both cards under "
         "one root complex (docs/01-hardware.md)");
 
-  // Spec 17c: the prefill's chunk cap (2048, or 4096 when --prefill-chunk asks for more) is planned on each card.
+  // the prefill's chunk cap (2048, or 4096 when --prefill-chunk asks for more) is planned on each card.
   runtime::PrefillPath path;
   path.prefill = a.prefill;
   path.backend = a.backend;
@@ -150,7 +150,7 @@ int run_tp_decode(const TpDecodeArgs& a) {
                eng.last_tok_per_s(), n ? eng.last_gen_ms() / n : 0.0,
                eng.last_gen_ms() > 0.0 ? 100.0 * eng.last_fence_ms() / eng.last_gen_ms() : 0.0);
   };
-  if (!a.bench && a.mtp) return a.run_mtp(eng);   // spec 17d
+  if (!a.bench && a.mtp) return a.run_mtp(eng);
   if (!a.bench) {
     eng.generate(a.n, [](uint32_t id) {
       std::print("{:d}\n", id);
@@ -169,7 +169,7 @@ int run_tp_decode(const TpDecodeArgs& a) {
                            model::tp_crossing_name(eng.crossing());
   std::print("| b70-decode {}{} | {:d} | {:d} | {:.2f} | {:.2f} |\n", sha, tags.c_str(), a.depth, a.tg, eng.last_tok_per_s(),
              eng.last_gen_ms() / double(a.tg));
-  if (a.bench_prefill)   // spec 17c: one card's pp row, the configuration in the tag
+  if (a.bench_prefill)   // one card's pp row, the configuration in the tag
     std::print("| b70-decode {}{} {} pp | {:d} | {:d} | {:.1f} | {:.2f} |\n", sha, tags.c_str(),
                runtime::prefill_backend_name(a.backend), a.depth, a.chunk ? a.chunk : eng.prefill_chunk_cap(), ingest_ms,
                ingest_ms > 0.0 ? double(a.ids.size()) * 1000.0 / ingest_ms : 0.0);

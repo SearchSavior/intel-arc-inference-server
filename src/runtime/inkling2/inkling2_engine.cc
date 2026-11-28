@@ -4,9 +4,7 @@
 #include <bitset>
 #include <chrono>
 #include <cmath>
-#include <cstdlib>
 #include <cstddef>
-#include <cstring>
 #include <functional>
 #include <print>
 #include <stdexcept>
@@ -19,13 +17,6 @@
 
 namespace runtime::inkling2 {
 namespace {
-bool bf16_glue() {
-  const char* e = std::getenv("B70_INK_GLUE");
-  if (e == nullptr || *e == '\0' || std::strcmp(e, "f32") == 0) return false;
-  if (std::strcmp(e, "bf16") == 0) return true;
-  throw std::runtime_error(std::string("B70_INK_GLUE=") + e + ": expected bf16 or f32 (unset: f32)");
-}
-
 using D = model::Inkling2Desc;
 namespace k = kernels::inkling2;
 constexpr size_t f32 = sizeof(float), bf16 = sizeof(uint16_t);
@@ -66,8 +57,7 @@ Engine::Engine(l0::Context& ctx, const loader::Inkling2Checkpoint& checkpoint, u
     : ctx_(ctx), desc_(checkpoint.desc()), weights_(layout), max_len_(max_len), prefill_rows_(prefill_rows),
       kv8_(kv8), int8_pass_(int8_pass), stage_(stage), tp_(tp), share_(stage_share(desc_, weights_, stage)),
       buffers_(ctx, sizes(desc_, weights_, max_len, draft, prefill_rows, kv8, int8_pass, stage, tp), weights_, share_),
-      ctrl_(static_cast<Control*>(buffers_.persistent.control.ptr())), queue_(ctx),
-      bf16_glue_(int8_pass || bf16_glue()) {}
+      ctrl_(static_cast<Control*>(buffers_.persistent.control.ptr())), queue_(ctx) {}
 
 void Engine::loaded() {
   if (stage_.head()) build_candidate_head();
@@ -299,7 +289,7 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
     const auto& wr = weights_.weights.at(a + "wr_du.weight");
     const auto& ws = weights_.weights.at(a + "attn_sink_proj.weight");
     stage("qkv");
-    launch(list, tp_.on() ? k::tp_qkv(m) : k::qkv(m) + "_FULL", m == 1 ? "gemv_i8w" : "gemm_sm_i8w", 64,
+    launch(list, tp_.on() ? k::tp_qkv(m) : k::qkv(m), m == 1 ? "gemv_i8w" : "gemm_sm_i8w", 64,
            (2 * tp_.q_n() + 2 * tp_.kv_n() + tp_.rel_n() + 64) / 64, 1,
            at(qkv_arena, wq.offset), at(qkv_arena, wq.scales), activ(0), q,
            at(qkv_arena, wk.offset), at(qkv_arena, wk.scales), ak, fresh.k,
@@ -502,7 +492,7 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
   profile_stage_.clear();
 }
 
-// PERF-123 on a greedy step: the 2-bit head over the rows into `logits`, the top kCandidates of each row, those columns
+// on a greedy step: the 2-bit head over the rows into `logits`, the top kCandidates of each row, those columns
 // of the int8 head gathered and rescored with the full head's own kernel (gemv_i8w at one row, gemm_sm_i8w at more:
 // a column's score does not depend on the width, so each is bitwise the full head's), then the best of them into
 // argmax_parts for argmax_stage2. The pick equals the full head's whenever its winner is among the candidates.
@@ -877,7 +867,7 @@ void Engine::record_draft(l0::CmdList& list) {
   }
 }
 
-// The DFlash 2 drafter's scratch (inkling2_sizes.cc's plan 41k block).
+// The DFlash 2 drafter's scratch (inkling2_sizes.cc's block).
 namespace {
 struct Df2Scratch {
   void *resid, *h, *x, *xa, *co, *gout, *q, *kb, *vb, *hid, *cand, *unary, *tpart;

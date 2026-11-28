@@ -1,4 +1,4 @@
-// 3f probe-only candidates: 1 native finite scales, 2 packed V plus scale broadcasts.
+// Probe-only candidates: 1 native finite scales, 2 packed V plus scale broadcasts.
 inline float probe_scale(__global const ushort* p, size_t index) {
   return vload_half(index, (__global const half*)p);
 }

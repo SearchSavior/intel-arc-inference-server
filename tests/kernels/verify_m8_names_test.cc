@@ -1,4 +1,4 @@
-// Spec 19a (plan 19a Task 4): every binary the two probes of the verify cost at M = 5..8
+// every binary the two probes of the verify cost at M = 5..8
 // bind - probe_mtp_steps' Qwen3.8 verify lists at M = 5..8 (runtime::build_verify over an
 // 8-slot MtpBuffers, int8 lm_head, bf16 KV, attention v2) and probe_draft_cost's DFlash2
 // GEMVs (tools/probe/draft_cost_shapes.h) - formed as runtime/capture.cc and the probe form
@@ -44,13 +44,13 @@ void verify_names(const model::ModelDesc& d, unsigned M, std::set<std::string>& 
   for (LinearId id : {LinearId::QkvZ, LinearId::OutProj, LinearId::Qkv, LinearId::OProj,
                       LinearId::GateUp, LinearId::Down}) {
     const model::GemvShape& s = d.shape(id);
-    // spec 28b: gemm_sm under runtime::gemv_kind, gemv when a probe forces it (CaptureOptions)
+    // gemm_sm under runtime::gemv_kind, gemv when a probe forces it (CaptureOptions)
     out.insert(kernels::gemv_variant(M, s.K, s.N, s.S, s.layout));
     out.insert(kernels::int4_linear_variant(kernels::LinearKind::SmallM, M, s.K, s.N, s.S, s.layout));
   }
   out.insert(bf16(M, H, d.shape(LinearId::AB).N));
   out.insert(kernels::prep_silu_mul_variant(M, d.intermediate));   // after gemv (forced)
-  {   // spec 28b: after gemm_sm's gate||up - its S 1 build when the row is the one-slice 2x8 work-group
+  {   // after gemm_sm's gate||up - its S 1 build when the row is the one-slice 2x8 work-group
     const model::GemvShape& gu = d.shape(LinearId::GateUp);
     const kernels::SmallMTuning* t = kernels::small_m_tuning(gu.K, gu.N, gu.S, gu.layout);
     if (t) out.insert(kernels::gemm_sm_silu_variant(M, d.intermediate, kernels::gemm_sm_out_s(*t), gu.S));
@@ -64,7 +64,7 @@ void verify_names(const model::ModelDesc& d, unsigned M, std::set<std::string>& 
   out.insert(kernels::argmax_stage1_variant(M, d.vocab_used));
   out.insert(kernels::argmax_stage2_variant());
   // head_kv_fill (head_front)
-  out.insert(kernels::prep_res_fold_pair_variant(M, H, kG));             // PERF-84: both pre-fc norms
+  out.insert(kernels::prep_res_fold_pair_variant(M, H, kG));             // both pre-fc norms
   out.insert(kernels::prep_norm_finish_pair_variant(M, H, kG, kG));
   out.insert(bf16(M, 2 * H, H));                                          // fc
   out.insert(kernels::prep_res_fold_zero_variant(M, H, kG));

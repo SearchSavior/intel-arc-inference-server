@@ -1,4 +1,4 @@
-// probe_fma_rate - what fp32 VECTOR fma rate does this B70 sustain? (open-work 3m)
+// probe_fma_rate - what fp32 VECTOR fma rate does this B70 sustain?
 //
 // The GDN prefill kernels other than the
 // split scan are plain fp32 vector code (fma chains, no DPAS), so their compute bound is this

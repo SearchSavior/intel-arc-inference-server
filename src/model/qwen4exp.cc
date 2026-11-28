@@ -19,7 +19,7 @@ Qwen4ExpDesc make_qwen4exp() {
   d.hc = 4;
   d.hc_low = 320;
   d.vocab = 248320;
-  d.vocab_used = 248077;   // the original's tokenizer.json: 248044 + 33 added ids (21-QFN-v1a's facts sheet)
+  d.vocab_used = 248077;   // the original's tokenizer.json: 248044 + 33 added ids (facts sheet)
   d.trained_max_len = 262144;
   d.gdn_k_heads = 16;
   d.gdn_v_heads = 48;
@@ -52,7 +52,7 @@ Qwen4ExpDesc make_qwen4exp() {
   d.eos = {248046, 248044};
   d.rms_eps = 1e-6f;
   d.forms = {};
-  d.gdn_out_s = 8;         // PERF-109 (header)
+  d.gdn_out_s = 8;         // (header)
   d.qkvg_s = 2;
   d.o_s = 8;
   return d;
@@ -317,8 +317,6 @@ Qwen4ExpDesc qwen4exp_desc(const common::json::Value& config, const Q4Forms& for
   d.layers = n;
   d.ple_base = need_u32(d, t, "ngram_vocab_size_base");
   if (const common::json::Value* s = t.find("seed"); s && s->is_number()) d.ple_seed = uint64_t(s->num());
-  if (forms.expert_group != 64 && forms.expert_group != 128)
-    throw std::invalid_argument("qwen4exp_desc: expert group " + std::to_string(forms.expert_group) + " (64 or 128)");
   d.forms = forms;
   check_qwen4exp_config(d, config);
   return d;

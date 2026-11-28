@@ -198,7 +198,7 @@ bool escape_raw_controls(const std::string& text, std::string& out) {
 
 namespace {
 
-// ojson::parse; when that fails, once more after escape_raw_controls' repair (spec 20, the 2026-11-04 tool-call item).
+// ojson::parse; when that fails, once more after escape_raw_controls' repair (the 2026-11-04 tool-call item).
 ojson parse_repaired(const std::string& text) {
   ojson j = ojson::parse(text, nullptr, false);
   std::string fixed;
@@ -367,7 +367,7 @@ void OutputStream::run(std::vector<Delta>& out, bool final) {
         if (closed) continue;
         if (final) {
           if (drop_cut_calls_) {
-            // Spec 25e: only a call whose </function> closed is complete; a cut one is dropped and stripped. A closed block
+            // only a call whose </function> closed is complete; a cut one is dropped and stripped. A closed block
             // that holds no <function=...> at all is not a call: it stays content, as in the Qwen stream.
             const std::string tail = rtrim(buf_);
             const size_t fe = std::char_traits<char>::length(kFunctionEnd);

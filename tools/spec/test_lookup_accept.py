@@ -126,7 +126,7 @@ def test_mtp_auto_projection():
 
 
 def test_adaptive_k_mirror():
-    # server::AdaptiveK's documented boundaries on the int8 table (spec 8 §10): K = 0 below
+    # server::AdaptiveK's documented boundaries on the int8 table: K = 0 below
     # alpha 0.31, K = 1 to 0.81, K = 3 above.
     p = la.AdaptiveK(la.VERIFY_INT8, la.MTP_DRAFT_INT8, 3)
     assert p.best(0.30) == 0 and p.best(0.5) == 1 and p.best(0.85) == 3

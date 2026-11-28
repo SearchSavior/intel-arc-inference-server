@@ -1,4 +1,4 @@
-// Spec 3 §2 bar 1: one id at a time equals one-shot decode, with no spurious U+FFFD.
+// one id at a time equals one-shot decode, with no spurious U+FFFD.
 #include <algorithm>
 #include <cstdio>
 #include <fstream>

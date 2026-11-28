@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reference renders and ids of Inkling 2 Mini's tokenizer and chat template (spec 41f Task 1).
+"""Reference renders and ids of Inkling 2 Mini's tokenizer and chat template.
 
     dump_inkling2.py <inkling-snapshot-dir>
 

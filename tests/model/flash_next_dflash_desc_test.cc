@@ -1,4 +1,4 @@
-// PERF-53 (plan 21-QFN-v3b Task 0 Step 1, host): Qwen3.8-Flash-Next's DFlash 2 drafter - model::DFlashDesc read from the
+// host: Qwen3.8-Flash-Next's DFlash 2 drafter - model::DFlashDesc read from the
 // published config (tests/model/flash_next_dflash/config.json, incoai/Qwen3.8-Flash-Next-DFlash2 @ a22a174; SOURCE beside
 // it has the checkpoint's tensor shapes), held to its kernels (model::check_flash_next_dflash) and to Flash-Next
 // (model::check_dflash_target against model::qwen4exp()'s shape: hidden 2560, 48 layers, 248320 rows). No device.

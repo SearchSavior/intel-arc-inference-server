@@ -19,7 +19,7 @@
 struct MockTok : server::TokIface {
   std::vector<std::string> vocab;
   std::map<std::string, uint32_t> index;
-  // Plan 13b: the scheduler path encodes on HTTP threads while the tick thread streams pieces.
+  // the scheduler path encodes on HTTP threads while the tick thread streams pieces.
   std::recursive_mutex mu;
 
   uint32_t id_of(const std::string& word) {
@@ -116,7 +116,7 @@ struct MockEngine : server::EngineIface {
   void reset() override { at = 0; }
   void prefill(const std::vector<uint32_t>& ids) override {
     last_prompt = ids;
-    ring = ids;   // spec 19f's mock drafter: the prompt's positions projected at prefill
+    ring = ids;   // mock drafter: the prompt's positions projected at prefill
   }
 
   uint32_t step(const server::Sampling& s) override {
@@ -132,7 +132,7 @@ struct MockEngine : server::EngineIface {
 
   uint32_t max_len() override { return 1024; }
   uint32_t pos() override { return static_cast<uint32_t>(last_prompt.size() + at); }
-  // PERF-91: the pending id is the script's next id; `peek` false is an engine that cannot say (the server's older
+  // the pending id is the script's next id; `peek` false is an engine that cannot say (the server's older
   // path: the first id comes back from the first decode call).
   bool peek = true;
   std::optional<uint32_t> pending_id(const server::Sampling& s) override {
@@ -147,7 +147,7 @@ struct MockEngine : server::EngineIface {
     if (at == 0 && !s.greedy && !sampled_script.empty()) script = sampled_script;
   }
 
-  // Spec 8 (plan 8c): a scripted speculative engine. With mtp > 0, step_many(s, k)
+  // a scripted speculative engine. With mtp > 0, step_many(s, k)
   // returns the next `bursts[i % bursts.size()]` ids of the script (clamped to
   // 1..k + 1: the burst is how many drafts the "head" would get right), and
   // truncate_to() rewinds `at`; every truncation and every requested k is recorded.
@@ -164,7 +164,7 @@ struct MockEngine : server::EngineIface {
     n = std::max<uint32_t>(1, std::min<uint32_t>(n, k + 1));
     std::vector<uint32_t> out;
     for (uint32_t i = 0; i < n; ++i) out.push_back(step(s));
-    ring.insert(ring.end(), out.begin(), out.end());   // spec 19f's mock drafter: the commit's projection
+    ring.insert(ring.end(), out.begin(), out.end());   // mock drafter: the commit's projection
     return out;
   }
   void truncate_to(uint32_t p) override {
@@ -173,7 +173,7 @@ struct MockEngine : server::EngineIface {
     if (ring.size() > p) ring.resize(p);
   }
 
-  // Spec 19e: a greedy target that verifies external drafts. The script is the target's
+  // a greedy target that verifies external drafts. The script is the target's
   // output (EOS past its end); step_drafts() hands the proposer the pending id script[at],
   // keeps the drafts while they equal the script's next ids (at most lookup_k), and returns
   // the pending id and the kept drafts by step() calls, as a verify would. Every pending id
@@ -196,7 +196,7 @@ struct MockEngine : server::EngineIface {
     return out;
   }
 
-  // Spec 19f: a DFlash engine with lookup inside it (window > 0, mtp > 0). step_drafts_or_many() hands the proposer
+  // a DFlash engine with lookup inside it (window > 0, mtp > 0). step_drafts_or_many() hands the proposer
   // the pending id; drafts are kept while they equal the script (at most mtp), as step_drafts() keeps them; no drafts
   // is step_many(s, k) (the scripted DFlash burst). The drafter's "ring" is every position the engine committed - the
   // prompt at prefill, then each iteration's kept ids, whichever proposer drafted them (EngineAdapter's commit runs
@@ -211,7 +211,7 @@ struct MockEngine : server::EngineIface {
     return drafts_or(s, propose, [&] { return step_many(s, k); });   // step_many projects its own burst
   }
 
-  // Open-work 27: an MTP engine with lookup inside it (mtp > 0, mtp_lookup_on). step_drafts_or_chosen() is
+  // an MTP engine with lookup inside it (mtp > 0, mtp_lookup_on). step_drafts_or_chosen() is
   // step_drafts_or_many()'s iteration whose own iteration (counted in dflash_iterations) is step_chosen(s, k, choose)
   // when `choose` is set, step_many(s, k) otherwise. With `chooses` the engine reports the head's probabilities:
   // step_chosen asks choose(j, 0.9) after each scripted draft (up to k) and returns step_many at the K it answered.
@@ -258,7 +258,7 @@ struct MockEngine : server::EngineIface {
   bool project_lookup = true;   // false: a mutant whose lookup iterations skip the drafter's projection
 };
 
-// Spec 7 (plan 7c): an engine with a real session for the prefix cache tests. The state is
+// an engine with a real session for the prefix cache tests. The state is
 // a hash of every id consumed so far, the KV cache is the ids per position, and the next
 // id is a function of BOTH (the state and a hash over KV [0, pos)), so a wrong state or a
 // stale KV position after a restore generates different ids. It follows runtime::Engine's
@@ -323,7 +323,7 @@ struct StateMockEngine : server::EngineIface {
   }
   uint32_t max_len() override { return maxlen; }
   uint32_t pos() override { return p; }
-  std::optional<uint32_t> pending_id(const server::Sampling&) override { return cur; }   // PERF-91: what step() returns next
+  std::optional<uint32_t> pending_id(const server::Sampling&) override { return cur; }   // what step() returns next
 
   uint32_t block() override { return blk; }
   size_t state_bytes() override { return sizeof(uint64_t); }
@@ -352,12 +352,12 @@ struct StateMockEngine : server::EngineIface {
   }
 };
 
-// Spec 19d: StateMockEngine with a DFlash-like drafter ring - `window` slots, slot p % window holding position p's
+// StateMockEngine with a DFlash-like drafter ring - `window` slots, slot p % window holding position p's
 // "projection" (a hash of the ids up to and including p, as the real projection is a function of position p's taps).
 // It fills the ring as runtime::Engine does: a prefill call projects only the positions inside the window of the
 // call's end (so a mid-call block end's snapshot may hold unprojected positions), every decode step and ingested id
-// projects its own position, reset() zeroes it. With `ring_in_state` (the spec 19d engine) save_state / load_state
-// carry the ring after the target's state; without it (19c's engine, the mutant) a restore leaves the ring as it was.
+// projects its own position, reset() zeroes it. With `ring_in_state` (the current engine) save_state / load_state
+// carry the ring after the target's state; without it (the older engine, the mutant) a restore leaves the ring as it was.
 struct DrafterMockEngine : StateMockEngine {
   uint32_t window = 4;
   bool ring_in_state = true;
@@ -415,14 +415,14 @@ struct DrafterMockEngine : StateMockEngine {
   }
 };
 
-// Spec 13 (plan 13b Task 1): a batched engine with `n_slots` independent sessions, each a
+// a batched engine with `n_slots` independent sessions, each a
 // StateMockEngine: the next id is a function of the slot's state hash AND its KV ids, so a
 // wrong restore or a row mixed up with another slot's generates different ids. Sampled rows
 // draw from the row's own generator only. `clock` counts cost in mock ticks: a decode step
-// costs `step_cost` whatever its row count (decode is bandwidth-bound, spec 13 §1), a
+// costs `step_cost` whatever its row count (decode is bandwidth-bound), a
 // prefill call costs its ids / `prefill_rate`. `events` logs the calls for ordering checks.
 //
-// Spec 19d: with `spec` > 0 it is a speculative batched engine with a DFlash-like drafter: one ring per slot
+// with `spec` > 0 it is a speculative batched engine with a DFlash-like drafter: one ring per slot
 // (`window` slots, filled as runtime::Engine fills its drafter's: a prefill chunk projects the positions inside the
 // window of its end, every consumed decode id its own position; reset() zeroes it), carried by the slot's
 // save_state / load_state and keyed by drafter_key(). step_spec drafts for a row from ITS slot's ring alone: with a
@@ -434,7 +434,7 @@ struct DrafterMockEngine : StateMockEngine {
 // draws), and the run stops at the first wrong one. `spec_log[slot]` records every iteration's (anchor, drafts kept).
 // truncate_to rewinds the slot to any point of its last run (state, pending id and ring as they were there).
 //
-// Plan 13b: `lens` (per-slot max_len, empty = maxlen everywhere); a replay chunk (Chunk::replay) consumes its ids
+// `lens` (per-slot max_len, empty = maxlen everywhere); a replay chunk (Chunk::replay) consumes its ids
 // as a prefill does but logs "replay"; `lookup` > 0 verifies drafts proposed outside (SpecRow::propose: the
 // pending id, then each draft while it equals the target's next id, at most `lookup`; every proposal is logged in
 // `proposals_of[slot]`); `cut` > 0 cuts every prefill call at the next multiple of `cut` (prefill_cut, absolute
@@ -443,9 +443,9 @@ struct DrafterMockEngine : StateMockEngine {
 // slot's n-th step (or, with `fail_prefill`, its prefill) fail with a SlotsFailed naming that row only; `echo`
 // makes the output a copy of the context `echo` positions back.
 //
-// Spec 31: `pool` > 0 makes the slots share that many KV pages of `blk` positions (the per-request cap is maxlen):
+// `pool` > 0 makes the slots share that many KV pages of `blk` positions (the per-request cap is maxlen):
 // take_pages hands them out (and makes a shared page about to be written private), reset gives back, load_kv takes,
-// share_page maps another slot's page (spec 31 §9); every position a prefill, a step or load_kv writes must be on a
+// share_page maps another slot's page; every position a prefill, a step or load_kv writes must be on a
 // page its slot holds and holds alone - a scheduler that steps before taking the page throws here.
 struct MockBatchEngine : server::BatchEngineIface {
   struct Slot {
@@ -453,7 +453,7 @@ struct MockBatchEngine : server::BatchEngineIface {
     uint64_t state = 0;
     uint32_t p = 0, cur = 0, prompt_end = 0;
     bool pending = false;
-    std::vector<uint64_t> ring;   // spec 19d
+    std::vector<uint64_t> ring;
   };
   explicit MockBatchEngine(uint32_t n_slots = 4, uint32_t len = 1024) : maxlen(len) {
     slot.resize(n_slots);
@@ -475,11 +475,11 @@ struct MockBatchEngine : server::BatchEngineIface {
   int step_us = 0;                 // wall-clock sleep per step (threaded tests)
   std::vector<std::string> events;
   std::atomic<uint64_t> steps{0};
-  // Spec 19d: the speculative mode (see above).
+  // the speculative mode (see above).
   uint32_t spec = 0;
   static constexpr uint32_t window = 4;
   uint64_t dkey = 0xD1AF7E2;
-  bool ring_in_state = true;             // false: 19c's snapshot (the ring stays as it was) - the mutant
+  bool ring_in_state = true;             // false: DFlash's snapshot (the ring stays as it was) - the mutant
   std::vector<std::vector<Slot>> runs;   // per slot: the slot after each id of its last run
   std::map<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>> spec_log;   // per slot: (anchor pos, kept)
   std::vector<uint32_t> truncations;     // every truncate_to's pos
@@ -509,14 +509,14 @@ struct MockBatchEngine : server::BatchEngineIface {
     const uint32_t generated = s.p - s.prompt_end + 1;   // the pending id's index, 1-based
     const auto it = eos_at.find(s.kv[0]);
     if (it != eos_at.end() && generated == it->second) return eos;
-    if (echo != 0 && s.p >= echo) return s.kv[s.p - echo];   // plan 13b: a predictable continuation
+    if (echo != 0 && s.p >= echo) return s.kv[s.p - echo];   // a predictable continuation
     uint64_t h = s.state;
     for (uint32_t i = 0; i < s.p; ++i) h = StateMockEngine::mix(h, s.kv[i]);
     return words[h % words.size()];
   }
   void consume(Slot& s, uint32_t id) {
     if (s.p >= maxlen) throw std::runtime_error("mock: past max_len");
-    if (pool != 0) {   // spec 31: a write goes to a page the slot holds, and never into a shared one
+    if (pool != 0) {   // a write goes to a page the slot holds, and never into a shared one
       const std::vector<uint32_t>& t = tab[uint32_t(&s - slot.data())];
       if (s.p >= t.size() * blk) throw std::logic_error("mock: a position on no page");
       if (refs[t[s.p / blk]] > 1) throw std::logic_error("mock: a write into a shared page");
@@ -528,7 +528,7 @@ struct MockBatchEngine : server::BatchEngineIface {
     return what + " " + std::to_string(i) + " @" + std::to_string(at);
   }
 
-  // Plan 13b.
+  // Batching.
   std::vector<uint32_t> lens;
   uint32_t lookup = 0, cut = 0;
   uint32_t echo = 0;   // > 0: the next id repeats the one `echo` positions back (prompt lookup finds it)
@@ -541,7 +541,7 @@ struct MockBatchEngine : server::BatchEngineIface {
     return it != fail_at.end() && ++slot_steps[i] == it->second;
   }
   uint32_t slot_max_len(uint32_t i) override { return lens.empty() ? maxlen : lens.at(i); }
-  // PERF-91: `peek` - pending_id says the slot's pending id (off: the engine cannot, the scheduler's older order).
+  // `peek` - pending_id says the slot's pending id (off: the engine cannot, the scheduler's older order).
   // `sample_first` - the prompt's last chunk draws a sampled request's first id from its seed (first_draw), as
   // cli::SlotsEngine's prefill does.
   bool peek = false, sample_first = false;
@@ -594,9 +594,9 @@ struct MockBatchEngine : server::BatchEngineIface {
     throw std::runtime_error(e);
   }
 
-  // Spec 31.
+  // Pool.
   uint32_t pool = 0;
-  // Spec 31 §9: physical pages - each slot's table, a count per page (shared above 1), the pages in use.
+  // physical pages - each slot's table, a count per page (shared above 1), the pages in use.
   std::map<uint32_t, std::vector<uint32_t>> tab;
   std::map<uint32_t, uint32_t> refs;
   uint32_t next_page = 0, shares = 0;
@@ -742,7 +742,7 @@ struct MockBatchEngine : server::BatchEngineIface {
     return out;
   }
 
-  // Spec 19d: one draft / verify / accept iteration per row (see the struct's comment).
+  // one draft / verify / accept iteration per row (see the struct's comment).
   uint32_t spec_k() override { return spec; }
   std::vector<std::vector<uint32_t>> step_spec(const std::vector<SpecRow>& rows) override {
     if (spec == 0 && lookup == 0) throw std::logic_error("mock: step_spec with spec_k 0");
@@ -751,7 +751,7 @@ struct MockBatchEngine : server::BatchEngineIface {
     for (const SpecRow& r : rows) {
       Slot& s = slot.at(r.slot);
       if (!s.pending) throw std::logic_error("mock: step_spec on a slot with nothing pending");
-      if (r.propose != nullptr) {   // plan 13b: drafts from outside (prompt lookup)
+      if (r.propose != nullptr) {   // drafts from outside (prompt lookup)
         if (lookup == 0) throw std::logic_error("mock: a proposer row with verify_k 0");
         std::vector<uint32_t> d = (*r.propose)(s.cur);
         if (d.size() > r.k) throw std::logic_error("mock: more drafts than the row asked for");

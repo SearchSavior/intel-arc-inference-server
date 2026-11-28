@@ -225,7 +225,7 @@ def wide_model():
 
 
 H8 = {"linear_attn": ("in_proj_qkv", "in_proj_z", "out_proj"), "self_attn": ("q_proj", "k_proj", "v_proj", "o_proj"),
-      "mlp": ("gate_proj", "up_proj", "down_proj")}   # PERF-113: l0-int8 runs every prompt linear int8
+      "mlp": ("gate_proj", "up_proj", "down_proj")}   # l0-int8 runs every prompt linear int8
 
 
 def ref_hidden_pfi8(m, ids, P, i8):

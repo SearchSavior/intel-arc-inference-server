@@ -1,4 +1,4 @@
-// gemm_sm_test - spec 28 N2 and N3 for the production small-M GEMM (plan 28b Task 1; one card).
+// gemm_sm_test - for the production small-M GEMM (one card).
 //
 // For every row of kernels::kSmallMTuning (src/kernels/kernels.h) at every M src/kernels/CMakeLists.txt builds
 // for it (M = 2..8, 16, 32 and 64; Ornith's rows at 2..4), on random weights
@@ -8,19 +8,18 @@
 //       (tests/kernels/gemm_sm_ref.h): |err| <= 2^-16 x sum_k |w_k x_k| per output, cosine >= 0.9999999 per
 //       row; and against gemv / gemv_i8w at the same M (M <= 8, where that binary is built), the same bound.
 //       Columns: all of them up to N = 65536; above, one column of every 64-column work-group (a different
-//       lane each) plus the first and last 512 - every work-group is checked, not three windows (28a's
-//       deferred review item).
-//   (spec 19 v3d) a row with the 2D block read is bitwise its plain-read twin at every M, where that twin is built.
-//   (PERF-111) an int8 row at an output head's width reads the loader's k-major tiles (loader::int8_tiled_index):
+//       lane each) plus the first and last 512 - every work-group is checked, not three windows.
+// a row with the 2D block read is bitwise its plain-read twin at every M, where that twin is built.
+// an int8 row at an output head's width reads the loader's k-major tiles (loader::int8_tiled_index):
 //       bitwise today's n-major order at every M the probe builds that order for (tools/probe/CMakeLists.txt
 //       PI8H_CELLS, pi8h_gemm_sm_i8w_*_NM) over the same weights tiled n-major.
 //   N3  property R: every row of every M bitwise equal (every slice) to the same row at the largest built M;
-//       (spec 32e) where the row binds gemm_sm_wide past 16 rows, rows G..M-1 also bitwise gemm_sm at G rows over
+// where the row binds gemm_sm_wide past 16 rows, rows G..M-1 also bitwise gemm_sm at G rows over
 //       the same inputs placed in its rows 0..G-1 (G the largest built M up to 16: 16, or 8 for the drafter's batched
 //       rows), and every gemm_sm_wide binary has no spill and no private memory;
 //       then `trials` trials (default 1000 a row) of a probe row at a random index among fresh random rows,
 //       at a random built M - row bitwise equal to its reference. The output buffer is filled with a NaN
-//       pattern before EVERY run (28a's deferred item: a stale result can never pass as a fresh one).
+//       pattern before EVERY run (a stale result can never pass as a fresh one).
 //
 // usage: gemm_sm_test [--trials T] [--only <substring of the variant name>] [--levers]
 //   --levers  also the lever alternates (tests/kernels/gemm_sm_levers.h; tools/probe/CMakeLists.txt builds them):
@@ -133,7 +132,7 @@ struct Bound {
 Bound bind_gemm_sm(Dev& d, const kernels::SmallMTuning& t, uint32_t M) {
   Bound b;
   b.mod = std::make_unique<l0::Module>(d.ctx, kernels::path(kernels::gemm_sm_variant(M, t)));
-  b.k = std::make_unique<l0::Kernel>(*b.mod, kernels::gemm_sm_entry(M, t));   // gemm_sm_wide past 16 (spec 32e)
+  b.k = std::make_unique<l0::Kernel>(*b.mod, kernels::gemm_sm_entry(M, t));   // gemm_sm_wide past 16
   b.k->group_size(kernels::gemm_sm_wg_size(M, t));
   b.gx = t.N / kernels::gemm_sm_cols(t);
   b.gy = kernels::gemm_sm_grid_y(t);
@@ -157,7 +156,7 @@ Bound bind_gemv(Dev& d, const kernels::SmallMTuning& t, uint32_t M) {
 
 struct Buffers {
   std::unique_ptr<l0::Mem> w, sc, x, out;
-  std::unique_ptr<l0::Mem> w_nmajor;   // PERF-111: a head-width int8 row's weights in today's n-major order
+  std::unique_ptr<l0::Mem> w_nmajor;   // a head-width int8 row's weights in today's n-major order
   size_t out_bytes = 0;
 };
 
@@ -314,7 +313,7 @@ int test_row(Dev& d, const kernels::SmallMTuning& t, uint32_t trials, uint32_t s
         ++fails;
       }
     }
-    // Spec 19 v3d: the 2D block read is a load path only - bitwise its plain-read twin where that is built
+    // the 2D block read is a load path only - bitwise its plain-read twin where that is built
     kernels::SmallMTuning plain = t;
     plain.blk2d = false;
     if (t.blk2d && exists(kernels::gemm_sm_variant(M, plain))) {
@@ -326,7 +325,7 @@ int test_row(Dev& d, const kernels::SmallMTuning& t, uint32_t trials, uint32_t s
         std::printf("  %s: bitwise %s at every M\n", name0.c_str(), kernels::gemm_sm_variant(M, plain).c_str());
       }
     }
-    // PERF-111: today's n-major order, bitwise, where the probe builds it at this M
+    // today's n-major order, bitwise, where the probe builds it at this M
     const std::string nmv = "pi8h_gemm_sm_i8w_M" + std::to_string(M) + "_K" + std::to_string(t.K) + "_N" +
                             std::to_string(t.N) + (t.wg ? "_wg" : "") + "_NM";
     if (t.layout == 2 && loader::int8_k_major(t.N) && exists(nmv)) {
@@ -363,7 +362,7 @@ int test_row(Dev& d, const kernels::SmallMTuning& t, uint32_t trials, uint32_t s
       if (!bitwise(row_slices(p, b.S, M, t.N, m), row_slices(pmax, bmax.S, Mmax, t.N, m))) ++r_diff;
     }
   }
-  // R, spec 32e: gemm_sm_wide's rows past G against gemm_sm at G rows over the same G rows (rows 0..G-1 are part 1),
+  // R: gemm_sm_wide's rows past G against gemm_sm at G rows over the same G rows (rows 0..G-1 are part 1),
   // and its binaries keep every value in registers (no spill, no private memory: zeKernelGetProperties).
   size_t v2_diff = 0, v2_rows = 0;
   for (uint32_t M : ms) {

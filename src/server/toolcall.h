@@ -1,6 +1,6 @@
 #pragma once
 
-// Qwen XML tool calls and reasoning in the generated text (spec 7 §3.5).
+// Qwen XML tool calls and reasoning in the generated text.
 // The checkpoint writes
 //   <tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n...</function>\n</tool_call>
 // (vLLM's qwen3_xml / qwen3_coder format; tools/toolcall/score.py is the reference
@@ -39,7 +39,7 @@ struct Delta {
   uint32_t index = 0;  // Call: its position among this output's calls
 };
 
-// Spec 18d: what the server reads a chat request's generated text with - this file's Qwen
+// what the server reads a chat request's generated text with - this file's Qwen
 // XML OutputStream, or another family's (server/toolcall_kolibri.h); server/chat_format.h
 // picks one per model and request.
 struct OutputParser {
@@ -100,7 +100,7 @@ uint64_t new_call_seed();
 std::string make_call_id(uint64_t seed, uint32_t index);
 
 // A JSON call body, Kolibri-1's hermes calls
-// (spec 20e, server/toolcall_kolibri.h): the trimmed `body` is {"name": <string without whitespace>,
+// (server/toolcall_kolibri.h): the trimmed `body` is {"name": <string without whitespace>,
 // "arguments": <object | a string holding an object | null | absent>}; an argument the tool's schema
 // types as a string but written as another JSON value becomes its JSON text. Fills call.name and
 // call.arguments (not call.id); false when the body does not parse as such a call.

@@ -1,4 +1,4 @@
-// Open-work 13: draft_prob.cl - the draft's softmax max and normaliser against a double-precision host reference, on
+// draft_prob.cl - the draft's softmax max and normaliser against a double-precision host reference, on
 // the whole row (Qwen3.8's 248320 / 248077) and a TP card's half with a masked tail (124160 / 123917): a peaked row,
 // a flat one, a row whose largest logits are masked ids, and the
 // two halves merged as runtime::TpEngine::draft merges them. Each probability within 1e-5 of the reference.

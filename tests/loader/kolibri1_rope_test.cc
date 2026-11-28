@@ -1,4 +1,4 @@
-// Spec 20c Task 3: loader::kol_rope_table against torch's own cos / sin
+// loader::kol_rope_table against torch's own cos / sin
 // (tools/oracle/kolibri_fixture.py: kolibri_ref.rope_cos_sin, tests/kernels/kolibri_fixture.h)
 // bit for bit at positions 0, 1, 513, 100000, 262143 - and the table's size and layout. Host only.
 #include <cstdio>

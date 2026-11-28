@@ -1,5 +1,5 @@
-// pf_moe.cl - spec 15d: the mixture-of-experts block of a PREFILL chunk, everything but
-// the grouped GEMMs (those are pf_moe_gemm.cl). Spec 15 §4.4 and §9 ("prefill routing
+// pf_moe.cl - the mixture-of-experts block of a PREFILL chunk, everything but
+// the grouped GEMMs (those are pf_moe_gemm.cl). ("prefill routing
 // entirely on the device, with a tile table padded with -1 so the host never reads
 // per-expert counts"). One binary per shape (`pf_moe_E<experts>_T<top_k>_D<hidden>_I<inter>`,
 // kernels::pf_moe_variant), five entry points after the sort (pf_moe_sort_mw.cl):
@@ -14,7 +14,7 @@
 // (pf_gemv_bf16.cl at N = router_n, the {16, 16} tiling decode's gemv_bf16 binds, so row
 // m is bit-identical to decode's GEMV of the same x) and DECODE's moe_route (moe.cl,
 // grid (1, C): it reads logits row m and writes route row m, nothing else), so prefill
-// and decode route by the same kernel, op for op (spec 15c's formula, transformers 5.18.0).
+// and decode route by the same kernel, op for op (formula, transformers 5.18.0).
 //
 // **The sorted layout.** Every (token, slot) pair of the chunk gets one ROW of the sorted
 // space, expert-major, ascending token index within an expert (the order the scan below
@@ -203,7 +203,7 @@ __kernel void pf_moe_combine(__global const uint* restrict route, __global const
 }
 
 // ---------------------------------------------------------------------------
-// pf_moe_combine_norm (phase 3 Task 5; built only with FOLD_G, kernels::pf_moe_combine_norm_variant) - token
+// pf_moe_combine_norm (built only with FOLD_G, kernels::pf_moe_combine_norm_variant) - token
 // t = grid.y, one work-group of 256 lanes the whole row: pf_moe_combine's chain per column, element for element,
 // then the next layer's leading norm exactly as pf_norm_fused.cl's pf_res_norm at S_PREV 0 reads that residual -
 // each square fma(v, v, 0.0f) parked in SLM, the FOLD_G group sums in pf_res_fold's tree, added in ascending g,

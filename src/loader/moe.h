@@ -8,7 +8,7 @@
 #include "loader/quant.h"
 #include "model/model_desc.h"
 
-// Spec 15c: one mixture-of-experts layer repacked on the host into the device form
+// one mixture-of-experts layer repacked on the host into the device form
 // loader/moe_layout.h defines - no Level Zero, so tests/loader/ornith_repack_test.cc
 // runs it on any host over a synthetic checkpoint. loader::load uploads the result.
 namespace loader {
@@ -37,7 +37,7 @@ struct MoeHost {
   // The checkpoint bytes this layer consumed (int4 qweight + f16 scales of every
   // expert and the shared expert, bf16 router and gate) - for the load report.
   size_t int4_src_bytes = 0, bf16_src_bytes = 0;
-  // Spec 15e: the expert linears (shared expert included) that arrived bf16 and were
+  // the expert linears (shared expert included) that arrived bf16 and were
   // quantised here (loader/rtn.h) - their bf16 bytes are in bf16_src_bytes. 0 unless
   // repack_moe_layer was asked to.
   size_t rtn_linears = 0;
@@ -48,11 +48,11 @@ struct MoeHost {
 // Throws by name on a missing tensor, a wrong kind (an int4 router, a bf16 expert),
 // a shape that is not the descriptor's, or mixed per-expert forms.
 //
-// `rtn_bf16_experts` (spec 15e, the MTP head's MoE layer only): an expert linear - routed
+// `rtn_bf16_experts` (the MTP head's MoE layer only): an expert linear - routed
 // or shared - that the checkpoint ships bf16 is quantised to int4 g64 sym on the host
 // (loader::rtn_int4_g64) and repacked from that, instead of refused; an int4 one is
 // repacked as shipped, linear by linear. The main layers keep the refusal: their experts
-// must be the quantiser's (spec 15 decision 1).
+// must be the quantiser's.
 void repack_moe_layer(const model::ModelDesc& d, const MoeSource& src, MoeHost& out,
                       const std::string& what, bool rtn_bf16_experts = false);
 

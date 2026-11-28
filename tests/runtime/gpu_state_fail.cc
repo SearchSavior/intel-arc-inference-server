@@ -1,6 +1,6 @@
-// Spec 39 Task 1: this file must NOT compile (tests/CMakeLists.txt builds it as an excluded target and passes when the
+// this file must NOT compile (tests/CMakeLists.txt builds it as an excluded target and passes when the
 // build prints runtime/gpu_state.h's refusal). GPU_STATE_FAIL_UNANNOTATED: a sizes member added without an annotation.
-// GPU_STATE_FAIL_UNPLANNED: a buffer added without a sizes member - PERF-116's first idx_q4 / idx_keys4, which sat
+// GPU_STATE_FAIL_UNPLANNED: a buffer added without a sizes member - first idx_q4 / idx_keys4, which sat
 // outside the plan and the snapshot.
 #include <cstdint>
 #include <memory>

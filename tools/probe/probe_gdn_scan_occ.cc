@@ -1,4 +1,4 @@
-// probe_gdn_scan_occ - open-work 3m: is the GDN prefill scan (`pf_gdn_scan_dpas_split`, the walk's
+// probe_gdn_scan_occ - is the GDN prefill scan (`pf_gdn_scan_dpas_split`, the walk's
 // production entry) bound by how many of its work-groups the card holds at once?
 // The production kernel only - nothing here is a candidate.
 //
@@ -18,12 +18,12 @@
 // state reset is appended before the first timestamp), one warm-up of every arm, then `rounds`
 // rounds in a rotating order. Medians.
 //
-// Open-work 3n: the production entry reads A2 as the packed hi / lo words `pf_gdn_A2_hilo` writes
-// (runtime/prefill/gdn_a2_pack.h; packed here on the host from the same fp32 tiles), and the pre-3n
+// The production entry reads A2 as the packed hi / lo words `pf_gdn_A2_hilo` writes
+// (runtime/prefill/gdn_a2_pack.h; packed here on the host from the same fp32 tiles), and the earlier
 // entry is kept as `pf_gdn_scan_dpas_split_staged` (fp32 A2, split in its SLM). The probe times
 // both: a second sanity line requires the two to agree bitwise over all 48 heads, and the arm
 // "staged 48" (the pre-3n kernel, all 192 work-groups) runs in the same rotation. (Candidate 2,
-// an 8-sub-group entry, was timed here at commit 2d320eca and dropped: the 3m record, section 8.)
+// an 8-sub-group entry, was timed here at commit 2d320eca and dropped: the occupancy record.)
 //
 //   probe_gdn_scan_occ [--rounds 7] [--rows 2048]
 #include <algorithm>
@@ -83,7 +83,7 @@ int main(int argc, char** argv) {
     const uint32_t nch = (C + kCt - 1) / kCt;
     const char* mask = std::getenv("ZE_AFFINITY_MASK");
     l0::Context ctx(0);
-    std::printf("# probe_gdn_scan_occ (3m): pf_gdn_scan_dpas_split over the first h heads, C = %u\n", C);
+    std::printf("# probe_gdn_scan_occ: pf_gdn_scan_dpas_split over the first h heads, C = %u\n", C);
     std::printf("# ZE_AFFINITY_MASK=%s, device %s, %d rounds\n", mask ? mask : "(unset)", ctx.name().c_str(),
                 rounds);
     runtime::prefill::Context cx(ctx);
@@ -171,7 +171,7 @@ int main(int argc, char** argv) {
                 diff == 0 && nonfinite == 0 && nonzero > 0 ? "PASS" : "FAIL");
     if (!(diff == 0 && nonfinite == 0 && nonzero > 0)) return 1;
 
-    // Sanity 2 (3n): the production entry over 48 heads against the pre-3n one, bitwise.
+    // Sanity 2: the production entry over 48 heads against the one before the packed A2, bitwise.
     {
       const uint32_t arm = kStaged;
       std::vector<float> oS(o48.size()), sS(st.size());
@@ -182,7 +182,7 @@ int main(int argc, char** argv) {
       size_t d2 = 0;
       for (size_t i = 0; i < size_t(C) * kHeads * kDim; ++i) d2 += std::memcmp(&oS[i], &o48[i], 4) != 0;
       for (size_t i = 0; i < sS.size(); ++i) d2 += std::memcmp(&sS[i], &s48[i], 4) != 0;
-      std::printf("SANITY 3n: pf_gdn_scan_dpas_split (packed A2) vs %s, 48 heads: "
+      std::printf("SANITY packed A2: pf_gdn_scan_dpas_split (packed A2) vs %s, 48 heads: "
                   "differing words %zu of %zu -> %s\n", "_staged (fp32 A2)", d2, size_t(C) * kHeads * kDim + sS.size(),
                   d2 == 0 ? "PASS" : "FAIL");
       if (d2 != 0) return 1;

@@ -1,7 +1,7 @@
 #pragma once
-// Spec 17b: the two TP cards' persistent state in runtime::Engine's ONE-CARD host layouts (spec 17 §4.7) - host
+// the two TP cards' persistent state in runtime::Engine's ONE-CARD host layouts - host
 // arithmetic over host copies, so tests/runtime/tp_gather_test.cc checks it on any host and runtime::TpEngine's
-// save_state / save_kv are a download per card plus this. Spec 17d: the scatter (the restore) is its exact inverse,
+// save_state / save_kv are a download per card plus this. The scatter (the restore) is its exact inverse,
 // and with the MTP head the one-card KV layout carries the head's layer after the last FA layer (splice_head_kv /
 // split_head_kv) - the head is whole on each card, so its bytes are one card's own.
 //
@@ -65,7 +65,7 @@ inline void gather_kv(const model::ModelDesc& card, KvCache form, uint32_t n, co
   }
 }
 
-// Spec 17d: gather_state's inverse - the one-card state bytes `in` into the two cards' gdn_state and conv_ring.
+// gather_state's inverse - the one-card state bytes `in` into the two cards' gdn_state and conv_ring.
 inline void scatter_state(const model::ModelDesc& card, const uint8_t* in, uint8_t* const gdn[2], uint8_t* const conv[2]) {
   constexpr size_t kD = model::Qwen35::kGdnHeadDim;
   const size_t head = kD * kD * 4, card_layer = size_t(card.gdn_v_heads) * head;
@@ -85,7 +85,7 @@ inline void scatter_state(const model::ModelDesc& card, const uint8_t* in, uint8
       }
 }
 
-// Spec 17d: gather_kv's inverse - n positions of one-card KV bytes `in` into the two cards' save_kv-layout bytes.
+// gather_kv's inverse - n positions of one-card KV bytes `in` into the two cards' save_kv-layout bytes.
 inline void scatter_kv(const model::ModelDesc& card, KvCache form, uint32_t n, const uint8_t* in, uint8_t* const cards[2]) {
   const size_t row = size_t(card.fa_kv_heads) * model::Qwen35::kFaHeadDim * (form == KvCache::Int8 ? 1 : 2);
   const size_t scale = form == KvCache::Int8 ? size_t(card.fa_kv_heads) * 2 : 0;
@@ -103,7 +103,7 @@ inline void scatter_kv(const model::ModelDesc& card, KvCache form, uint32_t n, c
   }
 }
 
-// Spec 17d: the one-card KV layout with the MTP head's layer (Engine::save_kv with MTP on): per tensor (K, V) the FA
+// the one-card KV layout with the MTP head's layer (Engine::save_kv with MTP on): per tensor (K, V) the FA
 // layers' rows then the head's, then at int8 the FA layers' scales then the head's. `main` is gather_kv's output (the
 // FA layers alone, one-card heads `kv_heads`), `head` the head's own bytes in Engine::save_kv's per-layer form - per
 // tensor its n rows then (int8) its n scales.

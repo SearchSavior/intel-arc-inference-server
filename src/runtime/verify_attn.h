@@ -1,23 +1,22 @@
 #pragma once
-// Spec 28c (plan 28c Task 5): which attention an M-row verify list binds - today's v2 pair
+// which attention an M-row verify list binds - today's v2 pair
 // (attn_v2_M<M>_T32[_KV8]: attn_decode_v2 + attn_reduce_v2) or attn_verify_dpas (src/kernels/attn_verify_dpas.cl,
 // the DPAS kernel writing v2's partials) + the SAME v2 binary's attn_reduce_v2. Header-only, no Level Zero: the
 // capture (runtime/capture.cc's attn_pair) asks it, tests/runtime/verify_attn_test.cc checks it on the host.
 //
-// The rule (spec 28c §3): V2 at M = 1 (plain decode never switches: spec 28 §8 decision 1), at any heads but
-// Qwen3.8's 24 / 4 (and spec 17d's per-card 12 / 2, verify_attn_heads), for an (M, KV form) the table lacks (no binary is built there); else the
-// measured table: Dpas from `dpas_from` keys of row 0 (pos + 1) on. Ties and noise keep v2 (plan 28c Task 4's
+// The rule: V2 at M = 1 (plain decode never switches), at any heads but
+// Qwen3.8's 24 / 4 (and per-card 12 / 2, verify_attn_heads), for an (M, KV form) the table lacks (no binary is built there); else the
+// measured table: Dpas from `dpas_from` keys of row 0 (pos + 1) on. Ties and noise keep v2 (the
 // verdict rule: paired v2 / dpas >= 1.03 with the range's low end > 1.00).
 //
 // Not a user flag and not an environment variable (no new env vars in the engine): the
-// only override is `CaptureOptions::force_attn` (runtime/gemv_kind.h, beside 28b's force_linear), for tests and probes that compare the two kernels inside one list
+// only override is `CaptureOptions::force_attn` (runtime/gemv_kind.h, beside force_linear), for tests and probes that compare the two kernels inside one list
 // (V2 / Dpas at every M >= 2 the table has a row for; M = 1 and other heads stay V2 whatever it says).
 //
 // Depth is not known at capture: a captured list replays at every position. Where every row's dpas_from is 0 or
 // never (verify_attn_depth_free), the capture decides by M alone (keys = 1 decides like any other depth there).
 //
-// This sits beside spec 28b's gemv_kind(M) (the capture's GEMM choice by M); built before 28b merged (
-// ruling 2026-11-01), so it does not depend on it - one more capture-time rule by M, rebased onto 28b's capture.
+// This sits beside gemv_kind(M) (the capture's GEMM choice by M); built before force_linear existed, so it does not depend on it - one more capture-time rule by M.
 #include <cstdint>
 
 namespace runtime {
@@ -36,10 +35,10 @@ struct VerifyAttnRow {
 // A probe (busy-machine timing, card 1; to be re-checked on a quiet machine): v2 /
 // dpas paired at 512 | 1448 | 4096 | 11585 | 32768 | 130816 keys (the verdict: >= 1.03 with the range's low end > 1.00,
 // and N1); dpas_from = the smallest measured depth from which every verdict is dpas.
-// One row per built (M, KV form): bf16 and int8 at M = 2..8 (spec 19v3a adds the int8 DFlash rows).
+// One row per built (M, KV form): bf16 and int8 at M = 2..8 (including the int8 DFlash rows).
 // 2026-11-04: the error that put every row on v2 for a day (DFlash K = 7, t6_usage-loader, position 103: f32 rank 3,
 // 4.0 below the top) was P's bf16 rounding in attn_verify_dpas, not a compiler (docs/07-open-questions.md, "Recently answered"); the
-// kernel now carries P as hi + lo (PSPLIT=1). Re-timed at that kernel (§5), every row's dpas_from is what it was.
+// kernel now carries P as hi + lo (PSPLIT=1). Re-timed at that kernel, every row's dpas_from is what it was.
 inline constexpr VerifyAttnRow kVerifyAttnTable[] = {
     {2, false, 11585},  // 0.49 | 0.53 | 0.92 | 1.20 | 1.22 | 1.36
     {3, false, 4096},   // 0.68 | 0.71 | 1.17 | 1.08 | 1.37 | 1.69
@@ -48,21 +47,21 @@ inline constexpr VerifyAttnRow kVerifyAttnTable[] = {
     {6, false, 0},      // 1.91 | 1.20 | 2.28 | 3.90 | 5.36 | 6.21  (DFlash only, M = 6..8)
     {7, false, 0},      // 2.22 | 1.70 | 2.90 | 4.71 | 6.34 | 7.06
     {8, false, 0},      // 2.89 | 3.43 | 6.10 | 5.77 | 8.22 | 8.91
-    {16, false, 0},     // open-work 28: the wide list's 16 rows - no v2 there (DPAS KS 1 at 32 key blocks)
-    {32, false, 0},     // spec 32: the deep lists - the 16-row line in row chunks of 16 (RCHUNK)
+    {16, false, 0},     // the wide list's 16 rows - no v2 there (DPAS KS 1 at 32 key blocks)
+    {32, false, 0},     // the deep lists - the 16-row line in row chunks of 16 (RCHUNK)
     {64, false, 0},
-    // int8: N1 now holds at every depth (worst 0.9999984 at 130816; the 4096 row that needed the ruling of
-    // 2026-11-03 - P in bf16 - is 0.9999999). M = 2 at 4096 is 1.01 with its low end 0.999: v2 there.
+    // int8: the cosine bar now holds at every depth (worst 0.9999984 at 130816; the 4096 row that needed the P-in-bf16 change of
+    // 2026-11-03 - is 0.9999999). M = 2 at 4096 is 1.01 with its low end 0.999: v2 there.
     {2, true, 11585},   // 0.57 | 0.59 | 1.01 | 1.75 | 2.05 | 2.36
     {3, true, 4096},    // 0.74 | 0.69 | 1.32 | 1.50 | 1.83 | 2.02
     {4, true, 4096},    // 0.91 | 0.82 | 1.66 | 1.85 | 2.19 | 2.42
-    {5, true, 0},      // spec 19v3a: DPAS at every depth; one list, no shallow v2 arm
+    {5, true, 0},      // DPAS at every depth; one list, no shallow v2 arm
     {6, true, 0},
     {7, true, 0},
     {8, true, 0},
 };
 
-// Spec 32e: the per-depth cap of the deep lookup verify lists, from one in-place timing (card 0, 2026-11-16, commit(0)
+// the per-depth cap of the deep lookup verify lists, from one in-place timing (card 0, 2026-11-16, commit(0)
 // medians): a width is used at a key count only while it emits at least
 // 1.10x the next narrower width's ids a plain step when fully accepted. 32 rows against 16: 1.50x / 1.39x / 1.26x at
 // 4,096 / 32,768 / 98,304 keys - no cap. 64 against 32: 1.21x / 1.17x / 1.10x - 1.10x near 93,700 keys.
@@ -78,14 +77,14 @@ inline const char* verify_attn_force_name(VerifyAttnForce f) {
   return f == VerifyAttnForce::V2 ? "v2" : f == VerifyAttnForce::Dpas ? "dpas" : "rule";
 }
 
-// The heads attn_verify_dpas is built at: Qwen3.8's 24 / 4, and (spec 17d) a tensor-parallel card's 12 / 2 - the same
+// The heads attn_verify_dpas is built at: Qwen3.8's 24 / 4, and a tensor-parallel card's 12 / 2 - the same
 // groups of 6, the same walk per work-group, half the work-groups; the table's crossovers are the one-card build's
-// (measured at 24 / 4; the per-card lists bind at the same depths, decision recorded in plan 17d).
+// (measured at 24 / 4; the per-card lists bind at the same depths, decision recorded).
 inline bool verify_attn_heads(uint32_t q_heads, uint32_t kv_heads) {
   return (q_heads == 24 && kv_heads == 4) || (q_heads == 12 && kv_heads == 2);
 }
 
-// PERF-56: Ornith's 16 / 2 heads in its wide lookup verify lists (16, 32, 64 rows, bf16 KV) - the kernel in row chunks
+// Ornith's 16 / 2 heads in its wide lookup verify lists (16, 32, 64 rows, bf16 KV) - the kernel in row chunks
 // of 8 (attn_verify_dpas.cl); its 2-4-row lists keep v2.
 inline bool verify_attn_wide_heads(uint32_t M, bool kv8, uint32_t q_heads, uint32_t kv_heads) {
   return q_heads == 16 && kv_heads == 2 && !kv8 && (M == 16 || M == 32 || M == 64);
@@ -108,7 +107,7 @@ inline bool verify_attn_depth_free(uint32_t M, bool kv8) {
   return r == nullptr || r->dpas_from <= 1 || r->dpas_from == kDpasNever;   // keys >= 1 always
 }
 
-// The engines' second list (spec 28c §3; decided 2026-10-31): the key count from which the
+// The engines' second list (decided 2026-10-31): the key count from which the
 // list at M must bind DPAS while the list captured by the rule (at keys 1) binds v2 - a finite dpas_from > 1 at
 // Qwen3.8's heads - or kDpasNever when one list serves every depth.
 inline uint32_t verify_attn_deep_from(uint32_t M, bool kv8, uint32_t q_heads, uint32_t kv_heads) {
@@ -117,7 +116,7 @@ inline uint32_t verify_attn_deep_from(uint32_t M, bool kv8, uint32_t q_heads, ui
   return verify_attn_kind(M, kDpasNever - 1, kv8, q_heads, kv_heads) == VerifyAttn::Dpas ? r->dpas_from : kDpasNever;
 }
 
-// PERF-120 (plan 40a Task 7): the key blocks a row of a list's DPAS verify attention (its TGT and its v2 reduce's) - 8
+// the key blocks a row of a list's DPAS verify attention (its TGT and its v2 reduce's) - 8
 // at M = 8 (the DFlash K 7 verify, one card, a pipeline stage, a TP card, paged or not: -2.6 % at depth 4k, -5.6 % at
 // 30k against 32, bf16 KV; 4 and 2 lose at 30k), v2's 32 at every other M (2 and 4 rows within 0.1 % at any count).
 inline constexpr uint32_t kVerify8AttnBlocks = 8;

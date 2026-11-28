@@ -1,4 +1,4 @@
-// prefill_determinism_test - spec 2 §6.4: the same prefill, twice from a
+// prefill_determinism_test - the same prefill, twice from a
 // reset, **bitwise**.
 //
 // The claim is narrow and it is the one that makes every other prefill number
@@ -20,8 +20,8 @@
 // this case exists to catch.
 //
 // argv: [1] prompt dir, [2] snapshot,
-//       [3] prefill backend, l0 or l0-int8 (default: l0) -- spec 2.1
-//       §2 bar 3 is this gate run on each backend (plan 9e Task 1).
+//       [3] prefill backend, l0 or l0-int8 (default: l0) -
+//       this gate is run on each backend.
 #include <cstdint>
 #include "chunk_cap_arg.h"
 #include <cstdio>
@@ -95,10 +95,10 @@ void compare(const State& a, const State& b, const char* what) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  b70test::take_chunk_cap_arg(argc, argv);   // plan 5d: --chunk-cap 4096 (the test seam)
+  b70test::take_chunk_cap_arg(argc, argv);   // --chunk-cap 4096 (the test seam)
   const std::string pdir = argc > 1 ? argv[1] : "tests/golden/prompts";
   const std::string snap = argc > 2 ? argv[2] : "urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ";
-  // argv[3]: the prefill backend (spec 2.1) -- l0 or l0-int8; default l0.
+  // argv[3]: the prefill backend -- l0 or l0-int8; default l0.
   runtime::PrefillBackend backend = runtime::prefill::default_prefill_backend();
   if (argc > 3) CHECK(runtime::parse_prefill_backend(argv[3], backend));
 
@@ -107,7 +107,7 @@ int main(int argc, char** argv) {
   runtime::Engine eng(ctx, std::move(model), kMaxLen);
   eng.set_prefill_backend(backend);
   std::printf("prefill backend: %s\n", runtime::prefill_backend_name(backend));
-  // The scan selector's DISPATCH PROOF (parity-program design §11). A gate run
+  // The scan selector's DISPATCH PROOF. A gate run
   // under a scan selector (gone since the zero-config cleanup) was not evidence unless it said which kernel it
   // launched: the 2026-09-21 "green" split record was executing `pf_gdn_scan`.
   std::printf("gdn scan entry: %s\n", runtime::prefill::gdn_scan_entry_name());

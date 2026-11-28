@@ -169,7 +169,7 @@ void case_res_norm(Dev& d, uint32_t M, uint32_t K, uint32_t S_PREV) {
 }
 
 // ---------------------------------------------------------------------------
-// The two-stage prep_res_norm - spec 1.5's lever L1 (prep_res_fold +
+// The two-stage prep_res_norm - (prep_res_fold +
 // prep_norm_finish). Three bars, and they are not the same bar:
 //
 //   1. `resid` **bit-exact against the SINGLE-stage reference**. The lever's

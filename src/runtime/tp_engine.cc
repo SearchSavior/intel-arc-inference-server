@@ -54,14 +54,14 @@ TpEngine::TpEngine(l0::Context& d0, l0::Context& d1, std::array<loader::LoadedMo
       throw std::runtime_error("runtime::TpEngine: a card's model was loaded with max_len " + std::to_string(m.max_len) +
                                " but the engine was asked for " + std::to_string(max_len));
   }
-  // Spec 17d: the MTP head on both cards or on neither; the folded crossing (the verify lists' binaries).
+  // the MTP head on both cards or on neither; the folded crossing (the verify lists' binaries).
   if (bool(cards[0].mtp) != bool(cards[1].mtp))
     throw std::invalid_argument("runtime::TpEngine: the MTP head is loaded on one card only");
   mtp_ = cards[0].mtp != nullptr;
   if (mtp_ && crossing_ != model::TpCrossing::Folded)
     throw std::invalid_argument("runtime::TpEngine: MTP under tensor parallel is built for the folded crossing "
                                 "(runtime::kTpDefaultCrossing); the slices form runs plain decode");
-  // Spec 19 v3c: a tap drafter - one proposer, the folded crossing, its block within the 8 GDN slots on both halves.
+  // a tap drafter - one proposer, the folded crossing, its block within the 8 GDN slots on both halves.
   if (drafter) {
     if (mtp_)
       throw std::invalid_argument("runtime::TpEngine: a tap drafter and the MTP head are two proposers - load the "
@@ -98,13 +98,13 @@ TpEngine::TpEngine(l0::Context& d0, l0::Context& d1, std::array<loader::LoadedMo
     // The card's real rows: card 0's half is all real, card 1's ends at the tokenizer's count (argmax.cl's mask).
     const uint32_t first = r * rows;
     link.vocab_used = desc->vocab_used > first ? std::min(rows, desc->vocab_used - first) : 0;
-    // Spec 17d: the head's descriptor - the one-card model's (the head is whole on each card; tp_card_desc is cut
+    // the head's descriptor - the one-card model's (the head is whole on each card; tp_card_desc is cut
     // from model::qwen38(), the one model TP is built for).
     link.head = mtp_ ? &model::qwen38() : nullptr;
     c.link = link;
     c.step.emplace(build_tp(c.ctx, c.model, c.buffers, link, c.tap.get()));
     if (mtp_) capture_mtp_lists(r);
-    if (drafter_) {   // spec 19 v3c: the drafter's slots at the card's shapes, its half's taps
+    if (drafter_) {   // the drafter's slots at the card's shapes, its half's taps
       c.df_slots = std::make_unique<l0::Mem>(c.ctx, l0::MemKind::Device, TapVerifyDims::gdn_spec_bytes(*c.model.desc));
       c.tv.gdn_spec = c.df_slots.get();
       c.tv.slots = TapVerifyDims::kSlots;
@@ -116,7 +116,7 @@ TpEngine::TpEngine(l0::Context& d0, l0::Context& d1, std::array<loader::LoadedMo
   reset();
 }
 
-// Spec 19 v3c: a card's tap verify lists at M = 1..max_k + 1, each captured twice where spec 28c's table switches its
+// a card's tap verify lists at M = 1..max_k + 1, each captured twice where table switches its
 // attention by depth (Engine::capture_verify's rule; a forced kind or a profiled width keeps one list per M).
 void TpEngine::capture_tap_lists(uint32_t card, const CaptureOptions& opt) {
   Card& c = cd(card);
@@ -143,14 +143,14 @@ void TpEngine::recapture_verify(const std::array<CaptureOptions, model::kTpSize>
   for (uint32_t r = 0; r < model::kTpSize; ++r) capture_tap_lists(r, opt[r]);
 }
 
-// Spec 17d: a card's MTP buffers and lists - the draft lists i = 0..kMaxDraft - 1 and the verify lists at
-// M = 1..kSlots, each M captured twice where spec 28c's table switches its attention by depth (Engine::capture_verify).
+// a card's MTP buffers and lists - the draft lists i = 0..kMaxDraft - 1 and the verify lists at
+// M = 1..kSlots, each M captured twice where table switches its attention by depth (Engine::capture_verify).
 void TpEngine::capture_mtp_lists(uint32_t card) {
   Card& c = cd(card);
   c.mtp = std::make_unique<MtpBuffers>(c.ctx, max_len_, *c.model.desc, model::qwen38(), kv_);
   c.hctl = c.mtp->hctl.as<Control>();
   for (uint32_t i = 0; i < kMaxDraft; ++i) c.drafts.push_back(build_tp_draft(c.ctx, c.model, c.buffers, *c.mtp, c.link, i));
-  for (uint32_t i = 0; i < kMaxDraft; ++i)   // open-work 13: the same with the card's half of the draft probability
+  for (uint32_t i = 0; i < kMaxDraft; ++i)   // the same with the card's half of the draft probability
     c.draft_probs.push_back(build_tp_draft(c.ctx, c.model, c.buffers, *c.mtp, c.link, i, true));
   const model::ModelDesc& d = *c.model.desc;
   for (uint32_t M = 1; M <= MtpBuffers::kSlots; ++M) {
@@ -187,9 +187,9 @@ void TpEngine::reset() {
                                "after " + std::to_string(opt_.timeout_ms) + " ms");
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
     cd(r).persist.zero(cd(r).imm);
-    cd(r).zero();   // the crossing and (spec 39) the drafter's slots
-    if (cd(r).mtp) cd(r).mtp->zero(cd(r).imm);   // spec 17d: the head's KV, slots, hidden rows and Control
-    if (drafter_) drafter_->card(r).reset(cd(r).imm);   // spec 19 v3c: a cold drafter half
+    cd(r).zero();   // the crossing and the drafter's slots
+    if (cd(r).mtp) cd(r).mtp->zero(cd(r).imm);   // the head's KV, slots, hidden rows and Control
+    if (drafter_) drafter_->card(r).reset(cd(r).imm);   // a cold drafter half
   }
   pending_projection_ = {};
   pending_tail_ = {};
@@ -223,7 +223,7 @@ void TpEngine::run_lists(const std::array<l0::CmdList*, model::kTpSize>& lists, 
     if (int(r) == drop) continue;
     if (front[r].empty()) {
       cd(r).queue.execute(*lists[r], &cd(r).fence);
-    } else {   // spec 19 v3c: the deferred projection / the drafter's tails first, one submit
+    } else {   // the deferred projection / the drafter's tails first, one submit
       std::inplace_vector<ze_command_list_handle_t, Front::value_type::capacity() + 1> h;
       for (l0::CmdList* l : front[r]) h.push_back(l->handle());
       h.push_back(lists[r]->handle());
@@ -257,7 +257,7 @@ void TpEngine::run_lists(const std::array<l0::CmdList*, model::kTpSize>& lists, 
   if (heads) merge_heads();
 }
 
-// Spec 19 v3c: what rides at the front of the next submit - each card's deferred projection, and (`tails`) the
+// what rides at the front of the next submit - each card's deferred projection, and (`tails`) the
 // drafter's pending tails - taken, so a failed submit does not replay them.
 TpEngine::Front TpEngine::take_front(bool tails) {
   Front f;
@@ -301,7 +301,7 @@ void TpEngine::merge_heads() {
   Control& b = *cd(1).ctl;
   if (a.pos != b.pos || a.n_active != b.n_active)
     fail("the two Controls disagree after the step (pos " + std::to_string(a.pos) + " / " + std::to_string(b.pos) + ")");
-  // The head's merge (D2): argmax.cl's comparator over the two halves' winners.
+  // The head's merge: argmax.cl's comparator over the two halves' winners.
   for (uint32_t m = 0; m < a.n_active; ++m) {
     float va, vb;
     std::memcpy(&va, &a.out_value[m], 4);
@@ -364,7 +364,7 @@ const Control& TpEngine::control(uint32_t card) const { return *cd(card).ctl; }
 const loader::LoadedModel& TpEngine::model(uint32_t card) const { return cd(card).model; }
 l0::Context& TpEngine::context(uint32_t card) const { return cd(card).ctx; }
 
-// --- spec 7's host layouts of one card ----------------------------------------------------------------------------
+// --- host layouts of one card ----------------------------------------------------------------------------
 
 namespace {
 size_t hid_bytes(const model::ModelDesc& d) { return size_t(d.hidden) * 2; }
@@ -373,12 +373,12 @@ size_t hid_bytes(const model::ModelDesc& d) { return size_t(d.hidden) * 2; }
 size_t TpEngine::state_bytes() const {
   size_t t = 0;
   for (uint32_t r = 0; r < model::kTpSize; ++r) t += cd(r).persist.gdn_state.size() + cd(r).persist.conv_ring.size();
-  // spec 17d: the head's h_{pos-1}; spec 19 v3c: the drafter's ring, one card's layout
+  // the head's h_{pos-1}; the drafter's ring, one card's layout
   return t + (mtp_ ? hid_bytes(*cd(0).model.desc) : 0) + (drafter_ ? drafter_->ring_bytes() : 0);
 }
 
 size_t TpEngine::kv_bytes(uint32_t n_pos) const {
-  // Spec 17d: with MTP the head's layer, at its own kv heads (the head is whole on each card).
+  // with MTP the head's layer, at its own kv heads (the head is whole on each card).
   const size_t head = mtp_ ? 2 * cd(0).mtp->kv_lay.pos_bytes() * size_t(n_pos) : 0;
   return model::kTpSize * 2 * cd(0).persist.kv_lay.pos_bytes() * size_t(cd(0).model.desc->fa_layers) * n_pos + head;
 }
@@ -392,7 +392,7 @@ void TpEngine::save_state(void* host) const {
     const PersistentBuffers& p = cd(r).persist;
     gdn[r].resize(p.gdn_state.size());
     conv[r].resize(p.conv_ring.size());
-    // Spec 17d: the LIVE GDN slot (after a commit it may be one of the head's speculative slots, Engine's rule).
+    // the LIVE GDN slot (after a commit it may be one of the head's speculative slots, Engine's rule).
     cd(r).imm.copy(gdn[r].data(), cd(r).live_gdn(), p.gdn_state.size());
     cd(r).imm.copy(conv[r].data(), p.conv_ring.ptr(), p.conv_ring.size());
     gp[r] = gdn[r].data();
@@ -433,7 +433,7 @@ void TpEngine::load_state(const void* host, uint32_t pos) {
     cp[r] = conv[r].data();
   }
   const auto* h = static_cast<const uint8_t*>(host);
-  pending_projection_ = {};   // spec 19 v3c: a restore discards a deferred projection (Engine's rule)
+  pending_projection_ = {};   // a restore discards a deferred projection (Engine's rule)
   pending_tail_ = {};
   tp::scatter_state(*cd(0).model.desc, h, gp, cp);
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
@@ -444,7 +444,7 @@ void TpEngine::load_state(const void* host, uint32_t pos) {
       c.imm.copy(c.mtp->hh.ptr(), h + state_bytes() - hid_bytes(*c.model.desc), hid_bytes(*c.model.desc));
       c.ctl->gdn_live = 0;   // the state went into slot 0
     }
-    if (drafter_) c.ctl->gdn_live = 0;   // spec 19 v3c: the same
+    if (drafter_) c.ctl->gdn_live = 0;   // the same
     c.ctl->pos = pos;
     c.ctl->n_active = 0;
   }
@@ -497,7 +497,7 @@ void TpEngine::save_kv(uint32_t begin, uint32_t end, void* host) const {
     tp::gather_kv(d, kv_, n, ptrs, static_cast<uint8_t*>(host));
     return;
   }
-  // Spec 17d: the FA layers gathered, the head's layer (card 0's) spliced in after them - Engine's MTP layout.
+  // the FA layers gathered, the head's layer (card 0's) spliced in after them - Engine's MTP layout.
   const MtpBuffers& m = *cd(0).mtp;
   const tp::KvSplit ks = tp::kv_split(d.fa_layers, model::kTpSize * d.fa_kv_heads, m.kv_lay.kv_heads, kv_, n);
   std::vector<uint8_t> main(2 * ks.main_tensor()), head(2 * ks.head_tensor());
@@ -551,7 +551,7 @@ void TpEngine::load_kv(uint32_t begin, uint32_t end, const void* host) {
   }
 }
 
-// --- spec 17d: MTP ------------------------------------------------------------------------------------------------
+// --- MTP ------------------------------------------------------------------------------------------------
 
 void TpEngine::require_mtp(const char* what) const {
   if (!mtp_)
@@ -570,7 +570,7 @@ uint32_t TpEngine::max_draft() const { return mtp_ ? kMaxDraft : drafter_ ? draf
 
 uint32_t TpEngine::max_verify_k() const {
   const uint32_t pos = cd(0).ctl->pos;
-  // Spec 19 v3c: a drafter's verify needs no h_{pos-1}, so pos 0 verifies too (Engine's rule).
+  // a drafter's verify needs no h_{pos-1}, so pos 0 verifies too (Engine's rule).
   if ((!mtp_ && !drafter_) || (mtp_ && pos == 0) || pos + 1 >= max_len_) return 0;
   return std::min<uint32_t>(max_draft(), max_len_ - pos - 1);
 }
@@ -578,7 +578,7 @@ uint32_t TpEngine::max_verify_k() const {
 const uint32_t* TpEngine::verify_ids() const { return cd(0).ctl->out_token; }
 
 void TpEngine::set_draft_input(uint32_t i, uint32_t id) {
-  if (i >= std::max(kMaxDraft, max_draft()) || id >= model::Qwen35::kVocab)   // spec 19 v3c: a drafter's 7
+  if (i >= std::max(kMaxDraft, max_draft()) || id >= model::Qwen35::kVocab)   // a drafter's 7
     throw std::runtime_error("runtime::TpEngine::set_draft_input: draft " + std::to_string(i) + ", id " +
                              std::to_string(id));
   for (uint32_t r = 0; r < model::kTpSize; ++r) cd(r).ctl->cur_token[1 + i] = id;
@@ -605,7 +605,7 @@ void TpEngine::draft(uint32_t k, const std::function<uint32_t(uint32_t)>& pick,
       run_lists({&cd(0).draft_probs[i].list, &cd(1).draft_probs[i].list}, false, "draft list");
     else
       run_lists({&cd(0).drafts[i].list, &cd(1).drafts[i].list}, false, "draft list");
-    // The head's merge (D2's rule over the two vocabulary halves' winners), into both head Controls.
+    // The head's merge (the rule over the two vocabulary halves' winners), into both head Controls.
     Control& a = *cd(0).hctl;
     Control& b = *cd(1).hctl;
     float va, vb;
@@ -624,7 +624,7 @@ void TpEngine::draft(uint32_t k, const std::function<uint32_t(uint32_t)>& pick,
     draft_ids_.push_back(d);
     for (uint32_t r = 0; r < model::kTpSize; ++r) cd(r).ctl->cur_token[1 + i] = d;
     if (more) {
-      // Open-work 13: the two halves' softmax (max, normaliser) merged - the head's probability for the merged winner.
+      // the two halves' softmax (max, normaliser) merged - the head's probability for the merged winner.
       float ma, sa, mb, sb;
       std::memcpy(&ma, &a.draft_stat[0], 4);
       std::memcpy(&sa, &a.draft_stat[1], 4);
@@ -646,7 +646,7 @@ void TpEngine::verify(uint32_t k) {
                              " (max_verify_k() = " + std::to_string(max_verify_k()) + "; k <= " +
                              std::to_string(max_draft()) + ", pos >= 1 with the MTP head, and pos + k + 1 <= max_len " +
                              std::to_string(max_len_) + ")");
-  // Spec 19 v3c: with the drafter's tails pending, rows 1..k are written on the cards by the tails - checked after.
+  // with the drafter's tails pending, rows 1..k are written on the cards by the tails - checked after.
   const bool tails = pending_tail_[0] != nullptr;
   if (tails != (pending_tail_[1] != nullptr))
     throw std::logic_error("runtime::TpEngine::verify: the drafter's tail is pending on one card only");
@@ -666,7 +666,7 @@ void TpEngine::verify(uint32_t k) {
   }
   verify_pos_ = pos;
   verify_k_ = k;
-  // Spec 28c: the deep list (DPAS bound) once row 0's keys reach the table's threshold - the same M on both cards.
+  // the deep list (DPAS bound) once row 0's keys reach the table's threshold - the same M on both cards.
   std::array<l0::CmdList*, model::kTpSize> lists{};
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
     Card& c = cd(r);
@@ -698,7 +698,7 @@ void TpEngine::commit(uint32_t j, uint32_t next_token, bool defer_projection) {
     c.ctl->pos = verify_pos_ + j + 1;
     c.ctl->n_active = 1;
     c.ctl->cur_token[0] = next_token;
-    // Spec 19 v3c: the committed rows' taps (rows 0..j) into each card's half of the ring - before anything rewrites
+    // the committed rows' taps (rows 0..j) into each card's half of the ring - before anything rewrites
     // the taps (the next verify), at the front of the next submit when deferred.
     if (drafter_) pending_projection_[r] = &drafter_->card(r).projection(verify_pos_, j + 1);
   }
@@ -716,7 +716,7 @@ void TpEngine::mtp_normalise_live() {
 }
 
 void TpEngine::mtp_step1() {
-  if (cd(0).ctl->pos == 0 && !drafter_) {   // spec 19 v3c: a drafter verifies at pos 0 too
+  if (cd(0).ctl->pos == 0 && !drafter_) {   // a drafter verifies at pos 0 too
     // No h_{-1}: the plain list, which reads and writes slot 0, then its hidden into hh row 0 (Engine::mtp_step1).
     mtp_normalise_live();
     step_once();
@@ -725,14 +725,14 @@ void TpEngine::mtp_step1() {
     return;
   }
   verify(0);
-  // Spec 19 v3c: a drafter's projection of the row rides at the front of the next submit (one submit a plain token).
+  // a drafter's projection of the row rides at the front of the next submit (one submit a plain token).
   commit(0, verify_ids()[0], drafter_ != nullptr);
 }
 
 void TpEngine::read_logits_into(float* host, uint32_t rows) const {
-  if (rows == 0 || rows > DecodeBuffers::kM)   // spec 19 v3c: a drafter's verify rows, up to 8
+  if (rows == 0 || rows > DecodeBuffers::kM)   // a drafter's verify rows, up to 8
     throw std::runtime_error("runtime::TpEngine::read_logits_into: rows " + std::to_string(rows));
-  // D9: the gather - each card's [rows][N] half into the full [rows][kVocab] row.
+  // The gather - each card's [rows][N] half into the full [rows][kVocab] row.
   const uint32_t N = cd(0).model.linears.at({loader::kTopLevel, model::LinearId::LmHead}).shape.N;
   for (uint32_t m = 0; m < rows; ++m)
     for (uint32_t r = 0; r < model::kTpSize; ++r)
@@ -793,14 +793,14 @@ MemoryComponents TpEngine::memory_use(uint32_t card) const {
   MemoryComponents m;
   m.model = model_device_bytes(c.model);
   m.kv = c.persist.kv_k.size() + c.persist.kv_v.size();
-  // Spec 39: the card's own allocations (TpCardSizes: the crossing, the tap, spec 19 v3c's drafter slots), one of each
+  // the card's own allocations (TpCardSizes: the crossing, the tap, drafter slots), one of each
   // name (here: Card is private to the engine).
   static_assert(gs::buffers_problem<l0::Mem, Card, TpCardSizes>().empty(),
                 gs::buffers_problem<l0::Mem, Card, TpCardSizes>());
   m.decode_state = c.persist.bytes() - m.kv + c.scratch.bytes() + c.bytes() +
-                   (c.mtp ? c.mtp->bytes() : 0);   // spec 17d: the head's buffers
+                   (c.mtp ? c.mtp->bytes() : 0);   // the head's buffers
   m.drafter = drafter_ ? drafter_->card(card).bytes() : 0;   // its half's weights and buffers
-  m.prefill_scratch = pf_bytes_[card];   // spec 17c: after prepare_prefill()
+  m.prefill_scratch = pf_bytes_[card];   // after prepare_prefill()
   m.int8 = pf_int8_bytes_[card];
   return m;
 }

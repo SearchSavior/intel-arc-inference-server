@@ -88,7 +88,7 @@ The rule is not a tolerance. It declines to assert an answer the reference does 
 applied to earlier gate runs as well: their tied rows were re-marked undetermined, and not one determined row changed.
 
 `tests/golden/golden_gate_test.cc` computes the full set of tied top choices from the golden `logits` row at every
-decision, so the count of ties is derived by committed code, not pasted from a console. One standing example: on the
+decision, so the count of ties is computed by committed code, not pasted from a console. One standing example: on the
 `cjk` prompt, the decode path emits token 4960 at generated position 22 where the oracle emits 271; the oracle's own
 logits mark that row undetermined because 4960 is among its tied top choices; and the prefill path takes 271 at the
 same row. That is a sub-ulp tie between two independently rounded paths, confirmed by the oracle rather than argued.
@@ -144,11 +144,11 @@ The engine never materialises a weight. It computes `scale · Σ(q − 8)·x`, w
 the scale applied once per group of 64. The oracle materialises `bf16(scale · (q − 8))` and lets torch multiply bf16
 weights by activations. That is two accumulation orders and two rounding points on identical bits, and the engine is
 the more accurate of the two. The analytic cost of the oracle's extra per-weight cast to bf16 is about 0.2% RMS per
-weight (an 8-bit mantissa gives a relative rounding error of about 2⁻⁹); that figure is an estimate.
+weight (an 8-bit mantissa gives a relative rounding error of about 2⁻⁹); that figure is an analytic bound, not a measurement.
 
 The effect on a real activation is measured. The embedding gather is an exact bf16 row copy, so all of the layer-0 tap
 error comes from layer 0's mixer, and it measures 0.45% to 0.68% maximum relative error on one mixer output, the same
-order as the estimate. A few thousand weight-level errors of that size accumulated into one dot product, then passed
+order as that figure. A few thousand weight-level errors of that size accumulated into one dot product, then passed
 through a norm and a second GEMV, landing at half a percent, is what an expected divergence looks like here.
 
 ### The softmax path
@@ -210,7 +210,7 @@ checkpoint's author packed the nibbles would move the engine and the oracle toge
 Closing that needs a third implementation that shares nothing with either. A one-off offline vLLM run was it. It
 handed the three committed `.ids` files to an offline `vllm.LLM` as `prompt_token_ids`, so no tokenizer is involved on
 either side and a tokenizer difference cannot pose as a token difference. It read the oracle's `tokens` tensor
-straight from the golden `.safetensors`, not from a derived copy, and passed only if every id matched. The script is
+straight from the golden `.safetensors`, not from a converted copy, and passed only if every id matched. The script is
 not kept in the repo; the result below is the record.
 
 The result: 96 of 96 ids equal across the three prompts. All three implementations agree.

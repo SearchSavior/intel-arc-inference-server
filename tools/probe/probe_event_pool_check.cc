@@ -1,4 +1,4 @@
-// Plan 41h (both cards): the host's access to a sync event after the immediate list that signalled it is gone. A
+// both cards: the host's access to a sync event after the immediate list that signalled it is gone. A
 // pool of each kind (flags x the devices it is made for) is created, its events signalled once by each card's
 // immediate list, 512 MiB of plain heap filled with 0xA5 (1 MiB chunks), then every event reset, signalled, waited on,
 // queried and reset again from the host; any heap byte changed is a write by the driver into memory the process owns.

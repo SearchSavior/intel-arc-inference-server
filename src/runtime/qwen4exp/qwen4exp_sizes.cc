@@ -14,7 +14,7 @@
 #include "kernels/qwen4exp_kernels.h"
 #include "loader/qwen4exp_layout.h"
 #include "runtime/control.h"
-#include "runtime/dflash/dflash_sizes.h"   // the drafter's buffers (plan 21-QFN-v3e)
+#include "runtime/dflash/dflash_sizes.h"   // the drafter's buffers
 #include "runtime/tp_protocol.h"   // tp::Layout (header-only)
 
 namespace runtime::qwen4exp {
@@ -24,7 +24,7 @@ namespace {
 constexpr size_t kLine = 64;   // an empty group's allocation
 size_t line(size_t b) { return b ? b : kLine; }
 
-// A sizes struct's members into the plan by their gpu_state groups (spec 39).
+// A sizes struct's members into the plan by their gpu_state groups.
 template <class S>
 void add_groups(DevicePlan& dp, const S& s) {
   dp.kv += gs::bytes(s, gs::Group::Kv);
@@ -88,17 +88,7 @@ size_t host_ple_bytes(const model::Qwen4ExpDesc& d, loader::Q4PleScale s) {
   return loader::q4_ple_table_bytes(loader::q4_ple_primes(d.ple_base, d.ple_heads, 0), d.ple_dim, s);
 }
 
-// --- spec 21-QFN-v1c: the decode list ----------------------------------------------------------------------------------
-Q4Attn q4_attn() {
-  const char* e = std::getenv("B70_Q4_ATTN");
-  if (e == nullptr || *e == '\0') return kDefaultQ4Attn;
-  if (std::strcmp(e, "flash") == 0) return Q4Attn::Flash;
-  if (std::strcmp(e, "eager") == 0) return Q4Attn::Eager;
-  throw std::runtime_error(std::string("B70_Q4_ATTN=") + e + ": expected flash or eager (unset: " +
-                           q4_attn_name(kDefaultQ4Attn) + ")");
-}
-const char* q4_attn_name(Q4Attn a) { return a == Q4Attn::Eager ? "eager" : "flash"; }
-
+// --- the decode list ----------------------------------------------------------------------------------
 size_t partials_floats(const model::Qwen4ExpDesc& d, uint32_t rows) {
   size_t m = 0;
   for (model::Q4LinearId id : {model::Q4LinearId::GdnQkvz, model::Q4LinearId::GdnOut, model::Q4LinearId::QsaQkvg,
@@ -109,7 +99,7 @@ size_t partials_floats(const model::Qwen4ExpDesc& d, uint32_t rows) {
   return m * rows;
 }
 
-ScratchSizes scratch_sizes(const model::Qwen4ExpDesc& d, uint32_t max_len, Q4Attn, uint32_t rows) {
+ScratchSizes scratch_sizes(const model::Qwen4ExpDesc& d, uint32_t max_len, uint32_t rows) {
   const size_t M = rows, qsa = std::max<uint32_t>(1u, d.qsa_before(d.layers));
   ScratchSizes s;
   s.H = M * d.hc_n() * 2;
@@ -147,11 +137,11 @@ size_t link_bytes(const model::Qwen4ExpDesc& d, uint32_t dev) {
   return dev == 0 ? 0 : landing_layout(d).total;
 }
 
-size_t device_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, Q4Attn a,
+size_t device_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev,
                        bool injected) {
   model::validate(p, d);
   if (dev >= p.devices) throw std::out_of_range("qwen4exp::device_launches: device " + std::to_string(dev));
-  const size_t gdn = 15, qsa = (a == Q4Attn::Eager ? 18 : 19) - (injected ? 2 : 0);
+  const size_t gdn = 15, qsa = 19 - (injected ? 2 : 0);
   const bool two = p.devices == 2;
   size_t n = 0;
   if (dev == 0) n += 1;                                  // embed_gather
@@ -163,19 +153,19 @@ size_t device_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p
   if (dev + 1 == p.devices) n += 6;                      // the final mixer's 3, lm_head, argmax x 2
   return n;
 }
-size_t decode_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, Q4Attn a, bool injected) {
+size_t decode_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, bool injected) {
   size_t n = 0;
-  for (uint32_t dev = 0; dev < p.devices; ++dev) n += device_launches(d, p, dev, a, injected);
+  for (uint32_t dev = 0; dev < p.devices; ++dev) n += device_launches(d, p, dev, injected);
   return n;
 }
 
-// --- spec 21-QFN-v1d: the prefill chunk -----------------------------------------------------------------------------------
+// --- the prefill chunk -----------------------------------------------------------------------------------
 namespace {
 constexpr uint32_t kPfHdrWords = (4 + 512 + 1 + 15) / 16 * 16;   // kernels::qwen4exp::pf_hdr::words()
 constexpr uint32_t kPfIdxLd = 768, kPfHcDownLd = 512;            // kernels::qwen4exp::kPfIdxLd / kPfHcDownLd
 }  // namespace
 
-// phase 2: conv + l2norm in one launch; PERF-19: A / solve / W-U / A2 in one (pf_gdn_intra)
+// phase 2: conv + l2norm in one launch; A / solve / W-U / A2 in one (pf_gdn_intra)
 size_t gdn_chunk_q4_launches() { return kGdnChunkLaunches - 1 - 3; }
 
 GdnScratchSizes gdn_scratch_sizes(uint32_t C) {
@@ -244,7 +234,7 @@ PrefillSizes prefill_sizes(const model::Qwen4ExpDesc& d, uint32_t max_len, uint3
   s.q16 = C * d.q_n() * 2;
   s.o = size_t(d.q_heads) * C * d.head_dim * 4;
   s.attn_out = C * d.q_n() * 2;
-  s.ab = C * kernels::pf_route_slab_pitch(model::Qwen4ExpDesc::kAbPaddedN) * 4;   // phase 3 Task 8: the GEMM's rows, pitch 256
+  s.ab = C * kernels::pf_route_slab_pitch(model::Qwen4ExpDesc::kAbPaddedN) * 4;   // the GEMM's rows, pitch 256
   s.gdn = gdn_scratch_sizes(rows).total();
   s.logits = C * kernels::pf_route_slab_pitch(d.router_n()) * 4;                  // ... and the router's, pitch 768
   s.routes = size_t(d.layers) * C * kRouteWords * 4;
@@ -255,7 +245,7 @@ PrefillSizes prefill_sizes(const model::Qwen4ExpDesc& d, uint32_t max_len, uint3
   s.xg = std::max(R * d.hidden * 2, 2 * C * d.hc_n() * 2);   // also the PLE gate's gated / gn rows
   s.h = R * d.moe_inter * 2;
   s.y = C * d.hidden * 2;
-  s.w = pf_block_gu_bytes(d);   // Intel's bf16 shared expert's one-block copy (plan 2026-11-12)
+  s.w = pf_block_gu_bytes(d);   // no chunk writes it; lent memory (lend_regions), the plan's bytes kept
   s.ple_ids = C * d.ple_heads * 8;
   s.cnt = (C + 63) / 64 * d.experts * 4;
   s.items = size_t(pf_items(d, rows)) * 16;
@@ -289,10 +279,10 @@ size_t prefill_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Plac
   const uint32_t dense = pf_dense_rows(pos, C), sparse = C - dense;
   const auto lin = [&](uint32_t N) { return size_t(2) * pf_slabs(N); };   // a slab kernel + pf_gemm per slab
   const size_t hc = 1 + lin(d.hc_down_rows()) + 1;
-  // router, route, sort, gather, the batches' dequant + GEMM pairs, combine; plan 2026-11-12: the sort's three
-  // launches, one fused GEMM a projection, and Intel's bf16 shared expert's dequant + GEMM pair a projection;
-  // phase 3 Task 8: the router and a||b are a slab re-lay + pf_gemm each (one launch more than the GEMV)
-  const size_t moe = 10 + (d.forms.shared == model::Q4Form::Bf16 ? 4 : 0);
+  // router, route, sort, gather, the batches' dequant + GEMM pairs, combine; the sort's three
+  // launches, one fused GEMM a projection; the router and a||b are a slab re-lay + pf_gemm each (one
+  // launch more than the GEMV)
+  const size_t moe = 10;
   const size_t gdn = 2 * hc + lin(d.qkvz_n()) + 2 + gdn_chunk_q4_launches() + lin(d.linear(model::Q4LinearId::GdnOut).shape.N) + moe;
   size_t qsa = 2 * hc + lin(d.qkvg_n()) + lin(d.idx_n()) + 3 + 1 + lin(d.linear(model::Q4LinearId::QsaO).shape.N) + moe;
   if (sparse > 0 && !injected) qsa += 2;          // q4_qsa_score, q4_qsa_select
@@ -306,7 +296,7 @@ size_t prefill_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Plac
     if (l == d.ple_layer) n += ((two && dev == 1 && l == p.first(1)) ? 0 : 1) + 1 + lin(d.ple_kv_n()) + 3;
   }
   if (two && dev == 0) n += 1;                    // combine_norm _Y_NN: the materialised H crosses
-  if (mtp && dev + 1 == p.devices) n += mtp_prefill_launches(pos, C);   // spec 21-QFN-v1e: the head's pass
+  if (mtp && dev + 1 == p.devices) n += mtp_prefill_launches(pos, C);   // the head's pass
   return n;
 }
 size_t prefill_chunk_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t pos, uint32_t C,
@@ -368,13 +358,13 @@ std::vector<DevicePlan> plan(const model::Qwen4ExpDesc& d, const model::Q4Placem
     const PersistentSizes ps = persistent_sizes(d, p, dev, max_len);
     dp.kv = ps.kv_total();
     dp.state = ps.state();
-    // Spec 21-QFN-v1e: with the head, the scratch's verify rows, gdn_pend (PERF-51), the verify's PLE rows, the head's
+    // with the head, the scratch's verify rows, gdn_pend, the verify's PLE rows, the head's
     // buffers (the last device: its KV and keys go to `kv`), a link of kVerifyRows rows, and the prefill's R rows.
-    // Plan 21-QFN-v3e: with the drafter the verify rows stay (the 4-row lists are the same); the head is not loaded,
+    // with the drafter the verify rows stay (the 4-row lists are the same); the head is not loaded,
     // and the drafter's weights and buffers (the ring, the taps' rows, the draft scratch) go into `drafter` on the
     // last device - under pp device 1, beside the output head.
     const uint32_t rows = (mtp || dflash) ? kVerifyRows : kM;
-    dp.scratch = scratch_sizes(d, max_len, kDefaultQ4Attn, rows).total() + (debug_tap ? tap_bytes(d) : 0);
+    dp.scratch = scratch_sizes(d, max_len, rows).total() + (debug_tap ? tap_bytes(d) : 0);
     if (mtp || dflash) {
       add_groups(dp, verify_sizes(d, p, dev));
       if (mtp && dev + 1 == p.devices) add_groups(dp, mtp_sizes(d, max_len));
@@ -518,7 +508,7 @@ std::string describe(const std::vector<DevicePlan>& p, const model::Q4Placement&
   return out;
 }
 
-// --- spec 22a: the routed-expert budget ---------------------------------------------------------------------------
+// --- the routed-expert budget ---------------------------------------------------------------------------
 double ExpertBudget::f() const {
   if (routed_total == 0) return 0.0;
   size_t sum = 0;
@@ -584,7 +574,7 @@ std::string budget_json(const ExpertBudget& b) {
                   ",\"int8_head\":" + (b.int8_head ? "true" : "false") + ",\"dense\":\"" +
                   model::q4_form_name(b.forms.dense) + "\",\"shared\":\"" + model::q4_form_name(b.forms.shared) +
                   "\",\"mtp_experts\":\"" + model::q4_form_name(b.forms.mtp_experts) +
-                  "\",\"expert_group\":" + std::to_string(b.forms.expert_group) + ",\"layers\":" +
+                  "\",\"layers\":" +
                   std::to_string(b.layers) + ",\"experts\":" + std::to_string(b.experts) + ",\"top_k\":" +
                   std::to_string(b.top_k) + ",\"expert_bytes\":" + std::to_string(b.expert_bytes) +
                   ",\"read_routed\":" + std::to_string(b.read_routed) + ",\"read_non_routed\":" +
@@ -596,7 +586,7 @@ std::string budget_json(const ExpertBudget& b) {
   return s;
 }
 
-// --- plan 21-QFN-v2a Task 8: the expert tier ---------------------------------------------------------------------------
+// --- the expert tier ---------------------------------------------------------------------------
 uint32_t ExpertTier::n_vram(uint32_t l) const {
   uint32_t n = 0;
   for (uint32_t e = 0; e < experts; ++e) n += resident(l, e);
@@ -722,9 +712,9 @@ void apply_tier(std::vector<DevicePlan>& p, const model::Qwen4ExpDesc& d, const 
   }
 }
 
-// --- plan 21-QFN-v2b: tensor parallel ---------------------------------------------------------------------------------
+// --- tensor parallel ---------------------------------------------------------------------------------
 TpCardSizes tp_card_sizes(const model::Qwen4ExpDesc& one, bool mtp, bool draft_ctl) {
-  // the card's two layouts: out_proj / o_proj's chunks are its gemv's work-groups (PERF-44), the MoE's its down's
+  // the card's two layouts: out_proj / o_proj's chunks are its gemv's work-groups, the MoE's its down's
   const tp::Layout lo{one.hidden, kTpOutSlices, kernels::qwen4exp::kTpOutFoldG};
   const tp::Layout lm{one.hidden, one.top_k + 1, kernels::qwen4exp::kTpMoeFoldG};
   TpCardSizes s;
@@ -743,7 +733,7 @@ size_t tp_crossing_bytes(const model::Qwen4ExpDesc& one, bool mtp, bool draft_ct
 }
 
 TpPfDevSizes tp_pf_dev_sizes(const model::Qwen4ExpDesc& one, uint32_t rows, bool head) {
-  // Task 4 Step 2: two chunks in flight - each its fold slots, the second its residual rows, inject weights and
+  // two chunks in flight - each its fold slots, the second its residual rows, inject weights and
   // selection rows of one QSA layer (the indexer split by rows)
   static_assert(kTpPfChunks == 2, "one second chunk's rows");
   TpPfDevSizes s;
@@ -752,7 +742,7 @@ TpPfDevSizes tp_pf_dev_sizes(const model::Qwen4ExpDesc& one, uint32_t rows, bool
   s.H1 = size_t(rows) * one.hc_n() * 2;
   s.inj1 = size_t(rows) * one.hc * 4;
   s.lists1 = size_t(rows) * kListRow * 4;
-  if (head) {   // Task 5: the head's pass on its card
+  if (head) {   // the head's pass on its card
     s.mtp_R = mtp_prefill_R_bytes(one, rows);
     s.mtp_part = size_t(rows) * pf_ld(one.qkvg_n()) * 4;
     s.mtp_q16 = size_t(rows) * one.q_n() * 2;
@@ -783,13 +773,13 @@ std::vector<DevicePlan> tp_plan(const model::Qwen4ExpDesc& one, const model::Q4P
       // whole.
       const bool head = p.holds_mtp(r);
       dp.mtp = head;
-      dp.scratch = scratch_sizes(head ? one : c, max_len, kDefaultQ4Attn, kVerifyRows).total() +
+      dp.scratch = scratch_sizes(head ? one : c, max_len, kVerifyRows).total() +
                    (debug_tap ? tap_bytes(c) : 0);
       add_groups(dp, verify_sizes(c, pc, 0));
       if (head) {
         dp.weights += loader::q4_mtp_bytes(one);
         add_groups(dp, mtp_sizes(one, max_len));
-        // the head pass's R rows, and (Task 5) its own rows at one card's widths: k||v columns / fh, q16
+        // the head pass's R rows, and its own rows at one card's widths: k||v columns / fh, q16
         if (prefill) {
           const TpPfDevSizes t = tp_pf_dev_sizes(one, pf_rows, true);
           dp.prefill_scratch += t.mtp_R + t.mtp_part + t.mtp_q16;
@@ -797,7 +787,7 @@ std::vector<DevicePlan> tp_plan(const model::Qwen4ExpDesc& one, const model::Q4P
       }
     }
     dp.model = dp.weights + dp.rope;
-    dp.link = tp_crossing_bytes(one, mtp, mtp && r == 0);   // spec 39: the verify rows' slots, card 0's draft Control
+    dp.link = tp_crossing_bytes(one, mtp, mtp && r == 0);   // the verify rows' slots, card 0's draft Control
     dp.decode_state = dp.state + dp.scratch + dp.link;
     out.push_back(dp);
   }
@@ -857,7 +847,7 @@ ExpertTier tp_fill_tier(const model::Qwen4ExpDesc& one, const ExpertBudget& b, u
 }
 
 size_t tp_device_launches(const model::Qwen4ExpDesc& one) {
-  return device_launches(one, model::Q4Placement::one(one), 0, Q4Attn::Flash) + size_t(2) * one.layers;
+  return device_launches(one, model::Q4Placement::one(one), 0) + size_t(2) * one.layers;
 }
 
 size_t tp_verify_launches(const model::Qwen4ExpDesc& one, uint32_t M, bool head) {
@@ -871,7 +861,7 @@ double tp_card_f(const ExpertBudget& b, uint32_t rank) {
   return double(n) / b.experts;
 }
 
-// --- PERF-36: the prompt pass's chunk rows ------------------------------------------------------------------------------
+// --- the prompt pass's chunk rows ------------------------------------------------------------------------------
 size_t pf_lend_bytes(const model::Qwen4ExpDesc& c, uint32_t max_len, uint32_t rows, const model::Qwen4ExpDesc* tp_one) {
   const PrefillSizes s = prefill_sizes(c, max_len, rows);   // lend_regions' list (qwen4exp_prefill.cc)
   size_t b = s.xg + s.w + s.h + s.partials + s.slab + s.gdn + s.o + s.q16 + s.attn_out + s.idx_f32 + s.xn + s.x +
@@ -916,17 +906,7 @@ PfChunkChoice pf_chunk_choice(const model::Qwen4ExpDesc& d, const ExpertBudget& 
   return ch;
 }
 
-// --- spec 21-QFN-v1e: the MTP head, the verify and draft lists ---------------------------------------------------------
-MtpNorm mtp_norm() {
-  const char* e = std::getenv("B70_Q4_MTP_NORM");
-  if (e == nullptr || *e == '\0') return MtpNorm::Single;
-  if (std::strcmp(e, "single") == 0) return MtpNorm::Single;
-  if (std::strcmp(e, "per_stream") == 0) return MtpNorm::PerStream;
-  throw std::runtime_error(std::string("B70_Q4_MTP_NORM=") + e + ": expected single or per_stream (unset: single - "
-                           "vLLM's one RMS over the 4 x 2560 values)");
-}
-const char* mtp_norm_name(MtpNorm n) { return n == MtpNorm::PerStream ? "per_stream" : "single"; }
-
+// --- the MTP head, the verify and draft lists ---------------------------------------------------------
 MtpSizes mtp_sizes(const model::Qwen4ExpDesc& d, uint32_t max_len) {
   const size_t R = kVerifyRows;
   MtpSizes s;
@@ -976,29 +956,28 @@ size_t link_bytes_rows(const model::Qwen4ExpDesc& d, uint32_t dev, uint32_t rows
 
 size_t mtp_device_state(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, uint32_t max_len) {
   size_t b = gs::bytes(verify_sizes(d, p, dev));
-  b += scratch_sizes(d, max_len, kDefaultQ4Attn, kVerifyRows).total() - scratch_sizes(d, max_len, kDefaultQ4Attn).total();
+  b += scratch_sizes(d, max_len, kVerifyRows).total() - scratch_sizes(d, max_len).total();
   if (p.devices == 2) b += link_bytes_rows(d, dev, kVerifyRows) - link_bytes(d, dev);
   if (dev + 1 == p.devices) b += mtp_sizes(d, max_len).total();
   return b;
 }
 
-size_t verify_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, uint32_t M,
-                              Q4Attn a) {
+size_t verify_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, uint32_t M) {
   if (M == 0 || M > kVerifyRows) throw std::invalid_argument("qwen4exp::verify_device_launches: M = " + std::to_string(M));
-  size_t n = device_launches(d, p, dev, a, false);
+  size_t n = device_launches(d, p, dev, false);
   if (M > 1 && d.ple_layer >= p.first(dev) && d.ple_layer < p.end(dev)) n += 2;   // q4_pf_ple's three for the block
   if (dev + 1 == p.devices) n += 10 + M;                                           // the head's KV pass
   return n;
 }
-size_t verify_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t M, Q4Attn a) {
+size_t verify_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t M) {
   size_t n = 0;
-  for (uint32_t dev = 0; dev < p.devices; ++dev) n += verify_device_launches(d, p, dev, M, a);
+  for (uint32_t dev = 0; dev < p.devices; ++dev) n += verify_device_launches(d, p, dev, M);
   return n;
 }
-size_t draft_launches(Q4Attn a, bool select) { return (a == Q4Attn::Eager ? 28 : 29) + (select ? 2 : 0); }
+size_t draft_launches(bool select) { return 29 + (select ? 2 : 0); }
 size_t mtp_prefill_launches(uint32_t pos, uint32_t C) { return 1 + (mtp_prefill_rows(pos, C) > 0 ? 25 : 0); }
 
-// --- spec 21-QFN-v1e: prefix-cache snapshots ---------------------------------------------------------------------------
+// --- prefix-cache snapshots ---------------------------------------------------------------------------
 const char* snap_tensor_name(SnapTensor t) {
   switch (t) {
     case SnapTensor::Kv: return "kv";

@@ -14,7 +14,7 @@ namespace runtime {
 std::string format_memory(const char* label, const MemoryComponents& c, size_t device_bytes) {
   const double gb = 1e9;
   std::string dr;
-  if (c.drafter) dr = std::format(" drafter {:.3f} GB,", c.drafter / gb);   // spec 19b
+  if (c.drafter) dr = std::format(" drafter {:.3f} GB,", c.drafter / gb);
   std::string buf;
   buf = std::format(
     "{}: model {:.3f} GB, kv {:.3f} GB, decode state {:.3f} GB, prefill scratch {:.3f} GB,"
@@ -27,7 +27,7 @@ std::string format_memory(const char* label, const MemoryComponents& c, size_t d
 MemoryPlan plan(const model::ModelDesc& desc, uint32_t max_len, bool mtp, size_t model_bytes,
                 const PrefillPath& path, KvCache kv, const DrafterPlan& drafter) {
   MemoryPlan p;
-  p.drafter = drafter.bytes(max_len);   // spec 19b: 0 without a drafter
+  p.drafter = drafter.bytes(max_len);   // 0 without a drafter
   p.max_len = max_len;
   p.mtp = mtp;
   p.kv_cache = kv;
@@ -37,10 +37,10 @@ MemoryPlan plan(const model::ModelDesc& desc, uint32_t max_len, bool mtp, size_t
 
   const PersistentSizes ps = PersistentDims::sizes(max_len, desc, kv);
   p.kv = ps.kv_k + ps.kv_v;
-  // Spec 32e: the decode scratch at the deep verify lists' 64 rows only where they can be built.
+  // the decode scratch at the deep verify lists' 64 rows only where they can be built.
   p.decode_state = ps.total() - p.kv +
                    DecodeScratchDims::sizes(max_len, desc, DecodeScratchDims::rows(desc, mtp, kv, 1)).total();
-  // Spec 15c: the MoE split (both already counted above - model_bytes is the loaded total,
+  // the MoE split (both already counted above - model_bytes is the loaded total,
   // DecodeScratchSizes::moe is in decode_state).
   p.moe_weights = loader::moe_bytes(desc);
   p.moe_scratch = moe_scratch_layout(desc).total;
@@ -53,26 +53,26 @@ MemoryPlan plan(const model::ModelDesc& desc, uint32_t max_len, bool mtp, size_t
 
   if (path.prefill) {
     const PrefillScratchSizes s = PrefillScratchDims::sizes(max_len, desc, path.chunk_cap);
-    // linear_l0 walks the slab for every int4 linear; on l0-int8 a MoE model's mixer linears (open-work 16,
-    // l0_int8_bf16_linear), a dense model's short chunks (PERF-88) and the MTP head's bf16 linears do (step_mtp_kv).
+    // linear_l0 walks the slab for every int4 linear; on l0-int8 a MoE model's mixer linears (
+    // l0_int8_bf16_linear), a dense model's short chunks and the MTP head's bf16 linears do (step_mtp_kv).
     p.prefill_lazy += s.slab;
-    // Phase 3 Task 2: a MoE model's router / a||b B slabs, made by Engine::prepare_prefill (both backends).
+    // a MoE model's router / a||b B slabs, made by Engine::prepare_prefill (both backends).
     p.prefill_lazy += route_slab_bytes(desc, 0, desc.layers);
-    if (path.dense_bf16) p.prefill_lazy += dense_slab_bytes(desc);   // open-work 38, 0 when dense
+    if (path.dense_bf16) p.prefill_lazy += dense_slab_bytes(desc);   // 0 when dense
     if (kv == KvCache::Int8) p.prefill_lazy += s.kv8_raw;
     p.prefill_scratch = s.eager() + p.prefill_lazy;
     // Engine::prepare_prefill: Int8State for the MLP intermediate (down's K), then every
     // h8 linear's rotated column scales, all before the first chunk.
     if (path.backend == PrefillBackend::L0Int8)
       p.int8 = int8_scratch_sizes(prefill_int8_max_k(desc), path.chunk_cap).total() + int8_scale_bytes(desc);
-    p.moe_prefill = s.moe;   // spec 15d: inside s.eager(), 0 when dense
+    p.moe_prefill = s.moe;   // inside s.eager(), 0 when dense
   }
-  // Spec 32: the deferred GDN rows (with either proposer: a drafter's too - spec 39 found them unplanned there) and
+  // the deferred GDN rows (with either proposer: a drafter's too) and
   // the deep lists' chain scratch - Engine's own (EngineSizes), as the engine allocates them.
   const EngineSizes es = EngineDims::sizes(desc, kv, 1, mtp, drafter.on());
   p.deep = es.gdn_pend + es.gdn_x + es.conv_x;
-  p.decode_state += p.deep + es.head_gate;   // PERF-123: and the verify lists' head choice word
-  // Spec 19c: the engine's side of a drafter - 7 more GDN slots, and the prefill's tap staging.
+  p.decode_state += p.deep + es.head_gate;   // and the verify lists' head choice word
+  // the engine's side of a drafter - 7 more GDN slots, and the prefill's tap staging.
   if (drafter.on()) {
     p.drafter_slots = es.df_slots;
     p.decode_state += p.drafter_slots;
@@ -145,15 +145,15 @@ MemoryPlan plan_sequences(const model::ModelDesc& desc, uint32_t positions, uint
                           const PrefillPath& path, KvCache kv, const DrafterPlan& drafter) {
   const uint32_t seqs = static_cast<uint32_t>(session_lens.size());
   MemoryPlan p = plan(desc, positions, mtp, model_bytes, path, kv, drafter);
-  // Spec 31: the pool's drafter reaches one request's cap; the RoPE table stays at the pool's positions (the engine's
+  // the pool's drafter reaches one request's cap; the RoPE table stays at the pool's positions (the engine's
   // max_len, the loader's table - one number, runtime::Engine).
   if (reach != positions) p.drafter = drafter.bytes(reach);
-  // Spec 32e: several slots build no deep verify list - their decode scratch keeps kWideM rows, not plan()'s; plan 40a
-  // Task 3: kWideRowsM beside a proposer on Qwen3.8 (the 32-row lists across sequences).
+  // several slots build no deep verify list - their decode scratch keeps kWideM rows, not plan()'s
+  // kWideRowsM beside a proposer on Qwen3.8 (the 32-row lists across sequences).
   p.decode_state -=
       DecodeScratchDims::sizes(positions, desc, DecodeScratchDims::rows(desc, mtp, kv, 1)).total() -
       DecodeScratchDims::sizes(positions, desc, DecodeScratchDims::rows(desc, mtp || drafter.on(), kv, seqs)).total();
-  // 3j: int8 prefill's widening scratch holds one sequence's rows (one prefills at a time, slot-relative), so the
+  // Int8 prefill's widening scratch holds one sequence's rows (one prefills at a time, slot-relative), so the
   // engine sizes it at the longest slot (PrefillScratch::kv8_len), not at the sum plan() counted.
   if (path.prefill && kv == KvCache::Int8) {
     const size_t extra = PrefillScratchDims::sizes(p.max_len, desc, path.chunk_cap).kv8_raw -
@@ -162,20 +162,20 @@ MemoryPlan plan_sequences(const model::ModelDesc& desc, uint32_t positions, uint
     p.prefill_scratch -= extra;
   }
   p.slot_state = SlotDims::sizes(desc, seqs, mtp, table_pages).total();
-  if (seqs > 1 && p.drafter_slots != 0) {   // plan 40a Task 2: several sequences beside a drafter hold no verify slots
+  if (seqs > 1 && p.drafter_slots != 0) {   // several sequences beside a drafter hold no verify slots
     p.decode_state -= p.drafter_slots;
     p.drafter_slots = 0;
   }
-  for (uint32_t q = 1; q < seqs; ++q) p.slot_state += drafter.session(session_lens[q]);   // plan 19v3b: their sessions
-  if (seqs > 1) p.slot_state += drafter.rows;   // spec 39: and the row tables and row taps (unplanned before)
-  if (seqs > 1) {   // spec 32: several slots build no deep list; plan 31 Task 13 / 40a: each its deferred GDN rows
+  for (uint32_t q = 1; q < seqs; ++q) p.slot_state += drafter.session(session_lens[q]);   // their sessions
+  if (seqs > 1) p.slot_state += drafter.rows;   // and the row tables and row taps (unplanned before)
+  if (seqs > 1) {   // several slots build no deep list; each its deferred GDN rows
     const EngineSizes es = EngineDims::sizes(desc, kv, seqs, mtp, drafter.on());
     p.decode_state -= p.deep;
     p.deep = es.gdn_pend + es.gdn_x + es.conv_x;
     p.decode_state += p.deep;
   }
   if (mtp) {   // the further slots' GDN states and hh rows: MtpBuffers at `seqs`
-    // Spec 32: may be negative - one sequence's hh rows (the deep lists' 65) outweigh the slots'.
+    // may be negative - one sequence's hh rows (the deep lists' 65) outweigh the slots'.
     const int64_t more = int64_t(MtpDims::sizes(p.max_len, desc, kv, MtpDims::kSlots, seqs).total()) -
                          int64_t(MtpDims::sizes(p.max_len, desc, kv).total());
     p.slot_state = size_t(int64_t(p.slot_state) + more);
@@ -253,7 +253,7 @@ std::string describe(const MemoryPlan& p, size_t device_bytes, size_t reserve_by
     buf = std::format(", lazy {:.3f} GB in prefill scratch", p.prefill_lazy / gb);
     s += buf;
   }
-  if (p.drafter_slots != 0) {   // spec 19c
+  if (p.drafter_slots != 0) {
     buf = std::format(", drafter's verify slots {:.3f} GB in decode state", p.drafter_slots / gb);
     s += buf;
   }
@@ -261,13 +261,13 @@ std::string describe(const MemoryPlan& p, size_t device_bytes, size_t reserve_by
     buf = std::format(", drafter's prefill taps {:.3f} GB in prefill scratch", p.drafter_taps / gb);
     s += buf;
   }
-  if (p.pool_pages != 0) {   // spec 31
+  if (p.pool_pages != 0) {
     buf = std::format(", {:d} requests sharing a KV pool of {:d} pages of {:d}, one up to {:d}, their state {:.3f} GB in"
                       " decode state", p.slot_lens.size(), p.pool_pages, kKvPage, p.slot_lens[0], p.slot_state / gb);
     s += buf;
   }
-  if (p.kv_cache == KvCache::Int8) s += ", int8 KV cache";   // spec 12b; bf16 says nothing
-  if (p.chunk_cap != PrefillScratchDims::kCDefault)   // plan 5d; 2048 says nothing
+  if (p.kv_cache == KvCache::Int8) s += ", int8 KV cache";   // bf16 says nothing
+  if (p.chunk_cap != PrefillScratchDims::kCDefault)   // 2048 says nothing
     s += ", prefill chunk cap " + std::to_string(p.chunk_cap);
   return s + ")";
 }

@@ -1,4 +1,4 @@
-// Spec 8 M2 and plan 8b's Review Focus 1, 3, 4, 5: the verify list at M = k + 1 with
+// 3, 4, 5: the verify list at M = k + 1 with
 // per-row GDN slots, and commit.
 //
 // S0 = a prompt prefilled to pos n with its pending id; the reference is T plain M = 1
@@ -9,19 +9,19 @@
 //        row r's logits vs the reference step r (cosine >= 0.99999), row r's GDN slot vs
 //        the reference state after step r (cosine >= 0.99999, max abs recorded), and
 //        row r's argmax == g[r+1].
-//   M2b  (Review Focus 1) for k = 1..3 and every j in 0..k: restore S0, drafts g[1..j]
+//   M2b for k = 1..3 and every j in 0..k: restore S0, drafts g[1..j]
 //        then a WRONG id at j+1 (and junk after), verify(k), commit(j, argmax row j),
 //        then 64 plain greedy ids == the run that never saw the rejected drafts: the same
-//        verify(k) with the TRUE drafts g[1..k], commit(j), 64 plain ids - bitwise (spec 28
-//        N3 + N4: rows 0..j do not depend on rows past j). Since spec 28b the verify rows run
+//        verify(k) with the TRUE drafts g[1..k], commit(j), 64 plain ids - bitwise (rows 0..j
+//        do not depend on rows past j). Now the verify rows run
 //        gemm_sm and are no longer bitwise M = 1, so the 64 ids against the plain run's
-//        g[j+1 .. j+64] are graded by spec 28 N6: identical, or
+//        g[j+1 .. j+64] are graded: identical, or
 //        from the first difference the f32 judge rejects no more of the ids than of the plain run's
-//        (tests/server/spec_judge.h), the golden tie rule without a judge - before 28b the two
+//        (tests/server/spec_judge.h), the golden tie rule without a judge - before gemm_sm the two
 //        references were the same run. M2a's logits rows likewise: cosine >= 0.99999 against the
 //        plain row, or no further from the f32 judge's row than the plain row (x kCosSlack). Run at n % 16 == 14, so pos % 16 wraps inside the
 //        verify rows (the conv ring), and at n % 16 == 5.
-//   RF4  spec 7b's C1 case A with MTP on (state and KV carry the head), plus the same
+//   RF4  C1 case A with MTP on (state and KV carry the head), plus the same
 //        restore driving speculative iterations: bitwise equal to the straight run.
 //   RF5  (M5) a fixed pattern of k and forced j over 12 iterations, twice from S0 and
 //        once from reset + prefill: every verify/draft logit row and the final state
@@ -30,7 +30,7 @@
 //        to pos 16384 without a throw and produce the plain run's ids; then verify and
 //        draft refuse.
 //
-//   W32 / W64 (spec 32, `... 16384 rule deep`): the deep lists against the 16-row list from the same state - (a) every
+//   W32 / W64 (`... 16384 rule deep`): the deep lists against the 16-row list from the same state - (a) every
 //        row bitwise the 16-row list's row (rows past 15: after 16-row verifies committing 15 of the same inputs);
 //        (b) for j in 0, 7, 15, 16, 31, 32, 47, 62 a wrong draft at j + 1 and junk after leave rows 0..j bitwise and the
 //        next 64 plain ids bitwise the clean run's; (c) greedy lookup iterations with commits in between emit the
@@ -38,7 +38,7 @@
 //        (d) after a deep verify committing 5 W / 8 rows, a snapshot's state, conv-ring window and hidden row bitwise
 //        the 16-row lists' at the same position (a verify row is not bitwise a plain step's) and, after its load and
 //        after a 64-id prefill, the next 64 plain ids bitwise that session's.
-//   W16  (open-work 28, `mtp_verify_test <snapshot> 16384 rule wide`: the int8 head, whose engine builds the 16-row
+//   W16  (`mtp_verify_test <snapshot> 16384 rule wide`: the int8 head, whose engine builds the 16-row
 //        list) at the M2 positions: (a) for j in 0, 1, 4, 7, 11, 14 the 16-row verify with drafts g[1..j] true, a WRONG
 //        id at j + 1 and junk after - its rows 0..j bitwise the all-true verify's (no later row leaks into an
 //        earlier one) - then commit(j) and 64 plain ids bitwise the all-true run's; (b) every row of the all-true
@@ -47,13 +47,13 @@
 //
 // usage: mtp_verify_test <snapshot> [max_len = 16384] [vattn = rule] [wide | deep]   (cwd = the source tree)
 //
-// Spec 28c: `vattn` v2 | dpas | rule (test-only) - the verify lists' attention forced (Engine::recapture_verify) or
+// `vattn` v2 | dpas | rule (test-only) - the verify lists' attention forced (Engine::recapture_verify) or
 // the capture's measured rule. Where DPAS is bound the verify rows are no longer bitwise their M = 1 steps: M2a's
 // cosine bars hold, its "(bitwise)" marks go.
 //
-// Spec 8 §12 (MTP at every context length; validation queue row 6): with max_len above 16384
+// MTP at every context length; with max_len above 16384
 // (mtp_verify_{32k,128k}_test) the same cases run at that length, plus M2 deep in the
-// cache (n = max_len - 1026, n % 16 = 14) and RF4 at max_len / 2 + 4395 (spec 7 C1 with
+// cache (n = max_len - 1026, n % 16 = 14) and RF4 at max_len / 2 + 4395 (C1 with
 // MTP at ~64k on the 131072 run); RF3 sits at max_len - 4. The prompt is long32k.ids
 // repeated as far as the run needs. At 16384 every case and line is as before.
 #include <algorithm>
@@ -216,7 +216,7 @@ bool m2(Ctx& c, const Snap& s0, const Ref& ref, const std::vector<uint32_t>& pro
                   "abs %.3e%s  id %s%s\n",
                   k, r, cl, lma, lma / std::ldexp(1.0, le - 8), lbits ? " (bitwise)" : "", cs, ma,
                   sbits ? " (bitwise)" : "", id_ok ? "ok" : "DIFFERS", spec_judge::row_line(rv).c_str());
-      // spec 28 N4: the logits row by the f32 judge where one exists
+      // the logits row by the f32 judge where one exists
       ratios.push_back(cl >= 0.99999 || !rv.judged ? 0.0 : rv.ratio);
       ok &= cs >= 0.99999 && id_ok;
     }
@@ -250,7 +250,7 @@ bool m2(Ctx& c, const Snap& s0, const Ref& ref, const std::vector<uint32_t>& pro
       const std::vector<uint32_t> ids = c.e.generate(64);
       size_t diff = 0;
       for (size_t i = 0; i < ids.size(); ++i) diff += ids[i] != clean[i];
-      // against the plain M = 1 run (spec 28 N6): identical, else the f32 judge, else the golden tie rule
+      // against the plain M = 1 run: identical, else the f32 judge, else the golden tie rule
       const std::vector<uint32_t> pg(ref.g.begin() + j + 1, ref.g.begin() + j + 1 + ids.size());
       const std::vector<greedy_tie::RefStep> ps(ref.steps.begin() + j, ref.steps.begin() + j + ids.size());
       std::vector<uint32_t> ctx = prompt;
@@ -315,7 +315,7 @@ bool w16(Ctx& c, const Snap& s0, const std::vector<uint32_t>& prompt, const std:
   return ok;
 }
 
-// PERF-56 probe for (d): every buffer a plain step may read that a restore does not write, by name - the decode
+// Probe for (d): every buffer a plain step may read that a restore does not write, by name - the decode
 // scratch, the head's buffers and the whole KV (main and head, rows past pos too) - as hashes.
 using BufHashes = std::vector<std::pair<std::string, uint64_t>>;
 BufHashes buf_hashes(Ctx& c) {
@@ -461,9 +461,9 @@ bool w_deep(Ctx& c, const Snap& s0, uint32_t W) {
     // What a snapshot carries that the session reads again: the GDN state, the conv ring's window (the 3 positions
     // before pos; a deep commit copies only those of its rows 16.. into the ring, so older slots may hold other
     // rows than plain steps leave - never read) and the head's hidden row.
-    const model::ModelDesc& md = *c.e.model().desc;   // PERF-56: Ornith's widths too
+    const model::ModelDesc& md = *c.e.model().desc;   // Ornith's widths too
     const size_t ring_row = size_t(md.gdn_conv_dim()) * 2, layers = md.gdn_layers;
-    // PERF-56: the KV rows [0, pos) too, and each half's ids on its own line's verdict
+    // the KV rows [0, pos) too, and each half's ids on its own line's verdict
     struct Probe {
       BufHashes bufs;                           // after the restore, before the 64 ids
       std::vector<uint32_t> zs, zk;             // the 64 ids again: scratch zeroed / KV past pos zeroed, after a restore
@@ -510,7 +510,7 @@ bool w_deep(Ctx& c, const Snap& s0, uint32_t W) {
                 W, j, st_ok ? "bitwise" : "DIFFERS from", kv_ok ? "bitwise" : "DIFFER", load_ok ? "bitwise" : "DIFFER",
                 pf_ok ? "bitwise" : "DIFFER");
     ok &= st_ok && kv_ok && load_ok && pf_ok;
-    if (!load_ok || !pf_ok) {   // PERF-56 probe: what the two sessions still differ in, and which zeroing aligns them
+    if (!load_ok || !pf_ok) {   // probe: what the two sessions still differ in, and which zeroing aligns them
       std::string differ;
       for (size_t i = 0; i < d_pr.bufs.size(); ++i)
         if (d_pr.bufs[i].second != p_pr.bufs[i].second) differ += " " + d_pr.bufs[i].first;
@@ -542,7 +542,7 @@ std::vector<uint32_t> iterate(Ctx& c, uint32_t k) {
   c.e.commit(j, c.e.verify_ids()[j]);
   return out;
 }
-// Spec 28c diagnostic: `trace <prompt ids> <n> <k>` - the prompt prefilled, n plain steps recorded (logits per step),
+// Diagnostic: `trace <prompt ids> <n> <k>` - the prompt prefilled, n plain steps recorded (logits per step),
 // then greedy speculative iterations at depth k from the same state: every verify row's logits against the plain
 // step of the same position; prints each row below cosine 0.9999 (the first 20) and the worst.
 int trace(Ctx& c, const std::vector<uint32_t>& prompt, uint32_t n, uint32_t k) {
@@ -607,21 +607,21 @@ int main(int argc, char** argv) {
   if (deep) std::printf("max_len %u: M2 also at n = %u, RF4 also at %u\n", kMaxLen, kMaxLen - 1026,
                         kMaxLen / 2 + 4395);
   l0::Context ctx(0);
-  // open-work 28: W16 alone, the int8 head; spec 32: W32 / W64 alone (deep), the same
+  // W16 alone, the int8 head; W32 / W64 alone (deep), the same
   const bool wide_mode = argc > 4 && (std::string(argv[4]) == "wide" || std::string(argv[4]) == "deep");
   runtime::Engine e(ctx,
                     loader::load(ctx, snap, kMaxLen, /*mtp=*/true,
                                  wide_mode ? loader::LmHeadForm::Int8 : loader::LmHeadForm::Checkpoint),
                     kMaxLen);
-  if (argc > 3) {   // spec 28c
+  if (argc > 3) {
     const std::string v = argv[3];
     CHECK(v == "v2" || v == "dpas" || v == "rule");
     if (v != "rule")
       e.recapture_verify(runtime::attn_forced(v == "v2" ? runtime::VerifyAttnForce::V2 : runtime::VerifyAttnForce::Dpas));
-    std::printf("verify attention: %s (spec 28c)\n", v.c_str());
+    std::printf("verify attention: %s\n", v.c_str());
   }
   const model::ModelDesc& md = *e.model().desc;
-  if (argc > 7 && std::string(argv[4]) == "trace") {   // spec 28c diagnostic
+  if (argc > 7 && std::string(argv[4]) == "trace") {   // diagnostic
     kGdnBytes = size_t(md.gdn_layers) * md.gdn_v_heads * 128 * 128 * 4;
     Ctx c{ctx, e, e.buffers().control.as<runtime::Control>(), l0::CmdList::immediate(ctx)};
     return trace(c, golden::read_ids(argv[5]), uint32_t(std::stoul(argv[6])), uint32_t(std::stoul(argv[7])));
@@ -631,12 +631,12 @@ int main(int argc, char** argv) {
   Ctx c{ctx, e, e.buffers().control.as<runtime::Control>(), l0::CmdList::immediate(ctx)};
   bool ok = true;
 
-  // Sizes with the head (Review Focus 4): +hh0 in the state, a 17th KV layer.
+  // Sizes with the head: +hh0 in the state, a 17th KV layer.
   // Qwen3.8: 166723584 + 10240 and 134217728 / 16 x 17 (the gdn_state + conv ring of
-  // 48 GDN layers; 2048 positions of 16 FA layers' K and V). PERF-56: at the loaded model's widths (Ornith's wide and
+  // 48 GDN layers; 2048 positions of 16 FA layers' K and V). At the loaded model's widths (Ornith's wide and
   // deep lists run here too).
   CHECK_EQ(e.state_bytes(), kGdnBytes + gdn_layers * 32 * md.gdn_conv_dim() * 2 + md.hidden * 2);   // the ring 32 deep
-  // Spec 12b: kv heads x 256 x 2 B per layer and position at bf16, kv heads x (256 + 2) B at int8.
+  // kv heads x 256 x 2 B per layer and position at bf16, kv heads x (256 + 2) B at int8.
   CHECK_EQ(e.kv_bytes(2048), size_t(2048) * 2 * (fa_layers + 1) * md.fa_kv_heads *
                                  (e.kv_cache() == runtime::KvCache::Int8 ? (256 + 2) : 256 * 2));
 
@@ -680,7 +680,7 @@ int main(int argc, char** argv) {
   }
   std::printf("M2: %s\n", ok ? "PASS" : "FAIL");
 
-  // --- Review Focus 4: spec 7b C1 case A with MTP on --------------------------------
+  // --- C1 case A with MTP on --------------------------------
   std::vector<uint32_t> rf4_at = {4395u};
   if (deep) rf4_at.push_back(kMaxLen / 2 + 4395);
   for (const uint32_t p : rf4_at) {
@@ -722,7 +722,7 @@ int main(int argc, char** argv) {
     ok &= kv_same && x == y && xs == ys;
   }
 
-  // --- Review Focus 5 (M5): replay determinism over a mixed pattern -----------------
+  // --- (M5): replay determinism over a mixed pattern -----------------
   {
     const uint32_t n = 3001;
     const uint32_t ks[12] = {3, 1, 2, 3, 3, 0, 2, 1, 3, 2, 3, 1};
@@ -762,7 +762,7 @@ int main(int argc, char** argv) {
     ok &= a == b && b == d;
   }
 
-  // --- Review Focus 3: the max_len edge ---------------------------------------------
+  // --- the max_len edge ---------------------------------------------
   {
     const uint32_t n = kMaxLen - 4;
     e.reset();

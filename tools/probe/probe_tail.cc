@@ -1,4 +1,4 @@
-// Spec 7 P0: the tail-prefill floor at depth. Load the model at max_len 131072,
+// the tail-prefill floor at depth. Load the model at max_len 131072,
 // prefill N ids (long32k.ids repeated to length), then time prefill of T more ids:
 // the time to the first generated id of a cached turn whose restart point is N.
 //   probe_tail <snapshot> <ids file> [--n 0,30000,60000] [--t 16,256,1024,2048]

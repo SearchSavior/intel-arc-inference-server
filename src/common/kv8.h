@@ -1,5 +1,5 @@
 #pragma once
-// Spec 12 (the `rotkv` ruling, spec 12 §8): the int8 KV cache's arithmetic on
+// the `rotkv` rotation: the int8 KV cache's arithmetic on
 // the host - the ONE home of the scheme's definition outside src/kernels/kv8.cl, which
 // repeats every statement below and must be edited together with this file.
 //
@@ -8,7 +8,7 @@
 //   unrotate(y) = y R^T  : x[i] = FWHT(s ⊙ y)[i] / 16
 //
 // R is the rotation tools/oracle/kv_int8_probe.py measured (`hadamard(256, 0)`: torch's
-// Generator seeded 0, randint(0, 2, (256,)) * 2 - 1), so the engine and the 12a probe
+// Generator seeded 0, randint(0, 2, (256,)) * 2 - 1), so the engine and the rotation probe (tools/oracle/kv_int8_probe.py)
 // rotate identically; kSignWords is that vector, bit j of word j / 32 set when s[j] = -1
 // (tests/common/kv8_test.cc pins the bit string the probe printed).
 //
@@ -125,7 +125,7 @@ inline uint16_t quantise(const float* y, int8_t* q) { return quantise_n<kHeadDim
 
 inline float dequant(int8_t q, uint16_t s16) { return float(q) * f16f(s16); }
 
-// PERF-114 (the int8 prompt pass, kv8.cl KV8_I8S): the prompt pass's rotated bf16 q row (values in fp32) as int8 with an fp32
+// the int8 prompt pass, kv8.cl KV8_I8S: the prompt pass's rotated bf16 q row (values in fp32) as int8 with an fp32
 // scale (no fp16 rounding): s = amax / 127, q8 = s == 0 ? 0 : clamp(rint(y / s), -127, 127). Returns s.
 inline float quantise_q(const float* y, int8_t* q) {
   float amax = 0.0f;
@@ -155,7 +155,7 @@ inline uint16_t encode(const float* x, int8_t* q) {
   return quantise(y, q);
 }
 
-// PERF-102: the scheme at head_dim N = 128 (Inkling's full visits; planned for Kolibri and Ripple), the device's
+// the scheme at head_dim N = 128 (Inkling's full visits; planned for Kolibri and Ripple), the device's
 // KV8 builds of kol_attn.cl / kol_pf_attn.cl / ink_prep.cl. The first N signs; K and V rotated by 1/16 as at 256
 // (y = s FWHT(x) / 16), so q is rotated, and the attention output un-rotated, by 16 / N (1/8): (q R_q) . (k R) =
 // q . k with every factor a power of two. At N = 256 every factor is the 1/16 above.

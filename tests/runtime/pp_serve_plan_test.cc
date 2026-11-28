@@ -1,10 +1,10 @@
-// Spec 16d on the host: the planner's server terms (runtime::PpExtras - the MTP head on device
+// on the host: the planner's server terms (runtime::PpExtras - the MTP head on device
 // 1 with its embedding replica and buffers, device 0's verify slots, the prefix cache's block
-// shadows), the stage verify lists' launch arithmetic, and spec 7's KV snapshot over two
+// shadows), the stage verify lists' launch arithmetic, and KV snapshot over two
 // devices byte for byte the one-card layout (runtime::pp_kv_runs, MTP's head layer included).
-// No device, no checkpoint. The table it prints is spec 16 §10's derived memory rows.
+// No device, no checkpoint. The table it prints is derived memory rows.
 //
-//   1. PpExtras{} is spec 16b / 16c's plan exactly, for every model, split, length, KV form and
+//   1. PpExtras{} is the unextended plan exactly, for every model, split, length, KV form and
 //      prefill path;
 //   2. each term where it belongs: device 1 gains the head's weights + the embedding replica
 //      (model), MtpBuffers (decode state), the head's
@@ -19,7 +19,7 @@
 //      layer, three splits, several ranges; a load of those bytes restores both stages;
 //   6. b70-serve --pp 2's auto choices with the server's terms (derived): Qwen3.8 and
 //      Ornith with and without MTP, both KV forms - and each beats one card's auto length;
-//   7. spec 19d (a DFlash drafter on device 1, --spec dflash --pp 2): device 1 gains the drafter's bytes and the
+//   7. (a DFlash drafter on device 1, --spec dflash --pp 2): device 1 gains the drafter's bytes and the
 //      embedding replica, each device its 8-slot verify slots (pp_gdn_spec_bytes(d, gdn, 8)), device 1 two prefill
 //      tap stagings with a prefill path; refused with the MTP head; the auto choice still beats one card's.
 #include <array>
@@ -114,7 +114,7 @@ void check_extras_off() {
   const runtime::PpPlan b =
       runtime::pp_plan(model::qwen38(), 32, 16384, w, KvCache::Bf16, runtime::pp_no_prefill(), hook_only);
   for (uint32_t i = 0; i < 2; ++i) same(a.dev[i], b.dev[i]);
-  std::printf("extras off: %zu plans identical to spec 16b / 16c's\n", n);
+  std::printf("extras off: %zu plans identical to the ones without them\n", n);
 }
 
 // ---- 2 -------------------------------------------------------------------------------------
@@ -162,10 +162,10 @@ void check_mtp_terms() {
         // The head's prefill rows and its two Control blocks (one per chunk in flight).
         const size_t mtp_pf =
             pf.prefill ? runtime::mtp_prefill_hidden_bytes(*d, runtime::PrefillScratchDims::kCDefault) + runtime::kPpPfDepth * sizeof(runtime::Control) : 0;
-        // Spec 39: MtpBuffers only - a stage makes none of Engine's deferred GDN rows or deep chain scratch, which
+        // MtpBuffers only - a stage makes none of Engine's deferred GDN rows or deep chain scratch, which
         // MtpSizes' former `deep` term put here.
         CHECK_EQ(p1.decode_state, b1.decode_state + runtime::MtpDims::sizes(len, *d, kv).total() + mtp_pf);
-        // The head's slab: every backend's mixer linears hold it already (open-work 16 / 17).
+        // The head's slab: every backend's mixer linears hold it already.
         CHECK_EQ(p1.prefill_scratch, b1.prefill_scratch);
       }
   // The describe line names the head and the replica only when they are there.

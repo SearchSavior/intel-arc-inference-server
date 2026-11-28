@@ -1,7 +1,7 @@
-// 3c: production decode/verify anatomy; no engine or kernel changes.
+// Production decode/verify anatomy; no engine or kernel changes.
 // probe_longctx_decode SNAPSHOT KV [device=0] [round=0] [depths=4096,32768,81920,150000]
 //                       [max_len=150272] [wall_calls=128] [profile_calls=32] [prefix_directory] [Ms=1,4]
-// 3l: Ms lists the rows per call (1 = the plain step, 2..4 = verify steps), each its own arm; arms rotate by round.
+// Ms lists the rows per call (1 = the plain step, 2..4 = verify steps), each its own arm; arms rotate by round.
 // Use a card lock for smoke, or a lock on both cards and an explicit device for timings.
 #include <algorithm>
 #include <chrono>
@@ -165,7 +165,7 @@ int main(int argc, char** argv) try {
   uint32_t id;
   while (input >> id) base.push_back(id);
   if (base.empty()) throw std::runtime_error("missing prompt ids");
-  std::printf("# 3c kv=%s device=%u round=%u max_len=%u lm_head=int8 warmup=128 wall_calls=%u profile_calls=%u\n",
+  std::printf("# longctx kv=%s device=%u round=%u max_len=%u lm_head=int8 warmup=128 wall_calls=%u profile_calls=%u\n",
               argv[2], device, round, capacity, calls, samples);
   std::fflush(stdout);
   l0::Context ctx(device);

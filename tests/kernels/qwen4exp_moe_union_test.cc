@@ -1,5 +1,5 @@
-// Open-work item 48: Qwen3.8-Flash-Next's union-read MoE (src/kernels/qwen4exp/q4_moe_union.cl, the _U binaries) is
-// BITWISE the per-row form (q4_moe.cl at the same M) at the real shapes - one card's I 640 (_SH4 and _SHB, direct and
+// Qwen3.8-Flash-Next's union-read MoE (src/kernels/qwen4exp/q4_moe_union.cl, the _U binaries) is
+// BITWISE the per-row form (q4_moe.cl at the same M) at the real shapes - one card's I 640 (_SH4, direct and
 // the expert tier's table form) and a tensor-parallel card's I 320 halves (_TP_R0 / _R1, direct and table: the fp32
 // slots, the peer's landing and the call counters) - on random int4 expert blocks (layout 1), random rows and routes:
 //   same        every row the same ten experts
@@ -101,7 +101,7 @@ uint32_t u32(float f) {
 // the table row (u64 [1024]: gate||up at 0..511, down at 512..1023; ids divisible by 5 in host memory).
 struct Weights {
   size_t gub, dnb;   // u32 words of one expert's blocks
-  l0::Mem gu_all, dn_all, gu_pool, dn_pool, gu_host, dn_host, table, sh_gu, sh_dn, shb_gu, shb_dn;
+  l0::Mem gu_all, dn_all, gu_pool, dn_pool, gu_host, dn_host, table, sh_gu, sh_dn;
   Weights(Dev& d, uint32_t inter, uint32_t seed)
       : gub(size_t(2 * inter / 16) * (kD / 64) * 136),
         dnb(size_t(kD / 16) * (inter / 64) * 136),
@@ -113,9 +113,7 @@ struct Weights {
         dn_host(d.up(random_blocks(dnb * kHostPool, seed + 3), l0::MemKind::Host)),
         table(d.ctx, l0::MemKind::Device, 2 * kE * 8),
         sh_gu(d.up(random_blocks(gub, seed + 4))),
-        sh_dn(d.up(random_blocks(dnb, seed + 5))),
-        shb_gu(d.up(random_bf16(size_t(kD) * 2 * inter, -0.03f, 0.03f, seed + 6))),
-        shb_dn(d.up(random_bf16(size_t(inter) * kD, -0.05f, 0.05f, seed + 7))) {
+        sh_dn(d.up(random_blocks(dnb, seed + 5))) {
     std::vector<uint64_t> row(2 * kE);
     const auto at = [](const l0::Mem& m, size_t words) { return static_cast<const uint8_t*>(m.ptr()) + words * 4; };
     for (uint32_t e = 0; e < kE; ++e) {
@@ -194,14 +192,14 @@ size_t land_words() {
 }
 
 // gate||up then down of one binary at M rows; tp: the card's fp32 slots, the landing and the counters.
-Out run(Dev& d, const std::string& variant, uint32_t M, bool tp, bool tbl, bool shb, bool count, const Weights& W,
+Out run(Dev& d, const std::string& variant, uint32_t M, bool tp, bool tbl, bool count, const Weights& W,
         const l0::Mem& rb, const l0::Mem& xb, uint32_t inter) {
   l0::Module mod(d.ctx, kernels::path(variant));
   l0::Mem hb = d.zeros(size_t(M) * kS * inter * 2);
   l0::Mem yb = d.zeros(tp ? size_t(kS) * M * kD * 4 : size_t(M) * kD * 2);
   l0::Mem land = d.zeros(land_words() * 4), ctr = d.zeros(size_t(kD / 16) * 8 * 4), cnt = d.zeros(2 * (kE + 1) * 4);
-  const void* sgu = shb ? W.shb_gu.ptr() : W.sh_gu.ptr();
-  const void* sdn = shb ? W.shb_dn.ptr() : W.sh_dn.ptr();
+  const void* sgu = W.sh_gu.ptr();
+  const void* sdn = W.sh_dn.ptr();
   l0::Kernel gu(mod, "q4_moe_gate_up"), dn(mod, "q4_moe_down");
   if (tbl) {
     gu.indirect_host();
@@ -308,28 +306,27 @@ int main(int argc, char** argv) {
     for (const Case& c : cases(M, 2000 + M)) {
       const l0::Mem rb = d.up(c.route);
       std::string bad;
-      for (bool shb : {false, true})
-        for (bool tbl : {false, true}) {
-          const Out a = run(d, qk::moe_variant(M, shb, tbl), M, false, tbl, shb, false, pp, rb, xb, qk::kInter);
-          const Out b = run(d, qk::moe_variant(M, shb, tbl, true), M, false, tbl, shb, false, pp, rb, xb, qk::kInter);
-          if (!same(a, b)) bad += " " + qk::moe_variant(M, shb, tbl, true);
-        }
+      for (bool tbl : {false, true}) {
+        const Out a = run(d, qk::moe_variant(M, false, tbl), M, false, tbl, false, pp, rb, xb, qk::kInter);
+        const Out b = run(d, qk::moe_variant(M, false, tbl, true), M, false, tbl, false, pp, rb, xb, qk::kInter);
+        if (!same(a, b)) bad += " " + qk::moe_variant(M, false, tbl, true);
+      }
       for (unsigned rank : {0u, 1u})
         for (bool tbl : {false, true}) {
-          const Out a = run(d, qk::tp_moe_variant(tbl, rank, M), M, true, tbl, false, false, tpw, rb, xb, qk::kTpInter);
-          const Out b = run(d, qk::tp_moe_variant(tbl, rank, M, true), M, true, tbl, false, false, tpw, rb, xb, qk::kTpInter);
+          const Out a = run(d, qk::tp_moe_variant(tbl, rank, M), M, true, tbl, false, tpw, rb, xb, qk::kTpInter);
+          const Out b = run(d, qk::tp_moe_variant(tbl, rank, M, true), M, true, tbl, false, tpw, rb, xb, qk::kTpInter);
           if (!same(a, b)) bad += " " + qk::tp_moe_variant(tbl, rank, M, true);
         }
       report("M " + std::to_string(M) + " " + c.name + ": h, y / the tp slots, landing and counters bitwise the per-row form",
-             bad.empty(), bad.empty() ? " (4 one-card + 4 tp binaries)" : " - differ:" + bad);
+             bad.empty(), bad.empty() ? " (2 one-card + 4 tp binaries)" : " - differ:" + bad);
       if (M == 4) {
         std::string det;
-        const Out a = run(d, qk::moe_variant(M, false, true), M, false, true, false, false, pp, rb, xb, qk::kInter);
-        const Out b = run(d, qk::moe_variant(M, false, true, true) + "_CNT", M, false, true, false, true, pp, rb, xb,
+        const Out a = run(d, qk::moe_variant(M, false, true), M, false, true, false, pp, rb, xb, qk::kInter);
+        const Out b = run(d, qk::moe_variant(M, false, true, true) + "_CNT", M, false, true, true, pp, rb, xb,
                           qk::kInter);
         report("M 4 " + c.name + ": one card, each chosen expert read once", counts_ok(b.cnt, c.route, M, qk::kInter, qk::kDnKs, det) && same(a, b), det);
-        const Out t0 = run(d, qk::tp_moe_variant(true, 0, M), M, true, true, false, false, tpw, rb, xb, qk::kTpInter);
-        const Out t1 = run(d, qk::tp_moe_variant(true, 0, M, true) + "_CNT", M, true, true, false, true, tpw, rb, xb,
+        const Out t0 = run(d, qk::tp_moe_variant(true, 0, M), M, true, true, false, tpw, rb, xb, qk::kTpInter);
+        const Out t1 = run(d, qk::tp_moe_variant(true, 0, M, true) + "_CNT", M, true, true, true, tpw, rb, xb,
                            qk::kTpInter);
         report("M 4 " + c.name + ": tp card 0, each chosen expert read once", counts_ok(t1.cnt, c.route, M, qk::kTpInter, 1, det) && same(t0, t1), det);
       }

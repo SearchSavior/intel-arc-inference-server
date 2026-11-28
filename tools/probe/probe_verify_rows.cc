@@ -1,4 +1,4 @@
-// probe_verify_rows - spec 28 (dflash_gpu_test t5_test-box rows 137 / 143: the DFlash verify row picks another id
+// probe_verify_rows - (dflash_gpu_test t5_test-box rows 137 / 143: the DFlash verify row picks another id
 // than the plain row of the same context): WHERE does an M = 8 verify row depart from the M = 1 plain row - the
 // history the verify lists wrote (KV rows, GDN states of ~220 earlier positions), or the row's own arithmetic at
 // M = 8 (gemm_sm linears, the verify attention, the multi-row GDN step)?

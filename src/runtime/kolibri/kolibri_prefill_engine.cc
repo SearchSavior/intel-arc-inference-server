@@ -2,7 +2,7 @@
 // b70_kolibri_runtime (kolibri_engine.h says why).
 //
 // **One card:** each chunk is device 0's walk (kolibri_prefill.cc) on its immediate list, then a wait.
-// **Two cards** (spec 16b's pieces, as 20c Task 6 did for decode): device 0's list runs the embedding
+// **Two cards** (pieces, as for decode): device 0's list runs the embedding
 // and layers [0, s), then two device-to-device copies - the chunk's resid rows [C][2560] and their
 // [20][kPfC] norm sums - into the prefill link's landing buffer on device 1 and a barrier signalling the
 // link's cross-device event; device 1's list waits on the event, copies both into its own scratch and
@@ -11,9 +11,8 @@
 // drains on garbage instead of holding the device), throws naming it and marks the engine until reset()
 // (PipelineEngine's rule). The last chunk's head runs on device 1, then the Control mirror (device 1's
 // block into device 0's). The chunks cross SEQUENTIALLY: device 0 idles while device 1 runs a chunk -
-// spec 16c's overlapped chunk pipeline (two landing slots, per-slot events) is plan 20d Task 5's lever.
+// overlapped chunk pipeline (two landing slots, per-slot events) is lever.
 #include <algorithm>
-#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -73,10 +72,9 @@ void require(bool ok, const std::string& what) {
 void KolibriEngine::prepare_prefill() {
   if (pf_) return;
   const model::Kolibri1Desc& d = model_.desc;
-  const bool eager = attn_ == KolAttn::Eager;
   // A missing binary is named here, before anything is allocated or appended (the decode capture's
   // rule); the head's binaries are decode's, which the capture already checked.
-  for (const std::string& v : kernels::kolibri::prefill_variants(d.attn, eager))
+  for (const std::string& v : kernels::kolibri::prefill_variants(d.attn))
     require(std::ifstream(kernels::path(v)).good(),
             v + " is not compiled (" + kernels::path(v) + "): build with B70_KOLIBRI=ON");
   auto* ps = new KolibriPrefillState();
@@ -156,7 +154,6 @@ void KolibriEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
 
   prepare_prefill();
   KolibriPrefillState& P = *pf_;
-  const bool eager = attn_ == KolAttn::Eager;
   const uint32_t ndev = devices();
   const uint64_t tmo = P.timeout_ns;
   verify_k_ = kNoVerify;   // Kolibri DSpark: the head writes the decode scratch's row
@@ -190,14 +187,11 @@ void KolibriEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   // One device's walk for a chunk (appended immediately).
   const auto run_dev = [&](uint32_t i, uint32_t pos, uint32_t C) {
     KolibriPrefillState::Dev& D = *P.dev[i];
-    auto encode = [&] {
-      prefill_chunk(D.cx, D.kc, D.s, model_.parts[i], d, stage_buffers(i), pos, C, eager, D.tap.get(), tap_at_,
-                    drafter_ ? &dtaps : nullptr);
-    };
-    encode();
+    prefill_chunk(D.cx, D.kc, D.s, model_.parts[i], d, stage_buffers(i), pos, C, D.tap.get(), tap_at_,
+                  drafter_ ? &dtaps : nullptr);
   };
 
-  // Spec 20e's prefix cache: with a block hook every chunk ends at a block end or at the prompt end -
+  // prefix cache: with a block hook every chunk ends at a block end or at the prompt end -
   // Engine::prefill's rule, one shared function - so each completed block is a storable one.
   const bool hooked = static_cast<bool>(block_hook_);
   uint32_t C = 0;
@@ -271,7 +265,7 @@ void KolibriEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
       fail("device " + std::to_string(ndev - 1) + "'s prefill head did not finish within " +
            std::to_string(opt_.prefill_timeout_ms) + " ms");
   }
-  // The token's way back (16b's mirror): device 0 reads pos and cur_token from its own block next step.
+  // The token's way back (the pipeline-parallel mirror): device 0 reads pos and cur_token from its own block next step.
   if (ndev == 2) std::memcpy(stage_control(0), stage_control(1), sizeof(Control));
   if (hooked) {   // the prompt end, the first generated id in cur_token
     const uint32_t end = base + uint32_t(ids.size());

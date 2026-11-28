@@ -1,4 +1,4 @@
-// 3h probe only: today's int8 decode reader (src/kernels/kv8.cl KV8_DEC at the 3h base) with
+// Probe only: today's int8 decode reader (src/kernels/kv8.cl KV8_DEC) with
 // timing ablations that drop one part of the work each - never bitwise, never in an engine.
 //   ABL_K      1: no K row loads (registers from the position), scales still loaded
 //   ABL_V      1: no V loads (registers from the position)
@@ -36,7 +36,7 @@
 #error "kv8: define exactly one of KV8_PREP, KV8_DEC, KV8_FLASH, KV8_GATE (src/kernels/CMakeLists.txt)"
 #endif
 
-// BATCH_ROWS (spec 13 §9, plan 13a; undefined on every existing command line): the decode writer and reader for rows
+// BATCH_ROWS (undefined on every existing command line): the decode writer and reader for rows
 // of DIFFERENT sequences - attn.cl's / attn_v2.cl's BATCH_ROWS builds, whose headers are the contract, over the int8
 // cache: the row table `rows` (runtime::BatchRowTable, words BROW_*) as the last argument, row m's position and KV
 // base (the K / V rows AND their scales at kv_base + position) from it. M = 1..8 (the 8-row budget) in this build.

@@ -8,9 +8,8 @@ namespace server {
 
 MtpCost MtpCost::bf16_head() { return MtpCost{}; }
 
-// The int8 head, in units of the int8 plain step. Verify: spec 28b's gemm_sm rows, measured 2026-11-01 by
-// probe_mtp_steps' interleaved pairs at depth 4096 (1.037 / 1.086 / 1.131; before 28b 1.18 / 1.56 / 1.79, derived from
-// spec 9 H2); spec 19 v3d's GDN step at M >= 2 (2026-11-13, the same probe, busy machine): 1.039 / 1.073 / 1.100. Drafts: spec 9 H2 (34 % cheaper than bf16's),
+// The int8 head, in units of the int8 plain step. Verify: gemm_sm rows, measured 2026-11-01 by
+// probe_mtp_steps' interleaved pairs at depth 4096 (1.037 / 1.086 / 1.131; before the verify rebind 1.18 / 1.56 / 1.79, derived); GDN step at M >= 2 (2026-11-13, the same probe, busy machine): 1.039 / 1.073 / 1.100. Drafts: (34 % cheaper than bf16's),
 // which the same run measured at 0.133 / 0.256 / 0.369.
 MtpCost MtpCost::int8_head() {
   MtpCost c;
@@ -19,7 +18,7 @@ MtpCost MtpCost::int8_head() {
   return c;
 }
 
-// Spec 17d: tensor parallel (`--parallel tp`), in units of the K = 0 iteration (verify(0) + commit: 18.93 ms at depth
+// tensor parallel (`--parallel tp`), in units of the K = 0 iteration (verify(0) + commit: 18.93 ms at depth
 // 4096). Measured 2026-11-10 by tp_mtp_test `cost` (medians of 5 interleaved rounds of 16, machine shared with a CPU
 // job): verify M = 1..4 18.93 / 20.60 / 21.43 / 22.66 ms, drafts k = 1..3 3.01 / 6.02 / 9.00 ms at 4096 (at 32768:
 // 1.010 / 1.070 / 1.128 and 0.151 a draft). The M-row crossings make TP's verify rows dearer than one card's
@@ -32,7 +31,7 @@ MtpCost MtpCost::tp_int8_head() {
   return c;
 }
 
-// Qwen3.8-Flash-Next, --parallel pp with the expert tier: served 2026-11-16 at a fixed K (B70_MTP_ADAPTIVE=0), medians
+// Qwen3.8-Flash-Next, --parallel pp with the expert tier: served 2026-11-16 at a fixed K, medians
 // of 3 rounds on 6 real-text prompts and 5 tool calls, one iteration against a plain step of the same prompt: K = 1
 // 1.4-2.1, K = 3 2.0-2.8 (median 2.4) on real text, 3.6 on a short story (h 0.75: each verify row reads its own missed
 // experts from host memory). The table sits in the upper part of the real-text range, so a request whose drafts are
@@ -45,8 +44,8 @@ MtpCost MtpCost::flash_next() {
   return c;
 }
 
-// Qwen3.8-Flash-Next, --parallel tp with the expert tier and the read ahead: served 2026-11-17 at a fixed K
-// (B70_MTP_ADAPTIVE=0), one session a K on 5 text prompts (C++ source, code-writing, golden code / prose, docs prose),
+// Qwen3.8-Flash-Next, --parallel tp with the expert tier and the read ahead: served 2026-11-17 at a fixed K,
+// one session a K on 5 text prompts (C++ source, code-writing, golden code / prose, docs prose),
 // an iteration against a plain step of the same prompt, medians: K = 1 / 2 / 3 1.58 / 2.16 / 2.55 (prose 1.75 / 2.48 /
 // 3.0). A draft step is the head alone on card 1: 1.45 ms (qwen4exp_tp_mtp_test cost) of a ~21 ms plain step = 0.07.
 // The verify rows take the rest.
@@ -70,7 +69,7 @@ MtpCost MtpCost::tp_dflash() {
 MtpCost MtpCost::dflash(bool i8_head, unsigned drafter_format, bool candidate_head) {
   MtpCost c;
   // H1/B4 paired medians at depth4096, busy machine, 2026-11-12 (the benchmark record); the candidate head's rows re-measured
-  // with spec 19 v3d's final form (2026-11-14, BENCHMARKS "Round cost (spec 19 v3d)").
+  // with final form (2026-11-14, BENCHMARKS "Round cost").
   // The bf16 verify rows use the int8 measurements.
   c.verify = {1.000091, 1.048509, 1.102680, 1.123232, 1.170806, 1.199997, 1.228823, 1.246703};
   if (candidate_head)
@@ -138,6 +137,18 @@ double MtpCost::cost(uint32_t k) const {
   if (k == 0) return 1.0;
   if (k > max_k()) throw std::out_of_range("MtpCost: no cost for K = " + std::to_string(k));
   return verify[k] + draft[k - 1];
+}
+
+MtpCost MtpCost::padded() const {
+  MtpCost c = *this;
+  if (c.verify.size() >= 2) {
+    const double dv = c.verify.back() - c.verify[c.verify.size() - 2];
+    while (c.verify.size() < kMaxRows) c.verify.push_back(c.verify.back() + dv);
+  } else {
+    while (c.verify.size() < kMaxRows) c.verify.push_back(c.verify.empty() ? 1.0 : c.verify.back());
+  }
+  while (c.draft.size() < kMaxRows - 1) c.draft.push_back(c.draft.empty() ? 0.0 : c.draft.back());
+  return c;
 }
 
 AdaptiveK::AdaptiveK(const AdaptiveKOptions& opts)
@@ -281,7 +292,8 @@ void AdaptiveK::observe(uint32_t k, uint32_t accepted, double seconds) {
     probe_gap_ = std::min(probe_gap_ * 2, std::max(o_.probe_max, o_.probe_every));
 }
 
-LiveCost::LiveCost(std::vector<std::pair<uint32_t, MtpCost>> prior) : prior_(std::move(prior)) {
+LiveCost::LiveCost(std::vector<std::pair<uint32_t, MtpCost>> prior, RowCost row_prior)
+    : prior_(std::move(prior)), row_prior_(row_prior) {
   if (prior_.empty() || prior_.front().second.verify.size() != kRows || prior_.front().second.draft.size() != kRows - 1)
     throw std::invalid_argument("LiveCost: the prior is a table by depth of 8 verify widths and 7 drafts");
 }
@@ -307,13 +319,30 @@ void LiveCost::seed(uint32_t pos, const std::array<double, kRows>& verify_ms, do
     for (uint32_t m = 1; m < kRows; ++m) c.verify[m] *= verify_ms[m] / verify_ms[0] / p.verify[m];
     for (auto& d : c.draft) d *= draft_ms / verify_ms[0] / p.draft.back();
   }
+  // The wide prior re-bases to the measured plain step like the depth prior (v8 measured, the wider widths scaled by
+  // the same ratio until seed_wide times them).
+  const double r8 = verify_ms[7] / verify_ms[0] / row_prior_.v8;
+  const double rd = draft_ms / verify_ms[0] / row_prior_.mtp_draft;
+  row_prior_.v8 *= r8;
+  row_prior_.v16 *= r8;
+  row_prior_.v32 *= r8;
+  row_prior_.mtp_draft *= rd;
+  row_prior_.dflash8 *= rd;
+  row_prior_.dflash32 *= rd;
   Depth& d = d_[depth_index(pos)];
   for (uint32_t m = 0; m < kRows; ++m) d.verify[m] = {verify_ms[m], kWindow / 4};
   d.draft.back() = {draft_ms, kWindow / 4};
 }
 
+void LiveCost::seed_wide(uint32_t pos, double v16_ms, double v32_ms) {
+  const std::lock_guard lock(mu_);
+  Depth& d = d_[depth_index(pos)];
+  d.verify[15] = {v16_ms, kWindow / 4};   // 16 rows
+  d.verify[31] = {v32_ms, kWindow / 4};   // 32 rows
+}
+
 void LiveCost::verify(uint32_t pos, uint32_t rows, double ms) {
-  if (rows == 0 || rows > kRows) return;
+  if (rows == 0 || rows > kWideRows) return;
   const std::lock_guard lock(mu_);
   d_[depth_index(pos)].verify[rows - 1].add(ms);
 }
@@ -335,11 +364,14 @@ MtpCost LiveCost::cost(uint32_t i) const {
       ++timed;
     }
   if (timed) plain /= timed;
-  double draft = 0;   // the timed Ks' mean stands in for an untimed K (the DFlash 2 pass drafts its block whole)
+  // An untimed K's draft is the prior's at that K scaled by the timed Ks' mean ratio to theirs: the MTP head drafts K
+  // ids one after another (K = 1 a third of K = 3), the DFlash 2 pass its block whole (one cost whatever K).
+  double draft = 0, ratio = 0;
   uint32_t drafts = 0;
-  for (const Mean& x : d.draft)
-    if (x.n) {
-      draft += x.ms;
+  for (uint32_t k = 0; k + 1 < kRows; ++k)
+    if (d.draft[k].n) {
+      draft += d.draft[k].ms / p.draft[k] * p.draft.back();
+      ratio += d.draft[k].ms / p.draft[k];
       ++drafts;
     }
   if (!(plain > 0) && drafts) plain = draft / drafts / p.draft.back();
@@ -349,7 +381,7 @@ MtpCost LiveCost::cost(uint32_t i) const {
     if (d.verify[m].n) c.verify[m] = d.verify[m].ms / plain;
   for (uint32_t k = 0; k + 1 < kRows; ++k)
     if (d.draft[k].n) c.draft[k] = d.draft[k].ms / plain;
-    else if (drafts) c.draft[k] = draft / drafts / plain;
+    else if (drafts) c.draft[k] = p.draft[k] * ratio / drafts / plain;
   return c;
 }
 
@@ -358,6 +390,45 @@ MtpCost LiveCost::at(uint32_t pos) const {
   std::vector<std::pair<uint32_t, MtpCost>> by_depth;
   for (uint32_t i = 0; i < kDepths; ++i) by_depth.emplace_back(kFirstDepth << i, cost(i));
   return cost_at_depth(by_depth, pos);
+}
+
+// Depth d's RowCost: the 8 / 16 / 32-row verifies in plain steps of the same depth (the prior's wide table for a width
+// no round timed), the drafts from the timed Ks' mean (the deal's mtp_draft / dflash8 / dflash32). The plain step is
+// verify[0]'s time, else each timed width over its prior ratio averaged (as cost() does for the MtpCost).
+RowCost LiveCost::row_cost_at_depth(uint32_t i) const {
+  const Depth& d = d_[i];
+  double plain = d.verify[0].n ? d.verify[0].ms : 0;
+  uint32_t timed = 0;
+  for (uint32_t m = 1; m < kWideRows && !d.verify[0].n; ++m)
+    if (d.verify[m].n) {
+      plain += d.verify[m].ms / row_prior_.verify(m);
+      ++timed;
+    }
+  if (timed) plain /= timed;
+  double draft = 0;
+  uint32_t drafts = 0;
+  for (const Mean& x : d.draft)
+    if (x.n) {
+      draft += x.ms;
+      ++drafts;
+    }
+  if (!(plain > 0) && drafts) plain = draft / drafts / row_prior_.mtp_draft;
+  RowCost c = row_prior_;
+  if (!(plain > 0)) return c;
+  if (d.verify[7].n) c.v8 = d.verify[7].ms / plain;
+  if (d.verify[15].n) c.v16 = d.verify[15].ms / plain;
+  if (d.verify[31].n) c.v32 = d.verify[31].ms / plain;
+  const double dm = drafts ? draft / drafts / plain : c.mtp_draft;
+  c.mtp_draft = dm;
+  c.dflash8 = dm;
+  c.dflash32 = dm;
+  return c;
+}
+
+RowCost LiveCost::row_cost(uint32_t pos) const {
+  const std::lock_guard lock(mu_);
+  // The wide verifies are not depth-interpolated (a step of several rows is one depth's); the nearest depth's table.
+  return row_cost_at_depth(depth_index(pos));
 }
 
 }  // namespace server

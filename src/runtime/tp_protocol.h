@@ -1,10 +1,10 @@
 #pragma once
-// Spec 17b: the tensor-parallel crossing as host code - the mirror of src/kernels/tp.cl's tp_send / tp_res_fold, line
-// for line (a change to one is a change to both; spec 17a's tools/probe/tp_protocol.h, promoted with the slices form,
+// the tensor-parallel crossing as host code - the mirror of src/kernels/tp.cl's tp_send / tp_res_fold, line
+// for line (a change to one is a change to both; tools/probe/tp_protocol.h, promoted with the slices form,
 // the per-row counters and the skip-after-failure rule). tests/runtime/tp_protocol_test.cc runs it on two host
 // threads; runtime::TpEngine sizes the landing buffers and reads the state words with it.
 //
-// One landing buffer a direction, in the READER's memory (spec 17a §3.3: a card sees flags only in its own VRAM), of
+// One landing buffer a direction, in the READER's memory (a card sees flags only in its own VRAM), of
 // 32-bit words:
 //
 //   [slot 0 data | slot 1 data | trailers [2][J] x 16 words | pad to 4 KiB | flags [2][J] x 16 words | pad to 4 KiB]

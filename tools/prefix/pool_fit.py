@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Recorded sessions against fixed slots and a KV page pool (spec 31 Task 1, measurement (a)).
+"""Recorded sessions against fixed slots and a KV page pool (measurement (a)).
 
     pool_fit.py <log dir> [<log dir> ...] [--seqs 4] [--slot 32768]
                 [--slot0-bf16 46080] [--slot0-int8 167936] [--pages-bf16 70] [--pages-int8 124]

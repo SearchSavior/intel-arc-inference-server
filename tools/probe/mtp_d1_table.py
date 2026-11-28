@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Spec 8 D1/D2 table from tools/probe/mtp_d1.sh's log: median tokens/s per (K, prompt)
+"""Table from tools/probe/mtp_d1.sh's log: median tokens/s per (K, prompt)
 over the rounds, the speedup against K = 0, and the pooled acceptance."""
 import re
 import statistics

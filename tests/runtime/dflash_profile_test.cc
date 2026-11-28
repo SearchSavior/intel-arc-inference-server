@@ -1,4 +1,4 @@
-// Spec 19 v2: profiling observes the draft and projection lists without changing their results.
+// profiling observes the draft and projection lists without changing their results.
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -15,7 +15,7 @@
 #include "runtime/dflash/dflash_drafter.h"
 
 // Same real weights and ring, with only the attention grid changed. Interleave timestamp measurements. The scalar
-// forms agree bitwise with each other; the DPAS part (spec 19 v3d Task 6, production) with the production draft.
+// forms agree bitwise with each other; the DPAS part (production) with the production draft.
 void check_attn_grid(runtime::Engine& e, runtime::dflash::DFlashDrafter& d, uint32_t K) {
   struct Grid { unsigned heads, rows; bool dpas; };
   constexpr std::array<Grid, 5> forms = {{{0, 0, false}, {1, 4, false}, {1, 2, false}, {1, 1, false}, {1, 4, true}}};

@@ -35,7 +35,7 @@ namespace runtime {
 struct PrefillEngine {
   prefill::Context cx;
   prefill::KernelCache kc;
-  // Spec 5's int8 state (signs, per-linear column scales, int8 scratch), created on the
+  // int8 state (signs, per-linear column scales, int8 scratch), created on the
   // first l0-int8 prefill. Declared before `chunks`: recordings that name its buffers are
   // destroyed first.
   std::unique_ptr<prefill::Int8State> int8;
@@ -67,18 +67,18 @@ void Engine::set_prefill_chunk_cap(uint32_t cap) {
 }
 
 MemoryComponents Engine::memory_use() const {
-  // Spec 39: every allocation of the engine is in a paired buffers struct (none of its own members is one).
+  // every allocation of the engine is in a paired buffers struct (none of its own members is one).
   static_assert(gs::buffers_problem<l0::Mem, Engine>().empty(), gs::buffers_problem<l0::Mem, Engine>());
   MemoryComponents c;
   c.model = model_.report.total();
   c.kv = persist_.kv_k.size() + persist_.kv_v.size();
-  // Spec 8: the MTP head's buffers (its KV, the GDN slots, hh/dh, draft logits) count as
-  // decode state; the head's weights are in `model` (LoadReport::mtp_bytes). Spec 13c: so do
+  // the MTP head's buffers (its KV, the GDN slots, hh/dh, draft logits) count as
+  // decode state; the head's weights are in `model` (LoadReport::mtp_bytes). So do
   // the further sequence slots' (SlotBuffers; their MTP part is in MtpBuffers already).
   c.decode_state = persist_.bytes() - c.kv + decode_scratch_.bytes() +
                    (mtp_ ? mtp_->bytes() : 0) + (pf_own_.mtp_hid ? pf_own_.mtp_hid->size() : 0) +
                    (slot_bufs_ ? slot_bufs_->bytes() : 0);
-  // Spec 39: Engine's own allocations (EngineBuffers) are decode state - spec 19c's drafter verify slots, spec 32's
+  // Engine's own allocations (EngineBuffers) are decode state - drafter verify slots, the
   // deferred GDN rows and deep chain scratch, and the debug tap (which this sum left out before). A drafter's prefill
   // tap staging is prefill scratch, and the drafter itself (weights, ring, taps, scratch) its own term.
   c.decode_state += own_.bytes();
@@ -96,15 +96,15 @@ std::string Engine::memory_line() const {
 
 void Engine::prepare_prefill() {
   // A model the prefill path cannot run is refused here, before any prefill allocation,
-  // by name (Engine::prefill calls this first). Spec 15d: a MoE model prefills through the
+  // by name (Engine::prefill calls this first). a MoE model prefills through the
   // grouped experts.
   model::require_prefill(*model_.desc);
-  // Ruling R7: both allocations are lazy, so a decode-only Engine's device
+  // Both allocations are lazy, so a decode-only Engine's device
   // residency is byte-identical to what it was before the buffer split.
-  // Plan 5d: every per-chunk buffer at the session's chunk cap (checked against the model).
+  // every per-chunk buffer at the session's chunk cap (checked against the model).
   const uint32_t cap = prefill_chunk_cap();
   check_prefill_chunk_cap(*model_.desc, cap);
-  // 3j: int8's widening scratch at the longest slot (one sequence prefills at a time; runtime::plan_pool).
+  // Int8's widening scratch at the longest slot (one sequence prefills at a time; runtime::plan_pool).
   uint32_t longest = 0;
   for (uint32_t q = 0; q < slots(); ++q) longest = std::max(longest, slot_len(q));
   if (!pf_) pf_.reset(new PrefillScratch(ctx_, buffers_.max_len, *model_.desc, cap, longest));
@@ -112,26 +112,26 @@ void Engine::prepare_prefill() {
   if (!pfx_)
     pfx_ = std::unique_ptr<PrefillEngine, void (*)(PrefillEngine*)>(new PrefillEngine(ctx_),
                                                                     &destroy_prefill);
-  // Phase 3 Task 2: a MoE model's router / a||b B slabs (Qwen3.8 one card: a||b's), once, outside any chunk (counted
+  // a MoE model's router / a||b B slabs (Qwen3.8 one card: a||b's), once, outside any chunk (counted
   // by the memory plan).
   prefill::make_route_slabs(pfx_->cx, pfx_->kc, *pf_, model_, 0, model_.desc->layers);
-  // Open-work 38: the mixer linears' bf16 slabs (counted by the plan too), finished here so no timed prefill pays them.
+  // the mixer linears' bf16 slabs (counted by the plan too), finished here so no timed prefill pays them.
   if (pf_dense_bf16_) {
     prefill::make_dense_slabs(pfx_->cx, pfx_->kc, *pf_, model_);
     pfx_->cx.wait();
   }
   if (prefill_backend() != PrefillBackend::L0Int8) return;
   if (!pfx_->int8)   // the largest int4 K the h8 walk runs: down's on a dense model (spec
-                     // 14), the hidden size on a MoE model (the W4A8 experts' quantiser, open-work 16)
+                     // 14), the hidden size on a MoE model (the W4A8 experts' quantiser)
     pfx_->int8 = std::make_unique<prefill::Int8State>(ctx_, prefill_int8_max_k(*model_.desc), pf_->chunk_cap());
-  if (model_.desc->is_moe()) return;   // open-work 16: no h8 linear on a MoE model (W4A8 routed experts only)
-  // Every h8 linear's rotated column scales (spec 5 T2), outside any chunk and
+  if (model_.desc->is_moe()) return;   // no h8 linear on a MoE model (W4A8 routed experts only)
+  // Every h8 linear's rotated column scales, outside any chunk and
   // any recording: cached by weight, so after the first call this loop only
   // looks them up, and no recorded list ever holds the host finish of
   // pf_colmax_rot.
   // Not a||b: prefill runs it in bf16 (the dense GEMM, or pf_ab_proj on a tensor-parallel card) on every backend,
-  // over the checkpoint's bf16 weight or (spec 15 §13) an int4 a||b's bf16 copy - never through h8.
-  // Not a MoE model's mixer linears either: l0-int8 runs them on the l0 walk there (open-work 16).
+  // over the checkpoint's bf16 weight or an int4 a||b's bf16 copy - never through h8.
+  // Not a MoE model's mixer linears either: l0-int8 runs them on the l0 walk there.
   for (const auto& [key, w] : model_.linears)
     if (key.second != model::LinearId::LmHead && key.second != model::LinearId::AB &&
         w.kind == model::WeightKind::Int4 && !l0_int8_bf16_linear(*model_.desc, key.second))
@@ -175,32 +175,32 @@ void Engine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
         std::to_string(max_len()) +
         " -- the KV cache and the RoPE table stop there. Start a new session with reset(), or"
         " load the model and the engine with a larger max_len.");
-  need_pages(cur_, kv_write_from(cur_), base + uint32_t(ids.size()), "prefill");   // spec 31: before a chunk writes
+  need_pages(cur_, kv_write_from(cur_), base + uint32_t(ids.size()), "prefill");   // before a chunk writes
 
   prepare_prefill();
 
   const PrefillBackend backend = prefill_backend();
 
   prefill::Int8State* q = backend == PrefillBackend::L0Int8 ? pfx_->int8.get() : nullptr;
-  // Spec 12b: an int8 cache is written and read by the flash path's kv8 twins only; refuse
+  // an int8 cache is written and read by the flash path's kv8 twins only; refuse
   // the composed path here, before a chunk writes anything.
   if (persist_.kv_lay.form == KvCache::Int8) prefill::require_kv8_path(backend);
 
-  // With a block hook (spec 7 §3.2) every chunk ends at a block end or at the prompt
+  // With a block hook every chunk ends at a block end or at the prompt
   // end, so each completed block is a storable one; without one, uniform chunks.
   const bool hooked = static_cast<bool>(block_hook_);
-  // Spec 8: with the MTP head, every chunk also fills the head's KV (step_mtp_kv), which
+  // with the MTP head, every chunk also fills the head's KV (step_mtp_kv), which
   // needs the chunk's post-final-norm hidden rows and h_{pos-1} (MtpBuffers::hh row 0).
   // The prefill GDN path reads slot 0 directly, so a live slot left by a commit is
   // copied there first.
   uint16_t* hid = nullptr;
-  // Spec 19c: with a drafter, slot 0 holds the state the prefill GDN path reads and writes, and every chunk taps
+  // with a drafter, slot 0 holds the state the prefill GDN path reads and writes, and every chunk taps
   // its rows inside the drafter's window of this call's end (the positions its ring reads back) into the staging,
   // projected after the chunk (drafter_project_staged). Positions before this call keep the ring's own rows: the
-  // session's, or since spec 19d a restored snapshot's (save_state / load_state carry the ring - spec 19 decision 5).
+  // session's, or a restored snapshot's (save_state / load_state carry the ring).
   // A mid-call block end's snapshot (the block hook below) holds the ring as it stands there: its window's positions
   // that are not inside this call's last window() have not been projected yet - lower acceptance after a restore
-  // there followed by a tail shorter than the window, never a different output (spec 19 §12).
+  // there followed by a tail shorter than the window, never a different output.
   std::vector<std::vector<uint32_t>> df_sites;
   uint32_t df_from = 0;   // the first position tapped
   if (drafter_) {
@@ -226,16 +226,16 @@ void Engine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     hid = pf_own_.mtp_hid->as<uint16_t>();
   }
   const size_t hid_row = size_t(model_.desc->hidden) * 2;
-  // Spec 13c: the selected slot's state, ring and KV range (slot 0 of a one-slot engine: the buffers' own, unchanged).
+  // the selected slot's state, ring and KV range (slot 0 of a one-slot engine: the buffers' own, unchanged).
   const Seq& sq = seq();
   prefill::PrefillSlot pslot;
   pslot.gdn_state = sq.state0;
   pslot.conv_ring = sq.ring;
   pslot.kv_base = sq.base;
-  pslot.pages = sq.bind.pages;   // plan 19v3b Task 0: several slots' KV is paged
-  if (pool_) pslot.positions = layout_.total();   // spec 31: the sequences' table regions
+  pslot.pages = sq.bind.pages;   // several slots' KV is paged
+  if (pool_) pslot.positions = layout_.total();   // the sequences' table regions
   const prefill::PrefillSlot* slot = slots() > 1 ? &pslot : nullptr;
-  // PERF-89: the copies a mid-prompt hook leaves on the copy engine end before this call returns or throws.
+  // the copies a mid-prompt hook leaves on the copy engine end before this call returns or throws.
   struct SnapDrain {
     const Engine& e;
     ~SnapDrain() {
@@ -253,14 +253,14 @@ void Engine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     std::memcpy(pf_->ids.ptr(), ids.data() + off, size_t(C) * 4);
     control_->pos = base + uint32_t(off);
     control_->n_active = C;
-    note_kv(base + uint32_t(off) + C);   // PERF-90: before the chunk writes, so a throw leaves it counted
+    note_kv(base + uint32_t(off) + C);   // before the chunk writes, so a throw leaves it counted
     if (mtp_) {
       const uint32_t pos = base + uint32_t(off);
       hctl_->pos = pos == 0 ? 0 : pos - 1;
       hctl_->n_active = prefill::mtp_kv_rows(pos, C);
       imm_.copy(hid, sq.hh, hid_row);   // h_{pos-1} into row 0
     }
-    // Spec 19c: this chunk's rows from df_from on (r0 = C: none).
+    // this chunk's rows from df_from on (r0 = C: none).
     const uint32_t cpos = base + uint32_t(off);
     prefill::PrefillTaps df_taps;
     if (drafter_) {
@@ -279,7 +279,7 @@ void Engine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
                                                 pslot.pages ? 0 : sq.base),
                            pslot.pages);
     pfx_->cx.wait();                       // the chunk's state has landed
-    if (drafter_ && df_taps.r0 < C) drafter_project_staged(cpos + df_taps.r0, C - df_taps.r0);   // spec 19c
+    if (drafter_ && df_taps.r0 < C) drafter_project_staged(cpos + df_taps.r0, C - df_taps.r0);
     if (mtp_)   // h_{end-1}: the next chunk's row 0, a snapshot's hidden, the first draft's h
       imm_.copy(sq.hh, reinterpret_cast<uint8_t*>(hid) + size_t(C) * hid_row, hid_row);
     const uint32_t end = base + uint32_t(off) + C;
@@ -288,7 +288,7 @@ void Engine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
       // the hook runs, so a hook that throws leaves pos matching the chunks written.
       control_->pos = end;
       control_->n_active = 0;
-      snap_wait();   // PERF-89: the previous hook's copies, whose staging this one reuses
+      snap_wait();   // the previous hook's copies, whose staging this one reuses
       snap_async_ = true;
       try {
         block_hook_(end, true);
@@ -309,7 +309,7 @@ void Engine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   prefill::step_head(pfx_->cx, pfx_->kc, *pf_, model_, control_, last,
                      mtp_ ? reinterpret_cast<uint8_t*>(hid) + size_t(C) * hid_row : nullptr);
   pfx_->cx.wait();
-  snap_wait();   // PERF-89: the last mid-prompt hook's copies ran beside the last chunk; this hook's are blocking
+  snap_wait();   // the last mid-prompt hook's copies ran beside the last chunk; this hook's are blocking
   if (hooked) {
     const uint32_t end = base + uint32_t(ids.size());
     block_hook_(end, end % kBlock == 0);

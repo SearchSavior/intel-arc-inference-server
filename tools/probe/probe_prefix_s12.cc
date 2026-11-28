@@ -1,4 +1,4 @@
-// Spec 7 S1 and S2 (plan 7c Task 4 step 2): time to first token of a turn at 60k tokens
+// time to first token of a turn at 60k tokens
 // of history, through the server's request path (server::PrefixSession over EngineAdapter,
 // the code b70-serve runs; no HTTP, no tokenizer).
 //   S1  continuation: turn A = H (60000 ids, long32k.ids repeated) + 16 generated; turn B =

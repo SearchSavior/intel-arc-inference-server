@@ -42,7 +42,7 @@ inline uint16_t f32_to_f16(float f) {
   return uint16_t(half);
 }
 
-// Canonical bf16 weight layout (spec 1 §9.2): tiles [n_tile][k_octet][8 k][16 n].
+// Canonical bf16 weight layout: tiles [n_tile][k_octet][8 k][16 n].
 // A subgroup reads one 256 B tile per 8 k with a single block read.
 struct Bf16Tiled {
   uint32_t K = 0, N = 0;

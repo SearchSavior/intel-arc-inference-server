@@ -1,7 +1,7 @@
 #pragma once
-// Spec 13 §3 and §8 (plan 13b Task 1): the batching scheduler, host only. It owns a
+// the batching scheduler, host only. It owns a
 // BatchEngineIface (server/batch_engine.h) and serves up to slots() requests at once: a
-// request is queued, granted a slot (its spec 7 prefix plan is taken then, not at arrival),
+// request is queued, granted a slot (its prefix plan is taken then, not at arrival),
 // prefilled, then decoded one id per tick in a step shared with every other decoding slot.
 //
 // One tick (Scheduler::tick):
@@ -12,14 +12,14 @@
 //   3. at most one prefill call:
 //        Admission::Interleave (the default) - one chunk of the oldest prefilling request,
 //          at most `chunk` ids while other rows are decoding (the whole rest otherwise);
-//        Admission::Batched - every granted prompt, whole, in one call (spec 13 §8: one
+//        Admission::Batched - every granted prompt, whole, in one call (one
 //          admission prefill for a burst; it stalls the decoding rows for that call);
 //   4. one decode step over every decoding slot; per row, server.cc's per-id rules: EOS
 //      (unless ignore_eos or min_tokens not reached) ends the request without emitting it,
 //      otherwise the id goes to on_token (which may end it: a stop string on the text),
 //      and max_tokens steps end it with Length. A finishing slot's final state is
 //      snapshotted (SlotCacheIface::end) before anything else can take the slot.
-//      Spec 19d: with a speculative engine (BatchEngineIface::spec_k() > 0) the step is one
+//      with a speculative engine (BatchEngineIface::spec_k() > 0) the step is one
 //      draft / verify / accept iteration (step_spec): each row asks for K drafts from its
 //      request's own policy (server::AdaptiveK over SchedulerOptions::spec, fed only by that
 //      request's acceptance - or spec_fixed_k), gets back 1..K + 1 ids and runs them through
@@ -27,7 +27,7 @@
 //      back with truncate_to(slot, pos) BEFORE the request-end snapshot, so the slot holds
 //      exactly the prompt and the ids consumed, as plain steps would leave it.
 //
-// Plan 13b (spec 13 §11, the server's features since Task 1 carried through the scheduler):
+// the server's features carried through the scheduler:
 //   - per-slot lengths: a request is granted a free slot it fits (slot_max_len), its
 //     max_tokens clamped to that slot's room;
 //   - the prefill cut: an engine with prefill_cut() decides every chunk (each call = one of
@@ -42,11 +42,11 @@
 //   - prompt lookup (SchedulerOptions::lookup, an engine with verify_k() > 0): each request's
 //     drafts come from its slot's matcher (server::PromptLookup over the request's prompt and
 //     every id it consumed, plus with lookup_history the slot's earlier requests' generated
-//     ids) - never another slot's (Review Focus 4); its K from its own AdaptiveK over
+//     ids) - never another slot's; its K from its own AdaptiveK over
 //     lookup_adaptive, fed (drafts proposed, drafts kept) as server.cc's loop feeds it;
-//   - open-work 27 under replica (SchedulerOptions::mtp_lookup, one request a card: an engine
+//   - under replica (SchedulerOptions::mtp_lookup, one request a card: an engine
 //     with mtp_lookup()): prompt lookup inside MTP per request, server.cc's lookup-inside loop
-//     per row - the request's own server::LookupInDFlash (stay / enter, open-work 28's hot run
+//     per row - the request's own server::LookupInDFlash (stay / enter, hot run
 //     at the slot's lookup_wide_k) over its slot's matcher (re-indexed to the request's prompt at
 //     the grant, as lookup_begin does for external lookup), its own server::StepK for a greedy row
 //     (SchedulerOptions::step_k; over its card's DraftCalib, the head's calibration on that card)
@@ -89,29 +89,29 @@ enum class Admission { Interleave, Batched };
 
 struct SchedulerOptions {
   Admission admission = Admission::Interleave;
-  uint32_t chunk = 512;          // Interleave: prompt ids per tick while rows decode (decide, 13a)
+  uint32_t chunk = 512;          // Interleave: prompt ids per tick while rows decode (decide)
   double burst_hold_s = 0.005;   // Batched: admission waits this long after the first arrival
   size_t queue_depth = 4;        // requests waiting beyond the free slots; more get nullptr
   std::vector<uint32_t> eos_ids;
   std::function<double()> clock; // seconds; empty = std::chrono::steady_clock
-  // Spec 19d, a speculative engine only: each request's K policy (max_k clamped to the
+  // a speculative engine only: each request's K policy (max_k clamped to the
   // engine's spec_k(); the cost table is the proposer's, e.g. MtpCost::dflash), or a fixed K
   // for every iteration when spec_fixed_k > 0.
   AdaptiveKOptions spec;
   uint32_t spec_fixed_k = 0;
-  // Plan 13b: prompt lookup (spec 19e) per request - server::Options'
+  // prompt lookup per request - server::Options'
   // spec_lookup / lookup_min_match / lookup_history / lookup_adaptive, with the server's
   // meaning, per slot. Needs an engine with verify_k() > 0 and spec_k() == 0.
   bool lookup = false;
   uint32_t lookup_min_match = 3;
   uint32_t lookup_history = 0;
   AdaptiveKOptions lookup_adaptive;
-  // Open-work 27 under replica: lookup inside MTP per request (above; an engine with mtp_lookup() and spec_k() > 0,
-  // not beside `lookup`), and with step_k a greedy row's MTP iterations by the per-step choice (open-work 13: StepK at
+  // under replica: lookup inside MTP per request (above; an engine with mtp_lookup() and spec_k() > 0,
+  // not beside `lookup`), and with step_k a greedy row's MTP iterations by the per-step choice (StepK at
   // spec's max_k and cost, the engine's chooses_drafts()).
   bool mtp_lookup = false;
   bool step_k = false;
-  // Plan 41f under replica: prompt lookup inside a tap drafter per request (server.cc's lookup inside DFlash, one
+  // under replica: prompt lookup inside a tap drafter per request (server.cc's lookup inside DFlash, one
   // request a card) - the drafter's window (BatchEngineIface::dflash_window); 0 = off. Not beside mtp_lookup or lookup.
   uint32_t dflash_lookup_window = 0;
 };
@@ -121,9 +121,9 @@ struct Finish {
   std::string error;             // Error only
   uint32_t prompt_tokens = 0;
   uint32_t completion_tokens = 0;   // ids passed to on_token
-  uint32_t cached_tokens = 0;       // prompt positions the slot grant reused (spec 7)
+  uint32_t cached_tokens = 0;       // prompt positions the slot grant reused
   int slot = -1;                    // -1: never granted
-  // Spec 19d: speculative iterations, drafts asked for, drafts kept (consumed ids only).
+  // speculative iterations, drafts asked for, drafts kept (consumed ids only).
   uint32_t spec_iters = 0, spec_drafted = 0, spec_accepted = 0;
 };
 
@@ -132,7 +132,7 @@ struct SchedRequest {
   uint32_t max_tokens = UINT32_MAX; // clamped to max_len - prompt.size()
   uint32_t min_tokens = 0;
   bool ignore_eos = false;
-  // Plan 13b: --prefix-split-last (a chat request): prefill to len - 1, the last id by the
+  // --prefix-split-last (a chat request): prefill to len - 1, the last id by the
   // decode replay, so the prompt-end snapshot sits at len - 1. Only with a cache.
   bool split_last = false;
   Sampling sampling;
@@ -153,7 +153,7 @@ class Job {
   SchedRequest req;
   std::atomic<bool> cancelled_{false};
   std::atomic<bool> finished_{false};
-  std::mt19937_64 rng;       // the request's own generator (Review Focus 4)
+  std::mt19937_64 rng;       // the request's own generator
   double arrived = 0;
   uint64_t order = 0;        // arrival order
   // Tick thread only.
@@ -163,37 +163,37 @@ class Job {
   uint32_t prefilled = 0;    // prompt ids the slot holds
   uint32_t steps = 0;        // decode steps taken (the EOS that ends it included)
   Finish fin;
-  std::unique_ptr<AdaptiveK> policy;   // spec 19d: this request's K (speculative engines)
-  bool split = false;        // plan 13b: split_last honoured (a cache is present)
-  // Plan 13b, prompt lookup: the row's proposer over the slot's matcher, this iteration's K,
+  std::unique_ptr<AdaptiveK> policy;   // this request's K (speculative engines)
+  bool split = false;        // split_last honoured (a cache is present)
+  // prompt lookup: the row's proposer over the slot's matcher, this iteration's K,
   // the drafts it proposed, whether the pending id went into the matcher, and the ids kept
   // (for lookup_history).
   BatchEngineIface::Proposer propose;
   uint32_t iter_k = 0, proposed = 0;
   bool head_indexed = false;
   std::vector<uint32_t> out;
-  // Open-work 27 under replica: the request's lookup inside MTP - its policy, its per-step choice (greedy), the row's
-  // callbacks and the candidate an MTP iteration may confirm (open-work 28).
+  // under replica: the request's lookup inside MTP - its policy, its per-step choice (greedy), the row's
+  // callbacks and the candidate an MTP iteration may confirm.
   std::unique_ptr<LookupInDFlash> inside;
   std::unique_ptr<StepK> step_k;
   EngineIface::DraftChoice choose;
   EngineIface::LookupConfirm confirm;
   std::vector<uint32_t> cand;
-  // Plan 41f: the most lookup drafts this iteration's verify checks on the card (EngineIface::lookup_cap, written by the
-  // card's engine before it proposes - the serial loop's cut, spec 32e).
+  // the most lookup drafts this iteration's verify checks on the card (EngineIface::lookup_cap, written by the
+  // card's engine before it proposes - the serial loop's cut).
   uint32_t lookup_cap = UINT32_MAX;
   uint32_t drafted = 0;   // the drafts the card verified in this iteration (EngineIface::drafted), row.k until written
-  // Plan 13b, an overlapping engine: a chunk of this request is in flight (prefill_begin'd, not
+  // an overlapping engine: a chunk of this request is in flight (prefill_begin'd, not
   // yet joined), and which.
   bool inflight = false;
   BatchEngineIface::Chunk chunk{0, nullptr, 0, false, false};
-  // PERF-91: the first id, peeked after the prompt's last chunk and already through the per-id rules (sent), and the
+  // the first id, peeked after the prompt's last chunk and already through the per-id rules (sent), and the
   // reason it ends the request - both settled when the first step returns it.
   std::optional<uint32_t> first;
   std::optional<Finish::Reason> first_ends;
 };
 
-// Spec 7 per slot: the scheduler's prefix-cache calls. PrefixSlots is the implementation
+// Per slot: the scheduler's prefix-cache calls. PrefixSlots is the implementation
 // over PrefixCache; a null cache means reset() and a full prefill per request.
 struct SlotCacheIface {
   virtual ~SlotCacheIface() = default;
@@ -207,10 +207,10 @@ struct SlotCacheIface {
   virtual void fed(uint32_t slot, uint32_t id) = 0;   // every id a step consumed
   virtual void end(uint32_t slot) = 0;   // request end: snapshot the slot's final state
   virtual void fail(uint32_t slot) = 0;  // the slot's session is unknown after an error
-  // Plan 13b: positions the slot's resident session holds (what a grant there would evict);
+  // positions the slot's resident session holds (what a grant there would evict);
   // the grant prefers, among equal matches, the slot that holds least.
   virtual uint32_t held(uint32_t /*slot*/) { return 0; }
-  // Spec 31: the slot's idle session leaves the card (its KV pages went back to the pool). Its entries in the host
+  // the slot's idle session leaves the card (its KV pages went back to the pool). Its entries in the host
   // store - stored when its request ended - stay until it comes back (as many held sessions as slots, the oldest let
   // go first). Returns the positions its next turn can restore from them (0: none - it prefills again). Given up for
   // a request that continues only its first `upto` ids, it holds nothing: that request restores at once.
@@ -224,7 +224,7 @@ struct SlotCacheIface {
 // session per slot. Blocks and the prompt-end snapshot are stored after the prefill call
 // that reaches a block end or the prompt's end (no in-prefill hook: a chunk that is not a
 // block multiple stores its crossed blocks at the next such call). `--prefix-split-last`
-// (plan 13b): the scheduler calls prefilled(slot, len - 1, true) after the prefill to len - 1
+//: the scheduler calls prefilled(slot, len - 1, true) after the prefill to len - 1
 // (the prompt-end snapshot there) and fed(slot, last id) after the replay.
 class PrefixSlots : public SlotCacheIface {
  public:
@@ -248,14 +248,14 @@ class PrefixSlots : public SlotCacheIface {
     bool valid = false;
     PrefixCache::Plan::Kind kind = PrefixCache::Plan::Cold;
   };
-  // Spec 31: evicted sessions' ids and their held entries (PrefixCache::keep), oldest first, as many as slots.
+  // evicted sessions' ids and their held entries (PrefixCache::keep), oldest first, as many as slots.
   struct Held {
     std::vector<uint32_t> ids;
     uint64_t handle = 0;
   };
   std::deque<Held> held_;
   void store(uint32_t slot, uint32_t end);
-  int donor_of(uint32_t slot, const std::vector<uint32_t>& prompt, uint32_t upto) const;   // spec 31 §9
+  int donor_of(uint32_t slot, const std::vector<uint32_t>& prompt, uint32_t upto) const;
 
   BatchEngineIface& engine_;
   PrefixCache cache_;
@@ -289,18 +289,18 @@ class Scheduler {
 
  private:
   struct Impl;
-  struct PrefillCall;   // plan 13b: one prefill call's requests and chunks
+  struct PrefillCall;   // one prefill call's requests and chunks
   void grant(const std::shared_ptr<Job>& job, uint32_t slot);
   BatchEngineIface::Chunk next_chunk(const Job& job, bool cut);
   bool prefill_plan(PrefillCall& call);
   void prefill_done(PrefillCall& call, std::exception_ptr error);
-  void peek_first(const std::shared_ptr<Job>& job);   // PERF-91
-  bool overlapped_prefills(bool after_step);   // plan 13b: join the finished chunks, start the next ones
+  void peek_first(const std::shared_ptr<Job>& job);
+  bool overlapped_prefills(bool after_step);   // join the finished chunks, start the next ones
   bool card_busy(uint32_t card) const;         // replica x slots: a chunk still runs on the card
   std::vector<bool> chunk_on_card() const;     // replica x slots: a chunk not yet joined on the card
   bool decode_round();
-  bool spec_round();   // spec 19d
-  // Plan 41f: a step's rows (the decoding requests on the cards `take` accepts) and its outcome; per-card stepping.
+  bool spec_round();
+  // a step's rows (the decoding requests on the cards `take` accepts) and its outcome; per-card stepping.
   void spec_rows(const std::function<bool(uint32_t card)>& take, std::vector<std::shared_ptr<Job>>& jobs,
                  std::vector<BatchEngineIface::SpecRow>& rows);
   void spec_results(const std::vector<std::shared_ptr<Job>>& jobs, const std::vector<BatchEngineIface::SpecRow>& rows,
@@ -308,7 +308,7 @@ class Scheduler {
   bool spec_cards();
   void finish(const std::shared_ptr<Job>& job, Finish::Reason reason, std::string error = {});
   int pick_slot(const Job& job) const;   // -1: no free slot the prompt fits
-  // Spec 31, a KV page pool: the reservation, the eviction of idle sessions, a running request's growth.
+  // a KV page pool: the reservation, the eviction of idle sessions, a running request's growth.
   uint32_t reserve_upto(const Job& job, uint32_t slot) const;
   int oldest_idle(uint32_t keep) const;
   uint32_t cache_held(uint32_t slot) const;

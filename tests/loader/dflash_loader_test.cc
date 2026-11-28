@@ -1,7 +1,7 @@
-// Spec 19b Task 1 (host): the DFlash drafter's descriptor and the loader's host half, no device.
+// host: the DFlash drafter's descriptor and the loader's host half, no device.
 //
 //   1. The published config (tests/model/dflash/qwen38_dflash2_config.json, z-lab/Qwen3.8-27B-DFlash2's) -> the
-//      descriptor spec 19 §1 tabulates; the drafter held to Qwen3.8 (model::qwen38(), 248320 head rows) passes, and
+//      descriptor it tabulates; the drafter held to Qwen3.8 (model::qwen38(), 248320 head rows) passes, and
 //      every target mismatch (a tap layer past the target's, another vocab, another hidden, num_target_layers, a
 //      mask id the tokenizer does not define) throws naming its key.
 //   2. Every config refusal by name (model/dflash.h's list), and v1 (DFlashDraftModel) parsed without the convs and
@@ -9,7 +9,7 @@
 //   3. A tiny synthetic checkpoint (tests/loader/dflash_fixture.h, one model.safetensors) in both versions and both
 //      formats: names both ways (a missing tensor, an unknown one, a shipped embedding / head, d2t, mask_embedding.pt
 //      each refused by name), every linear's device form equal to the layout functions applied to the concatenated
-//      bf16 rows (bf16: common::repack_bf16_tiled; int8: loader::quantise_int8_tiled - spec 9's quantiser), q||k||v
+//      bf16 rows (bf16: common::repack_bf16_tiled; int8: loader::quantise_int8_tiled - quantiser), q||k||v
 //      and gate||up in that order, the k||v rows of q||k||v at the projection's offset, the norms and conv bases as
 //      fp32 widenings, the codebooks the shard's own rows, mask_embedding.safetensors read; and the pieces' bytes ==
 //      loader::dflash_weight_bytes (the planner's formula).

@@ -1,12 +1,12 @@
 #pragma once
-// Spec 17a: the tensor-parallel view of a dense GDN-hybrid model (Qwen3.8) - spec 17 §R2.5 - from its
+// the tensor-parallel view of a dense GDN-hybrid model (Qwen3.8) - from its
 // `ModelDesc` through tp_rank / tp_size, for probe_tp (the all-reduce's count and row size; the per-card linears the
 // step arm times). Megatron split: column-parallel qkv‖z, a‖b, q‖k‖v, gate‖up and the head's vocabulary;
 // row-parallel out_proj, o_proj and down (each followed by one all-reduce of an fp32 row of the hidden width a
 // row); norms and the embedding replicated. Head counts halve per rank; every K slice is a whole number of
 // 64-groups; the fused layouts are re-fused per card from that card's heads (the part widths below), never sliced
-// from the one-card buffer (§4.2's correction). Nothing here is a constant of the probe: every number comes from
-// the descriptor. Header-only; tests/kernels/tp_shapes_test.cc holds it to §R2.5's table.
+// from the one-card buffer. Nothing here is a constant of the probe: every number comes from
+// the descriptor. Header-only; tests/kernels/tp_shapes_test.cc holds it to the expected shapes.
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -39,7 +39,7 @@ struct Shapes {
   uint32_t tp_rank = 0, tp_size = 1;
   uint32_t hidden = 0;
   uint32_t calls = 0;           // all-reduces a token: 2 a layer (0 at tp 1)
-  uint32_t head_exchanges = 0;  // the head's argmax exchange (spec 17 §4.4): 1 a token (0 at tp 1)
+  uint32_t head_exchanges = 0;  // the head's argmax exchange: 1 a token (0 at tp 1)
   uint32_t row_bytes = 0;       // one all-reduce row: hidden x fp32
   uint32_t vocab_offset = 0;    // this rank's first lm_head row
   Parts4 qkvz_parts;            // the card's re-fused qkv‖z: q, k (k-heads), v, z (v-heads) x 128
@@ -53,7 +53,7 @@ struct Shapes {
 
 inline const model::ModelDesc& model_by_name(const std::string& s) {
   if (s == "qwen38") return model::qwen38();
-  throw std::runtime_error("probe_tp: --model '" + s + "' (qwen38: the dense GDN hybrid of spec 17 §R2; Agnes 3.0 Flash "
+  throw std::runtime_error("probe_tp: --model '" + s + "' (qwen38: the dense GDN hybrid; Agnes 3.0 Flash "
                            "was dropped 2026-11-07)");
 }
 
@@ -69,7 +69,7 @@ inline Shapes tp_shapes(const model::ModelDesc& d, uint32_t tp_rank, uint32_t tp
   using model::LinearId;
   need(tp_size >= 1, d, "tp_size must be >= 1");
   need(tp_rank < tp_size, d, "tp_rank " + std::to_string(tp_rank) + " >= tp_size " + std::to_string(tp_size));
-  need(!d.is_moe(), d, "a MoE model is not split this way (spec 17 §4.3); dense GDN hybrids only");
+  need(!d.is_moe(), d, "a MoE model is not split this way; dense GDN hybrids only");
   const uint32_t t = tp_size;
   need(d.gdn_k_heads % t == 0 && d.gdn_v_heads % t == 0, d, "GDN heads do not split evenly");
   need(d.fa_q_heads % t == 0 && d.fa_kv_heads % t == 0, d, "FA heads do not split evenly");

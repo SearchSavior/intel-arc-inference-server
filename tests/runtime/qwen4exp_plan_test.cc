@@ -1,31 +1,31 @@
-// Spec 21-QFN-v1b Task 5: Qwen3.8-Flash-Next's memory plan as device-free arithmetic (runtime/qwen4exp/
+// Qwen3.8-Flash-Next's memory plan as device-free arithmetic (runtime/qwen4exp/
 // qwen4exp_sizes.h). Host only. Every number is DERIVED from the descriptor and the loader's formulas
-// (loader/qwen4exp_layout.h); the test asserts the formulas and prints the values (plan 21-QFN-v1b Task 5 Step 1):
+// (loader/qwen4exp_layout.h); the test asserts the formulas and prints the values:
 //
 //   1. the persistent sizes: KV + indexer keys a position, the GDN state of 36 layers, a 262144-position plan,
 //      the PLE state on the PLE layer's device only, empty groups one line;
-//   2. layers_that_fit at 32768 / 131072 with the int8 head, Intel's forms and ours, one and two 32.53 GB cards
+//   2. layers_that_fit at 32768 / 131072 with the int8 head, one and two 32.53 GB cards
 //      and a 1.5 GB reserve: N fits and N + 1 does not (under any split on two cards);
-//   3. require_fits: the full model refused on two cards naming spec 22 (both forms), --layers 38 refused on
+//   3. require_fits: the full model refused on two cards naming the tier plan, --layers 38 refused on
 //      one card naming its bytes, the synthetic's N = 4 planned on one card;
-//   4. pp_split is runtime::pp_balance over pp_layer_bytes (16b's rule, no second one);
+//   4. pp_split is runtime::pp_balance over pp_layer_bytes (the pipeline-parallel rule, no second one);
 //   5. max_len_that_fits, describe's text, the host PLE table's bytes;
-//   6. spec 21-QFN-v1c: the decode list's launch counts (779 at 48 layers on one card, eager, two cards, the
+//   6. The decode list's launch counts (779 at 48 layers on one card, two cards, the
 //      injected run, the synthetic's 75), the decode scratch at 262144 (the score row is the term that scales),
 //      the plan with the scratch at --layers 18 (one card) and 38 (two) at 32768, the full model refused;
-//   7. spec 22a Task 1: the routed-expert budget (expert_budget) - for the published 48 layers, ours and Intel's
-//      forms, one and two 32.53 GB cards, the 1.5 GB reserve, the int8 head, max_len 4096 / 32768 / 131072 / 262144,
+//   7. The routed-expert budget (expert_budget) - for the published 48 layers, one and two 32.53 GB
+//      cards, the 1.5 GB reserve, the int8 head, max_len 4096 / 32768 / 131072 / 262144,
 //      with and without the MTP head and the prefill scratch: non_routed + the device's routed blocks == plan()'s
 //      total byte for byte, cache = capacity - reserve - non_routed (0 below), f = min(1, sum(cache) / routed_total).
 //      Every case prints `budget-json {...}`; `--budget-json FILE` also writes them to FILE, one a line (the
 //      projection's input, tools/oracle/offload_curve.py project).
-//   8. plan 21-QFN-v2b Task 1: the tensor-parallel form (q4_tp_card, tp_plan, tp_expert_budget) - each card's layer bytes
+//   8. The tensor-parallel form (q4_tp_card, tp_plan, tp_expert_budget) - each card's layer bytes
 //      the one-card layer's with every split part halved (the hyper-connections, router, indexer, small blocks and PLE
 //      whole), a token's reads a card (D, R) against the derivation (2.53 / 0.627 GB), and for both replication forms
 //      (the embedding and the MTP head on both cards; the embedding on card 0, the head on card 1) at the bench's and
 //      the server's configurations: each card's plan, cache, resident count a layer and f, the pinned total.
-//   9. PERF-36: the 4096-row prefill scratch's cost (pf_chunk_choice) - one card, pp, tp at the default settings.
-//   10. plan 21-QFN-v3e Task 1: the DFlash drafter's rows under --spec dflash - one card and pp: the plan carries
+//   9. The 4096-row prefill scratch's cost (pf_chunk_choice) - one card, pp, tp at the default settings.
+//   10. The DFlash drafter's rows under --spec dflash - one card and pp: the plan carries
 //       the drafter's weights and buffers (not the MTP head's), the total is the sum of the parts it lists, and the
 //       expert budget's cache on the drafter's card drops by them (f and the experts that fit before / after).
 #include <algorithm>
@@ -47,11 +47,10 @@
 namespace {
 
 namespace rq = runtime::qwen4exp;
-using model::Q4Form;
 using model::Q4Placement;
 using model::Qwen4ExpDesc;
 
-constexpr size_t kCard = 32530000000ull;   // memory_line()'s device total (spec 6 §8.4)
+constexpr size_t kCard = 32530000000ull;   // memory_line()'s device total
 constexpr size_t kReserve = 1500000000ull;  // runtime::kDefaultReserveGb
 
 template <class F>
@@ -65,12 +64,6 @@ void throws_naming(const std::string& what, F fn) {
   }
   if (!ok) std::fprintf(stderr, "expected a refusal naming '%s'\n", what.c_str());
   CHECK(ok);
-}
-
-Qwen4ExpDesc intel_desc() {
-  Qwen4ExpDesc d = model::qwen4exp();
-  d.forms = {Q4Form::Bf16, Q4Form::Bf16, Q4Form::Bf16, 128};
-  return d;
 }
 
 // Whether N layers fit `devices` cards under ANY placement (the brute force layers_that_fit must agree with).
@@ -96,15 +89,14 @@ int main(int argc, char** argv) {
     }
   }
   const Qwen4ExpDesc& ours = model::qwen4exp();
-  const Qwen4ExpDesc intel = intel_desc();
   const std::array<size_t, runtime::kPpDevices> caps = {kCard, kCard};
 
   // --- 1. the persistent sizes ---------------------------------------------------------------------------
   CHECK_EQ(rq::kv_bytes_per_pos(ours), size_t(12) * (2 * 512 * 2 + (128 / 2 + 8) / 4));
   CHECK_EQ(rq::kv_bytes_per_pos(ours), size_t(24792));
   CHECK_EQ(rq::gdn_state_bytes_per_layer(ours), size_t(48) * 128 * 128 * 4);
-  CHECK_EQ(rq::conv_ring_bytes_per_layer(ours), size_t(32) * 10240 * 2);   // open-work 28: 32 deep
-  CHECK_EQ(rq::ple_state_bytes(ours), size_t(64) + size_t(16) * 10240 * 2);   // 21-QFN-v1c: the 16-slot id and conv rings
+  CHECK_EQ(rq::conv_ring_bytes_per_layer(ours), size_t(32) * 10240 * 2);   // 32 deep
+  CHECK_EQ(rq::ple_state_bytes(ours), size_t(64) + size_t(16) * 10240 * 2);   // the 16-slot id and conv rings
   {
     const uint32_t L = 262144;
     const rq::PersistentSizes ps = rq::persistent_sizes(ours, Q4Placement::one(ours), 0, L);
@@ -126,8 +118,8 @@ int main(int argc, char** argv) {
   }
 
   // --- 2. N per card ---------------------------------------------------------------------------------------
-  uint32_t n_intel_1 = 0, n_intel_2 = 0;
-  for (const Qwen4ExpDesc* d : {&intel, &ours})
+  uint32_t n_ours_1 = 0, n_ours_2 = 0;
+  for (const Qwen4ExpDesc* d : {&ours})
     for (uint32_t L : {32768u, 131072u})
       for (uint32_t dev : {1u, 2u}) {
         const uint32_t n = rq::layers_that_fit(*d, dev, L, true, false, kCard, kReserve);
@@ -141,22 +133,21 @@ int main(int argc, char** argv) {
         rq::require_fits(p, caps, kReserve);
         const uint32_t n_mtp = rq::layers_that_fit(*d, dev, L, true, true, kCard, kReserve);
         CHECK(n_mtp <= n && any_fit(*d, n_mtp, dev, L, true) && !any_fit(*d, n_mtp + 1, dev, L, true));
-        std::printf("layers_that_fit (%s forms, int8 head, max_len %u, %u card(s) of %.2f GB, reserve %.1f GB): N = %u "
+        std::printf("layers_that_fit (int8 head, max_len %u, %u card(s) of %.2f GB, reserve %.1f GB): N = %u "
                     "(%u with the MTP head)\n  %s\n",
-                    d == &intel ? "Intel's" : "ours", L, dev, kCard / 1e9, kReserve / 1e9, n, n_mtp,
-                    rq::describe(p, pl, L, caps, kReserve).c_str());
-        if (d == &intel && L == 32768) (dev == 1 ? n_intel_1 : n_intel_2) = n;
+                    L, dev, kCard / 1e9, kReserve / 1e9, n, n_mtp, rq::describe(p, pl, L, caps, kReserve).c_str());
+        if (L == 32768) (dev == 1 ? n_ours_1 : n_ours_2) = n;
       }
 
   // --- 3. the refusals --------------------------------------------------------------------------------------
-  for (const Qwen4ExpDesc* d : {&intel, &ours}) {
+  for (const Qwen4ExpDesc* d : {&ours}) {
     const std::vector<rq::DevicePlan> full = rq::plan(*d, Q4Placement::two(*d, rq::pp_split(*d, 32768, true, false).split),
                                                       32768, true, false);
     CHECK(full[0].whole && !rq::fits(full, caps, kReserve));
     throws_naming("its routed experts partly in host memory", [&] { rq::require_fits(full, caps, kReserve); });
     throws_naming(std::to_string(kCard) + " B", [&] { rq::require_fits(full, caps, kReserve); });
   }
-  // plan 21-QFN-v2a Task 8: the expert tier - the whole model on two cards with the budget's fill fits (each device's
+  // the expert tier - the whole model on two cards with the budget's fill fits (each device's
   // arenas within its cache: the same count a layer), the planned weights less the host experts; the fill takes the
   // top n by the profile (ties to the lower id) or by id; the forced placements; a model that does not fit even with
   // every expert on host is refused naming the host bytes.
@@ -195,12 +186,12 @@ int main(int argc, char** argv) {
     rq::apply_tier(tiny, ours, rq::fill_tier(ours, b, nullptr, "none"));
     const std::array<size_t, runtime::kPpDevices> small = {size_t(4e9), size_t(4e9)};
     throws_naming("routed experts in pinned host memory", [&] { rq::require_fits(tiny, small, kReserve); });
-    std::printf("21-QFN-v2a: the whole model with the tier at 32768 on two cards: %u / %u experts a layer resident (f %.3f), "
+    std::printf("the whole model with the tier at 32768 on two cards: %u / %u experts a layer resident (f %.3f), "
                 "%.2f GB pinned\n", t.n_vram(0), t.n_vram(47), 1.0 - double(t.host_bytes(ours)) / (48.0 * 512 * eb),
                 t.host_bytes(ours) / 1e9);
   }
   {
-    const Qwen4ExpDesc t38 = rq::truncated(intel, 38);
+    const Qwen4ExpDesc t38 = rq::truncated(ours, 38);
     const std::vector<rq::DevicePlan> p = rq::plan(t38, Q4Placement::one(t38), 32768, true, false);
     CHECK(!p[0].whole);
     throws_naming("layers [0, 38)", [&] { rq::require_fits(p, caps, kReserve); });
@@ -216,17 +207,17 @@ int main(int argc, char** argv) {
     throws_naming("--layers 49", [&] { rq::truncated(ours, 49); });
   }
 
-  // --- 4. the split by bytes is 16b's ---------------------------------------------------------------------------
+  // --- 4. the split by bytes is the pipeline-parallel ---------------------------------------------------------------------------
   {
     const uint32_t L = 32768;
-    const Qwen4ExpDesc t = rq::truncated(intel, n_intel_2);
+    const Qwen4ExpDesc t = rq::truncated(ours, n_ours_2);
     const runtime::PpBalance b = rq::pp_split(t, L, true, false);
     const std::vector<size_t> lb = rq::pp_layer_bytes(t, L);
     CHECK_EQ(lb.size(), size_t(t.layers));
     CHECK_EQ(lb[0], loader::q4_layer_bytes(t, 0).total() + rq::gdn_state_bytes_per_layer(t) + rq::conv_ring_bytes_per_layer(t));
     CHECK_EQ(lb[1], loader::q4_layer_bytes(t, 1).total() + rq::gdn_state_bytes_per_layer(t) + rq::conv_ring_bytes_per_layer(t) +
                         rq::ple_state_bytes(t));
-    CHECK_EQ(lb[3], loader::q4_layer_bytes(t, 3).total() + size_t(L) * 2048 + size_t(L / 4) * 72 + 8 * 256);   // 21-QFN-v1c: 8 tail slots
+    CHECK_EQ(lb[3], loader::q4_layer_bytes(t, 3).total() + size_t(L) * 2048 + size_t(L / 4) * 72 + 8 * 256);   // 8 tail slots
     const size_t ctl = sizeof(runtime::Control), rope = t.rope_table_bytes(L);
     const runtime::PpBalance direct = runtime::pp_balance(
         lb, loader::q4_embed_bytes(t) + rope + ctl, loader::q4_final_mixer_bytes(t) + loader::q4_lm_head_bytes(t, true) + rope + ctl);
@@ -234,76 +225,74 @@ int main(int argc, char** argv) {
     // the plan's totals add up the same terms
     const std::vector<rq::DevicePlan> p = rq::plan(t, Q4Placement::two(t, b.split), L, true, false);
     CHECK_EQ(p[0].weights + p[1].weights, loader::q4_device_weight_bytes(t, Q4Placement::one(t), 0, true, false));
-    std::printf("pp_split (Intel's forms, %u layers, max_len %u): split %u, device 0 %zu B, device 1 %zu B (16b's "
+    std::printf("pp_split (%u layers, max_len %u): split %u, device 0 %zu B, device 1 %zu B (16b's "
                 "pp_balance)\n", t.layers, L, b.split, b.dev0, b.dev1);
   }
 
   // --- 5. max_len_that_fits, describe, the host table --------------------------------------------------------
   {
-    const Qwen4ExpDesc t = rq::truncated(intel, n_intel_1);
+    const Qwen4ExpDesc t = rq::truncated(ours, n_ours_1);
     const uint32_t len = rq::max_len_that_fits(t, Q4Placement::one(t), true, false, caps, kReserve);
     CHECK(len >= 32768 && len % runtime::kMaxLenQuantum == 0);
     CHECK(rq::fits(rq::plan(t, Q4Placement::one(t), len, true, false), caps, kReserve));
     if (len < 262144) CHECK(!rq::fits(rq::plan(t, Q4Placement::one(t), len + runtime::kMaxLenQuantum, true, false), caps, kReserve));
     const std::string s = rq::describe(rq::plan(t, Q4Placement::one(t), len, true, false), Q4Placement::one(t), len, caps, kReserve);
-    CHECK(s.find("plan at max_len " + std::to_string(len) + " (one card, layers [0, " + std::to_string(n_intel_1) + "))") == 0);
+    CHECK(s.find("plan at max_len " + std::to_string(len) + " (one card, layers [0, " + std::to_string(n_ours_1) + "))") == 0);
     CHECK(s.find("device 0") != std::string::npos && s.find("weights") != std::string::npos);
-    std::printf("max_len_that_fits (Intel's forms, %u layers, one card): %u\n", n_intel_1, len);
+    std::printf("max_len_that_fits (%u layers, one card): %u\n", n_ours_1, len);
   }
   const size_t b16 = rq::host_ple_bytes(ours, loader::Q4PleScale::Bf16), f32 = rq::host_ple_bytes(ours, loader::Q4PleScale::F32);
   CHECK_EQ(b16, size_t(320001446) * (160 + 2));
   CHECK_EQ(f32, size_t(320001446) * (160 + 4));
-  // --- 6. spec 21-QFN-v1c: the decode list --------------------------------------------------------------------------
+  // --- 6. The decode list --------------------------------------------------------------------------
   {
-    const rq::Q4Attn F = rq::Q4Attn::Flash, E = rq::Q4Attn::Eager;
     const Q4Placement one = Q4Placement::one(ours);
-    CHECK_EQ(rq::decode_launches(ours, one, F), size_t(1 + 36 * 15 + 12 * 19 + 4 + 6));
-    CHECK_EQ(rq::decode_launches(ours, one, F), size_t(779));
-    CHECK_EQ(rq::decode_launches(ours, one, E), size_t(779 - 12));
-    CHECK_EQ(rq::decode_launches(ours, one, F, true), size_t(779 - 24));   // injected: no score / select
+    CHECK_EQ(rq::decode_launches(ours, one), size_t(1 + 36 * 15 + 12 * 19 + 4 + 6));
+    CHECK_EQ(rq::decode_launches(ours, one), size_t(779));
+    CHECK_EQ(rq::decode_launches(ours, one, true), size_t(779 - 24));   // injected: no score / select
     const Qwen4ExpDesc t4 = rq::truncated(ours, 4);
-    CHECK_EQ(rq::decode_launches(t4, Q4Placement::one(t4), F), size_t(1 + 3 * 15 + 19 + 4 + 6));
-    CHECK_EQ(rq::decode_launches(t4, Q4Placement::one(t4), F), size_t(75));
+    CHECK_EQ(rq::decode_launches(t4, Q4Placement::one(t4)), size_t(1 + 3 * 15 + 19 + 4 + 6));
+    CHECK_EQ(rq::decode_launches(t4, Q4Placement::one(t4)), size_t(75));
     for (uint32_t s : {2u, 24u, 47u}) {   // two cards: +1 (the materialising _Y_NN)
       const Q4Placement two = Q4Placement::two(ours, s);
-      CHECK_EQ(rq::decode_launches(ours, two, F), size_t(780));
-      CHECK_EQ(rq::device_launches(ours, two, 0, F) + rq::device_launches(ours, two, 1, F),
+      CHECK_EQ(rq::decode_launches(ours, two), size_t(780));
+      CHECK_EQ(rq::device_launches(ours, two, 0) + rq::device_launches(ours, two, 1),
                size_t(780));
     }
     // split at the PLE layer: device 1's PLE prologue folds nothing (the landed H is materialised) - +0
-    CHECK_EQ(rq::decode_launches(ours, Q4Placement::two(ours, 1), F), size_t(779));
-    CHECK_EQ(rq::decode_launches(t4, Q4Placement::two(t4, 2), F), size_t(76));
+    CHECK_EQ(rq::decode_launches(ours, Q4Placement::two(ours, 1)), size_t(779));
+    CHECK_EQ(rq::decode_launches(t4, Q4Placement::two(t4, 2)), size_t(76));
     // the scratch: the score row [M][max_len / 4] fp32 is the term that scales
-    const rq::ScratchSizes s32 = rq::scratch_sizes(ours, 32768, F), s256 = rq::scratch_sizes(ours, 262144, F);
+    const rq::ScratchSizes s32 = rq::scratch_sizes(ours, 32768), s256 = rq::scratch_sizes(ours, 262144);
     CHECK_EQ(s256.scores, size_t(65536) * 4);
     CHECK_EQ(s256.total() - s32.total(), s256.scores - s32.scores);
     CHECK_EQ(s256.list, size_t(12) * rq::kListRow * 4);
     CHECK_EQ(s256.partials, size_t(2) * 13312 * 4);   // q||gate||k||v S2 is the widest
     CHECK_EQ(rq::landing_layout(ours).resid_bytes, size_t(20480));
     CHECK_EQ(rq::landing_layout(ours).sumsq_bytes, size_t(0));
-    // the plan with the scratch: --layers 18 on one card and 38 on two at 32768 fit (Intel's forms), 48 refused
-    const Qwen4ExpDesc i18 = rq::truncated(intel, 18), i38 = rq::truncated(intel, 38);
+    // the plan with the scratch: --layers 18 on one card and 38 on two at 32768 fit, 48 refused
+    const Qwen4ExpDesc i18 = rq::truncated(ours, 18), i38 = rq::truncated(ours, 38);
     CHECK(rq::fits(rq::plan(i18, Q4Placement::one(i18), 32768, true, false), caps, kReserve));
     const Q4Placement p38 = rq::placement_for(i38, 2, 32768, true, false, kCard, kReserve);
     CHECK(rq::fits(rq::plan(i38, p38, 32768, true, false), caps, kReserve));
-    const Q4Placement p48 = Q4Placement::two(intel, rq::pp_split(intel, 32768, true, false).split);
-    throws_naming("its routed experts partly in host memory", [&] { rq::require_fits(rq::plan(intel, p48, 32768, true, false), caps, kReserve); });
+    const Q4Placement p48 = Q4Placement::two(ours, rq::pp_split(ours, 32768, true, false).split);
+    throws_naming("its routed experts partly in host memory", [&] { rq::require_fits(rq::plan(ours, p48, 32768, true, false), caps, kReserve); });
     const std::vector<rq::DevicePlan> pd = rq::plan(i18, Q4Placement::one(i18), 32768, true, false, true);
-    CHECK_EQ(pd[0].scratch, rq::scratch_sizes(i18, 32768, F).total() + rq::tap_bytes(i18));
-    std::printf("21-QFN-v1c: %zu launches a token at 48 layers on one card (flash), %zu eager, %zu injected, 75 at --layers 4, "
+    CHECK_EQ(pd[0].scratch, rq::scratch_sizes(i18, 32768).total() + rq::tap_bytes(i18));
+    std::printf("decode: %zu launches a token at 48 layers on one card, %zu injected, 75 at --layers 4, "
                 "+1 on two cards; decode scratch %zu B at 32768, %zu B at 262144; --layers 18 / 38 at 32768 "
-                "fit one / two cards (split %u)\n", rq::decode_launches(ours, one, F),
-                rq::decode_launches(ours, one, E), rq::decode_launches(ours, one, F, true),
+                "fit one / two cards (split %u)\n", rq::decode_launches(ours, one),
+                rq::decode_launches(ours, one, true),
                 s32.total(), s256.total(), p38.split);
   }
-  // --- 7. spec 21-QFN-v1d: the prefill chunk --------------------------------------------------------------------------
+  // --- 7. The prefill chunk --------------------------------------------------------------------------
   {
     // the launches per chunk (the formula, asserted; printed): a gated residual 4, a GDN layer 84, a QSA layer 73 +
     // score / select (sparse rows) + flash (dense rows) + sparse (sparse rows), the PLE layer + 31, device 0 + 1
-    // phase 2: gdn_chunk_q4_launches() is 9 (conv + l2norm in one launch), PERF-19: 6 (the intra-chunk stages in one
-    // launch). The MoE block, plan 2026-11-12: 9 (router,
+    // phase 2: gdn_chunk_q4_launches() is 9 (conv + l2norm in one launch): 6 (the intra-chunk stages in one
+    // launch). The MoE block: 9 (router,
     // route, the sort's three launches, gather, one fused GEMM a projection, combine; our int4 shared expert);
-    // phase 3 Task 8: the router and a||b are a slab re-lay + pf_gemm each - the MoE 10, a||b 2
+    // the router and a||b are a slab re-lay + pf_gemm each - the MoE 10, a||b 2
     const size_t moe = 10;
     const size_t gdn = 2 * 4 + 32 + 2 + rq::gdn_chunk_q4_launches() + 6 + moe,
                  qsa = 2 * 4 + 26 + 2 + 3 + 1 + 6 + moe, ple = 1 + 1 + 26 + 3;
@@ -330,7 +319,7 @@ int main(int argc, char** argv) {
                          Case{2000, 300, 1 + 3 * gdn + qsa + 4 + ple, "pos 2000 (51 dense of 300)"}}) {
       const size_t n = rq::prefill_chunk_launches(t4, one4, c.pos, c.C);
       CHECK_EQ(n, c.want);
-      std::printf("21-QFN-v1d: --layers 4 chunk at %s: %zu launches\n", c.what, n);
+      std::printf("prefill: --layers 4 chunk at %s: %zu launches\n", c.what, n);
     }
     CHECK_EQ(rq::prefill_chunk_launches(t4, one4, 4096, 2048, true), 1 + 3 * gdn + qsa + 1 + ple);   // injected
     const Q4Placement one48 = Q4Placement::one(ours);
@@ -344,11 +333,11 @@ int main(int argc, char** argv) {
     CHECK_EQ(rq::prefill_device_launches(ours, two, 0, 4096, 2048) + rq::prefill_device_launches(ours, two, 1, 4096, 2048),
              n48_s + 1);
     // the scratch: the score rows [kPfC][max_len / 4] fp32 are the term that scales
-    const Qwen4ExpDesc i18 = rq::truncated(intel, 18), i38 = rq::truncated(intel, 38);
+    const Qwen4ExpDesc i18 = rq::truncated(ours, 18), i38 = rq::truncated(ours, 38);
     const rq::PrefillSizes p32 = rq::prefill_sizes(i18, 32768), p128 = rq::prefill_sizes(i18, 131072);
     CHECK_EQ(p128.scores, size_t(2048) * 32768 * 4);
     CHECK_EQ(p128.total() - p32.total(), p128.scores - p32.scores);
-    // plan 2026-11-12 Task 7: one gate||up block (Intel's bf16 shared expert's copy), the mw sort's counts and items
+    // one gate||up block (lent memory, no chunk writes it), the mw sort's counts and items
     CHECK_EQ(p32.w, rq::pf_block_gu_bytes(i18));
     CHECK_EQ(p32.cnt, size_t(32) * 512 * 4);
     CHECK_EQ(rq::pf_items(i18, 2048), uint32_t(856));   // (20480 + 512 x 63) / 64 + 32
@@ -357,10 +346,10 @@ int main(int argc, char** argv) {
     CHECK(p32.total() > size_t(0.8e9) && p128.total() < size_t(2.2e9));
     CHECK_EQ(rq::pf_landing_layout(ours).resid_bytes, size_t(2048) * 10240 * 2);
     CHECK_EQ(rq::pf_landing_layout(ours).sumsq_bytes, size_t(0));
-    // the plan with prefill (Intel's forms, 32768): the prefill scratch is planned; the N that fit
+    // the plan with prefill (32768): the prefill scratch is planned; the N that fit
     const std::vector<rq::DevicePlan> pp = rq::plan(i18, Q4Placement::one(i18), 32768, true, false, false, true);
     CHECK_EQ(pp[0].prefill_scratch, p32.total() + rq::pf_ring_bytes(i18));   // + the read ahead's buffers and rows
-    // PERF-30: two cards walk the chunks in pairs - each device also holds the pair's first chunk's H, inj and y
+    // two cards walk the chunks in pairs - each device also holds the pair's first chunk's H, inj and y
     // rows; a pair reads through the read ahead when its rows together reach kPfRingMinRows (a chunk alone: its own)
     CHECK_EQ(rq::pf_pair_bytes(i18), size_t(2048) * (10240 * 2 + 4 * 4 + 2560 * 2));
     for (uint32_t dev = 0; dev < 2; ++dev)
@@ -369,12 +358,12 @@ int main(int argc, char** argv) {
     CHECK_EQ(rq::prefill_state(i18, 1, 0, 32768), p32.total() + rq::pf_ring_bytes(i18));
     CHECK(rq::pf_ring_staged(2048, 2048) && rq::pf_ring_staged(2048, 0) && rq::pf_ring_staged(640, 640));
     CHECK(!rq::pf_ring_staged(1279, 0) && !rq::pf_ring_staged(640, 639) && !rq::pf_ring_staged(64, 64));
-    const uint32_t n1d = rq::layers_that_fit(intel, 1, 32768, true, false, kCard, kReserve, false);
-    const uint32_t n1p = rq::layers_that_fit(intel, 1, 32768, true, false, kCard, kReserve, true);
-    const uint32_t n2d = rq::layers_that_fit(intel, 2, 32768, true, false, kCard, kReserve, false);
-    const uint32_t n2p = rq::layers_that_fit(intel, 2, 32768, true, false, kCard, kReserve, true);
+    const uint32_t n1d = rq::layers_that_fit(ours, 1, 32768, true, false, kCard, kReserve, false);
+    const uint32_t n1p = rq::layers_that_fit(ours, 1, 32768, true, false, kCard, kReserve, true);
+    const uint32_t n2d = rq::layers_that_fit(ours, 2, 32768, true, false, kCard, kReserve, false);
+    const uint32_t n2p = rq::layers_that_fit(ours, 2, 32768, true, false, kCard, kReserve, true);
     CHECK(n1p >= 1 && n1p <= n1d && n2p >= 1 && n2p <= n2d);
-    const Qwen4ExpDesc t1p = rq::truncated(intel, n1p), t2p = rq::truncated(intel, n2p);
+    const Qwen4ExpDesc t1p = rq::truncated(ours, n1p), t2p = rq::truncated(ours, n2p);
     CHECK(rq::fits(rq::plan(t1p, Q4Placement::one(t1p), 32768, true, false, false, true), caps, kReserve));
     const Q4Placement p2p = rq::placement_for(t2p, 2, 32768, true, false, kCard, kReserve, true);
     CHECK(rq::fits(rq::plan(t2p, p2p, 32768, true, false, false, true), caps, kReserve));
@@ -384,14 +373,14 @@ int main(int argc, char** argv) {
     const Q4Placement p38 = rq::placement_for(i38, 2, runtime::kMinAutoMaxLen, true, false, kCard, kReserve, true);
     const uint32_t len_2p = rq::max_len_that_fits(i38, p38, true, false, caps, kReserve, 0, true);
     CHECK(len_p <= len_d);
-    std::printf("21-QFN-v1d: 48 layers one card %zu launches a chunk at pos 0, %zu all sparse (+1 on two cards); prefill scratch "
+    std::printf("prefill: 48 layers one card %zu launches a chunk at pos 0, %zu all sparse (+1 on two cards); prefill scratch "
                 "--layers 18: %zu B at 32768 (scores %zu, weight batch %zu, xg %zu, GDN %zu, lists %zu), %zu B at 131072\n",
                 n48_0, n48_s, p32.total(), p32.scores, p32.w, p32.xg, p32.gdn, p32.lists, p128.total());
-    std::printf("21-QFN-v1d: Intel's forms at 32768 with the int8 head: layers_that_fit one card %u decode-only / %u with "
+    std::printf("prefill: at 32768 with the int8 head: layers_that_fit one card %u decode-only / %u with "
                 "prefill, two cards %u / %u; max_len auto --layers 18 one card %u decode-only / %u with prefill; --layers "
                 "38 two cards (split %u) %u with prefill\n", n1d, n1p, n2d, n2p, len_d, len_p, p38.split, len_2p);
   }
-  // --- 7. spec 22a: the routed-expert budget ------------------------------------------------------------------
+  // --- 7. The routed-expert budget ------------------------------------------------------------------
   double f_ours_32k = 0;
   {
     std::FILE* out = budget_path ? std::fopen(budget_path, "w") : nullptr;
@@ -403,7 +392,7 @@ int main(int argc, char** argv) {
     CHECK_EQ(block, size_t(1740800) + 870400);
     CHECK_EQ(loader::q4_layer_bytes(ours, 0).experts(), size_t(1336934400));
     size_t lines = 0;
-    for (const Qwen4ExpDesc* d : {&ours, &intel})
+    for (const Qwen4ExpDesc* d : {&ours})
       for (uint32_t devices : {1u, 2u})
         for (uint32_t L : {4096u, 32768u, 131072u, 262144u})
           for (bool mtp : {false, true})
@@ -435,17 +424,17 @@ int main(int argc, char** argv) {
               CHECK(j.front() == '{' && j.back() == '}' && j.find('\n') == std::string::npos);
               CHECK(j.find("\"max_len\":" + std::to_string(L) + ",") != std::string::npos);
               CHECK(j.find("\"devices\":" + std::to_string(devices) + ",") != std::string::npos);
-              CHECK(j.find(std::string("\"dense\":\"") + (d == &ours ? "int4" : "bf16") + "\"") != std::string::npos);
+              CHECK(j.find("\"dense\":\"int4\"") != std::string::npos);
               CHECK(j.find("\"cache\":[") != std::string::npos && j.find("\"f\":") != std::string::npos);
               std::printf("budget-json %s\n", j.c_str());
               if (out) std::fprintf(out, "%s\n", j.c_str());
               ++lines;
-              if (d == &ours && devices == 2 && L == 32768 && mtp && prefill) f_ours_32k = b.f();
+              if (devices == 2 && L == 32768 && mtp && prefill) f_ours_32k = b.f();
             }
-    CHECK_EQ(lines, size_t(64));
-    // The per-token byte model the projection reads (spec 22 §2's D and R; spec 21-QFN-v1 §3's table): R = 48 x 10 experts,
-    // R + D = every layer's read per token + the final mixer + the int8 lm_head; ours ~3.712 GB of D (spec 21-QFN-v1 §3).
-    for (const Qwen4ExpDesc* d : {&ours, &intel}) {
+    CHECK_EQ(lines, size_t(32));
+    // The per-token byte model the projection reads (D and R; table): R = 48 x 10 experts,
+    // R + D = every layer's read per token + the final mixer + the int8 lm_head; ours ~3.712 GB of D.
+    for (const Qwen4ExpDesc* d : {&ours}) {
       const rq::ExpertBudget b = rq::expert_budget(*d, Q4Placement::one(*d), 32768, true, true, true, caps, kReserve);
       size_t reads = 0;
       for (uint32_t l = 0; l < d->layers; ++l) reads += loader::q4_layer_read_per_token(*d, l);
@@ -454,8 +443,8 @@ int main(int argc, char** argv) {
                reads + loader::q4_final_mixer_bytes(*d) + loader::q4_lm_head_bytes(*d, true));
       CHECK(b.read_mtp_step > loader::q4_lm_head_bytes(*d, true) && b.read_mtp_step < loader::q4_mtp_bytes(*d) +
                                                                                        loader::q4_lm_head_bytes(*d, true));
-      std::printf("spec 22a: per decode token (%s forms): R %.3f GB, D %.3f GB (spec 21-QFN-v1 section 3: 1.253 / 3.712 for "
-                  "ours), an MTP draft step %.3f GB\n", d == &ours ? "ours" : "Intel's", b.read_routed / 1e9,
+      std::printf("offload: per decode token: R %.3f GB, D %.3f GB (derived: 1.253 / 3.712), an MTP "
+                  "draft step %.3f GB\n", b.read_routed / 1e9,
                   b.read_non_routed / 1e9, b.read_mtp_step / 1e9);
     }
     // Monotone in max_len: every term of the plan is non-decreasing, so the cache is not increasing.
@@ -467,12 +456,12 @@ int main(int argc, char** argv) {
       CHECK(f_at(4096) >= f_at(32768) && f_at(32768) >= f_at(131072) && f_at(131072) >= f_at(262144));
     }
     if (out) std::fclose(out);
-    // Spec 22 section 2's ~0.83 at 32k on two cards (derived there by hand); plan 22a's record states the difference.
-    std::printf("spec 22a: f (ours, two cards, 32768, int8 head + MTP head + prefill scratch) = %.4f against spec 22 "
-                "section 2's ~0.83 (%+.4f)%s%s\n", f_ours_32k, f_ours_32k - 0.83, budget_path ? "; budget lines -> " : "",
+    // section 2's ~0.83 at 32k on two cards (derived there by hand); record states the difference.
+    std::printf("offload: f (ours, two cards, 32768, int8 head + MTP head + prefill scratch) = %.4f against the offload model's "
+                "~0.83 (%+.4f)%s%s\n", f_ours_32k, f_ours_32k - 0.83, budget_path ? "; budget lines -> " : "",
                 budget_path ? budget_path : "");
   }
-  // --- 8. plan 21-QFN-v2b Task 1: tensor parallel ---------------------------------------------------------------
+  // --- 8. Tensor parallel ---------------------------------------------------------------
   {
     const Qwen4ExpDesc c0 = model::q4_tp_card(ours, 0), c1 = model::q4_tp_card(ours, 1);
     CHECK_EQ(c0.qkvz_n(), 8192u);
@@ -498,7 +487,7 @@ int main(int argc, char** argv) {
     const rq::ExpertBudget t0 = rq::tp_expert_budget(ours, Q4Placement::tp2(ours, model::Q4TpEnds::Split), 16384, true,
                                                      false, true, caps, kReserve);
     CHECK_EQ(2 * t0.read_routed, pp.read_routed);
-    std::printf("plan 21-QFN-v2b: a card's reads a token: D %.3f GB (derivation 2.53: the hyper-connections 1.29 whole + "
+    std::printf("tp plan: a card's reads a token: D %.3f GB (derivation 2.53: the hyper-connections 1.29 whole + "
                 "half of the rest - it halved the router, indexer and PLE projections, which stay whole), R %.3f GB "
                 "(0.627); one card's D %.3f, R %.3f\n", t0.read_non_routed / 1e9, t0.read_routed / 1e9,
                 pp.read_non_routed / 1e9, pp.read_routed / 1e9);
@@ -512,7 +501,7 @@ int main(int argc, char** argv) {
                          Cfg{"b70-serve (65536, the MTP head, prefill)", 65536, true, true}}) {
       const rq::ExpertBudget p2 = rq::expert_budget(ours, Q4Placement::two(ours, rq::pp_split(ours, g.max_len, true, g.mtp, true).split),
                                                     g.max_len, true, g.mtp, g.prefill, caps, kReserve);
-      std::printf("plan 21-QFN-v2b: %s: pp f %.4f (cache %.3f / %.3f GB)\n", g.what, p2.f(), p2.cache[0] / 1e9, p2.cache[1] / 1e9);
+      std::printf("tp plan: %s: pp f %.4f (cache %.3f / %.3f GB)\n", g.what, p2.f(), p2.cache[0] / 1e9, p2.cache[1] / 1e9);
       for (model::Q4TpEnds e : {model::Q4TpEnds::Both, model::Q4TpEnds::Split}) {
         const Q4Placement tp = Q4Placement::tp2(ours, e);
         const std::vector<rq::DevicePlan> pl = rq::tp_plan(ours, tp, g.max_len, true, g.mtp, false, g.prefill);
@@ -523,17 +512,17 @@ int main(int argc, char** argv) {
           CHECK_EQ(b.non_routed[r] + routed, pl[r].total());
           const uint32_t n = uint32_t(rq::tp_card_f(b, r) * 512 + 0.5);
           host += size_t(48) * (512 - n) * b.expert_bytes;
-          std::printf("plan 21-QFN-v2b:   tp ends %s card %u: weights %.3f GB (non-routed %.3f), kv %.3f, state+scratch+link "
+          std::printf("tp plan:   tp ends %s card %u: weights %.3f GB (non-routed %.3f), kv %.3f, state+scratch+link "
                       "%.3f, prefill %.3f; cache %.3f GB -> %u experts a layer, f %.4f\n", model::q4_tp_ends_name(e), r,
                       pl[r].weights / 1e9, (pl[r].weights - routed) / 1e9, pl[r].kv / 1e9, pl[r].decode_state / 1e9,
                       pl[r].prefill_scratch / 1e9, b.cache[r] / 1e9, n, rq::tp_card_f(b, r));
         }
-        std::printf("plan 21-QFN-v2b:   tp ends %s: pinned %.2f GB (the PLE table %.2f + both cards' host halves %.2f)\n",
+        std::printf("tp plan:   tp ends %s: pinned %.2f GB (the PLE table %.2f + both cards' host halves %.2f)\n",
                     model::q4_tp_ends_name(e), (ple + host) / 1e9, ple / 1e9, host / 1e9);
       }
     }
   }
-  // --- 9. PERF-36: the prompt pass's chunk rows (pf_chunk_choice) ----------------------------------------------------
+  // --- 9. The prompt pass's chunk rows (pf_chunk_choice) ----------------------------------------------------
   // The 4096-row scratch against the 2048-row one at the default settings (the int8 head, the MTP head, the 1.5 GB
   // reserve, 32.53 GB cards) - the whole model one card, pp (the split chosen at 2048) and tp (the embedding on card 0):
   // what it adds to each card's plan (the prompt pass's experts), what of that decode keeps out of the experts' reach,
@@ -566,11 +555,11 @@ int main(int argc, char** argv) {
         const size_t eb = f.tp ? bn.expert_bytes : xb;
         for (uint32_t i = 0; i < bn.devices; ++i) {
           CHECK(c.grow[i] > c.held[i] && c.held[i] > 0);
-          std::printf("PERF-36: %s at %u, card %u: the 4096-row scratch adds %.3f GB (%zu experts%s of %zu cached), decode "
+          std::printf("wide scratch: %s at %u, card %u: the 4096-row scratch adds %.3f GB (%zu experts%s of %zu cached), decode "
                       "keeps %.3f GB of it (%zu)\n", f.what, L, i, c.grow[i] / 1e9, c.grow[i] / eb, f.tp ? " halves" : "",
                       bn.cache[i] / eb, c.held[i] / 1e9, c.held[i] / eb);
         }
-        std::printf("PERF-36: %s at %u: projected decode %.3f -> %.3f ms a token (%+.2f %%, uniform routes): %u rows\n",
+        std::printf("wide scratch: %s at %u: projected decode %.3f -> %.3f ms a token (%+.2f %%, uniform routes): %u rows\n",
                     f.what, L, c.ms_narrow, c.ms_wide, 100 * (c.ms_wide / c.ms_narrow - 1), c.rows);
         if (!f.tp && bn.devices == 2) CHECK_EQ(c.rows, rq::kPfCWide);   // pp: the wide chunk at every length (2026-11-27)
       }
@@ -583,10 +572,10 @@ int main(int argc, char** argv) {
                             false);
     CHECK_EQ(c18.rows, rq::kPfCWide);
     CHECK(rq::fits(rq::plan(i18, p18, 32768, true, false, false, true, rq::kPfCWide), caps, kReserve));
-    std::printf("PERF-36: --layers 18 one card at 32768 (every expert resident): %u rows, the scratch +%.3f GB\n", c18.rows,
+    std::printf("wide scratch: --layers 18 one card at 32768 (every expert resident): %u rows, the scratch +%.3f GB\n", c18.rows,
                 c18.grow[0] / 1e9);
   }
-  // --- 10. plan 21-QFN-v3e Task 1: the DFlash drafter's rows (--spec dflash) --------------------------------------
+  // --- 10. The DFlash drafter's rows (--spec dflash) --------------------------------------
   {
     model::DFlashDesc dd;
     dd.version = 2;
@@ -616,8 +605,8 @@ int main(int argc, char** argv) {
     const size_t want = rq::dflash_plan_bytes(dd, ours.hidden, ours.vocab, L, i8);
     CHECK(want > weights);
     const size_t verify_extra =
-        rq::scratch_sizes(ours, L, rq::kDefaultQ4Attn, rq::kVerifyRows).total() -
-        rq::scratch_sizes(ours, L, rq::kDefaultQ4Attn, rq::kM).total();
+        rq::scratch_sizes(ours, L, rq::kVerifyRows).total() -
+        rq::scratch_sizes(ours, L, rq::kM).total();
     // one card: the drafter's bytes in `drafter`, the head's not in `weights`, the total the sum of its parts
     const auto p0 = rq::plan(ours, Q4Placement::one(ours), L, true, false);
     const auto pm = rq::plan(ours, Q4Placement::one(ours), L, true, true);
@@ -650,8 +639,8 @@ int main(int argc, char** argv) {
                 weights / 1e9, (want - weights) / 1e9, want / 1e9, b0.cache[1] / b0.expert_bytes,
                 bd.cache[1] / bd.expert_bytes, b0.f(), bd.f(), pd[0].total() / 1e9);
   }
-  std::printf("qwen4exp_plan_test OK: N at 32768 with Intel's forms = %u on one card, %u on two; the host PLE table "
+  std::printf("qwen4exp_plan_test OK: N at 32768 = %u on one card, %u on two; the host PLE table "
               "%zu B (%.2f GB, bf16 scales) / %zu B (%.2f GB, f32); the full model refused without the expert tier\n",
-              n_intel_1, n_intel_2, b16, b16 / 1e9, f32, f32 / 1e9);
+              n_ours_1, n_ours_2, b16, b16 / 1e9, f32, f32 / 1e9);
   return 0;
 }

@@ -1,7 +1,7 @@
 #pragma once
 #include <string>
 
-// Which backend Engine::prefill() runs a chunk on (spec 2.1 §3.2 / §3.5). Header-only and
+// Which backend Engine::prefill() runs a chunk on. Header-only and
 // dependency-free so runtime/engine.h (the decode library) can name it without linking the
 // prefill host library. Both run every GEMM on the Level Zero list; L0Int8 is L0 for
 // everything but the int4 linears (attention, GDN, norms, the head, replay and the launch
@@ -9,10 +9,10 @@
 namespace runtime {
 
 enum class PrefillBackend {
-  L0,        // spec 2.1: every GEMM on the Level Zero list, no host waits (the default)
-  L0Int8,    // spec 5: L0, with the int4 linears on the h8 int8 path (opt-in); on a dense model every prompt linear
-             // (PERF-113, the owner's ruling of 2026-11-21: the mixer linears too); a MoE model: W4A8 routed experts
-             // only, its mixer linears bf16 (open-work 16, runtime::l0_int8_bf16_linear)
+  L0,        // every GEMM on the Level Zero list, no host waits (the default)
+  L0Int8,    // L0, with the int4 linears on the h8 int8 path (opt-in); on a dense model every prompt linear
+             // (since 2026-11-21 the mixer linears too); a MoE model: W4A8 routed experts
+             // only, its mixer linears bf16 (runtime::l0_int8_bf16_linear)
 };
 
 inline const char* prefill_backend_name(PrefillBackend b) {

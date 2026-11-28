@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <map>
 #include <string>
 #include <utility>
@@ -46,7 +47,7 @@ struct FileRange {
 class SafetensorsSet {
  public:
   explicit SafetensorsSet(const std::string& snapshot_dir);
-  // Spec 19b: `single_file_ok` also opens a directory with no index and one `model.safetensors` (every published
+  // `single_file_ok` also opens a directory with no index and one `model.safetensors` (every published
   // DFlash drafter ships that way): its header is the manifest. Without it - every target loader - a missing index
   // is the error it always was.
   SafetensorsSet(const std::string& snapshot_dir, bool single_file_ok);
@@ -88,6 +89,33 @@ class SafetensorsSet {
   std::vector<size_t> data_start_;   // per file: 8 + header_len
   std::vector<std::string> names_;
   std::map<std::string, TensorInfo> tensors_;
+};
+
+// The checkpoint read one layer ahead of the repack: layer l + 1's tensors (`prefix` + "layers.<l>.") are read from
+// the disk into the mapping (SafetensorsSet::read_mapped, kReaders O_DIRECT readers) while layer l is repacked, and
+// layer l - 1's memory is given back to the file once layer l's read is in. Before it Flash-Next's repack read the
+// mappings a page fault at a time (0.3 GB/s), then through the page cache with buffered preads (0.5-0.9 GB/s beside
+// the PLE table's reads). Nothing may read layer l's tensors before before(l) returns.
+class LayerReadAhead {
+ public:
+  static constexpr unsigned kReaders = 4;
+  LayerReadAhead(const SafetensorsSet& set, const std::string& prefix, uint32_t layers);
+  ~LayerReadAhead();
+  // Before layer l's repack (layer l - 1's is done): waits for its read (started here when it was not), gives layer
+  // l - 1's memory back, then starts layer l + 1's.
+  void before(uint32_t l);
+  double waited() const { return waited_; }
+  std::string line() const;
+
+ private:
+  void start(uint32_t l);
+  const SafetensorsSet& set_;
+  std::vector<std::vector<const TensorInfo*>> by_;
+  std::vector<std::vector<FileRange>> read_;   // per layer: the ranges read_mapped holds until the release
+  std::future<size_t> ahead_;
+  uint32_t next_ = 0;
+  size_t bytes_ = 0;
+  double read_s_ = 0, waited_ = 0;
 };
 
 }  // namespace loader

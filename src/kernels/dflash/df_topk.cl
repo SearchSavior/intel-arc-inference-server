@@ -1,4 +1,4 @@
-// df_topk.cl - spec 19b: the TOPK (16) best head logits per draft row (spec 19 §2 "Candidate selector": the head
+// df_topk.cl - the TOPK (16) best head logits per draft row (the head
 // keeps the top 16 ids per mask row with their logits), in two fixed stages - no atomics, so a replayed list gives
 // the same bits (argmax.cl's argument, generalised from 1 to TOPK). Twin: tests/kernels/dflash_ref.h topk().
 //

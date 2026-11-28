@@ -1,14 +1,13 @@
-// qwen4exp_partial_test - spec 21-QFN-v1c Task 3: the development mode on the REAL checkpoint, one card (Intel's
-// checkpoint at --layers N - 18 by default: what fits one B70 with its bf16 dense layers). kolibri_partial_test's
-// arrangement:
+// qwen4exp_partial_test - the development mode on the REAL checkpoint, one card (our export
+// at --layers N - 18 by default). kolibri_partial_test's arrangement:
 //
-//   * the tap: the engine's H after each layer l < N against the FULL reference's H.L<l> (qwen4exp_oracle.sh intel:
+//   * the tap: the engine's H after each layer l < N against the FULL reference's H.L<l> (qwen4exp_oracle.sh ours:
 //     the reference's own forward through all 48 layers, whose first N layers are exactly what the truncated engine
 //     computes) - cosine per row over the activation tail: median >= 0.9998 and min >= 0.99 (PROPOSED), printed per
 //     layer
 //   * the routing diagnostic and gate S for the layers < N against the full reference (B70_Q4_TIE_TOL /
 //     B70_Q4_SEL_TOL, as qwen4exp_golden_test)
-//   * the token gate (tie-aware) against the TRUNCATED reference (qwen4exp_oracle.sh intel-layers N: transformers
+//   * the token gate (tie-aware) against the TRUNCATED reference (qwen4exp_oracle.sh layers N: transformers
 //     cut to N layers then the final mixer and lm_head, as the engine runs)
 //
 // argv: <checkpoint> <full oracle dir> <truncated oracle dir> [N] [int8]
@@ -70,8 +69,8 @@ int main(int argc, char** argv) {
         golden::exists(cut_dir + "/" + p + ".ids"))
       prompts.push_back(p);
   if (prompts.empty()) {
-    std::printf("SKIP: no prompt has both %s/<p>.golden.safetensors and %s/<p>.{ids,golden.safetensors} (21-QFN-v1a's real "
-                "sets: qwen4exp_oracle.sh intel and intel-layers %u)\n", full_dir.c_str(), cut_dir.c_str(), o.layers);
+    std::printf("SKIP: no prompt has both %s/<p>.golden.safetensors and %s/<p>.{ids,golden.safetensors} (the real "
+                "sets: qwen4exp_oracle.sh ours and layers %u)\n", full_dir.c_str(), cut_dir.c_str(), o.layers);
     return 77;
   }
   const model::Qwen4ExpDesc pre = loader::qwen4exp_checkpoint_desc(snap, o.layers);

@@ -1,11 +1,11 @@
-// Plan 21-QFN-v2a Task 8: the expert tier on the card (GPU only; labels checkpoint;qwen4exp, + pp for two cards), on the
+// the expert tier on the card (GPU only; labels checkpoint;qwen4exp, + pp for two cards), on the
 // synthetic real-width checkpoint (ours: 4 layers, 512 experts, the MTP head).
 //
 //   qwen4exp_tier_test <checkpoint> <ids> 1|pp2   O0 / O1 - residency never changes arithmetic. Placements: the
-//       direct binaries (B70_Q4_EXPERTS=direct), then the table with every expert in VRAM ("all"), none (every expert
-//       read from pinned host memory), random:0.5:7 and an adversarial one (each layer's most-routed half of the
-//       experts - by the direct run's prefill routes - in host memory, the rest in VRAM, so an arena slot is never
-//       the expert id). Each placement runs plain and with the MTP head, each compared bitwise with the direct run of
+//       the table with every expert in VRAM ("all", the reference), none (every expert read from pinned host
+//       memory), random:0.5:7 and an adversarial one (each layer's most-routed half of the experts - by the
+//       reference run's prefill routes - in host memory, the rest in VRAM, so an arena slot is never
+//       the expert id). Each placement runs plain and with the MTP head, each compared bitwise with the reference run of
 //       the same kind, the first difference named:
 //         plain (no head): a 2200-id prompt by prefill in chunks (every chunk's routes and selections), 8 decode
 //           steps (logits, routes, selections and diagnostics, every layer's state, the PLE ids after each),
@@ -20,17 +20,17 @@
 //       refuses a wrong upload: under random:0.5:7, after the load, one word of a host mirror, one word of a VRAM
 //       arena, or two table entries swapped - the construction throws naming that layer and expert; the untouched
 //       load constructs and reports its words checked.
-//       Plan 21-QFN-v3a Task 0: after each plain decode step the engine's miss count (read_step_misses: the route rows
+//       after each plain decode step the engine's miss count (read_step_misses: the route rows
 //       against the device's expert table) equals the count from the placement's own table (ExpertTier::resident).
-//   ... 1|pp2 cpu   PERF-124: the same with every host-memory expert computed on the CPU (CpuExperts::Mode::All: the
-//       decode and verify lists' hand-off at M = 1..4), still bitwise the direct run.
+//   ... 1|pp2 cpu   the same with every host-memory expert computed on the CPU (CpuExperts::Mode::All: the
+//       decode and verify lists' hand-off at M = 1..4), still bitwise the reference run.
 //   qwen4exp_tier_test <checkpoint> <ids> tp2 [cpu]   --parallel tp (Qwen4ExpTpEngine; each card's half experts in its
 //       own tier, the same forced placement on both cards), plain and with the MTP head (whole on card 1). The prompt
 //       is fed by decode (tp's prefill is held to a cosine bar, not bitwise), its first kTpPrompt ids, then as above: 8
 //       forced decode steps (each step's logits, both cards' H and route rows), 8 generated ids; with the head, verify
 //       at M = 2, 3, 4 (every row's logits and id), commit(1), 4 generated ids. Each placement (all, none,
 //       random:0.5:7) bitwise tp's "all" run of the same kind, the first difference named; and every run's ids the pp2
-//       direct run's (the same flow on Qwen4ExpEngine, split 2) - tp's rule against pp. With `cpu` every host-memory
+//       reference run's (the same flow on Qwen4ExpEngine, split 2) - tp's rule against pp. With `cpu` every host-memory
 //       half expert is computed on the CPU (each card's partial, the all-reduce unchanged).
 // Exit 77 (SKIP) without the checkpoint or, for pp2 / tp2, with one GPU.
 #include <algorithm>
@@ -87,7 +87,7 @@ void add_state(Rec& r, rq::Qwen4ExpEngine& e, const std::string& at, bool step =
   for (size_t l = 0; l < s.layers.size(); ++l) r.add(at + ": layer " + std::to_string(l) + "'s state", s.layers[l]);
 }
 
-// The run (the header); `counts` (the direct run's): every layer's prefill routes counted per expert.
+// The run (the header); `counts` (the reference run's): every layer's prefill routes counted per expert.
 Rec run(rq::Qwen4ExpEngine& e, const Ids& prompt, const Ids& force, std::vector<uint32_t>* counts) {
   const model::Qwen4ExpDesc& d = e.model().desc;
   Rec r;
@@ -151,7 +151,7 @@ Rec run(rq::Qwen4ExpEngine& e, const Ids& prompt, const Ids& force, std::vector<
   return r;
 }
 
-// rig.eng over a load at `tier` (null: the loader's own - every expert resident, or B70_Q4_EXPERTS=direct's form).
+// rig.eng over a load at `tier` (null: the loader's own, every expert resident).
 void build(qwen4exp_rig::Rig& rig, const std::string& snap, const qwen4exp_rig::Options& o, const rq::ExpertTier* tier) {
   rig.eng.reset();
   qwen4exp_rig::open(rig, o.devices);
@@ -182,16 +182,14 @@ int residency(const std::string& snap, const Ids& prompt, const Ids& force, uint
   Rec ref[2];
   for (const bool mtp : {false, true}) {
     o.mtp = mtp;
-    ::setenv("B70_Q4_EXPERTS", "direct", 1);
     build(rig, snap, o, nullptr);
-    ::unsetenv("B70_Q4_EXPERTS");
     ref[mtp] = run(*rig.eng, prompt, force, mtp ? nullptr : &counts);
-    std::printf("O0 %s, %u card(s): the direct form, %zu parts recorded\n", mtp ? "with the MTP head" : "plain", devices,
+    std::printf("O0 %s, %u card(s): the reference (all resident), %zu parts recorded\n", mtp ? "with the MTP head" : "plain", devices,
                 ref[mtp].parts.size());
   }
   // adversarial: each layer's most-routed half in host memory (ties to the lower id, as fill_tier's ranking)
   rq::ExpertTier adv = rq::all_resident(d);
-  adv.source = "adversarial (the direct run's most-routed half of each layer in host memory)";
+  adv.source = "adversarial (the reference run's most-routed half of each layer in host memory)";
   for (uint32_t l = 0; l < d.layers; ++l) {
     std::vector<uint32_t> o2(d.experts);
     for (uint32_t e = 0; e < d.experts; ++e) o2[e] = e;
@@ -215,7 +213,7 @@ int residency(const std::string& snap, const Ids& prompt, const Ids& force, uint
                   name.c_str(), mtp ? "with the MTP head" : "plain", devices,
                   size_t(d.layers) * d.experts - std::count(tier.vram.begin(), tier.vram.end(), uint8_t(1)),
                   rig.eng->model().mirror_bytes, rig.eng->expert_words_checked(),
-                  diff.empty() ? "BITWISE the direct form's" : "DIFFERS first at ", diff.c_str());
+                  diff.empty() ? "BITWISE the reference's" : "DIFFERS first at ", diff.c_str());
       bad += !diff.empty();
     }
   return bad + g_miss_bad;
@@ -280,12 +278,10 @@ int tensor_parallel(const std::string& snap, const Ids& prompt, const Ids& force
   Ids pp_ids[2];
   for (const bool mtp : {false, true}) {
     o.mtp = mtp;
-    ::setenv("B70_Q4_EXPERTS", "direct", 1);
     build(rig, snap, o, nullptr);
-    ::unsetenv("B70_Q4_EXPERTS");
     Rec unused;
     run_fed(*rig.eng, fed, force, unused, pp_ids[mtp]);
-    std::printf("tp2: pp2's direct form %s, %zu ids recorded\n", mtp ? "with the MTP head" : "plain", pp_ids[mtp].size());
+    std::printf("tp2: pp2's reference %s, %zu ids recorded\n", mtp ? "with the MTP head" : "plain", pp_ids[mtp].size());
   }
   rig.eng.reset();
   const std::vector<std::pair<std::string, rq::ExpertTier>> placements = {
@@ -309,14 +305,14 @@ int tensor_parallel(const std::string& snap, const Ids& prompt, const Ids& force
       if (name == "all") {
         ref[mtp] = std::move(got);
         std::printf("tp2 %s %s: the reference; ids %s\n", name.c_str(), kind,
-                    same_ids ? "the pp2 direct run's" : "DIFFER from the pp2 direct run's");
+                    same_ids ? "the pp2 reference run's" : "DIFFER from the pp2 reference run's");
         continue;
       }
       const std::string diff = first_difference(got, ref[mtp]);
       std::printf("tp2 %s %s: %zu experts' halves a card in host memory, the CPU %s - %s%s; ids %s\n", name.c_str(),
                   kind, host, e->cpu_experts() ? "computes them" : "off (read over PCIe)",
                   diff.empty() ? "BITWISE tp's all-resident run" : "DIFFERS first at ", diff.c_str(),
-                  same_ids ? "the pp2 direct run's" : "DIFFER from the pp2 direct run's");
+                  same_ids ? "the pp2 reference run's" : "DIFFER from the pp2 reference run's");
       bad += !diff.empty();
       bad += g_cpu == rq::CpuExperts::Mode::All && host > 0 && !e->cpu_experts();   // asked for and none built
     }

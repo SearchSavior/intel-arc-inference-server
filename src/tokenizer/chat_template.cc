@@ -127,10 +127,10 @@ Template::Template(const std::string& dir, const std::string& template_file) : i
   const nlohmann::json config = nlohmann::json::parse(slurp(dir + "/tokenizer_config.json"));
   impl_->bos = token_string(config, "bos_token");
   impl_->eos = token_string(config, "eos_token");
-  // Spec 20e: a checkpoint without chat_template.jinja keeps its template as tokenizer_config.json's
-  // "chat_template" string - transformers' older layout, which Kolibri-1's release (and 20b's
+  // a checkpoint without chat_template.jinja keeps its template as tokenizer_config.json's
+  // "chat_template" string - transformers' older layout, which Kolibri-1's release (and Kolibri's
   // export of it) uses. transformers reads the .jinja first when both exist; so does this.
-  // Spec 23e: an explicit file (b70-serve --chat-template) replaces both.
+  // an explicit file (b70-serve --chat-template) replaces both.
   const std::string jinja_path = dir + "/chat_template.jinja";
   std::string template_source, origin;
   if (!template_file.empty()) {

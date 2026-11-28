@@ -29,10 +29,10 @@ inline void repack_int4_layout1(const uint32_t* qweight, const uint16_t* scales,
     }
 }
 
-// PERF-111: a gemv's tiles from the [n_tile][k] order above (k inner: one sub-group's slab of K contiguous) to
+// a gemv's tiles from the [n_tile][k] order above (k inner: one sub-group's slab of K contiguous) to
 // [k][n_tile] (GEMV_KMAJOR), so a launch's sub-groups read neighbouring tiles at each k step. tile_bytes is 544
 // for int4 layout 1 (k = 64-K group), 256 for gemv_i8w (k = 16-K step) and gemv_bf16 (k = 8-K step).
-// `block` B > 1 (PERF-111's K-blocked form, the kernels' GEMV_KMAJOR_B): B consecutive k steps of a tile kept
+// `block` B > 1 (K-blocked form, the kernels' GEMV_KMAJOR_B): B consecutive k steps of a tile kept
 // together, the B-step blocks in k-major order - (k, nt) at ((k / B) n_tiles + nt) B + k % B; 1 is plain k-major.
 inline void tiles_k_major(const void* src, size_t n_tiles, size_t k_steps, size_t tile_bytes, void* dst,
                           size_t block = 1) {

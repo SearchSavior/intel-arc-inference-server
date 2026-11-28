@@ -1,5 +1,5 @@
-// Does the int4->bf16 dequant hide behind the GEMM? (spec 2, plan 6c Task 4,
-// promoted to a standalone probe by the controller's probe-first ruling.)
+// Does the int4->bf16 dequant hide behind the GEMM? (
+// promoted to a standalone probe.)
 //
 // The question is NOT whether double-buffering removes a data dependency --
 // it obviously does -- but whether the driver runs an L0 immediate command

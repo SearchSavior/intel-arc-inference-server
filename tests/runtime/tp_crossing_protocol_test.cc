@@ -1,4 +1,4 @@
-// Spec 17a (plan 17a Task 1): the TP all-reduce's protocol (tools/probe/tp_protocol.h, the host mirror of
+// the TP all-reduce's protocol (tools/probe/tp_protocol.h, the host mirror of
 // tools/probe/probe_tp.cl's tp_send / tp_wait and probe_tp's CPU-sum thread) on host threads, beside
 // pp_protocol_test. Two "card" threads and, for routes (H) / (H'), the CPU-sum thread. What it proves, on every
 // route (P push, P pull, host-mbox, H host-bar, H' host-read):

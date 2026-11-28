@@ -197,7 +197,7 @@ int judged(E& engine, const loader::Inkling2Checkpoint& checkpoint, int argc, ch
 }  // namespace
 
 int main(int argc, char** argv) {
-  // Any mode: an argument dflash=DIR (plan 41k) loads the DFlash 2 drafter from DIR in DSpark's place.
+  // Any mode: an argument dflash=DIR loads the DFlash 2 drafter from DIR in DSpark's place.
   std::string dflash;
   for (int i = 1; i < argc; ++i)
     if (std::string_view(argv[i]).starts_with("dflash=")) {

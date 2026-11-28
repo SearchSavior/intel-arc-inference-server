@@ -23,7 +23,7 @@ struct DeviceWeight {
   l0::Mem mem;                 // the canonical bytes on device
   // Layout 0's real, independent f16 [K/64][N] allocation. Null for layout 1
   // (scales are inline in mem) and for bf16 weights. For the int8 `lm_head`
-  // (spec 9) it is the fp32 [N] per-row scale allocation.
+  // it is the fp32 [N] per-row scale allocation.
   std::unique_ptr<l0::Mem> scales;
   model::GemvShape shape;      // K, N, S, layout as the kernel variant needs
   model::WeightKind kind;
@@ -33,7 +33,7 @@ struct DeviceWeight {
 l0::Mem upload(l0::Context& ctx, l0::CmdList& imm, const void* src, size_t bytes);
 std::unique_ptr<l0::Mem> upload_u(l0::Context& ctx, l0::CmdList& imm, const void* src, size_t bytes);
 
-// The family loaders' lm_head [vocab][hidden] bf16 on the card: int8 rows + fp32 scales for gemv_i8w (spec 9;
+// The family loaders' lm_head [vocab][hidden] bf16 on the card: int8 rows + fp32 scales for gemv_i8w (
 // quantise_int8_tiled's seconds into quant_seconds) or bf16 tiles for gemv_bf16. Its bytes are added to `bytes`.
 std::unique_ptr<DeviceWeight> upload_lm_head(l0::Context& ctx, l0::CmdList& imm, const uint16_t* w, uint32_t hidden,
                                              uint32_t vocab, bool int8, double& quant_seconds, size_t& bytes);
@@ -48,7 +48,7 @@ struct SmallTensors {          // per layer: everything that is not a GEMV weigh
                                // Offsets: loader/small_layout.h (one place).
 };
 
-// Spec 15c: one mixture-of-experts layer on the card (loader/moe_layout.h has the
+// one mixture-of-experts layer on the card (loader/moe_layout.h has the
 // layouts, the sizes and the checkpoint naming). The decode list binds `router` with
 // gemv_bf16 and the two expert block arrays with src/kernels/moe.cl.
 struct MoeLayer {
@@ -57,17 +57,17 @@ struct MoeLayer {
   l0::Mem down;          // int4 layout-1 [blocks][I x hidden]
 };
 
-// Spec 8 §3.1: the checkpoint's multi-token-prediction head, loaded only when asked
+// the checkpoint's multi-token-prediction head, loaded only when asked
 // (`load(..., mtp = true)`). Its linears are bf16, in gemv_bf16's tiled layout
 // (common::repack_bf16_tiled), [N][K] logically, S = 1, layout 0 (a filler for bf16).
 // It shares `embed` and the `lm_head` linear with the main model.
 //
 // The FFN is the descriptor's (model::ModelDesc::mtp_head_moe): a dense head's bf16
-// gate||up and down (Qwen3.8), or (spec 15e) one MoE layer of the main model's
+// gate||up and down (Qwen3.8), or one MoE layer of the main model's
 // shape in exactly the main layers' device form (MoeLayer, loader/moe_layout.h), so
 // moe.cl runs the head's block as it runs layer l's. The other pair is null.
 struct MtpHead {
-  // Shapes from the descriptor (spec 15b); Qwen3.8's in the comments, then
+  // Shapes from the descriptor; Qwen3.8's in the comments, then
   // Ornith's.
   DeviceWeight fc;        // K 2 x hidden 10240 -> N 5120, over cat(pre_fc_norm_embedding(e), pre_fc_norm_hidden(h)); Ornith 4096 -> 2048
   DeviceWeight qkv;       // K 5120 -> N fa_qkv_n 14336: q_proj (q||gate per head) || k_proj || v_proj; Ornith 2048 -> 9216
@@ -77,13 +77,13 @@ struct MtpHead {
   std::unique_ptr<DeviceWeight> gate_up, down;
   l0::Mem norms;          // fp32 (1 + w) [5][hidden], mtp_norm_off below
   l0::Mem fa;             // q_norm || k_norm fp32 (1 + w), the FA block (small_layout.h)
-  // MoE head only (spec 15e): router || shared gate, the experts + 1 int4 g64 blocks of
+  // MoE head only: router || shared gate, the experts + 1 int4 g64 blocks of
   // gate||up and down. A bf16 expert (the published checkpoint's) is quantised at load to
   // int4 g64 sym, round to nearest (loader/rtn.h); an int4 one is repacked as shipped.
   std::unique_ptr<MoeLayer> moe;
 };
 // The five RMSNorms inside MtpHead::norms, in row order; row i sits at byte
-// i x hidden x 4 (spec 15b: hidden is the descriptor's, 5120 on Qwen3.8).
+// i x hidden x 4 (hidden is the descriptor's, 5120 on Qwen3.8).
 enum MtpNorm : uint32_t {
   kMtpNormPreE,    // mtp.pre_fc_norm_embedding
   kMtpNormPreH,    // mtp.pre_fc_norm_hidden
@@ -112,16 +112,16 @@ struct LoadReport {            // printed by load(); asserted by the checkpoint 
   size_t small_bytes = 0;
   // The RoPE table's share of small_bytes (model::Qwen35::rope_table_bytes(max_len)):
   // `total() - rope_bytes` is what the memory planner calls the model's bytes, the
-  // part that does not scale with max_len (spec 6 §10).
+  // part that does not scale with max_len.
   size_t rope_bytes = 0;
-  // Spec 8: the MTP head's device bytes (0 unless loaded) - in total(), not in
+  // the MTP head's device bytes (0 unless loaded) - in total(), not in
   // read_per_token (the main step never reads it).
   size_t mtp_bytes = 0;
   size_t mtp_checkpoint_bytes = 0;  // what those came from: desc.mtp_checkpoint_bytes() when loaded
                                     // from an all-bf16 head
   size_t mtp_tensors = 0;           // mtp.* tensors consumed (desc.mtp_checkpoint_tensors() when
                                     // all bf16; an int4 linear counts its qweight and scales)
-  // Spec 15e: a MoE head's bf16 experts quantised at load (loader/rtn.h): how many
+  // a MoE head's bf16 experts quantised at load (loader/rtn.h): how many
   // linears, and the host time. 0 for a dense head or an int4-shipped one.
   size_t mtp_rtn_linears = 0;
   double mtp_rtn_seconds = 0;
@@ -141,19 +141,19 @@ struct LoadReport {            // printed by load(); asserted by the checkpoint 
   // stderr (loader::ct_conversion_note - the group found, the linears converted, the
   // recommended format). Empty for a GPTQ / auto-round checkpoint.
   std::string quant_note;
-  // Spec 9: the host quantisation of an int8 `lm_head` (0 unless LmHeadForm::Int8).
+  // the host quantisation of an int8 `lm_head` (0 unless LmHeadForm::Int8).
   double lm_head_quant_seconds = 0;
   double seconds = 0;
-  // Spec 15c: every MoE layer's device bytes (loader::moe_bytes(desc): routers, all
+  // every MoE layer's device bytes (loader::moe_bytes(desc): routers, all
   // routed experts and the shared experts), in total(); 0 on a dense model. Only the
   // per-token share (MoeLayerBytes::per_token) is in read_per_token.
   size_t moe_bytes = 0;
   double moe_repack_seconds = 0;
-  // Spec 15 §13: an int4 a||b's bf16 copy for prefill (LoadedModel::ab_prefill, loader/ab.h):
+  // an int4 a||b's bf16 copy for prefill (LoadedModel::ab_prefill, loader/ab.h):
   // resident, in total(), NOT in read_per_token - decode never reads it. 0 when the
   // checkpoint ships a||b bf16 (prefill then reads the decode weight itself).
   size_t ab_prefill_bytes = 0;
-  // PERF-123: LoadedModel::cand_head's device bytes when the loader's caller built it (in total(), not per-token).
+  // LoadedModel::cand_head's device bytes when the loader's caller built it (in total(), not per-token).
   size_t cand_head_bytes = 0;
 };
 
@@ -167,20 +167,20 @@ struct LoadedModel {
   uint32_t max_len = 0;                     // the RoPE table's length (load, set_max_len)
   // config.json's max_position_embeddings (loader/trained_context.h); 0 = not declared.
   uint32_t trained_max_len = 0;
-  std::unique_ptr<MtpHead> mtp;             // null unless load(..., mtp = true) (spec 8)
-  // Spec 14 §3.1: the model this checkpoint is, chosen from config.json's
+  std::unique_ptr<MtpHead> mtp;             // null unless load(..., mtp = true)
+  // the model this checkpoint is, chosen from config.json's
   // architectures[0] (model::desc_for_architecture). A process-lifetime singleton.
   const model::ModelDesc* desc = nullptr;
-  // Spec 15c: a MoE model's layers, indexed by layer (every layer of Ornith); empty
+  // a MoE model's layers, indexed by layer (every layer of Ornith); empty
   // on a dense model. For a MoE model the table's GateUp / Down rows (the shared
-  // expert, spec 15b) are NOT in `linears`: the shared expert is the last block here.
+  // expert) are NOT in `linears`: the shared expert is the last block here.
   std::vector<MoeLayer> moe;
-  // Spec 15 §13: when the checkpoint ships a||b int4 (the published Ornith export), the
+  // when the checkpoint ships a||b int4 (the published Ornith export), the
   // linears' (layer, AB) weight is that int4 row (decode binds gemv.cl) and this holds, per
   // GDN layer index, its bf16 copy dequantised once at load by the prefill dequant's
   // arithmetic (loader/ab.h) - what prefill's pf_ab_proj reads. Empty when a||b is bf16.
   std::map<uint32_t, DeviceWeight> ab_prefill;
-  // PERF-123: a 2-bit copy of the int8 lm_head (gemm_sm's layout 3, loader::candidate_head2; Qwen3.8: 357,580,800 B)
+  // a 2-bit copy of the int8 lm_head (gemm_sm's layout 3, loader::candidate_head2; Qwen3.8: 357,580,800 B)
   // that a one-card engine's greedy verify lists scan for candidates before rescoring them on the int8 head. Built
   // beside the MTP head by the CLI (cli::dflash::main_candidate_head, in report.cand_head_bytes), or a DFlash drafter's
   // own (runtime::TapDrafter::candidate_head2, shared). Null: every verify runs the full head.
@@ -199,19 +199,19 @@ inline const DeviceWeight& prefill_ab(const LoadedModel& m, uint32_t layer) {
 // "model.language_model." prefix so model::Qwen35's layer-relative names bind.
 // Asserts quant invariants and the doc-03 shape table; throws by name on any
 // mismatch. max_len sizes the RoPE table only (default 16384); it must be at least 1
-// and at most config.json's max_position_embeddings (spec 6 §10: positions the model
+// and at most config.json's max_position_embeddings (positions the model
 // was never trained on are refused here, before a byte is read). Whether the KV cache
 // at that max_len FITS is not the loader's question - runtime/memory_plan.h answers it
 // from the loaded bytes.
-// `mtp` (spec 8 §3.1): also load the MTP head into LoadedModel::mtp. Without it the
+// `mtp`: also load the MTP head into LoadedModel::mtp. Without it the
 // head's tensors are skipped by name, counted, and never read - exactly as before.
-// `lm_head` (spec 9 §3): Checkpoint loads the head as shipped; Int8 quantises a bf16
+// `lm_head`: Checkpoint loads the head as shipped; Int8 quantises a bf16
 // head to int8 rows + fp32 row scales on the host (loader/lm_head_int8.h) and throws
 // if the checkpoint's head is not bf16.
 LoadedModel load(l0::Context& ctx, const std::string& snapshot_or_repo, uint32_t max_len = 16384,
                  bool mtp = false, LmHeadForm lm_head = LmHeadForm::Checkpoint);
 
-// Spec 6 §10 (`--max-len auto`): the planner needs the loaded byte count, and load()
+// `--max-len auto`: the planner needs the loaded byte count, and load()
 // needs a max_len. So auto loads at a small max_len, plans, and then re-tables the
 // model here: a RoPE table of `max_len` positions is built and uploaded, the old one is
 // freed, and m.max_len / m.report (small_bytes, rope_bytes) say so - exactly what
@@ -223,7 +223,7 @@ LoadedModel load(l0::Context& ctx, const std::string& snapshot_or_repo, uint32_t
 // trained-context bound holds the longest slot instead (0: max_len itself).
 void set_max_len(l0::Context& ctx, LoadedModel& m, uint32_t max_len, uint32_t longest = 0);
 
-// --- spec 17b: tensor parallel (`--parallel tp`) -----------------------------------------------------------------
+// --- tensor parallel (`--parallel tp`) -----------------------------------------------------------------
 //
 // One card's slice of the checkpoint, loaded straight onto that card (no whole-model load first): `desc` is
 // model::tp_card_desc(one, crossing) and every linear is the one-card fused linear's slice, through the column map
@@ -234,7 +234,7 @@ void set_max_len(l0::Context& ctx, LoadedModel& m, uint32_t max_len, uint32_t lo
 // GDN small tensors take the card's conv channels (q, k, v) and v-heads (A_log, dt_bias); norms, q_norm / k_norm,
 // the gated norm, the embedding, the final norm and the RoPE table are whole on both cards. So every device byte
 // of a card is a byte of the one-card repack (tests/loader/tp_slice_test.cc) and the two cards' int4 bytes sum to
-// one card's. The checkpoint's a||b must be bf16 (Qwen3.8's). Spec 17d: `mtp` loads the MTP head WHOLE on the card
+// one card's. The checkpoint's a||b must be bf16 (Qwen3.8's). `mtp` loads the MTP head WHOLE on the card
 // (LoadedModel::mtp at the checkpoint's one-card shapes - both cards hold the same head and run it on the same
 // residual).
 struct TpSlice {

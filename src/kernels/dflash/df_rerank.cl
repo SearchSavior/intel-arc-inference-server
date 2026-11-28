@@ -1,12 +1,12 @@
-// Spec 19v2 C3: gather the C (64, or 80 for spec 19 v3d's 2-bit head) original int8 head rows and rerank their exact
+// gather the C (64, or 80 for 2-bit head) original int8 head rows and rerank their exact
 // dots to the selector's top16.
 // Four contiguous K slices per candidate, merged ascending. The original head stays shared with verify.
 #pragma OPENCL FP_CONTRACT OFF
 #ifndef C
-#define C 64   /* the candidates a row (spec 19 v3d Task 7: 80 for the 2-bit head) */
+#define C 64   /* the candidates a row (80 for the 2-bit head) */
 #endif
 #define Q 4
-// PERF-111: GEMV_KMAJOR 1 reads the head's tiles k-major in blocks of GEMV_KMAJOR_B 16-k steps
+// GEMV_KMAJOR 1 reads the head's tiles k-major in blocks of GEMV_KMAJOR_B 16-k steps
 // ([K/16/B][N/16][B][16 k][16 n], loader::int8_tiled_index at a head width; N the head's rows) - the same bytes in
 // the same order.
 #ifndef GEMV_KMAJOR
@@ -58,7 +58,7 @@ __kernel void df_rerank(__global const char* restrict w, __global const float* r
         if (tokens[c] != NO_IDX && (scores[c] > value || (scores[c] == value && tokens[c] < token))) {
           best = c; token = tokens[c]; value = scores[c];
         }
-#ifdef ID_BASE   /* spec 19 v3c: a TP card's vocabulary half - its first id */
+#ifdef ID_BASE   /* a TP card's vocabulary half - its first id */
       cand[(size_t)r * 16 + j] = token == NO_IDX ? NO_IDX : token + ID_BASE;
 #else
       cand[(size_t)r * 16 + j] = token;

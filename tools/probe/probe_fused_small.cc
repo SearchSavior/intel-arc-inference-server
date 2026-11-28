@@ -1,4 +1,4 @@
-// probe_fused_small - open-work 3b: a short prefill chunk's int4 linears read straight from the int4
+// probe_fused_small - a short prefill chunk's int4 linears read straight from the int4
 // weights (pf_gemm_q4.cl, no bf16 slab) against the slab walk. Qwen3.8's five int4 linear shapes at
 // M rows, each through
 //   l0_now  runtime/prefill/linear_l0.cc's walk as built: per 1024-column slab pf_dequant_slab, then
@@ -474,7 +474,7 @@ int main(int argc, char** argv) {
     }
     const char* mask = std::getenv("ZE_AFFINITY_MASK");
     l0::Context ctx(0);
-    std::printf("# probe_fused_small (3i): synthetic weights at Qwen3.8's layer shapes; weights=%s\n",
+    std::printf("# probe_fused_small: synthetic weights at Qwen3.8's layer shapes; weights=%s\n",
                 weights.c_str());
     std::printf("# ZE_AFFINITY_MASK=%s, device %s, %d rounds\n\n", mask ? mask : "(unset)",
                 ctx.name().c_str(), rounds);

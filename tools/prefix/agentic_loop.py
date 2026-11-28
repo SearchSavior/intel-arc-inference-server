@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay a recorded coding session as a LIVE agent loop against b70-serve and measure the prefix cache (spec 24e Task 5).
+"""Replay a recorded coding session as a LIVE agent loop against b70-serve and measure the prefix cache.
 
     agentic_loop.py run <transcript.json> <base url> <out.json> [--turns N] [--max-tokens N] [--seed S] [--extra JSON]
     agentic_loop.py report <out.json> [<server --log-requests dir>]
@@ -15,7 +15,7 @@ when the transcript has nothing left to say, the model answered without a call a
 real session: a turn the template re-renders in another order than the model generated it (content then calls; the
 model may write a call before its text) is a miss at that point.
 
---extra JSON (spec 25e): a JSON object merged into every request body - a {"chat_template_kwargs":
+--extra JSON: a JSON object merged into every request body - a {"chat_template_kwargs":
 {...}} arm, say; the default sends none, so a model's own template defaults apply.
 
 Per request it records (stream, temperature 0, a fixed seed): prompt tokens, usage.prompt_tokens_details.cached_tokens,
@@ -172,7 +172,7 @@ def ideal_reuse(log):
 
 def divergences(log):
     """Per request: (k, the prompt's id at k, the previous prompt + generated id at k) where the prompt stops matching the
-    previous request's prompt + generated ids - the first token a miss diverges at (spec 25e Review Focus 5); None for the first
+    previous request's prompt + generated ids - the first token a miss diverges at; None for the first
     request or a prompt that is a prefix of the previous one."""
     out, prev = [], []
     for r in log:

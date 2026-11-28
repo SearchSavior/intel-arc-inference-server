@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Plan 19v3b Task 1: is DFlash with several slots a card worth building? Host arithmetic on saved records, no GPU.
+"""is DFlash with several slots a card worth building? Host arithmetic on saved records, no GPU.
 
     dflash_slots_projection.py <acceptance.json> <task8 dir>
         (e.g. $B70_DATA/logs/dflash-v2/baseline/acceptance.json  $B70_DATA/logs/dflash-v2/task8/main-0b5ef628)
 
 Tokens a step, per corpus:
-  DFlash  acceptance.json's engine_E at K (ids a round: the accepted drafts and the target's own id; spec 19 v2
-          Task 1, the engine's taps, one card) - K = 3 for two requests active (8 rows / 2), K = 1 for four.
-  MTP     the served MTP arm of spec 19 v2 Task 8 (one card, `--spec mtp`, K adaptive per step <= 3): its server prints
+  DFlash  acceptance.json's engine_E at K (ids a round: the accepted drafts and the target's own id
+          the engine's taps, one card) - K = 3 for two requests active (8 rows / 2), K = 1 for four.
+  MTP     the served MTP arm of (one card, `--spec mtp`, K adaptive per step <= 3): its server prints
           per request "mtp: ... A/D drafts accepted ... iterations at K 0/1/2/3: n0/n1/n2/n3", which does not split the
           accepted drafts by K. So per corpus one per-position acceptance p is fitted (a geometric chain: a K-draft
           iteration accepts p + .. + p^K on average) to sum(A) = sum over requests of n1 f1(p) + n2 f2(p) + n3 f3(p),
@@ -15,10 +15,10 @@ Tokens a step, per corpus:
           accepted more often than its later ones, so K = 1 is understated and K = 3 overstated a little).
           Requests are matched to their prompts (requests.jsonl) by prompt and completion lengths, rounds r1..r3;
           the opencode corpus is every request of the opencode-session* arms.
-Costs a step in plain steps (spec 19 v3 §5.4, plan 19v3b Task 1 Step 2):
+Costs a step in plain steps:
   ROW[n]   the row step of 8 rows from n slots: 1.53 at four (probe-batching, measured); at two 1.40 - measured on
            the paged-KV branch's probe_pool_speed "2 K=3,3" arm at 4k (int8 1.38, bf16 1.42; plan: "1.4 estimated")
-  DRAFT    the batched DFlash draft pass: 0.217 (plan 19v3d's re-measured one-card pass; the plan's 0.29 before it)
+  DRAFT    the batched DFlash draft pass: 0.217 (re-measured one-card pass; 0.29 before it)
   MTP      0.15 a draft index (the row draft; 0.136 measured at 4k, same arm) + 0.05 the head's KV fill
 DFlash / MTP = (DFlash ids a step / DFlash cost) / (MTP ids a step / MTP cost). Gate (plan): geometric mean over the
 corpora >= 0.95 at two requests and >= 0.90 at four; below - stop and ask the operator.
@@ -103,7 +103,7 @@ def main():
     acc_path, task8 = sys.argv[1], sys.argv[2]
     dflash = json.load(open(acc_path))["corpora"]
     mtp = collect(task8)
-    print("Plan 19v3b Task 1 - DFlash / MTP with several requests a card (derived; host arithmetic)")
+    print("DFlash / MTP with several requests a card (derived; host arithmetic)")
     print(f"costs in plain steps: row step of 8 rows {ROW[2]:.2f} (2 slots) / {ROW[4]:.2f} (4 slots), DFlash batched "
           f"draft {DRAFT}, MTP {MTP_DRAFT} a draft index + {MTP_HEAD_KV} head KV")
     print("| corpus | MTP p (requests, drafts) | DFlash ids/round K=3 / K=1 | MTP ids/step K=3 / K=1 | "

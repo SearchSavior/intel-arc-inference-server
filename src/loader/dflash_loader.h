@@ -10,10 +10,10 @@
 #include "loader/loader.h"   // DeviceWeight, LoadedModel - reused
 #include "model/dflash.h"
 
-// Spec 19b Task 1: a DFlash / DFlash 2 drafter on the card BESIDE a loaded target (spec 19 §5 "Memory"): its own
+// a DFlash / DFlash 2 drafter on the card BESIDE a loaded target: its own
 // linears, norms, conv bases and codebooks; the target's embedding and lm_head are SHARED - read through the target's
-// LoadedModel at capture, never copied (Review Focus 3). Only the mask row is the drafter's: the target's embedding
-// row `mask_id` (copied once at load), or the checkpoint's mask_embedding.safetensors (Review Focus 4).
+// LoadedModel at capture, never copied. Only the mask row is the drafter's: the target's embedding
+// row `mask_id` (copied once at load), or the checkpoint's mask_embedding.safetensors.
 //
 // The layouts are loader/dflash_layout.h's (the planner's formula); load_drafter asserts its allocations add up to
 // loader::dflash_weight_bytes exactly (plus the optional C3 candidate head).
@@ -30,10 +30,10 @@ struct DFlashWeights {
   DraftFormat format = DraftFormat::Int8;
   bool packed = false;                               // the checkpoint's own packed int4 linears (DFlashCheckpoint)
   uint32_t target_hidden = 0;
-  // C3: optional int4 copy; exact int8 head stays in target. Shared (PERF-123): the target's greedy verify lists read
+  // C3: optional int4 copy; exact int8 head stays in target. Shared: the target's greedy verify lists read
   // the 2-bit copy too - runtime::TapDrafter::candidate_head2, or loader::LoadedModel::cand_head when the target has one.
   std::shared_ptr<const DeviceWeight> candidate_head;
-  // Spec 19 v3d Task 7: the 2-bit head with 80 candidates by default; 4 (layout 1) / 64
+  // the 2-bit head with 80 candidates by default; 4 (layout 1) / 64
   // the earlier form, for A/B.
   unsigned candidate_bits = 2;                       // 4 (layout 1) or 2 (gemm_sm's layout 3)
   unsigned candidates = 80;                          // re-ranked exactly a row: 64 or 80
@@ -58,13 +58,13 @@ struct DFlashWeights {
 //   DFlash drafter: DFlash2DraftModel, 5 layers, taps 5/19/33/47/61, block 8, int8 (quantised at load 3.1 s),
 //   mask row from the target's embedding, 2015363072 B, 4.2 s
 //
-// Spec 19 v3c: `tp_rank` 0 / 1 loads that `--parallel tp` card's half beside the card's target (loader::load_tp): the
+// `tp_rank` 0 / 1 loads that `--parallel tp` card's half beside the card's target (loader::load_tp): the
 // descriptor model::dflash_tp_card_desc, every layer linear its piece (loader/dflash_tp_split.h), the rest whole, and
 // the candidate head made from the card's vocabulary half of the int8 head (its first id rank x the half's rows).
 DFlashWeights load_drafter(l0::Context& ctx, const std::string& snapshot_or_repo, const LoadedModel& target,
                            DraftFormat format, unsigned threads = 0, bool candidate_head = false,
                            unsigned candidate_bits = 2, unsigned candidates = 80, int tp_rank = -1);
-// PERF-123: the 2-bit copy (gemm_sm's layout 3, dflash_candidate_head2) of an int8 head on `ctx`'s device, its bytes
+// the 2-bit copy (gemm_sm's layout 3, dflash_candidate_head2) of an int8 head on `ctx`'s device, its bytes
 // added to `bytes`.
 std::shared_ptr<const DeviceWeight> candidate_head2(l0::Context& ctx, const DeviceWeight& int8_head, size_t& bytes);
 // The same against a target given by its parts: its descriptor, its lm_head rows and its embedding (bf16

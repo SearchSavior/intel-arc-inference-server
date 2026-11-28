@@ -1,21 +1,21 @@
-// Plan 21-QFN-v2b Task 5 Step 0: Qwen3.8-Flash-Next's MTP head under `--parallel tp` (GPU only; label
+// Qwen3.8-Flash-Next's MTP head under `--parallel tp` (GPU only; label
 // checkpoint;qwen4exp;tp). One engine a process (each pins the 51.8 GB PLE table), so the comparison is two runs:
 //   qwen4exp_tp_mtp_test <checkpoint> <ids> plain|mtp <ids file> [layers 18] [n 64]
-//   (a mode ending in -kv8, plan 21-QFN-v3a: the same with the int8 KV cache - plain-kv8 writes, mtp-kv8 reads)
+//   (a mode ending in -kv8: the same with the int8 KV cache - plain-kv8 writes, mtp-kv8 reads)
 // The prompts are <ids> cycled to 120 and 2100 positions, filled by decode (ingest, one id a step).
 //   plain  tp without the head: each prompt's n greedy ids (the plain decode list) -> <ids file>
 //   mtp    tp with the head whole on card 1:
 //          (1) plain steps (verify(0) + commit(0)): the n ids equal the plain run's, bitwise (every verify row is the
 //              M = 1 step's arithmetic)
-//          (2) spec 8's greedy loop at K = 1..3 (draft k, verify, accept the drafts equal to the verify's argmax,
+//          (2) greedy loop at K = 1..3 (draft k, verify, accept the drafts equal to the verify's argmax,
 //              commit): the n ids equal the plain run's; acceptance printed
 //          (3) a snapshot at the prompt's end restored into a reset engine, then the loop at K 3: the same ids
 //          (4) the prompt PREFILLED (the head's pass on card 1), then the loop at K 3: the plain run's prefilled ids
 //   plain also writes each prompt's n greedy ids after a prefill (after the ingest ones)
-//   cost   (plan 21-QFN-v2b Task 7 Step 1) tp with the head, <ids file> unused: after the 2100-id prompt, a draft step
+//   cost tp with the head, <ids file> unused: after the 2100-id prompt, a draft step
 //          and a verify at K = 0..3, ms (medians of 16 iterations, interleaved; the head's drafts are the same work at
 //          any layer count, the verify's are not)
-//   cost-rows  the same with the verify lists' per-row MoE (open-work item 48's pair against the union-read MoE)
+//   cost-rows  the same with the verify lists' per-row MoE (the pair against the union-read MoE)
 // Exit 77 (SKIP) with one GPU or without the checkpoint.
 #include <algorithm>
 #include <chrono>
@@ -80,7 +80,7 @@ int main(int argc, char** argv) {
   const uint32_t n = argc > 6 ? uint32_t(std::atoi(argv[6])) : 64;
   std::string mode = argv[3];
   const std::string path = argv[4];
-  const bool kv8 = mode.size() > 4 && mode.compare(mode.size() - 4, 4, "-kv8") == 0;   // plan 21-QFN-v3a: the int8 KV cache
+  const bool kv8 = mode.size() > 4 && mode.compare(mode.size() - 4, 4, "-kv8") == 0;   // the int8 KV cache
   if (kv8) mode.resize(mode.size() - 4);
   CHECK(mode == "plain" || mode == "mtp" || mode == "cost" || mode == "cost-rows");
   qwen4exp_rig::Rig rig;

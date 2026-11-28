@@ -1,4 +1,4 @@
-// runtime::prefill::linear_i8 / linear_i8_silu (spec 5 T1-T2, plan 5a Task 5):
+// runtime::prefill::linear_i8 / linear_i8_silu:
 // the h8 slab walk against fp32 x W^T at the cross test's 3 % bar, layout 1
 // bitwise equal to layout 0 on the same weights, and the SiLU form bitwise
 // equal to the PF_SILU_ROW chain run on the host over linear_i8's own fp32
@@ -98,7 +98,7 @@ std::vector<double> oracle(const std::vector<uint16_t>& x, const common::Int4Gpt
 }  // namespace
 
 int main(int argc, char** argv) {
-  b70test::take_chunk_cap_arg(argc, argv);   // plan 5d: --chunk-cap 4096 (the test seam)
+  b70test::take_chunk_cap_arg(argc, argv);   // --chunk-cap 4096 (the test seam)
   using runtime::prefill::linear_i8;
   using runtime::prefill::linear_i8_launches;
   using runtime::prefill::linear_i8_silu;
@@ -120,7 +120,7 @@ int main(int argc, char** argv) {
   const std::vector<double> ref = oracle(x, g, kM);
   const loader::DeviceWeight w0 = make_weight(d, g, 0);
   const loader::DeviceWeight w1 = make_weight(d, g, 1);
-  d.q.scales(d.cx, d.kc, w0);   // plan 5b's order: scales before the first chunk
+  d.q.scales(d.cx, d.kc, w0);   // order: scales before the first chunk
   d.q.scales(d.cx, d.kc, w1);
 
   d.cx.reset_launches();

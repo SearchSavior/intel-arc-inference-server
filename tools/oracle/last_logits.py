@@ -13,7 +13,7 @@ hooks alone would hold 192 x T x 5120 bf16 (64 GB at T = 32704) and its eager sc
 24 x 2048 x T x 4 B = 6.4 GB at T = 32704 (derived), beside the ~55 GB model.
 
 Output: `logits` f32 [len(at), vocab] (row i is prompt position at[i] - 1), `at` i32.
-Spec 6 K3a (the 2026-09-26 ruling): flash_long_test --oracle reads it.
+flash_long_test --oracle reads it (as redefined 2026-09-26).
 Cost, measured 2026-09-26 on the test machine (22 threads): 3799 s to 4096 ids, 11359 s to 8192,
 so 32704 is day-class. Run in the oracle container, detached:
     tools/oracle/run_in_container.sh 'python3 tools/oracle/last_logits.py "$SNAP" \

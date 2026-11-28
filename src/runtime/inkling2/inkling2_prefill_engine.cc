@@ -96,7 +96,7 @@ uint32_t Engine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
       }
     }
     list.host_synchronize();
-    if (kv_store_) kv_store_->host_synchronize();   // PERF-89: the mid-prompt KV stores, beside the chunks after them
+    if (kv_store_) kv_store_->host_synchronize();   // the mid-prompt KV stores, beside the chunks after them
   }
   if (profile_pool_)
     report_profile("prompt profile: " + std::to_string(ids.size()) + " ids",
@@ -268,10 +268,9 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
   const size_t kv = size_t(m) * tp_.kv_n() * f32;
   // tp: this card's first head of each kind (its per-head weights' offsets into the whole tensors)
   const size_t q0 = size_t(tp_.rank) * tp_.q_heads(), kv0 = size_t(tp_.rank) * tp_.kv_heads();
-  // The glue's messages, controller mixes and expert rows are bf16 under B70_INK_GLUE=bf16 (bf16_glue_).
-  const std::string glue = tp_.on() ? k::tp_prefill_glue(bf16_glue_)
-                                    : bf16_glue_ ? "ink_glue_H2304_PREFILL_BF16" : "ink_glue_H2304_PREFILL";
-  const size_t message = size_t(m) * D::hidden * (bf16_glue_ ? bf16 : f32);
+  // The glue's messages, controller mixes and expert rows are bf16 (each sum rounded once at its store).
+  const std::string glue(tp_.on() ? k::kTpPrefillGlue : k::kPrefillGlue);
+  const size_t message = size_t(m) * D::hidden * bf16;
   const auto residual = [&](uint32_t slot) { return at(*s.residual, slot * hidden); };
   const auto bank = [&](uint32_t slot) { return at(*s.block_bank, slot * hidden); };
   const auto activ = [&](uint32_t slot) { return at(*s.inputs, slot * arow); };
@@ -463,7 +462,7 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
         auto* part_sinks = static_cast<std::byte*>(row(sinks, 64)) + q0 * f32;
         auto* attn_out = row(s.attention->ptr(), tp_.q_n(), bf16);
         const uint32_t at_pos = chunk.position + r0;
-        // PERF-12: a short part deep in the cache walks its keys in spans (a full visit, one card or pp; the window's
+        // a short part deep in the cache walks its keys in spans (a full visit, one card or pp; the window's
         // keys are few, tp's half heads keep one span).
         const uint32_t spans = ring || tp_.on() ? 1 : attention_spans(n, at_pos), span = at_pos / spans / 64 * 64;
         if (kv8) {
@@ -539,7 +538,7 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
       launch(list, k::route_select(), "kol_route", 128, 1, m, s.route_logits->ptr(), weight(layer + "mlp.gate.bias"),
              s.routes->ptr());
       const std::string sorter(k::kPrefillSort);
-      const std::string moe = std::string(tp_.on() ? k::kTpPrefillMoe : k::kPrefillMoe) + (bf16_glue_ ? "_BF16" : "");
+      const std::string moe(tp_.on() ? k::kTpPrefillMoe : k::kPrefillMoe);
       const uint32_t tiles = (m * D::top_k + D::experts * (kPrefillExpertTile - 1)) / kPrefillExpertTile;
       constexpr uint32_t item_rows = k::kPrefillExpertRows;
       const uint32_t items = (m * D::top_k + D::experts * (item_rows - 1)) / item_rows;
@@ -556,7 +555,7 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
              s.expert_inputs->ptr());
       const auto fmt = desc_.expert_format[l];
       const auto expert = [&](bool gate_up) {
-        return tp_.on() ? k::tp_prefill_expert(fmt, gate_up, bf16_glue_) : k::prefill_expert(fmt, gate_up, bf16_glue_);
+        return tp_.on() ? k::tp_prefill_expert(fmt, gate_up) : k::prefill_expert(fmt, gate_up);
       };
       if (profile_pool_) profile_stage_ = std::string(fmt == desc_.expert_format[0] ? "fp4" : "fp8") + " w13";
       launch(list, expert(true), "pf_moe_q4gemm", k::kPrefillExpertGroup, 2 * tp_.inter() / 128, items,
@@ -634,7 +633,7 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
       prefill_linear(list, a + "k_proj_ctx.weight", m, mix, key);
       prefill_linear(list, a + "v_proj_ctx.weight", m, mix, value);
       for (uint32_t r0 = 0; r0 < m; r0 += kDraftRing)   // a ring's rows a launch: no two rows of one write a slot
-        launch(list, tp_.on() ? std::string(k::kTpDraftContextPrefill) : "df_prep_H2304_INK_CONTEXT_PREFILL",
+        launch(list, std::string(tp_.on() ? k::kTpDraftContextPrefill : k::kDraftContextPrefill),
                "df_ink_context", 128, tp_.draft_kv_heads(), std::min(kDraftRing, m - r0), chunk.position + r0,
                static_cast<std::byte*>(key) + r0 * kv_f32, static_cast<std::byte*>(value) + r0 * kv_f32,
                weight(a + "k_norm_ctx.weight"), d.rope->ptr(),

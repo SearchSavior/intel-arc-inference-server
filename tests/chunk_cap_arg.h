@@ -1,4 +1,4 @@
-// Plan 5d's test seam: `--chunk-cap 2048|4096` anywhere on a test's command line sets the prefill
+// test seam: `--chunk-cap 2048|4096` anywhere on a test's command line sets the prefill
 // chunk cap every engine of this process uses when nobody set one
 // (runtime::testing::set_default_prefill_chunk_cap) and is removed from argv, so the test's own
 // positional arguments are unchanged. tests/CMakeLists.txt registers the `_cap4096` runs with it.

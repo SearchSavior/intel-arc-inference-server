@@ -63,7 +63,8 @@ double StepK::best(const double* q, uint32_t j, uint32_t lo, uint32_t hi, uint32
   return best_r;
 }
 
-uint32_t StepK::begin() {
+uint32_t StepK::begin(uint32_t pos) {
+  if (o_.live) o_.cost = o_.live(pos);
   drafted_ = verified_ = 0;
   answered_ = false;
   uint32_t k = 0;
@@ -94,7 +95,7 @@ int StepK::choose(uint32_t j, float p) {
 }
 
 void StepK::observe(uint32_t accepted, uint32_t made) {
-  // Plan 31 Task 13: drafts made without choose() (a step of several rows drafts K for every row at once) are
+  // drafts made without choose() (a step of several rows drafts K for every row at once) are
   // `made` - the request's rates learn from them, the probability calibration does not (no p was read).
   const bool chosen = drafted_ > 0;
   if (!answered_) verified_ = chosen ? drafted_ : made;

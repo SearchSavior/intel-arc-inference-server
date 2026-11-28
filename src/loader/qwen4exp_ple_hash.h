@@ -7,10 +7,10 @@
 #include <string>
 #include <vector>
 
-// Spec 21-QFN-v1b Task 4: the PLE n-gram hash of Qwen3.8-Flash-Next in EXACT integers - header-only arithmetic, so
+// the PLE n-gram hash of Qwen3.8-Flash-Next in EXACT integers - header-only arithmetic, so
 // the planner (runtime/qwen4exp/qwen4exp_sizes.h: the host table's bytes) and the loader (loader/
-// qwen4exp_ple.h: the file's I64 tensors held to it) share one copy, and 21-QFN-v1c's q4_ple_gather has its host
-// twin. Restated from transformers 5.19.0 modeling_qwen4_exp.py (M:1026-1166; 21-QFN-v1a's facts sheet, "PLE ids"):
+// qwen4exp_ple.h: the file's I64 tensors held to it) share one copy, and q4_ple_gather has its host
+// twin. Restated from transformers 5.19.0 modeling_qwen4_exp.py (M:1026-1166; facts sheet, "PLE ids"):
 //
 //   multipliers  m_i = 2 x (splitmix64((seed + 10007 x ple_index + 0x9E3779B97F4A7C15 x (i + 1)) mod 2^64)
 //                mod half) + 1, half = max(1, ((2^63 - 1) / vocab) / 2): odd, and t x m < 2^63 for t < vocab
@@ -20,7 +20,7 @@
 //                mixed2 = (t0 m0) ^ (t1 m1), mixed3 = mixed2 ^ (t2 m2); head h < 8 (bigram): mixed2 mod
 //                size_h + offset_h, h >= 8 (trigram): mixed3 mod size_h + offset_h
 //
-// Nothing touches a float (Review Focus 3): every value is a non-negative int64 in uint64_t.
+// Nothing touches a float: every value is a non-negative int64 in uint64_t.
 namespace loader {
 
 inline uint64_t q4_splitmix64(uint64_t v) {
@@ -105,7 +105,7 @@ inline std::array<uint64_t, 16> q4_ple_ids(uint32_t t0, uint32_t t1, uint32_t t2
   return ids;
 }
 
-// The int8 file's scale dtype (decision 7: f32 - spec 9's rule - or bf16).
+// The int8 file's scale dtype (f32 - rule - or bf16).
 enum class Q4PleScale { F32, Bf16 };
 inline const char* q4_ple_scale_name(Q4PleScale s) { return s == Q4PleScale::Bf16 ? "bf16" : "f32"; }
 inline size_t q4_ple_scale_bytes(Q4PleScale s) { return s == Q4PleScale::Bf16 ? 2 : 4; }

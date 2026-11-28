@@ -12,15 +12,15 @@
 #include "loader/loader.h"   // DeviceWeight - reused, not re-declared
 #include "model/kolibri1.h"
 
-// Spec 20c: Kolibri-1 on one or two B70s - the checkpoint's tensors in the layouts
+// Kolibri-1 on one or two B70s - the checkpoint's tensors in the layouts
 // src/kernels/kolibri/*.cl and the reused gemv / gemv_bf16 / gemv_i8w kernels read
 // (loader/kolibri1_layout.h sizes every allocation; loader/kolibri1_repack.h is the host half).
-// A loader BESIDE loader::load (spec 20 §4): their files are untouched; the public
+// A loader BESIDE loader::load: their files are untouched; the public
 // pieces are reused - resolve_snapshot, QuantConfig::parse, SafetensorsSet,
 // assert_quant_invariants, LinearSrc::classify, the int8 lm_head quantiser.
 //
 // **Placement at load.** Each layer is repacked from the shards and uploaded straight onto the
-// device the placement gives it (spec 16b's load-then-place, runtime::place_stages, would need
+// device the placement gives it (load-then-place, runtime::place_stages, would need
 // the whole ~42 GB model on device 0 first - the case pipeline_place.h leaves to "that model's
 // spec"). Device 0 also holds the embedding, the last device the final norm and lm_head, and
 // every device with a sliding layer its own RoPE table.
@@ -66,9 +66,9 @@ bool is_kolibri1_checkpoint(const std::string& snapshot_dir);
 // Loads the checkpoint (resolve_snapshot rules) onto `devices` (devices.size() ==
 // placement.devices; device 1 a view of device 0's context). Before a tensor is read:
 // config.json held to model::kolibri1() at its layer count, max_len within the trained 262144
-// (else refused naming spec 20 decision 3), the quantisation invariants, the attention arm from
+// (else refused), the quantisation invariants, the attention arm from
 // the names (kol_attn_form), every name accounted for both ways. `layers_limit` > 0 loads only
-// layers [0, layers_limit) (development mode, spec 20 §4: the real checkpoint truncated to fit one
+// layers [0, layers_limit) (development mode: the real checkpoint truncated to fit one
 // card) and makes desc.layers = layers_limit - the later layers' tensors are consumed by design and
 // listed in one note line. The placement is over desc.layers (after the limit). After: zero
 // unconsumed tensors, and each part's bytes equal to kol_device_weight_bytes. One report line per

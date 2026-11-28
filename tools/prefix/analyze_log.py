@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The prefix reuse a request log allows (spec 7 P0).
+"""The prefix reuse a request log allows.
 
     analyze_log.py <log dir>
 

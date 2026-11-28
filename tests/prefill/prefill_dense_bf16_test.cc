@@ -1,4 +1,4 @@
-// prefill_dense_bf16_test - open-work 38: a MoE model's prompt pass with its mixer linears held in bf16
+// prefill_dense_bf16_test - a MoE model's prompt pass with its mixer linears held in bf16
 // (Engine::set_prefill_dense_bf16, prefill::make_dense_slabs) is BITWISE the pass that unpacks them every chunk.
 //
 // One engine, the first 6000 ids of long32k at three chunk widths (the session's cap, 1024, 400 - all past

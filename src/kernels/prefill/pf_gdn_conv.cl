@@ -37,7 +37,7 @@
 //   P1  gdn_step.cl:253 - `raw_b = rne_bf16(qkvz_partials[m*16384 + ch])`, the
 //       qkv linear's single bf16 output. **This is what the ring stores**: the
 //       reference's conv state holds the *input* sequence, not the convolved
-//       one. S = 1 (ruling R1), so there is no slice to sum.
+//       one. S = 1, so there is no slice to sum.
 //   P2  gdn_step.cl:256-260 - the conv accumulates fp32 over widened bf16
 //       inputs and fp32 weights, taps ASCENDING (t = 0 oldest, t = 3 the
 //       current position), with explicit `fma`.
@@ -71,7 +71,7 @@
 #error "pf_gdn_conv: DTBIAS_OFF must be defined (src/kernels/prefill/CMakeLists.txt)"
 #endif
 
-// The qkv‖z GEMV runs UNSPLIT on the prefill path (plan 6b ruling R1), so a
+// The qkv‖z GEMV runs UNSPLIT on the prefill path, so a
 // position's row base is `m * QKVZ_N` and there is no slice loop. The pairing
 // with model::Qwen35's table is checked host-side, as gdn_step.cl's is.
 #define QKVZ_S 1
@@ -81,8 +81,8 @@
 
 // model::Qwen35's dimensions. Unset GDN_K_HEADS / GDN_V_HEADS (every Qwen3.8 and
 // Agnes command line, unchanged) they are spelled token for token as they always
-// were. Spec 15d: another model's heads come in as -DGDN_K_HEADS / -DGDN_V_HEADS
-// (gdn_step.cl's pair, spec 15c) and the widths follow (Ornith 16 / 32: conv rows
+// were. Another model's heads come in as -DGDN_K_HEADS / -DGDN_V_HEADS
+// (gdn_step.cl's pair) and the widths follow (Ornith 16 / 32: conv rows
 // 8192, qkv||z 12288, b at column 32); the binary is `_GK<k>V<v>`
 // (kernels::gdn_suffix).
 #ifndef GDN_V_HEADS
@@ -95,7 +95,7 @@
 #define K_OFF 2048
 #define V_OFF 4096
 #define RING 32           /* conv ring depth (runtime::PersistentBuffers::kConvRing) */
-#ifndef AB_STRIDE         /* phase 3 Task 8: Flash-Next's _AB256 build reads the dense GEMM's rows at pitch 256 */
+#ifndef AB_STRIDE         /* Flash-Next's _AB256 build reads the dense GEMM's rows at pitch 256 */
 #define AB_STRIDE 128     /* ab_out row: a at [0,48), b at [48,96), zero-padded to 128 */
 #endif
 #define B_OFF 48
@@ -114,7 +114,7 @@
 #define K_OFF (GDN_K_HEADS * DIM)
 #define V_OFF (2 * GDN_K_HEADS * DIM)
 #define RING 32
-#ifndef AB_STRIDE         /* phase 3 Task 2: _AB<P> builds read the dense GEMM's rows at pitch P */
+#ifndef AB_STRIDE         /* _AB<P> builds read the dense GEMM's rows at pitch P */
 #define AB_STRIDE 128     /* the a||b GEMV's padded row (model_desc.cc kAbPaddedN) */
 #endif
 #define B_OFF GDN_V_HEADS
@@ -162,7 +162,7 @@ __kernel void pf_gdn_seed(__global const ushort* restrict conv_ring,
 // (2) The batched depthwise 4-tap causal conv1d + SiLU over the whole chunk,
 //     AND the ring writeback for the chunk's last min(c_count, 3) positions.
 //
-//     REWRITTEN under ruling A27 (2026-09-05): the position range is BLOCKED.
+//     REWRITTEN under (2026-09-05): the position range is BLOCKED.
 //     ------------------------------------------------------------------------
 //     As delivered by L1-core the grid was (40, 1, 1) and one work-item owned
 //     one channel for EVERY position, walking them serially. That is
@@ -172,7 +172,7 @@ __kernel void pf_gdn_seed(__global const ushort* restrict conv_ring,
 //     10,240 lanes x 4 B = **40 KB**, against the ~295 KB Little's law asks for
 //     at 590 GB/s and this part's ~500 ns latency. It measured **1.3182 ms per
 //     GDN layer per chunk = 95.4 GB/s on 125.8 MB** (docs/prefill-gdn-scan-
-//     2026-09-05.md §5.2), i.e. 16% of the device's bandwidth while being
+//     2026-09-05.md), i.e. 16% of the device's bandwidth while being
 //     neither bandwidth- nor compute-bound.
 //
 //     The FIR is three deep and **every predecessor is readable straight out of
@@ -260,7 +260,7 @@ __kernel void pf_gdn_conv(__global const float* restrict qkvz_partials,
 }
 
 // ---------------------------------------------------------------------------
-// (2b) `pf_gdn_conv` EXACTLY as it stood before ruling A27's rewrite, kept as
+// (2b) `pf_gdn_conv` EXACTLY as it stood before rewrite, kept as
 //      the bitwise reference for `tests/prefill/gdn_conv_test.cc` case 7 and
 //      launched by nothing else -- `src/runtime/prefill/gdn.cc` binds only the
 //      blocked kernel above.

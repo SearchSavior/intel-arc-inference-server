@@ -1,5 +1,5 @@
-// Spec 16d (plan 16d Review Focus 1-3): MTP across the split is BITWISE the single-card MTP
-// on device 0, and spec 8's M2 holds across the split. Every comparison is memcmp: PP changes
+// MTP across the split is BITWISE the single-card MTP
+// on device 0, and M2 holds across the split. Every comparison is memcmp: PP changes
 // where the layers and the head run, not what they compute (the same kernels in the same order
 // on the same data, plus the hand-off's copies).
 //
@@ -10,13 +10,13 @@
 //              live verify slot, the conv rings, the head's hidden row; save_kv over [0, pos)
 //              with the head's layer; the Control block). M2: from a snapshot, 4 plain steps'
 //              logits rows against ONE verify at M = 4 over the same ids (teacher-forced) - since
-//              spec 28b (gemm_sm at M >= 2) not bitwise on one card: recorded, mtp_verify_test grades it.
-//              Spec 7 with MTP: a 4103-id hooked prefill (block hooks at 2048 and 4096, the
+//              (gemm_sm at M >= 2) not bitwise on one card: recorded, mtp_verify_test grades it.
+//              A restore with MTP: a 4103-id hooked prefill (block hooks at 2048 and 4096, the
 //              state and KV saved inside each hook, then at the end).
 //   each configuration  --pp 2 at the auto split, and the cuts at 5 and 62: the
 //              same three runs on runtime::PipelineEngine, everything above bitwise one card's;
-//              both Control blocks equal after every call (Review Focus 3); M2's rows on the
-//              pipeline bitwise the one card's (spec 28b: not plain == verify any more); the one card's snapshot after the prefill restored into the pipeline and
+//              both Control blocks equal after every call; M2's rows on the
+//              pipeline bitwise the one card's (not plain == verify any more); the one card's snapshot after the prefill restored into the pipeline and
 //              the speculative run continued from it, bitwise.
 //
 // argv: [1] the checkpoint, [2] `int8` for the int8 lm_head. B70_KV_CACHE selects the KV form
@@ -179,7 +179,7 @@ void m2(E& e, W& w, Record& r) {
   w.check_in_step("M2");
 }
 
-// Spec 7 with MTP: a hooked prefill; the hook saves the state and the KV (the head's layer too),
+// A restore with MTP: a hooked prefill; the hook saves the state and the KV (the head's layer too),
 // compared WHOLE. The head's KV row at `end - 1` of a mid-prompt snapshot is not written yet on
 // one card (the next chunk's step_mtp_kv writes it, from the pair (h_{end-1}, x_end)); under
 // --pp 2 that chunk may run on device 1 while the hook reads the KV, so the pipeline reads the
@@ -291,7 +291,7 @@ int main(int argc, char** argv) {
     snap_kv = kv_of(e, snap_at);
     spec_run(e, w, ref);
     m2(e, w, ref);
-    // One card's own M2. Before spec 28b the verify rows WERE the plain rows (spec 8, plan 8b); since 28b the verify
+    // One card's own M2. The verify rows used to be the plain rows; now the verify
     // list's linears run gemm_sm (M >= 2) and its rows are graded against M = 1 by mtp_verify_test (N4, the f32 judge) -
     // here the worst row cosine is printed, and the gate stays what this test is about: the pipeline's M2 rows (plain
     // and verify) bitwise the one card's, below.
@@ -309,7 +309,7 @@ int main(int argc, char** argv) {
         worst = std::min(worst, ab / std::sqrt(aa * bb));
       }
       std::printf("reference (one card, device 0): %zu ids in %u iterations, M2 verify rows against the plain rows: "
-                  "%s, worst cosine %.9f (recorded; spec 28b)\n", ref.ids.size(), kIters,
+                  "%s, worst cosine %.9f (recorded)\n", ref.ids.size(), kIters,
                   ref.m2_plain == ref.m2_verify ? "bitwise" : "not bitwise", worst);
     }
   }
@@ -346,10 +346,10 @@ int main(int argc, char** argv) {
     same(kv_of(e, snap_at), snap_kv, what + ": the KV after the prefill (the head's prefill fill)");
     spec_run(e, w, got);
     m2(e, w, got);
-    // Spec 28b: the pipeline's verify rows are not bitwise its plain rows (gemm_sm at M >= 2), as on one card;
+    // the pipeline's verify rows are not bitwise its plain rows (gemm_sm at M >= 2), as on one card;
     // compare() below holds both - plain and verify - bitwise the one card's.
     compare(ref, got, what);
-    // A one-card snapshot continued on two cards (Review Focus 2: the layouts are one).
+    // A one-card snapshot continued on two cards (the layouts are one).
     if (first) {
       e.reset();
       e.load_state(snap_state.data(), snap_at);

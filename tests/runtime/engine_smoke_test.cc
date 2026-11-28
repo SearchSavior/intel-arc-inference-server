@@ -1,5 +1,5 @@
 // engine_smoke_test - the Engine wrapper around the captured decode list
-// (spec §8.4/§8.5, plan 3 Task 7). Task 6's replay_determinism_test proves the
+// replay_determinism_test proves the
 // *list* is a pure function of the state it reads, driving the raw loop by
 // hand. This test proves the class that now owns that loop does not lose the
 // property while adding ingestion, greedy generation, timing and reset.
@@ -15,17 +15,17 @@
 //      zeroed - scratch keeps run 1's bytes, so equality here also says no
 //      step read scratch it had not written. That is deliberately the same
 //      coverage run C of the determinism test buys, at the Engine's API.
-//   3. **The wall is the Engine's to enforce** (Task 5/7 ruling): with `pos`
+//   3. **The wall is the Engine's to enforce** (by design): with `pos`
 //      poked to max_len, a step must throw rather than replay past the KV
 //      cache and the RoPE table.
 //   4. **read_debug_resid() refuses** when the tap was never captured.
 //
-// Phase 2, debug_resid on - Task 8's gate builds on this accessor, so it is
+// Phase 2, debug_resid on - gate builds on this accessor, so it is
 // exercised here rather than discovered there. A second load (the first
 // Engine owns its LoadedModel, and two 18 GB copies do not fit on the card)
 // is the price; it also prices the tap's 64 device copies per token.
 //
-// It does NOT judge output quality - that is Task 8's golden gate, against the
+// It does NOT judge output quality - that is golden gate, against the
 // oracle. Nor does it re-document what tap[L] *means*: runtime/capture.h does.
 //
 // Label `checkpoint`: needs the real 19 GB checkpoint and a B70.
@@ -48,15 +48,15 @@ using model::Qwen35;
 
 // The same 16 ids as tests/runtime/replay_determinism_test.cc - the first 16
 // of tests/golden/prompts/prose.txt under the checkpoint's own tokenizer. Kept
-// literal for the same reason: Task 8 is what commits the .ids files.
+// literal for the same reason: the .ids files are committed later.
 constexpr uint32_t kPrompt[] = {760, 72103, 506, 37119, 557, 11012, 3213, 310,
                                 6512, 279, 61789, 272, 1072, 2272, 279, 197616};
 constexpr uint32_t kGen = 8;
 constexpr uint32_t kMaxLen = 16384;
 // The tap as Engine::read_debug_resid() hands it back: bf16 [64][M=1][5120].
-// Spec 14: the layer count is the loaded model's (set before the debug engine is built).
+// the layer count is the loaded model's (set before the debug engine is built).
 uint32_t kLayers = 0;
-uint32_t kHidden = 0;   // the loaded descriptor's (spec 15b), set beside kLayers
+uint32_t kHidden = 0;   // the loaded descriptor's, set beside kLayers
 size_t kTapElems = 0;
 
 std::vector<uint32_t> prompt() {
@@ -84,7 +84,7 @@ int main(int argc, char** argv) {
     std::printf("engine: %zu kernels, %zu modules, max_len %u, captured+reset in %.1f ms\n",
                 eng.step().kernel_count, eng.step().modules.size(), eng.max_len(),
                 ms_since(t_build));
-    CHECK_EQ(eng.step().kernel_count, size_t(774));   // 645 + lever L1's 129
+    CHECK_EQ(eng.step().kernel_count, size_t(774));   // 645 + 129
     CHECK_EQ(eng.pos(), uint32_t(0));      // the constructor reset it
     CHECK_EQ(eng.last_tok_per_s(), 0.0);   // nothing generated yet
     CHECK(!eng.debug_resid());
@@ -101,7 +101,7 @@ int main(int argc, char** argv) {
     for (uint32_t id : a) CHECK(id < Qwen35::kVocabUsed);
     CHECK_EQ(eng.pos(), uint32_t(prompt().size() + kGen));
     CHECK(eng.last_tok_per_s() > 0.0);
-    // The two halves of the wall clock Task 9's breakdown reports.
+    // The two halves of the wall clock breakdown reports.
     CHECK(eng.last_gen_ms() > 0.0);
     CHECK(eng.last_fence_ms() > 0.0);
     CHECK(eng.last_fence_ms() <= eng.last_gen_ms());

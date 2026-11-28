@@ -1,4 +1,4 @@
-// kv8_i8s_test - PERF-114 (the int8 prompt pass): kv8.cl's KV8_I8S binaries, int8 attention scores on the int8 KV cache, no
+// kv8_i8s_test - (the int8 prompt pass): kv8.cl's KV8_I8S binaries, int8 attention scores on the int8 KV cache, no
 // checkpoint.
 //
 //   W   the writer pf_attn_prep_kv8_I8S, BITWISE: q8 and its fp32 scale against common::kv8::quantise_q over

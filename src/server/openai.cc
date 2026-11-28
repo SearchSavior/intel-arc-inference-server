@@ -62,7 +62,7 @@ struct Tail {
   [[=Holds<double>(non_negative, "must be non-negative")]] std::optional<double> temperature;
   std::optional<uint32_t> top_k;
   [[=Holds<double>(in_unit, "must be in (0, 1]")]] std::optional<double> top_p;
-  // vLLM's extension field (spec 24e): Hugging Face's multiplicative penalty over the prompt and the output; 1.0 is none.
+  // vLLM's extension field: Hugging Face's multiplicative penalty over the prompt and the output; 1.0 is none.
   // Null is the same as absent. The check applies to every model's request (an engine that does not apply the penalty
   // still refuses a malformed value).
   [[=json_struct::null_is_absent, =Says("must be a finite number > 0"), =Holds<double>(penalty)]]
@@ -103,7 +103,7 @@ struct CachedTokens {
 };
 struct UsageOut {
   uint32_t prompt_tokens, completion_tokens, total_tokens;
-  std::optional<CachedTokens> prompt_tokens_details{};   // chat (plan 7c)
+  std::optional<CachedTokens> prompt_tokens_details{};   // chat
 };
 struct Body {
   std::string id, object;
@@ -152,8 +152,8 @@ ojson normalize_message(const ojson& message) {
   const ojson& content = message.at("content");
   if (content.is_array()) {
     for (const ojson& part : content) {
-      // Spec 23e: an image / video / audio part is refused by name - no served model loads its encoder (spec 23 §10's
-      // rule). A text-bearing part of another type (input_text) stays text.
+      // an image / video / audio part is refused by name - no served model loads its encoder.
+      // A text-bearing part of another type (input_text) stays text.
       static const char* const kMedia[] = {"image", "image_url", "input_image", "video", "video_url", "input_video",
                                            "audio", "input_audio", "file", "input_file"};
       const bool media = part.is_object() && part.contains("type") && part.at("type").is_string() &&
@@ -179,7 +179,7 @@ ojson normalize_message(const ojson& message) {
         const std::string text = fn.at("arguments").get<std::string>();
         ojson parsed = text.empty() ? ojson::object() : ojson::parse(text, nullptr, false);
         if (parsed.is_discarded() || !parsed.is_object()) {
-          // Spec 23e (plan 23e Review Focus 5): name the call - a template that iterates the arguments (it may raise
+          // name the call - a template that iterates the arguments (it may raise
           // on a string) must never see one, and the client must see which call it sent wrong.
           const std::string name = fn.contains("name") && fn.at("name").is_string() ? fn.at("name").get<std::string>() : "";
           const std::string id = call.contains("id") && call.at("id").is_string() ? call.at("id").get<std::string>() : "";
@@ -202,7 +202,7 @@ std::string frame(const Body& body) {
 Request parse_request(const std::string& body, bool chat) { return parse_request(body, chat, Sampling{}); }
 
 Sampling generation_sampling(const json& g) {
-  // Spec 24e: a field the file does not name takes Hugging Face's GenerationConfig default (temperature 1.0, top_k 50,
+  // a field the file does not name takes Hugging Face's GenerationConfig default (temperature 1.0, top_k 50,
   // top_p 1.0, repetition_penalty 1.0), not Sampling{}'s request defaults (top_k 20, top_p 0.95). Kolibri-1's file
   // names all of temperature, top_p and top_k, so their resolved sampling is as before.
   Sampling s;

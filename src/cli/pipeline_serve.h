@@ -1,5 +1,5 @@
 #pragma once
-// Spec 16d: b70-serve under --parallel pp - what the server refuses before any device, as device-free
+// b70-serve under --parallel pp - what the server refuses before any device, as device-free
 // checks (tests/cli/pipeline_args_test.cc runs them on any host; b70-serve's own refusals are
 // card tests, cli_reject_serve_pp_*). The device flow is b70_serve.cc's serve_pipeline().
 //
@@ -12,7 +12,7 @@
 //            --prefix-split-last: snapshots in the one-card layouts, the block hook from the
 //            pipeline's shadows), --spec mtp (the head on device 1);
 //   refused  B70_PREFILL_PROFILE=1 (its phase waits would serialise the pipeline).
-//   Kolibri-1 (spec 20e) is not this path: b70-serve dispatches it to its own engine before these
+//   Kolibri-1 is not this path: b70-serve dispatches it to its own engine before these
 //            checks (cli/kolibri_serve.h, runtime::kolibri::KolibriEngine on two cards by default), and
 //            cli::kolibri::check_args holds its parallel rules; for model_type kolibri1 this refuses nothing.
 #include <stdexcept>

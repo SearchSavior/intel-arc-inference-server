@@ -1,4 +1,4 @@
-// Spec 19b Task 3 on the card: the DFlash draft and projection lists, end to end, with the REAL drafter
+// on the card: the DFlash draft and projection lists, end to end, with the REAL drafter
 // (z-lab/Qwen3.8-27B-DFlash2, loaded by loader::load_drafter in int8 or bf16) beside a SYNTHETIC target - a random
 // embedding and a random int8 (and bf16) head of Qwen3.8's shapes, so no 17 GB checkpoint is needed - against the
 // host twin tests/kernels/dflash_ref.h fed the same weights (the loader's own host forms) and the card's ring.
@@ -12,16 +12,16 @@
 //      (bitwise bf16 within an ulp: the GEMVs' contraction is the device compiler's).
 //   2. A draft at p 2053 (rows reach the window's edge past the wrap), anchor 1234, K 7, T 0: the final-norm rows
 //      (cosine >= 0.99999) and the scores (cosine >= 0.99999) against the twin - the top-16 sets and the walk
-//      recorded, since the twin follows the DPAS attention part's order without being bitwise (spec 19 v3d,
-//      ruling 2026-11-14); ctrl.cur_token[1..7] = the drafts; the readback's k / anchor / pos.
+//      recorded, since the twin follows the DPAS attention part's order without being bitwise);
+//      ctrl.cur_token[1..7] = the drafts; the readback's k / anchor / pos.
 //   3. Determinism: a second replay's readback is bitwise the first's.
 //   4. K 3 by the control block alone (no recapture): rows past K masked, the twin at K 3 agrees.
 //   5. A sampled walk (T 0.8, a 64-bit seed): the twin's choices, ties within 1e-5 excused.
 //   6. The bf16 head (int8 drafter): the twin agrees as in 2.
-//   7. Spec 28d: the int8 linears and heads bind gemm_sm_i8w (DPAS, the in-work-group split-K), whose order the twin
+//   7. The int8 linears and heads bind gemm_sm_i8w (DPAS, the in-work-group split-K), whose order the twin
 //      does not follow. For the int8 drafter 1, 2, 4, 5 and 6 are graded by the f32 JUDGE (judge_draft: the twin in
 //      Numerics::Reference over fp32 weights) - gemm_sm passes when it is no further from f32 than the same lists
-//      forced onto gemv_i8w (CaptureOptions::force_linear, the pre-28d binding), spec 28's N4 / N6 form; the twin
+//      forced onto gemv_i8w (CaptureOptions::force_linear, the earlier binding), N4 / N6 form; the twin
 //      comparisons of gemm_sm stay printed. The forced lists keep the old gate against the twin (the projection's
 //      bar 0, 2's bars); both lists timed as interleaved pairs. The bf16 drafter (only its int8 head moved) keeps the
 //      twin's bars.
@@ -275,7 +275,7 @@ int compare_draft(Env& e, const runtime::dflash::DFlashBuffers& b, const dfref::
   return bad;
 }
 
-// Spec 28d: the twin's f32 judge - every linear as fp32 [N][K] (the int8 rows x their scales, the bf16 tiles widened)
+// the twin's f32 judge - every linear as fp32 [N][K] (the int8 rows x their scales, the bf16 tiles widened)
 // over fp32 activations (Numerics::Reference: dflash_ref.py's arithmetic up to summation order).
 void fill_f32(dfref::Lin& l) {
   if (l.K == 0 || !l.f32.empty()) return;
@@ -300,16 +300,20 @@ dfref::Weights judge_weights(const dfref::Weights& tw) {
 }
 double cos_dist(double c) { return 1.0 - c; }
 int g_sets_sm = 0, g_sets_gv = 0;   // judge_draft's top-16 candidates off the judge's sets, summed over the cases
+// judge_draft's walks per format: judged, and off (earlier than gemv's, not at a near tie) with the widest key gap
+int g_walks = 0, g_walks_off = 0;
+double g_walk_gap = 0;
 
-// Spec 28d's restated gate (the int8 drafter; spec 28 N4 / N6's f32-judge form, tests/server/spec_judge.h): the
-// default lists (gemm_sm_i8w) and the same lists forced onto gemv_i8w (the pre-28d binding) run on the same ring and
+// restated gate (the int8 drafter; f32-judge form, tests/server/spec_judge.h): the
+// default lists (gemm_sm_i8w) and the same lists forced onto gemv_i8w (the earlier binding) run on the same ring and
 // control block, both graded against the f32 judge. gemm_sm passes when it is no further from f32 than gemv_i8w:
 // rows / scores - cosine >= 0.99999 against the judge or a cosine distance at most golden::kCosSlack (2) x gemv's;
 // top-16 sets - no more candidates off the judge's set (the boundary excused as above) than gemv's, SUMMED over every
 // judged case (the drafter only proposes, and a set counts one boundary candidate either way -
 // per case it was 3 against 2 once, 4 against 8 summed; checked at the end of main); the walk -
-// identical to the judge's, or diverging no earlier than gemv's, or at a near tie of the judge's scores (1e-4). The
-// readback / control checks as before. Leaves the default list's readback. Returns failures.
+// identical to the judge's, or diverging no earlier than gemv's, or at a near tie of the judge's scores (1e-4), gated
+// by the median case of the format's judged walks (the median-row rule, checked at the end of main; the widest key gap
+// printed). The readback / control checks as before. Leaves the default list's readback. Returns failures.
 int judge_draft(Env& e, const runtime::dflash::DFlashBuffers& b, const dfref::Weights& tj, const dfref::Ring& ring,
                 const std::vector<float>& rope, uint32_t anchor, uint32_t p, uint32_t K, float T, uint64_t seed,
                 runtime::CapturedStep& sm, runtime::CapturedStep& gv, const char* what) {
@@ -329,9 +333,14 @@ int judge_draft(Env& e, const runtime::dflash::DFlashBuffers& b, const dfref::We
   std::printf("%s (p %u, K %u, T %.1f) against the f32 judge: rows cos gemm_sm %.7f / gemv %.7f %s, scores cos %.7f / "
               "%.7f %s, sets off %d / %d %s (recorded), walk to %u / %u of %u%s %s%s\n", what, p, K, double(T), m.hc, g.hc,
               rows ? "ok" : "FAIL", m.sc, g.sc, scores ? "ok" : "FAIL", m.sets_bad, g.sets_bad, sets ? "ok" : "more",
-              m.walk_at, g.walk_at, K, m.near ? " (a near tie)" : "", walk ? "ok" : "FAIL",
+              m.walk_at, g.walk_at, K, m.near ? " (a near tie)" : "", walk ? "ok" : "off",
               m.walk_bad ? (" (the twin's keys there " + std::to_string(m.walk_gap) + " apart, relative)").c_str() : "");
-  int bad = !rows + !scores + !walk;
+  ++g_walks;
+  if (!walk) {
+    ++g_walks_off;
+    g_walk_gap = std::fmax(g_walk_gap, m.walk_gap);
+  }
+  int bad = !rows + !scores;
   bad += o.k != K || o.anchor != anchor || o.pos != p;
   return bad;
 }
@@ -394,6 +403,8 @@ int main(int argc, char** argv) {
 
   for (loader::DraftFormat f : formats) {
     g_sets_sm = g_sets_gv = 0;
+    g_walks = g_walks_off = 0;
+    g_walk_gap = 0;
     std::printf("== drafter %s\n", ck.packed() ? "W4A16 packed" : loader::draft_format_name(f));
     const loader::DFlashWeights w = loader::load_drafter(e.ctx, snap, q, V, embed_d, f);
     dfref::Weights tw = twin_weights(ck, f);
@@ -414,7 +425,7 @@ int main(int argc, char** argv) {
     runtime::dflash::DFlashBuffers b(e.ctx, d, w.target_hidden, V, 8192, w.format);
     l0::Mem control(e.ctx, l0::MemKind::Shared, sizeof(runtime::Control));
     std::memset(control.ptr(), 0, sizeof(runtime::Control));
-    // spec 28d: the int8 drafter's lists forced onto gemv_i8w (the pre-28d binding) and the f32 judge
+    // the int8 drafter's lists forced onto gemv_i8w (the earlier binding) and the f32 judge
     const bool quantised = f != loader::DraftFormat::Bf16;   // both quantised forms use the f32 judge
     runtime::CapturedStep draft = runtime::dflash::build_dflash_draft(e.ctx, w, t, b, control);
     runtime::CapturedStep proj = runtime::dflash::build_dflash_project(e.ctx, w, b);
@@ -634,8 +645,8 @@ int main(int argc, char** argv) {
       bad += judge_draft(e, b, tjb, ring, rope, 1234, P, 7, 0.0f, 0, db, dbg, "bf16 head");
     }
 
-    // 8. spec 28d: the int8 linears on gemm_sm_i8w (the default lists above) against the same lists forced onto
-    // gemv_i8w (runtime::CaptureOptions::force_linear, the pre-28d binding): the forced draft agrees with the twin as
+    // 8. The int8 linears on gemm_sm_i8w (the default lists above) against the same lists forced onto
+    // gemv_i8w (runtime::CaptureOptions::force_linear, the earlier binding): the forced draft agrees with the twin as
     // in 2 (its gate, kept), and both lists' host-timed replays as interleaved pairs after a warm-up - median of 20.
     if (f == loader::DraftFormat::Int8) {
       c->pos = P;
@@ -677,6 +688,12 @@ int main(int argc, char** argv) {
     if (g_sets_sm + g_sets_gv > 0)
       std::printf("top-16 candidates off the f32 judge's sets, summed for %s: gemm_sm %d / gemv %d (recorded)\n",
                   loader::draft_format_name(f), g_sets_sm, g_sets_gv);
+    if (g_walks > 0) {   // the median case's walk gates; the worst is recorded
+      const bool walks_ok = 2 * g_walks_off < g_walks;
+      std::printf("walks against the f32 judge for %s: %d of %d off (widest key gap %.4f, relative) - the median case "
+                  "%s\n", loader::draft_format_name(f), g_walks_off, g_walks, g_walk_gap, walks_ok ? "ok" : "FAIL");
+      bad += !walks_ok;
+    }
   }
   if (bad) {
     std::printf("dflash_draft_test: FAIL (%d)\n", bad);

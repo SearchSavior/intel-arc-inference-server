@@ -46,11 +46,11 @@ DFlashWeights load_drafter(l0::Context& ctx, const std::string& snapshot_or_repo
   const auto& head = target.linears.at({kTopLevel, model::LinearId::LmHead});
   if (candidate_head && head.kind != model::WeightKind::Int8)
     throw std::runtime_error("DFlash candidate head needs the target's int8 head for exact rerank");
-  // Spec 19 v3c: a TP card's head is its vocabulary half; the drafter is held to the whole vocabulary.
+  // a TP card's head is its vocabulary half; the drafter is held to the whole vocabulary.
   auto w = load_drafter(ctx, snapshot_or_repo, *target.desc, head.shape.N * (tp_rank >= 0 ? 2u : 1u), target.embed,
                         format, threads, tp_rank);
   if (candidate_head && candidate_bits == 2 && tp_rank < 0 && target.cand_head) {
-    w.candidate_bits = 2;   // PERF-123: the target's own 2-bit copy (loaded beside its MTP head), counted there
+    w.candidate_bits = 2;   // the target's own 2-bit copy (loaded beside its MTP head), counted there
     if (candidates != 64 && candidates != 80) throw std::runtime_error("DFlash candidate head: 64 or 80 candidates");
     w.candidates = candidates;
     w.candidate_head = target.cand_head;
@@ -100,7 +100,7 @@ DFlashWeights load_checked(l0::Context& ctx, const DFlashCheckpoint& ck, uint32_
                            std::chrono::steady_clock::time_point t0) {
   if (target_embed.size() < size_t(vocab_rows) * target_hidden * 2)
     throw std::runtime_error("load_drafter: the target embedding is smaller than [vocab rows][hidden] bf16");
-  // Spec 19 v3c: a TP card's half - its descriptor, its piece of every layer linear (loader/dflash_tp_split.h).
+  // a TP card's half - its descriptor, its piece of every layer linear (loader/dflash_tp_split.h).
   if (tp_rank > 1) throw std::runtime_error("load_drafter: tp_rank " + std::to_string(tp_rank));
   const model::DFlashDesc d = tp_rank < 0 ? ck.desc() : model::dflash_tp_card_desc(ck.desc());
 

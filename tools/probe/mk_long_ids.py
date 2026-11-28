@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""mk_long_ids.py - a long, natural-text prompt for the spec 6 long-context gates.
+"""mk_long_ids.py - a long, natural-text prompt for the long-context gates.
 
     mk_long_ids.py <snapshot> <out.ids> <n>
 

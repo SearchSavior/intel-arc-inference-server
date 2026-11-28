@@ -1,4 +1,4 @@
-// probe_moe_prefill - plan 2026-11-12 (Ornith MoE prefill) Task 1: the grouped expert GEMM read straight from the
+// probe_moe_prefill - Ornith MoE prefill: the grouped expert GEMM read straight from the
 // int4 expert blocks, and the multi-work-group sort, on REAL routes (a dump of every layer's route rows after a real
 // prefill: ornith_prefill_test / qwen4exp_prefill_test --dump-routes). One model's expert shapes, random int4
 // layout-1 weights (two copies, alternated by layer-chunk, so no launch finds the last one's weights in L2), random
@@ -11,12 +11,12 @@
 //   F3.*      W4A8, int8 activations x the s4 operand          (FORM 3; quantiser timed beside it)
 //   sort      q4_pf_sort against pf_moe_sort_mw's hist + scan + scatter (Flash-Next; Ornith's one-work-group
 //             pf_moe_sort was removed 2026-11-15)
-//   c4        (phase 3 Task 1) F1 with the EXACT integer weights (q - 8) and the g64 scale on the accumulator, per
+//   c4 F1 with the EXACT integer weights (q - 8) and the g64 scale on the accumulator, per
 //             64-k group: acc = fma(tile, scale, acc); checked bitwise against a host oracle of the same order on
 //             integer-valued A rows (the DPAS partial sums are then exact whatever its summation order)
-//   o9        (phase 3 Task 1, the plan's `o8`) F1.a8b2m1n8.c2x0o1 with A read through row_tok from the chunk's x;
+//   o9        (the plan's `o8`) F1.a8b2m1n8.c2x0o1 with A read through row_tok from the chunk's x;
 //             bitwise the chosen arm; reported with the gather's own ms
-//   shd       (phase 3 Task 1, Ornith) the shared expert out of the item walk: pf_dequant_slab + pf_gemm (SiLU
+//   shd       (Ornith) the shared expert out of the item walk: pf_dequant_slab + pf_gemm (SiLU
 //             epilogue) for gate||up and pf_dequant_slab + pf_gemm for down on the chunk's rows in token order, the
 //             routed items alone in the chosen arm's walk; timed as the sum against the chosen arm's full walk
 //
@@ -107,7 +107,7 @@ const Arm kArms[] = {
     {1, 8, 2, 1, 8, 2, 0, 1}, {1, 8, 2, 2, 8, 2, 0, 1}, {2, 8, 2, 2, 8, 2, 0, 3}, {1, 8, 2, 1, 8, 9, 0, 1},
     // round 4: the inline-vISA conversion (bfe, int -> f32, one mixed-mode bf16 multiply)
     {1, 4, 4, 1, 4, 3, 0, 1}, {1, 8, 2, 1, 8, 3, 0, 1}, {2, 4, 4, 4, 4, 3, 0, 3},
-    // phase 3 Task 1: c4 = exact integer weights, the scale on the group's partial sum (NA 4: a tile per atom);
+    // c4 = exact integer weights, the scale on the group's partial sum (NA 4: a tile per atom);
     // o9 = the chosen arm with A read through row_tok
     {1, 4, 2, 1, 8, 4, 0, 1}, {1, 4, 4, 1, 4, 4, 0, 1}, {1, 8, 2, 1, 8, 2, 0, 9},
     // E1 arm d (research 2026-11-18), DIAGNOSTIC: a4b2 without the register double buffer (OPT 16) at 128 GRF (OPT
@@ -827,7 +827,7 @@ int run(const Model& m, const Routes& rt, uint32_t C, int rounds, uint32_t check
     std::printf("RESULT {\"model\":\"%s\",\"C\":%u,\"arm\":\"%s\",\"ms_per_lc\":%.6f,\"walk_ms\":%.4f,\"lc\":%u}\n",
                 m.tag, C, tw[i].name.c_str(), w / nlc, w, nlc);
   }
-  // ---- the gates of phase 3 Task 1, per layer-chunk (the record copies the verdicts) ----
+  // ---- the gates, per layer-chunk (the record copies the verdicts) ----
   std::map<std::string, double> per_lc;
   for (size_t i = 0; i < tw.size(); ++i) per_lc[tw[i].name] = median(ms[i]) / nlc;
   auto have = [&](const std::string& k) { return per_lc.count(k) > 0; };

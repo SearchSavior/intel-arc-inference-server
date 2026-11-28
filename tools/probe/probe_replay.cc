@@ -2,7 +2,7 @@
 // One in-order list with N launches, closed once, executed 1000x with a fence.
 // Reports us per replay and us per kernel for N in {1, 250, 700}, for noop
 // and for ctrl_read (which reads a shared-memory dword, like every decode
-// kernel will). Decision rule is in spec 1 Section 4.1.
+// kernel will).
 #include <algorithm>
 #include <cstdio>
 #include <vector>

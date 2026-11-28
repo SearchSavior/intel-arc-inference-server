@@ -11,7 +11,7 @@
 //      `sumsq[(size_t)g * m_count + m]`. The compiled binary is therefore
 //      independent of the chunk width, which is what interfaces.md's
 //      "no per-M compiled variants on the prefill path" asks for.
-//   2. `SILU_S` is **1**, not decode's 8 (plan 6b ruling R1). The prefill
+//   2. `SILU_S` is **1**, not decode's 8. The prefill
 //      linears run without split-K, so `prep_silu_mul`'s `for (s < SILU_S)`
 //      loop -- which is what made the widened decode kernel move eight times
 //      the traffic it needed to -- folds one slice.
@@ -38,7 +38,7 @@
 #define S_PREV 0          /* 0 = no mixer to fold; 1 = the prefill GEMM's one slice */
 #endif
 #if S_PREV > 1
-#error "pf_prep: the prefill path is S = 1 by plan 6b ruling R1 -- a wider S_PREV means a producer that still emits decode's split-K rectangle, which at M = C would be a multi-TB buffer (R1's arithmetic). Fix the producer, not this guard."
+#error "pf_prep: the prefill path is S = 1 -- a wider S_PREV means a producer that still emits decode's split-K rectangle, which at M = C would be a multi-TB buffer (1 slice against a whole split-K rectangle per row). Fix the producer, not this guard."
 #endif
 
 // **Reading `partials` as bf16 was measured and rejected** (parity program
@@ -60,7 +60,7 @@
 #define NORM_WGS 20
 #endif
 
-// Spec 8 (plan 8b), both off by default (every existing binary unchanged): X_STRIDE is
+// both off by default (every existing binary unchanged): X_STRIDE is
 // pf_norm_finish's output row pitch, ZERO_RESID makes pf_res_fold start the residual at
 // the linear's output (prep.cl states both).
 #ifndef X_STRIDE
@@ -75,14 +75,14 @@
 #define NORM_CHUNK ((K + NORM_WGS - 1) / NORM_WGS)
 #define WG_SILU 256
 
-// gate||up's shapes are the model's and never vary. SILU_S is 1 by ruling R1
+// gate||up's shapes are the model's and never vary. SILU_S is 1
 // (decode's copy of GateUp.S is 8); the guard below is what stops a
 // copy-and-paste from re-introducing decode's split-K on this path.
 #define SILU_S 1
 #if SILU_S != 1
-#error "pf_prep: the prefill path folds ONE slice (plan 6b ruling R1)"
+#error "pf_prep: the prefill path folds ONE slice"
 #endif
-// Spec 14: the MLP intermediate is a per-model define. Unset (every Qwen3.8
+// the MLP intermediate is a per-model define. Unset (every Qwen3.8
 // binary's command line, unchanged) it is 17408, and the two #defines below are
 // token for token what they always were. Any other value is refused rather than
 // guessed.

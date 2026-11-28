@@ -5,7 +5,7 @@
 #include "model/qwen35.h"
 
 // The per-layer "small tensor" blocks: everything a layer needs that is not a
-// GEMV weight, packed into at most two device allocations so plan 3's captured
+// GEMV weight, packed into at most two device allocations so captured
 // command list binds two pointers per layer instead of six.
 //
 // **This header is the one place these offsets exist.** Three consumers read
@@ -15,7 +15,7 @@
 //   * `src/model/model_desc.cc` builds `model::LayerDesc::small_tensors` - the
 //     table that names, types and *places* every small tensor - out of these
 //     very constants (fix I3, 2026-08-25), so the loader hardcodes nothing;
-//   * **plan 3's GDN / FA / RMSNorm kernel bindings include this header** to
+//   * **GDN / FA / RMSNorm kernel bindings include this header** to
 //     find each field inside the block they are handed.
 //
 // The `static_assert`s below pin every offset *and* every block size. Editing
@@ -43,13 +43,13 @@
 //     [0]      self_attn.q_norm          fp32 (1 + w) [256]
 //     [1024]   self_attn.k_norm          fp32 (1 + w) [256]
 //
-// The RMSNorm family is stored **fp32 `1 + w`** (controller ruling 2026-08-25):
+// The RMSNorm family is stored **fp32 `1 + w`**:
 // the HF reference computes `x·rsqrt(mean(x²)+ε)·(1 + w)` entirely in fp32, so
 // casting the multiplier back to bf16 would add a rounding the reference never
 // had - up to 0.39% on a multiplier near 1, at ~130 sites.
 namespace loader {
 
-// Spec 15b: the norms and GDN blocks follow the model's hidden size, conv
+// the norms and GDN blocks follow the model's hidden size, conv
 // channels and GDN v-heads, so their offsets are a function of the descriptor
 // (`model::ModelDesc::small_layout()`); the FA block depends only on the
 // shared head_dim and stays constant. `kQwen38Small` below pins Qwen3.8's

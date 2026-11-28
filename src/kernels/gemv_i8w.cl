@@ -1,5 +1,5 @@
 // gemv_i8w.cl - int8 weights x bf16 activations, M in [1,8]: the int8 `lm_head`
-// (spec 9 §3, W8A16, N = 248320, 1.272 GB read per token against bf16's 2.543).
+// (W8A16, N = 248320, 1.272 GB read per token against bf16's 2.543).
 // `gemv_bf16.cl`'s lane-per-n structure at its lm_head tiling (`{64, 1}`: four
 // 16-column tiles per work-group, no K split), with two changes:
 //
@@ -7,7 +7,7 @@
 //     so one `intel_sub_group_block_read_uc16` hands lane `n % 16` the 16 k of its
 //     column: 256 contiguous bytes per subgroup per step, as `gemv_bf16`'s us8 read.
 //   - **One fp32 scale per row (per output column n)**, read once per lane after the
-//     column's dot product and applied to the fp32 sum - `(x . q) * s`, plan 9a's
+//     column's dot product and applied to the fp32 sum - `(x . q) * s`, the
 //     formula, not a per-element dequant.
 //
 // fp32 accumulation, one ascending chain over k: no split, no atomic, no
@@ -42,7 +42,7 @@
 #ifndef INK_REL_N
 #define INK_REL_N 384
 #endif
-// PERF-111, both off by default. GEMV_KMAJOR 1: the 256 B steps ordered [k16][n_tile] instead of [n_tile][k16], so
+// both off by default. GEMV_KMAJOR 1: the 256 B steps ordered [k16][n_tile] instead of [n_tile][k16], so
 // at each step the launch's sub-groups read neighbouring bytes rather than each walking its own 80 KB slab - every
 // build at an output head's width gets it while loader::kInt8HeadKMajor holds (src/kernels/CMakeLists.txt, the
 // loader writes those heads k-major: loader::int8_tiled_index). GEMV_AHEAD A: A steps' block reads issued before
@@ -53,7 +53,7 @@
 #ifndef GEMV_AHEAD
 #define GEMV_AHEAD 1
 #endif
-// GEMV_KMAJOR_B B (with GEMV_KMAJOR, PERF-111's K-blocked form): B consecutive k16 steps of a tile kept together,
+// GEMV_KMAJOR_B B (with GEMV_KMAJOR, K-blocked form): B consecutive k16 steps of a tile kept together,
 // the B-step blocks in k-major order - tile (k16, nt) at ((k16 / B) x N/16 + nt) x B + k16 % B; 1: plain k-major.
 #ifndef GEMV_KMAJOR_B
 #define GEMV_KMAJOR_B 1

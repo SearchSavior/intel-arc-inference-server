@@ -11,7 +11,7 @@
 # implied. See the License for the specific language governing permissions and limitations under the
 # License.
 #
-# A transformers (5.x) port of Kolibri 1, written for spec 20a of b70-inference-server so that
+# A transformers (5.x) port of Kolibri 1, written for b70-inference-server so that
 # AutoRound (which loads models through transformers) can quantise `Aleph-Alpha/Kolibri-1-BF16`.
 #
 # Source of the semantics: Aleph Alpha's vLLM plugin `aleph-alpha-inference`

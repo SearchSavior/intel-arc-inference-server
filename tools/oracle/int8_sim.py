@@ -2,12 +2,12 @@
 the int8 roundings an engine variant applies, so a judged miss is a kernel error and not the
 variant's quantisation. Both are the engine's rules, op for op where an op decides a code:
 
-* `int8_rows(w)` - the int8 output head (`--lm-head int8`, spec 9): loader/lm_head_int8.cc's
+* `int8_rows(w)` - the int8 output head (`--lm-head int8`): loader/lm_head_int8.cc's
   quantise_row_int8 per vocab row - s = max|w| / 127 in fp32 (0 -> the row is zeros),
   q = clamp(nearbyint(w / s), -127, 127) with an fp32 division, round half to even. The head is
   then (x . q) s (gemv_i8w.cl). Returns (q int8 [N][K], s fp32 [N]).
 
-* `fq_x(x)` / `fq_w(w)` - spec 5's h8 prefill linears (`--prefill-backend l0-int8`,
+* `fq_x(x)` / `fq_w(w)` - h8 prefill linears (`--prefill-backend l0-int8`,
   src/kernels/prefill/pf_int8.cl): R_K = D_K blockdiag(H_1024) / 32, D_K the mt19937(K) signs of
   runtime/prefill/int8_signs.h (bit 1 of each 32-bit output -> -1), H the natural-order Sylvester
   Hadamard. Activations: x R per row, s_x = max|x R| / 127, q = sat_rte((x R) * (1 / s_x)).
@@ -20,7 +20,7 @@ variant's quantisation. Both are the engine's rules, op for op where an op decid
   on a rounding boundary.
 
 * `kv8_encode(x)` / `kv8_dequant(q, s16)` / `kv8_fq(x)` - Qwen3.8's int8 KV cache (`--kv-cache int8`,
-  spec 12's rotkv: src/common/kv8.h, which src/kernels/kv8.cl repeats bitwise): per (position, kv
+  rotkv: src/common/kv8.h, which src/kernels/kv8.cl repeats bitwise): per (position, kv
   head) row of 256, y = s (.) FWHT(x) / 16 (fp32, stages h = 1..128 ascending), s16 = f16_rne(amax /
   127), q = clamp(rint(y / f16f(s16)), +-127) (0 for a zero scale), deq = q f16f(s16). Bitwise kv8.h:
   every op is one fp32 rounding in kv8.h's order (tests/common/kv8_sim_test.cc holds the codes, the
@@ -29,7 +29,7 @@ variant's quantisation. Both are the engine's rules, op for op where an op decid
   cache would), encoded, de-quantised, un-rotated - in fp64, where the un-rotation of one row's deq
   (a common scale times integer sums) is exact - and rounded once to fp32. q . kv8_fq(k) is the
   engine's (q R) . deq up to fp32 rounding (R R^T = I).
-  `hd=128` (PERF-102, Inkling's full visits; kv8.h's N = 128 forms): the same rows at head_dim 128 - the first 128
+  `hd=128` (Inkling's full visits; kv8.h's N = 128 forms): the same rows at head_dim 128 - the first 128
   signs, K / V still y = s (.) FWHT(x) / 16, so the un-rotation (and the engine's q rotation) is FWHT(s (.) y) / 8.
 """
 import os
@@ -190,7 +190,7 @@ def int8_head_weight(w: torch.Tensor) -> torch.Tensor:
     return q.float() * s[:, None]
 
 
-# kv8.h kSignWords: bit j of word j / 32 set when s[j] = -1 (the 12a probe's hadamard(256, 0)).
+# kv8.h kSignWords: bit j of word j / 32 set when s[j] = -1 (the rotation probe's hadamard(256, 0)).
 KV8_SIGN_WORDS = (0xA197D809, 0xA6850592, 0xB205A73E, 0x20AFA769, 0x45C2CF64, 0xBEAEAACB, 0x75F39ADD, 0x2385A70C)
 KV8_HD = 256
 

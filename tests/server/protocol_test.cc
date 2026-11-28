@@ -333,7 +333,7 @@ void case_unbuffered_first_frame() {
               static_cast<long long>(first_ms), static_cast<long long>(last_gap_ms));
 }
 
-// PERF-91: the first id (the prefill's pending one) streams before the first decode call runs; an engine that cannot
+// the first id (the prefill's pending one) streams before the first decode call runs; an engine that cannot
 // say it (peek off) streams it after that call, as before.
 void case_first_id_before_step() {
   for (const bool peek : {true, false}) {
@@ -357,7 +357,7 @@ void case_first_id_before_step() {
   }
 }
 
-// PERF-91: a first id that ends the request (EOS, a stop string, max_tokens 1) ends it as before - the same body, and
+// a first id that ends the request (EOS, a stop string, max_tokens 1) ends it as before - the same body, and
 // the engine still runs the one call that consumes it (plain and MTP: the burst cut back to it).
 void case_first_id_ends() {
   struct Case {
@@ -577,7 +577,7 @@ void case_unknown_fields() {
 }
 
 
-// Spec 7 §3.5: reasoning_content and tool_calls in chat responses; completions unchanged.
+// reasoning_content and tool_calls in chat responses; completions unchanged.
 const char* kToolText =
     "plan it</think>\n\nI'll read it.\n<tool_call>\n<function=read>\n<parameter=filePath>\n"
     "/w/x.cc\n</parameter>\n</function>\n</tool_call>";
@@ -661,7 +661,7 @@ void case_tool_calls() {
   CHECK(!body.at("usage").contains("prompt_tokens_details"));
 }
 
-// Spec 7 P0: --log-requests writes each request with its ids.
+// --log-requests writes each request with its ids.
 void case_request_log() {
   char dir_template[] = "/tmp/b70_reqlog_XXXXXX";
   const char* dir = ::mkdtemp(dir_template);

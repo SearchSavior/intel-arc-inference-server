@@ -1,4 +1,4 @@
-// Plan 41k Task 1 (host): Inkling 2 Mini's DFlash 2 drafter - model::DFlashDesc read from the published config
+// host: Inkling 2 Mini's DFlash 2 drafter - model::DFlashDesc read from the published config
 // (tests/model/inkling2_dflash/config.json, incoai/Inkling-2-Mini-DFlash2 @ 4f9088e; SOURCE beside it has the
 // checkpoint's tensor shapes), held to its kernels and to Inkling (model::check_inkling_dflash2). No device.
 //

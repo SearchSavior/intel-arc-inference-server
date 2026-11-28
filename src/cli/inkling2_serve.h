@@ -1,5 +1,5 @@
 #pragma once
-// Plan 41f Task 5: Inkling 2 Mini behind b70-serve - runtime::inkling2::Engine as a server::EngineIface. b70-serve
+// Inkling 2 Mini behind b70-serve - runtime::inkling2::Engine as a server::EngineIface. b70-serve
 // instantiates it over the engine (one card; `replica` one a card); it is a template so a test can run it over another
 // engine with the same calls. This header names no Level Zero type.
 //
@@ -9,7 +9,7 @@
 //     padding rows are never ranked); sampled reads the step's logits row (the release's softcap applied, as
 //     read_logits returns it) and draws on the host (server::filter_probs), the drawn id the next one fed;
 //   - the first id after a prefill or ingest is settled from the prompt's last logits row: kept (greedy) or drawn
-//     (sampled), once a request, by whichever call reads it first - pending_id() too (PERF-91);
+//     (sampled), once a request, by whichever call reads it first - pending_id() too;
 //   - the DSpark drafter (`spec_k` > 0, the checkpoint's mtp.safetensors): step_many proposes K drafts from the
 //     pending id (Engine::propose, greedy over the drafter's Markov head), verifies them at K + 1 rows and keeps the
 //     longest agreeing prefix (greedy) or the point-mass rule (sampled: the drafts are deterministic,
@@ -26,11 +26,11 @@
 //     says how many were verified).
 //     A sampled request's walk draws its drafts from that softmax (a fresh device key a round from the request's
 //     RNG) and keeps them by server::accept_sparse, the exact rule: lossless whatever the drafter proposes;
-//   - prompt lookup inside it (PERF-55, dflash_window(): the drafter's window): step_drafts_or_many verifies the
+//   - prompt lookup inside it (dflash_window(): the drafter's window): step_drafts_or_many verifies the
 //     matcher's drafts through the same verify rows (up to 7: Inkling's verify lists hold 8 rows, so no wide lookup
 //     verify), the drafter's draft pass skipped - its context projection runs on every commit, whoever proposed;
 //   - the prefix cache: the engine's snapshot calls (Engine::state_bytes ... set_block_hook), keyed by Inkling's own
-//     root (kInkling2StoreKey, the int8 cache another key) and the drafter; PERF-92's head image: the prompt's last
+//     root (kInkling2StoreKey, the int8 cache another key) and the drafter; head image: the prompt's last
 //     logits row and its first id, so a whole repeated prompt is restored with nothing to prefill.
 #include <algorithm>
 #include <array>
@@ -60,7 +60,7 @@ namespace cli::inkling2 {
 // The prefix cache's root for Inkling (PrefixCache's kv_form): "INKLING\0", the int8 cache "INKLING\1". Qwen3.8 /
 // Ornith keep 0 / 1 and Kolibri "KOLIBRI\0", so no chain crosses models or KV forms.
 inline constexpr uint64_t kInkling2StoreKey = 0x494E4B4C494E4700ull;
-// The DFlash 2 drafter's repositories (plan 41k), in b70-serve's --spec auto order: our packed int4 export (L2) when it
+// The DFlash 2 drafter's repositories, in b70-serve's --spec auto order: our packed int4 export (L2) when it
 // is downloaded, else the bf16 release (its linears int8 at load).
 inline constexpr const char* kDflashInt4Repo = "urakozz/Inkling-2-Mini-DFlash2-W4A16-g64-AutoRound";
 inline constexpr const char* kDflashRepo = "incoai/Inkling-2-Mini-DFlash2";
@@ -254,7 +254,7 @@ struct Inkling2EngineAdapterT : server::EngineIface {
     next_ = pending_next_;
   }
 
-  // PERF-55: prompt lookup inside the drafter.
+  // prompt lookup inside the drafter.
   uint32_t dflash_window() override { return lookup_ && k_ > 0 ? kLookupWindow : 0; }
   std::vector<uint32_t> step_drafts_or_many(const server::Sampling& sampling, uint32_t k_draft,
                                             const Proposer& propose) override {
@@ -296,7 +296,7 @@ struct Inkling2EngineAdapterT : server::EngineIface {
   }
   void load_kv(uint32_t b, uint32_t e, const void* host) override { eng.load_kv(b, e, host); }
   void set_block_hook(BlockHook hook) override { eng.set_block_hook(std::move(hook)); }
-  // PERF-92: the prompt's last logits row (fp32, the live vocabulary, softcapped) and its first id, read in the
+  // the prompt's last logits row (fp32, the live vocabulary, softcapped) and its first id, read in the
   // prompt-end hook (the engine's prefill has chosen it).
   size_t head_bytes() override { return size_t(vocab_used_) * sizeof(float) + sizeof(uint32_t); }
   void save_head(void* host) override {

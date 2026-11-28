@@ -1,14 +1,14 @@
-// pf_flash_wide.h - spec 38 (PERF-112): the wide form of pf_flash_attn.cl's prompt attention, included by it under
+// pf_flash_wide.h - the wide form of pf_flash_attn.cl's prompt attention, included by it under
 // WIDE=1. Four sub-groups own 32 query rows of one head, HPW heads a work-group; grid (ceil(C / 32), kv-heads,
 // GQA / HPW). Each sub-group owns a quarter of O (32 rows x 64 dims, dim atoms 4w .. 4w + 3), so every V operand feeds
 // four row blocks (the PAIR form: two). The score product, by WIDE_AHEAD:
 //   1  tile pairs: sub-group w = 2u + k computes S of tile t + 64 u, key atoms 2k, 2k + 1, all 32 rows (a 32 x 32
 //      block: each Q operand feeds two key atoms, each K operand four row blocks); every sub-group then runs P V over
-//      tile t, then tile t + 1. ~232 B of operands a DPAS against the PAIR form's 336 (spec 38 §5.3).
+//      tile t, then tile t + 1. ~232 B of operands a DPAS against the PAIR form's 336.
 //   0  one tile at a time: sub-group w = 2 rh + k computes S of rows 16 rh .. 16 rh + 15, key atoms 2k, 2k + 1 - the
-//      PAIR form's block. ~293 B a DPAS (the fallback, spec 38 §5.6).
+//      PAIR form's block. ~293 B a DPAS (the fallback).
 // Who computes what changes; no value, operand or order does, so the output is bitwise the RPW 8 kernel's (the
-// contract, spec 38 §3):
+// contract):
 //   S       each score one DPAS chain over dim atoms 0..15 from 0, then the scale and the mask, as RPW 8.
 //   max     per tile mnew = fmax(m, fmax(max of atoms 0-1, max of atoms 2-3)); the second tile of a pair takes the
 //           first's mnew as its m. The half maxima meet in SLM (hmax); m itself lives in SLM, double-buffered by the
@@ -23,7 +23,7 @@
 // the work-group's last key is skipped uniformly. Barriers: 2 an iteration (1 a tile at WIDE_AHEAD 1), 1 before the
 // walk, 2 after it.
 //
-// FA_SKELETON=1 (probe-only, spec 38a Task 1; pf_flash_attn.cl): EXPF and the two sub-group reductions become
+// FA_SKELETON=1 (probe-only; pf_flash_attn.cl): EXPF and the two sub-group reductions become
 // identities, so the arm times this form's loads, DPAS, SLM traffic and barriers without the softmax's arithmetic.
 // Its output is not attention.
 #if KT != 64 || RPW != 32 || SPLIT || QREG || defined(KV_PAGED) || GATE_EPI || PAIR

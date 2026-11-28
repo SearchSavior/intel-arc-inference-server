@@ -271,7 +271,7 @@ The fourth is the RoPE table, described below.
 Everything that is not a GEMV weight is packed into two allocations per layer at compile-time offsets. Those offsets
 live in one file, `src/loader/small_layout.h`, with a `static_assert` on every offset, every block size and every
 field alignment; the assert is what fails if the layout is edited without the kernels being told. Three consumers read
-that header and none re-derives a number: the loader packs against it, the model description's small-tensor table
+that header and none recomputes a number: the loader packs against it, the model description's small-tensor table
 carries its constants as destination offsets, and the GDN, attention and norm kernel bindings include it to find each
 field in the block they are given.
 
@@ -603,7 +603,7 @@ over-approximation (the invariants hold for them), and it is why the packed-head
 The model is picked from `config.json`'s `architectures[0]`, with no flag (`model::desc_for_architecture`).
 `Qwen3_5ForConditionalGeneration` (Qwen3.8) and `Qwen3_5MoeForConditionalGeneration` (Ornith) get a `ModelDesc`
 (`src/model/model_desc.h`: layer counts, widths, the MLP's intermediate size, `W`, the tokenizer's id count). An
-unknown architecture throws, naming it and the supported ones. Agnes 3.0 Flash is no longer supported, and a
+unknown architecture throws, naming it and the supported ones. Agnes 3.0 Flash is not supported, and a
 `config.json` naming `AgnesForConditionalGeneration` is refused by name. Kolibri-1 and Flash-Next have their own
 loaders and descriptors, chosen by the entry point that serves them.
 
@@ -704,7 +704,7 @@ The configs checked so far are fixtures in `tests/loader/ct/`. Accepted: RedHatA
 g128, `actorder` static, bf16 scales, an fp8 `kv_cache_scheme`). Refused: the checkpoints with `symmetric = false`
 (Kolibri's W4A16-GPTQ and RedHatAI's Qwen3-8B) and one with an int8 channel group.
 
-## Qwen3.8-Flash-Next: two checkpoint forms, the g128 expansion, the PLE file
+## Qwen3.8-Flash-Next: the checkpoint form, the PLE file
 
 `loader::load_qwen4exp` (`src/loader/qwen4exp_*`) is a separate loader. It reuses `resolve_snapshot`,
 `QuantConfig::parse`, `SafetensorsSet`, `assert_quant_invariants` and `check_quant_scan`, `LinearSrc::classify`, the
@@ -713,13 +713,11 @@ int8 head and `rtn_int4_g64`
 Checkpoint forms are read from the tensor names. `q4_forms` reads three groups, each all-or-nothing, as `.qweight`
 (int4) or `.weight` (bf16): the dense projections (the delta-net `in_proj_qkv`, `in_proj_z` and `out_proj`, and the
 attention `q/k/v/o_proj`), the shared experts, and the MTP head's experts. A mixed group is refused, naming the first
-odd tensor. Our export is int4 everywhere AutoRound quantises. Intel's export keeps the dense layers, shared experts
-and MTP head in bf16, with the routed experts at int4 g128. A bf16 or fused (`mlp.experts.gate_up_proj`) routed expert
-in the main model is refused by name: the bf16 original is the reference's input, never the engine's.
-
-The g128 expansion is `LinearSrc::classify`'s, expert by expert, so each expert's layout-1 block dequantises to `(q -
-8) × scale` of its g128 source bit for bit (`qwen4exp_repack_test`). `quantization_config.group_size` must match the
-experts' scales.
+odd tensor. The engine serves our export, `urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ`, which is int4 g64
+everywhere AutoRound quantises: the routed experts, the shared experts and the dense projections. A bf16 dense or
+shared group, a routed expert at any group size but 64, and a bf16 or fused (`mlp.experts.gate_up_proj`) routed expert
+in the main model are each refused by name: the bf16 original is the reference's input, never the engine's.
+`quantization_config.group_size` must be 64.
 
 The layouts live in `qwen4exp_layout.h`, the one formula the memory planner and the loader share. Routed experts are
 layout-1 blocks, one contiguous range per allocation, with expert `e` at `e × 1,740,800` (gate‖up, interleaved by
@@ -727,8 +725,9 @@ layout-1 blocks, one contiguous range per allocation, with expert `e` at `e × 1
 linears are GPTQ layout 0. The delta-net small block comes from `make_small_layout`, and every `1 + w` norm is baked
 to fp32.
 
-The MTP head's experts ship in bf16 in both checkpoints and are quantised to int4 g64 at load by round to nearest
-(`rtn_int4_g64`); the head only drafts, so this can change how many drafts are accepted, never the output.
+The MTP head's layer keeps its dense projections and shared expert in bf16. Its routed experts, when they ship in
+bf16, are quantised to int4 g64 at load by round to nearest (`rtn_int4_g64`); the head only drafts, so this can change
+how many drafts are accepted, never the output.
 
 The PLE table (a per-layer embedding indexed by n-grams of the input, 51.8 GB) is not in device memory. The
 checkpoint's 128 bf16 shards for it are skipped by design. The engine reads `<snapshot>-ple-int8/` instead, made once
@@ -750,9 +749,9 @@ pinned host memory (the expert tier, [17-running-models.md](17-running-models.md
 
 Serving adds no loader code. `b70-serve` loads through `load_qwen4exp` as `b70-decode` does, with `mtp = true` under
 `--spec mtp`. The one file it checks besides the weights is `tokenizer.json`: it must be the
-original model's, whose pre-tokenizer split includes `\p{M}` (combining marks). Intel's checkpoint ships Qwen3.8's
-file, so `b70-serve` refuses it, and the original's file has to be linked beside the snapshot
-([17-running-models.md](17-running-models.md)).
+original model's, whose pre-tokenizer split includes `\p{M}` (combining marks). Qwen3.8's file has no `\p{M}`, so
+`b70-serve` refuses a snapshot that ships it ([17-running-models.md](17-running-models.md)). Our export ships the
+original's.
 
 ## Deliberately not loaded
 

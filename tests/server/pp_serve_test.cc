@@ -1,4 +1,4 @@
-// Spec 16d (b70-serve --pp 2) without a device: cli::pp::PipelineEngineAdapterT - the adapter
+// (b70-serve --pp 2) without a device: cli::pp::PipelineEngineAdapterT - the adapter
 // b70-serve builds over runtime::PipelineEngine - over FakeEngine, a device-free engine with
 // PipelineEngine's interface and its two-device structure:
 //
@@ -15,7 +15,7 @@
 //     (live + m) % 4, the head's KV rows at pos - 1 .. pos + k - 1 and the hidden rows;
 //     commit(j) moves live and pos on both devices; draft(k) chains the head over its own KV
 //     (right most of the time, by construction);
-//   - spec 7's snapshots in Engine's layouts: the live slot of every GDN layer (device 0's
+//   - snapshots in Engine's layouts: the live slot of every GDN layer (device 0's
 //     then device 1's), the conv rings, the head's hidden row; the KV runs of
 //     runtime::pp_kv_runs (two devices) or Engine's kv_runs restated (one device) - so a
 //     snapshot taken on one "card" must restore on two and vice versa.
@@ -23,20 +23,20 @@
 //   1. one device and two: prefill + 48 ids, ids and every snapshot byte equal;
 //   2. snapshots move: one device's snapshot at a block end restored on two (and back), the
 //      continuation equal to the uninterrupted run, both KV forms, with and without the head;
-//   3. spec 8 M2 on the fake: draft / verify / commit with K = 1, 2, 3 and a varying K give the
+//   3. on the fake: draft / verify / commit with K = 1, 2, 3 and a varying K give the
 //      plain greedy ids, and the session (state, live slot, hidden row, KV with the head's
 //      layer) equal to the plain run's;
-//   4. spec 7's request path (server::PrefixSession over the adapter, block 16): restore at the
+//   4. request path (server::PrefixSession over the adapter, block 16): restore at the
 //      prompt end / mid-block / on a block / after a side request / the same prompt - every
-//      cached turn's ids equal to a cold one-device run, without and with MTP (K = 2); PERF-92:
+//      cached turn's ids equal to a cold one-device run, without and with MTP (K = 2);
 //      the same prompt (after a side request, and at once) is restored whole, nothing prefilled;
 //   5. the server (HTTP, the Qwen chat format): a greedy chat = the one-device decode run on
 //      the response's prompt_token_ids; again from the cache (cached_tokens > 0) with the same
-//      ids (PERF-92: the whole prompt); --mtp 2 and external lookup give the same ids;
+//      ids (the whole prompt); --mtp 2 and external lookup give the same ids;
 //      --prefix-split-last; a seeded sampled request reproducible on a fresh server (plain and
-//      MTP), every id a word, and again from the cache (PERF-92: the first id drawn from the
+//      MTP), every id a word, and again from the cache (the first id drawn from the
 //      restored row - the device row is the last step's by then);
-//   6. PERF-91: pending_id after a prefill / ingest is the id the first step / iteration returns (a sampled first id
+//   6. pending_id after a prefill / ingest is the id the first step / iteration returns (a sampled first id
 //      drawn there, from the request's RNG first); peeking changes no later id; while a run's commit is deferred it
 //      cannot say. (The server in 5 peeks every request and checks the first call's id against it.)
 #include <algorithm>
@@ -147,7 +147,7 @@ struct FakeEngine {
   }
   Ctl& c() { return dev.back().ctl; }
   const Ctl& c() const { return dev.back().ctl; }
-  // Review Focus 3 on the fake: every device's Control block is device 1's at a boundary.
+  // on the fake: every device's Control block is device 1's at a boundary.
   void mirror() {
     for (Dev& d : dev) d.ctl = c();
   }
@@ -402,7 +402,7 @@ struct FakeEngine {
     host[q_top[i]] = top + 1.0f;   // the head's own argmax is its draft
   }
 
-  // --- spec 7, Engine's layouts ------------------------------------------------------------
+  // --- Engine's layouts ------------------------------------------------------------
   size_t n_gdn() const {
     size_t n = 0;
     for (const Dev& d : dev) n += d.gdn.size();
@@ -566,14 +566,14 @@ void case_snapshot_moves() {
         FakeEngine dst(to, 512, form, mtp, some_words());
         dst.load_state(st.data(), 48);
         dst.load_kv(0, 48, kv.data());
-        dst.ingest(Ids(p.begin() + 48, p.end()));   // at least one id after a restore (spec 7 §3.3)
+        dst.ingest(Ids(p.begin() + 48, p.end()));   // at least one id after a restore
         CHECK(dst.generate(32) == want);
       }
   std::printf("snapshots move: a snapshot at 48 taken on one device continues on two and back, "
               "bitwise the uninterrupted run (bf16 / int8, +- MTP)\n");
 }
 
-// ---- 3. spec 8 M2 on the fake --------------------------------------------------------------------
+// ---- 3. on the fake --------------------------------------------------------------------
 void case_mtp_m2() {
   for (uint32_t devices : {1u, 2u})
     for (int mode = 0; mode < 4; ++mode) {   // K = 1, 2, 3, then a varying K
@@ -620,11 +620,11 @@ void case_mtp_m2() {
                     devices, devices == 1 ? "" : "s", got.size(), (unsigned long long)iters,
                     (unsigned long long)accepted, (unsigned long long)drafted);
     }
-  std::printf("spec 8 M2: K = 1 / 2 / 3 / varying give the plain ids and the plain session, one "
+  std::printf("MTP M2: K = 1 / 2 / 3 / varying give the plain ids and the plain session, one "
               "device and two\n");
 }
 
-// ---- 4. spec 7's request path through the adapter -------------------------------------------------
+// ---- 4. request path through the adapter -------------------------------------------------
 struct MallocAlloc : server::HostAlloc {
   size_t live = 0;
   void* alloc(size_t n) override {
@@ -704,7 +704,7 @@ void case_prefix() {
       const Ids got = turn(s, ad, final_prompt, 16, mtp_k, &rep);
       CHECK(rep.kind == K::Restore);
       CHECK(got == cold(final_prompt, 16));
-      if (n == 'f' || n == 'h') {   // PERF-92: restored whole (h from the resident session), nothing prefilled
+      if (n == 'f' || n == 'h') {   // restored whole (h from the resident session), nothing prefilled
         CHECK(got == turn1);
         CHECK_EQ(rep.restart, uint32_t(final_prompt.size()));
         CHECK_EQ(eng.prefilled, prefilled);
@@ -787,7 +787,7 @@ void case_server() {
     const json r2 = f.chat(greedy);
     CHECK(r2.at("choices").at(0).at("token_ids").get<Ids>() == served);
     const uint32_t cached = r2.at("usage").at("prompt_tokens_details").at("cached_tokens").get<uint32_t>();
-    CHECK_EQ(cached, uint32_t(prompt.size()));   // PERF-92: the prompt-end snapshot keeps the head image
+    CHECK_EQ(cached, uint32_t(prompt.size()));   // the prompt-end snapshot keeps the head image
     CHECK(f.eng.state_loads > 0);
     std::printf("server --pp 2: greedy chat, %zu prompt ids -> %zu ids == one card's decode run; again: "
                 "restored at %u, the same ids\n", prompt.size(), served.size(), cached);
@@ -827,7 +827,7 @@ void case_server() {
     CHECK(a == b);
     CHECK(a == again);
     CHECK(!a.empty());
-    {   // PERF-92: the same seeded request again from the cache - restored whole, the first id from the saved row
+    {   // the same seeded request again from the cache - restored whole, the first id from the saved row
       ServeFixture g(/*cache=*/true, mtp_k, false);
       CHECK(g.chat(sampled).at("choices").at(0).at("token_ids").get<Ids>() == a);
       const size_t prefilled = g.eng.prefilled;
@@ -860,7 +860,7 @@ void case_server() {
   }
 }
 
-// ---- 6. PERF-91: the first id peeked before the first call ---------------------------------------------------------
+// ---- 6. The first id peeked before the first call ---------------------------------------------------------
 void case_pending_id() {
   // `peek`: pending_id before the first call, checked against what the call returns; `ingest`: the prompt's last id
   // through ingest (--prefix-split-last's path).

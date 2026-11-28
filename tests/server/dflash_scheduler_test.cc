@@ -1,4 +1,4 @@
-// Spec 19d Task 2 (spec 19 §5 "Batching", plan 19d Review Focus 3), host only: speculative decoding under the
+// host only: speculative decoding under the
 // batching scheduler, against MockBatchEngine's speculative mode (tests/server/mock.h: one drafter ring per slot,
 // a row's acceptance a function of its own slot's ring).
 //
@@ -14,10 +14,10 @@
 //       plain scheduler.
 //   S4  the ring follows a prefix-cache restore onto ANOTHER slot: request A on slot 0, then (slot 0 busy) its
 //       continuation A' restored on slot 1 from A's request-end snapshot - its ids and speculative record equal the
-//       uninterrupted session's (A then A' by Continue on one slot). The 19c mutant (the ring not in the snapshot)
+//       uninterrupted session's (A then A' by Continue on one slot). The mutant (the ring not in the snapshot)
 //       is caught: A''s record differs.
 //   S5  a fixed K (SchedulerOptions::spec_fixed_k) asks every row for that K.
-//   S6  spec 13c's row budget (BatchEngineIface::row_budget): with 4 rows decoding at K 3 an engine of 8 rows a step
+//   S6  row budget (BatchEngineIface::row_budget): with 4 rows decoding at K 3 an engine of 8 rows a step
 //       gets at most 8 rows - every row its pending id, the drafts dealt one at a time round the rows (K 1 each at
 //       four rows, 2 / 2 / 1 at three, the oldest first) - and one that drafts nothing above 2 rows gets plain rows;
 //       the ids are the plain scheduler's either way.
@@ -205,7 +205,7 @@ std::vector<std::pair<uint32_t, uint32_t>> continuation(bool other_slot, bool ri
   Out x;
   if (other_slot) {
     // X shares A's first 5 ids, so slot 0 (which holds A) is its best match; a request matching no slot would take
-    // the slot that holds least (plan 13b), slot 1.
+    // the slot that holds least, slot 1.
     std::vector<uint32_t> xp(A.begin(), A.begin() + 5);
     for (uint32_t t = 0; t < 4; ++t) xp.push_back(9100 + t);
     CHECK(s.submit(make(R(xp, 300), x)) != nullptr);
@@ -252,7 +252,7 @@ void test_fixed_k() {
   std::printf("S5: spec_fixed_k 3 asks every row for 3 drafts OK\n");
 }
 
-// Spec 13c: an engine with a row budget (cli::SlotsEngine's rule: none for a lone row; `budget` rows a step; no drafts
+// an engine with a row budget (cli::SlotsEngine's rule: none for a lone row; `budget` rows a step; no drafts
 // above `plain_above` rows).
 struct BudgetMock : MockBatchEngine {
   using MockBatchEngine::MockBatchEngine;

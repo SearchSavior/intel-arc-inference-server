@@ -1,19 +1,19 @@
-// Spec 17b T1 / T2 (plan 17b's review, Tasks 2-4): decode with tensor parallelism over two B70s.
+// review, Tasks 2-4: decode with tensor parallelism over two B70s.
 //
 //   reference  one card (runtime::Engine on card 0, the whole model): the prose prompt ingested, then 64 greedy ids -
 //              each step's logits row (the row that decided the id), and at the end the per-layer residual taps, the
 //              logits, every layer's GDN state and conv ring (save_state), the KV of [0, pos) (save_kv), pos.
 //   slices     --parallel tp with model::TpCrossing::Slices: the same run. T1: the two cards' residual taps and Controls
 //              identical after the run. T2 by the golden tie rule (tests/server/greedy_tie.h: the first divergence, if
-//              any, must be the reference row's runner-up at a top-2 margin <= 1 bf16 ulp) - PERF-108's qkv||z splits
+//              any, must be the reference row's runner-up at a top-2 margin <= 1 bf16 ulp) - qkv||z splits
 //              each tile's K over 4 sub-groups of the work-group on a tp card (one card's keeps one), another summation
 //              order, so judged, not bitwise; whether logits, taps, state and KV still match one card is printed. Then
 //              reset() and the whole run again, bitwise the first run (replay).
-//   folded     the folded crossing (spec 17a's form): T1 bitwise between the cards; T2 by the golden tie rule - another
+//   folded     the folded crossing (form): T1 bitwise between the cards; T2 by the golden tie rule - another
 //              summation order than one card's, so judged, not bitwise.
 //
 // argv: [1] the checkpoint, [2] the crossings to run ("both", "slices", "folded"); `bench <crossing> <depth> <tg>`
-// instead times one engine (the speed stage's folded arm: b70-decode has no crossing switch, decision D1's constant).
+// instead times one engine (the speed stage's folded arm: b70-decode has no crossing switch, constant).
 // B70_KV_CACHE selects the KV form (tp_decode_kv8_test). The int8 head (b70-decode's). Exits 77 (SKIP) with fewer than
 // two GPUs or without peer access both ways.
 #include <algorithm>

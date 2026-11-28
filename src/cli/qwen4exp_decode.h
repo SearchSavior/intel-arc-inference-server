@@ -1,26 +1,25 @@
 #pragma once
-// Spec 21-QFN-v1c: b70-decode's Qwen3.8-Flash-Next path - the CLI dispatches on config.json's model_type
+// b70-decode's Qwen3.8-Flash-Next path - the CLI dispatches on config.json's model_type
 // (loader::is_qwen4exp_checkpoint: qwen4_exp / qwen4_exp_text) and runs runtime::qwen4exp::Qwen4ExpEngine on one or
 // two cards (cli/kolibri_decode.h's shape). `--ids` and `--bench` exactly as the other paths print them (ids on
 // stdout, one per line; the bench row on stdout); the prompt goes through the decode list one replay per id, or
-// (spec 21-QFN-v1d, --prefill / --prefill-length) through Qwen4ExpEngine::prefill in chunks.
+// (--prefill / --prefill-length) through Qwen4ExpEngine::prefill in chunks.
 //
-//   --layers N|auto    the development mode (spec 21-QFN-v1 §6) - load only layers [0, N) of the checkpoint, then the final
+//   --layers N|auto    the development mode - load only layers [0, N) of the checkpoint, then the final
 //                      mixer and the head; `auto` is the planner's largest N that fits
 //                      (runtime::qwen4exp::layers_that_fit). Without it the whole model loads with the expert tier
-//                      (plan 21-QFN-v2a Task 8: settle) - 512 experts x 48 layers do not fit two B70s, so each card keeps
+//                      (settle) - 512 experts x 48 layers do not fit two B70s, so each card keeps
 //                      the most-routed experts its VRAM holds and the kernels read the rest from pinned host memory
 //   the PLE int8 file  <snapshot>-ple-int8/, beside the checkpoint (loader::q4_ple_dir; no flag)
 //   --parallel auto|1|pp|tp   auto (the default): pp on two visible cards for the whole model, else one card (the
-//                      --layers development mode: cli::qwen4exp_auto_devices); 1; pp (spec 16b's pieces: the
-//                      materialised H crosses); tp (plan 21v2b):
+//                      --layers development mode: cli::qwen4exp_auto_devices); 1; pp (pieces: the
+//                      materialised H crosses); tp:
 //                      tensor parallel - each card holds half of every layer (runtime::qwen4exp::Qwen4ExpTpEngine), the
 //                      two all-reduces a layer over P2P;
-//   --pipeline-split auto|N   16b's switch and parser; auto is
+//   --pipeline-split auto|N   the pipeline-parallel switch and parser; auto is
 //                      runtime::qwen4exp::pp_split (pp_balance over the per-layer bytes at the session's max_len)
 //   --lm-head bf16|int8 (bf16 by default, as b70-decode's other paths), --max-len N|auto (<= the trained 262144)
-//   --bench [--depth N] [--tg N]; B70_Q4_ATTN=flash|eager picks the decode attention (and the prefill's)
-// Spec 21-QFN-v1d: the prompt through Qwen4ExpEngine::prefill in chunks:
+// the prompt through Qwen4ExpEngine::prefill in chunks:
 //   --prefill          (--ids) the prompt prefilled, then --n greedy ids
 //   --prefill-length N (--bench) depth N prefilled and timed (the pp row), then --tg decoded
 //   --prefill-chunk C  the chunk width, <= 4096 (the argument parser's cap; the default: the planner's 2048 or 4096,
@@ -28,10 +27,10 @@
 //   --prefill-backend l0  the only backend (the default here)
 // A prefilling run plans the prefill scratch (and, on two cards, the prefill hand-off) into --layers auto, --max-len
 // auto and the fit.
-// Refused before the device, each by name: --prefill-backend l0-int8 (spec 5's h8 linears rotate in whole 1024-k
+// Refused before the device, each by name: --prefill-backend l0-int8 (h8 linears rotate in whole 1024-k
 // Hadamard blocks; the hidden is 2560), --spec mtp
-// (b70-decode runs plain; the head - spec 21-QFN-v1e - is b70-serve's and qwen4exp_mtp_test's), --kv-cache int8 (decision 8:
-// bf16 first; kv8.cl hard-codes 24 q / 4 kv heads) and --profile (Task 7 times it with --bench).
+// (b70-decode runs plain; the head - is b70-serve's and qwen4exp_mtp_test's), --kv-cache int8 (
+// bf16 first; kv8.cl hard-codes 24 q / 4 kv heads) and --profile (times it with --bench).
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -68,7 +67,7 @@
 namespace cli::qwen4exp {
 
 // The bench prompt, cycled to --depth: the first 42 ids of tests/golden/prompts/q4exp_short.ids (prose.txt through
-// the original's tokenizer - 21-QFN-v1a: Qwen3.8's committed ids re-encode identically).
+// the original's tokenizer - Qwen3.8's committed ids re-encode identically).
 inline constexpr uint32_t kQwen4ExpBenchPrompt[] = {
     760,   72103, 506,   37119, 557,  11012, 3213, 310,   6512, 279,   61789, 272,  1072, 2272,
     279,   197616, 2271, 13,    469,  68042, 29123, 7247, 383,  279,   1387,  12615, 1345, 279,
@@ -101,19 +100,19 @@ struct DecodeArgs {
   bool layers_auto = false;     // --layers auto
   PipelineArgs pipe;            // devices as parsed (1 when --parallel was not given)
   bool pp_given = false;
-  // Spec 21-QFN-v1d: --prefill (--ids), --prefill-length N (--bench at depth N: the pp row), --prefill-chunk C (0 = the planner's),
+  // --prefill (--ids), --prefill-length N (--bench at depth N: the pp row), --prefill-chunk C (0 = the planner's),
   // --prefill-backend as parsed (l0 only).
   bool prefill = false, pp = false, pp_backend_given = false;
   uint32_t pp_chunk = 0;
   runtime::PrefillBackend pp_backend = runtime::PrefillBackend::L0;
   // What else was asked for, for the refusals.
   bool mtp = false, kv8 = false, profile = false;
-  // Spec 21-QFN-v1e: b70-serve's --spec mtp / --spec loads the MTP head - the planner (settle) then carries its weights, its
+  // b70-serve's --spec mtp / --spec loads the MTP head - the planner (settle) then carries its weights, its
   // buffers and the verify rows (runtime::qwen4exp::plan(..., mtp)). b70-decode never sets it.
   bool load_mtp = false;
   // --dump-taps OUT[,OUT...] with --ids IN[,IN...] (one or two cards, the prompt pass on): dump_taps' files.
   std::string dump_taps;
-  // --host-experts (PERF-124, runtime::qwen4exp::CpuExperts): auto = Adaptive, gpu = Off, cpu = All; `host_experts_given`:
+  // --host-experts (runtime::qwen4exp::CpuExperts): auto = Adaptive, gpu = Off, cpu = All; `host_experts_given`:
   // named on the command line (an explicit gpu / cpu where it cannot apply is refused or noted; auto is silent).
   runtime::qwen4exp::CpuExperts::Mode host_experts = runtime::qwen4exp::CpuExperts::Mode::Adaptive;
   bool host_experts_given = false;
@@ -150,9 +149,6 @@ inline void check_args(const DecodeArgs& a) {
   if (a.mtp)
     throw std::runtime_error("b70-decode runs Qwen3.8-Flash-Next plain: its MTP head is served by b70-serve "
                              "--spec mtp and measured by qwen4exp_mtp_test - drop --spec mtp");
-  if (a.kv8 && runtime::qwen4exp::q4_attn() == runtime::qwen4exp::Q4Attn::Eager)
-    throw std::runtime_error("--kv-cache int8 reads the cache with the flash attention: unset B70_Q4_ATTN (eager is "
-                             "the bf16 reference's form)");
   if (a.profile)
     throw std::runtime_error("--profile is not built for Qwen3.8-Flash-Next (--bench times it)");
   if (devices_of(a) == 1 && a.pipe.have_split)
@@ -191,7 +187,7 @@ struct Settled {
   uint32_t pf_rows = runtime::qwen4exp::kPfC;          // the prefill scratch's chunk rows (runtime::qwen4exp::pf_chunk_choice)
 };
 
-// The whole model's --max-len auto (spec 21-QFN-v2 §9; speed first with a 65536 floor, owner 2026-11-27): each GB of
+// The whole model's --max-len auto (speed first with a 65536 floor, owner 2026-11-27): each GB of
 // context is a GB of experts out of VRAM, so the largest of 65536 / 131072 / 262144 whose projected decode stays within
 // 1 % of 65536's (runtime::qwen4exp::tier_decode_ms, derived), never below 65536.
 inline constexpr uint32_t kWholeMinLen = 65536;
@@ -216,14 +212,14 @@ inline void print_pf_rows(const runtime::qwen4exp::PfChunkChoice& c) {
 // Without --layers the whole model loads with the expert tier: each card's VRAM left after the rest of the plan holds
 // the most-routed experts (the routing profile in or beside the snapshot, else id order), the rest pinned host memory.
 // B70_Q4_RESIDENT (a test placement, runtime::qwen4exp::fill_tier) forces the residents at any layer count.
-// Host memory (plan 21-QFN-v2a Task 8): the PLE table, the experts' host mirrors and an explicit prefix cache are pinned
+// Host memory: the PLE table, the experts' host mirrors and an explicit prefix cache are pinned
 // beside the cards - they must fit MemAvailable less 16 GiB (loader::check_q4_host_fit) before anything is pinned;
 // the whole model's --max-len auto stops at the first length whose mirrors would not.
 inline Settled settle(const model::Qwen4ExpDesc& full, const DecodeArgs& a,
                       const std::array<size_t, runtime::kPpDevices>& dev, const std::string& snapshot) {
   namespace rq = runtime::qwen4exp;
-  const bool int8 = a.int8_head(), pf = a.prefills();   // spec 21-QFN-v1d: the prefill scratch planned
-  const bool hd = a.load_mtp;                            // spec 21-QFN-v1e: the MTP head planned
+  const bool int8 = a.int8_head(), pf = a.prefills();   // the prefill scratch planned
+  const bool hd = a.load_mtp;                            // the MTP head planned
   const uint32_t devs = devices_of(a), cap = full.trained_max_len;
   const size_t ple = loader::Q4PleHost(loader::q4_ple_dir(loader::resolve_snapshot(snapshot))).bytes();
   const size_t avail = loader::q4_mem_available();
@@ -244,7 +240,7 @@ inline Settled settle(const model::Qwen4ExpDesc& full, const DecodeArgs& a,
     std::print(stderr, "{}", runtime::vram_host_line({{"experts", experts}, {"PLE table", ple}}));
   };
   Settled s;
-  if (a.pipe.tp()) {   // plan 21v2b: every layer's half on each card, the embedding on card 0 (card 1 reads it)
+  if (a.pipe.tp()) {   // every layer's half on each card, the embedding on card 0 (card 1 reads it)
     if (a.layers_auto) throw std::runtime_error("--layers auto is not planned under --parallel tp: --layers N");
     if (a.layers > full.layers)
       throw std::runtime_error("--layers " + std::to_string(a.layers) + " exceeds the checkpoint's " +
@@ -446,7 +442,7 @@ inline Settled settle(const model::Qwen4ExpDesc& full, const DecodeArgs& a,
   return s;
 }
 
-// Plan 21-QFN-v3a Task 0: after the timed steps (--bench) or the printed ids (--ids), up to kMissSamples more one at a
+// after the timed steps (--bench) or the printed ids (--ids), up to kMissSamples more one at a
 // time (`room` positions left), each step's routed experts read from host memory counted (`misses`: per card under
 // tp, `cards` of them) - "misses a token". Off the timed path.
 inline constexpr uint32_t kMissSamples = 16;
@@ -588,13 +584,13 @@ int run_decode(const DecodeArgs& a) {
   runtime::PipelineOptions opt;
   runtime::qwen4exp::Qwen4ExpEngine eng(ctx, std::move(model), s.max_len, /*debug_tap=*/!a.dump_taps.empty(), opt,
                                         {}, a.host_experts);
-  std::print(stderr, "engine: Qwen3.8-Flash-Next, {:d} device(s){}, {:d} launches a token ({} attention, B70_Q4_ATTN), "
+  std::print(stderr, "engine: Qwen3.8-Flash-Next, {:d} device(s){}, {:d} launches a token (flash attention), "
              "max_len {:d}; the PLE table's {:d} host pages read back by the device; {:d} expert block words read "
              "back through the tables ({:.1f} ms)\n", eng.devices(),
              devs == 2 ? (std::string(", split ") + std::to_string(eng.split())).c_str() : "",
-             eng.launches(), runtime::qwen4exp::q4_attn_name(eng.attention()), eng.max_len(), eng.ple_pages_checked(),
+             eng.launches(), eng.max_len(), eng.ple_pages_checked(),
              eng.expert_words_checked(), eng.model().expert_check_ms);
-  // Spec 21-QFN-v1d: the prefill setup (every device's scratch, Context, the prefill hand-off, the binaries' check) happens
+  // the prefill setup (every device's scratch, Context, the prefill hand-off, the binaries' check) happens
   // here, outside the timed window, which is then the whole prefill() call: first launch to the first generated id in
   // cur_token (argmax_stage2 is its last launch).
   const uint32_t chunk = a.pp_chunk ? a.pp_chunk : s.pf_rows;
@@ -602,9 +598,8 @@ int run_decode(const DecodeArgs& a) {
   if (a.prefills()) {
     eng.prepare_prefill();
     pp_launches0 = eng.prefill_launches();
-    std::print(stderr, "prefill: l0 backend, chunk {:d}, attention {} (B70_Q4_ATTN), {:d} launches for a chunk of {:d} at "
+    std::print(stderr, "prefill: l0 backend, chunk {:d}, flash attention, {:d} launches for a chunk of {:d} at "
                "pos 0 ({}; they depend on its dense / sparse rows) + {:d} for the head{}\n", chunk,
-               runtime::qwen4exp::q4_attn_name(eng.attention()),
                runtime::qwen4exp::prefill_chunk_launches(eng.model().desc, eng.model().placement, 0, chunk), chunk,
                devs == 2 ? "both cards" : "one card", runtime::qwen4exp::kPrefillHeadLaunches,
                devs == 2 ? "; each chunk crosses by copy, card 0 running the next chunk while card 1 finishes this one" : "");
@@ -659,14 +654,14 @@ int run_decode(const DecodeArgs& a) {
   std::print("| b70-decode {} qwen4exp L{:d}{}{} {}{} | {:d} | {:d} | {:.2f} | {:.2f} |\n", sha, eng.model().desc.layers,
              a.int8_head() ? " int8-head" : "",
              eng.model().desc.forms.dense == model::Q4Form::Bf16 ? " bf16-dense" : "",
-             runtime::qwen4exp::q4_attn_name(eng.attention()),
+             "flash",
              devs == 2 ? (std::string(" pipeline2-copy-s") + std::to_string(eng.split())).c_str() : "",
              a.depth, a.tg, eng.last_tok_per_s(), ms_per_token);
-  // Spec 21-QFN-v1d: the pp row, a second line as the Kolibri / Qwen paths print it (depth, chunk, ms, t/s).
+  // the pp row, a second line as the Kolibri / Qwen paths print it (depth, chunk, ms, t/s).
   if (a.pp)
     std::print("| b70-decode {} qwen4exp L{:d}{}{} {}{} l0 pp | {:d} | {:d} | {:.1f} | {:.2f} |\n", sha, eng.model().desc.layers,
                a.int8_head() ? " int8-head" : "", eng.model().desc.forms.dense == model::Q4Form::Bf16 ? " bf16-dense" : "",
-               runtime::qwen4exp::q4_attn_name(eng.attention()),
+               "flash",
                devs == 2 ? (std::string(" pipeline2-copy-s") + std::to_string(eng.split())).c_str() : "", a.depth, chunk,
                ingest_ms, ingest_ms > 0.0 ? double(ids.size()) * 1000.0 / ingest_ms : 0.0);
   print_misses(eng.max_len() - eng.pos(), [&] { eng.generate(1); }, [&] { return std::array{eng.read_step_misses(), 0u}; },
@@ -675,7 +670,7 @@ int run_decode(const DecodeArgs& a) {
 }
 
 
-// Plan 21v2b: b70-decode --parallel tp - run_decode's flow over runtime::qwen4exp::Qwen4ExpTpEngine (both cards in one
+// b70-decode --parallel tp - run_decode's flow over runtime::qwen4exp::Qwen4ExpTpEngine (both cards in one
 // context with peer access, the tp placement and each card's tier from settle, the load, the prompt fed or prefilled,
 // greedy decode, the bench rows).
 template <class Redirect>

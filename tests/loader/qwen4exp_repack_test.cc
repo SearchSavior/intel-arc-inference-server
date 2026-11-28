@@ -1,32 +1,30 @@
-// Spec 21-QFN-v1b Task 3: the Qwen3.8-Flash-Next loader's host half (loader/qwen4exp_repack.h) on synthetic
-// checkpoints in both forms, host only.
+// the Qwen3.8-Flash-Next loader's host half (loader/qwen4exp_repack.h) on a synthetic
+// checkpoint in our export's form, host only.
 //
 // The test WRITES its fixtures: 4-layer checkpoints (layers 0..2 GDN - layer 1 the PLE layer - and the QSA
 // layer 3) at the REAL widths (hidden 2560 x 4 HC streams, GDN 16 / 48 heads, QSA 24 / 2 x 256, the indexer,
 // experts of 640, the PLE projections) but 8 experts and a 64-row vocabulary (a test copy of the descriptor:
-// the widths are what the layouts depend on), every tensor named as the export names it - ours (int4 g64
-// dense / shared / experts, with the MTP head: bf16 experts) and Intel's (int4 g128 experts, bf16 dense /
-// shared) - into a temporary directory, read back through loader::SafetensorsSet exactly as load_qwen4exp
+// the widths are what the layouts depend on), every tensor named as the export names it - int4 g64
+// dense / shared / experts, with the MTP head (bf16 dense / shared / experts) - into a temporary directory, read back through loader::SafetensorsSet exactly as load_qwen4exp
 // does, every layer repacked and decoded back:
 //
-//   1. q4_forms per group; a mixed group, a g64 expert among g128, a bf16 or fused routed expert are each
-//      refused naming the first odd tensor (a names-only checkpoint);
+//   1. q4_forms per group; a mixed group, a bf16 dense or shared group, a g128 expert, a bf16 or fused routed
+//      expert are each refused naming the first odd tensor (a names-only checkpoint);
 //   2. q4_expected_names == the file's names both ways (the tower and the PLE shards skipped by design);
 //      check_names refuses a missing and an extra tensor, each by name;
-//   3. EVERY expert block of every layer (Review Focus 1): its words are its source's, and its g64 scales
-//      dequantise every weight to (q - 8) x scale of the source - g64, and g128 through the exact expansion
-//      (scales 2j and 2j + 1 = the source's j); block e at q4_gate_up_offset(d, e) / q4_down_offset(d, e);
-//   4. gate||up interleave16 (Review Focus 2): an expert whose up is gate's sign flip decodes to +gate at
+//   3. EVERY expert block of every layer: its words are its source's, and its g64 scales
+//      dequantise every weight to (q - 8) x scale of the source; block e at q4_gate_up_offset(d, e) /
+//      q4_down_offset(d, e);
+//   4. gate||up interleave16: an expert whose up is gate's sign flip decodes to +gate at
 //      fused column (j / 16) x 32 + j % 16 and -gate 16 columns on;
 //   5. the router: rows 0..7 mlp.gate, row 8 the shared gate, rows 9..15 zero;
 //   6. the GDN small block at make_small_layout's offsets (conv widened, -exp(A_log), dt_bias, the gated
 //      norm's plain w); every (1 + w) norm baked bit for bit (float(1) + float(w));
-//   7. the dense rows: int4 layout 0 q||gate||k||v (k at 12288, v at 12800), qkv||z; bf16 tiles in Intel's;
+//   7. the dense rows: int4 layout 0 q||gate||k||v (k at 12288, v at 12800), qkv||z;
 //   8. the MTP head's bf16 experts equal rtn_int4_g64 of the source, block for block;
 //   9. skip_layers_from(2) consumes layers 2..3, skip_prefix the tower and the head; 0 unconsumed;
 //  10. the derived bytes: every host layer = q4_layer_bytes field by field; the real descriptor's formulas
-//      (experts a layer, HC a layer, the final mixer, the int8 head, a GDN / QSA layer in Intel's forms,
-//      the MTP head) printed.
+//      (experts a layer, HC a layer, the final mixer, the int8 head, a GDN / QSA layer, the MTP head) printed.
 #include <unistd.h>
 
 #include <cmath>
@@ -170,7 +168,7 @@ Qwen4ExpDesc test_desc(const Q4Forms& f) {
 Tensors fixture(const Qwen4ExpDesc& d, bool mtp) {
   Tensors ts;
   const bool dq = d.forms.dense == Q4Form::Int4, sq = d.forms.shared == Q4Form::Int4;
-  const uint32_t H = d.hidden, g = d.forms.expert_group;
+  const uint32_t H = d.hidden, g = 64;
   add_bf16(ts, d.prefix + "embed_tokens.weight", {d.vocab, H});
   add_bf16(ts, "lm_head.weight", {d.vocab, H}, 0.02f);
   hc(ts, d, d.prefix + "hyper_connection_mixer", false);
@@ -226,7 +224,7 @@ Tensors fixture(const Qwen4ExpDesc& d, bool mtp) {
   return ts;
 }
 
-// Layer 2 expert 5's up_proj := gate_proj's sign flip (Review Focus 2): nibbles kept in 1..15, up's nibble
+// Layer 2 expert 5's up_proj := gate_proj's sign flip: nibbles kept in 1..15, up's nibble
 // 16 - gate's, the same scales - so up dequantises to exactly -gate.
 void plant_sign_flip(Tensors& ts) {
   const std::string b = Qwen4ExpDesc::layer_prefix(2) + "mlp.experts.5.";
@@ -299,46 +297,27 @@ void check_one_plus_w(const uint8_t* dst, const uint16_t* w, uint32_t n) {
 void check_hc(const Qwen4ExpDesc& d, const std::vector<uint8_t>& blk, const Tensors& ts, const std::string& base, bool inject) {
   const loader::Q4HcOffsets o = loader::q4_hc_offsets(d, inject);
   CHECK_EQ(blk.size(), o.total);
-  if (o.int8) {   // PERF-66: each linear is quantise_int8_g32_tiled of its rows (down's padded with zero rows), byte
-                  // for byte, its fp16 scales right after its tiles
-    const uint32_t HC = d.hc_n();
-    std::vector<uint16_t> rows(size_t(o.down_n) * HC, 0);
-    std::memcpy(rows.data(), view<uint16_t>(ts, base + ".input_mix_weight_down.weight"), size_t(d.hc_low) * HC * 2);
-    if (inject)
-      std::memcpy(rows.data() + size_t(d.hc_low) * HC, view<uint16_t>(ts, base + ".block_inject_weight.weight"),
-                  size_t(d.hc) * HC * 2);
-    const auto same = [&](const uint16_t* w, uint32_t K, uint32_t N, size_t off) {
-      std::vector<uint8_t> want(loader::q4_hc_i8_bytes(K, N));
-      loader::quantise_int8_g32_tiled(w, K, N, reinterpret_cast<int8_t*>(want.data()),
-                                      reinterpret_cast<uint16_t*>(want.data() + size_t(K) * N), 3);
-      CHECK(std::memcmp(blk.data() + off, want.data(), want.size()) == 0);
-    };
-    same(rows.data(), HC, o.down_n, o.down);
-    same(view<uint16_t>(ts, base + ".input_mix_weight_up.weight"), d.hc_low, HC, o.up);
-    CHECK_EQ(o.up, loader::q4_hc_i8_bytes(HC, o.down_n));
-    check_one_plus_w(blk.data() + o.norm, view<uint16_t>(ts, base + ".hc_norm.weight"), HC);
-    return;
-  }
-  const uint16_t* dt = reinterpret_cast<const uint16_t*>(blk.data() + o.down);
-  const uint16_t* ut = reinterpret_cast<const uint16_t*>(blk.data() + o.up);
-  const uint16_t* dn = view<uint16_t>(ts, base + ".input_mix_weight_down.weight");
-  const uint16_t* up = view<uint16_t>(ts, base + ".input_mix_weight_up.weight");
+  // each linear is quantise_int8_g32_tiled of its rows (down's padded with zero rows), byte for byte, its
+  // fp16 scales right after its tiles
   const uint32_t HC = d.hc_n();
-  for (uint32_t n = 0; n < o.down_n; ++n)
-    for (uint32_t k = 0; k < HC; k += 97) {
-      uint16_t want = 0;
-      if (n < d.hc_low)
-        want = dn[size_t(n) * HC + k];
-      else if (inject && n < d.hc_low + d.hc)
-        want = view<uint16_t>(ts, base + ".block_inject_weight.weight")[size_t(n - d.hc_low) * HC + k];
-      CHECK(tiled(dt, HC, k, n) == want);
-    }
-  for (uint32_t n = 0; n < HC; n += 31)
-    for (uint32_t k = 0; k < d.hc_low; ++k) CHECK(tiled(ut, d.hc_low, k, n) == up[size_t(n) * d.hc_low + k]);
+  std::vector<uint16_t> rows(size_t(o.down_n) * HC, 0);
+  std::memcpy(rows.data(), view<uint16_t>(ts, base + ".input_mix_weight_down.weight"), size_t(d.hc_low) * HC * 2);
+  if (inject)
+    std::memcpy(rows.data() + size_t(d.hc_low) * HC, view<uint16_t>(ts, base + ".block_inject_weight.weight"),
+                size_t(d.hc) * HC * 2);
+  const auto same = [&](const uint16_t* w, uint32_t K, uint32_t N, size_t off) {
+    std::vector<uint8_t> want(loader::q4_hc_i8_bytes(K, N));
+    loader::quantise_int8_g32_tiled(w, K, N, reinterpret_cast<int8_t*>(want.data()),
+                                    reinterpret_cast<uint16_t*>(want.data() + size_t(K) * N), 3);
+    CHECK(std::memcmp(blk.data() + off, want.data(), want.size()) == 0);
+  };
+  same(rows.data(), HC, o.down_n, o.down);
+  same(view<uint16_t>(ts, base + ".input_mix_weight_up.weight"), d.hc_low, HC, o.up);
+  CHECK_EQ(o.up, loader::q4_hc_i8_bytes(HC, o.down_n));
   check_one_plus_w(blk.data() + o.norm, view<uint16_t>(ts, base + ".hc_norm.weight"), HC);
 }
 
-// Every routed expert's two blocks against its source (Review Focus 1: word for word, and every weight
+// Every routed expert's two blocks against its source (word for word, and every weight
 // dequantised through the layout's g64 scales equal to the source's at its own group).
 void check_experts(const Qwen4ExpDesc& d, const loader::Q4HostLayer& h, const Tensors& ts, const std::string& lp,
                    uint32_t g) {
@@ -428,7 +407,7 @@ void check_dense_bf16(const loader::Q4HostWeight& w, const Tensors& ts, const st
 
 // Names-only checkpoints for q4_forms' refusals: every tensor 8 bytes, the experts' shapes real.
 void check_forms_refusals() {
-  const Qwen4ExpDesc d = test_desc({Q4Form::Int4, Q4Form::Int4, Q4Form::Bf16, 64});
+  const Qwen4ExpDesc d = test_desc({Q4Form::Int4, Q4Form::Int4, Q4Form::Bf16});
   const auto names_ckpt = [&](const std::string& tag, const std::vector<std::string>& names,
                               const std::map<std::string, std::vector<uint64_t>>& shapes) {
     Tensors ts;
@@ -456,7 +435,7 @@ void check_forms_refusals() {
     const fs::path dir = names_ckpt("ok", base, shapes);
     loader::SafetensorsSet set(dir.string() + "/");
     const Q4Forms f = loader::q4_forms(set, d);
-    CHECK(f.dense == Q4Form::Int4 && f.shared == Q4Form::Int4 && f.mtp_experts == Q4Form::Bf16 && f.expert_group == 64);
+    CHECK(f.dense == Q4Form::Int4 && f.shared == Q4Form::Int4 && f.mtp_experts == Q4Form::Bf16);
     fs::remove_all(dir);
   }
   const auto variant = [&](const std::string& tag, const std::string& drop, const std::vector<std::string>& add,
@@ -476,8 +455,12 @@ void check_forms_refusals() {
   variant("mixed_dense", l3o + ".", {l3o + ".weight"}, {}, l3o + ".weight");
   const std::string l2s = Qwen4ExpDesc::layer_prefix(2) + "mlp.shared_expert.down_proj";
   variant("mixed_shared", l2s + ".", {l2s + ".weight"}, {}, l2s + ".weight");
+  const std::string l0d = Qwen4ExpDesc::layer_prefix(0) + "linear_attn.in_proj_qkv";
+  variant("bf16_dense", l0d + ".", {l0d + ".weight"}, {}, l0d + ".weight");
+  const std::string l0s = Qwen4ExpDesc::layer_prefix(0) + "mlp.shared_expert.gate_proj";
+  variant("bf16_shared", l0s + ".", {l0s + ".weight"}, {}, l0s + ".weight");
   const std::string e = Qwen4ExpDesc::layer_prefix(1) + "mlp.experts.6.up_proj";
-  variant("mixed_group", "@none", {}, {{e + ".scales", {d.hidden / 128, d.moe_inter}}}, e + ".scales");
+  variant("g128_expert", "@none", {}, {{e + ".scales", {d.hidden / 128, d.moe_inter}}}, e + ".scales");
   variant("bf16_expert", e + ".", {e + ".weight"}, {}, e + ".weight");
   const std::string fused = Qwen4ExpDesc::layer_prefix(2) + "mlp.experts.gate_up_proj";
   variant("fused", "@none", {fused}, {}, fused);
@@ -487,8 +470,7 @@ void check_form(const Q4Forms& want, bool mtp) {
   const Qwen4ExpDesc d = test_desc(want);
   Tensors ts = fixture(d, mtp);
   plant_sign_flip(ts);
-  const std::string tag = want.dense == Q4Form::Int4 ? "ours" : "intel";
-  const fs::path dir = tmpdir(tag);
+  const fs::path dir = tmpdir("ours");
   write_checkpoint(dir, ts);
   const uint32_t H = d.hidden, I = d.moe_inter;
   {
@@ -496,7 +478,7 @@ void check_form(const Q4Forms& want, bool mtp) {
     (void)loader::assert_quant_invariants(set);
     // 1. the forms from the names
     const Q4Forms f = loader::q4_forms(set, d);
-    CHECK(f.dense == want.dense && f.shared == want.shared && f.expert_group == want.expert_group);
+    CHECK(f.dense == want.dense && f.shared == want.shared);
     CHECK(f.mtp_experts == Q4Form::Bf16);
     // 2. the names both ways (the tower and the PLE shards skipped by design)
     const std::vector<std::string> exp = loader::q4_expected_names(d, f, mtp);
@@ -540,7 +522,7 @@ void check_form(const Q4Forms& want, bool mtp) {
       CHECK_EQ(hb.total(), want_b.total());
       check_hc(d, h.hc_attn, ts, lp + "attn_hyper_connection", true);
       check_hc(d, h.hc_mlp, ts, lp + "mlp_hyper_connection", true);
-      check_experts(d, h, ts, lp, want.expert_group);
+      check_experts(d, h, ts, lp, 64);
       check_router(d, h, ts, lp);
       // 4. the planted sign flip
       if (l == 2) {
@@ -553,20 +535,13 @@ void check_form(const Q4Forms& want, bool mtp) {
           }
       }
       // the shared expert
-      if (want.shared == Q4Form::Int4) {
+      {
         const uint32_t* gu = reinterpret_cast<const uint32_t*>(h.shared.data());
         const uint32_t* q = view<uint32_t>(ts, lp + "mlp.shared_expert.up_proj.qweight");
         for (uint32_t r = 0; r < H / 8; r += 5) CHECK(l1_word(gu, H, r, 16) == q[size_t(r) * I + 0]);
         const uint32_t* dn = reinterpret_cast<const uint32_t*>(h.shared.data() + h.shared_gate_up);
         const uint32_t* dq = view<uint32_t>(ts, lp + "mlp.shared_expert.down_proj.qweight");
         for (uint32_t r = 0; r < I / 8; ++r) CHECK(l1_word(dn, I, r, H - 1) == dq[size_t(r) * H + H - 1]);
-      } else {
-        const uint16_t* t = reinterpret_cast<const uint16_t*>(h.shared.data());
-        const uint16_t* u = view<uint16_t>(ts, lp + "mlp.shared_expert.up_proj.weight");
-        for (uint32_t k = 0; k < H; k += 7) CHECK(tiled(t, H, k, 16 + 3) == u[size_t(3) * H + k]);
-        const uint16_t* dt = reinterpret_cast<const uint16_t*>(h.shared.data() + h.shared_gate_up);
-        const uint16_t* dn = view<uint16_t>(ts, lp + "mlp.shared_expert.down_proj.weight");
-        for (uint32_t k = 0; k < I; k += 3) CHECK(tiled(dt, I, k, H - 1) == dn[size_t(H - 1) * I + k]);
       }
       if (!d.is_qsa(l)) {
         // 6. the GDN small block
@@ -589,14 +564,9 @@ void check_form(const Q4Forms& want, bool mtp) {
         const std::vector<std::pair<std::string, uint32_t>> qkvz = {{"linear_attn.in_proj_qkv", d.conv_rows()},
                                                                      {"linear_attn.in_proj_z", d.gdn_z_n()}};
         const std::vector<std::pair<std::string, uint32_t>> out = {{"linear_attn.out_proj", H}};
-        if (want.dense == Q4Form::Int4) {
-          check_dense_int4(h.gdn_qkvz, ts, lp, qkvz);
-          check_dense_int4(h.gdn_out, ts, lp, out);
-          CHECK(h.gdn_qkvz.shape.N == 16384 && h.gdn_qkvz.shape.S == 1);
-        } else {
-          check_dense_bf16(h.gdn_qkvz, ts, lp, qkvz);
-          check_dense_bf16(h.gdn_out, ts, lp, out);
-        }
+        check_dense_int4(h.gdn_qkvz, ts, lp, qkvz);
+        check_dense_int4(h.gdn_out, ts, lp, out);
+        CHECK(h.gdn_qkvz.shape.N == 16384 && h.gdn_qkvz.shape.S == 1);
         check_dense_bf16(h.gdn_ab, ts, lp, {{"linear_attn.in_proj_a", 48}, {"linear_attn.in_proj_b", 48}});
         CHECK(h.qsa_qkvg.bytes() == 0 && h.qsa_small.empty());
       } else {
@@ -610,14 +580,9 @@ void check_form(const Q4Forms& want, bool mtp) {
                          d.idx_dim);
         const std::vector<std::pair<std::string, uint32_t>> qkvg = {
             {"self_attn.q_proj", 2 * d.q_n()}, {"self_attn.k_proj", d.kv_n()}, {"self_attn.v_proj", d.kv_n()}};
-        if (want.dense == Q4Form::Int4) {
-          check_dense_int4(h.qsa_qkvg, ts, lp, qkvg);   // k at 12288, v at 12800
-          check_dense_int4(h.qsa_o, ts, lp, {{"self_attn.o_proj", H}});
-          CHECK(h.qsa_qkvg.shape.S == d.qkvg_s && h.qsa_o.shape.S == d.o_s);
-        } else {
-          check_dense_bf16(h.qsa_qkvg, ts, lp, qkvg);
-          check_dense_bf16(h.qsa_o, ts, lp, {{"self_attn.o_proj", H}});
-        }
+        check_dense_int4(h.qsa_qkvg, ts, lp, qkvg);   // k at 12288, v at 12800
+        check_dense_int4(h.qsa_o, ts, lp, {{"self_attn.o_proj", H}});
+        CHECK(h.qsa_qkvg.shape.S == d.qkvg_s && h.qsa_o.shape.S == d.o_s);
         check_dense_bf16(h.qsa_idx, ts, lp, {{"self_attn.indexer.index_qk_proj", d.idx_n()}});
         CHECK(h.gdn_qkvz.bytes() == 0 && h.gdn_small.empty());
       }
@@ -645,17 +610,6 @@ void check_form(const Q4Forms& want, bool mtp) {
     CHECK(std::memcmp(ck.embed(), view<uint16_t>(ts, d.prefix + "embed_tokens.weight"), loader::q4_embed_bytes(d)) == 0);
     CHECK(std::memcmp(ck.lm_head(), view<uint16_t>(ts, "lm_head.weight"), size_t(d.vocab) * H * 2) == 0);
     check_hc(d, ck.final_mixer(), ts, d.prefix + "hyper_connection_mixer", false);
-    {   // PERF-66: the int8 form of the same blocks (hc_int8, B70_Q4_HC=int8), a layer's and the final mixer
-      Qwen4ExpDesc d8 = d;
-      d8.hc_int8 = true;
-      loader::Q4Checkpoint ck8(d8, set);
-      loader::Q4HostLayer h8;
-      ck8.repack_layer(0, h8);
-      CHECK_EQ(h8.bytes().hc_attn, loader::q4_layer_bytes(d8, 0).hc_attn);
-      check_hc(d8, h8.hc_attn, ts, Qwen4ExpDesc::layer_prefix(0) + "attn_hyper_connection", true);
-      check_hc(d8, h8.hc_mlp, ts, Qwen4ExpDesc::layer_prefix(0) + "mlp_hyper_connection", true);
-      check_hc(d8, ck8.final_mixer(), ts, d.prefix + "hyper_connection_mixer", false);
-    }
     const loader::Q4PleConstants pc = ck.ple_constants();
     CHECK(pc.multipliers[0] == 11 && pc.multipliers[2] == 17 && pc.sizes[15] == 1024 && pc.offsets[3] == 3300);
     CHECK_EQ(ck.skip_ple_shards(), size_t(2));
@@ -720,9 +674,9 @@ void check_form(const Q4Forms& want, bool mtp) {
     }
   }
   fs::remove_all(dir);
-  std::printf("  %s form%s: forms read, names both ways, %u layers x %u expert blocks word for word (g%u), the "
+  std::printf("  ours form%s: forms read, names both ways, %u layers x %u expert blocks word for word (g64), the "
               "router, the small blocks, every (1 + w), the dense rows%s; 0 unconsumed\n",
-              tag.c_str(), mtp ? " + MTP" : "", d.layers, d.experts, want.expert_group,
+              mtp ? " + MTP" : "", d.layers, d.experts,
               mtp ? ", the MTP head = rtn_int4_g64 of its bf16 experts" : "");
 }
 
@@ -730,51 +684,41 @@ void check_form(const Q4Forms& want, bool mtp) {
 
 int main() {
   check_forms_refusals();
-  check_form({Q4Form::Int4, Q4Form::Int4, Q4Form::Bf16, 64}, true);     // ours (21q), with the MTP head
-  check_form({Q4Form::Bf16, Q4Form::Bf16, Q4Form::Bf16, 128}, false);   // Intel's interim export
+  check_form({Q4Form::Int4, Q4Form::Int4, Q4Form::Bf16}, true);   // ours, with the MTP head
 
   // 10. the real descriptor's derived bytes (the formulas the planner and the loader share).
   const Qwen4ExpDesc& d = model::qwen4exp();
-  Qwen4ExpDesc intel = d;
-  intel.forms = {Q4Form::Bf16, Q4Form::Bf16, Q4Form::Bf16, 128};
-  const loader::Q4LayerBytes g = loader::q4_layer_bytes(intel, 0), q = loader::q4_layer_bytes(intel, 3);
-  const loader::Q4LayerBytes p = loader::q4_layer_bytes(intel, 1), go = loader::q4_layer_bytes(d, 0);
+  const loader::Q4LayerBytes g = loader::q4_layer_bytes(d, 0), q = loader::q4_layer_bytes(d, 3);
+  const loader::Q4LayerBytes p = loader::q4_layer_bytes(d, 1);
   CHECK_EQ(g.experts(), size_t(d.experts) * (loader::q4_layout1_bytes(2560, 1280) + loader::q4_layout1_bytes(640, 2560)));
-  CHECK_EQ(g.hc_attn + g.hc_mlp, size_t(2) * (loader::q4_bf16_bytes(10240, 336) + loader::q4_bf16_bytes(320, 10240) +
-                                              size_t(10240) * 4));
-  CHECK_EQ(loader::q4_final_mixer_bytes(d), loader::q4_bf16_bytes(10240, 320) * 2 + size_t(10240) * 4);
-  Qwen4ExpDesc d8 = d;   // PERF-66: the int8 hyper-connection blocks (qwen4exp_layout.h's numbers)
-  d8.hc_int8 = true;
-  CHECK_EQ(loader::q4_hc_offsets(d8, true).total, size_t(7178240));
-  CHECK_EQ(loader::q4_final_mixer_bytes(d8), size_t(7004160));
-  CHECK_EQ(loader::q4_hc_offsets(d, true).total, size_t(13475840));
+  // the int8 hyper-connection blocks (qwen4exp_layout.h's numbers)
+  CHECK_EQ(g.hc_attn + g.hc_mlp, size_t(2) * 7178240);
+  CHECK_EQ(loader::q4_hc_offsets(d, true).total, size_t(7178240));
+  CHECK_EQ(loader::q4_final_mixer_bytes(d), size_t(7004160));
   CHECK_EQ(loader::q4_lm_head_bytes(d, true), size_t(248320) * 2560 + size_t(248320) * 4);
   CHECK_EQ(g.router, loader::q4_bf16_bytes(2560, 528));
-  CHECK_EQ(g.gdn_qkvz, loader::q4_bf16_bytes(2560, 16384));
-  CHECK_EQ(go.gdn_qkvz, loader::q4_layout0_bytes(2560, 16384));
+  CHECK_EQ(g.gdn_qkvz, loader::q4_layout0_bytes(2560, 16384));
   CHECK_EQ(p.ple, loader::q4_bf16_bytes(2560, 12800) + size_t(3) * 10240 * 4 + size_t(10240) * 4 * 4);
   CHECK_EQ(p.total(), g.total() + p.ple);
-  CHECK(g.shared() == loader::q4_bf16_bytes(2560, 1280) + loader::q4_bf16_bytes(640, 2560) &&
-        go.shared() == loader::q4_layout1_bytes(2560, 1280) + loader::q4_layout1_bytes(640, 2560));
+  CHECK(g.shared() == loader::q4_layout1_bytes(2560, 1280) + loader::q4_layout1_bytes(640, 2560));
   const model::Q4Placement one = model::Q4Placement::one(d);
   size_t sum = 0;
-  for (uint32_t l = 0; l < d.layers; ++l) sum += loader::q4_layer_bytes(intel, l).total();
-  CHECK_EQ(loader::q4_device_weight_bytes(intel, one, 0, true, true),
+  for (uint32_t l = 0; l < d.layers; ++l) sum += loader::q4_layer_bytes(d, l).total();
+  CHECK_EQ(loader::q4_device_weight_bytes(d, one, 0, true, true),
            sum + loader::q4_embed_bytes(d) + loader::q4_final_mixer_bytes(d) + loader::q4_lm_head_bytes(d, true) +
-               loader::q4_mtp_bytes(intel));
+               loader::q4_mtp_bytes(d));
   const model::Q4Placement two = model::Q4Placement::two(d, 24);
-  CHECK_EQ(loader::q4_device_weight_bytes(intel, two, 0, true, false) + loader::q4_device_weight_bytes(intel, two, 1, true, false),
-           loader::q4_device_weight_bytes(intel, one, 0, true, false));
+  CHECK_EQ(loader::q4_device_weight_bytes(d, two, 0, true, false) + loader::q4_device_weight_bytes(d, two, 1, true, false),
+           loader::q4_device_weight_bytes(d, one, 0, true, false));
   CHECK(!loader::q4_device_has_qsa(d, model::Q4Placement::two(d, 2), 0, false) &&
         loader::q4_device_has_qsa(d, model::Q4Placement::two(d, 2), 1, false));
   const std::vector<float> rope = loader::q4_rope_table(d, 4);
   CHECK(rope.size() == size_t(4) * 2 * 32 && rope[0] == 1.0f && rope[32] == 0.0f);
   std::printf("qwen4exp_repack_test OK (derived, the real descriptor): experts %zu B a layer, HC %zu B a layer, "
-              "final mixer %zu B, int8 head %zu B; Intel's forms: a GDN layer %zu B (%.3f GB), a QSA layer %zu B "
-              "(%.3f GB), the PLE layer %zu B, the MTP head %zu B; ours: a GDN layer %zu B (%.3f GB); read per token "
-              "(ours, a GDN layer) %zu B\n",
+              "final mixer %zu B, int8 head %zu B; a GDN layer %zu B (%.3f GB), a QSA layer %zu B (%.3f GB), the PLE "
+              "layer %zu B, the MTP head %zu B; read per token (a GDN layer) %zu B\n",
               g.experts(), g.hc_attn + g.hc_mlp, loader::q4_final_mixer_bytes(d), loader::q4_lm_head_bytes(d, true),
-              g.total(), g.total() / 1e9, q.total(), q.total() / 1e9, p.total(), loader::q4_mtp_bytes(intel),
-              go.total(), go.total() / 1e9, loader::q4_layer_read_per_token(d, 0));
+              g.total(), g.total() / 1e9, q.total(), q.total() / 1e9, p.total(), loader::q4_mtp_bytes(d),
+              loader::q4_layer_read_per_token(d, 0));
   return 0;
 }

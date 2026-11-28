@@ -57,7 +57,7 @@ TpWeights tp_weights(const D& d, const L& one, uint32_t rank) {
     const uint32_t l = w->arena - L::kFirstLayer;
     const std::string part = layer ? name->substr(model::inkling2_layer_prefix(l).size()) : "";
     const uint32_t rows = layer ? card_rows(part) : 0;
-    // DSpark's drafter is split over the cards; the DFlash 2 drafter (plan 41k) is whole on each, as are its weights
+    // DSpark's drafter is split over the cards; the DFlash 2 drafter is whole on each, as are its weights
     const bool draft = w->arena == L::kDraft && d.draft.form == model::DFlashForm::InklingDSpark;
     const uint32_t bf16_rows = draft ? draft_rows(*name) : 0;
     if (bf16_rows) {   // whole 16-row tiles: the card's rows one run

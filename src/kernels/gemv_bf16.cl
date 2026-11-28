@@ -37,7 +37,7 @@
 // sum would be **(p0 + p2) + (p1 + p3)**; at the shipped KSPLIT = 16 it is that
 // tree four levels deep, strides 8, 4, 2, 1. Either way it is NOT the unsplit
 // build's single ascending chain: KSPLIT > 1 changes the summation order and
-// the golden gate is what arbitrates it (it did: 96/96, spec 1.5 lever L2).
+// the golden gate is what arbitrates it (it did: 96/96).
 // There is no atomic and no data-dependent branch, so a replayed list still
 // gives the same bits every time.
 //
@@ -81,7 +81,7 @@
 #if (K8 % KSPLIT) != 0 || (KSPLIT & (KSPLIT - 1)) != 0
 #error "KSPLIT must be a power of two dividing K/8 (the merge is a pairwise tree)"
 #endif
-// PERF-111, both off by default (probe_gemv --tiles' cells). GEMV_KMAJOR 1: the 256 B steps ordered [k8][n_tile]
+// both off by default (probe_gemv --tiles' cells). GEMV_KMAJOR 1: the 256 B steps ordered [k8][n_tile]
 // instead of [n_tile][k8] (common::tiles_k_major at load), so at each step the launch's sub-groups read
 // neighbouring bytes rather than each walking its own slab. GEMV_AHEAD A: A steps' block reads issued before the
 // first is used - the KU idea rejected above in the slab order, re-asked in the k-major one. Neither changes the
@@ -147,7 +147,7 @@ __kernel void gemv_bf16(__global const ushort* restrict w,
   const uint tile_idx = sg / KSPLIT;  // which 16-column tile of this work-group
   const uint q = sg % KSPLIT;         // which K slice of that tile
 #ifdef ROWG
-  // ROWG (item 40; undefined on every other command line): the rows of a wide / deep verify list as groups of M on
+  // ROWG (undefined on every other command line): the rows of a wide / deep verify list as groups of M on
   // grid dimension 0 and the column work-groups on dimension 1, so one launch fills the card and a column tile's
   // groups run side by side (its weights come from memory once, from the cache for the other groups). A row's sum
   // depends on its own x row alone, so every row is bitwise the plain build's.

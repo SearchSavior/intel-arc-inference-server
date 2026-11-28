@@ -5,14 +5,14 @@
     check.py <export-dir> --source <bf16 snapshot> [--attn int4|bf16] [--sample 64]
 
 src/loader/quant.cc's rules, in Python (loader::QuantConfig::parse, LinearSrc::classify,
-assert_quant_invariants), plus what spec 20 §3.1 fixes for Kolibri:
+assert_quant_invariants), plus what is fixed for Kolibri:
 
   quantization_config  bits 4, group_size 64, sym true, desc_act false or absent; quant_method
                        "gptq" | "auto-round"; packing_format "auto_round:auto_gptq" when present;
                        `dynamic` rules only "-:" exclusions; every `extra_config` entry bits 16, or
                        bits 4 at g64 / g128 symmetric
   int4 linears         every routed and shared expert's gate/up/down_proj (the shared experts int4 as the
-                       our export ships them, ruling 2026-10-31) (and q/k/v/o_proj with
+                       our export ships them) (and q/k/v/o_proj with
                        --attn int4):
                        qweight I32 [K/8, N], scales F16 [K/64, N] (g64 exactly), finite (subnormals
                        counted), qzeros I32 all 0x77777777 when shipped, g_idx (if any) the identity
@@ -150,7 +150,7 @@ def check(export: str, source: str, attn: str | None, sample: int) -> tuple[list
     if extra:
         errs.append(f"{len(extra)} unexpected tensors, e.g. {extra[:5]}")
     if any(k.startswith("lm_head.") and k.endswith(INT4_SUFFIXES) for k in hdr):
-        errs.append("lm_head is quantised: spec 20 keeps it bf16 (the engine builds the int8 head at load)")
+        errs.append("lm_head is quantised: the Kolibri-1 head stays bf16 (the engine builds the int8 head at load)")
 
     # the data: qzeros, g_idx, scales; bf16 tensors against the source; a dequant sample
     from safetensors import safe_open

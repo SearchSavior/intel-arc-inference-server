@@ -1,5 +1,5 @@
 // pf_attn.cl -- the two kernels of the COMPOSED prefill attention path
-// (ruling A14): the causal row softmax between the two inherited GEMMs, and the
+//: the causal row softmax between the two inherited GEMMs, and the
 // output gate that `attn_reduce` used to carry.
 //
 //   S = Q K^T          gemm_bf16_batched, L = one kv group (6 q-heads)
@@ -7,8 +7,8 @@
 //   O = P V            gemm_bf16_batched, L = 6
 //   out = O . sigmoid(gate)   THIS FILE, pf_attn_gate
 //
-// **Label: L1 functional, untuned.** Plan 6d owns the tuned version and its
-// 85-100 ms/chunk pre-registration; this file exists so `Engine::prefill` has a
+// **Label: L1 functional, untuned.** The tuned version and its
+// 85-100 ms/chunk pre-registration are separate; this file exists so `Engine::prefill` has a
 // correct attention at all. What is deliberately NOT done here: no head tiling
 // beyond one kv group, no fusion of the three passes over `S`, no online
 // (single-pass) softmax, no SLM staging of a row. Every one of those is a
@@ -73,7 +73,7 @@
 #define WG_SM 256
 #define WG_GATE 256
 
-// Unset FA_Q_HEADS / FA_KV_HEADS: Qwen3.8's, token for token. Spec 15d: another
+// Unset FA_Q_HEADS / FA_KV_HEADS: Qwen3.8's, token for token. another
 // model's heads, named `_Q<q>KV<kv>` (Ornith 16 / 2: q||k||v 9216, o_proj input 4096).
 #ifndef FA_Q_HEADS
 #define Q_HEADS 24

@@ -13,7 +13,7 @@
 //   3. The deferred commit: pos() counts the kept ids before the commit; a save flushes it.
 //   4. Sampled: the walk's seed comes from the request's RNG, every emitted id is a defined token, a seeded request is
 //      reproducible.
-//   6. PERF-91: pending_id after a prefill / ingest is the id the first step / iteration returns, settled as that call
+//   6. pending_id after a prefill / ingest is the id the first step / iteration returns, settled as that call
 //      settles it (greedy masked, sampled drawn from the request's RNG first); peeking changes no later id; while a
 //      run's commit is deferred it cannot say.
 #include <algorithm>
@@ -98,7 +98,7 @@ struct FakeEngine {
     vk_ = 0xFFFFFFFFu;
   }
   uint64_t drafter_key() const { return 7; }
-  // 20e's snapshot calls (unused here).
+  // Kolibri's snapshot calls (unused here).
   size_t state_bytes() const { return 0; }
   size_t kv_bytes(uint32_t) const { return 0; }
   void save_state(void*) {}
@@ -272,7 +272,7 @@ int main() {
     std::printf("5. cost (%s head, DERIVED): verify M 8 %.3f, a draft %.3f plain steps\n", i8 ? "int8" : "bf16", c.verify[7],
                 c.draft[0]);
   }
-  // --- 6. PERF-91: the first id peeked before the first call ---------------------------------------------------------------
+  // --- 6. The first id peeked before the first call ---------------------------------------------------------------
   {
     // `peek`: pending_id before the first call, checked against what the call returns; `ingest`: the prompt's last id
     // through ingest (--prefix-split-last's path).

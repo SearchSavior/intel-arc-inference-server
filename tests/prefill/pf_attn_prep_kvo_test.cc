@@ -1,4 +1,4 @@
-// PERF-85: pf_attn_prep.cl's KV_ONLY build (grid (kv-heads, C) - the MTP head's prompt pass, which reads the cached
+// pf_attn_prep.cl's KV_ONLY build (grid (kv-heads, C) - the MTP head's prompt pass, which reads the cached
 // K / V and never attn_q) against the full grid (q-heads + kv-heads, C) of the same source: every word of kv_k and
 // kv_v, on random qkv partials at the heads given on the command line (Qwen3.8 24 4, Ornith 16 2, Flash-Next 24 2),
 // C = 4096 and 37 rows at pos 0 and 5000.

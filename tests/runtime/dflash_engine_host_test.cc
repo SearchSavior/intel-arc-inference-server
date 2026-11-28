@@ -1,15 +1,15 @@
-// Spec 19c, host only: the arithmetic the DFlash engine loop rests on, without a device.
+// host only: the arithmetic the DFlash engine loop rests on, without a device.
 //
-//   1. tap_sites (Task 1): Qwen3.8's drafter taps the outputs of layers 5 / 19 / 33 / 47 / 61 (vLLM's
+//   1. tap_sites: Qwen3.8's drafter taps the outputs of layers 5 / 19 / 33 / 47 / 61 (vLLM's
 //      target_layer_id i -> aux index i + 1), so the verify list copies them after the input fold of layers
 //      6 / 20 / 34 / 48 / 62; a tap of the last layer goes to the final norm's fold (site = layers); an empty,
 //      unordered, repeated or out-of-range list is refused.
-//   2. TapVerifyDims (Task 1): 7 extra GDN slots of one gdn_state each (8 x 151 MB in all on Qwen3.8, slot 0 being
+//   2. TapVerifyDims: 7 extra GDN slots of one gdn_state each (8 x 151 MB in all on Qwen3.8, slot 0 being
 //      gdn_state) and the prefill staging [kC][taps][hidden] bf16.
 //   3. The planner counts the drafter's verify slots and prefill taps.
-//   4. The adaptive-K cost row (Task 2, spec 19 decision 4): MtpCost::dflash - verify to M = 8, a draft row flat in K
+//   4. The adaptive-K cost row: MtpCost::dflash - verify to M = 8, a draft row flat in K
 //      - parses back from --spec-cost's syntax, and AdaptiveK over it picks K = 7 on agentic-tool-call acceptance
-//      (0.95, 19a's A4), stays shallow on prose (0.5) and plain on noise (0.1).
+//      (0.95, DFlash's A4), stays shallow on prose (0.5) and plain on noise (0.1).
 #include <cmath>
 #include <cstdio>
 #include <print>
@@ -72,17 +72,17 @@ void dims_case() {
 void plan_case() {
   const model::ModelDesc& d = model::qwen38();
   runtime::DrafterPlan dr;
-  dr.weights = 2'053'464'064;   // 19b's int8 drafter
+  dr.weights = 2'053'464'064;   // DFlash's int8 drafter
   dr.fixed = 53'000'000;
   dr.per_position = 512;
   dr.n_taps = 5;
   const runtime::MemoryPlan with = runtime::plan(d, 32768, false, 17'000'000'000ull, {},
                                                  runtime::KvCache::Bf16, dr);
   CHECK(with.drafter_slots == runtime::TapVerifyDims::gdn_spec_bytes(d));
-  // Spec 39: one sequence with a drafter on Qwen3.8's shapes makes the deferred GDN rows (Engine::own_.gdn_pend) -
+  // one sequence with a drafter on Qwen3.8's shapes makes the deferred GDN rows (Engine::own_.gdn_pend) -
   // planned now (103,022,592 B; plan() left them out before), without the head's deep chain scratch.
   CHECK(with.deep == 2 * runtime::MtpDims::kGdnPendParity && with.deep == size_t{103022592});
-  // Plan 40a Task 2: several sequences beside a drafter each keep their committed rows pending.
+  // several sequences beside a drafter each keep their committed rows pending.
   CHECK(runtime::plan_pool(d, {2, 32, 32768}, false, 17'000'000'000ull, {}, runtime::KvCache::Bf16, dr).deep ==
         runtime::EngineDims::sizes(d, runtime::KvCache::Bf16, 2, false, true).gdn_pend);
   const runtime::MemoryPlan decode_only = runtime::plan(d, 32768, false, 17'000'000'000ull,
@@ -151,7 +151,7 @@ void cost_case() {
   const uint32_t hi = run(0.95), mid = run(0.5), lo = run(0.1);
   std::print("adaptive K over MtpCost::dflash (int8 head, int8 drafter): alpha 0.95 -> K {:d}, 0.5 -> K {:d}, "
              "0.1 -> K {:d}; draft row {:.3f}\n", hi, mid, lo, c.draft[0]);
-  // Spec 19 v2's measured rows keep the widest block worthwhile at high acceptance.
+  // measured rows keep the widest block worthwhile at high acceptance.
   CHECK(hi == 6 || hi == 7);
   CHECK(c.verify[7] == 1.246703 && c.verify[4] == 1.170806);
   CHECK(mid >= 1 && mid <= 4);

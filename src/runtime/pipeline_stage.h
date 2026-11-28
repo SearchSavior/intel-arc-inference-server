@@ -1,7 +1,7 @@
 #pragma once
-// PipelineEngine's one-device half (spec 16b), shared by the two files that define its
+// PipelineEngine's one-device half, shared by the two files that define its
 // members: runtime/pipeline_engine.cc (decode, b70_runtime) and runtime/prefill/
-// pipeline_prefill.cc (spec 16c's prefill, b70_prefill_host). Private to them - nothing
+// pipeline_prefill.cc (prefill, b70_prefill_host). Private to them - nothing
 // else includes this.
 #include <memory>
 #include <optional>
@@ -46,17 +46,17 @@ struct PipelineEngine::Stage {
   mutable l0::CmdList imm;
   Control* ctl;
   std::optional<CapturedStep> step;
-  // Spec 16d, MTP on only (the head on device 1). Device 1: the head's buffers (MtpBuffers:
+  // MTP on only (the head on device 1). Device 1: the head's buffers (MtpBuffers:
   // its control, its own verify slots, KV layer, hh / dh, draft logits) and the draft lists;
   // device 0: its verify slots alone (pp_gdn_spec_bytes). Both: the verify lists at M = 1..4.
   std::unique_ptr<MtpBuffers> mtp;
   std::unique_ptr<l0::Mem> gdn_spec;
   std::vector<CapturedStep> verify, draft;
-  // Spec 28c: the verify list at M captured again with DPAS bound where the measured table switches that M at a
+  // the verify list at M captured again with DPAS bound where the measured table switches that M at a
   // depth (runtime/verify_attn.h; PipelineEngine::verify picks it from row 0's key count on): [M - 1], null where
   // one list serves every depth.
   std::vector<std::unique_ptr<CapturedStep>> verify_deep;
-  // Spec 19d, a drafter: what this device's tap verify lists bind (its own gdn_spec, the drafter's taps).
+  // a drafter: what this device's tap verify lists bind (its own gdn_spec, the drafter's taps).
   TapVerify tv;
   // The verify slots this device's lists bind (MtpBuffers::gdn_spec or gdn_spec above).
   const l0::Mem* spec() const { return mtp ? &mtp->gdn_spec : gdn_spec.get(); }

@@ -1,4 +1,4 @@
-// probe_chunk_rows - plan 5d P0 Task 1: is the PRODUCTION prefill linear path cheaper per row at a 4096-row chunk than at two
+// probe_chunk_rows - is the PRODUCTION prefill linear path cheaper per row at a 4096-row chunk than at two
 // 2048-row chunks? Qwen3.8's five int4 linear shapes, each through
 //   h8    pf_quant_had_K<K> once, then per 1024-column slab pf_requant_rot_L<l> + pf_gemm_i8
 //         (gate||up: pf_gemm_i8_SILU into the bf16 x row) - runtime/prefill/int8.cc's walk
@@ -6,7 +6,7 @@
 //         runtime/prefill/linear_l0.cc's walk
 // at M = 4096 (one call) against M = 2048 twice (rows 0..2047, then 2048..4095), the
 // production kernels and launch shapes, replicated here only because linear_i8 / linear_l0
-// refuse M above PrefillScratch::kC (the thing plan 5d changes).
+// refuse M above PrefillScratch::kC.
 //
 //   probe_chunk_rows [--rounds 5] [--shape all|gu,down,qkvz,out,faqkv]
 //
@@ -19,8 +19,8 @@
 // Timing: each arm is the GPU span between two global timestamps on the in-order list around
 // the arm's launches (gaps between launches included, as the engine pays them); a warm-up
 // burst, then `rounds` rounds, the four arms in a rotating order per round (interleaved;
-// docs/probe-w4a8-2026-09-23.md §14.4). Medians over rounds, and the median of each round's
-// paired ratio 2 x 2048 / 4096. The stop rule (plan 5d Task 1): the summed h8 linear time a
+// docs/probe-w4a8-2026-09-23.md). Medians over rounds, and the median of each round's
+// paired ratio 2 x 2048 / 4096. The stop rule: the summed h8 linear time a
 // 4096-token prompt pays (each shape x its layer count) must be >= 5 % lower at M = 4096.
 //
 // PROBE-ONLY: no production file is edited.
@@ -275,7 +275,7 @@ int main(int argc, char** argv) {
     if (rounds < 1) throw std::runtime_error("--rounds must be >= 1");
     const char* mask = std::getenv("ZE_AFFINITY_MASK");
     l0::Context ctx(0);
-    std::printf("# probe_chunk_rows (plan 5d P0): production prefill linears, M = 4096 vs 2 x 2048\n");
+    std::printf("# probe_chunk_rows (wide-chunk probe): production prefill linears, M = 4096 vs 2 x 2048\n");
     std::printf("# ZE_AFFINITY_MASK=%s, device %s, %d rounds\n\n", mask ? mask : "(unset)",
                 ctx.name().c_str(), rounds);
     runtime::prefill::Context cx(ctx);

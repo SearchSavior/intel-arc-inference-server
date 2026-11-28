@@ -1,4 +1,4 @@
-// Spec 18d: the renderer extensions (the b70 patches to third_party/minja, listed in
+// the renderer extensions (the b70 patches to third_party/minja, listed in
 // third_party/VERSIONS), each on its own small template, against Jinja2's own render.
 //   minja_ext_test <tests/tokenizer>
 // minja_ext_cases.json is written by tools/tokenizer/dump_minja_ext.py (Jinja2 configured as
@@ -87,7 +87,7 @@ void case_tool_call_probe() {
   std::printf("tool_call_probe: %s\n", got.c_str());
 }
 
-// Spec 23e: the same probe for a template that writes argument names as a double-quoted ATTRIBUTE -
+// the same probe for a template that writes argument names as a double-quoted ATTRIBUTE -
 // Muse-Glimmer's ATEM `<atem:parameter name="KEY">VALUE</atem:parameter>` (its chat_template.jinja T:31-49; a
 // string `arguments` raises, T:28-30). Without the patch the probe finds no argument name it knows, and apply()
 // rewrites the call history into JSON content.
@@ -120,7 +120,7 @@ void case_tool_call_probe_attribute() {
   std::printf("tool_call_probe_attribute: %s\n", got.c_str());
 }
 
-// Spec 24e: the same probe for a template that writes a call as a PYTHONIC keyword argument - e.g.
+// the same probe for a template that writes a call as a PYTHONIC keyword argument - e.g.
 // `<|tool_call_start|>[fn(k='v', ...)]<|tool_call_end|>` (a chat_template.jinja's render_tool_calls: a mapping
 // `arguments` becomes `name=value` pairs, a non-empty string raises). Without the patch the probe finds no argument
 // name it knows (`argument_needle=` is none of the shapes above), and apply() rewrites the call history into JSON

@@ -1,4 +1,4 @@
-// Open-work 27, host only: the server with prompt lookup inside MTP (`--spec auto` / `mtp`'s default) over a scripted
+// host only: the server with prompt lookup inside MTP (`--spec auto` / `mtp`'s default) over a scripted
 // MTP engine with lookup inside it (MockEngine::step_drafts_or_chosen; a greedy target whose output is the script).
 //   - every response is byte-identical to the plain server's and to plain --spec mtp's (modulo `created`) across EOS,
 //     a stop string, max_tokens inside an accepted run and a tool call - each inside a lookup run - and the engine

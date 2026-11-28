@@ -29,7 +29,7 @@ int main() {
     CHECK_EQ(s.K % 64, uint32_t(0));
     CHECK_EQ((s.K / 64) % s.S, uint32_t(0));
   }
-  // Task 4's production map. Every cell is literal so a wrong layout or split
+  // production map. Every cell is literal so a wrong layout or split
   // cannot hide behind a helper shared with the table under test.
   struct ShapeWant { LinearId id; uint32_t K, N, S, layout; };
   for (const ShapeWant& w : {
@@ -71,7 +71,7 @@ int main() {
   // I3: LayerDesc::small_tensors is the loader's single source of truth, so it
   // is asserted here rather than only inside the checkpoint test. Six GDN
   // entries, four FA; the offsets are loader/small_layout.h's constants and the
-  // ruling of 2026-08-25 (RMSNorm fp32 (1+w), gated norm plain bf16) is what
+  // decision of 2026-08-25 (RMSNorm fp32 (1+w), gated norm plain bf16) is what
   // the bake column has to say.
   using model::SmallBake;
   using model::SmallBlock;

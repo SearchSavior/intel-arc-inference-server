@@ -1,4 +1,4 @@
-// Spec 19 v3c Task 2 Step 1: the DFlash drafter split over the two `--parallel tp` cards, on the host
+// the DFlash drafter split over the two `--parallel tp` cards, on the host
 // (loader/dflash_tp_split.h), and a card's plan with its half (runtime::tp_card_plan's drafter term).
 //
 //   split   every device form (bf16 tiles, int8 tiles + row scales, int4 g64 layout 1): a card's output rows are the

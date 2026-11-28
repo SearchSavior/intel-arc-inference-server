@@ -1,29 +1,29 @@
-// Spec 21-QFN-v1d Task 1: the Qwen3.8-Flash-Next prefill references (tests/kernels/qwen4exp_pf_ref.h) against
-// independent formulas and against 21-QFN-v1c's decode references (qwen4exp_ref.h) - host only, so the Mac runs it.
+// the Qwen3.8-Flash-Next prefill references (tests/kernels/qwen4exp_pf_ref.h) against
+// independent formulas and against decode references (qwen4exp_ref.h) - host only, so the Mac runs it.
 //
-//   (a) the sort (Review Focus 3): random routes from q4ref::route at C 1 / 37 / 300 / 2048, routes with exact
+//   (a) the sort: random routes from q4ref::route at C 1 / 37 / 300 / 2048, routes with exact
 //       ties at the 10th (coarse logits), and the adversaries - every token to the same 10 experts (0, 1, 127,
 //       254, 255, 256, 257, 383, 510, 511: the 256-lane boundaries and the last expert; 704 tiles), a chunk that
 //       reaches tmax(C) EXACTLY (112 experts with 65 rows, 400 with 33: 1200 tiles at C = 2048), an expert with
 //       exactly 32 rows (one tile, no padding) and one with 0 - every (token, slot) once, in a tile of its expert,
 //       ascending token, padding NONE, the shared block 512 last with the tokens in order, the header; and the
-//       whole result equal to spec 15d's pf_moe_ref::sort at this family's shape (one layout, two homes);
+//       whole result equal to pf_moe_ref::sort at this family's shape (one layout, two homes);
 //   (b) row independence: the chunk REVERSED, and the rows permuted inside every tile, leave every token's combine
 //       output bitwise unchanged;
-//   (c) the combine == 21-QFN-v1c's decode chain bit for bit: y rows formed as the decode kernel's own down sums
+//   (c) the combine == decode chain bit for bit: y rows formed as the decode kernel's own down sums
 //       (q4ref::split_dot over real-width layout-1 blocks, rounded once - what the grouped GEMM's plain epilogue
 //       stores) give exactly q4ref::down's y on every token and column, both shared forms;
-//   (d) dense_rows at Review Focus 1's chunk starts (0, 1000, 2000 straddling, 2048, 4096, a 300-row tail), each
+//   (d) dense_rows at chunk starts (0, 1000, 2000 straddling, 2048, 4096, a 300-row tail), each
 //       row's side held to q4ref::qsa_count (dense <=> the identity list);
 //   (e) sparse_attn_fp64 (the tiled walk) == q4ref::qsa_attn_fp64 (the direct softmax) over q4ref::qsa_select's
 //       lists at rows 2051 / 2052 / 2055 / 4095 / 4096 / 9000; sparse_row_eager + the gate == q4ref::qsa_attn_eager
 //       bitwise;
 //   (f) qsa_prep_chunk (the M = C prep + the ring launch) == decode's M = 1 chain row by row - the query heads,
 //       every compressed key and the 8-slot tail ring - over chunk sizes 1 / 3 / 7 / 8 / 13 / 64 / 300 from starts
-//       that are and are not multiples of 4 (Review Focus 2);
+//       that are and are not multiples of 4;
 //   (g) ple_ids_chunk == loader::q4_ple_history over the whole sequence (EOS inside chunks and at a chunk edge),
 //       ple_chunk (gate, conv, ring: three launches) == q4ref::ple_block applied row by row with decode's rings -
-//       H, the conv ring and the id ring bitwise (Review Focus 4).
+//       H, the conv ring and the id ring bitwise.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -127,7 +127,7 @@ void check_sorted(const qp::Sorted& st, const uint32_t* route, uint32_t C) {
   for (uint32_t tile = st.hdr[qp::kHdrTiles]; tile < T; ++tile) CHECK_EQ(st.tiles[2 * tile], qp::kNone);
   for (uint32_t t = 0; t < C; ++t) CHECK_EQ(st.row_tok[st.shared_row() + t], t);
   for (uint32_t r = st.shared_row() + C; r < st.rows_used(); ++r) CHECK_EQ(st.row_tok[r], qp::kNone);
-  // one layout, two homes: spec 15d's sort at this family's shape (its route row reads the ids at words 0..9 too)
+  // one layout, two homes: sort at this family's shape (its route row reads the ids at words 0..9 too)
   const pf_moe_ref::Sorted o = pf_moe_ref::sort(route, C, moe_ref::Shape{E, K, qr::kHidden, qr::kInter, qr::kRouterN});
   CHECK(o.hdr.size() <= st.hdr.size());
   CHECK(std::equal(o.hdr.begin(), o.hdr.end(), st.hdr.begin()));
@@ -273,7 +273,7 @@ void test_independence() {
             "bitwise");
 }
 
-// (c) the combine against decode's whole down chain on real-width blocks: experts 0..15, both shared forms.
+// (c) the combine against decode's whole down chain on real-width blocks: experts 0..15, the int4 shared expert.
 void test_combine_vs_decode() {
   const uint32_t C = 12, H = qr::kHidden, I = qr::kInter, NE = 16;
   std::mt19937 rng(77);
@@ -291,8 +291,6 @@ void test_combine_vs_decode() {
     return b;
   };
   std::vector<uint32_t> dn = block(dw * NE), sh4 = block(dw);
-  std::vector<uint16_t> shb(size_t(I) * H);
-  for (uint16_t& v : shb) v = rne(0.05f * u(rng));
   std::vector<uint32_t> route(size_t(C) * W);
   std::vector<std::vector<uint16_t>> hs(C);
   for (uint32_t t = 0; t < C; ++t) {
@@ -306,9 +304,8 @@ void test_combine_vs_decode() {
     for (uint16_t& v : hs[t]) v = rne(u(rng));
   }
   const qp::Sorted st = qp::sort(route.data(), C);
-  for (int form = 0; form < 2; ++form) {
-    const uint32_t* s4 = form == 0 ? sh4.data() : nullptr;
-    const uint16_t* sb = form == 0 ? nullptr : shb.data();
+  {
+    const uint32_t* s4 = sh4.data();
     // the grouped GEMM's plain epilogue: y = rne(the row's down sum) - here decode's own sums
     std::vector<uint16_t> y(size_t(st.rows_used()) * H, 0x7FC0);
     for (uint32_t t = 0; t < C; ++t) {
@@ -318,7 +315,7 @@ void test_combine_vs_decode() {
         const uint32_t row = j < K ? st.pair_row[size_t(t) * K + j] : st.shared_row() + t;
         for (uint32_t n = 0; n < H; ++n) {
           const float d = j < K ? qr::split_dot(dn.data() + rr[qr::kIds + j] * dw, I, n, h, 2)
-                                : (s4 ? qr::split_dot(s4, I, n, h, 2) : qr::bf16_split_dot(sb, I, n, h, 2));
+                                : qr::split_dot(s4, I, n, h, 2);
           y[size_t(row) * H + n] = rne(d);
         }
       }
@@ -330,11 +327,11 @@ void test_combine_vs_decode() {
       float w[K];
       for (uint32_t j = 0; j < K; ++j) w[j] = qr::as_f32(rr[qr::kWeights + j]);
       const std::vector<uint16_t> want =
-          qr::down(rr + qr::kIds, w, qr::as_f32(rr[qr::kSharedGate]), hs[t], dn.data(), s4, sb, 2);
+          qr::down(rr + qr::kIds, w, qr::as_f32(rr[qr::kSharedGate]), hs[t], dn.data(), s4, nullptr, 2);
       CHECK(std::equal(want.begin(), want.end(), out.begin() + size_t(t) * H));
     }
   }
-  std::puts("  combine: == decode's down chain (q4ref::down over real-width layout-1 blocks, int4 and bf16 shared) on 12 "
+  std::puts("  combine: == decode's down chain (q4ref::down over real-width layout-1 blocks, int4 shared) on 12 "
             "tokens x 2560, bitwise");
 }
 

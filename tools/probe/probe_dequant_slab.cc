@@ -1,4 +1,4 @@
-// Can the 210 ms dequant be AVOIDED rather than hidden? (spec 2, the last
+// Can the 210 ms dequant be AVOIDED rather than hidden? (the last
 // unpriced lever on the bf16 scratch.)
 //
 // P3 measured the whole-chunk dequant at 210.116 ms and identified the

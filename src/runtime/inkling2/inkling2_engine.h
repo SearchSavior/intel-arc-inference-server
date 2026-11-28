@@ -23,9 +23,9 @@ namespace runtime::inkling2 {
 
 class Engine {
  public:
-  // kv8: the 8 full visits' cache in int8 (`--kv-cache int8`, PERF-102); the rings and the drafter stay bf16.
-  // int8_pass: the int8 prompt pass (`--prefill-backend l0-int8`, plan 41e): int8 scores on the int8 cache's full visits
-  // and the glue rows in bf16; it runs on the int8 cache.
+  // kv8: the 8 full visits' cache in int8 (`--kv-cache int8`); the rings and the drafter stay bf16.
+  // int8_pass: the int8 prompt pass (`--prefill-backend l0-int8`): int8 scores on the int8 cache's full visits;
+  // it runs on the int8 cache.
   Engine(l0::Context& context, const loader::Inkling2Checkpoint& checkpoint, uint32_t max_len, bool draft,
          uint32_t prefill_rows = 0, bool kv8 = false, bool int8_pass = false)
       pre(prefill_rows <= kPrefillRows)
@@ -72,7 +72,7 @@ class Engine {
     return target_launches_[rows - 1] + commit_launches_[rows - 1][accepted - 1];
   }
   uint32_t position() const { return committed_; }
-  // A verify of `rows` rows at `pos` takes the deep lists (plan 41h Task 2): its full visits' attention on the prompt
+  // A verify of `rows` rows at `pos` takes the deep lists: its full visits' attention on the prompt
   // flash's split form over kVerifySpans key spans (DPAS, every span's work-group busy) in place of kol_attn's rows,
   // whose cost grows with the rows (one fma chain a (head, row) pair). Measured, 4 full visits, int8 cache: the split
   // form 0.95 / 5.4 / 20.5 ms at 16k / 128k / 512k keys for 2 to 8 rows; kol_attn 2 rows 0.76 / 4.5 / 18.2, 3 rows
@@ -82,7 +82,7 @@ class Engine {
   static bool deep_verify(uint32_t rows, uint32_t pos) { return rows >= 3 && pos >= kDeepVerify; }
   uint32_t max_len() const { return max_len_; }
   bool drafter() const { return buffers_.weights.draft != nullptr; }
-  // The drafter is the DFlash 2 one (plan 41k, loader::Inkling2Checkpoint's `dflash` folder), not the DSpark head.
+  // The drafter is the DFlash 2 one (loader::Inkling2Checkpoint's `dflash` folder), not the DSpark head.
   bool dflash() const { return desc_.draft.form == model::DFlashForm::Vllm; }
   uint64_t packed_draft_key() const { return weights_.packed_draft_key; }
   bool kv8() const { return kv8_; }
@@ -90,7 +90,7 @@ class Engine {
   // The id the last prefill's head chose (its argmax over the live vocabulary), what prefill() returned.
   uint32_t head_id() const pre(prefill_logits_) { return ctrl_->out_token[0]; }
 
-  // The prefix cache (plan 41f Task 4), runtime::Engine's calls. Every tensor the sizes structs tag (SnapTensor)
+  // The prefix cache, runtime::Engine's calls. Every tensor the sizes structs tag (SnapTensor)
   // is stored; control and the drafter's recurrence (NotSnapshotted) are rebuilt from the restored position:
   //   state  the 40 window rings' rows of [pos - 1023, pos) (zeros for positions before 0; the window reads no
   //          older key), the 48 visits' convolution histories, the drafter's two window rings and its last tap row;
@@ -188,7 +188,7 @@ class Engine {
   // x kTpHeadHalf).
   std::pair<void*, void*> head_half(const std::string& name) const;
   void record_draft_context(l0::CmdList& list, uint32_t rows, bool on_device = false);
-  // Plan 41k, the DFlash 2 drafter (dflash()): the block of 8 rows at ctrl pos (the anchor, 7 mask rows) through its
+  // the DFlash 2 drafter (dflash()): the block of 8 rows at ctrl pos (the anchor, 7 mask rows) through its
   // five layers, the target's int8 head over rows 1..7, the top 16 raw logits and the selector's capped walk - the
   // drafts into ctrl cur_token[1..7], the readback after the draft control; and the context of `rows` committed rows
   // from their tap rows (fc, hidden_norm, each layer's k || v, k_norm + RoPE into its ring slot pos % 2048, the
@@ -280,20 +280,17 @@ class Engine {
   std::array<size_t, kRows> target_launches_{};
   std::array<std::array<size_t, kRows>, kRows> commit_launches_{};
   uint32_t committed_ = 0, pending_ = 0;
-  // PERF-90: the positions any step or restore has written since the last reset (a verify's tentative rows too);
+  // the positions any step or restore has written since the last reset (a verify's tentative rows too);
   // all of them before the first reset (the allocation's contents are unknown).
   uint32_t written_ = UINT32_MAX;
   BlockHook block_hook_;
-  // PERF-89: inside a mid-prompt hook save_kv appends its copies here (the copy engine) and returns; they run beside
+  // inside a mid-prompt hook save_kv appends its copies here (the copy engine) and returns; they run beside
   // the next chunks (the positions they read are final) and are joined before prefill() returns.
   bool overlap_kv_ = false;
   std::unique_ptr<l0::CmdList> kv_store_;
   bool prefill_logits_ = false;
   uint32_t prefill_end_ = 0;   // the prompt being recorded ends here (the DFlash 2 drafter's in-window rows)
   bool trace_prelude_ = false;
-  // B70_INK_GLUE=bf16 or the int8 pass: the prompt pass keeps its glue rows (messages, controller mixes, expert
-  // outputs) in bf16. Lossy; unset or f32 without the int8 pass is the exact path.
-  const bool bf16_glue_;
   // B70_PREFILL_PROFILE=2: every prompt-pass launch timed and named by its stage.
   std::unique_ptr<l0::EventPool> profile_pool_;
   std::vector<l0::Event> profile_events_;

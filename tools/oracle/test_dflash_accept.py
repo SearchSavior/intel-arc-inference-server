@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""Checks for dflash_accept.py (spec 19a Task 3). CPU, tiny random drafters, seconds.
+"""Checks for dflash_accept.py. CPU, tiny random drafters, seconds.
 
     test_dflash_accept.py [test_name ...]
 
 - the batched drafter (B blocks at once, the head over all mask rows) equals
   dflash_ref.Drafter.draft_block anchor by anchor - ids, and the hidden rows - for DFlash 2 and
   DFlash (v1, incl. a full-attention and a causal layer), K = 1..7, with anchors before and past
-  the sliding window and context positions >= the anchor present (Review Focus 2-4);
+  the sliding window and context positions >= the anchor present;
 - top_k_fast == top_k_stable, ties across the k-th value included;
 - the int8 RTN (loader/lm_head_int8.cc's rule) and the int8 head;
 - the acceptance accounting: lengths, censoring where the text leaves the greedy path, the

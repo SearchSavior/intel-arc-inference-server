@@ -1,4 +1,4 @@
-// 3g: real fused calls must skip unused slab/module setup, retain input validation,
+// Real fused calls must skip unused slab/module setup, retain input validation,
 // and still enter the original slab walk on a later larger call. No checkpoint.
 #include <cstdio>
 #include <cstring>

@@ -1,5 +1,5 @@
 #!/bin/bash
-# tools/probe/offload_links.sh - spec 22 P0.1 (plan 22a Task 2 Step 4): the PCIe links both B70s train at, every
+# tools/probe/offload_links.sh.1: the PCIe links both B70s train at, every
 # bridge above each up to its root port, the CPU and the host memory channels.
 #
 #   offload_links.sh [--under-load S] [--channels N]          on the GPU machine (lspci, /sys, lscpu, sudo -n dmidecode)
@@ -17,7 +17,7 @@
 #
 # Prints `link <dev> bdf=.. role=root|bridge|endpoint cap=Gen<g> x<w> sta=Gen<g> x<w> state=idle|load`, one line
 # `links: dev0 Gen<g> x<w>, dev1 Gen<g> x<w>` (per state) and `STOP: <card> trains below Gen3 x8` when one does
-# (spec 22 §3: stop and report). Exit 0 (an unreadable link - lspci -vv hides LnkSta without root - prints an
+# (stop and report). Exit 0 (an unreadable link - lspci -vv hides LnkSta without root - prints an
 # `UNKNOWN:` line for the record and the hand command, after the sysfs link files were tried), 3 on a STOP line, 1 when
 # --under-load could not hold the load (no probe, or the hold exited non-zero), 2 on a usage error.
 set -u
@@ -121,7 +121,7 @@ links() {
       # not a STOP and not a pass of the rule: the record names it; run `sudo lspci -vv -s <bdf>` by hand
       echo "UNKNOWN: $tag ($card) - its link was not readable (lspci -vv without root hides LnkSta: sudo -n refused)"
     elif [ "$g" -lt 3 ] || [ "$w" -lt 8 ]; then
-      echo "STOP: $tag ($card) trains below Gen3 x8 (Gen$g x$w, state $state) - spec 22 §3: stop and report"
+      echo "STOP: $tag ($card) trains below Gen3 x8 (Gen$g x$w, state $state) - stop and report"
       rc=3
     fi
     i=$((i + 1))

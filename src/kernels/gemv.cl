@@ -1,5 +1,5 @@
 // gemv.cl - int4 (group 64, symmetric) weights x bf16 activations, M in [1,8].
-// Spec 1 §9.2. Weight-stationary: a subgroup owns 16 consecutive n and streams
+// Weight-stationary: a subgroup owns 16 consecutive n and streams
 // its K-range once; the M activation rows are re-read per k-group from L1/L2
 // (16 lanes hit the same line: a broadcast load, no shuffles). Split-K: grid
 // dim 1 is the slice s; slices write separate fp32 partials and the consumer
@@ -30,7 +30,7 @@
 #ifndef GEMV_AHEAD
 #define GEMV_AHEAD 1
 #endif
-// GEMV_KMAJOR 1 (layout 1 only, PERF-111): the 544 B tiles ordered [g][n_tile] instead of [n_tile][g]
+// GEMV_KMAJOR 1 (layout 1 only): the 544 B tiles ordered [g][n_tile] instead of [n_tile][g]
 // (common::tiles_k_major, one repack at load), so at each k-group the launch's sub-groups read neighbouring tiles
 // rather than each walking its own slab of K. probe_bw measured the two fronts at ~603 against 495-584 GB/s. Same
 // loads, same arithmetic and order: bitwise the [n_tile][g] build.
@@ -40,7 +40,7 @@
 #if GEMV_KMAJOR && LAYOUT != 1
 #error "gemv: GEMV_KMAJOR is layout 1 only"
 #endif
-// GEMV_KSL (PERF-108, a tensor parallel card's qkv||z): KSL sub-groups split each 16-column tile's k-groups of the slice
+// GEMV_KSL (a tensor parallel card's qkv||z): KSL sub-groups split each 16-column tile's k-groups of the slice
 // inside the work-group - sub-group q takes groups q, q + KSL, q + 2 KSL, ... of the slice, so the tile's sub-groups read
 // one contiguous run together - and SLM's fixed pairwise tree (gemv_bf16.cl's, prep.cl's: strides KSL/2 .. 1) folds them
 // into the slice's one partial. The grid (N / 64, S) and the output are unchanged; the work-group is 64 x KSL work-items
@@ -86,7 +86,7 @@
 #define G_STRIDE GEMV_AHEAD
 #define G_AT(ga, a) ga + a
 #endif
-// GEMV_TP_SEND (PERF-44, Qwen3.8-Flash-Next tp decode's out_proj / o_proj): tp.cl's tp_send folded into the linear -
+// GEMV_TP_SEND (Qwen3.8-Flash-Next tp decode's out_proj / o_proj): tp.cl's tp_send folded into the linear -
 // each work-group is one chunk of the crossing per row (its 64 columns of slice s: chunk s x N / 64 + group x, row m)
 // and writes its partial both to `out` and to the peer's landing (tp_wire.h's layout at [S][M][N]), then the stamp
 // lines and the flags, as tp_send does. tp.cl's tp_sum under TP_WIRE_COLS 64 waits for these chunks. The arithmetic
@@ -106,7 +106,7 @@
 #define J_CHUNKS ((N / WG_N) * S * TP_MROWS)
 #include "tp_wire.h"
 #endif
-// TP_FOLD_SEND (PERF-44, Qwen3.8 tp's out_proj / o_proj / down at the folded crossing): tp.cl's folded tp_send as this
+// TP_FOLD_SEND (Qwen3.8 tp's out_proj / o_proj / down at the folded crossing): tp.cl's folded tp_send as this
 // linear's tail (tp_fold_send.h - the last work-group under a chunk sums its slices and sends it); the arithmetic is
 // unchanged; every other binary leaves it unset.
 #ifndef TP_FOLD_SEND

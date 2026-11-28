@@ -1,5 +1,5 @@
 #pragma once
-// Open-work 13: `--spec mtp` with auto K (Qwen3.8, Ornith) - the drafts of every iteration chosen as they are made,
+// `--spec mtp` with auto K (Qwen3.8, Ornith) - the drafts of every iteration chosen as they are made,
 // from the MTP head's own confidence in each, instead of one K per request (server::AdaptiveK). Pure host code,
 // unit-tested by tests/server/step_k_test.cc.
 //
@@ -31,7 +31,7 @@ class DraftCalib {
   static constexpr double kDecay = 0.98;      // per tested draft of that bin
   static constexpr double kPriorN = 10;       // the stated probability is worth this many drafts
 
-  // A measured seed for the prior (plan 41k: the DFlash 2 drafter's rates, dflash2_calib_seed.h): cell i * kBins + b
+  // A measured seed for the prior (the DFlash 2 drafter's rates, dflash2_calib_seed.h): cell i * kBins + b
   // is (position i, bin b), the measured rate over its n tested drafts.
   struct SeedCell {
     float rate;
@@ -64,21 +64,25 @@ struct StepKOptions {
   double decay = 0.9;
   uint32_t probe_every = 4;   // after this many plain iterations in a row, one iteration drafts
   MtpCost cost;
+  // The costs the server measures as it serves (LiveCost::at), in place of `cost` when set - refreshed at each round's
+  // position, as AdaptiveKOptions::live does for AdaptiveK.
+  std::function<MtpCost(uint32_t pos)> live;
 };
 
 class StepK {
  public:
   StepK(const StepKOptions& opts, DraftCalib& calib);
 
-  // Before an iteration: the most drafts it may make (0 = a plain step; the request's acceptance says drafting
-  // does not pay, except every probe_every-th plain iteration, which drafts one).
-  uint32_t begin();
+  // Before an iteration at `pos`: the most drafts it may make (0 = a plain step; the request's acceptance says
+  // drafting does not pay, except every probe_every-th plain iteration, which drafts one). With `live` set, the
+  // iteration's costs come from it at `pos`, not the table.
+  uint32_t begin(uint32_t pos = 0);
   // After draft j (1 <= j <= begin()'s cap) with the head's probability p: < 0 to draft another, otherwise how
   // many of the j drafts to verify (0..j). At the cap it always answers.
   int choose(uint32_t j, float p);
   // After the verify: drafts kept of the ones verified (the last answer of choose(), or every draft made when the
   // engine stopped drafting before it answered - the last positions of max_len).
-  // `made` (plan 31 Task 13): the drafts verified when they were made without choose() - a step of several rows.
+  // `made`: the drafts verified when they were made without choose() - a step of several rows.
   void observe(uint32_t accepted, uint32_t made = 0);
 
   uint32_t verified() const { return verified_; }

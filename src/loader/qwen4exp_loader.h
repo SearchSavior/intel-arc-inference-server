@@ -14,22 +14,21 @@
 #include "model/qwen4exp.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"   // ExpertTier
 
-// Spec 21-QFN-v1b Task 6: Qwen3.8-Flash-Next on one or two B70s - the checkpoint's tensors in the layouts
+// Qwen3.8-Flash-Next on one or two B70s - the checkpoint's tensors in the layouts
 // loader/qwen4exp_layout.h sizes (loader/qwen4exp_repack.h is the host half), the PLE table pinned in host USM
-// (loader/qwen4exp_ple.h). A loader BESIDE loader::load and load_kolibri1 (spec 21-QFN-v1 §6): their files
+// (loader/qwen4exp_ple.h). A loader BESIDE loader::load and load_kolibri1: their files
 // are untouched; the public pieces are reused - resolve_snapshot, QuantConfig::parse, SafetensorsSet,
-// assert_quant_invariants, check_quant_scan, LinearSrc::classify (its exact g128 -> g64 expansion), the int8
-// lm_head quantiser, rtn_int4_g64.
+// assert_quant_invariants, check_quant_scan, LinearSrc::classify, the int8 lm_head quantiser, rtn_int4_g64.
 //
-// **Both checkpoints the engine accepts:** Intel/Qwen3.8-Flash-Next-W4A16-AutoRound (int4 g128 routed experts
-// through the expansion, its bf16 dense / shared / MTP as shipped - the interim, spec 21-QFN-v1 §5) and ours (21q:
-// AutoRound int4 g64 sym). The forms are read from the names (loader::q4_forms).
+// **The checkpoint the engine accepts:** urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ (our AutoRound int4
+// g64 sym - the routed experts, the dense projections and the shared experts; the MTP head's layer bf16 dense and
+// shared). The forms are read from the names (loader::q4_forms).
 //
 // **Placement at load.** Each layer is repacked from the shards and uploaded straight onto the device the
 // placement gives it (no load-then-place). Device 0 holds the embedding, the last device the final mixer,
 // lm_head and (mtp) the MTP head, every device with a QSA layer its RoPE table; the PLE table is host USM,
 // allocated once through the context of the device that holds the PLE layer and visible to every device of
-// the context (spec 16 decision 1: one context).
+// the context (one context).
 namespace loader {
 
 struct Q4Layer {                                   // one decoder layer on its device
@@ -40,14 +39,14 @@ struct Q4Layer {                                   // one decoder layer on its d
   std::unique_ptr<l0::Mem> qsa_small;              // q4_qsa_small
   std::unique_ptr<DeviceWeight> router;            // {2560, 528}: rows 0..511 the router, 512 the shared gate
   std::unique_ptr<l0::Mem> gate_up, down;          // 512 layout-1 blocks each, block e at q4_gate_up_offset /
-                                                   // q4_down_offset (spec 22's ranges); with the expert tier the
+                                                   // q4_down_offset (ranges); with the expert tier the
                                                    // layer's VRAM arena: its resident experts' blocks in id order
                                                    // (null when none is resident)
   std::unique_ptr<l0::Mem> mirror;                 // the tier: the non-resident experts' gate||up blocks then their
                                                    // down blocks, in id order, pinned host memory (null: all resident)
   void* expert_row = nullptr;                      // the table form (_TBL): the layer's u64 row on its device - block
                                                    // addresses, gate||up at [0, 512), down at [512, 1024); null: the
-                                                   // direct form (the MTP head, B70_Q4_EXPERTS=direct)
+                                                   // direct form (the MTP head)
   std::unique_ptr<l0::Mem> shared;                 // gate||up then down: int4 layout-1 blocks or bf16 tiles
   size_t shared_down_offset = 0;                   // = q4_shared_gate_up_bytes
   std::unique_ptr<l0::Mem> ple;                    // the PLE layer only: key||value tiles, norms, conv (q4_ple_offsets)
@@ -86,9 +85,8 @@ struct Q4LoadedModel {
   bool int8_head = false, mtp = false;
   runtime::qwen4exp::ExpertTier tier;              // where each routed expert lives (all resident without a tier);
                                                    // under tp card 0's halves
-  runtime::qwen4exp::ExpertTier tier1;             // plan 21-QFN-v2b, tp: card 1's resident halves
+  runtime::qwen4exp::ExpertTier tier1;             // tp: card 1's resident halves
   std::unique_ptr<l0::Mem> ple_ptrs1;              // tp: the PLE pointer table on card 1 (card 0's is ple.ptrs)
-  bool expert_table = false;                       // the layers bind the table form (B70_Q4_EXPERTS, default table)
   size_t mirror_bytes = 0;                         // the tier's pinned host bytes
   size_t unconsumed = 0, read_per_token = 0, subnormal_scales = 0, skipped = 0;
   double seconds = 0, lm_head_quant_seconds = 0;
@@ -107,26 +105,25 @@ model::Qwen4ExpDesc qwen4exp_checkpoint_desc(const std::string& snapshot_or_repo
 // Loads the checkpoint (resolve_snapshot rules) onto `devices` (devices.size() == placement.devices; device 1 a
 // view of device 0's context). Before a byte is allocated: config.json held to model::qwen4exp() at its layer
 // count, max_len within the trained 262144, the quantisation invariants (assert_quant_invariants +
-// check_quant_scan; the experts' group = quantization_config.group_size: 64 ours, 128 Intel's), the forms from
+// check_quant_scan; quantization_config.group_size 64, the experts' scales g64), the forms from
 // the names, every name accounted for both ways, the plan (runtime::qwen4exp::plan + require_fits at the
-// default 1.5 GB reserve - the full model is refused naming spec 22). `layers_limit` > 0 loads only layers
+// default 1.5 GB reserve - the full model is refused when it does not fit). `layers_limit` > 0 loads only layers
 // [0, layers_limit) (development mode; the later layers' tensors consumed by design, one note line). `mtp`
 // loads the MTP head (its bf16 experts RTN-quantised to int4 g64). The PLE table: q4_ple_dir(snapshot).
 // After: zero unconsumed tensors and each part's bytes equal to q4_device_weight_bytes. One report line per
 // device plus one for the host table.
-// Plan 21-QFN-v2a Task 8, `tier` (null: every expert resident): the plan less the experts in host memory, each layer's
+// `tier` (null: every expert resident): the plan less the experts in host memory, each layer's
 // VRAM arena of its resident experts, its pinned host mirror of the rest (refused before the PLE table's pin when the
 // table, the mirrors and a 16 GiB margin exceed MemAvailable, naming the bytes: check_q4_host_fit), each device's
 // table of block addresses read back equal, and the load check's samples (Q4DevicePart::check_*; the engine reads
-// them through the table). The layers bind the table form unless B70_Q4_EXPERTS=direct (refused with any expert in
-// host memory). `pf_rows`: the prefill scratch's chunk rows the caller planned (runtime::qwen4exp::kPfC or kPfCWide:
+// them through the table). The layers always bind the table form. `pf_rows`: the prefill scratch's chunk rows the caller planned (runtime::qwen4exp::kPfC or kPfCWide:
 // pf_chunk_choice), kept for the engine; a B70_Q4_RESIDENT tier is filled from the budget at those rows.
-// Plan 21-QFN-v2b, `placement.tp`: each layer repacked once and cut into its two halves (loader::q4_tp_layer), each half
+// `placement.tp`: each layer repacked once and cut into its two halves (loader::q4_tp_layer), each half
 // uploaded onto its card with that card's tier (`tier` card 0's, `tier1` card 1's; null: B70_Q4_RESIDENT's placement
 // through tp_fill_tier, else every expert resident); the final mixer and lm_head's vocabulary half (rows [124160 r,
 // + 124160), quantised per row: one card's rows' bytes) on both cards, the embedding where placement.holds_embed, the
 // PLE table pinned once with a pointer table on each card. Each part's bytes are the card plan's (runtime::qwen4exp::
-// tp_plan). The MTP head under tp is not built yet (refused by name). `kv8` (plan 21-QFN-v3a, `--kv-cache int8`): the
+// tp_plan). The MTP head under tp is not built yet (refused by name). `kv8` (`--kv-cache int8`): the
 // descriptor's KV form (Qwen4ExpDesc::kv8), which every KV byte of the plan counts.
 Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std::string& snapshot_or_repo,
                             uint32_t max_len, const model::Q4Placement& placement,

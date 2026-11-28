@@ -1,4 +1,4 @@
-// prefill_int8_test - plan 5b Task 2: `--prefill-backend l0-int8` on the real engine.
+// prefill_int8_test - `--prefill-backend l0-int8` on the real engine.
 //
 // For `prose` (one short chunk) and the first 2048 ids of `long` (one full chunk):
 //
@@ -15,12 +15,12 @@
 //      rows and of splitting the chunk at 256, and moved to 0.89 by splitting at 16,
 //      where l0 moves to 0.9987: the int8 rounding redraws its noise on any perturbation,
 //      and some positions are sensitive to it. So on `long` the cosine is printed, not
-//      gated (2026-09-24, plan 5b Task 2);
+//      gated (2026-09-24);
 //   3. (the replay check went with the experimental prefill replay, zero-config cleanup)
 //   4. the launch delta of the 2048-id int8 prefill is step_chunk_launches(model::qwen38(), L0Int8, 2048, kv)
 //      + the head's 5, which is the proof the walk really ran the h8 linears (each an h8 walk: its quantiser,
 //      then linear_i8_launches' slab pairs - the MLP's gate||up 1 + 2 x 12 and down 1 + 2 x 5 against l0's 68 + 10,
-//      and since PERF-113 the mixer linears too). `kv` is the engine's KV form (3j:
+//      and the mixer linears too). `kv` is the engine's KV form (
 //      B70_KV_CACHE=int8 adds the raw K/V widening, one launch per FA layer).
 //
 // `--first-cost <backend>`: a FRESH engine, three 4096-id prefills at chunk 2048, each

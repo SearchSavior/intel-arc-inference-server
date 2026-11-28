@@ -1,4 +1,4 @@
-// Spec 3 §2 bar 2: byte-for-byte against transformers.apply_chat_template.
+// byte-for-byte against transformers.apply_chat_template.
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -46,15 +46,15 @@ void diff_report(const char* name, const std::string& got, const std::string& wa
                want.substr(index, 80).c_str());
 }
 
-// Spec 14: `template_test <dir> <snapshot> <cases.json>` renders every case of the JSON
+// `template_test <dir> <snapshot> <cases.json>` renders every case of the JSON
 // file (name, messages, tools, think) through <snapshot>'s template and compares with
 // <dir>/agnes_template_<name>.txt (tools/tokenizer/dump_agnes_template.py, transformers). The agnes_template_*
-// fixtures are renders of Qwen3.8's chat template (named after the model they were first dumped for, spec 14,
+// fixtures are renders of Qwen3.8's chat template (named after the model they were first dumped for,
 // dropped 2026-11-07); Flash-Next's tests read them.
-// Spec 15e: an optional fifth argument names the reference files' prefix (`ornith` ->
+// an optional fifth argument names the reference files' prefix (`ornith` ->
 // <dir>/ornith_template_<name>.txt). A snapshot without its two template files is a
 // SKIP (77), not a failure - the test is about the renderer, not about the cache.
-// Spec 18d: the cases file may also be an object (e.g. kolibri_template_cases.json):
+// the cases file may also be an object (e.g. kolibri_template_cases.json):
 // "bos_token" / "eos_token" the snapshot's tokenizer_config must name, "tools" a table of tool
 // objects by name, and "cases" whose "tools" lists names from it and whose "kwargs" are the
 // request's chat_template_kwargs (reasoning_effort, ...); "think" defaults to
@@ -65,7 +65,7 @@ int run_cases(const std::string& dir, const std::string& snap, const std::string
     std::printf("SKIP: %s/tokenizer_config.json is absent\n", snap.c_str());
     return 77;
   }
-  // Spec 20e: the template is chat_template.jinja or, without it, tokenizer_config.json's
+  // the template is chat_template.jinja or, without it, tokenizer_config.json's
   // "chat_template" string (Kolibri-1's layout; chat::Template reads either).
   if (!std::ifstream(snap + "/chat_template.jinja").good() &&
       !nlohmann::json::parse(slurp(snap + "/tokenizer_config.json"), nullptr, false)
@@ -86,7 +86,7 @@ int run_cases(const std::string& dir, const std::string& snap, const std::string
   int bad = 0;
   for (const auto& c : cases) {
     const std::string file = prefix + "_template_" + c.at("name").get<std::string>() + ".txt";
-    // Spec 41f: a case with "error" is one the template refuses (raise_exception): the render must throw that text.
+    // a case with "error" is one the template refuses (raise_exception): the render must throw that text.
     if (c.contains("error")) {
       const std::string want = c.at("error").get<std::string>();
       nlohmann::json tools = c.at("tools");

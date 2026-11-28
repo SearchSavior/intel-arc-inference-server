@@ -11,22 +11,20 @@
 #include "loader/safetensors.h"
 #include "model/qwen4exp.h"
 
-// Spec 21-QFN-v1b: the host half of the Qwen3.8-Flash-Next loader - a checkpoint's tensors repacked into the device
+// the host half of the Qwen3.8-Flash-Next loader - a checkpoint's tensors repacked into the device
 // layouts loader/qwen4exp_layout.h sizes, with NO Level Zero, so tests/loader/qwen4exp_repack_test.cc runs it
 // on any host over a synthetic checkpoint. loader::load_qwen4exp (qwen4exp_loader.h) uploads what this
 // produces, one layer at a time, straight onto the layer's device.
 //
-// **Two checkpoint forms, one weight format** (spec 21-QFN-v1 §5, the rule): AutoRound W4A16 int4 g64
+// **One checkpoint form, one weight format** (the rule): AutoRound W4A16 int4 g64
 // symmetric in the auto_round:auto_gptq packing (`.qweight` I32 [K/8, N], `.scales` F16 [K/64, N],
-// `.qzeros` 0x77777777 - proved by assert_quant_invariants, never read - no g_idx), with ONE exact
-// conversion: Intel's export ships its routed experts at g128, which LinearSrc::classify expands to g64
-// (groups 2j and 2j + 1 both take g128 group j's scale - every weight keeps its own scale, so the
-// dequantised words equal (q - 8) x scale of the source bit for bit). Everything AutoRound leaves bf16 stays
-// bf16 (`.weight`). The forms are read from the names, all-or-nothing per group (q4_forms).
+// `.qzeros` 0x77777777 - proved by assert_quant_invariants, never read - no g_idx): the routed experts, the
+// dense projections and the shared experts. Everything AutoRound leaves bf16 stays bf16 (`.weight`). The forms
+// are read from the names, all-or-nothing per group (q4_forms).
 //
-// **The MTP head's bf16 experts** (both checkpoints ship `mtp.*` bf16) are quantised at load to int4 g64 by
-// loader::rtn_int4_g64 - spec 15e's precedent for Ornith's head: the head only drafts, the verify decides
-// every token, so it moves acceptance, never output. The interim until decision 6.
+// **The MTP head's bf16 experts** (when `mtp.*` ships them bf16) are quantised at load to int4 g64 by
+// loader::rtn_int4_g64 - precedent for Ornith's head: the head only drafts, the verify decides
+// every token, so it moves acceptance, never output. The interim until the head is quantised too.
 //
 // **Refusals are by name.** check_names holds the checkpoint's tensor list to q4_expected_names both ways;
 // the skipped-by-design groups are named, never guessed: `model.visual.*` (the tower), the PLE table's bf16
@@ -35,18 +33,13 @@
 namespace loader {
 
 // The forms from the names (model::Q4Forms): the dense group from layer 0's linear_attn.in_proj_qkv, the
-// shared group from layer 0's mlp.shared_expert.gate_proj, the MTP head's experts from expert 0's gate_proj
-// (Bf16 when the checkpoint has no head), the expert group from layer 0 expert 0's scales rows. Every member
-// of every group in every layer of `d` must agree, else throws naming the first tensor that does not. A bf16
-// or fused routed expert in the main model is refused by name (the bf16 original is the reference's input,
-// never the engine's).
+// shared group from layer 0's mlp.shared_expert.gate_proj - both int4, a bf16 one is refused - and the MTP head's
+// experts from expert 0's gate_proj (Bf16 when the checkpoint has no head). Every member of every group in every
+// layer of `d` must agree, else throws naming the first tensor that does not. A bf16, fused or non-g64 routed expert
+// in the main model is refused by name (the bf16 original is the reference's input, never the engine's).
 model::Q4Forms q4_forms(const SafetensorsSet& st, const model::Qwen4ExpDesc& d);
-// The hyper-connection mixers' load-time form (the loader sets Qwen4ExpDesc::hc_int8 from it): B70_Q4_HC=int8|bf16,
-// unset bf16 until the int8 form passes its gate (spec 21-QFN-v2 §7 lever 5: an A/B switch for timing and quality,
-// not a user flag). Throws on any other value.
-bool q4_hc_int8();
 
-// Every text-model tensor the checkpoint of `d` in forms `f` ships, by name (21-QFN-v1a's qwen4exp_ref.expected_names
+// Every text-model tensor the checkpoint of `d` in forms `f` ships, by name (qwen4exp_ref.expected_names
 // with the int4 linears' `.weight` replaced by `.qweight` / `.scales` / `.qzeros`), WITHOUT the PLE table's
 // shards (skipped by design: their count is the export's split, not the model's). `mtp` adds the head.
 std::vector<std::string> q4_expected_names(const model::Qwen4ExpDesc& d, const model::Q4Forms& f, bool mtp);
@@ -101,7 +94,7 @@ class Q4Checkpoint {
   // Throws naming up to five unexpected tensors, else the first missing one. Before any repack.
   void check_names(bool mtp) const;
   void repack_layer(uint32_t layer, Q4HostLayer& out);
-  void repack_mtp(Q4HostLayer& out);                 // bf16 experts -> rtn_int4_g64 (spec 15e's rule)
+  void repack_mtp(Q4HostLayer& out);                 // bf16 experts -> rtn_int4_g64 (rule)
   const uint16_t* embed();                           // bf16 [vocab][hidden], marks it consumed
   const uint16_t* lm_head();                         // bf16 [vocab][hidden] row-major
   std::vector<uint8_t> final_mixer();                // Q4HcOffsets(inject = false)
@@ -116,7 +109,7 @@ class Q4Checkpoint {
   const model::Qwen4ExpDesc& desc() const { return d_; }
 
  private:
-  LinearSrc int4(const std::string& prefix, uint32_t K, uint32_t N, uint32_t group);
+  LinearSrc int4(const std::string& prefix, uint32_t K, uint32_t N);
   LinearSrc bf16(const std::string& prefix, uint32_t K, uint32_t N);
   TensorInfo take(const std::string& name, uint64_t elems, const char* dtype = "BF16");
   void widen(const TensorInfo& t, float* dst) const;

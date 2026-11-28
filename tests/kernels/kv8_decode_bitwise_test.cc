@@ -1,5 +1,5 @@
-// 3f: full partial/output words against the frozen reader, including batched tails.
-// 3j: the batched-rows reader (BATCH_ROWS, the slots' row lists) at every M = 2..8, not only 8: rows split over two
+// Full partial/output words against the frozen reader, including batched tails.
+// The batched-rows reader (BATCH_ROWS, the slots' row lists) at every M = 2..8, not only 8: rows split over two
 // slots (the second at KV base 150080), each M against kv8_decode_control.cl's own BATCH_ROWS build.
 #include <algorithm>
 #include <chrono>

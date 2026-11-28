@@ -12,10 +12,10 @@ class Fence {
   Fence& operator=(const Fence&) = delete;
   ze_fence_handle_t handle() const { return f_; }
   void wait();
-  // Spec 16b: wait at most `timeout_ns`. True (and the fence reset, as wait() does) when
+  // wait at most `timeout_ns`. True (and the fence reset, as wait() does) when
   // the submission completed; false when it had not - the fence is left as it is, so the
   // caller can drain the queue and wait again. A pipeline-parallel step never waits
-  // without a bound (spec 16 §4 P4).
+  // without a bound.
   bool wait_for(uint64_t timeout_ns);
 
  private:

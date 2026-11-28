@@ -22,7 +22,7 @@ Generation, t/s:
 | setup | code | prose | tool calls |
 |---|---:|---:|---:|
 | MTP, two cards `pp` | 79 | 63 | 98-123 |
-| MTP, two cards `tp` | **99** | **64** | **84-126** |
+| MTP, two cards `tp` | **109** | **76** | 98-121 |
 | MTP, two cards `tp`, PCIe 5.0 x16 + DDR5 | ~125-155 | | |
 
 `--kv-cache int8` halves Flash-Next's context (12.8 KiB a position against 24.2 KiB) at the same speed: generation and
@@ -45,9 +45,13 @@ Measured on a PCIe 3.0 workstation with DDR4-2133 and P2P. PCIe 5.0 x16, DDR5 RA
 
 | prefill (`l0-int8`, int8 cache), t/s | 16k | 32k | 64k |
 |---|---:|---:|---:|
-| one card | 4,506 | 3,939 | 3,137 |
-| two cards `pp` | **7,194** | **6,908** | **5,842** |
-| two cards `tp` | 6,384 | 5,794 | 4,801 |
+| one card | 4,680 | 4,015 | 3,227 |
+| two cards `pp` | **7,332** | **7,036** | **5,941** |
+| two cards `tp` | 6,697 | 6,041 | 5,003 |
+
+| prefill (default `l0` pass, bf16 cache), t/s | 4k | 16k | 64k |
+|---|---:|---:|---:|
+| one card | 5,037 | 4,522 | 3,183 |
 
 ### Qwen3.8-27B
 
@@ -55,8 +59,10 @@ Prefill, t/s:
 
 | setup | 4k prompt | 16k prompt | 32k prompt | 64k prompt | 128k prompt |
 |---|---:|---:|---:|---:|---:|
-| one card, MTP on (the default server) | 1,908 | 1,771 | 1,634 | 1,395 | 1,072 |
-| one card, MTP on, `--prefill-backend l0-int8` (opt-in) | **2,800** | **2,564** | **2,346** | **1,985** | **1,500** |
+| one card, the default server (DFlash drafter loaded) | 1,894 | 1,792 | 1,662 | 1,420 | 1,087 |
+| one card, the default server, `--prefill-backend l0-int8` (opt-in) | **2,457** | **2,343** | **2,186** | **1,858** | **1,427** |
+| one card, the prompt pass alone (no drafter) | 2,032 | 1,862 | 1,634 | 1,414 | 1,072 |
+| one card, the prompt pass alone, `--prefill-backend l0-int8` (opt-in) | **3,032** | **2,564** | **2,346** | **2,055** | **1,500** |
 | two cards, `replica`, 2 requests (total), `--prefill-backend l0-int8` (opt-in) | **4,610** | - | ~4,000 | - | - |
 
 Generation, t/s (several requests: the total; llama-benchy tg128 after 4k / 32k / 128k tokens of context, median of 3):
@@ -69,8 +75,8 @@ Generation, t/s (several requests: the total; llama-benchy tg128 after 4k / 32k 
 | MTP, 2 requests, two cards `replica` | 168 | 99 | 144 | |
 | MTP, 4 requests, two cards `replica` | 283 | 172 | 168 | |
 | MTP, 8 requests, two cards `replica` | 435 | 268 | 206 | |
-| DFlash, 1 request, one card | **167** | 67 | 118 | 94 / 83 / 55 (`--kv-cache int8`) |
-| DFlash, 1 request, two cards `tp` | 182 | 89 | 153 | **119** / **107** / 68 |
+| DFlash, 1 request, one card | **168** | 68 | 120 | 94 / 83 / 55 (`--kv-cache int8`) |
+| DFlash, 1 request, two cards `tp` | 181 | 87 | 130 | **119** / **107** / 68 |
 | DFlash, 2 requests, one card | 233 | 98 | 114 | |
 | DFlash, 4 requests, one card | **343** | 156 | 128 | |
 | DFlash, 2 requests, two cards `replica` | 304 | 126 | 151 | |

@@ -33,7 +33,7 @@ struct Acc {
   std::map<std::pair<uint32_t, std::string>, std::pair<size_t, double>> trace;
 };
 Acc g_acc;
-// Plan 13b: two engines (--parallel replica) may prefill at once; the accumulators are guarded
+// two engines (--parallel replica) may prefill at once; the accumulators are guarded
 // (only when B70_PREFILL_PROFILE=1 - the unprofiled path never takes it).
 std::mutex g_acc_mu;
 

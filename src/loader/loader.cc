@@ -5,21 +5,28 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
+#include <exception>
 #include <format>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <print>
 #include <ranges>
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 
 #include "common/bf16.h"
 #include "common/json.h"
+#include "common/parallel_for.h"
 #include "common/repack.h"
 #include "l0/cmdlist.h"
 #include "loader/ab.h"
+#include "loader/load_hash.h"
 #include "loader/moe.h"
 #include "loader/safetensors.h"
 #include "loader/small_layout.h"
@@ -62,21 +69,21 @@ using model::Qwen35;
 
 // The per-layer small-tensor block offsets live in loader/small_layout.h - the
 // one place they are defined, shared with model::LayerDesc::small_tensors (the
-// table this file walks) and with plan 3's kernels. Nothing here re-derives an
+// table this file walks) and with kernels. Nothing here re-derives an
 // offset or names a tensor: `load_small` executes the table, and both throw if
 // the table and the header disagree.
 
 // `W` - the read-per-token bytes with a bf16 lm_head - is the model
-// descriptor's `doc_w` (spec 14): Qwen3.8's is docs/03-models.md's byte
+// descriptor's `doc_w`: Qwen3.8's is docs/03-models.md's byte
 // accounting (measured 2026-08-24): 12.163 qweight + 0.760 scales + 0.052 bf16
 // smalls + 2.543 lm_head = 15.519 GB.
 
 // doc-03's `W` was measured over a checkpoint with a **bf16** `lm_head`. A
-// checkpoint that packs it (spec 1.6 §5.1) reads 0.675 GB there instead of
+// checkpoint that packs it reads 0.675 GB there instead of
 // 2.543, and that difference goes on the EXPECTED side of the cross-check as
 // an itemised term - never into a widened tolerance, which is the same rule
 // the padding and the fp32 widening follow.
-// Spec 15b: per model, K = hidden (Qwen3.8 in the comments).
+// per model, K = hidden (Qwen3.8 in the comments).
 size_t lm_head_bf16_bytes(const model::ModelDesc& d) {               // 2 542 796 800
   return size_t(d.hidden) * Qwen35::kVocab * 2;
 }
@@ -139,7 +146,7 @@ NameView build_view(const SafetensorsSet& set, bool keep_mtp) {
     (void)info;
     if (starts_with(name, "model.visual.")) {          // no vision tower in v1
       ++v.visual_skipped;
-    } else if (starts_with(name, "mtp.") && keep_mtp) {   // spec 8: kept on request
+    } else if (starts_with(name, "mtp.") && keep_mtp) {   // kept on request
       v.names.emplace(name, name);                          // top-level
     } else if (starts_with(name, "mtp.")) {            // no speculation unless asked
       // The RTN checkpoint's `mtp.*` are 29 tensors in their own shard
@@ -226,7 +233,7 @@ void bake_small(const model::SmallTensor& t, const uint8_t* src, uint8_t* dst, W
       // Gemma-style RMSNorm: x*rsqrt(mean(x^2)+eps)*(1 + w). The reference does
       // the whole product in fp32, so the `+1` is added in fp32 and STORED
       // fp32 - no cast back to bf16, which removes a rounding the oracle never
-      // had (up to 0.39% on a multiplier near 1). Ruling 2026-08-25.
+      // had (up to 0.39% on a multiplier near 1)..
       f.resize(n);
       for (size_t i = 0; i < n; ++i) f[i] = 1.0f + common::bf16_to_f32(w[i]);
       widen.norm += n * 2;
@@ -282,7 +289,7 @@ const char* id_name(model::LinearId id) {
 // throws by name if a linear does not fit what it was given, which is what
 // turns a mis-sized buffer into a message instead of a heap overrun.
 struct Staging {
-  std::vector<int8_t> i8;           // spec 9: the int8 lm_head, tiled (lm_head_int8.h)
+  std::vector<int8_t> i8;           // the int8 lm_head, tiled (lm_head_int8.h)
   std::vector<float> i8_scales;     // its fp32 row scales
   std::vector<uint32_t> i4;
   std::vector<uint16_t> i4_scales;
@@ -301,11 +308,142 @@ size_t int4_scale_elems(const model::GemvShape& s) {
   return s.layout == 0 ? size_t(s.K / 64) * s.N : 0;
 }
 
+// a card's uploads on their own thread, beside the repack. upload() and copy() take the source into pinned
+// host buffers (kBuffers of kBuffer bytes, waiting for a free one) and return, so the caller may reuse it at once; the
+// thread copies each buffer to the card, in order. finish() waits for every copy (and rethrows the thread's error);
+// destroyed without it (a load that threw), the copies not started are dropped.
+class Uploader {
+ public:
+  static constexpr size_t kBuffer = size_t(64) << 20;
+  static constexpr unsigned kBuffers = 8;
+  explicit Uploader(l0::Context& ctx) : ctx_(ctx), imm_(l0::CmdList::immediate(ctx)) {
+    for (unsigned i = 0; i < kBuffers; ++i) {
+      bufs_.emplace_back(ctx, l0::MemKind::Host, kBuffer);
+      free_.push_back(i);
+    }
+    thread_ = std::thread([this] { run(); });
+  }
+  ~Uploader() {
+    {
+      const std::lock_guard<std::mutex> g(mu_);
+      jobs_.clear();
+      stop_ = true;
+    }
+    cv_.notify_all();
+    thread_.join();
+  }
+  l0::Context& ctx() { return ctx_; }
+  l0::Mem upload(const void* src, size_t bytes) {
+    l0::Mem mem(ctx_, l0::MemKind::Device, bytes);
+    copy(mem.ptr(), src, bytes);
+    return mem;
+  }
+  void copy(void* dst, const void* src, size_t bytes) {
+    for (size_t off = 0; off < bytes; off += kBuffer) {
+      const size_t n = std::min(kBuffer, bytes - off);
+      std::unique_lock<std::mutex> lk(mu_);
+      const auto w0 = std::chrono::steady_clock::now();
+      cv_.wait(lk, [&] { return !free_.empty() || err_; });
+      waited_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count();
+      if (err_) std::rethrow_exception(err_);
+      const unsigned b = free_.back();
+      free_.pop_back();
+      lk.unlock();
+      std::memcpy(bufs_[b].ptr(), static_cast<const uint8_t*>(src) + off, n);
+      lk.lock();
+      jobs_.push_back({static_cast<uint8_t*>(dst) + off, b, n});
+      cv_.notify_all();
+    }
+  }
+  void finish() {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait(lk, [&] { return (jobs_.empty() && free_.size() == kBuffers) || err_; });
+    if (err_) std::rethrow_exception(err_);
+  }
+  double busy() const { return busy_; }       // the thread's copy time
+  double waited() const { return waited_; }   // the caller's wait for a free buffer
+
+ private:
+  struct Job {
+    void* dst;
+    unsigned buf;
+    size_t bytes;
+  };
+  void run() {
+    for (;;) {
+      std::unique_lock<std::mutex> lk(mu_);
+      cv_.wait(lk, [&] { return !jobs_.empty() || stop_; });
+      if (jobs_.empty()) return;
+      const Job j = jobs_.front();
+      jobs_.pop_front();
+      lk.unlock();
+      const auto t0 = std::chrono::steady_clock::now();
+      std::exception_ptr e;
+      try {
+        imm_.copy(j.dst, bufs_[j.buf].ptr(), j.bytes);
+      } catch (...) {
+        e = std::current_exception();
+      }
+      lk.lock();
+      busy_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      if (e && !err_) err_ = e;
+      free_.push_back(j.buf);
+      cv_.notify_all();
+    }
+  }
+  l0::Context& ctx_;
+  l0::CmdList imm_;
+  std::vector<l0::Mem> bufs_;
+  std::vector<unsigned> free_;
+  std::deque<Job> jobs_;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::exception_ptr err_;
+  bool stop_ = false;
+  double busy_ = 0, waited_ = 0;
+  std::thread thread_;
+};
+
+// the repacks on the cores, cut by output tiles (int4 layout 1, bf16) or by K groups (int4 layout 0): each
+// piece writes its own bytes, so the result is the one-thread repack's.
+constexpr size_t kRepackPieces = 64;
+void repack_int4(const model::GemvShape& sh, const std::vector<common::ColSource>& cols, uint32_t* words,
+                 uint16_t* scales) {
+  const uint32_t G = sh.K / 64;
+  if (sh.layout == 0) {
+    const uint32_t per = uint32_t((G + kRepackPieces - 1) / kRepackPieces);
+    common::parallel_for((G + per - 1) / per, 0, [&](size_t i) {
+      const uint32_t g0 = uint32_t(i) * per, g1 = std::min(G, g0 + per);
+      std::vector<common::ColSource> c = cols;
+      for (common::ColSource& x : c) {
+        x.qweight += size_t(g0) * 8 * x.n_part;
+        x.scales += size_t(g0) * x.n_part;
+      }
+      common::repack_int4_layout0_cols((g1 - g0) * 64, sh.N, c, words + size_t(g0) * 8 * sh.N,
+                                       scales + size_t(g0) * sh.N);
+    });
+    return;
+  }
+  const uint32_t NT = sh.N / 16, per = uint32_t((NT + kRepackPieces - 1) / kRepackPieces);
+  common::parallel_for((NT + per - 1) / per, 0, [&](size_t i) {
+    const uint32_t t0 = uint32_t(i) * per, t1 = std::min(NT, t0 + per);
+    const std::vector<common::ColSource> c(cols.begin() + size_t(t0) * 16, cols.begin() + size_t(t1) * 16);
+    common::repack_int4_layout1_cols(sh.K, (t1 - t0) * 16, c, words + size_t(t0) * G * 136);
+  });
+}
+void repack_bf16(const uint16_t* w, uint32_t K, uint32_t N, uint16_t* out) {
+  const uint32_t NT = N / 16, per = uint32_t((NT + kRepackPieces - 1) / kRepackPieces);
+  common::parallel_for((NT + per - 1) / per, 0, [&](size_t i) {
+    const uint32_t n0 = uint32_t(i) * per * 16, n1 = std::min(N, n0 + per * 16);
+    common::repack_bf16_tiled(w + size_t(n0) * K, K, n1 - n0, out + size_t(n0) * K);
+  });
+}
+
 // One fused linear: classify every part, check the preconditions the repack
 // helpers document but cannot check (Task-3 review minor, closed here at the
 // first real consumer - these run in release too, load is one-shot), repack
 // into staging and upload with a single copy.
-DeviceWeight load_linear(l0::Context& ctx, l0::CmdList& imm, const SafetensorsSet& set,
+DeviceWeight load_linear(Uploader& up, const SafetensorsSet& set,
                          NameView& view, const std::string& layer_prefix,
                          const model::FusedLinear& fl, Staging& st, LoadReport& rep) {
   const model::GemvShape& sh = fl.shape;
@@ -351,8 +489,8 @@ DeviceWeight load_linear(l0::Context& ctx, l0::CmdList& imm, const SafetensorsSe
                              std::to_string(sh.N));
 
   if (fl.kind == model::WeightKind::Int4) {
-    // The column map (loader/ab.h): Concat or Interleave16 over the parts, and - spec 15
-    // §13, the one padded int4 row, a checkpoint's int4 a||b - zero columns to shape.N.
+    // The column map (loader/ab.h): Concat or Interleave16 over the parts, and
+    // the one padded int4 row, a checkpoint's int4 a||b - zero columns to shape.N.
     Int4Pad pad;
     const std::vector<common::ColSource> cols = int4_row_cols(fl, srcs, pad, id);
     const size_t words = int4_words(sh);
@@ -363,10 +501,7 @@ DeviceWeight load_linear(l0::Context& ctx, l0::CmdList& imm, const SafetensorsSe
     if (scale_elems > st.i4_scales.size())
       throw std::runtime_error(id + ": " + std::to_string(scale_elems * 2) +
                                " bytes exceeds the layout-0 scale staging buffer");
-    if (sh.layout == 0)
-      common::repack_int4_layout0_cols(sh.K, sh.N, cols, st.i4.data(), st.i4_scales.data());
-    else
-      common::repack_int4_layout1_cols(sh.K, sh.N, cols, st.i4.data());
+    repack_int4(sh, cols, st.i4.data(), st.i4_scales.data());
     // The 136-u32 tile is 128 u32 of nibbles + 8 u32 of scales, so the two
     // buckets below add up to exactly the bytes uploaded. `lm_head` keeps its
     // OWN bucket in both kinds - it is the one row whose format the checkpoint
@@ -381,16 +516,16 @@ DeviceWeight load_linear(l0::Context& ctx, l0::CmdList& imm, const SafetensorsSe
       rep.scale_bytes += size_t(sh.K) * n_sum / 32;
       rep.pad_bytes += size_t(sh.K) * (sh.N - n_sum) / 2 + size_t(sh.K) * (sh.N - n_sum) / 32;
     }
-    l0::Mem weight = upload(ctx, imm, st.i4.data(), words * 4);
+    l0::Mem weight = up.upload(st.i4.data(), words * 4);
     std::unique_ptr<l0::Mem> scales;
     if (sh.layout == 0)
       scales = std::make_unique<l0::Mem>(
-          upload(ctx, imm, st.i4_scales.data(), scale_elems * sizeof(uint16_t)));
+          up.upload(st.i4_scales.data(), scale_elems * sizeof(uint16_t)));
     return {std::move(weight), std::move(scales), sh, fl.kind};
   }
 
   if (fl.kind == model::WeightKind::Int8) {
-    // Spec 9 §3: only `lm_head`, one bf16 part, quantised on the host into the
+    // only `lm_head`, one bf16 part, quantised on the host into the
     // tiled int8 layout gemv_i8w reads plus an fp32 scale per row.
     if (fl.id != model::LinearId::LmHead || srcs.size() != 1 || n_sum != sh.N)
       throw std::runtime_error(id + ": int8 is implemented for the unpadded lm_head only");
@@ -401,9 +536,9 @@ DeviceWeight load_linear(l0::Context& ctx, l0::CmdList& imm, const SafetensorsSe
     rep.lm_head_quant_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - q0).count();
     rep.lm_head_bytes += lm_head_int8_bytes(sh.K, sh.N);
-    l0::Mem weight = upload(ctx, imm, st.i8.data(), size_t(sh.N) * sh.K);
+    l0::Mem weight = up.upload(st.i8.data(), size_t(sh.N) * sh.K);
     auto scales = std::make_unique<l0::Mem>(
-        upload(ctx, imm, st.i8_scales.data(), size_t(sh.N) * sizeof(float)));
+        up.upload(st.i8_scales.data(), size_t(sh.N) * sizeof(float)));
     return {std::move(weight), std::move(scales), sh, fl.kind};
   }
 
@@ -413,7 +548,7 @@ DeviceWeight load_linear(l0::Context& ctx, l0::CmdList& imm, const SafetensorsSe
                              " bytes exceeds the bf16 staging buffer");
   if (fl.fuse == model::Fuse::Single && n_sum == sh.N) {
     // lm_head: no concat, no padding - tile straight out of the mmap.
-    common::repack_bf16_tiled(srcs[0].weight, sh.K, sh.N, st.bf_tiled.data());
+    repack_bf16(srcs[0].weight, sh.K, sh.N, st.bf_tiled.data());
   } else {
     // a‖b: two [48][5120] parts stacked to [96][5120], zero rows to [128][5120].
     if (elems > st.bf_src.size())
@@ -424,20 +559,20 @@ DeviceWeight load_linear(l0::Context& ctx, l0::CmdList& imm, const SafetensorsSe
       std::memcpy(st.bf_src.data() + row * sh.K, s.weight, size_t(s.N) * sh.K * 2);
       row += s.N;
     }
-    common::repack_bf16_tiled(st.bf_src.data(), sh.K, sh.N, st.bf_tiled.data());
+    repack_bf16(st.bf_src.data(), sh.K, sh.N, st.bf_tiled.data());
   }
   if (fl.id == model::LinearId::LmHead)
     rep.lm_head_bytes += size_t(n_sum) * sh.K * 2;
   else
     rep.bf16_linear_bytes += size_t(n_sum) * sh.K * 2;
   rep.pad_bytes += size_t(sh.N - n_sum) * sh.K * 2;
-  return {upload(ctx, imm, st.bf_tiled.data(), elems * 2), nullptr, sh, fl.kind};
+  return {up.upload(st.bf_tiled.data(), elems * 2), nullptr, sh, fl.kind};
 }
 
-// Spec 15 §13: an int4 a||b's bf16 copy for prefill (loader/ab.h) - the same parts
+// an int4 a||b's bf16 copy for prefill (loader/ab.h) - the same parts
 // load_linear just repacked (it checked them), the same column map, dequantised by the
 // prefill dequant's arithmetic and tiled for pf_ab_proj. Read by nothing on decode.
-DeviceWeight load_ab_prefill(l0::Context& ctx, l0::CmdList& imm, const SafetensorsSet& set,
+DeviceWeight load_ab_prefill(Uploader& up, const SafetensorsSet& set,
                              const std::string& layer_prefix, const model::FusedLinear& fl,
                              LoadReport& rep) {
   const std::string id = "AB prefill copy (" + layer_prefix + fl.parts[0] + ")";
@@ -450,14 +585,14 @@ DeviceWeight load_ab_prefill(l0::Context& ctx, l0::CmdList& imm, const Safetenso
   std::vector<uint16_t> tiled(size_t(sh.N) * sh.K);
   dequant_int4_bf16_tiled(sh, cols, tiled.data());
   rep.ab_prefill_bytes += tiled.size() * 2;
-  return {upload(ctx, imm, tiled.data(), tiled.size() * 2), nullptr, sh, model::WeightKind::Bf16};
+  return {up.upload(tiled.data(), tiled.size() * 2), nullptr, sh, model::WeightKind::Bf16};
 }
 
 // Everything in a layer that is not a GEMV weight, packed into the two blocks
 // of loader/small_layout.h. This function knows no tensor names and no offsets:
 // it walks model::LayerDesc::small_tensors, which carries both (fix I3). The
 // two throws below are what fires if the table and the header disagree.
-SmallTensors load_small(l0::Context& ctx, l0::CmdList& imm, const SafetensorsSet& set,
+SmallTensors load_small(Uploader& up, const SafetensorsSet& set,
                         NameView& view, const model::ModelDesc& desc,
                         const model::LayerDesc& ld, LoadReport& rep, Widen& widen) {
   const std::string lp = Qwen35::layer_prefix(ld.index);
@@ -486,39 +621,39 @@ SmallTensors load_small(l0::Context& ctx, l0::CmdList& imm, const SafetensorsSet
         " kind-block B - every byte of a block must have an owner");
 
   rep.small_bytes += norms.size() + kind.size();
-  return {upload(ctx, imm, norms.data(), norms.size()),
-          upload(ctx, imm, kind.data(), kind.size())};
+  return {up.upload(norms.data(), norms.size()),
+          up.upload(kind.data(), kind.size())};
 }
 
-// Spec 15c: one MoE layer's host copy (loader/moe.h) onto the card as three allocations
-// (loader/moe_layout.h) - the main layers' and (spec 15e) the MTP head's.
-MoeLayer upload_moe_layer(l0::Context& ctx, l0::CmdList& imm, const model::ModelDesc& desc,
+// one MoE layer's host copy (loader/moe.h) onto the card as three allocations
+// (loader/moe_layout.h) - the main layers' and the MTP head's.
+MoeLayer upload_moe_layer(Uploader& up, const model::ModelDesc& desc,
                           const MoeHost& host) {
   const MoeLayerBytes b = moe_layer_bytes(desc);
   if (host.router.size() * 2 != b.router || host.gate_up.size() * 4 != b.gate_up() ||
       host.down.size() * 4 != b.down())
     throw std::logic_error("loader: the MoE host copy is not the moe_layer_bytes() layout");
-  return MoeLayer{{upload(ctx, imm, host.router.data(), b.router), nullptr,
+  return MoeLayer{{up.upload(host.router.data(), b.router), nullptr,
                    model::GemvShape{desc.hidden, desc.moe.router_n(), 1, 0},
                    model::WeightKind::Bf16},
-                  upload(ctx, imm, host.gate_up.data(), b.gate_up()),
-                  upload(ctx, imm, host.down.data(), b.down())};
+                  up.upload(host.gate_up.data(), b.gate_up()),
+                  up.upload(host.down.data(), b.down())};
 }
 
-// Spec 8 §3.1: the MTP head. The published checkpoint ships exactly 15 bf16
+// the MTP head. The published checkpoint ships exactly 15 bf16
 // `mtp.*` tensors (docs/03-models.md); anything else (the RTN checkpoint's 29,
 // 8 of them int4) is refused by name rather than half-loaded. The linears are
 // laid out for gemv_bf16 (common::repack_bf16_tiled) with the main model's
 // fusions: q||k||v concatenated like the FA layers' Qkv, gate/up interleaved in
 // 16-column blocks like GateUp (prep_silu_mul's gflat/uflat).
 //
-// Spec 15e: a MoE head (ModelDesc::mtp_head_moe - Ornith's 785 bf16 tensors) has the
+// a MoE head (ModelDesc::mtp_head_moe - Ornith's 785 bf16 tensors) has the
 // same fc, attention and norms, and as its FFN one MoE layer of the main model's shape:
 // `mtp.layers.0.mlp.{gate, shared_expert_gate, experts.E.*, shared_expert.*}`, repacked
 // into the main layers' device form by loader::repack_moe_layer with its bf16 experts
 // quantised at load (loader/rtn.h; an int4-shipped expert is repacked as shipped). Every
 // name it reads is marked consumed, so an extra head tensor shows up in `unconsumed`.
-std::unique_ptr<MtpHead> load_mtp(l0::Context& ctx, l0::CmdList& imm, const SafetensorsSet& set,
+std::unique_ptr<MtpHead> load_mtp(Uploader& up, const SafetensorsSet& set,
                                   NameView& view, const model::ModelDesc& desc, LoadReport& rep,
                                   Widen& widen) {
   const bool moe_head = desc.mtp_head_moe();
@@ -573,13 +708,13 @@ std::unique_ptr<MtpHead> load_mtp(l0::Context& ctx, l0::CmdList& imm, const Safe
         row += part_n;
       }
     }
-    common::repack_bf16_tiled(rows_buf.data(), K, N, tiled.data());
+    repack_bf16(rows_buf.data(), K, N, tiled.data());
     rep.mtp_bytes += elems * 2;
-    return DeviceWeight{upload(ctx, imm, tiled.data(), elems * 2), nullptr,
+    return DeviceWeight{up.upload(tiled.data(), elems * 2), nullptr,
                         model::GemvShape{K, N, 1, 0}, model::WeightKind::Bf16};
   };
   const std::string L = "mtp.layers.0.";
-  // The head's shapes are the descriptor's (spec 15b): its own MLP width
+  // The head's shapes are the descriptor's: its own MLP width
   // `mtp_intermediate` is 17408 on Qwen3.8; the attention follows the main model's
   // heads. Qwen3.8's numbers in the comments.
   const uint32_t H = desc.hidden, I = desc.mtp_intermediate, KV = desc.fa_kv_n();
@@ -596,7 +731,7 @@ std::unique_ptr<MtpHead> load_mtp(l0::Context& ctx, l0::CmdList& imm, const Safe
         linear({L + "mlp.gate_proj.weight", L + "mlp.up_proj.weight"}, {I, I}, H, true));  // 17408
     down = std::make_unique<DeviceWeight>(linear({L + "mlp.down_proj.weight"}, {H}, I, false));
   } else {
-    // Spec 15e: the MoE layer, by the main layers' MoeSource binding with the head's
+    // the MoE layer, by the main layers' MoeSource binding with the head's
     // prefix (`mtp.` names are not under model.language_model., and are already engine
     // names in the view), counting what it reads into the head's report fields.
     MoeSource src;
@@ -621,13 +756,13 @@ std::unique_ptr<MtpHead> load_mtp(l0::Context& ctx, l0::CmdList& imm, const Safe
     rep.mtp_rtn_linears = host.rtn_linears;
     rep.mtp_rtn_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - r0).count();
-    moe = std::make_unique<MoeLayer>(upload_moe_layer(ctx, imm, desc, host));
+    moe = std::make_unique<MoeLayer>(upload_moe_layer(up, desc, host));
     rep.mtp_bytes += moe_layer_bytes(desc).total();
   }
   auto h = std::make_unique<MtpHead>(MtpHead{
       std::move(fc), std::move(qkv), std::move(o), std::move(gate_up), std::move(down),
-      l0::Mem(ctx, l0::MemKind::Device, mtp_norms_bytes(desc)),
-      l0::Mem(ctx, l0::MemKind::Device, kFaBlockBytes), std::move(moe)});
+      l0::Mem(up.ctx(), l0::MemKind::Device, mtp_norms_bytes(desc)),
+      l0::Mem(up.ctx(), l0::MemKind::Device, kFaBlockBytes), std::move(moe)});
   // The RMSNorms, baked like every other (1 + w) fp32 norm.
   std::vector<uint8_t> norms(mtp_norms_bytes(desc)), fa(kFaBlockBytes);
   const std::pair<const char*, MtpNorm> nrm[] = {
@@ -651,8 +786,8 @@ std::unique_ptr<MtpHead> load_mtp(l0::Context& ctx, l0::CmdList& imm, const Safe
     bake_small(d, reinterpret_cast<const uint8_t*>(tensor(name, model::Qwen35::kFaHeadDim, 0)),
                fa.data() + off, widen);
   }
-  imm.copy(h->norms.ptr(), norms.data(), norms.size());
-  imm.copy(h->fa.ptr(), fa.data(), fa.size());
+  up.copy(h->norms.ptr(), norms.data(), norms.size());
+  up.copy(h->fa.ptr(), fa.data(), fa.size());
   rep.mtp_bytes += norms.size() + fa.size();
   // What was read: a dense head is exactly the 15 bf16 tensors; a MoE head is held to the
   // all-bf16 figures when every expert linear arrived bf16 (the published checkpoint), and
@@ -671,12 +806,12 @@ std::unique_ptr<MtpHead> load_mtp(l0::Context& ctx, l0::CmdList& imm, const Safe
   return h;
 }
 
-// Spec 15c: one MoE layer - the router || shared gate, every routed expert and the
+// one MoE layer - the router || shared gate, every routed expert and the
 // shared expert - repacked on the host (loader/moe.h, reusing `host` across layers)
 // and uploaded as three allocations (loader/moe_layout.h). Every name it reads is
 // marked consumed, so a checkpoint that ships an expert tensor this does not read
 // shows up in `unconsumed` by name.
-MoeLayer load_moe_layer(l0::Context& ctx, l0::CmdList& imm, const SafetensorsSet& set,
+MoeLayer load_moe_layer(Uploader& up, const SafetensorsSet& set,
                         NameView& view, const model::ModelDesc& desc, uint32_t layer,
                         MoeHost& host, LoadReport& rep) {
   const std::string lp = Qwen35::layer_prefix(layer);
@@ -692,7 +827,7 @@ MoeLayer load_moe_layer(l0::Context& ctx, l0::CmdList& imm, const SafetensorsSet
     return s;
   };
   repack_moe_layer(desc, src, host, "layer " + std::to_string(layer));
-  MoeLayer ml = upload_moe_layer(ctx, imm, desc, host);
+  MoeLayer ml = upload_moe_layer(up, desc, host);
   rep.moe_bytes += moe_layer_bytes(desc).total();
   return ml;
 }
@@ -715,7 +850,7 @@ std::vector<float> rope_table(uint32_t max_len) {
   return t;
 }
 
-// load() and set_max_len()'s one bound (spec 6 §10). `trained` 0 = config.json
+// load() and set_max_len()'s one bound. `trained` 0 = config.json
 // declares no max_position_embeddings: nothing to hold max_len to.
 void check_max_len(const model::ModelDesc& desc, uint32_t max_len, uint32_t trained) {
   if (max_len == 0) throw std::runtime_error(desc.name + ": max_len 0 is not a model length");
@@ -726,13 +861,13 @@ void check_max_len(const model::ModelDesc& desc, uint32_t max_len, uint32_t trai
         "are RoPE angles the model never saw");
 }
 
-// --- spec 17b: one card's slice (loader.h, load_tp) ----------------------------------------------------------------
+// --- one card's slice (loader.h, load_tp) ----------------------------------------------------------------
 
 // One card's slice of a fused linear: the ONE-card row's column map (load_linear's), cut to the card's columns
 // (column-parallel) or its K rows (row-parallel), repacked at the card's shape. Same repack, same buckets, same
 // upload as load_linear; nothing is dequantised or re-quantised except the int8 head, which is quantised per row
 // (so a card's rows are the one-card rows' bytes).
-DeviceWeight load_linear_tp(l0::Context& ctx, l0::CmdList& imm, const SafetensorsSet& set, NameView& view,
+DeviceWeight load_linear_tp(Uploader& up, const SafetensorsSet& set, NameView& view,
                             const std::string& layer_prefix, const model::ModelDesc& one,
                             const model::FusedLinear& one_row, const model::FusedLinear& fl, uint32_t rank,
                             Staging& st, LoadReport& rep) {
@@ -780,20 +915,17 @@ DeviceWeight load_linear_tp(l0::Context& ctx, l0::CmdList& imm, const Safetensor
     const size_t words = int4_words(sh), scale_elems = int4_scale_elems(sh);
     if (words > st.i4.size() || scale_elems > st.i4_scales.size())
       throw std::runtime_error(id + ": exceeds the int4 staging buffers");
-    if (sh.layout == 0)
-      common::repack_int4_layout0_cols(sh.K, sh.N, cols, st.i4.data(), st.i4_scales.data());
-    else
-      common::repack_int4_layout1_cols(sh.K, sh.N, cols, st.i4.data());
+    repack_int4(sh, cols, st.i4.data(), st.i4_scales.data());
     if (fl.id == model::LinearId::LmHead) {
       rep.lm_head_bytes += size_t(sh.K) * sh.N / 2 + size_t(sh.K) * sh.N / 32;
     } else {
       rep.int4_bytes += size_t(sh.K) * sh.N / 2;
       rep.scale_bytes += size_t(sh.K) * sh.N / 32;
     }
-    l0::Mem weight = upload(ctx, imm, st.i4.data(), words * 4);
+    l0::Mem weight = up.upload(st.i4.data(), words * 4);
     std::unique_ptr<l0::Mem> scales;
     if (sh.layout == 0)
-      scales = std::make_unique<l0::Mem>(upload(ctx, imm, st.i4_scales.data(), scale_elems * sizeof(uint16_t)));
+      scales = std::make_unique<l0::Mem>(up.upload(st.i4_scales.data(), scale_elems * sizeof(uint16_t)));
     return {std::move(weight), std::move(scales), sh, fl.kind};
   }
   if (fl.kind == model::WeightKind::Int8) {
@@ -806,8 +938,8 @@ DeviceWeight load_linear_tp(l0::Context& ctx, l0::CmdList& imm, const Safetensor
     quantise_int8_tiled(srcs[0].weight + size_t(rank) * sh.N * sh.K, sh.K, sh.N, st.i8.data(), st.i8_scales.data());
     rep.lm_head_quant_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - q0).count();
     rep.lm_head_bytes += lm_head_int8_bytes(sh.K, sh.N);
-    l0::Mem weight = upload(ctx, imm, st.i8.data(), size_t(sh.N) * sh.K);
-    auto scales = std::make_unique<l0::Mem>(upload(ctx, imm, st.i8_scales.data(), size_t(sh.N) * sizeof(float)));
+    l0::Mem weight = up.upload(st.i8.data(), size_t(sh.N) * sh.K);
+    auto scales = std::make_unique<l0::Mem>(up.upload(st.i8_scales.data(), size_t(sh.N) * sizeof(float)));
     return {std::move(weight), std::move(scales), sh, fl.kind};
   }
   const size_t elems = size_t(sh.N) * sh.K;
@@ -815,7 +947,7 @@ DeviceWeight load_linear_tp(l0::Context& ctx, l0::CmdList& imm, const Safetensor
     throw std::runtime_error(id + ": exceeds the bf16 staging buffers");
   size_t real = 0;
   if (fl.id == model::LinearId::LmHead) {
-    common::repack_bf16_tiled(srcs[0].weight + size_t(rank) * sh.N * sh.K, sh.K, sh.N, st.bf_tiled.data());
+    repack_bf16(srcs[0].weight + size_t(rank) * sh.N * sh.K, sh.K, sh.N, st.bf_tiled.data());
     real = sh.N;
     rep.lm_head_bytes += real * sh.K * 2;
   } else {
@@ -827,16 +959,16 @@ DeviceWeight load_linear_tp(l0::Context& ctx, l0::CmdList& imm, const Safetensor
       real += n;
     }
     if (real != fl.pad_n) throw std::logic_error(id + ": " + std::to_string(real) + " real rows, not pad_n");
-    common::repack_bf16_tiled(st.bf_src.data(), sh.K, sh.N, st.bf_tiled.data());
+    repack_bf16(st.bf_src.data(), sh.K, sh.N, st.bf_tiled.data());
     rep.bf16_linear_bytes += real * sh.K * 2;
   }
   rep.pad_bytes += size_t(sh.N - real) * sh.K * 2;
-  return {upload(ctx, imm, st.bf_tiled.data(), elems * 2), nullptr, sh, fl.kind};
+  return {up.upload(st.bf_tiled.data(), elems * 2), nullptr, sh, fl.kind};
 }
 
 // load_small's walk over the card's table: a sliced tensor is gathered from the one-card source by
 // tp_small_elems, then baked exactly as one card bakes it.
-SmallTensors load_small_tp(l0::Context& ctx, l0::CmdList& imm, const SafetensorsSet& set, NameView& view,
+SmallTensors load_small_tp(Uploader& up, const SafetensorsSet& set, NameView& view,
                            const model::ModelDesc& one, const model::ModelDesc& desc, const model::LayerDesc& ld,
                            uint32_t rank, LoadReport& rep, Widen& widen) {
   const std::string lp = Qwen35::layer_prefix(ld.index);
@@ -874,7 +1006,7 @@ SmallTensors load_small_tp(l0::Context& ctx, l0::CmdList& imm, const Safetensors
   if (filled_norms != norms.size() || filled_kind != kind.size())
     throw std::runtime_error("layer " + std::to_string(ld.index) + ": a small block is not filled exactly (TP card)");
   rep.small_bytes += norms.size() + kind.size();
-  return {upload(ctx, imm, norms.data(), norms.size()), upload(ctx, imm, kind.data(), kind.size())};
+  return {up.upload(norms.data(), norms.size()), up.upload(kind.data(), kind.size())};
 }
 
 }  // namespace
@@ -950,6 +1082,40 @@ size_t LoadReport::total() const {
 }
 
 namespace {
+double since(std::chrono::steady_clock::time_point t) {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+}
+
+// B70_Q4_LOAD_HASH=1 (loader/load_hash.h): one line of hashes of every loaded buffer, read back from the card.
+void print_load_hash(l0::Context& ctx, const LoadedModel& m) {
+  if (!load_hash_on()) return;
+  const auto t0 = std::chrono::steady_clock::now();
+  l0::CmdList imm = l0::CmdList::immediate(ctx);
+  LoadHash h;
+  for (const l0::Mem* x : {&m.embed, &m.final_norm, &m.rope}) h.mem(imm, x);
+  for (const auto& [key, w] : m.linears) h.weight(imm, &w);
+  for (const SmallTensors& s : m.layer_small) {
+    h.mem(imm, &s.norms);
+    h.mem(imm, &s.gdn);
+  }
+  const auto moe = [&](const MoeLayer& L) {
+    h.weight(imm, &L.router);
+    h.mem(imm, &L.gate_up);
+    h.mem(imm, &L.down);
+  };
+  for (const MoeLayer& L : m.moe) moe(L);
+  for (const auto& [layer, w] : m.ab_prefill) h.weight(imm, &w);
+  if (m.mtp) {
+    for (const DeviceWeight* w : {&m.mtp->fc, &m.mtp->qkv, &m.mtp->o, m.mtp->gate_up.get(), m.mtp->down.get()})
+      h.weight(imm, w);
+    h.mem(imm, &m.mtp->norms);
+    h.mem(imm, &m.mtp->fa);
+    if (m.mtp->moe) moe(*m.mtp->moe);
+  }
+  std::print("  hash        {}; {:.1f} s\n", h.done(),
+             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+}
+
 // load() and load_tp(): `tp` null is one card, exactly as before.
 LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uint32_t max_len, bool mtp,
                       LmHeadForm lm_form, const TpSlice* tp) {
@@ -961,28 +1127,38 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
   std::stringstream cs;
   cs << cf.rdbuf();
   const common::json::Value config = common::json::parse(cs.str());
-  // Spec 14 §3.1: the model is picked from the checkpoint - no flag. An unknown
+  // the model is picked from the checkpoint - no flag. An unknown
   // architecture throws here, naming config.json's value.
   const common::json::Value* archs = config.find("architectures");
   if (!archs || !archs->is_array() || archs->arr().empty() || !archs->arr()[0].is_string())
     throw std::runtime_error(snap + "config.json has no architectures[0] string");
   const model::ModelDesc& one = model::desc_for_architecture(archs->arr()[0].str());
-  // Spec 17b: under TP the card's descriptor; `one` stays the checkpoint's (the slices are cut from its rows).
-  // Spec 17d: the MTP head loads whole on each card (replicated at one card's shapes).
+  // under TP the card's descriptor; `one` stays the checkpoint's (the slices are cut from its rows).
+  // the MTP head loads whole on each card (replicated at one card's shapes).
   const model::ModelDesc& desc = tp ? model::tp_card_desc(one, tp->crossing) : one;
-  // Spec 15b: a described model the engine cannot run yet (Ornith: "MoE not
-  // implemented (spec 15c)") stops here, before a byte is read - and before the
+  // a described model the engine cannot run yet (Ornith: "MoE not
+  // implemented") stops here, before a byte is read - and before the
   // quantisation config is parsed, so a bf16-only checkpoint (Ornith ships no
   // quantization_config) gets this message rather than the quant parser's.
   model::require_loadable(one);
   const QuantConfig qc = QuantConfig::parse(config);
-  // Spec 6 §10: the trained context bounds max_len; whether it fits on the card is the
+  // the trained context bounds max_len; whether it fits on the card is the
   // memory plan's question (runtime/memory_plan.h), asked by the CLI once the weights'
   // bytes are known.
   const uint32_t trained = trained_context(config);
   check_max_len(one, max_len, trained);
 
   SafetensorsSet set(snap);
+  {
+    // the scan reads every scale, zero point and g_idx - read ahead first, in file order with many reads in
+    // flight, not a page fault at a time in name order (Flash-Next's form).
+    std::vector<const TensorInfo*> scanned;
+    for (const auto& [name, t] : set.tensors())
+      if (name.ends_with(".scales") || name.ends_with(".qzeros") || name.ends_with(".g_idx") ||
+          name.ends_with(".weight_scale") || name.ends_with(".weight_g_idx"))
+        scanned.push_back(&t);
+    set.read_ahead(set.ranges(scanned), 16);
+  }
   // Requirement 6: before a single byte is repacked. Returns what it counted
   // but did not reject (subnormal f16 scales, which this checkpoint has).
   const QuantScan scan = assert_quant_invariants(set);
@@ -1018,7 +1194,7 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
   // one line, so a checkpoint that packs the head and one that does not are
   // the same code path with a different row.
   const bool ckpt_int4 = LinearSrc::kind_of(set, ckpt_name("lm_head")) == WKind::Int4;
-  // Spec 9: the int8 form is made from the bf16 tensor, so it needs one.
+  // the int8 form is made from the bf16 tensor, so it needs one.
   if (lm_form == LmHeadForm::Int8 && ckpt_int4)
     throw std::runtime_error(
         "the int8 lm_head is quantised at load from a bf16 lm_head; this checkpoint ships it int4");
@@ -1060,19 +1236,29 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
                 {},
                 {},
                 nullptr};
-  l0::CmdList imm = l0::CmdList::immediate(ctx);
+  const double checks_s = since(t0);
+  // the checkpoint is read straight from the disk into its mapping (SafetensorsSet::read_mapped), the layers
+  // one ahead of the repack, which runs on the cores; the uploads run on their own thread.
+  Uploader up(ctx);
+  const auto direct = [&](const std::vector<const TensorInfo*>& ts, const auto& use) {
+    const std::vector<FileRange> r = set.ranges(ts);
+    set.read_mapped(r, LayerReadAhead::kReaders);
+    use();
+    set.release_mapped(r);
+  };
   m.report.quant_note = quant_note;
-  imm.copy(m.embed.ptr(), set.data(emb), set.bytes(emb));
+  direct({&emb}, [&] { up.copy(m.embed.ptr(), set.data(emb), set.bytes(emb)); });
   m.report.embed_bytes += set.bytes(emb);
-  imm.copy(m.final_norm.ptr(), fnorm.data(), fnorm.size());
+  up.copy(m.final_norm.ptr(), fnorm.data(), fnorm.size());
   m.report.small_bytes += fnorm.size();
   const size_t rope_bytes = rope.size() * 4;
-  imm.copy(m.rope.ptr(), rope.data(), rope_bytes);
+  up.copy(m.rope.ptr(), rope.data(), rope_bytes);
+  const double embed_s = since(t0) - checks_s;
   m.report.small_bytes += rope_bytes;
   m.report.rope_bytes = rope_bytes;
 
   const std::vector<model::LayerDesc> layers = desc.layer_descs();
-  // Spec 15 §13: a||b's kind is the checkpoint's too (loader/ab.h), classified by content
+  // a||b's kind is the checkpoint's too (loader/ab.h), classified by content
   // from the first GDN layer's in_proj_a: the table's bf16 row, or the descriptor's int4
   // row when the checkpoint quantised it (the published Ornith export). Every GDN layer
   // loads with that row; one in the other form throws in load_linear by name.
@@ -1113,33 +1299,35 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
   }
 
   m.layer_small.reserve(layers.size());
-  // Spec 15c: a MoE model's FFN is the MoE block - its GateUp / Down table rows (the
+  // a MoE model's FFN is the MoE block - its GateUp / Down table rows (the
   // shared expert) go into the expert blocks' last slot, not into `linears`.
   MoeHost moe_host;
   double moe_s = 0;
+  LayerReadAhead ahead(set, kLmPrefix, uint32_t(layers.size()));
   for (const model::LayerDesc& ld : layers) {
+    ahead.before(ld.index);
     const std::string lp = Qwen35::layer_prefix(ld.index);
     for (const model::FusedLinear& fl : ld.linears) {
       if (desc.is_moe() &&
           (fl.id == model::LinearId::GateUp || fl.id == model::LinearId::Down))
         continue;
       const model::FusedLinear& row = fl.id == model::LinearId::AB ? *ab_row : fl;
-      if (tp) {   // spec 17b: the card's slice of the one-card row
+      if (tp) {   // the card's slice of the one-card row
         const model::FusedLinear& row1 = fl.id == model::LinearId::AB ? ab_row_for(one, ab_kind) : one.linear(fl.id);
         m.linears.emplace(std::make_pair(ld.index, fl.id),
-                          load_linear_tp(ctx, imm, set, view, lp, one, row1, row, tp->rank, st, m.report));
+                          load_linear_tp(up, set, view, lp, one, row1, row, tp->rank, st, m.report));
         continue;
       }
       m.linears.emplace(std::make_pair(ld.index, fl.id),
-                        load_linear(ctx, imm, set, view, lp, row, st, m.report));
+                        load_linear(up, set, view, lp, row, st, m.report));
       if (fl.id == model::LinearId::AB && ab_int4)
-        m.ab_prefill.emplace(ld.index, load_ab_prefill(ctx, imm, set, lp, row, m.report));
+        m.ab_prefill.emplace(ld.index, load_ab_prefill(up, set, lp, row, m.report));
     }
-    m.layer_small.push_back(tp ? load_small_tp(ctx, imm, set, view, one, desc, ld, tp->rank, m.report, widen)
-                               : load_small(ctx, imm, set, view, desc, ld, m.report, widen));
+    m.layer_small.push_back(tp ? load_small_tp(up, set, view, one, desc, ld, tp->rank, m.report, widen)
+                               : load_small(up, set, view, desc, ld, m.report, widen));
     if (desc.is_moe()) {
       const auto r0 = std::chrono::steady_clock::now();
-      m.moe.push_back(load_moe_layer(ctx, imm, set, view, desc, ld.index, moe_host, m.report));
+      m.moe.push_back(load_moe_layer(up, set, view, desc, ld.index, moe_host, m.report));
       moe_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - r0).count();
     }
   }
@@ -1148,15 +1336,27 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
     throw std::logic_error("loader: the MoE layers allocated " + std::to_string(m.report.moe_bytes) +
                            " B, not the " + std::to_string(moe_bytes(desc)) +
                            " B loader::moe_bytes() plans");
-  m.linears.emplace(std::make_pair(kTopLevel, model::LinearId::LmHead),
-                    tp ? load_linear_tp(ctx, imm, set, view, "", one, one.lm_head(lm_row.kind), lm_row, tp->rank, st,
-                                        m.report)
-                       : load_linear(ctx, imm, set, view, "", lm_row, st, m.report));
+  const double layers_s = since(t0) - checks_s - embed_s;
+  std::vector<const TensorInfo*> head, head_mtp;
+  for (const auto& [name, t] : set.tensors()) {
+    if (name.starts_with("lm_head.")) head.push_back(&t);
+    if (mtp && name.starts_with("mtp.")) head_mtp.push_back(&t);
+  }
+  direct(head, [&] {
+    m.linears.emplace(std::make_pair(kTopLevel, model::LinearId::LmHead),
+                      tp ? load_linear_tp(up, set, view, "", one, one.lm_head(lm_row.kind), lm_row, tp->rank, st,
+                                          m.report)
+                         : load_linear(up, set, view, "", lm_row, st, m.report));
+  });
+  const double head_s = since(t0) - checks_s - embed_s - layers_s;
   // The MTP head's widening goes into its own Widen: the W cross-check is over
   // the main model's read-per-token bytes, which the head is not part of.
   Widen mtp_widen;
-  // Spec 17d: under TP the head is the checkpoint's whole head on every card - `one`'s shapes, not the card's.
-  if (mtp) m.mtp = load_mtp(ctx, imm, set, view, tp ? one : desc, m.report, mtp_widen);
+  // under TP the head is the checkpoint's whole head on every card - `one`'s shapes, not the card's.
+  if (mtp) direct(head_mtp, [&] { m.mtp = load_mtp(up, set, view, tp ? one : desc, m.report, mtp_widen); });
+  const double mtp_s = since(t0) - checks_s - embed_s - layers_s - head_s;
+  up.finish();
+  const double finish_s = since(t0) - checks_s - embed_s - layers_s - head_s - mtp_s;
 
   // Up to five names, so a checkpoint that grew a family of tensors says which
   // family rather than making the reader re-run with a debugger.
@@ -1173,7 +1373,7 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
 
   const LoadReport& r = m.report;
   const double gb = 1e9;
-  // Spec 9 §3: the form, and for int8 the host quantisation time.
+  // the form, and for int8 the host quantisation time.
   std::string lm_buf;
   if (lm_int8)
     lm_buf = std::format(
@@ -1187,7 +1387,7 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
   mtp_buf = std::format("MTP head: {:d} tensors, {:.3f} GB in the checkpoint",
  r.mtp_tensors, r.mtp_checkpoint_bytes / 1e9);
   std::string mtp_line = mtp_buf;
-  if (r.mtp_rtn_linears != 0) {   // spec 15e: a MoE head's bf16 experts, int4 g64 RTN at load
+  if (r.mtp_rtn_linears != 0) {   // a MoE head's bf16 experts, int4 g64 RTN at load
     mtp_buf = std::format("; {:d} expert linears int4 g64 RTN at load in {:.1f} s",
    r.mtp_rtn_linears, r.mtp_rtn_seconds);
     mtp_line += mtp_buf;
@@ -1214,7 +1414,7 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
   // and outside `small` in the printout - but inside total(), because the
   // seven buckets must account for every byte allocated.
   const size_t small_resident = r.small_bytes - rope_bytes;
-  // Spec 15c: a MoE layer is read in part - the router, top_k experts and the shared
+  // a MoE layer is read in part - the router, top_k experts and the shared
   // expert (MoeLayerBytes::per_token, derived); the other experts are resident only.
   const size_t moe_per_token =
       desc.is_moe() ? size_t(desc.layers) * moe_layer_bytes(desc).per_token(desc.moe.top_k) : 0;
@@ -1229,7 +1429,7 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
       : lm_int8 ? double(lm_head_int8_bytes(lm_row.shape.K, lm_row.shape.N)) -
                       double(lm_head_bf16_bytes(desc))
                 : 0.0;
-  // Spec 15 §13: a MoE layer's router GEMV runs over router_n rows, the checkpoint ships
+  // a MoE layer's router GEMV runs over router_n rows, the checkpoint ships
   // experts + 1 (the router and the shared gate): the zero rows (15 per layer on Ornith)
   // are the one more itemised device term; 0 on a dense model.
   const double router_pad =
@@ -1243,9 +1443,10 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
   const size_t ab_pad_elems =
       ab_int4 ? size_t(ab_row->shape.K) * (ab_row->shape.N - ab_row->pad_n) : 0;
   const size_t ab_i4_pad = size_t(desc.gdn_layers) * (ab_pad_elems / 2 + ab_pad_elems / 32);
-  const bool have_w = desc.doc_w != 0;   // every model the engine runs has one since spec 15 §13
+  const bool have_w = desc.doc_w != 0;   // every model the engine runs has one
   const double delta = have_w ? (double(per_token) - expected) / expected : 0.0;
   m.report.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  print_load_hash(ctx, m);
 
   std::print(
       "loader: {}\n"
@@ -1269,7 +1470,10 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
       "  W check     {:.3f} GB vs {:.3f} GB expected = {:.3f} doc-03 + {:.3f} pad + {:.6f} widen"
       " {:+.3f} lm_head\n"
       "              widen = {:d} B RMSNorm fp32 (1+w) + {:d} B GDN fp32  ->  {:+.3f}%{}\n"
-      "  load        {:.1f} s\n",
+      "  load        {:.1f} s\n"
+      "  stages      checks {:.1f} s, the embedding {:.1f} s, the layers {:.1f} s, the head {:.1f} s, the MTP head {:.1f} s, "
+      "the last uploads {:.1f} s; the uploads' thread copied for {:.1f} s, the repack waited {:.1f} s for its buffers\n"
+      "{}",
       snap.c_str(), desc.name.c_str(), desc.architecture.c_str(), desc.layers, desc.gdn_layers,
       desc.fa_layers, desc.intermediate, qc.group_size,
       qc.desc_act_declared ? "declared" : "inferred, 0 g_idx",
@@ -1285,7 +1489,8 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
       rope_bytes, rope_bytes / gb, r.mtp_bytes, r.mtp_bytes / gb,
       mtp ? mtp_line.c_str() : "not loaded; --spec mtp loads it", r.total(), r.total() / gb, per_token / gb, expected / gb,
       desc.doc_w / gb, r.pad_bytes / gb, widen.total() / gb, lm_adjust / gb, widen.norm, widen.gdn,
-      delta * 100.0, have_w ? "" : "   (void: no measured W for this model)", m.report.seconds);
+      delta * 100.0, have_w ? "" : "   (void: no measured W for this model)", m.report.seconds, checks_s, embed_s,
+      layers_s, head_s, mtp_s, finish_s, up.busy(), up.waited(), ahead.line().c_str());
 
   if (desc.is_moe()) {
     const MoeLayerBytes mb = moe_layer_bytes(desc);
@@ -1300,7 +1505,7 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
                " expected side above\n",
                router_pad / gb, desc.layers, desc.moe.router_n() - desc.moe.experts - 1);
   }
-  // Spec 15 §13: a checkpoint's int4 a||b (only then: a bf16 one prints nothing new).
+  // a checkpoint's int4 a||b (only then: a bf16 one prints nothing new).
   if (ab_int4)
     std::print("  a‖b       int4 g64, the checkpoint's: {:d} real columns in int4/scales, {:d} B of"
                " zero columns in pad; prefill's bf16 copy {:d} B {:.3f} GB (resident, in total,"
@@ -1338,7 +1543,7 @@ void set_max_len(l0::Context& ctx, LoadedModel& m, uint32_t max_len, uint32_t lo
   check_max_len(*m.desc, longest != 0 ? longest : max_len, m.trained_max_len);
   const std::vector<float> rope = rope_table(max_len);
   const size_t bytes = rope.size() * 4;
-  // The planner's figure for the same table (spec 6 §10) - one formula, checked here.
+  // The planner's figure for the same table - one formula, checked here.
   if (bytes != Qwen35::rope_table_bytes(max_len))
     throw std::logic_error("loader::set_max_len: the RoPE table is " + std::to_string(bytes) +
                            " B, model::Qwen35::rope_table_bytes says " +

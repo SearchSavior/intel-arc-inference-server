@@ -1,25 +1,25 @@
 #pragma once
-// Spec 13 §11 (plan 13c Task 4): several requests at once on ONE card - runtime::Engine's sequence slots behind
-// server::BatchEngineIface and the scheduler (plan 13b's interface; cli::ReplicaEngine is its two-card twin).
+// several requests at once on ONE card - runtime::Engine's sequence slots behind
+// server::BatchEngineIface and the scheduler (interface; cli::ReplicaEngine is its two-card twin).
 //
 // A step over ONE row (one request decoding) is that slot's own EngineAdapter (cli/serve_adapters.h) on the selected
 // slot: today's lists and today's host code - sampling, MTP drafts and acceptance, prompt lookup, the deferred commit,
 // truncate_to - so a lone request is bitwise what the one-slot server computes. A step over SEVERAL rows is one
 // runtime::Engine::verify_rows replay over all of them (the row lists, the small-batch kernels): with MTP each row's
-// drafts come from its slot's own draft lists first (M = 1 per slot, spec 13 §9.1 P7's first form), with prompt lookup
+// drafts come from its slot's own draft lists first (M = 1 per slot, first form), with prompt lookup
 // from its request's proposer; the acceptance is EngineAdapter's rule per row (greedy: the target's argmax; sampled:
 // accept_sampled / accept_point_mass with the slot's own generator, so a seeded request draws the same ids whatever
 // shares the step), and each row's commit is deferred exactly as EngineAdapter's (truncate_to may keep fewer). A
-// batched row's output is judged by the f32 judge against its lone run (spec 13 §11.3: B1 - the M-row kernels round
+// batched row's output is judged by the f32 judge against its lone run (B1 - the M-row kernels round
 // differently from the M = 1 GEMV); the slots' isolation is bitwise (B3).
 //
 // The row budget (row_budget): one row decoding - none (the slot's own verify lists, K <= 3); several - 8 rows a step
-// (runtime::Engine::kMaxRows; plan 40a: the engine's max_rows(), 32, where it has the wide lists - MTP, or a drafter
+// (runtime::Engine::kMaxRows; the engine's max_rows(), 32, where it has the wide lists - MTP, or a drafter
 // whose batched pass takes four blocks), and with more than mtp_active_max rows decoding no drafts at all (plain
 // batched decode: the measured costs decide). The scheduler clips the rows' K to it; with the wide lists it deals them
 // by row_cost (server::RowCost: the measured cost of a step's rows and drafts).
 //
-// Plan 19v3b, `--spec dflash` beside slots: a lone row is its slot's EngineAdapter::step_dflash (bitwise the one-slot
+// `--spec dflash` beside slots: a lone row is its slot's EngineAdapter::step_dflash (bitwise the one-slot
 // server); a step of several rows drafts them in ONE batched draft pass (runtime::TapDrafter::draft_rows: each slot's
 // block of k + 1 rows, k by the row budget and its slot's 4 GDN states - 3 at most in a further slot), then the row
 // verify, the acceptance per row as step_dflash's (greedy: the argmax prefix; sampled: accept_sparse with the slot's
@@ -28,6 +28,7 @@
 // One device, one thread: every call comes from the scheduler's tick thread (under --parallel replica, from its card's
 // worker thread - cli::ReplicaEngine); nothing here is thread-safe.
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -51,7 +52,7 @@ class SlotsEngine : public server::BatchEngineIface {
   // `mtp_k` / `lookup`: the server's --spec (EngineAdapter's arguments, every slot alike). `hooked`: the prefix cache
   // is on - a prompt is then cut where the serial server's hooked Engine::prefill call cuts it (prefill_cut).
   // `mtp_active_max`: above this many decoding rows a step drafts nothing.
-  // `dflash` (plan 19v3b): the engine's drafter proposes, `mtp_k` is then its deepest K (--spec-max).
+  // `dflash`: the engine's drafter proposes, `mtp_k` is then its deepest K (--spec-max).
   SlotsEngine(runtime::Engine& engine, uint32_t vocab_used, uint32_t mtp_k, bool lookup, bool hooked,
               uint32_t mtp_active_max = runtime::Engine::kMaxRows, bool dflash = false)
       : e_(engine), vocab_used_(vocab_used), hooked_(hooked), mtp_active_max_(mtp_active_max),
@@ -84,7 +85,7 @@ class SlotsEngine : public server::BatchEngineIface {
     return m;
   }
   uint32_t slot_max_len(uint32_t slot) override { return e_.slot_len(slot); }
-  // Spec 31: the engine's KV page pool (kv_pool_pages() 0: one sequence, and the scheduler never asks).
+  // the engine's KV page pool (kv_pool_pages() 0: one sequence, and the scheduler never asks).
   uint32_t kv_pool_pages() override { return e_.kv_pool_pages(); }
   uint32_t pages_free() override { return e_.pages_free(); }
   uint32_t pages_held(uint32_t slot) override { return e_.pages_held(slot); }
@@ -128,7 +129,7 @@ class SlotsEngine : public server::BatchEngineIface {
       a.sample_first(c.last && c.sampling != nullptr ? *c.sampling : server::Sampling{});
     }
   }
-  // PERF-91: the slot's adapter peeks (its first id already drawn above).
+  // the slot's adapter peeks (its first id already drawn above).
   std::optional<uint32_t> pending_id(uint32_t slot, const server::Sampling& sampling) override {
     if (pending_.at(slot).on) return std::nullopt;
     return on(slot).pending_id(sampling);
@@ -149,7 +150,7 @@ class SlotsEngine : public server::BatchEngineIface {
 
   uint32_t spec_k() override { return adapters_[0]->mtp_k(); }
   uint32_t verify_k() override { return adapters_[0]->verify_k(); }
-  // Plan 31 Task 13: lookup inside MTP and the per-step draft choice per request, as the serial server's (a lone row is
+  // lookup inside MTP and the per-step draft choice per request, as the serial server's (a lone row is
   // its slot's EngineAdapter::step_drafts_or_confirmed; in a step of several rows a row the proposer answers verifies
   // the lookup drafts, up to its K, and the others draft with the head).
   bool mtp_lookup() override { return !df_ && adapters_[0]->mtp_lookup(); }
@@ -160,8 +161,16 @@ class SlotsEngine : public server::BatchEngineIface {
   }
   double row_cost(const std::vector<uint32_t>& ks) override {
     if (e_.max_rows() <= runtime::Engine::kMaxRows) return 0;   // the 8-row lists: the round-robin deal
-    // PERF-120: Ornith's own measured table (its MoE rows cost more a row than Qwen3.8's)
+    // The deal's cost table is the server's own measured one (LiveCost::row_cost) when set; the hardcoded table
+    // (Ornith's own, its MoE rows cost more a row than Qwen3.8's) is only its prior.
+    if (live_) return live_->row_cost(live_pos_).step(ks);
     return (e_.model().desc->is_moe() ? server::RowCost::ornith() : server::RowCost{df_ != nullptr}).step(ks);
+  }
+  // The round costs this engine times into `live_` as the server serves (EngineAdapter's); the lone-row steps are
+  // timed by the slot's own adapter, the batched steps here.
+  void set_live_costs(server::LiveCost* live) {
+    live_ = live;
+    for (auto& a : adapters_) a->set_live_costs(live);
   }
   std::vector<std::vector<uint32_t>> step_spec(const std::vector<SpecRow>& rows) override {
     if (rows.size() == 1) {
@@ -195,7 +204,7 @@ class SlotsEngine : public server::BatchEngineIface {
     e_.commit(m, m < q.j ? q.drafts[m] : q.next);
   }
 
-  // Spec 7 per slot: the slot's own adapter (its pending commit first).
+  // Snapshots per slot: the slot's own adapter (its pending commit first).
   uint32_t block() override { return runtime::Engine::kBlock; }
   // The same for every slot, and asking commits nothing.
   size_t state_bytes() override { return adapters_[0]->state_bytes(); }
@@ -312,12 +321,15 @@ class SlotsEngine : public server::BatchEngineIface {
     if (mtp.size() >= 2 && deepest > 0 && mtp.size() <= runtime::Engine::kMaxDraftRows) {
       std::vector<runtime::Engine::Run> dr;
       for (size_t i : mtp) dr.push_back({rows[i].slot, ks[i]});
+      const auto td = std::chrono::steady_clock::now();
       e_.draft_rows(dr, [&](size_t m, uint32_t t, uint32_t argmax) {
         const size_t i = mtp[m];
         if (rows[i].sampling->greedy || t >= ks[i]) return argmax;
         return sample_q(i, t, e_.rows_logits_device() + m * V);
       });
+      if (live_) live_->draft(live_pos_, deepest, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td).count());
     } else {
+      const auto td = std::chrono::steady_clock::now();
       for (size_t i : mtp) {
         e_.select(rows[i].slot);
         if (rows[i].sampling->greedy)
@@ -325,6 +337,7 @@ class SlotsEngine : public server::BatchEngineIface {
         else
           e_.draft(ks[i], [&](uint32_t t) { return sample_q(i, t, e_.mtp_logits_device() + t * V); });
       }
+      if (live_) live_->draft(live_pos_, deepest, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td).count());
     }
     for (size_t i : mtp) {
       e_.select(rows[i].slot);
@@ -333,8 +346,15 @@ class SlotsEngine : public server::BatchEngineIface {
     for (const auto& [row, k] : std::views::zip(rows, ks)) {
       ++adapters_.at(row.slot)->mtp_iters_at_k[k];
       runs.push_back({row.slot, k});
+      live_pos_ = std::max(live_pos_, e_.pos());
     }
-    e_.verify_rows(runs);
+    {
+      uint32_t total_rows = 0;
+      for (const auto& r : runs) total_rows += r.k + 1;
+      const auto tv = std::chrono::steady_clock::now();
+      e_.verify_rows(runs);
+      if (live_) live_->verify(live_pos_, total_rows, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv).count());
+    }
     const uint32_t* ids = e_.rows_ids();
     std::vector<std::vector<uint32_t>> out(rows.size());
     uint32_t r0 = 0;
@@ -380,7 +400,7 @@ class SlotsEngine : public server::BatchEngineIface {
     return out;
   }
 
-  // Plan 19v3b: the class comment's DFlash step of several rows.
+  // the class comment's DFlash step of several rows.
   std::vector<std::vector<uint32_t>> batched_dflash(const std::vector<SpecRow>& rows) {
     ++batched_steps_;
     flush_all();
@@ -408,14 +428,26 @@ class SlotsEngine : public server::BatchEngineIface {
       }
       draft.push_back(d);
     }
-    if (!draft.empty()) df_->draft_rows(e_, draft);
+    if (!draft.empty()) {
+      const auto td = std::chrono::steady_clock::now();
+      df_->draft_rows(e_, draft);
+      uint32_t dd = 0;
+      for (const auto& r : runs) dd = std::max(dd, r.k);
+      if (live_) live_->draft(live_pos_, dd, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td).count());
+    }
     std::vector<std::vector<uint32_t>> drafts(rows.size());
     for (size_t i = 0; i < rows.size(); ++i)
       if (runs[i].k > 0) {
         const runtime::dflash::DFlashDraftOut& o = df_->readback(rows[i].slot);
         drafts[i].assign(o.ids, o.ids + runs[i].k);
       }
-    e_.verify_rows(runs);
+    {
+      uint32_t total_rows = 0;
+      for (const auto& r : runs) total_rows += r.k + 1;
+      const auto tv = std::chrono::steady_clock::now();
+      e_.verify_rows(runs);
+      if (live_) live_->verify(live_pos_, total_rows, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv).count());
+    }
     const uint32_t* ids = e_.rows_ids();
     std::vector<std::vector<uint32_t>> out(rows.size());
     uint32_t r0 = 0;
@@ -465,11 +497,13 @@ class SlotsEngine : public server::BatchEngineIface {
   uint32_t vocab_used_;
   bool hooked_;
   uint32_t mtp_active_max_;
-  runtime::TapDrafter* df_ = nullptr;   // plan 19v3b: --spec dflash
+  runtime::TapDrafter* df_ = nullptr;   // --spec dflash
   std::vector<std::unique_ptr<EngineAdapter>> adapters_;
   std::vector<Pending> pending_;
   std::unique_ptr<l0::Mem> host_;
   uint64_t batched_steps_ = 0, lone_steps_ = 0;
+  server::LiveCost* live_ = nullptr;        // set_live_costs; the batched steps timed into it
+  uint32_t live_pos_ = server::LiveCost::kFirstDepth;   // the rows' depth the deal prices at
 };
 
 }  // namespace cli

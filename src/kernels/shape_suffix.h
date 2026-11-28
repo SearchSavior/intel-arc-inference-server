@@ -1,7 +1,7 @@
 #pragma once
 #include <string>
 
-// Spec 15b: the variant-name suffixes of kernels that bake a MODEL shape their
+// the variant-name suffixes of kernels that bake a MODEL shape their
 // name does not otherwise carry - the hidden size (embed_gather, the bf16 a||b
 // GEMV at its K), the GDN head counts (gdn_step, prep_gated_head, the prefill
 // GDN chain) and the FA head counts (the attention kernels). Code-free and
@@ -9,10 +9,10 @@
 // this ONE home of the rule.
 //
 // The reference shape is Qwen3.8's - the shape src/kernels/*.cl bake by default
-// and every pre-15b binary was built at - and it carries NO suffix, so every
+// and every earlier binary was built at - and it carries NO suffix, so every
 // Qwen3.8 binary keeps its name and its ocloc command line. Another model's shapes name a binary that
 // exists only once a CMake block builds it with the matching defines (spec
-// 15c); until then capture throws on the missing file, the same guard
+// Ornith's decode build); until then capture throws on the missing file, the same guard
 // `kernels::path` gives every variant.
 namespace kernels {
 
@@ -34,7 +34,7 @@ inline std::string fa_suffix(unsigned q_heads, unsigned kv_heads) {
              : "_Q" + std::to_string(q_heads) + "KV" + std::to_string(kv_heads);
 }
 
-// Plan 19v3b Task 0: the sequence slots' KV in pages of kKvPage positions (runtime::kKvPage, CMake's KV_PAGE). The
+// the sequence slots' KV in pages of kKvPage positions (runtime::kKvPage, CMake's KV_PAGE). The
 // paged twin of a binary that reads or writes the full-attention KV - the decode attention variants (kernels.h), their
 // row builds (batch_kernels.h) and the prefill writers and flash forms (prefill/pf_kernels.h) - is its name with
 // `_PG<page>` (-DKV_PAGED=<page>): it takes the layer's whole cache and the page table as a last argument.

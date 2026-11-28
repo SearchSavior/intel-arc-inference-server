@@ -6,7 +6,7 @@
 
 AutoRound runs without `quant_lm_head` (autoround_run.py says why: a quantised layer outside the blocks turns its
 low-CPU-memory mode and the per-block resume off), so the export ships the bf16 `lm_head.weight` (the `bf16`
-stage checked it bitwise against the source). This packs it by loader::rtn_int4_g64 (src/loader/rtn.h, spec 15e:
+stage checked it bitwise against the source). This packs it by loader::rtn_int4_g64 (src/loader/rtn.h:
 symmetric, group 64, scale f16(2 amax / 15) rounded to nearest even, q = clamp(rint(w / scale) + 8, 0, 15) with
 the stored scale, an all-zero group scale 0 and q 8; GPTQ v1 packing, qzeros 0x77777777) into `lm_head.qweight`
 / `scales` / `qzeros` in the same file, updates the index and declares the head 4-bit in `quantization_config`

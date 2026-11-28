@@ -1,6 +1,6 @@
 #pragma once
 // `--max-len auto|N`, shared by b70-serve and b70-decode
-// (spec 6 §10). The order is forced by what each step needs:
+// The order is forced by what each step needs:
 //
 //   1. parse                 before the device: "auto" or a positive integer
 //   2. check_before_load     config.json's max_position_embeddings bounds an explicit N
@@ -52,7 +52,7 @@ inline MaxLenArg parse_max_len(const std::string& v) {
 
 // Step 2. `trained` is loader::trained_context(snapshot) (0 = not declared).
 // `require_quantum`: the CLI prefills, and the L0 prefill backends need max_len % 256
-// (spec 2.1 §3.1) - refused here rather than at the first request.
+// - refused here rather than at the first request.
 inline void check_before_load(const MaxLenArg& a, uint32_t trained, bool require_quantum) {
   if (a.is_auto) {
     if (trained == 0)
@@ -82,7 +82,7 @@ inline runtime::PrefillPath prefill_path(bool prefill, runtime::PrefillBackend b
   return {prefill, backend};
 }
 
-// PERF-114 (the owner's decision of 2026-11-21): on a dense model l0-int8 runs on the int8 context - its attention
+// the owner's decision of 2026-11-21: on a dense model l0-int8 runs on the int8 context - its attention
 // scores read the int8 keys - so it turns `--kv-cache int8` on and refuses an explicit bf16. `dense`: the checkpoint is
 // not a MoE model (cli::int8_context_model). Returns the KV cache form to run.
 inline runtime::KvCache int8_pass_kv(runtime::PrefillBackend backend, bool dense, const std::string& kv_cache_flag,
@@ -94,7 +94,7 @@ inline runtime::KvCache int8_pass_kv(runtime::PrefillBackend backend, bool dense
   return runtime::KvCache::Int8;
 }
 
-// 3o: a MoE model's l0-int8 (W4A8 experts) beside the int8 KV cache compounds two roundings - on Qwen3.8 with the MLP
+// A MoE model's l0-int8 (W4A8 experts) beside the int8 KV cache compounds two roundings - on Qwen3.8 with the MLP
 // alone int8, ~3 % of the tool calls that copy exact text from a long prompt went wrong - so it is refused there.
 inline void check_int8_prefill_kv8(runtime::PrefillBackend backend, runtime::KvCache kv, bool dense) {
   if (backend == runtime::PrefillBackend::L0Int8 && kv == runtime::KvCache::Int8 && !dense)
@@ -105,8 +105,8 @@ inline void check_int8_prefill_kv8(runtime::PrefillBackend backend, runtime::KvC
 
 // The startup notice while the int8 prompt pass is on - what it costs, measured against the bf16 prompt pass. Printed
 // once, with the startup lines (b70-serve, b70-decode), for a dense model only: a MoE model's l0-int8 is its W4A8
-// experts beside bf16 mixer linears (open-work 16), not what these numbers measured.
-// Measured 2026-11-21 on Qwen3.8-27B (PERF-114's card turn: every linear int8, the int8 context, int8 attention scores),
+// experts beside bf16 mixer linears, not what these numbers measured.
+// Measured 2026-11-21 on Qwen3.8-27B (card turn: every linear int8, the int8 context, int8 attention scores),
 // one card, served, MTP on, two interleaved rounds: 1.109 / 1.145 / 1.177 / 1.216x the earlier MLP-only int8 pass at
 // 3.9k / 30k / 61k / 122k ids (1.40-1.47x l0); top-1 582 / 585 over 4k-64k against l0 on the bf16 cache; 0 of 12
 // exact-copy requests (8k-99k) differ from l0; the golden gates 93 / 93 and the long gate 32 / 32.
@@ -119,7 +119,7 @@ inline void notice_int8_prefill(runtime::PrefillBackend backend, const model::Mo
                      "full quality, use the default bf16 pass (--prefill-backend l0).\n");
 }
 
-// Spec 12b: `--kv-cache bf16|int8` (default runtime::default_kv_cache(): B70_KV_CACHE, unset
+// `--kv-cache bf16|int8` (default runtime::default_kv_cache(): B70_KV_CACHE, unset
 // = bf16). int8 decodes through attention v2's kv8 twin and prefills through the flash
 // attention.
 inline runtime::KvCache parse_kv_cache_arg(const std::string& v) {
@@ -127,9 +127,9 @@ inline runtime::KvCache parse_kv_cache_arg(const std::string& v) {
 }
 
 // Step 4. Returns the max_len the Engine is built with; `m` is re-tabled to it for auto.
-// Prints the choice and the plan's breakdown to stderr. `kv` (spec 12b): the KV cache's
+// Prints the choice and the plan's breakdown to stderr. `kv`: the KV cache's
 // form - its KV term (and the MTP head's) is planned in it, so int8 roughly doubles what
-// auto can give the context. `drafter` (spec 19c, `--spec dflash`): the DFlash drafter's
+// auto can give the context. `drafter` (`--spec dflash`): the DFlash drafter's
 // term (runtime::dflash::drafter_plan - its weights and buffers, and the engine's verify
 // slots and prefill taps for it); empty without one.
 inline uint32_t settle(l0::Context& ctx, loader::LoadedModel& m, const MaxLenArg& a,
@@ -180,7 +180,7 @@ inline uint32_t settle(l0::Context& ctx, loader::LoadedModel& m, const MaxLenArg
   return len;
 }
 
-// Step 4 under --max-num-seqs with the KV page pool (spec 31): a card's `seqs` > 1 sequences share the pages left
+// Step 4 under --max-num-seqs with the KV page pool: a card's `seqs` > 1 sequences share the pages left
 // beside their fixed state (runtime::pool_that_fits). --max-len auto lets one request use the whole pool (up to the
 // trained context); an explicit --max-len L caps a request at L and is refused when the pool cannot hold one request
 // of L. `m` is re-tabled at the pool's positions (runtime::Engine's max_len; every sequence counts from 0 up to the
@@ -217,7 +217,7 @@ inline runtime::PoolShape settle_pool(l0::Context& ctx, loader::LoadedModel& m, 
   return s;
 }
 
-// Plan 5d: the prefill chunk cap (2048 or 4096), in two steps around settle().
+// the prefill chunk cap (2048 or 4096), in two steps around settle().
 //
 //   asked = runtime::prefill_chunk_cap_for(--prefill-chunk C, desc)   0 when no C was given;
 //                                                                     refuses C > 4096
@@ -226,9 +226,9 @@ inline runtime::PoolShape settle_pool(l0::Context& ctx, loader::LoadedModel& m, 
 //   cap = settle_chunk_cap(..., max_len, path, ..., asked)   what the engine is given
 //
 // An asked cap (b70-decode's --prefill-chunk) is planned and kept as it is: an explicit 4096
-// shortens what auto gives the context. With nothing asked, every model takes ruling (i) of
-// 2026-10-27 (context first; a MoE model: plan 2026-11-12 D2, the expert GEMMs and l0-int8's quantiser
-// amortise over twice the rows; Qwen3.8: open-work 18, ~5.6 % faster cold,
+// shortens what auto gives the context. With nothing asked, every model plans context first
+// (a MoE model: the expert GEMMs and l0-int8's quantiser
+// amortise over twice the rows; Qwen3.8: ~5.6 % faster cold,
 // - max_len (and every request slot) is planned
 // at 2048 and 4096 is taken only when the plan at those lengths has room for it
 // (runtime::prefill_chunk_cap_that_fits, or runtime::plan_pool beside --max-num-seqs). Qwen3.8's
@@ -236,7 +236,7 @@ inline runtime::PoolShape settle_pool(l0::Context& ctx, loader::LoadedModel& m, 
 // so a prefix-cache hit after a turn still restarts at most 2047 rows back. There is no
 // environment variable or server flag for it: the engine side chooses.
 //
-// The owner's ruling of 2026-11-24 reverses (i) for one case: --max-len auto on the bf16 prompt pass (l0) plans at
+// One case since 2026-11-24 reverses that: --max-len auto on the bf16 prompt pass (l0) plans at
 // 4096 (the four-argument form below) - Qwen3.8 one card, MTP on: max_len 157,184 at 2048 against 133,120 at 4096,
 // prompts 4k 1,850 -> 1,974 t/s (+6.7 %), 30k 1,586 -> 1,685 (+6.2 %). The full context stays with l0-int8 (its int8
 // cache), two cards, or an explicit --max-len N (4096 only when it fits beside N, as before). Ornith already ran
@@ -263,11 +263,11 @@ inline uint32_t planned_chunk_cap(uint32_t asked, const model::ModelDesc& d, con
 // Prints the card's VRAM chart (runtime/vram_bars.h) at the cap chosen; `card` of `cards` names it (--parallel replica
 // settles each card on its own).
 //
-// Open-work 38, after the cap and the same way (context first): a MoE model's mixer linears are held in bf16
+// after the cap and the same way (context first): a MoE model's mixer linears are held in bf16
 // (PrefillPath::dense_bf16, runtime::dense_slab_bytes) when the plan at these lengths and this cap has room for
 // them, else every chunk unpacks them as before - bitwise the same prompt pass. Returns `path` at the cap chosen and
 // with that choice: the engine is given both (set_prefill_chunk_cap, set_prefill_dense_bf16).
-// `pool` (spec 31): the KV page pool settle_pool gave (--max-num-seqs N) - every plan here is then plan_pool's at it.
+// `pool`: the KV page pool settle_pool gave (--max-num-seqs N) - every plan here is then plan_pool's at it.
 inline runtime::PrefillPath settle_chunk_cap(l0::Context& ctx, const loader::LoadedModel& m,
                                              uint32_t max_len, size_t reserve_bytes,
                                              const runtime::PrefillPath& path, runtime::KvCache kv,

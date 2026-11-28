@@ -1,4 +1,4 @@
-// Spec 15e: Ornith's MoE MTP head on the host - no device, no checkpoint.
+// Ornith's MoE MTP head on the host - no device, no checkpoint.
 //
 //   1. loader::rtn_int4_g64 (loader/rtn.h): the GPTQ v1 nibble and scale layout, GPTQ's
 //      symmetric formula on the stored f16 scale, the dequant error inside half a step,
@@ -303,7 +303,7 @@ void check_head_repack() {
 
 // --- 3 + 4. the figures and the planner ---------------------------------------------
 // memory_plan_test's Ornith weights with the int8 head (derived from the descriptor and the
-// int4 checkpoint's a||b form, spec 15 §13: int4 a||b + its bf16 prefill copy per GDN layer).
+// int4 checkpoint's a||b form: int4 a||b + its bf16 prefill copy per GDN layer).
 constexpr size_t kOrnithInt8Weights = 30ull * 18637312 + 10ull * 14501888 + 40ull * 430604288 +
                                       1017118720ull + 509552640ull + 8192;   // 19,454,989,312
 constexpr size_t kDevice = 32530000000ull;
@@ -323,7 +323,7 @@ void check_figures() {
   const runtime::MtpSizes m = runtime::MtpDims::sizes(262144, o, runtime::KvCache::Bf16);
   CHECK_EQ(m.gdn_spec, size_t{3} * 30 * 32 * 128 * 128 * 4);   // 3 slots x 62,914,560
   CHECK_EQ(m.kv_k, size_t{262144} * 2 * 256 * 2);              // one layer, 2 kv-heads
-  CHECK_EQ(m.hh, size_t{65} * 2048 * 2);                      // (64 + 1) rows: the wide verify lists' (spec 32)
+  CHECK_EQ(m.hh, size_t{65} * 2048 * 2);                      // (64 + 1) rows: the wide verify lists'
   CHECK_EQ(m.dh, size_t{2048} * 2);
   CHECK_EQ(runtime::mtp_prefill_hidden_bytes(o, runtime::PrefillScratchDims::kCDefault), size_t{2049} * 2048 * 2);
   const size_t weights = kOrnithInt8Weights + loader::mtp_head_bytes(o);
@@ -336,7 +336,7 @@ void check_figures() {
                                                  runtime::KvCache::Bf16);
     CHECK_EQ(on.mtp_buffers, m.total());
     CHECK_EQ(on.mtp_hidden, runtime::mtp_prefill_hidden_bytes(o, runtime::PrefillScratchDims::kCDefault));
-    // PERF-56: with the head the decode scratch holds the wide verify lists' 64 rows (16 without)
+    // with the head the decode scratch holds the wide verify lists' 64 rows (16 without)
     const size_t rows64 = runtime::DecodeScratchDims::sizes(262144, o, runtime::DecodeScratchDims::kDeepM).total() -
                           runtime::DecodeScratchDims::sizes(262144, o).total();
     // Engine's own (EngineSizes): the deferred GDN rows (2 x 24,084,480) and the deep lists' chain scratch (a GDN

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Open-work 28 step 1: how the output ids of recorded requests split into exact-copy runs against their context.
+"""how the output ids of recorded requests split into exact-copy runs against their context.
 
 For each request (prompt_ids, out_ids) the context at output position i is prompt + out[:i]. Two views:
   policy: the server's lookup policy (PromptLookup: longest suffix match, most recent on ties, levels 2..64,
@@ -11,11 +11,11 @@ Prints the run-length histogram, the share of output ids in runs >= 8 / >= 16, a
 lookup-covered run takes at K = 3 (M = 4), 7 (M = 8) and 15 (M = 16).
   lookup_runs.py DIR [DIR...]   (b70-serve --log-requests directories or recordings: NNNNNN.json with prompt_ids, out_ids)
 
-Spec 32e Task 0: --price walks each request with the server's policy (server::LookupInDFlash inside MTP, window 0,
+--price walks each request with the server's policy (server::LookupInDFlash inside MTP, window 0,
 max_k 3; EngineAdapter::step_drafts_or_confirmed) and prices every iteration from a cost table, for the ladders
   16 only;  earn (a wide verify kept whole asks for the next width, any other goes back to 15 drafts - the server's
   observe());  jump (a wide verify kept whole asks for the narrowest list that holds the source's remaining
-  continuation, the ids after the source's end in the context; the same fall-back);  served (spec 32e, the shipped
+  continuation, the ids after the source's end in the context; the same fall-back);  served (the shipped
   policy: jump on a whole keep, down a width on a keep of at least half, back to 15 drafts below half, and a request
   whose last two wide verifies both missed stays at 15 drafts).
 Earn and jump are walked with lists up to 32 and up to 64 rows. Assumed (no record of it): the MTP head drafts the
@@ -181,7 +181,7 @@ def report(name, reqs, kind):
     print('   most copy (file, out, ids in runs >= 8):', top)
 
 
-# Plan 32e Task 0's table (derived): ms a step at the edit / copy set's 8k / 32k / 64k / 99k keys. 16 / 32 / 64 rows
+# table (derived): ms a step at the edit / copy set's 8k / 32k / 64k / 99k keys. 16 / 32 / 64 rows
 # from the plan; 1 row (plain) interpolated from the measured 30.83 ms at 4,096, 34.92 at 32,768 and 49.78 at 150,000.
 PRICE_TABLE = {'keys': [8192, 32768, 65536, 99000], '1': [31.4, 34.9, 39.1, 43.3],
                '16': [46, 59, 74, 92], '32': [70, 93, 123, 156], '64': [97, 144, 203, 270], 'replay': 0.086}
@@ -269,7 +269,7 @@ def price(prompt, out, table, maxw, ladder):
         emit(r + 1)
         wide = len(d) > 3   # observe(): proposed = len(d), kept = r
         hot = r >= 8 if wide else r == len(d)
-        if ladder == 'served':   # server::LookupInDFlash::observe (spec 32e)
+        if ladder == 'served':   # server::LookupInDFlash::observe
             misses = misses + 1 if wide and r < len(d) else 0 if wide else misses
             narrow = narrow or misses >= 2
             at = lists.index(len(d)) if wide else 0

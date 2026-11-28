@@ -1,4 +1,4 @@
-// Spec 20c Task 3: load_kolibri1 on the card (GPU only; label `checkpoint;kolibri`), one device.
+// load_kolibri1 on the card (GPU only; label `checkpoint;kolibri`), one device.
 //   kolibri1_load_checkpoint_test <snapshot> [int8|bf16] [layers]
 // Loads the checkpoint (a synthetic one from tools/oracle/kolibri_ref.py synth, or the real
 // one truncated to its first `layers` - development mode), prints the report, and asserts: zero

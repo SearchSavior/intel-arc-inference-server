@@ -1,4 +1,4 @@
-// Spec 7 C2 (plan 7c Task 3): cached against cold on the card. The request path
+// cached against cold on the card. The request path
 // (server::PrefixSession over EngineAdapter over the real runtime::Engine, no HTTP) runs a
 // multi-turn sequence; its last turn's first 32 greedy tokens and their logits rows are
 // judged against a cold run of the same final prompt (reset() + one full prefill), under
@@ -19,10 +19,10 @@
 //   e  turn 1 L[0:5000] + 64 generated, a 300-id side request L[20000:20300], turn 2 =
 //      turn 1 + generated + L[5000:5700]: restore at 5064 with every KV block from the host
 //   f  turn 1 L[0:3500], a side request, turn 2 = turn 1's prompt again: restore at 3499
-//      and one id fed (Review Focus 5) -- the same path as turn 1's own, so its 32 tokens
-//      must be turn 1's, bitwise. Without the split (PERF-92) the prompt-end snapshot keeps
+//      and one id fed -- the same path as turn 1's own, so its 32 tokens
+//      must be turn 1's, bitwise. Without the split the prompt-end snapshot keeps
 //      the head image: the whole prompt is restored from the host at 3500, nothing prefilled.
-//   h  PERF-92, the exact repeat: turn 1 L[0:3500], then the same prompt at once - restored
+//   h  the exact repeat: turn 1 L[0:3500], then the same prompt at once - restored
 //      whole from the resident session (no KV copied, no row read; with the split, as f), its
 //      32 tokens turn 1's, bitwise.
 //   g  the control for b, no cache: b's final prompt through b's cached path without the
@@ -34,11 +34,11 @@
 //           (b restores at 3000, f and h whole at 3500, g splits the prefill at 3000 with
 //           no replay).
 //       [6] K: 0 (default) = no MTP head; K > 0 loads the head (`loader::load(..., true)`)
-//           and builds EngineAdapter with --mtp K (spec 8 M5: C2 with MTP on). The turns
+//           and builds EngineAdapter with --mtp K (C2 with MTP on). The turns
 //           still decode by step(), so the rows compared are the same; what changes is
 //           the engine: prefill fills the head's KV and the snapshots carry it.
 //       --chunk-cap 4096 anywhere (tests/chunk_cap_arg.h): the same sequences at 4096-row chunks
-//           (open-work 18), the hook every 4096 positions.
+// the hook every 4096 positions.
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -222,7 +222,7 @@ bool run_seq(Rig& rig, const Seq& want, const Ids& L, const Ids& C, uint32_t all
   if (cand_rows.empty()) return false;
 
   // The cold reference, teacher-forced to the cached run's tokens.
-  // Ruling 2026-10-29 (tests/golden/forced_judge.h): with B70_FORCED_JUDGE the rows are judged by the f32
+  // With B70_FORCED_JUDGE (tests/golden/forced_judge.h) the rows are judged by the f32
   // reference of this very context (final prompt, the cached run's ids), and the cached run passes when the judge
   // rejects no more of its ids than of the cold run's own argmax - no further from f32 than the reference.
   const golden::ForcedJudge fj;
@@ -293,7 +293,7 @@ bool run_seq(Rig& rig, const Seq& want, const Ids& L, const Ids& C, uint32_t all
   const std::unique_ptr<golden::Golden> twin = judge ? fj.open_twin(jkey, kGen, Qwen35::kVocab) : nullptr;
   const uint32_t judge_twin = twin ? golden::twin_misses(*judge, *twin, turn, Qwen35::kVocab, Qwen35::kVocabUsed) : 0;
   const uint32_t judge_bar = twin ? judge_twin : judge_cold;
-  // Round 2 of the ruling: more misses than the twin pass by the near-miss rule (forced_judge.h NearMiss).
+  // Round 2: more misses than the twin pass by the near-miss rule (forced_judge.h NearMiss).
   golden::NearMiss nm;
   if (twin) {
     const float* tl = twin->f32("logits", size_t(twin->dim("logits", 2, 0)) * Qwen35::kVocab);

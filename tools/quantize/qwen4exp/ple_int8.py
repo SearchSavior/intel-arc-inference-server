@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""Qwen3.8-Flash-Next's PLE n-gram table as int8 rows, the file the engine pins in host USM (spec 21-QFN-v1b
-Task 1; spec 21-QFN-v1 §5 and decision 7's proposal: a one-time file beside the checkpoint).
+"""Qwen3.8-Flash-Next's PLE n-gram table as int8 rows, the file the engine pins in host USM (a one-time
+file beside the checkpoint).
 
     ple_int8.py <snapshot> <out dir> [--scale bf16|f32]
 
 The source is the checkpoint's own table - 128 shards `...layers.<l>.ple.ple_embedding.ngram_embedding.
-shard_K.weight` [rows_per][160] (bf16 in the original and Intel's export, fp32 in the tiny model), which
+shard_K.weight` [rows_per][160] (bf16 in the original and our export, fp32 in the tiny model), which
 concatenate to the padded [320,001,536][160] table (102.4 GB bf16). Each of the 16 n-gram heads owns the
-global rows [offset_h, offset_h + prime_h) (21-QFN-v1a's facts sheet: no shard boundary is a head boundary), so
+global rows [offset_h, offset_h + prime_h) (facts sheet: no shard boundary is a head boundary), so
 the file stores the table PER HEAD, head-local row r = global row offset_h + r:
 
   ple.h<h>.q   I8   [prime_h][160]   q = clamp(rne(w / s), -127, 127)
-  ple.h<h>.s   BF16 | F32 [prime_h]  s = max|w| / 127 in fp32 (spec 9's row rule, src/loader/lm_head_int8.h);
+  ple.h<h>.s   BF16 | F32 [prime_h]  s = max|w| / 127 in fp32 (row rule, src/loader/lm_head_int8.h);
                                      --scale bf16 rounds s to bf16 ONCE and quantises with the rounded s;
                                      a zero row has s = 0 and q = 0
   ple.layer_multipliers, ple.ngram_heads_vocab_sizes, ple.ngram_heads_offsets   I64, copied from the
                                      checkpoint after checking them against the formula (qwen4exp_facts)
 
-A row dequantises to bf16(float(q) x float(s)) (qwen4exp_ref.PleTable's int8 reader, 21-QFN-v1c's gather).
+A row dequantises to bf16(float(q) x float(s)) (qwen4exp_ref.PleTable's int8 reader, gather).
 Written as `<out>/ple_int8-000NN-of-00017.safetensors` (one file per head, then the I64 constants) and a
 `model.safetensors.index.json` (loader::SafetensorsSet refuses an index-less directory); every file's
 metadata says {source: <repo>@<revision>, rule: "row-int8-spec9", scale}. The source is read by mmap in
@@ -86,7 +86,7 @@ def as_f32(arr: np.ndarray, dtype: str) -> torch.Tensor:
 
 
 def quantise_rows(w: torch.Tensor, scale: str) -> tuple[torch.Tensor, torch.Tensor]:
-    """[n][160] float -> (q I8 [n][160], s [n] fp32 or bf16): spec 9's row rule (make_tiny.write_ple_int8's)."""
+    """[n][160] float -> (q I8 [n][160], s [n] fp32 or bf16): row rule (make_tiny.write_ple_int8's)."""
     w = w.float()
     s = w.abs().amax(-1) / 127.0
     if scale == "bf16":
@@ -223,7 +223,7 @@ def main() -> None:
     ap.add_argument("snapshot")
     ap.add_argument("out")
     ap.add_argument("--scale", choices=("bf16", "f32"), default="bf16",
-                    help="the scale dtype (decision 7: bf16 0.64 GB or f32 1.28 GB on the real table)")
+                    help="the scale dtype (bf16 0.64 GB or f32 1.28 GB on the real table)")
     a = ap.parse_args()
     r = convert(a.snapshot, a.out, a.scale)
     print(f"wrote {a.out}: {r['heads']} heads, {r['rows']} rows x {r['dim']} int8 + {a.scale} scales, "

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""Convert a DFlash drafter's `mask_embedding.pt` into `mask_embedding.safetensors` (spec 19b).
+"""Convert a DFlash drafter's `mask_embedding.pt` into `mask_embedding.safetensors`.
 
 vLLM's qwen3_dflash.py `_read_mask_embedding` reads an optional `mask_embedding.pt` beside the drafter: a tensor, or
 {'embedding': tensor, 'mask_token_id': int}; it replaces the embedding row of `mask_token_id`. The engine's loader

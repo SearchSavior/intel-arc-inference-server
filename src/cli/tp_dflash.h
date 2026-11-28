@@ -11,7 +11,7 @@
 #include "runtime/dflash/dflash_sizes.h"
 #include "runtime/memory_plan.h"
 
-// Spec 19 v3c: b70-serve --parallel tp --spec dflash - the drafter's halves beside the two TP cards
+// b70-serve --parallel tp --spec dflash - the drafter's halves beside the two TP cards
 // (runtime::dflash::TpDFlashDrafter). Each card loads its half beside its own slice of the target (loader::load_drafter's
 // tp_rank: its heads and MLP half, its candidate head made from its vocabulary half of the int8 head), and plans it
 // as a drafter of the card's half shapes (the engine's 7 more GDN slots and the prefill's tap staging at the card's

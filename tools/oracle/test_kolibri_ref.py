@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""KL0 checks for kolibri_ref.py and the transformers port (spec 20a). CPU, tiny random weights.
+"""KL0 checks for kolibri_ref.py and the transformers port. CPU, tiny random weights.
 
     test_kolibri_ref.py [test_name ...]     (pytest also collects it, where installed)
 
-Each semantic trap of spec 20 §1 has its own test - sandwich norms, NoPE full layers vs RoPE sliding
+Each semantic trap has its own test - sandwich norms, NoPE full layers vs RoPE sliding
 layers, the 513-key window edge (the query counts), router selection on logit + bias with
 sigmoid(logit) weights unrenormalised, ties to the lower id, the ungated shared expert, q/k RMSNorm
 per head, plain-w RMSNorm, the ascending-id fp32 combine, the sliding ring cache - then the port

@@ -1,6 +1,6 @@
 // gemv_bf16 correctness vs the CPU reference: the padded a||b projection
 // (N = 128) and lm_head (N = 248320, 2.5 GB of weights) - plus, for the a||b
-// shape, the retiled variant the runtime binds since spec 1.5's lever L2
+// shape, the retiled variant the runtime binds since the retiling
 // (COLS_PER_WG 16, KSPLIT 16), over the SAME host inputs as the `{64, 1}`
 // build. The split gives each column's K to KSPLIT subgroups and merges them in
 // a fixed SLM tree, so the two builds are NOT byte-equal and must not be
@@ -87,7 +87,7 @@ int main() {
   }
 
   // The verify rows on the DPAS (BF16_DPAS: 8 rows an operand at every M): at a||b and the MTP head's fc and q||k||v,
-  // every row of the M = 2..8 builds and of the wide / deep lists' ROWG build (item 40: 8 rows a group on grid
+  // every row of the M = 2..8 builds and of the wide / deep lists' ROWG build (8 rows a group on grid
   // dimension 0, 16 rows as two groups) byte for byte the one-row build's.
   for (const auto& [K, N] : {std::pair<uint32_t, uint32_t>{5120, 128}, {10240, 5120}, {5120, 14336}}) {
     const kernels::GemvBf16Tiling t = kernels::gemv_bf16_tiling(N);

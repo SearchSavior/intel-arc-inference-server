@@ -1,4 +1,4 @@
-// Plan 41h (one card): Inkling's drafter, its full layer's attention at depth - df_attn_part from the scalar FULL
+// one card: Inkling's drafter, its full layer's attention at depth - df_attn_part from the scalar FULL
 // binary against the DPAS one (df_attn_dpas.cl FULL_TARGETS), each merged by the scalar binary's df_attn_reduce, over
 // random bf16 keys and values and random f32 queries and block rows (8 rows, K 7). Per depth: each arm's median of
 // kRounds interleaved timings of the part + reduce pair, then the outputs compared (the largest bf16 difference and

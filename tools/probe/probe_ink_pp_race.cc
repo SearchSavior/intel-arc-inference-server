@@ -1,4 +1,4 @@
-// Plan 41h (both cards): the intermittent pp mismatch at 2,048-row chunks (one convolution-history element of visit
+// both cards: the intermittent pp mismatch at 2,048-row chunks (one convolution-history element of visit
 // 37), cornered. inkling2_pp_test's long prompt (7,000 synthetic ids, then PROMPT's) is prefilled `rounds` times in
 // each arm and every cache and convolution history is compared byte for byte with one card's (card 0, 2,048-row
 // chunks); each differing tensor prints its first byte, both values and the count of differing bytes.

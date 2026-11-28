@@ -1,7 +1,7 @@
 #pragma once
-// Spec 9 §3: the int8 `lm_head`, made at load from the checkpoint's bf16 tensor.
+// the int8 `lm_head`, made at load from the checkpoint's bf16 tensor.
 //
-// **The quantisation** is plan 9a's, the one its accuracy verdict was measured on
+// **The quantisation** is the one its accuracy verdict was measured on:
 // symmetric, one fp32 scale per row,
 // `s = max|W_row| / 127` (in fp32), `q = rne(W / s)` clamped to [-127, 127]. The
 // hidden is not quantised (W8A16); the kernel accumulates `q x` in fp32 and
@@ -23,7 +23,7 @@ namespace loader {
 
 // Which `lm_head` the loader builds. `Checkpoint` is the tensor as shipped (bf16 on
 // the gate checkpoint, int4 g64 on a `--quant_lm_head` one) - exactly the engine
-// before spec 9. `Int8` quantises a bf16 head at load; it refuses a checkpoint whose
+// before the int8 head. `Int8` quantises a bf16 head at load; it refuses a checkpoint whose
 // head is already packed.
 enum class LmHeadForm { Checkpoint, Int8 };
 
@@ -32,14 +32,14 @@ enum class LmHeadForm { Checkpoint, Int8 };
 bool parse_lm_head_form(const std::string& s, LmHeadForm& out);
 const char* lm_head_form_name(LmHeadForm f);
 
-// PERF-111: an int8 output head's tiles in k-major order, so at each 16-k step the launch's sub-groups read
+// an int8 output head's tiles in k-major order, so at each 16-k step the launch's sub-groups read
 // neighbouring 256 B rather than each walking its own K x 16 slab (int8 head 579 -> 591 GB/s on Qwen3.8, one card,
 // M = 1). The same tiles, the same arithmetic in the same order: every output is bitwise the n-major order's.
 // **The one switch for the whole layout:** the loader writes the heads by int8_tiled_index, and
 // src/kernels/CMakeLists.txt reads the two lines below (keep their spelling) to build every reader of a tensor of a
 // head width with GEMV_KMAJOR=1 - gemv_i8w, gemm_sm_i8w (the verify rows) and df_rerank. A head is an int8 tensor
 // of one of these widths: the full vocabulary (248320, Kolibri's 128000), a tp card's half (124160) and Inkling 2's head and
-// its folded Markov head (200064, plan 41f). No other int8 tiled tensor has one of these widths (the DFlash drafter's linears keep n-major: their k||v rows and df_w_slab_i8 read column ranges in place).
+// its folded Markov head (200064). No other int8 tiled tensor has one of these widths (the DFlash drafter's linears keep n-major: their k||v rows and df_w_slab_i8 read column ranges in place).
 // Flash-Next's hyper-connection mixers (quantise_int8_g32_tiled, q4_hc.cl) keep their own n-major tiles.
 // K-blocked (kInt8HeadKBlock, the kernels' GEMV_KMAJOR_B): kInt8HeadKBlock consecutive 16-k steps of a tile stay
 // together and those blocks are k-major. Plain k-major (one step a block) lost 6-8 % on gemm_sm_i8w at 64 rows: that
@@ -75,7 +75,7 @@ float quantise_row_int8(const uint16_t* w, uint32_t K, int8_t* q);
 void quantise_int8_tiled(const uint16_t* w, uint32_t K, uint32_t N, int8_t* q_tiled,
                          float* scales, unsigned threads = 0);
 
-// PERF-66 (spec 21-QFN-v2 §7 lever 5): Flash-Next's hyper-connection mixers at load - the same tiled layout, one
+// Flash-Next's hyper-connection mixers at load - the same tiled layout, one
 // fp16 scale per 32 k of a row instead of one fp32 scale a row: for row n, group g (k in [32g, 32g + 32)),
 // `s = fp16_rne(max|W| / 127)` (the quotient in fp32; subnormal halves kept), `q = rne(W / float(s))` clamped to
 // [-127, 127]; a group whose s is 0 gets q = 0. scales_f16 is [K/32][N] (group-major: a sub-group's 16 columns

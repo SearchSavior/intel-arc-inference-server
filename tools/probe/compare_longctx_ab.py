@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""3l: base / new probe_longctx_decode logs paired by round - medians and paired wall reductions per (KV, depth, M).
+"""Base / new probe_longctx_decode logs paired by round - medians and paired wall reductions per (KV, depth, M).
 
   compare_longctx_ab.py <dir>   reads <dir>/{base,new}-{int8,bf16}-r<N>.log, prints a markdown table and the
-                                3l acceptance verdict (gain >= 5 % at M = 2..4, depths 81920 / 150000, both forms;
+                                acceptance verdict (gain >= 5 % at M = 2..4, depths 81920 / 150000, both forms;
                                 every other row no worse than -2 %)
 """
 import glob

@@ -26,8 +26,8 @@
 #     ORACLE_SNAP=$HOME/models/qwen38-27b-w4g64-rtn/Qwen3.8-27B-w4g64 \
 #     ORACLE_THREADS=28 tools/oracle/golden.sh
 #
-# **PROMPTS names which sets to build** (default: the three short ones). Spec
-# 2 §6.2's long prompt is one invocation of the same loop:
+# **PROMPTS names which sets to build** (default: the three short ones). The
+# long prompt is one invocation of the same loop:
 #
 #   OUT_DIR=$B70_DATA/oracle-out/qwen38/golden PROMPTS=long \
 #   ORACLE_THREADS=22 setsid nohup tools/oracle/golden.sh \

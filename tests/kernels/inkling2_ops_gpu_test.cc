@@ -413,7 +413,7 @@ int main() {
     run(fused_route, "kol_route_logits", 16 * ink::kRouteSplit, 8, rows, 1, rw_dev.ptr(), rx_dev.ptr(), logits.ptr());
     run(plain_route, "kol_route", 128, 1, rows, 1, logits.ptr(), rb_dev.ptr(), split_route.ptr());
     same(read(fused, uint32_t{}), read(split_route, uint32_t{}));
-    // The candidate-ranked selection (PERF-28) against kol_route on random rows, rows of tied values, and a row with
+    // The candidate-ranked selection against kol_route on random rows, rows of tied values, and a row with
     // exactly 8 candidates (each sub-group's largest above every other expert: `next` from the rest).
     {
       constexpr uint32_t R = 8;

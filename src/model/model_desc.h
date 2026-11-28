@@ -8,7 +8,7 @@
 #include "loader/small_layout.h"
 #include "model/qwen35.h"
 
-// Spec 14 §3.1 / spec 15b: the per-model shape as data. What the supported
+// the per-model shape as data. What the supported
 // checkpoints share - head dims, vocab, rotary, the per-layer linear order and
 // the small tensors' names - stays `constexpr` in `model::Qwen35`. What differs
 // is here, chosen by the loader from `config.json`'s `architectures[0]`:
@@ -27,11 +27,11 @@
 //   tensor names      linear_attn. /         linear_attn. /
 //                     self_attn.             self_attn.
 //   max_len           any multiple of 256 up to config.json's max_position_embeddings
-//                     (262144 for both) that the memory plan fits on the card (spec 6 §10)
-//   loadable          yes                    decode (spec 15c), prefill (15d), MTP and
-//                                            b70-serve (15e)
+//                     (262144 for both) that the memory plan fits on the card
+//   loadable          yes                    decode, prefill, MTP and
+//                                            b70-serve
 //
-// (Agnes 3.0 Flash, spec 14's second dense descriptor, was dropped on 2026-11-07;
+// (Agnes 3.0 Flash, second dense descriptor, was dropped on 2026-11-07;
 // desc_for_architecture refuses its architecture by name.)
 //
 // Descriptors are process-lifetime singletons: hold them by reference/pointer.
@@ -39,20 +39,20 @@ namespace model {
 
 bool is_inkling2_model_type(std::string_view type);
 
-// Spec 15b: the feed-forward block's kind. Dense is the SwiGLU MLP the table's
-// GateUp / Down rows run; Moe adds routed experts (`MoeDesc`), run by spec 15c's
+// the feed-forward block's kind. Dense is the SwiGLU MLP the table's
+// GateUp / Down rows run; Moe adds routed experts (`MoeDesc`), run by the
 // decode kernels (src/kernels/moe.cl).
 enum class FfnKind { Dense, Moe };
 
-// The routed-expert shape of a FfnKind::Moe model (spec 15 §1). Unused (zero) on
+// The routed-expert shape of a FfnKind::Moe model. Unused (zero) on
 // a dense model.
 //
-// Spec 15c: the device form, derived here so the loader, the buffer sizes, the
+// the device form, derived here so the loader, the buffer sizes, the
 // capture and the kernels' CMake defines read ONE set of numbers:
 //   * the expert weights of a layer are `blocks()` contiguous int4 g64 layout-1
 //     blocks (common/repack.h) addressed by block index - the routed experts at
 //     0..experts-1, the shared expert at `shared_block()` (= experts), so one
-//     kernel serves all `slots()` = top_k + 1 slots of a token (spec 15 §9);
+//     kernel serves all `slots()` = top_k + 1 slots of a token;
 //   * the router and the shared expert's sigmoid gate are one bf16 GEMV of
 //     `router_n()` rows: the experts' rows, the gate's row at `experts`, zero rows
 //     to the next multiple of 16 (Ornith 256 + 1 -> 272).
@@ -73,7 +73,7 @@ struct ModelDesc {
   std::string name;           // a short label for logs: "qwen3.8", "ornith-1.5-35b-a3b"
   std::string architecture;   // config.json's architectures[0]
   uint32_t layers = 0, gdn_layers = 0, fa_layers = 0;
-  // Spec 15b: the per-model widths (config.json hidden_size, num_attention_heads,
+  // the per-model widths (config.json hidden_size, num_attention_heads,
   // num_key_value_heads, linear_num_key_heads, linear_num_value_heads). The head
   // dims (256 FA, 128 GDN) are shared: model::Qwen35.
   uint32_t hidden = 0;
@@ -83,19 +83,19 @@ struct ModelDesc {
   MoeDesc moe{};                      // FfnKind::Moe only
   bool tied_embeddings = false;       // lm_head shares embed_tokens (none supported does)
   // The MTP head's dense MLP width: 17408 on Qwen3.8. 0 = the head's FFN is not dense (Ornith: one MoE
-  // layer of the main model's shape, spec 15e - mtp_head_moe()).
+  // layer of the main model's shape - mtp_head_moe()).
   uint32_t mtp_intermediate = 0;
   // The MLP width the engine runs. For a MoE model, its shared expert's width - the dense GateUp / Down rows of
-  // the table describe the shared expert (spec 15b; the routed experts are `moe`).
+  // the table describe the shared expert (the routed experts are `moe`).
   uint32_t intermediate = 0;
   std::array<FusedLinear, kLinearCount> table{};   // indexed by LinearId ordinal
   // lm_head's int4 and int8 rows (the bf16 one is table[LmHead]); `lm_head(kind)`
-  // picks. Per descriptor because K is the model's hidden size (spec 15b).
+  // picks. Per descriptor because K is the model's hidden size.
   FusedLinear lm_int4{}, lm_int8{};
   // The GDN a||b projection's int4 row (the bf16 one is table[AB]); `ab(kind)` picks.
   // Like lm_head, a||b's kind is a property of the CHECKPOINT, not of the model: Qwen3.8's
   // exports keep in_proj_a / in_proj_b bf16, the published Ornith int4
-  // checkpoint quantises them (int4 g64 sym, spec 15 §13). The loader classifies by
+  // checkpoint quantises them (int4 g64 sym). The loader classifies by
   // content (loader/ab.h) and the capture binds by the loaded weight's kind: gemv_bf16 for
   // the bf16 row, gemv.cl at S 1 for this one - both write fp32 [M][128] at ab_out, the
   // real 2 x v-heads columns zero-padded to 128 (gdn_step's AB_STRIDE). A separate member,
@@ -107,11 +107,11 @@ struct ModelDesc {
   // (docs/13). Qwen3.8: 15.519 GB, measured (docs/03).
   // Ornith: 2.345 GB, summed from the int4 checkpoint's headers the same way, with a
   // MoE layer's per-token share - the router and shared gate, the shared expert and
-  // top_k routed experts (all the same size) - in place of a dense MLP (spec 15 §13).
+  // top_k routed experts (all the same size) - in place of a dense MLP.
   double doc_w = 0;
   // The ids the tokenizer defines - the greedy argmax masks every lm_head row at or
   // above it (argmax.cl's VOCAB_USED). Qwen3.8: 248077 (Qwen35::kVocabUsed). Ornith's int4 checkpoint's
-  // tokenizer.json defines Qwen3.8's 248077 (spec 15 §13).
+  // tokenizer.json defines Qwen3.8's 248077.
   uint32_t vocab_used = 0;
   // True for a descriptor whose GEMV tuning rows were copied, not measured (Ornith's,
   // copied from Qwen3.8's map).
@@ -122,7 +122,7 @@ struct ModelDesc {
   std::vector<SmallTensor> small_gdn, small_fa;
 
   bool is_moe() const { return ffn == FfnKind::Moe; }
-  // Spec 15c: the split-K width of the partials the FFN leaves for the next
+  // the split-K width of the partials the FFN leaves for the next
   // residual fold (the next layer's input norm, or the final norm): the dense
   // down GEMV's S, or 0 on a MoE model - its moe_down kernel folds the block's
   // output into the residual stream itself (src/kernels/moe.cl), so the next
@@ -132,7 +132,7 @@ struct ModelDesc {
   // / `global_attention_interval` 4).
   static bool is_fa(uint32_t layer) { return layer % 4 == 3; }
 
-  // --- derived widths (spec 15b Review Focus 2) -------------------------------
+  // --- derived widths -------------------------------
   // GDN conv channels: q and k (k-heads each) plus v (v-heads), x 128. The z half
   // of the qkv||z GEMV does not go through the conv. Qwen3.8 10240, Ornith 8192.
   uint32_t gdn_conv_dim() const { return (2 * gdn_k_heads + gdn_v_heads) * Qwen35::kGdnHeadDim; }
@@ -155,14 +155,14 @@ struct ModelDesc {
   const std::vector<SmallTensor>& small_tensors(LayerKind kind) const {
     return kind == LayerKind::FA ? small_fa : small_gdn;
   }
-  // Spec 15e: the MTP head's FFN is the main model's MoE block (one routed layer of
+  // the MTP head's FFN is the main model's MoE block (one routed layer of
   // `moe`'s shape: router, routed experts, the gated shared expert) - Ornith's
   // `mtp.layers.0.mlp.experts.N.*` - rather than a dense MLP at mtp_intermediate.
   bool mtp_head_moe() const { return is_moe() && mtp_intermediate == 0; }
   // The MTP head's bf16 checkpoint bytes, from the shapes: fc [hidden][2 hidden],
   // q/k/v/o, the FFN, five hidden-wide norms and q_norm / k_norm. The FFN is the dense
   // MLP at mtp_intermediate (Qwen3.8: 15 tensors, 849,398,784 B, docs/03) or,
-  // on a MoE head (spec 15e), the router [experts][hidden], the shared gate [1][hidden]
+  // on a MoE head, the router [experts][hidden], the shared gate [1][hidden]
   // and experts + 1 SwiGLU experts of expert_intermediate (Ornith: 785 tensors,
   // 1,689,281,536 B - the sum over its shard 16 header, 2026-10-05). An int4 export of
   // the head's experts ships fewer bytes; the loader checks this figure only when every
@@ -188,7 +188,7 @@ struct ModelDesc {
   // names: "" at Qwen3.8's 17408 (so every Qwen3.8 binary keeps its name and its
   // command line), "_I<intermediate>" otherwise.
   std::string intermediate_suffix() const;
-  // Spec 15b: the suffixes of kernels that bake a model shape their name does not
+  // the suffixes of kernels that bake a model shape their name does not
   // otherwise carry (kernels.h, kernels::hidden_suffix / gdn_suffix / fa_suffix).
   // "" at Qwen3.8's shapes, so no existing binary is renamed.
   std::string hidden_suffix() const;   // "_D<hidden>"
@@ -197,22 +197,22 @@ struct ModelDesc {
 };
 
 const ModelDesc& qwen38();
-// Spec 17b: tensor parallel over two cards (`--parallel tp`). How the two cards add their halves of a row-parallel
-// linear (out_proj, o_proj, down) into the residual - plan 17b's review, decision D1:
+// tensor parallel over two cards (`--parallel tp`). How the two cards add their halves of a row-parallel
+// linear (out_proj, o_proj, down) into the residual - review:
 //   Slices  each card runs the linear at the one-card S / 2 over the one-card slice boundaries (card 0 slices
 //           0 .. S/2 - 1, card 1 the rest) and sends its raw slices; both cards fold all S in one-card order, so
 //           every output is BITWISE one card's;
-//   Folded  each card runs the one-card S over its K half and sends one folded fp32 row (spec 17a's form); both
+//   Folded  each card runs the one-card S over its K half and sends one folded fp32 row (form); both
 //           cards add card 0's row then card 1's - bitwise between the cards, judged against one card.
 enum class TpCrossing { Slices, Folded };
-constexpr uint32_t kTpSize = 2;   // spec 17 builds and gates two cards
+constexpr uint32_t kTpSize = 2;   // two cards are built and gated
 const char* tp_crossing_name(TpCrossing c);
 // The per-card descriptor of `one` under TP (both ranks share it; the rank only decides which slice the loader
 // takes): half the GDN and FA heads, half the MLP width, the head's vocabulary half (124160 rows), the row-parallel
-// rows' S per `c`. doc_w 0 (the loader's W check is per model; tests sum the two cards instead), no MTP head (17d).
+// rows' S per `c`. doc_w 0 (the loader's W check is per model; tests sum the two cards instead), no MTP head.
 // Qwen3.8 only; anything else throws naming the model.
 const ModelDesc& tp_card_desc(const ModelDesc& one, TpCrossing c);
-const ModelDesc& ornith();   // Ornith 1.5 35B-A3B (spec 15): decode from spec 15c
+const ModelDesc& ornith();   // Ornith 1.5 35B-A3B: decode
 // The descriptor for config.json's `architectures[0]`; throws std::runtime_error
 // naming the architecture and the supported ones (a dropped model - Agnes 3.0 Flash's
 // AgnesForConditionalGeneration - by name).
@@ -224,7 +224,7 @@ const ModelDesc& desc_for_architecture(const std::string& architecture);
 // loader calls it right after desc_for_architecture.
 void require_loadable(const ModelDesc& desc);
 // Throws std::runtime_error naming the reason when the prefill path cannot run this
-// model: from spec 15d a FfnKind::Moe model prefills through the grouped experts, so
+// model: a FfnKind::Moe model prefills through the grouped experts, so
 // only a MoE shape those kernels are not written for is refused (Ornith's is not).
 // Called by Engine::prefill / prepare_prefill and by the CLIs before they plan a prefill.
 void require_prefill(const ModelDesc& desc);

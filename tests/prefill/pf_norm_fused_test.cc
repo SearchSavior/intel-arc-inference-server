@@ -1,10 +1,10 @@
-// Phase 2 Task 5: pf_norm_fused.cl's
+// pf_norm_fused.cl's
 // pf_res_norm - the residual fold and the RMSNorm in one launch - against the two-launch walk it replaces
 // (pf_res_fold + pf_norm_finish), every byte of the residual and of x, at the hidden size given on the command line
 // (Ornith 2048, Qwen3.8 5120), S_PREV 0 and 1, M = 2048 (a chunk) and M = 37 (a ragged tail), on random rows of a
 // residual stream's magnitudes.
 //
-// PERF-85, with `mtp` after the hidden size (the MTP head's prompt-pass forms, built with the head): the ZERO_RESID
+// with `mtp` after the hidden size (the MTP head's prompt-pass forms, built with the head): the ZERO_RESID
 // form (_Z) against pf_res_fold _Z + pf_norm_finish, and pf_mtp_front against the five launches it replaces -
 // pf_embed_gather, then pf_res_fold SP0 + pf_norm_finish at X_STRIDE 2K over the embedding rows and over the hidden
 // rows (into x's two halves) - every byte of x, and of the residual for _Z.
@@ -98,7 +98,7 @@ void check_case(Dev& d, uint32_t M, uint32_t SP, bool zero = false) {
   CHECK_EQ(dr, size_t{0});
   CHECK_EQ(dx, size_t{0});
 }
-// PERF-85: the head's front, x [M][2K] - the five launches against pf_mtp_front.
+// the head's front, x [M][2K] - the five launches against pf_mtp_front.
 std::vector<uint16_t> front_five(Dev& d, uint32_t M, const l0::Mem& ids, const l0::Mem& embed, const l0::Mem& hid,
                                  const l0::Mem& we, const l0::Mem& wh) {
   l0::Mem rb(d.ctx, l0::MemKind::Device, size_t(M) * kK * 2), sb(d.ctx, l0::MemKind::Device, size_t(kG) * M * 4);

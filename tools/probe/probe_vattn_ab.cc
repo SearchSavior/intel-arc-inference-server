@@ -1,4 +1,4 @@
-// probe_vattn_ab - spec 28c's open error (docs/07-open-questions.md, "Recently answered"): attn_verify_dpas against attn_v2 on a REAL
+// probe_vattn_ab - open error (docs/07-open-questions.md, "Recently answered"): attn_verify_dpas against attn_v2 on a REAL
 // DFlash run, the plan of 2026-11-04 step 2 (a direct A/B on the failing input).
 //
 //   probe_vattn_ab <snapshot> <ids file> <n> [--max-len 16384] [--bins a,b,...] [--thresh T] [--all]
@@ -23,7 +23,7 @@
 // v2's and fp64's block by block (mx, sm, acc cosine) - the first differing key block. The replays read the inputs of
 // the run that went LAST (its q / gate dump and the K / V rows it left in the cache).
 //
-// Spec 28 (dflash_gpu_test t5_test-box's verify-vs-plain rows): --watch A,B prints, at every kept row, both arms'
+// dflash_gpu_test t5_test-box's verify-vs-plain rows: --watch A,B prints, at every kept row, both arms'
 // logit gap A - B (in bf16 ulps of the row's top logit) and argmaxes; --at G,... analyses the iterations whose kept
 // rows decide the generated indices G (in place of the first three by --thresh). Index 0 is the prefill's id, as in
 // the tests' streams (row r of an iteration whose input x is generated id g decides id g + r + 1).

@@ -1,5 +1,5 @@
 #pragma once
-// Spec 19f (spec 19 §13.1, `b70-serve --spec dflash`): prompt lookup inside DFlash - the policy. Pure host
+// `b70-serve --spec dflash`: prompt lookup inside DFlash - the policy. Pure host
 // code over the server's matcher (server::PromptLookup, which holds the prompt and every id consumed so far, the
 // pending one included); unit-tested by tests/server/lookup_in_dflash_test.cc.
 //
@@ -14,7 +14,7 @@
 //     only continues a copy that is already paying);
 //   - full-depth lookup verify: K = max_k (the server's --spec-max, the drafter's deepest K), capped by the drafts the
 //     match has (PromptLookup::propose stops at a boundary) - not AdaptiveK's DFlash-tuned K.
-// The constants are the published policy's (sly-radiance; spec 19 §13.1), code constants by the plan (no flags); the
+// The constants are the published policy's (sly-radiance), code constants by the plan (no flags); the
 // window is the drafter's own (runtime::TapDrafter::window(), 2048 for Qwen3.8's DFlash2), so a second drafter with
 // another window needs no change here.
 //
@@ -28,7 +28,7 @@
 
 namespace server {
 
-// Open-work 28 (lookup inside MTP on one card, the engine's wide verify list): long runs go wide.
+// lookup inside MTP on one card, the engine's wide verify list: long runs go wide.
 //   - HOT: the last lookup verify kept every draft it checked (or, wide, >= kWideMin of them): the next one asks the
 //     matcher for up to wide_k drafts and, when the source continues for >= kWideMin, checks them all in one wide verify
 //     (fewer: the usual max_k);
@@ -38,18 +38,18 @@ namespace server {
 //     entered hot. (Step 1's recordings: after the head's two drafts agree, the source continues 4-9 ids on average;
 //     a suffix match alone, below 8 ids, does not pay against MTP.)
 // wide_k 0 (the default, every engine without the wide list) is the policy above unchanged.
-// Spec 32 (deep_k, the engine's widest list: 31 or 63 drafts): a run earns its width - a hot run's first wide verify
+// deep_k, the engine's widest list: 31 or 63 drafts: a run earns its width - a hot run's first wide verify
 // asks for wide_k drafts; one that keeps every draft it checked lets the next one ask for deep_k (checked in the
-// narrowest list that holds what the source still has: spec 32e priced this jump 1.18x against 1.14x for a width at a
+// narrowest list that holds what the source still has: this jump was priced 1.18x against 1.14x for a width at a
 // time), one that keeps at least half drops the next one a width, one that keeps fewer goes back to wide_k
-// (below kWideMin kept the run is no longer hot, as above). Spec 32e: a request whose last two wide verifies both
+// (below kWideMin kept the run is no longer hot, as above). a request whose last two wide verifies both
 // missed (kept fewer than they checked) stays at wide_k to its end - renames, whose copied runs break every few dozen
 // ids, lost 1-7 % at 32 rows without it.
 struct LookupInDFlashOptions {
   uint32_t window = 2048;   // the drafter's window: a source must lie before pos - window
   uint32_t max_k = 7;       // the lookup verify's depth (--spec-max)
-  uint32_t wide_k = 0;      // open-work 28: the engine's wide verify depth (runtime::Engine::kWideK), 0 = none
-  uint32_t deep_k = 0;      // spec 32: the engine's widest verify depth (runtime::Engine::widest_k), 0 = none
+  uint32_t wide_k = 0;      // the engine's wide verify depth (runtime::Engine::kWideK), 0 = none
+  uint32_t deep_k = 0;      // the engine's widest verify depth (runtime::Engine::widest_k), 0 = none
 };
 
 class LookupInDFlash {
@@ -57,7 +57,7 @@ class LookupInDFlash {
   static constexpr uint32_t kEnterMatch = 8;     // ENTER: a match of >= 8 ids beyond the window
   static constexpr uint32_t kStayAccepted = 3;   // STAY: each lookup verify keeps >= 3 drafts ...
   static constexpr uint32_t kStayMatch = 3;      // ... and a match of >= 3 ids beyond the window remains
-  static constexpr uint32_t kWideMin = 8;        // open-work 28: a wide verify needs >= 8 drafts (and keeps it hot)
+  static constexpr uint32_t kWideMin = 8;        // a wide verify needs >= 8 drafts (and keeps it hot)
   static constexpr uint32_t kConfirmMatch = 2;   // ... a confirmed candidate's shortest match
 
   explicit LookupInDFlash(const LookupInDFlashOptions& o = {});
@@ -76,7 +76,7 @@ class LookupInDFlash {
   // What the lookup iteration just proposed did: `accepted` of `proposed` drafts kept (proposed > 0). Below the STAY
   // bar the policy exits to DFlash.
   void observe(uint32_t proposed, uint32_t accepted);
-  // Open-work 28: outside lookup, the continuation a drafter may confirm (empty below kWideMin drafts or without
+  // outside lookup, the continuation a drafter may confirm (empty below kWideMin drafts or without
   // wide_k); confirmed() enters lookup hot - the iteration's observe() follows as for any lookup verify.
   std::vector<uint32_t> candidate(const PromptLookup& m) const;
   void confirmed();
@@ -86,17 +86,17 @@ class LookupInDFlash {
 
   // Counters since construction.
   uint64_t enters = 0, exits = 0, iterations = 0, drafted = 0, accepted = 0;
-  uint64_t wide = 0, confirms = 0;   // open-work 28: wide verifies, confirmed entries
-  uint64_t deep = 0;                 // spec 32: the wide verifies past wide_k drafts
-  uint64_t narrowed = 0;             // spec 32e: requests kept at wide_k by two wide misses in a row
+  uint64_t wide = 0, confirms = 0;   // wide verifies, confirmed entries
+  uint64_t deep = 0;                 // the wide verifies past wide_k drafts
+  uint64_t narrowed = 0;             // requests kept at wide_k by two wide misses in a row
 
  private:
   LookupInDFlashOptions o_;
   bool lookup_ = false;
-  bool hot_ = false;   // open-work 28
-  uint32_t width_ = 0;   // spec 32: the drafts a hot run's next wide verify may ask for (wide_k .. deep_k)
-  uint32_t misses_ = 0;  // spec 32e: wide verifies in a row that missed, this request
-  bool narrow_ = false;  // spec 32e: two of them - the request stays at wide_k
+  bool hot_ = false;
+  uint32_t width_ = 0;   // the drafts a hot run's next wide verify may ask for (wide_k .. deep_k)
+  uint32_t misses_ = 0;  // wide verifies in a row that missed, this request
+  bool narrow_ = false;  // two of them - the request stays at wide_k
 };
 
 }  // namespace server

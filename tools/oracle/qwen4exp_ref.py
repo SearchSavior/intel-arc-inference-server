@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Spec 21-QFN-v1a: the CPU reference of Qwen3.8-Flash-Next (`qwen4_exp`), F1.
+"""the CPU reference of Qwen3.8-Flash-Next (`qwen4_exp`), F1.
 
-The model is transformers 5.19.0's own `Qwen4ExpForCausalLM` (decision 1; refused on any other
+The model is transformers 5.19.0's own `Qwen4ExpForCausalLM` (refused on any other
 version) built on `meta` from the checkpoint's text config and LAYER-STREAMED (stream.py: the
 embedding, lm_head and final mixer resident, each decoder layer materialised by a forward pre-hook
 and dropped after). Three pieces Ornith's reference did not need:
 
   1. the PLE n-gram table is never materialised (102.4 GB bf16): `ple.ple_embedding.ngram_embedding`
      is replaced by a lookup that reads the 16 rows a token by mmap - from the checkpoint's shards
-     (`ngram_embedding.shard_K.weight`) or from 21-QFN-v1b's int8 file (`--ple int8:<dir>`, the engine-format
+     (`ngram_embedding.shard_K.weight`) or from int8 file (`--ple int8:<dir>`, the engine-format
      reference). transformers' own hash computes the row ids (the buffers come from the checkpoint);
      a gather has no rounding, so the forward is the materialised model's.
   2. the QSA indexer caches each complete block's compressed key (fp32 mean of its 4 raw keys ->
@@ -17,9 +17,9 @@ and dropped after). Three pieces Ornith's reference did not need:
      per block are the same ops, and the per-query scores are the same matmul at the same shapes, so
      the selection and the attention are transformers' bit for bit (test_qwen4exp_ref.py).
   3. routed experts are dequantised on demand (Ornith's LazyExperts) from any of the forms: the
-     original's fused bf16 `mlp.experts.gate_up_proj` / `down_proj` (sliced per expert), Intel's /
-     ours per-expert int4 `qweight` / `scales` (g128 or g64, stream.dequant_t: bf16(float(q - 8) x
-     float(scale))), the tiny model's per-expert `.weight`.
+     original's fused bf16 `mlp.experts.gate_up_proj` / `down_proj` (sliced per expert), our
+     per-expert int4 `qweight` / `scales` (g64, stream.dequant_t: bf16(float(q - 8) x float(scale))), the
+     tiny model's per-expert `.weight`.
 
 Both name forms are read: the real checkpoints' `model.language_model.*` (Qwen4ExpForConditional-
 Generation) and the tiny model's `model.layers.*` (qwen4_exp_text); `mtp.*` and `model.visual.*` are
@@ -92,9 +92,9 @@ _spec.loader.exec_module(cpu_bf16)
 import torch.nn.functional as F  # noqa: E402
 
 PINNED_TRANSFORMERS = "5.19.0"
-DEFAULT_EXPERTS = "grouped_mm"       # 5.19.0's default for Qwen4ExpTextExperts (Task 1, qwen4exp_tiny_check.py)
+DEFAULT_EXPERTS = "grouped_mm"       # 5.19.0's default for Qwen4ExpTextExperts (qwen4exp_tiny_check.py)
 ROUTE_TOP = 16                       # route.top.*: the fp32 softmax's top 16 a row (the gates' routing judge)
-QSA_DENSE_ROWS = 2051                # rows p <= 2050 see <= 2051 positions: QSA selects all of them (spec 21-QFN-v1 §2.3)
+QSA_DENSE_ROWS = 2051                # rows p <= 2050 see <= 2051 positions: QSA selects all of them
 
 
 def _load(name: str):
@@ -145,7 +145,7 @@ def text_config(snapshot: str, layers: int | None = None, experts: str = DEFAULT
                 dtype: torch.dtype = torch.bfloat16, raw: dict | None = None):
     """config.json's text_config (or the tiny's top level) -> the Qwen4ExpTextConfig the reference builds.
 
-    layers=N truncates num_hidden_layers and layer_types[:N] (spec 21-QFN-v1's --layers N: the engine loads
+    layers=N truncates num_hidden_layers and layer_types[:N] (--layers N: the engine loads
     layers [0, N), then the final mixer and the head). ple_layer_ids are ONE-indexed (M:1260), so N must
     keep them inside: N >= max(ple_layer_ids) (C:239-245)."""
     require_version()
@@ -193,7 +193,7 @@ def model_name(ckpt: str) -> str:
 
 
 # ------------------------------------------------------------------------------------------------
-# expected names: what 21-QFN-v1b's synthetic checkpoints write and the loader requires
+# expected names: what synthetic checkpoints write and the loader requires
 
 GDN_LINEARS = ("in_proj_qkv", "in_proj_z", "out_proj")
 QSA_LINEARS = ("q_proj", "k_proj", "v_proj", "o_proj")
@@ -204,16 +204,14 @@ INT4 = (".qweight", ".qzeros", ".scales")
 def expected_names(tc, form: str, mtp: bool = True, head_q: bool = False, mtp_q: bool = False) -> list[str]:
     """Every text-model tensor of a checkpoint in `form` (vision excluded):
       "bf16"  the original: fused routed experts `mlp.experts.gate_up_proj` / `down_proj`, all bf16
-      "intel" Intel's AutoRound export: per-expert int4 `qweight` / `qzeros` / `scales` (g128), the rest bf16
-              as shipped; its MTP head bf16 with per-expert `.weight` experts
-      "ours"  spec 21-QFN-v1 §5 (21q): per-expert int4 g64 experts, and int4 for the shared experts, QSA q/k/v/o and
-              GDN in_proj_qkv / in_proj_z / out_proj; everything else bf16 (ple ignored); MTP as Intel's
-              (decision 6 open)
+      "ours": per-expert int4 g64 experts, and int4 for the shared experts, QSA q/k/v/o and
+              GDN in_proj_qkv / in_proj_z / out_proj; everything else bf16 (ple ignored); the MTP head bf16 with
+              per-expert `.weight` experts (open)
       "tiny"  qikp/tiny-random-...: `model.layers.*` prefix, per-expert `.weight` experts
-    `mtp` adds the head's `mtp.*` (the original's and Intel's sets; the tiny has none). Spec 21-QFN-v2 §2's export
+    `mtp` adds the head's `mtp.*` (the original's and ours; the tiny has none). export
     (tools/quantize/quantize_qwen4exp.sh): "ours" with `head_q` (`lm_head` int4) and `mtp_q` (the MTP head's
     routed experts int4, the rest of the head bf16)."""
-    if form not in ("bf16", "intel", "ours", "tiny"):
+    if form not in ("bf16", "ours", "tiny"):
         raise ValueError(form)
     P = "model." if form == "tiny" else "model.language_model."
     E = tc.num_experts
@@ -247,7 +245,7 @@ def expected_names(tc, form: str, mtp: bool = True, head_q: bool = False, mtp_q:
         return out
 
     q_dense = form == "ours"
-    ex_form = {"bf16": "fused", "intel": "int4", "ours": "int4", "tiny": "weight"}[form]
+    ex_form = {"bf16": "fused", "ours": "int4", "tiny": "weight"}[form]
     names = [P + "embed_tokens.weight"] + lin("lm_head", head_q) + hc(P + "hyper_connection_mixer", False)
     ple_layers = {i - 1 for i in tc.ple_layer_ids}
     for i, t in enumerate(tc.layer_types):
@@ -335,7 +333,7 @@ def _cast(t: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
 
 def _dequant(ck: Ckpt, base: str, checked: set, dtype=torch.bfloat16) -> torch.Tensor:
     """`base`.{qweight, scales, qzeros} -> the nn.Linear weight [N][K] bf16: bf16(float(q - 8) x float(scale)),
-    the group size from the scales' shape (64 ours, 128 Intel's experts). qzeros must be the sym constant."""
+    the group size from the scales' shape (64). qzeros must be the sym constant."""
     qw, sc = ck.get(base + ".qweight"), ck.get(base + ".scales")
     g = qw.shape[0] * 8 // sc.shape[0]
     if base not in checked:
@@ -481,9 +479,9 @@ def ple_hash_ids(tokens: torch.Tensor, multipliers, sizes, offsets, eos: int, ng
 
 class PleTable:
     """16 rows a token by mmap. `source`: a snapshot directory whose PLE layer stores the table as
-    `ngram_embedding.shard_K.weight` (bf16, or the tiny's fp32), or "int8:<dir>" - 21-QFN-v1b Task 1's file:
+    `ngram_embedding.shard_K.weight` (bf16, or the tiny's fp32), or "int8:<dir>" - file:
     per head h `ple.h<h>.q` I8 [prime_h][160] and `ple.h<h>.s` F32 or BF16 [prime_h], an index json; a row
-    dequantises to bf16(float(q) x float(s)) (spec 9's row rule, the engine-format reference)."""
+    dequantises to bf16(float(q) x float(s)) (row rule, the engine-format reference)."""
 
     def __init__(self, source: str, tc):
         if len(tc.ple_layer_ids) != 1:
@@ -749,7 +747,7 @@ def hf_reference(snapshot: str, dtype: torch.dtype, num_layers: int | None = Non
 
 
 # ------------------------------------------------------------------------------------------------
-# the restated ops (the rounding chain the facts sheet pins; 21-QFN-v1c's fixture imports these)
+# the restated ops (the rounding chain the facts sheet pins; fixture imports these)
 
 def rms_norm(x: torch.Tensor, w: torch.Tensor, eps: float, group: int | None = None) -> torch.Tensor:
     """M:144-169: fp32, x * rsqrt(mean(x^2) + eps), times (1 + w) in fp32, ONE cast to x's dtype."""
@@ -1346,7 +1344,7 @@ def cmd_ppl(a) -> None:
 
 
 # ------------------------------------------------------------------------------------------------
-# kv8: the int8 KV cache's error on this model (plan 21-QFN-v3a Task 0 Step 3) - Qwen3.8's method
+# kv8: the int8 KV cache's error on this model - Qwen3.8's method
 # (docs/probes/probe-int8-kv-qwen38-2026-10-06.md, kv_int8_probe.py): one teacher-forced forward per arm over the same
 # ids, every arm's logits against the bf16-KV arm's, row by row. Arms (the QSA layers' attention, eager_attention_forward
 # patched; the indexer's compressed keys are untouched in every arm):
@@ -1506,7 +1504,7 @@ def cmd_hfcheck(a) -> None:
 
 
 # ------------------------------------------------------------------------------------------------
-# trace (Task 7): teacher-forced routes for spec 22's P0.6 / P0.8
+# trace: teacher-forced routes for P0.6 / P0.8
 
 class OnormTap:
     """The routed experts' output norm per (row, slot) - REAP's ||f_e(x)|| - from grouped_mm's own down
@@ -1556,7 +1554,7 @@ class OnormTap:
 
 
 def opencode_sources(d: str) -> list[tuple[str, list[int]]]:
-    """mtp_accept.py's reader of a recorded opencode session (spec 7 plan 7a's request log): each turn's
+    """mtp_accept.py's reader of a recorded opencode session (request log): each turn's
     prompt ids followed by its output ids, teacher-forced. The log's ids are Qwen3.8's tokenizer's, which
     this model's is (the facts sheet's token section)."""
     acc = _load("mtp_accept")
@@ -1655,7 +1653,7 @@ TRACE_FORMAT = ("ids i32 [T][L][k]: each row's top-k per layer, ascending expert
 
 
 # ------------------------------------------------------------------------------------------------
-# torch's CPU topk on exact ties (Task 2 Step 4)
+# torch's CPU topk on exact ties
 
 def topk_ties() -> list[str]:
     """Which index torch.topk returns on planted exact ties at the cut: fp32 [600] at 512 / 513 (the QSA
@@ -1686,13 +1684,13 @@ def cmd_facts(a) -> None:
     tc = text_config(a.snapshot)
     ck = Ckpt(a.snapshot)
     names = {k for k in ck.keys() if not k.startswith("model.visual.")}
-    for form in ("bf16", "intel", "ours", "tiny"):
+    for form in ("bf16", "ours", "tiny"):
         want = set(expected_names(tc, form))
         if want == names:
             print(f"expected_names(tc, {form!r}) == the checkpoint's {len(names)} text tensors")
             break
     else:
-        best = min(("bf16", "intel", "ours", "tiny"), key=lambda f: len(set(expected_names(tc, f)) ^ names))
+        best = min(("bf16", "ours", "tiny"), key=lambda f: len(set(expected_names(tc, f)) ^ names))
         want = set(expected_names(tc, best))
         print(f"no form matches; nearest {best}: missing {sorted(want - names)[:5]}, extra {sorted(names - want)[:5]}")
     for line in topk_ties():

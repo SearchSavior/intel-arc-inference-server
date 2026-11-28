@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay a request log against a running b70-serve and compare two replays (spec 7 C3).
+"""Replay a request log against a running b70-serve and compare two replays.
 
     replay_log.py run <log dir> <base url> <out.json> [--seed 0] [--cap N]
     replay_log.py compare <a.json> <b.json>

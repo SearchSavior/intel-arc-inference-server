@@ -1,5 +1,5 @@
 // `--parallel pp`'s placement and plan (runtime/inkling2/inkling2_sizes.h): the split at visit 24, what each card
-// holds, its bytes against spec 41 §5.3, the crossings a token, and the contexts both cards hold.
+// holds, its bytes against the design table, the crossings a token, and the contexts both cards hold.
 #include <cstdio>
 #include <string>
 
@@ -76,14 +76,14 @@ int main(int argc, char** argv) {
     std::printf("%s\n", runtime::format_memory(label.c_str(), pp[i].memory(), card).c_str());
   }
 
-  // The contexts: 1 Mi with the int8 cache and the drafter at 2,048-row chunks (spec 41 §5.3); bf16, 4,096-row
+  // The contexts: 1 Mi with the int8 cache and the drafter at 2,048-row chunks; bf16, 4,096-row
   // chunks and drafter-off rows printed for the record.
   CHECK_EQ(ink::pp_max_len_that_fits(d, w, card, reserve, true, 2048, true), D::trained_max_len);
   const auto spare = ink::pp_sizes(d, w, D::trained_max_len, true, 2048, true);
   for (uint32_t i = 0; i < 2; ++i)
     std::printf("1 Mi, int8 cache, drafter, 2,048-row chunks: card %u %.2f GB spare\n", i,
                 double(card - reserve - spare[i].memory().total()) / 1e9);
-  // Each card's 4 full visits in int8 codes and fp16 scales, card 1 the drafter's bf16 full layer (spec 41 §3.2: ~16.5
+  // Each card's 4 full visits in int8 codes and fp16 scales, card 1 the drafter's bf16 full layer (~16.5
   // KiB a position and the drafter's 4 KiB).
   for (uint32_t i = 0; i < 2; ++i) {
     CHECK_EQ(spare[i].persistent.full_k, size_t(4) * D::trained_max_len * D::kv_n);

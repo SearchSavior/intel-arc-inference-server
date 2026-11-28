@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""What Inkling 2 Mini's int8 cache costs (plan 41d Task 0): teacher-forced, fp32, the bf16 cache against the int8 one.
+"""What Inkling 2 Mini's int8 cache costs: teacher-forced, fp32, the bf16 cache against the int8 one.
 
     python -m tools.oracle.inkling_kv8_kld ids SNAPSHOT OUT --wikitext TEST.parquet --session REQUEST.json \
         [--a4 SET_DIR] [--a4-every 6]

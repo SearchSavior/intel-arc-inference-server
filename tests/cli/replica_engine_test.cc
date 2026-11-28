@@ -1,4 +1,4 @@
-// Plan 13b Task 3: cli::ReplicaEngine (two single-sequence engines, one per card, behind server::BatchEngineIface)
+// cli::ReplicaEngine (two single-sequence engines, one per card, behind server::BatchEngineIface)
 // over two host mock engines (tests/server/mock.h StateMockEngine), driven by the real scheduler and the prefix
 // cache per slot. Host only. Checks: every request's ids equal the same request alone on a fresh engine (the
 // serial server's call sequence); each card's calls run on that card's own thread, the two cards' steps at once; a
@@ -194,7 +194,7 @@ void test_two_at_once() {
               "step concurrently\n");
 }
 
-// Review Focus 2: card 1 fails mid-request; card 0's request finishes as alone.
+// card 1 fails mid-request; card 0's request finishes as alone.
 void test_card_failure() {
   CardMock c0, c1;
   setup(c0);
@@ -290,12 +290,12 @@ void test_prefill_cut() {
     CHECK_EQ(eng.prefill_cut(0, 0, 40), 16U);
     CHECK_EQ(eng.prefill_cut(0, 16, 40 - 16), 16U);
     CHECK_EQ(eng.prefill_cut(0, 32, 8), 8U);
-    // Hooked, wide stride at cap 4096 over 2048-blocks (plan 5d): every 4096 from the absolute position.
+    // Hooked, wide stride at cap 4096 over 2048-blocks: every 4096 from the absolute position.
     cli::ReplicaEngine wide({{&c0, 4096}, {&c1, 4096}}, true, true);
     CHECK_EQ(wide.prefill_cut(0, 5000, 100000), 8192U - 5000U);
   }
   {
-    // Open-work 18's tail, scaled (block 4, chunk 8, tail 12): a 30-id prompt runs 8-id chunks to 16 = (30 - 12)
+    // tail, scaled (block 4, chunk 8, tail 12): a 30-id prompt runs 8-id chunks to 16 = (30 - 12)
     // rounded down to a block, then block-wide ones. The scheduler's cut carries the tail; the card's loop re-cuts
     // that one chunk with none, so an 8-id chunk reaches the card whole.
     CardMock c0, c1;
@@ -350,7 +350,7 @@ void test_split_last_and_lookup() {
   std::printf("split-last: prefill 8 + 3, the last id ingested; lookup rows reach each card's step_drafts\n");
 }
 
-// Review (plan 13b): the cards do not wait on each other. Card 1's long prefill (8 calls of 40 ms) leaves card 0's
+// Review: the cards do not wait on each other. Card 1's long prefill (8 calls of 40 ms) leaves card 0's
 // decode rate as it was idle; two prompts arriving together prefill on both cards at once. The scheduler's own
 // thread (start()) drives it, as in the server.
 void test_cards_do_not_wait() {
@@ -661,7 +661,7 @@ void test_slots_row_failure() {
 
 }  // namespace
 
-// Plan 31 Task 9: a KV page pool per card. Two long requests go to the two cards (the one with the most free pages
+// a KV page pool per card. Two long requests go to the two cards (the one with the most free pages
 // first), each served as alone; the first's next turn follows its prefix to its card (a continuation there); each
 // card's pages are its own - the other card's stay as they were. Each card a pooled MockBatchEngine.
 std::vector<uint32_t> pooled_alone(const std::vector<uint32_t>& prompt, uint32_t n) {

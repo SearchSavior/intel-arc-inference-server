@@ -7,7 +7,7 @@
 // arithmetic explanation rather than as a wrong logit somewhere.
 //
 // Persistent state @ max_len = 16384 (48 GDN layers, 16 FA layers):
-//   control      768 B (twelve cache lines; spec 32)                =           768
+//   control      768 B (twelve cache lines)                =           768
 //   gdn_state    48 x 48 v-heads x 128 k x 128 v x 4 B (fp32)     =   150,994,944
 //   conv_ring    48 x 32 slots x 10240 channels x 2 B (bf16)      =    31,457,280
 //   kv_k         16 x 16384 pos x 4 kv-heads x 256 x 2 B (bf16)   =   536,870,912
@@ -31,7 +31,7 @@
 //   argmax_part  8 x ceil(248320/1024) = 243 x 2 x 4 B            =        15,552
 //                                                           total =    68,652,864  (68.65 MB)
 //
-// `attn_part` grew 4x with spec 1.5's lever L5: `DecodeBuffers::kAttnBlock`
+// `attn_part` grew 4x with `DecodeBuffers::kAttnBlock`
 // went 256 -> 64 KV positions per `attn_decode` work-group, which shortens each
 // work-group's serial walk of a block (the critical path docs/15 part 2 measured)
 // and quadruples the block count this buffer is strided by. It is the ONE home
@@ -40,7 +40,7 @@
 // so a host that disagrees with the kernel's `ATTN_BLOCK` names a binary that
 // does not exist and throws at capture instead of striding `attn_part` wrongly.
 //
-// Task 4's lower split widths save **8,912,896 B** in `partials`, taking the
+// lower split widths save **8,912,896 B** in `partials`, taking the
 // whole per-step scratch from 77.57 MB to 68.65 MB. `attn_part` is now the
 // largest line in this table, and it is worth stating what it is NOT: it is not
 // persistent (1240.47 MB of KV and GDN state dwarf it) and it is not close to
@@ -49,16 +49,16 @@
 // the reason the sweep stopped at 64: `kAttnBlock` 32 would take this buffer to
 // 101 MB for 0.070 ms/token that the step's own total does not show.
 //
-// `norm_sumsq` is the twelfth field and the only one added since plan 3: spec
-// 1.5's lever L1 split `prep_res_norm` into `prep_res_fold`, which writes one
+// `norm_sumsq` is the twelfth field and the only one added since
+// the split of `prep_res_norm` into `prep_res_fold`, which writes one
 // fp32 sum-of-squares per (work-group, token), and `prep_norm_finish`, which
 // folds the 20 of them into the rms. `DecodeBuffers::kNormGroups` = 20 is the
 // one home for that count - it is also stage A's grid and half of both
 // compiled variant names - and 20 x 8 x 4 = 640 B moves the scratch total from
-// plan 3's 39,521,472 to 39,522,112. That is +0.0016%, which is why the
+// 39,521,472 to 39,522,112. That is +0.0016%, which is why the
 // "39.52 MB" summary is unchanged and the byte figure is not.
 //
-// NOTE: plan 3's prose says scratch is "≈ 44 MB"; the eleven sizes it gave per
+// NOTE: prose says scratch is "≈ 44 MB"; the eleven sizes it gave per
 // field add to 39,521,472 B, and its own itemisation (17.8 + 12.7 + 7.9 =
 // 38.4 for the three big ones, 1.1 for the other eight) agrees with 39.52.
 // The "44" is a slip in the summary line, not a missing buffer. Every
@@ -75,18 +75,18 @@
 #include "runtime/buffers.h"
 #include "runtime/control.h"
 
-// Prefill scratch @ kC = 2048, max_len = 16384 - ruling A13 (2048, not 4096;
-// every figure RECOMPUTED from model::Qwen35, not scaled) and ruling A14 (the
-// M = 64 attention route is retired, so plan 6b's attn_q / attn_gate /
-// attn_part are gone and plan 6d-composed's S/P scratch is here instead, sized
+// Prefill scratch @ kC = 2048, max_len = 16384 - (2048, not 4096;
+// every figure RECOMPUTED from model::Qwen35, not scaled) and (the
+// M = 64 attention route is retired, so attn_q / attn_gate /
+// attn_part are gone and S/P scratch is here instead, sized
 // once so L3 does not resize this struct when it lands). The derivation and
-// the three cross-checks are docs/prefill-l1-preregistration-2026-09-05.md §1.
+// the three cross-checks are docs/prefill-l1-preregistration-2026-09-05.md.
 //
-// Spec 2.1 §3.3 (this file's S1): the bf16 dequant scratch (356,515,840 B,
+// this file's S1: the bf16 dequant scratch (356,515,840 B,
 // [5120][34816]) is no longer a member of this table (it was the sycl-tla
 // backend's, removed 2026-10-27); `slab_buffer()` (17408 x 1024 x 2 B =
 // 35,651,584 B, the L0 backend's expansion) is allocated lazily on first use.
-// `bytes()` below is therefore 356,515,840 B smaller than plan 6c/6d's total;
+// `bytes()` below is therefore 356,515,840 B smaller than the earlier total;
 // `lazy_bytes()` reports whichever lazy buffers a session has actually built.
 //
 //   ids          2048 x 4 B                                    =         8,192
@@ -107,13 +107,13 @@
 //   gdn_A2       same                                           =    25,165,824
 //   gdn_w        2048 x 48 x 128 x 2 B                          =    25,165,824
 //   gdn_u        same                                           =    25,165,824
-//   pf_q         2048 x 24 x 256 x 2 B  (bf16 - ruling A9)      =    25,165,824
+//   pf_q         2048 x 24 x 256 x 2 B  (bf16)      =    25,165,824
 //   pf_attn      same                                           =    25,165,824
 //   pf_o         24 x 2048 x 256 x 4 B                          =    50,331,648
 //   pf_rowsum    24 x 2048 x 4 B                                =       196,608
 //                                                        total =   700,563,352
 //
-// Spec 6 (plan 6b): `pf_s` / `pf_p` are LAZY, `pf_s_buffer()` / `pf_p_buffer()`, built on
+// `pf_s` / `pf_p` are LAZY, `pf_s_buffer()` / `pf_p_buffer()`, built on
 // the first composed `attn_chunk`; the default flash path never builds them. They were
 //   pf_s         6 x 2048 x max_len x 4 B (kSHeads = one GQA grp) = 805,306,368 @16384
 //   pf_p         6 x 2048 x max_len x 2 B                       =   402,653,184 @16384
@@ -122,16 +122,16 @@
 // been 9,663,676,416 B (derived: 6 x 2048 x 131072 x 6).
 //
 // Cross-checks, each of which fails loudly if a row above is wrong:
-//   * the 6b-owned rows alone (everything but the six pf_* ones, and now also
+//   * the prefill-owned rows alone (everything but the six pf_* ones, and now also
 //     without the dequant scratch) = 598,654,872;
-//   * the six pf_* rows = 1,308,819,456, plan 6d-composed's "total added" line
+//   * the six pf_* rows = 1,308,819,456, "total added" line
 //     exactly (pf_kt excluded: transB measured native and bitwise identical,
 //     commit 792e1dd, so the transpose fallback is not built); the four still
-//     eager (pf_q, pf_attn, pf_o, pf_rowsum) = 100,859,904 since spec 6;
+//     eager (pf_q, pf_attn, pf_o, pf_rowsum) = 100,859,904;
 //   * 598,654,872 + 100,859,904 = 699,514,776, + 1,048,576 since ab_out took the a||b GEMM's pitch 256
 //     = 700,563,352.
 static void check_prefill_scratch(l0::Context& ctx) {
-  // Spec 6: at max_len 131072 no score scratch exists until a composed call asks for it.
+  // at max_len 131072 no score scratch exists until a composed call asks for it.
   {
     runtime::PrefillScratch big(ctx, 131072, model::qwen38(), runtime::PrefillScratch::kCDefault);
     std::printf("prefill scratch @131072: %zu B, lazy %zu B, pf_s %zu B\n", big.bytes(),
@@ -161,14 +161,14 @@ static void check_prefill_scratch(l0::Context& ctx) {
   CHECK_EQ(runtime::PrefillScratch::kGdnChunk, 64u);
   CHECK_EQ(pf.s_heads(), 6u);
   CHECK_EQ(pf.max_len, 16384u);
-  // The six composed-attention rows, as one group, are 6d's own figure.
+  // The six composed-attention rows, as one group, are one figure of their own.
   CHECK_EQ(pf.pf_q.size() + pf.pf_attn.size() + pf.pf_s_buffer().size() +
                pf.pf_p_buffer().size() + pf.pf_o.size() + pf.pf_rowsum.size(),
            size_t{1308819456});
   // `ids` is the one host-resident field: the host writes C ids per chunk.
   CHECK(pf.ids.kind() == l0::MemKind::Host);
   CHECK(pf.resid.kind() == l0::MemKind::Device);
-  // Plan 5d: the same scratch at a 4096-row chunk cap - memory_plan_test's 4096 table,
+  // the same scratch at a 4096-row chunk cap - memory_plan_test's 4096 table,
   // every row recomputed (1,400,070,040 B: +699,506,688), against real allocations.
   {
     runtime::PrefillScratch pf4(ctx, 16384, model::qwen38(), runtime::PrefillScratch::kCMax);
@@ -183,7 +183,7 @@ static void check_prefill_scratch(l0::Context& ctx) {
 }
 
 int main() {
-  CHECK_EQ(sizeof(runtime::Control), size_t{768});   // spec 32: the deep lists' ids
+  CHECK_EQ(sizeof(runtime::Control), size_t{768});   // the deep lists' ids
 
   l0::Context ctx(0);
   std::printf("device: %s\n", ctx.name().c_str());
@@ -193,7 +193,7 @@ int main() {
   {
     runtime::PersistentBuffers p(ctx, 16384, model::qwen38());
     runtime::DecodeScratch s(ctx, 16384, model::qwen38());
-    CHECK_EQ(p.bytes(), size_t{1240465536 + 640 + 15728640});   // open-work 28: the ring 32 deep; spec 32: Control 768 B
+    CHECK_EQ(p.bytes(), size_t{1240465536 + 640 + 15728640});   // the ring 32 deep; Control 768 B
     CHECK_EQ(s.bytes(), size_t{2} * (68652864 - 50724864 + 6340608));   // 16 rows (64 only where the deep lists build)
     runtime::DecodeBuffers view(p, s);
     CHECK_EQ(view.persistent_bytes(), p.bytes());
@@ -207,7 +207,7 @@ int main() {
     check_prefill_scratch(ctx);
   }
 
-  // Spec 6 (plan 6b Task 3): 128k context. The KV cache is bf16
+  // 128k context. The KV cache is bf16
   // 16 FA layers x 131072 x 4 kv heads x 256 x 2 B, x 2 for K and V = 8,589,934,592 B, and
   // attn_part is v2's 6,340,608 B (the removed v1 strided 2048 blocks: 405,798,912 B).
   {
@@ -218,7 +218,7 @@ int main() {
     CHECK_EQ(p.kv_k.size() + p.kv_v.size(), size_t{16} * 131072 * 4 * 256 * 2 * 2);
     CHECK_EQ(p.kv_k.size() + p.kv_v.size(), size_t{8589934592});
     // attn_part is decode attention v2's fixed [24][kAttnV2Blocks = 32][M = 16][258] fp32 =
-    // 12,681,216 B at any max_len (16 rows since open-work 28).
+    // 12,681,216 B at any max_len (16 rows).
     CHECK_EQ(runtime::DecodeScratch::kAttnV2Blocks, 32u);
     CHECK_EQ(s.attn_part.size(), size_t{24} * 32 * 16 * 258 * 4);
     CHECK_EQ(s.attn_part.size(), size_t{2} * 6340608);
@@ -279,7 +279,7 @@ int main() {
     }
   }
 
-  // Spec 8 (plan 8b): the MTP head's buffers, constructed only when the model
+  // the MTP head's buffers, constructed only when the model
   // carries the head (Engine), so none of the sizes above moved.
   //   hctl       128 B (a second Control)                          =           128
   //   gdn_spec   3 slots x 48 x 48 x 128 x 128 x 4 B               =   452,984,832
@@ -293,7 +293,7 @@ int main() {
     CHECK_EQ(mb.gdn_spec.size(), size_t{3} * 150994944);
     CHECK_EQ(mb.kv_k.size(), size_t{33554432});
     CHECK_EQ(mb.kv_v.size(), size_t{33554432});
-    CHECK_EQ(mb.hh.size(), size_t{665600});   // (64 + 1) rows since spec 32 (the deep verify lists)
+    CHECK_EQ(mb.hh.size(), size_t{665600});   // (64 + 1) rows since (the deep verify lists)
     CHECK_EQ(mb.logits.size(), size_t{2979840});
     CHECK_EQ(mb.bytes(), size_t{523176064 + 573440 + 640});   // the 65 hh rows, Control 768 B
     const uint32_t* hw = mb.hctl.as<uint32_t>();
@@ -304,7 +304,7 @@ int main() {
     CHECK_EQ(offsetof(runtime::Control, gdn_live), size_t{76});
   }
 
-  // Spec 12b (`--kv-cache int8`): the same groups in the int8 form. kv_k / kv_v are
+  // `--kv-cache int8`: the same groups in the int8 form. kv_k / kv_v are
   // 16 x 16384 x 4 x 256 int8 rows + 16 x 16384 x 4 fp16 scales = 270,532,608 B each
   // (32 KiB + 256 B per position for K and V together), zero-filled to the last byte (the
   // scales are the tail); the MTP head's one layer is 16384 x 1032 B; everything else is

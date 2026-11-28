@@ -1,5 +1,5 @@
-// df_attn_dpas.cl - spec 19 v3d Task 6: df_attn_part on DPAS. The drafter's attention over its context ring (spec
-// 19b's df_attn.cl: the window, the ring, the partial layout - read its header first) with the scores and the P V
+// df_attn_dpas.cl - df_attn_part on DPAS. The drafter's attention over its context ring (spec
+// DFlash's df_attn.cl: the window, the ring, the partial layout - read its header first) with the scores and the P V
 // products on the card's matrix instruction instead of a scalar fp32 walk. It writes the SAME partials, so the
 // reduce is df_attn_rows.cl's df_attn_reduce (the _H1_B4 binary), unchanged:
 //
@@ -21,14 +21,14 @@
 // (tests/kernels/dflash_kernels_test.cc). A row's result depends only on its own q row (a DPAS output row is its A
 // row's): property R.
 //
-// SEQS (plan 19v3b, the batched draft of several slots): the M rows are up to SEQS blocks, each its own slot's ring
+// SEQS (the batched draft of several slots): the M rows are up to SEQS blocks, each its own slot's ring
 // and anchor position, read from a row table instead of ctrl / dctl:
 //   df_attn_part(seqs, q, ring_k0..3, ring_v0..3, scale, part)   grid (NKV, TGT, blocks)
 //   seqs uint [M + 8 SEQS]: per row its block (SEQ_NONE: unused), then per block row0, rows, pos, K (df_prep.cl's table)
 // Work-group z is block z: its ring (ring_k<z> / ring_v<z>), its rows at their positions pos + (i - row0), live while
 // i - row0 <= K; it writes only its own rows' partials. By property R a block's rows are bitwise the same block drafted
 // alone at rows 0.. (the probe probe_df_attn_seqs checks it).
-// M 32 (plan 40a Task 4, SEQS only): four blocks of up to 8 rows - block z's DPAS row block is the table rows
+// M 32 (SEQS only): four blocks of up to 8 rows - block z's DPAS row block is the table rows
 // row0 .. row0 + 7 (the host aligns row0 to 8), the same arithmetic as at M 8 for each.
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
@@ -50,7 +50,7 @@
 #define SG 16
 #define DA (HD / 16)   // dim atoms
 #define KA (PB / 16)   // key atoms
-// KS (spec 19 v3d Task 6, occupancy): the sub-groups a q head - its block's key atoms split KS ways for S and P V,
+// KS (occupancy): the sub-groups a q head - its block's key atoms split KS ways for S and P V,
 // the row max taken over the whole block, the P V and l partials summed in SLM in sub-group order (KS 1: one
 // sub-group a head, nothing merged).
 #ifndef KS
@@ -70,7 +70,7 @@
 #if (HD % 16) != 0 || (PB % 16) != 0 || (RING % PB) != 0 || RING < WIN
 #error "df_attn_dpas: HD and PB multiples of 16, RING a multiple of PB and >= WIN"
 #endif
-// BLK2D (plan 41k, the ring form): a key atom's K and V by 2D block reads - K transposed (lane = key, its 16 dims as
+// BLK2D (the ring form): a key atom's K and V by 2D block reads - K transposed (lane = key, its 16 dims as
 // 8 words: the per-lane load's layout), V transformed (key pairs a word, lane = dim: the packed pairs' layout) - in
 // place of 16 lanes' loads and the 2 x 16 per-lane V gathers; an atom whose 16 slots wrap the ring keeps the per-lane
 // loads. The same operands, so the same DPAS results: bitwise.
@@ -138,7 +138,7 @@ inline float f8(float8 v, int i) {
 #endif
 
 #if FULL_TARGETS
-// FULL_TARGETS (plan 41h, Inkling's drafter at depth): df_attn.cl's FULL_TARGETS partition on DPAS - TGT work-groups
+// FULL_TARGETS (Inkling's drafter at depth): df_attn.cl's FULL_TARGETS partition on DPAS - TGT work-groups
 // a kv head, each a contiguous span of the context [0, p) (the cache row of position t at t, no ring), walked in
 // PB-key tiles: per tile S and P V as above, the row max and l carried over the span's tiles by the online softmax
 // (o and l rescaled by exp(m_old - m_new)). The partials are df_attn.cl's FULL ones, so its df_attn_reduce (the

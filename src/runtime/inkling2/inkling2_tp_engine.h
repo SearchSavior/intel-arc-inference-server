@@ -13,7 +13,7 @@
 
 namespace runtime::inkling2 {
 
-// `--parallel tp` (plan 41j): one request on two cards, each holding half of every visit's heads and of every
+// `--parallel tp`: one request on two cards, each holding half of every visit's heads and of every
 // expert's width (tp_weights); the walk's glue (the depth mixes, the controllers, the norms, the router and its top
 // 8, the convolutions over the hidden row), the head and the drafter run whole on both cards on the same rows, so
 // both hold the same residual, the same ids and the same drafts. The drafter's layers split as the visits are (12 q /

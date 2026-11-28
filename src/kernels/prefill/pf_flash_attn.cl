@@ -1,7 +1,7 @@
-// pf_flash_attn - spec 6: the fused bf16 flash attention of prefill.
-// This is plan 6a's winning arm
+// pf_flash_attn - the fused bf16 flash attention of prefill.
+// This is winning arm
 // pfa_KT64_R16_H6_Q0 (tools/probe/probe_flash_attn.cl), promoted with its text
-// unchanged except for the entry name, then (spec 6c, docs/12-kernels.md ("How the prefill kernels got here")
+// unchanged except for the entry name, then (docs/12-kernels.md ("How the prefill kernels got here")
 // levers 1-2) moved to 8 rows per work-group, with arm KT64_R8_Q2's `exp2` behind EXP2;
 // built with KT=64 RPW=8 HPW=6 QREG=0 EXP2=<see CMakeLists.txt> and
 // -cl-intel-256-GRF-per-thread. WG = 16 x 6 lanes, grid (ceil(C / 8), 4, 1).
@@ -20,16 +20,16 @@
 // Numerics (not negotiable, the correctness bar depends on them): fp32 scores times
 // ATTN_SCALE; the mask covers key <= pos + row AND key < depth; fp32 online softmax; P =
 // exp(s - m) rounded to bf16 as the PV operand; O / l at the end. EXP2=0 uses `exp`,
-// never `native_exp` (spec 6 §3.1). EXP2=1 is the research form approved on
+// never `native_exp`. EXP2=1 is the research form approved on
 // 2026-09-27: scores times ATTN_SCALE * log2(e), so s, the running max m and the masked
 // -INF all live in the log2 domain, and `exp2` (one base-2 math.exp in IGC; `exp`'s
 // range-split temporaries are what spill 77 GRF). EXP2=1 moves the rounding point and
-// measured K3a l0 0.999951245 < composed 0.999959889 (spec 6 §9); it was enabled
+// measured K3a l0 0.999951245 < composed 0.999959889; it was enabled
 // it anyway (default EXP2=1, K3a tol 1e-5 on l0). RPW 8 alone is bitwise neutral (K3a numbers identical to RPW 16).
 // Rows past C in the last 8-row block are computed (finite); rows of blocks wholly past
 // C are not written.
 //
-// 3l (2): SPLIT=1 builds the split-K form for short chunks deep in the cache (the same
+// SPLIT=1 builds the split-K form for short chunks deep in the cache (the same
 // tile loop; SPLIT unset is the token stream above, unchanged). Grid (ceil(C / 8), kv,
 // (GQA / HPW) x n): work-group span sp walks keys [sp * span, sp * span + span) only - the
 // last span to `last`, its rows' causal end - so every span starts at a key below pos,
@@ -50,7 +50,7 @@
 #error "RPW must be a multiple of 8"
 #endif
 // Unset FA_Q_HEADS / FA_KV_HEADS (every Qwen3.8 and Agnes command line): Qwen3.8's 24 q /
-// 4 kv heads, GQA 6, token for token. Spec 15d: another model's heads, named
+// 4 kv heads, GQA 6, token for token. Another model's heads, named
 // `_Q<q>KV<kv>` (Ornith 16 / 2: GQA 8, built at HPW 8 so grid.z stays 1).
 #ifndef FA_Q_HEADS
 #define FA_QH 24
@@ -83,7 +83,7 @@
 #define SCORE_SCALE ATTN_SCALE
 #define EXPF(x) exp(x)
 #endif
-// FA_SKELETON=1 (probe-only, spec 38a Task 1: tools/probe's pfas_* arms of the PAIR and WIDE forms): EXPF and the
+// FA_SKELETON=1 (probe-only: tools/probe's pfas_* arms of the PAIR and WIDE forms): EXPF and the
 // sub-group max / sum of the softmax become identities, so an arm times its form's loads, DPAS, SLM traffic and
 // barriers without the softmax's arithmetic. Its output is not attention. Unset everywhere else.
 #ifndef FA_SKELETON
@@ -104,11 +104,11 @@
 #ifndef SPLIT
 #define SPLIT 0
 #endif
-// KV_PAGED (plan 19v3b Task 0: the KV page in positions, runtime::kKvPage; undefined on every other command line): Kc /
+// KV_PAGED (the KV page in positions, runtime::kKvPage; undefined on every other command line): Kc /
 // Vc are the layer's whole cache and a last argument `pages` maps the KV pages - key p is cache row
 // pages[p / KV_PAGED] x KV_PAGED + p % KV_PAGED. A tile of KT keys starts at a multiple of KT and KT divides
 // KV_PAGED, so a tile is in one page: its K and V reads take that page as the surface (rows to the page's end or to
-// `depth`, the zeros past it as before). Every value and order is the contiguous kernel's. Plan 31 Task 12: the r8 form
+// `depth`, the zeros past it as before). Every value and order is the contiguous kernel's. The r8 form
 // with GATE_EPI too (Ornith's slots).
 #if defined(KV_PAGED) && (KV_PAGED % KT != 0 || (GATE_EPI && SPLIT) || FLASH_MERGE)
 #error "pf_flash_attn KV_PAGED: whole tiles a page; the r8 (gated or not) / split forms only"
@@ -136,7 +136,7 @@ inline float sigmoid_f32(float x) { return 1.0f / (1.0f + exp(-x)); }
 #error "pf_flash_attn FA_SKELETON: the PAIR or WIDE form only"
 #endif
 #if WIDE
-// WIDE=1 (spec 38, PERF-112): 32 rows of a head over four sub-groups, O split by dim quarters - see the header.
+// WIDE=1: 32 rows of a head over four sub-groups, O split by dim quarters - see the header.
 #include "prefill/pf_flash_wide.h"
 #elif PAIR
 // PAIR=1 (long-context prefill): two sub-groups share 16 query rows of one head, so every K and V operand feeds two
@@ -158,6 +158,11 @@ inline float sigmoid_f32(float x) { return 1.0f / (1.0f + exp(-x)); }
 #ifndef PAIR_QSLM
 #define PAIR_QSLM 0
 #endif
+// HEAVY_FIRST=1: the row blocks dispatched last row first - the longest causal key walks start first, the
+// short ones fill the tail. Which work-group computes which rows changes, nothing inside one: bitwise.
+#ifndef HEAVY_FIRST
+#define HEAVY_FIRST 0
+#endif
 __attribute__((reqd_work_group_size(SG * 2 * HPW, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void pf_flash_attn(__global const ushort* restrict Q, __global const ushort* restrict Kc,
@@ -171,7 +176,7 @@ __kernel void pf_flash_attn(__global const ushort* restrict Q, __global const us
   const uint k = s & 1u, hp = s >> 1;                              // key half / dim half; the pair
   const uint j = get_group_id(1);                                  // kv head
   const uint h = j * FA_GQA + get_group_id(2) * HPW + hp;          // q head
-  const uint r0 = get_group_id(0) * 16u;                           // first of 16 rows
+  const uint r0 = (HEAVY_FIRST ? get_num_groups(0) - 1u - get_group_id(0) : get_group_id(0)) * 16u;   // first of 16 rows
   if (r0 >= C) return;                                             // uniform over the work-group
   const uint depth = pos + C;
   const int q_w = FA_QH * HD * 2, q_h = (int)C, q_p = FA_QH * HD * 2;
@@ -182,7 +187,7 @@ __kernel void pf_flash_attn(__global const ushort* restrict Q, __global const us
   __local ushort sp[HPW * 1024];     // [pair][rb * 4 + b][r * 16 + lane]: P, bf16
   __local float sl[HPW * 16];        // [pair][16 rows]: l after the walk
 #if PAIR_QSLM
-  // PAIR_QSLM=n (probe-only, spec 38a Task 1: does SLM have read bandwidth beside L1's?): Q of dim atoms 0 .. 2n - 1
+  // PAIR_QSLM=n (probe-only: does SLM have read bandwidth beside L1's?): Q of dim atoms 0 .. 2n - 1
   // is read once into SLM before the walk and from there every tile; the same values, so bitwise. Unset elsewhere.
   __local ushort sq[HPW * PAIR_QSLM * 512];   // [pair][rb][dim-atom pair][256]
   for (uint i = k; i < 2u * PAIR_QSLM; i += 2u) {

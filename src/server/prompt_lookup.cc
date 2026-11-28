@@ -106,7 +106,7 @@ void PromptLookup::truncate(size_t n) {
     ids_.pop_back();
     prefix_.pop_back();
   }
-  // Plan 41f: the tables as a fresh index of these n ids has them. They grow and never shrank, so after a longer
+  // the tables as a fresh index of these n ids has them. They grow and never shrank, so after a longer
   // request the same ids sat in more buckets with other collisions, and a walk that reaches max_steps answered with
   // another candidate: lookup depended on what the matcher had held before (a request's output on one card differed
   // from the same request under replica). rebuild inserts every position in order, as n pushes do.
@@ -132,7 +132,7 @@ PromptLookup::Match PromptLookup::match(uint32_t min_n, uint32_t source_before) 
     const uint64_t h = hash(static_cast<uint32_t>(l), last);
     uint32_t best = kNone, best_m = 0, found = 0, steps = 0, skipped = 0;
     for (uint32_t c = prev_[l][last]; c != kNone; c = prev_[l][c]) {
-      // Spec 19f: the chain is most recent first, so the ends whose source is not before
+      // the chain is most recent first, so the ends whose source is not before
       // source_before come first; they are passed over without spending the caps (at most
       // t - source_before of them: the window).
       if (c + 1 >= source_before) {

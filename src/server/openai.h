@@ -16,12 +16,12 @@ namespace server {
 struct Request {
   bool chat = false;
   // In the request body's key order: the chat template prints it (tools via tojson, call arguments via | items), and
-  // transformers / vLLM render a client's dicts in their order - a sorted copy is another prompt (spec 19f's
-  // "server ids differ from the set's"), and a sorted echo of the model's own call is not the ids it generated.
+  // transformers / vLLM render a client's dicts in their order - a sorted copy is another prompt (the
+  // server's ids then differ from the reference set's), and a sorted echo of the model's own call is not the ids it generated.
   nlohmann::ordered_json messages;
   nlohmann::ordered_json tools;
   bool enable_thinking = true;
-  // Spec 18d: chat_template_kwargs as sent (an object; enable_thinking included). Which of
+  // chat_template_kwargs as sent (an object; enable_thinking included). Which of
   // them reach the template, and which the output parser reads, is the model's
   // (server/chat_format.h).
   nlohmann::json template_kwargs = nlohmann::json::object();
@@ -35,7 +35,7 @@ struct Request {
   bool return_token_ids = false;
   Sampling sampling;
   std::string model;
-  // Spec 23e: the OpenAI top-level `reasoning_effort` as sent (null when absent). Which models read it, and how, is
+  // the OpenAI top-level `reasoning_effort` as sent (null when absent). Which models read it, and how, is
   // the chat format's (Kolibri-1 hands it to its template);
   // every other model ignores it, as before.
   nlohmann::json reasoning_effort;
@@ -46,21 +46,21 @@ struct BadRequest : std::runtime_error {
 };
 
 Request parse_request(const std::string& body, bool chat);
-// Spec 20e: with the model's sampling defaults - what a request that names no temperature / top_p /
+// with the model's sampling defaults - what a request that names no temperature / top_p /
 // top_k samples with (b70-serve sets them for Kolibri-1 from generation_config.json; every other model
 // keeps Sampling{}: greedy unless the request says otherwise, exactly as before). The two-argument form
 // is this one with Sampling{}.
 Request parse_request(const std::string& body, bool chat, const Sampling& defaults);
 // generation_config.json's sampling fields as defaults: do_sample true -> sampled (greedy when it is
 // false or absent, or temperature is 0), temperature / top_p / top_k / repetition_penalty where present, and for a field
-// the file does not name Hugging Face's GenerationConfig default (temperature 1.0, top_k 50, top_p 1.0, penalty 1.0 -
-// spec 24e; before it, Sampling{}'s top_k 20 / top_p 0.95, which no served model's file left to the default).
+// the file does not name Hugging Face's GenerationConfig default (temperature 1.0, top_k 50, top_p 1.0, penalty 1.0;
+// before it, Sampling{}'s top_k 20 / top_p 0.95, which no served model's file left to the default).
 // Throws std::invalid_argument naming a field of the wrong type or range.
 Sampling generation_sampling(const nlohmann::json& generation_config);
-// Spec 24e: generation_config.json's `eos_token_id` - an integer or a non-empty list of integers (HF allows both); anything
+// generation_config.json's `eos_token_id` - an integer or a non-empty list of integers (HF allows both); anything
 // else throws std::invalid_argument naming the key. (b70-serve's eos_ids, which used to hold this, calls it.)
 std::vector<uint32_t> generation_eos_ids(const nlohmann::json& generation_config);
-// Spec 23e: generation_config.json's `stop_strings` - absent: none; a string, or a list of strings (Hugging Face
+// generation_config.json's `stop_strings` - absent: none; a string, or a list of strings (Hugging Face
 // allows both; openvino.genai's reader fixed the string form, d54d3768). Anything else throws std::invalid_argument
 // naming the key. b70-serve merges them with every request's `stop` (Options::stop_strings).
 std::vector<std::string> generation_stop_strings(const nlohmann::json& generation_config);
@@ -70,7 +70,7 @@ std::string error_body(const std::string& message, const std::string& type);
 struct Usage {
   uint32_t prompt_tokens = 0;
   uint32_t completion_tokens = 0;
-  uint32_t cached_tokens = 0;  // chat: usage.prompt_tokens_details.cached_tokens (plan 7c)
+  uint32_t cached_tokens = 0;  // chat: usage.prompt_tokens_details.cached_tokens
 };
 
 std::string completion_body(const Request& r, const std::string& id, uint64_t created,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate complete 3c measurements before printing their anatomy tables."""
+"""Validate complete measurements before printing their anatomy tables."""
 import argparse
 import itertools
 import json

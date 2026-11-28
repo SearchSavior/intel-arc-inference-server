@@ -1,6 +1,6 @@
-// kol_pf_moe.cl - spec 20d: Kolibri-1's routed experts over a PREFILL chunk - everything of the MoE
-// block but the router GEMV (prefill/pf_gemv_bf16.cl), the route (20c's kol_moe.cl kol_route, decode's
-// binary on grid (1, C)) and the grouped GEMMs (spec 15d's prefill/pf_moe_gemm.cl, unchanged, at
+// kol_pf_moe.cl - Kolibri-1's routed experts over a PREFILL chunk - everything of the MoE
+// block but the router GEMV (prefill/pf_gemv_bf16.cl), the route (Kolibri's kol_moe.cl kol_route, decode's
+// binary on grid (1, C)) and the grouped GEMMs (prefill/pf_moe_gemm.cl, unchanged, at
 // Kolibri's shapes). One binary (kernels::kolibri::pf_moe_variant), five entry points:
 //
 //   kol_pf_sort(route, hdr, tiles, row_tok, pair_row, C, tmax)        grid (1), WG PF_WG (256)
@@ -9,16 +9,16 @@
 //   kol_pf_dequant_dn(w_dn, w_sh_dn, hdr, out, b0, b1)                grid (D / 16, I / 64, b1 - b0), WG 16
 //   kol_pf_moe_combine(route, hdr, pair_row, y, mo, C)               grid (D / 256, C), WG 256
 //
-// Why not 15d's pf_moe.cl at Kolibri's defines - the three things this file
+// Why not Ornith's pf_moe.cl at Kolibri's defines - the three things this file
 // changes, the design (the sorted layout, the header, the tmax bound, the determinism argument) being
 // theirs, restated below:
 //
 //   * 384 experts. A byte-id sort stages the chunk's ids as BYTES (PF_E <= 255) and gives each lane ONE
 //     expert (PF_WG >= PF_E, 256 lanes at most). Here the ids are staged as ushort
-//     and lane l owns experts l and l + 256 (PF_EPL 2; 20c's route has the same 512 slots on 256 lanes).
+//     and lane l owns experts l and l + 256 (PF_EPL 2; Kolibri's route has the same 512 slots on 256 lanes).
 //   * The shared expert is int4 (our export quantises it): block
 //     PF_E of a weight batch is dequantised from ITS OWN layout-1 block (w_sh) exactly as a routed one.
-//   * Kolibri's combine (20c's kol_moe_down epilogue): the six routed terms in ascending id, each product
+//   * Kolibri's combine (Kolibri's kol_moe_down epilogue): the six routed terms in ascending id, each product
 //     rounded to fp32 THEN added (no fma: FP_CONTRACT OFF - the reference's index_add_ of y.float() * w),
 //     + the shared row, ONE rounding to bf16, into `mo` - NOT the residual (post_ffn_norm comes first:
 //     the sandwich's prep_res_fold SP0 + kol_post_add follow).
@@ -38,13 +38,13 @@
 // its experts' pairs walking the chunk in ascending (token, slot) order, so every row's place is a
 // function of the route rows alone. Gather, dequant and copy are copies. The combine sums in the route
 // row's slot order - ASCENDING EXPERT ID - exactly as kol_moe_down does (tests/kernels/kolibri_pf_ref.h
-// repeats it and checks it against 20c's kolibri_ref::combine and torch's fixture row).
+// repeats it and checks it against Kolibri's kolibri_ref::combine and torch's fixture row).
 //
 // No sub-group function but the int4 dequant's block read; scales through vload_half.
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 
 #if !defined(PF_E) || !defined(PF_K) || !defined(PF_WG) || !defined(PF_EPL) || !defined(PF_D) || !defined(PF_INTER) || !defined(TM) || !defined(KC)
-#error "kol_pf_moe: PF_E, PF_K, PF_WG, PF_EPL, PF_D, PF_INTER, TM and KC must be defined (src/kernels/CMakeLists.txt, spec 20d)"
+#error "kol_pf_moe: PF_E, PF_K, PF_WG, PF_EPL, PF_D, PF_INTER, TM and KC must be defined (src/kernels/CMakeLists.txt)"
 #endif
 #if PF_K < 1 || PF_K > 8 || PF_E <= PF_K || PF_E > PF_WG * PF_EPL || PF_E > 65535
 #error "kol_pf_moe: 1 <= PF_K <= 8 (the route row), PF_K < PF_E <= the lanes' experts (PF_WG x PF_EPL), ids as ushort"
@@ -224,33 +224,22 @@ KOL_PF_DEQUANT(kol_pf_dequant_dn, PF_INTER, PF_D)
 
 // ---------------------------------------------------------------------------------------
 #if INK_PREFILL
-// INK_GLUE_BF16 (lossy): the expert GEMMs' rows arrive as bf16 (OUT_BF16_LANES: each sum rounded once), not fp32.
-#if INK_GLUE_BF16
-#define EXPERT_T ushort
-#define EXPERT_LOAD(x) bf16f(x)
-#else
-#define EXPERT_T float
-#define EXPERT_LOAD(x) (x)
-#endif
-// The softcapped SwiGLU of the gate||up GEMM's fp32 rows (pf_moe_q4gemm's OUT_F32 form, atom 2p gate, 2p + 1 its
-// up): h = rne(4 tanh(g / 4) sigmoid(g) 25 tanh(u / 25)), the GEMM epilogue's former text. As a pass of its own
-// it is ~5x cheaper: inside the GEMM the transcendentals ran at the GEMM's few 256-register threads.
+// The expert GEMMs' rows arrive as bf16 (pf_moe_q4gemm's OUT_BF16_LANES: each sum rounded once).
+// The softcapped SwiGLU of the gate||up GEMM's rows (atom 2p gate, 2p + 1 its up):
+// h = rne(4 tanh(g / 4) sigmoid(g) 25 tanh(u / 25)), the GEMM epilogue's former text. As a pass of its own it is
+// ~5x cheaper: inside the GEMM the transcendentals ran at the GEMM's few 256-register threads.
 // Four outputs a work-item (16-byte loads and an 8-byte store).
 // SWIGLU_WG: its work-group (96; a `--parallel tp` card's 576 columns take 48).
 #ifndef SWIGLU_WG
 #define SWIGLU_WG 96
 #endif
 __attribute__((reqd_work_group_size(SWIGLU_WG, 1, 1)))
-__kernel void ink_prefill_swiglu(__global const EXPERT_T* restrict gu, __global ushort* restrict h) {
+__kernel void ink_prefill_swiglu(__global const ushort* restrict gu, __global ushort* restrict h) {
   const uint i = 4 * get_global_id(0), r = get_global_id(1);
   const size_t at = (size_t)r * 2 * PF_INTER + i / 16 * 32 + i % 16;
-#if INK_GLUE_BF16
   const ushort4 gb = vload4(0, gu + at), ub = vload4(0, gu + at + 16);
   const float4 g4 = (float4)(bf16f(gb.s0), bf16f(gb.s1), bf16f(gb.s2), bf16f(gb.s3));
   const float4 u4 = (float4)(bf16f(ub.s0), bf16f(ub.s1), bf16f(ub.s2), bf16f(ub.s3));
-#else
-  const float4 g4 = vload4(0, gu + at), u4 = vload4(0, gu + at + 16);
-#endif
   ushort out[4];
 #pragma unroll
   for (uint c = 0; c < 4; ++c) {
@@ -264,10 +253,10 @@ __kernel void ink_prefill_swiglu(__global const EXPERT_T* restrict gu, __global 
 
 #pragma OPENCL FP_CONTRACT OFF
 inline float ink_expert_sum(__global const uint* route, __global const uint* pair_row,
-                            __global const EXPERT_T* y, uint r, uint i) {
+                            __global const ushort* y, uint r, uint i) {
   float value = 0.f;
   for (uint j = 0; j < PF_K; ++j)
-    value += EXPERT_LOAD(y[(size_t)pair_row[(size_t)r * PF_K + j] * PF_D + i]) * as_float(route[(size_t)r * RW + R_W + j]);
+    value += bf16f(y[(size_t)pair_row[(size_t)r * PF_K + j] * PF_D + i]) * as_float(route[(size_t)r * RW + R_W + j]);
   return value;
 }
 
@@ -277,7 +266,7 @@ inline float ink_expert_sum(__global const uint* route, __global const uint* pai
 __attribute__((reqd_work_group_size(WG_COMBINE, 1, 1)))
 __kernel void ink_prefill_moe_combine(__global const uint* restrict route,
                                      __global const uint* restrict pair_row,
-                                     __global const EXPERT_T* restrict y,
+                                     __global const ushort* restrict y,
                                      __global const float* restrict taps,
                                      __global const float* restrict history,
                                      __global float* restrict raw,

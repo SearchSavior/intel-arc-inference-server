@@ -29,9 +29,9 @@
 // with ZE_COMMAND_QUEUE_FLAG_IN_ORDER and `tests/prefill/context_test.cc`'s
 // 1024-launch chain is the empirical check on that guarantee.
 //
-// **Note for plan 6c (L2).** Launches 5, 7, 8 and the two contractions inside 9
-// are 64x128x128-shaped per head and are plain vector code here. 6c MAY route
-// 5, 7 and 8 through `gemm_bf16` - spec §3.4's "goes through the §3.2 interface
+// **Note.** Launches 5, 7, 8 and the two contractions inside 9
+// are 64x128x128-shaped per head and are plain vector code here. a later step MAY route
+// 5, 7 and 8 through `gemm_bf16` - "goes through the interface
 // where the shape suits DPAS, plain vector code where it does not". **Launch 6,
 // the triangular solve, stays vector code**: it is inherently sequential in `i`
 // and has no DPAS shape. Any such reroute changes the reduction order and
@@ -39,13 +39,13 @@
 // re-measure, not a refactor.
 namespace runtime::prefill {
 namespace {
-// Spec 15b: the conv channels and head counts are the descriptor's
+// the conv channels and head counts are the descriptor's
 // (PrefillScratch::desc()): conv rows 10240 on Qwen3.8 (40 work-groups of 256),
 // 16 k-heads, 48 v-heads.
 constexpr uint32_t kConvWg = 256;                      // pf_gdn_conv's channels per work-group
 constexpr uint32_t kStateColChunks = 4;                // gdn_step.cl's grid.y
 
-// Ruling A27: `pf_gdn_conv`'s position range is blocked, and this is the only
+// `pf_gdn_conv`'s position range is blocked, and this is the only
 // place the block count is decided. The kernel derives its own block WIDTH from
 // `get_num_groups(1)` rather than sharing this literal, so the two cannot
 // disagree about coverage; what this number buys is the grid. 128 positions per
@@ -59,7 +59,7 @@ void require(bool ok, const std::string& what) {
   if (!ok) throw std::runtime_error("runtime::prefill::gdn_chunk: " + what);
 }
 
-// Phase 2 Task 1 (probes only): B70_PF_GDN_DUMP=<dir> writes the intra-chunk stages' REAL inputs - the
+// probes only: B70_PF_GDN_DUMP=<dir> writes the intra-chunk stages' REAL inputs - the
 // l2normed xb [C][conv rows] bf16, g_cum and beta [C][v-heads] fp32 - of the process's gdn_chunk calls
 // 0, 9 and 21 (Ornith's layers 0, 12 and 28 in the first chunk) as <dir>/gdn<call>_{xb,g,beta}.bin and
 // a one-line <dir>/gdn<call>.txt (C, k-heads, v-heads, conv rows). It waits on the host: never in a timed run.
@@ -97,7 +97,7 @@ static const char* gdn_scan_entry() {
   static const char* const entry = [] {
     // **The default is the SPLIT-BF16 scan since 2026-09-23**, promoted on the
     // evidence recorded in docs/12-kernels.md ("How the prefill kernels got here") and in
-    // the parity program's §12: `prefill_gate_l0_test` 93/93 with prose
+    // the parity program: `prefill_gate_l0_test` 93/93 with prose
     // 0.999912369, code 0.999712545 and cjk 0.999901750 all over the > 0.999
     // bar, determinism / consistency / replay green, the vector entry unchanged
     // at 0.999903435 / 0.999189068 / 0.999903208, and every one of those runs
@@ -130,7 +130,7 @@ static const char* gdn_scan_entry() {
     // max rel 2.9650e-02". Those two numbers are `attn_chunk_test`'s standing
     // band MISS against the L1-engine pre-registration, not `gdn_chunk_test`'s
     // and not the scan's: the identical pair is printed by
-    // `$HOME/spec21-QFN-v1-suite.log` (2026-09-18) and `$HOME/suite-igc2415.log`
+    // an earlier suite log (2026-09-18) and `$HOME/suite-igc2415.log`
     // (2026-09-19), both under the vector default, and attention runs no GDN
     // kernel. `gdn_chunk_test` prints no rel L2 at all.
     //
@@ -142,14 +142,14 @@ static const char* gdn_scan_entry() {
   return entry;
 }
 
-// Open-work 3n: the A2 entry the scan's input is made by. `pf_gdn_scan_dpas_split` reads A2 as
+// The A2 entry the scan's input is made by. `pf_gdn_scan_dpas_split` reads A2 as
 // the packed hi / lo bf16 words `pf_gdn_A2_hilo` writes (runtime/prefill/gdn_a2_pack.h), not as
 // `pf_gdn_A2`'s fp32 tile, so the two names move together; qwen4exp's walk binds both through gdn.h.
 static const char* gdn_a2_entry() { return "pf_gdn_A2_hilo"; }
 
 // The entry the last scan launch was built with; see gdn.h for why it exists.
 // Written by `gdn_chunk` below, read by the gate/determinism/consistency/replay
-// tests so a selector run carries its own dispatch evidence. Atomic (plan 13b): two engines
+// tests so a selector run carries its own dispatch evidence. Atomic: two engines
 // (b70-serve --parallel replica, one per card) prefill at once on their own threads; every
 // writer stores the same entry, so the value read is unchanged.
 static std::atomic<const char*> g_scan_launched{nullptr};
@@ -161,7 +161,7 @@ static std::atomic<const char*> g_scan_launched{nullptr};
 static bool dense_bundle(const model::ModelDesc& d) {
   return !d.is_moe() && d.gdn_k_heads == kernels::kRefGdnKHeads && d.gdn_v_heads == kernels::kRefGdnVHeads;
 }
-// Phase 2: a MoE model's launches 2-3 are one (Task 2) and, on l0, 5-8 one (Task 3). PERF-19: Qwen3.8's one-card
+// Phase 2: a MoE model's launches 2-3 are one and, on l0, 5-8 one. Qwen3.8's one-card
 // walk (not a pipeline stage's) binds the same one-launch 5-8 (pf_gdn_intra at 16 / 48 heads) on both backends.
 static bool intra_one_launch(const model::ModelDesc& d, PrefillBackend b, bool one_card) {
   return d.is_moe() ? b == PrefillBackend::L0 : dense_bundle(d) && one_card;
@@ -222,7 +222,7 @@ void gdn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, ui
             {PtrArg(conv_ring), PtrArg(p_seed), arg_val(pos)});
   profile_wait(cx, Phase::kGdnSeed);
   if (d.is_moe() || dense) {
-    //  2-3 (phase 2 Task 2) - the conv1d + SiLU and the q / k l2norm in one launch (pf_gdn_front.cl),
+    //  2-3 - the conv1d + SiLU and the q / k l2norm in one launch (pf_gdn_front.cl),
     //      bitwise the pair below; FB = 32 positions a work-group.
     const std::string front =
         kernels::pf_gdn_front_variant(k_heads, heads) + (partials_bf16 ? "_PB" : dense ? "_PL" : "");
@@ -253,10 +253,10 @@ void gdn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, ui
   profile_wait(cx, Phase::kGdnGate);
   dump_gdn_inputs(cx, s, C);
   if (intra_one_launch(d, backend, one_card)) {
-    //  5-8 (phase 2 Task 3) - A, T, w / u and A2 in one launch: pf_gdn_intra.cl, one work-group per
+    //  5-8 - A, T, w / u and A2 in one launch: pf_gdn_intra.cl, one work-group per
     //      (v-head, sub-chunk), the scan's inputs in its layouts. Judged, not bitwise: DPAS dots, a blocked
     //      solve, T as hi / lo limbs (Q1-Q4 bf16 as before). A MoE model: l0 only (on l0-int8 it flips a
-    //      determined row of prefill_gate_ornith_l0-int8, 2026-11-12 record). Qwen3.8 (PERF-19): the one-card walk
+    //      determined row of prefill_gate_ornith_l0-int8, 2026-11-12 record). Qwen3.8: the one-card walk
     //      on both backends at 16 / 48 heads (INTRA_WU2).
     cx.launch(kc(kernels::pf_gdn_intra_variant(k_heads, heads), "pf_gdn_intra"), heads, nch, 1,
               {PtrArg(p_xb), PtrArg(p_g), PtrArg(p_beta), PtrArg(p_w), PtrArg(p_u), PtrArg(p_A2),
@@ -285,7 +285,7 @@ void gdn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, ui
     //      Grid.z is A28's quadrant split: a work-group owns a 32 x 32 block of
     //      the 64 x 64 tile, which is what lets both operands be staged fp32 in
     //      32,768 B = four resident work-groups per Xe-core. Written as the
-    //      scan's packed hi / lo bf16 words (open-work 3n), not as fp32.
+    //      scan's packed hi / lo bf16 words, not as fp32.
     cx.launch(kc(wy, gdn_a2_entry()), heads, nch, 4,
               {PtrArg(p_xb), PtrArg(p_g), PtrArg(p_A2), arg_val(C)});
     profile_wait(cx, Phase::kGdnA2);
@@ -296,7 +296,7 @@ void gdn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, ui
              PtrArg(gdn_state), PtrArg(p_o), arg_val(C)});
   g_scan_launched.store(scan_entry);     // the dispatch proof, after the append
   profile_wait(cx, Phase::kGdnScan);
-  // 10 - the gated head. Ruling R3: it belongs to the mixer, not to the caller. A MoE model's (Ornith) and Qwen3.8's
+  // 10 - the gated head. It belongs to the mixer, not to the caller. A MoE model's (Ornith) and Qwen3.8's
   //      one-card walk run one sub-group a (position, head), 8 heads a work-group, on the bf16 o the scan wrote
   //      (pf_gated_head.cl).
   if (d.is_moe() || dense)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qwen3.8's f32 judges of the forced contexts (spec 28 N4 / N6, tests/server/spec_judge.h), on the CPU.
+"""Qwen3.8's f32 judges of the forced contexts (tests/server/spec_judge.h), on the CPU.
 
     qwen_forced.py run <snapshot> --ctx DIR [--ctx DIR ...] --out DIR --out-i8head DIR
                    [--memory-gib 64] [--chunk-rows 256] [--i8head-re REGEX] [--pfi8-re REGEX] [--kv8] [--match REGEX] [--done FILE] [--work DIR] [--dry-run]
@@ -14,13 +14,12 @@ activation, GEMM, attention, GDN recurrence and norm in f32; the head is the che
 for the keys --i8head-re matches (the tests that load LmHeadForm::Int8) - the engine's per-row int8 head
 (int8_sim.int8_head_weight, as ornith_ref.py --lm-head int8), written to --out-i8head.
 
---pfi8-re (the l0-int8 tests' judges, ruling 2026-10-23 - ornith_ref.py --sim-int8-prefill's rule on
+--pfi8-re (the l0-int8 tests' judges - ornith_ref.py --sim-int8-prefill's rule on
 Qwen3.8): for the keys it matches (PFI8_RE: every mtp_gpu_ key - mtp_gpu_test and its twins run `l0-int8`) the
 positions of the TEST'S OWN prompt (tests/golden/prompts or tests/golden/toolcall <name>.ids, checked to be the key's
-prefix - the dumped context's prompt also holds the ids decoded before the divergence) take spec 5's int8 prefill
+prefix - the dumped context's prompt also holds the ids decoded before the divergence) take int8 prefill
 linears: every int4 linear the h8 walk runs on Qwen3.8 (runtime/prefill/step.cc pf_linear / linear_i8_silu: GDN
-in_proj_qkv || in_proj_z and out_proj, FA q || k || v and o_proj, the MLP's gate || up and down - every prompt linear
-since PERF-113) computes those rows as int8_sim.fq_x(x) . fq_w(w) (the rotation, per-token / per-column int8 codes,
+in_proj_qkv || in_proj_z and out_proj, FA q || k || v and o_proj, the MLP's gate || up and down - every prompt linear) computes those rows as int8_sim.fq_x(x) . fq_w(w) (the rotation, per-token / per-column int8 codes,
 de-quantised; each weight's fq_w once per layer). What the walk keeps bf16 stays exact (in_proj_a / in_proj_b:
 pf_ab_proj; the head). The positions after
 the test's prompt are the engine's M = 1 decode rows and stay plain f32. A trie node is a (token, prompt pass) pair, so
@@ -72,10 +71,10 @@ import time  # noqa: E402
 # The tests that load the engine's int8 head (loader::LmHeadForm::Int8): every DFlash test, and mtp_gpu_test with
 # --lm-head int8 (its tags carry the head form: mtp_gpu_<form>_, mtp_gpu_rf1_<form>_), and b70-serve's speculative
 # arms (the served rows' judge: serve_int8_<set>_<name>; the server loads the int8 head, prefills with l0).
-# mtp_verify_test's qwen3.8_int8 is the KV cache, not the head. Spec 17c's tp_prefill_test (tp_prefill_, both KV forms) and
-# spec 17d's tp_mtp_test (tp_mtp_)
+# mtp_verify_test's qwen3.8_int8 is the KV cache, not the head. tp_prefill_test (tp_prefill_, both KV forms) and
+# tp_mtp_test (tp_mtp_)
 # runs b70-decode's int8 head; the TP twin count (tp_twin_) b70-decode's and b70-serve's.
-# Open-work 27's mtp_lookup_gpu_test (mtp_lookup_gpu_int8_) loads the int8 head and prefills as the DFlash tests do.
+# mtp_lookup_gpu_test (mtp_lookup_gpu_int8_) loads the int8 head and prefills as the DFlash tests do.
 I8HEAD_RE = r"^(dflash_|mtp_gpu_(rf1_)?int8_|mtp_lookup_gpu_int8_|mtp_verify_qwen3\.8_wide_int8_|serve_int8_|pool_|tp_prefill_|tp_mtp_|tp_twin_|tp_dflash_)"
 # The tests that prefill with l0-int8 (tests/CMakeLists.txt: mtp_gpu_test <snapshot> l0-int8 ..., every form).
 PFI8_RE = r"^mtp_gpu_"

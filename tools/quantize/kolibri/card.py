@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 """Stage `card` of tools/quantize_kolibri1.sh: the model card for
-urakozz/Kolibri-1-W4A16-g64-AutoRound-GPTQ (spec 20 §3.1 "output").
+urakozz/Kolibri-1-W4A16-g64-AutoRound-GPTQ.
 
     card.py --work <OUT> [--arm auto|<arm name>] [--repo urakozz/Kolibri-1-W4A16-g64-AutoRound-GPTQ]
 
@@ -79,7 +79,7 @@ def render(arm: str, work: str, repo: str) -> str:
             mark = " **(this checkpoint)**" if name == arm and s in ("DE", "EN") else ""
             L.append(f"| {name}{mark} | {s} | {m['tokens']} | "
                      f"{m['kl']:.4f} | {pct(m['top1'])} | {m['ppl_bf16']:.3f} | {m['ppl_quant']:.3f} |")
-    L += ["", f"Bars (spec 20 §3.1): KL DE < {C.BAR_DE_TARGET} (Aleph Alpha's FP8) target, < {C.BAR_DE_MIN} "
+    L += ["", f"Bars: KL DE < {C.BAR_DE_TARGET} (Aleph Alpha's FP8) target, < {C.BAR_DE_MIN} "
               f"(the community asymmetric g128 GPTQ) minimum, KL EN <= {C.BAR_EN}. This checkpoint: "
               f"DE {r['lang'].get('de', {}).get('kl', float('nan')):.4f}, EN {r['lang'].get('en', {}).get('kl', float('nan')):.4f} - "
               f"target {'met' if r['bars']['de_target'] else 'not met'}, minimum {'met' if r['bars']['de_minimum'] else 'NOT met'}.",

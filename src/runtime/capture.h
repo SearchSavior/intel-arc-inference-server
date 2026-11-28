@@ -41,7 +41,7 @@ namespace runtime {
 struct ProfileEvents {
   l0::EventPool pool;              // capacity kProfileCapacity
   std::vector<l0::Event> events;   // one per launch, walk order
-  // 774 today (spec §9.1's 645, plus the 129 launches spec 1.5's lever L1 added
+  // 774 today (645, plus the 129 launches added
   // by splitting every `prep_res_norm` site in two); the headroom is for plan
   // 4's remaining levers, which move the launch count in both directions.
   // `build` throws rather than overrun it.
@@ -56,7 +56,7 @@ struct ProfileEvents {
 // host mutates nothing in it, ever.
 struct CapturedStep {
   l0::CmdList list;                                            // closed, in-order
-  size_t kernel_count = 0;                                     // 774 at M = 1 (spec §9.1 + L1)
+  size_t kernel_count = 0;                                     // 774 at M = 1
   std::map<std::string, std::unique_ptr<l0::Module>> modules;  // by variant name
   std::vector<std::unique_ptr<l0::Kernel>> kernels;            // append order
   // One per launch, walk order: "L<layer> <kernel> <variant>", and
@@ -85,7 +85,7 @@ struct CapturedStep {
 //
 // **That is a per-launch property and NOT a claim that the tap tensors are
 // stable across a numerics change**, which is what an earlier draft of this
-// comment asserted about spec 1.5's lever L1. L1 reordered the norm's global
+// comment asserted about the split norm. The split reordered the norm's global
 // Σx², which moves `x` in the last bf16 ulp and therefore moves every
 // subsequent layer's input; the taps this parameter produces were **measured**
 // to move in both directions across it (`code`'s worst cosine 0.829 → 0.914,
@@ -111,25 +111,25 @@ struct CapturedStep {
 // same order with the same arguments as a plain one and replays to the same
 // tokens (tests/runtime/profile_capture_test.cc asserts exactly that). It is
 // not free, though - each signal carries a host-scope flush at kernel
-// completion - so a profiled list is never a bench list (spec §3.3): it prices
+// completion - so a profiled list is never a bench list: it prices
 // shares and per-kernel deltas, not the absolute step.
 //
 // M: the rows in flight (consecutive positions), default 1 - what ships. M > 1
 // binds the `_M<M>` variants (B70_MTP builds M = 2..4 at max_len 16384).
-// Spec 10 (plan 10b): every capture binds decode attention v2 (attn_v2.cl; v1 was removed in
+// every capture binds decode attention v2 (attn_v2.cl; v1 was removed in
 // the zero-config cleanup).
 
-// Spec 28b: at M >= 2 every tuned int4 / int8 linear binds gemm_sm (runtime::gemv_kind, runtime/gemv_kind.h);
+// at M >= 2 every tuned int4 / int8 linear binds gemm_sm (runtime::gemv_kind, runtime/gemv_kind.h);
 // `opt` (tests and probes only) forces gemv or gemm_sm at every M - build, build_verify and build_verify_taps
 // take it, every other builder follows the rule.
-// Spec 28c: at M >= 2 a v2 list's attention binds attn_verify_dpas where runtime/verify_attn.h's measured table
+// at M >= 2 a v2 list's attention binds attn_verify_dpas where runtime/verify_attn.h's measured table
 // says so; `opt` (tests and probes only) forces v2 or DPAS at every M >= 2 - build, build_verify and
 // build_verify_taps take it, every other builder follows the rule.
 //
-// Spec 13c: `slot` - the sequence slot whose persistent state the list reads and writes, for an engine with several
+// `slot` - the sequence slot whose persistent state the list reads and writes, for an engine with several
 // (runtime::Engine's slots). Every pointer null and kv_base 0 (the default) binds exactly what the list always bound:
 // the same commands with the same arguments. build, build_verify and build_draft take it.
-// Plan 19v3b Task 0: `pages` set, the slot's KV is paged (runtime/buffer_sizes.h, SlotDims): every binary that reads or
+// `pages` set, the slot's KV is paged (runtime/buffer_sizes.h, SlotDims): every binary that reads or
 // writes the full-attention KV (main and head) is its paged twin (kernels::kv_paged) over the layer's whole cache, with
 // `pages` - the slot's first page table entry - as its last argument; kv_base then moves no pointer.
 struct SlotBind {
@@ -140,16 +140,16 @@ struct SlotBind {
   uint32_t kv_base = 0;        // its first position in the KV allocations, the main cache's and the head's
   void* hctl = nullptr;        // its head Control (null: MtpBuffers::hctl)
   void* hh = nullptr;          // its hh rows, bf16 [kM + 1][hidden] (null: MtpBuffers::hh)
-  const void* pages = nullptr; // plan 19v3b Task 0: its KV page table (null: the KV contiguous from kv_base)
+  const void* pages = nullptr; // its KV page table (null: the KV contiguous from kv_base)
   // verify-cost-m8: the engine's pending GDN rows (two parities of kernels::kGdnPendParityBytes). Set, a verify list
   // binds gdn_step's DEFERRED build over them instead of the slot build (no per-row state; the next launch replays the
   // committed rows). Null: the slot build, as always.
   void* gdn_pend = nullptr;
-  // Spec 32: with gdn_pend, a 32- or 64-row verify list's chain scratch - the state between its 16-row links (one
+  // with gdn_pend, a 32- or 64-row verify list's chain scratch - the state between its 16-row links (one
   // whole-model GDN state) and the conv rows 16.. ([48 layers][kernels::kGdnConvXRows][10240] bf16; gdn_step.cl ROW0).
   void* gdn_x = nullptr;
   void* conv_x = nullptr;
-  // PERF-123: the engine's head choice word (head_gate.h). Set, a one-card verify list (a tap drafter's too) at M 2..8
+  // the engine's head choice word (head_gate.h). Set, a one-card verify list (a tap drafter's too) at M 2..8
   // over Qwen3.8's / Ornith's int8 head with loader::LoadedModel::cand_head carries both heads, gated: the full head,
   // or the 2-bit candidate pass + the exact rescore of 64 candidates a row. Null: the full head alone.
   const void* head_gate = nullptr;
@@ -160,12 +160,12 @@ CapturedStep build(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers
 
 // The decode list's launch count (`CapturedStep::kernel_count` of `build`), which the
 // walk asserts on itself: embed_gather, 12 per dense layer (the input norm pair, the
-// mixer's 5, the post norm pair, gate||up + SiLU + down) or 13 per MoE layer (spec 15c:
+// mixer's 5, the post norm pair, gate||up + SiLU + down) or 13 per MoE layer (
 // the router GEMV, moe_route, moe_gate_up, moe_down in place of the dense MLP's 3), and
 // 5 at the boundary (the final norm pair, lm_head, the two argmax stages). Qwen3.8 774,
 // Ornith 526.
 size_t decode_launches(const model::ModelDesc& d);
-// Spec 15e: the MTP lists' launch counts, which their walks assert on themselves too.
+// the MTP lists' launch counts, which their walks assert on themselves too.
 // verify_launches: decode_launches + the head's 8-launch KV fill, at every M (Qwen3.8
 // 782, Ornith 534). draft_launches: 21 with a dense head, 22 with a MoE head
 // (its FFN is the 4-launch MoE block in place of gate||up, SiLU, down) - a draft
@@ -173,7 +173,7 @@ size_t decode_launches(const model::ModelDesc& d);
 size_t verify_launches(const model::ModelDesc& d);
 size_t draft_launches(const model::ModelDesc& d);
 
-// Spec 8 (plan 8b), MTP on only (`m.mtp` loaded, `mtp` allocated).
+// MTP on only (`m.mtp` loaded, `mtp` allocated).
 //
 // build_verify: the decode list at M rows (positions pos .. pos + M - 1, ids
 // cur_token[0..M)) with gdn_step's SPEC_SLOTS build - row m's GDN state into slot
@@ -182,9 +182,9 @@ size_t draft_launches(const model::ModelDesc& d);
 // hctl.pos = pos - 1, hctl.n_active = M, hctl.cur_token = cur_token): row r is the pair
 // (hh[r], cur_token[r]), i.e. (h_{pos-1+r}, x[pos+r]). argmax ids land in out_token[0..M),
 // logits in `logits` [M][kVocab]; argmax_stage2 advances pos by M (the caller rewinds it
-// at commit). 774 + 8 launches at every M (verify_launches; Ornith 526 + 8, spec 15e:
+// at commit). 774 + 8 launches at every M (verify_launches; Ornith 526 + 8:
 // its MoE blocks at M rows run moe.cl per row, routing every row independently).
-// M is 1..mtp.slots: kSlots = 4 on every engine; spec 19a's probe (probe_mtp_steps, max M
+// M is 1..mtp.slots: kSlots = 4 on every engine; probe (probe_mtp_steps, max M
 // 8) builds M = 5..8 over an 8-slot MtpBuffers, binding `gdn_step_slots_M<M>_N8` and the
 // B70_VERIFY_M8 binaries (src/kernels/CMakeLists.txt; Qwen3.8 at the int8 head only).
 //
@@ -192,17 +192,17 @@ size_t draft_launches(const model::ModelDesc& d);
 // its post-mtp.norm hidden back into dh, logits into MtpBuffers::logits row `i`, the
 // argmax into hctl.out_token[0] AND hctl.cur_token[0], hctl.pos += 1 - so replaying the
 // lists for i = 0, 1, ... chains the drafts.
-// `prof` (spec 28a, probe_verify_m --verify8): per-launch events exactly as build's - an
+// `prof` (probe_verify_m --verify8): per-launch events exactly as build's - an
 // observer only; null (every engine call) appends the identical list it always did.
 CapturedStep build_verify(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b,
                           const MtpBuffers& mtp, uint32_t M, ProfileEvents* prof = nullptr,
                           const CaptureOptions& opt = {}, const SlotBind& slot = {});
-// Open-work 13: `prob` appends the draft's probability (draft_prob.cl: the logits row's softmax max and normaliser
+// `prob` appends the draft's probability (draft_prob.cl: the logits row's softmax max and normaliser
 // into hctl.draft_stat) - draft_launches(head) + 2 launches; the list without it is unchanged.
 CapturedStep build_draft(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b,
                          const MtpBuffers& mtp, uint32_t i, const SlotBind& slot = {}, bool prob = false);
 
-// --- spec 19c: a tap drafter's verify list (DFlash) ------------------------------------
+// --- a tap drafter's verify list (DFlash) ------------------------------------
 //
 // build_verify_taps: the decode list at M rows (positions pos .. pos + M - 1, ids cur_token[0..M)), with
 // gdn_step's SPEC_SLOTS build over the drafter's `slots` GDN state slots - row m's state into slot
@@ -214,7 +214,7 @@ CapturedStep build_draft(l0::Context& ctx, const loader::LoadedModel& m, DecodeB
 // without the MTP head's KV fill: decode_launches(d) launches at every M. runtime/tap_drafter.h says what
 // the Engine does with the taps.
 //
-// Plan 19v3b (a drafter beside sequence slots): `slot` binds the slot's Control, states, conv ring and KV pages as for
+// a drafter beside sequence slots: `slot` binds the slot's Control, states, conv ring and KV pages as for
 // build_verify; with its gdn_spec set, the speculative states are the slot's (TapVerify::gdn_spec is then unused) and
 // `slots` may be 4 - a further slot's short verify (gdn_step_slots_M<M>_N4, M <= 4, the MTP lists' binaries).
 struct TapVerify {
@@ -229,17 +229,17 @@ CapturedStep build_verify_taps(l0::Context& ctx, const loader::LoadedModel& m, D
                                const SlotBind& slot = {});
 // verify-cost-m8: one launch a GDN layer of gdn_step_defer_M1 over `slot.gdn_pend` - run with Control::n_active 0 it
 // replays the committed rows into the slot's gdn_state and nothing else (the engine's flush before anything reads the
-// state). Plan 31 Task 13: `slot` - the sequence slot's Control, state and ring (each null: the buffers' own).
+// state). `slot` - the sequence slot's Control, state and ring (each null: the buffers' own).
 CapturedStep build_gdn_flush(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b, const SlotBind& slot);
 
-// (spec 28c: the stage verify builders below take CaptureOptions too - PipelineEngine's deep lists force DPAS.)
-// --- spec 16b: pipeline parallel decode ----------------------------------------------
+// (the stage verify builders below take CaptureOptions too - PipelineEngine's deep lists force DPAS.)
+// --- pipeline parallel decode ----------------------------------------------
 //
 // One stage's decode list: the walk above restricted to layers [st.first, st.last), on the
 // device `ctx` / `b` / `m` belong to (`m` holds only those layers' weights - see
 // runtime/pipeline_place.h - and `b` only their state, PersistentBuffers' stage
 // constructor). Same kernels, same arguments, same order as the single-card list, so the
-// two stages together compute exactly what it computes (spec 16 §4 P1):
+// two stages together compute exactly what it computes:
 //
 //   stage 0  embed_gather, layers [0, s), then layer s's prep_res_fold - the cut: the fold
 //            reads no weight, so this device runs it and hands off the FOLDED residual and
@@ -249,7 +249,7 @@ CapturedStep build_gdn_flush(l0::Context& ctx, const loader::LoadedModel& m, Dec
 //            head (final norm, lm_head, the two argmax stages: the token lands in THIS
 //            device's control block).
 //
-// The hand-off (spec 16 §2 decision 3): out, two device-to-device copies into the landing
+// The hand-off: out, two device-to-device copies into the landing
 // buffer (peer writes by the copy path), then a barrier signalling `link.event`; in, a wait on
 // `link.event`, then two local copies from the landing buffer into `resid` / `norm_sumsq`.
 // The per-kind state indices are the stage's own (GDN slice g of `b.gdn_state` is the
@@ -265,7 +265,7 @@ struct StageLink {
 CapturedStep build_stage(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b,
                          const PpStage& st, const StageLink& link);
 
-// --- spec 16d: MTP across the split ----------------------------------------------------
+// --- MTP across the split ----------------------------------------------------
 //
 // build_stage_verify: build_verify restricted to one stage, exactly as build_stage restricts
 // build - the M rows' ids from THIS device's Control (cur_token[0..M), which the host writes
@@ -275,7 +275,7 @@ CapturedStep build_stage(l0::Context& ctx, const loader::LoadedModel& m, DecodeB
 // model's, the stage binds its own slice g), and the hand-off of M rows (the landing buffer
 // holds kM). The last stage then runs build_verify's tail on `mtp` (its device's MtpBuffers):
 // the rows' post-final-norm hidden into hh rows 1..M and the head's KV fill (its embed_gather
-// reads the device's replica of the embedding, spec 16d placement). `mtp` is null for the
+// reads the device's replica of the embedding). `mtp` is null for the
 // other stage. Launches: pp_stage_verify_launches; the two stages add up to verify_launches.
 //
 // build_stage_draft: build_draft on the last stage's device - the head at M = 1 over its own
@@ -287,7 +287,7 @@ CapturedStep build_stage_verify(l0::Context& ctx, const loader::LoadedModel& m, 
 CapturedStep build_stage_draft(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b,
                                const PpStage& st, const MtpBuffers& mtp, uint32_t i);
 
-// --- spec 19d: a tap drafter across the split (--spec dflash --parallel pp) -------------------------
+// --- a tap drafter across the split (--spec dflash --parallel pp) -------------------------
 //
 // build_stage_verify_taps: build_verify_taps restricted to one stage, exactly as build_stage_verify restricts
 // build_verify - the stage's layers at M rows, gdn_step_slots_M<M>_N8 over `tv.gdn_spec` (the stage's slots,
@@ -300,11 +300,11 @@ CapturedStep build_stage_verify_taps(l0::Context& ctx, const loader::LoadedModel
                                      const PpStage& st, const StageLink& link, const TapVerify& tv, uint32_t M,
                                      const CaptureOptions& opt = {});
 
-// --- spec 13c: rows of different sequences (spec 13a's probe build, promoted) -----------------------------------------
+// --- rows of different sequences (probe build, promoted) -----------------------------------------
 //
 // build_rows: the decode list at M rows whose per-sequence sites read the row table (runtime/batch_rows.h) - gdn_step,
 // attn_prep and decode attention v2 bound to their `_ROWS` builds (kernels/batch_kernels.h), every row-agnostic kernel
-// at M rows exactly as build() binds it (spec 28b's gemm_sm at M >= 2). Row m is (position, KV base, GDN src / dst,
+// at M rows exactly as build() binds it (gemm_sm at M >= 2). Row m is (position, KV base, GDN src / dst,
 // slot) from `rows`; the KV caches are ONE allocation each (DecodeBuffers::kv_k / kv_v at the slots' summed length), in
 // which a slot is a position range; GDN state index 0 is DecodeBuffers::gdn_state and i >= 1 is `state_pool`'s
 // whole-model state i - 1; slot 0's conv ring is DecodeBuffers::conv_ring and slot s >= 1's is `ring_pool`'s ring s - 1.
@@ -330,24 +330,24 @@ struct BatchRowsBind {
   const void* table = nullptr;          // bf16 rows of hidden the gather reads (embed_gather's `embed`)
   void* saved = nullptr;                // bf16 [M][hidden], rows of `table`: the rows' hidden
   void* hin = nullptr;                  // bf16 [M][hidden]: the head's input rows
-  // Plan 19v3b Task 0: the KV page table, every slot's (SlotBind's paged binding over the row builds' twins; a row's
+  // the KV page table, every slot's (SlotBind's paged binding over the row builds' twins; a row's
   // KV base is then its slot's first position in the table's positions). Null: the KV contiguous, kv_base apart.
   const void* pages = nullptr;
-  // Plan 19v3b: beside a drafter, every row's taps (TapVerify's sites and layout) into this buffer - bf16
+  // beside a drafter, every row's taps (TapVerify's sites and layout) into this buffer - bf16
   // [kM][tap_layers.size()][hidden], row r at row r (the rows projection reads them). Null: no taps.
   l0::Mem* taps = nullptr;
   std::vector<uint32_t> tap_layers;
-  // Plan 40a Task 2: the sequences' pending delta-net rows (Engine's own_.gdn_pend, sequence s at s x
+  // the sequences' pending delta-net rows (Engine's own_.gdn_pend, sequence s at s x
   // EngineSizes::gdn_pend / sequences) - gdn_step's DEFERRED row build: no per-row state, each run replays its
   // sequence's committed rows (row word BROW_PEND). Null: the row build, every row's state into its dst.
   void* pend = nullptr;
-  // Plan 40a Task 3: the sequences a step's rows come from (its runs at most) - the 16- and 32-row lists' grids launch
+  // the sequences a step's rows come from (its runs at most) - the 16- and 32-row lists' grids launch
   // a run of the attention and a chunk of the delta-net step a sequence.
   uint32_t seqs = 0;
-  // PERF-120 (plan 40a Task 7): the 16- and 32-row lists' key blocks a run (attn_verify_dpas' TGT and its reduce's,
+  // the 16- and 32-row lists' key blocks a run (attn_verify_dpas' TGT and its reduce's,
   // at most DecodeScratch::kAttnV2Blocks) - 0: kAttnV2Blocks; runtime::Engine binds kRowsAttnBlocks.
   uint32_t attn_blocks = 0;
-  // PERF-120: the 16- and 32-row lists' MoE block reads each routed expert once for the rows routed to it (moe.cl
+  // the 16- and 32-row lists' MoE block reads each routed expert once for the rows routed to it (moe.cl
   // MOE_UNION: every row bitwise the per-row block's); false: the per-row block. runtime::Engine binds it on a MoE model.
   bool moe_union = false;
 };
@@ -358,30 +358,30 @@ CapturedStep build_rows(l0::Context& ctx, const loader::LoadedModel& m, DecodeBu
 size_t rows_launches(const model::ModelDesc& d, bool head);
 
 // build_draft_rows: the MTP head's draft list (build_draft's walk) at M rows of DIFFERENT sequences - one draft index
-// of M slots in one replay, the head's weights and lm_head read once for all of them (spec 13 §9.1 P7's second form).
+// of M slots in one replay, the head's weights and lm_head read once for all of them (second form).
 // Row m is (hctl.cur_token[m], dh row m) at the head row table's row m (its draft position, its slot's KV base): the
 // head's attn_prep and decode attention are their `_ROWS` builds over the head's KV layer; every other launch is
 // build_draft's at M rows. The rows' post-mtp.norm hidden go back into dh rows 0..M-1, their logits into `logits`
 // [M][kVocab] fp32 and their argmax into hctl.out_token[0..M) (argmax_stage2's in-list advance lands in hctl, which
-// the host rewrites before every replay). draft_launches(d) launches. Qwen3.8's dense head and (plan 31 Task 12)
+// the host rewrites before every replay). draft_launches(d) launches. Qwen3.8's dense head and
 // Ornith's MoE head (its MoE block at M rows, each row routed on its own).
 struct DraftRowsBind {
   void* hctl = nullptr;        // the head Control, shared: n_active = M, cur_token[0..M) the rows' input ids
   void* head_rows = nullptr;   // runtime::BatchRowTable, shared: each row's draft position, KV base, slot
   void* dh = nullptr;          // bf16 [M][hidden]: in, each row's chain hidden; out, the next
   void* logits = nullptr;      // fp32 [M][kVocab]
-  const void* pages = nullptr; // plan 19v3b Task 0: the KV page table (BatchRowsBind's)
+  const void* pages = nullptr; // the KV page table (BatchRowsBind's)
 };
 CapturedStep build_draft_rows(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b, const MtpBuffers& mtp,
                               const DraftRowsBind& dr, uint32_t M);
 
-// --- spec 17b: tensor parallel decode (`--parallel tp`) ---------------------------------------------------------
+// --- tensor parallel decode (`--parallel tp`) ---------------------------------------------------------
 //
 // build_tp: ONE card's decode list under TP - build()'s walk at the card's shapes (`m` loaded by loader::load_tp, `b`
 // sized by model::tp_card_desc), with three differences (src/kernels/tp.cl has the kernels, runtime/tp_protocol.h the
 // protocol):
 //   - after each row-parallel linear (out_proj, o_proj, down) a tp_send pushes this card's part into the PEER's
-//     landing buffer (128 launches a token on Qwen3.8); PERF-44: under the folded form the send is the linear's
+//     landing buffer (128 launches a token on Qwen3.8); under the folded form the send is the linear's
 //     tail (gemv / gemm_sm TP_FOLD_SEND), no launch of its own;
 //   - the residual fold that consumes such a linear is tp_res_fold: it waits for the peer's part in this card's own
 //     landing buffer and folds both cards' parts in one fixed order (the slices form: prep_res_fold's one-card chain);
@@ -399,15 +399,15 @@ struct TpLink {
   void* state = nullptr;            // shared, tp::kStateWords: the first failure
   uint32_t spin_limit = 0;
   uint32_t vocab_used = 0;          // the real rows of this card's head half (its first id: rank x rows)
-  const model::ModelDesc* head = nullptr;   // spec 17d: the MTP head's descriptor (the one-card one), or null
+  const model::ModelDesc* head = nullptr;   // the MTP head's descriptor (the one-card one), or null
 };
 CapturedStep build_tp(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b, const TpLink& link,
                       l0::Mem* debug_resid = nullptr);
 // decode_launches(d) (tp_res_fold in place of each prep_res_fold) + in the slices form one tp_send per row-parallel
-// linear (2 a layer; the folded form's is the linear's tail, PERF-44): Qwen3.8's card 774 folded, 902 slices.
+// linear (2 a layer; the folded form's is the linear's tail): Qwen3.8's card 774 folded, 902 slices.
 size_t tp_launches(const model::ModelDesc& d, bool folded);
 
-// --- spec 17d: MTP under tensor parallel ---------------------------------------------------------------------------
+// --- MTP under tensor parallel ---------------------------------------------------------------------------
 //
 // The MTP head is WHOLE on each card (loader::load_tp's `mtp`: one card's shapes, `link.head` its descriptor), runs
 // in the card's decode scratch (which holds its rows at M <= 4 - checked at capture) and keeps its own KV layer on
@@ -418,8 +418,8 @@ size_t tp_launches(const model::ModelDesc& d, bool folded);
 // ids cur_token[0..M) of the card's Control; the crossings at M rows, whose counters keep every row's count level),
 // gdn_step's SPEC_SLOTS build at the card's heads over mtp.gdn_spec, then tp.cl's argmax at M rows (each row's winner
 // of the card's half and its value: the host merges, TpEngine), the rows' post-final-norm hidden into hh rows 1..M
-// and the head's KV fill of M rows at hctl.pos - spec 8's tail at the head's shapes. tp_verify_launches(d) launches.
-// `opt` as build_verify's (spec 28c's deep list: CaptureOptions::force_attn).
+// and the head's KV fill of M rows at hctl.pos - tail at the head's shapes. tp_verify_launches(d) launches.
+// `opt` as build_verify's (deep list: CaptureOptions::force_attn).
 //
 // build_tp_draft: build_draft on one TP card - the head at M = 1 on (hctl.cur_token[0], dh) at hctl.pos at its own
 // shapes; its lm_head is the card's int8 vocabulary half into MtpBuffers::logits row `i` (the card's rows only) and
@@ -432,7 +432,7 @@ CapturedStep build_tp_draft(l0::Context& ctx, const loader::LoadedModel& m, Deco
 // tp_launches(d, true) + the head's 10-launch KV fill: Qwen3.8's card 784 at every M.
 size_t tp_verify_launches(const model::ModelDesc& d);
 
-// --- spec 19 v3c: a tap drafter under tensor parallel (DFlash) ----------------------------------------------------
+// --- a tap drafter under tensor parallel (DFlash) ----------------------------------------------------
 //
 // build_tp_verify_taps: build_verify_taps' contract on one TP card - build_tp's walk at M rows (positions pos .. pos +
 // M - 1, ids cur_token[0..M) of the card's Control; the crossings at M rows), gdn_step's SPEC_SLOTS build at the

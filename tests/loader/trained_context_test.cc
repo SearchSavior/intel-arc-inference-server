@@ -1,4 +1,4 @@
-// Spec 6 §10: config.json's max_position_embeddings, the cap of --max-len auto and
+// config.json's max_position_embeddings, the cap of --max-len auto and
 // the bound of an explicit --max-len. Host only.
 //
 //   trained_context_test [snapshot-dir/]   with a directory: also its config.json

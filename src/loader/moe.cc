@@ -1,10 +1,12 @@
 #include "loader/moe.h"
 
 #include <cstring>
+#include <functional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
+#include "common/parallel_for.h"
 #include "common/repack.h"
 #include "loader/rtn.h"
 
@@ -45,7 +47,7 @@ LinearSrc bf16_linear(const MoeSource& src, const std::string& part, uint32_t ro
   return s;
 }
 
-// Spec 15e: an expert linear quantised at load lives here while its block is repacked.
+// an expert linear quantised at load lives here while its block is repacked.
 struct RtnLinear {
   std::vector<uint32_t> qweight;
   std::vector<uint16_t> scales;
@@ -117,7 +119,7 @@ void repack_moe_layer(const model::ModelDesc& d, const MoeSource& src, MoeHost& 
   out.down.resize(b.down() / 4);
   out.int4_src_bytes = out.bf16_src_bytes = 0;
   out.rtn_linears = 0;
-  // Spec 15e: one buffer per linear of a block (gate, up or fused gate_up, down), reused.
+  // one buffer per linear of a block (gate, up or fused gate_up, down), reused.
   RtnLinear rg, ru, rd;
   RtnLinear* const pg = rtn_bf16_experts ? &rg : nullptr;
   RtnLinear* const pu = rtn_bf16_experts ? &ru : nullptr;
@@ -137,8 +139,16 @@ void repack_moe_layer(const model::ModelDesc& d, const MoeSource& src, MoeHost& 
   // --- the expert blocks: routed 0..E-1, the shared expert at E --------------------
   out.fused_gate_up = src.has(moe_expert_part(0, "gate_up_proj"));
   const model::FusedLinear& sgu = d.linear(model::LinearId::GateUp);   // the shared expert's
-  const model::FusedLinear& sdn = d.linear(model::LinearId::Down);     // rows (spec 15b)
+  const model::FusedLinear& sdn = d.linear(model::LinearId::Down);     // rows
   const size_t gu_words = b.gate_up_block / 4, dn_words = b.down_block / 4;
+  // the names are read (and checked, and marked consumed) in block order, the int4 repacks then run on the
+  // cores - each writes its own block, so the bytes are the one-thread loop's. The RTN path (the MTP head's bf16
+  // experts) reuses one buffer a linear and repacks in the loop.
+  std::vector<std::function<void()>> repacks;
+  const auto repack = [&](std::function<void()> f) {
+    if (rtn_bf16_experts) f();
+    else repacks.push_back(std::move(f));
+  };
   for (uint32_t blk = 0; blk <= E; ++blk) {
     const bool shared = blk == m.shared_block();
     // gate || up
@@ -151,8 +161,9 @@ void repack_moe_layer(const model::ModelDesc& d, const MoeSource& src, MoeHost& 
       const std::string up = shared ? sgu.parts.at(1) : moe_expert_part(blk, "up_proj");
       const LinearSrc g = expert_linear(src, gp, H, I, what, pg, out);
       const LinearSrc u = expert_linear(src, up, H, I, what, pu, out);
-      common::repack_int4_layout1_cols(H, 2 * I, gate_up_cols(g, 0, u, 0, I),
-                                       out.gate_up.data() + blk * gu_words);
+      repack([&out, H, I, gu_words, blk, g, u] {
+        common::repack_int4_layout1_cols(H, 2 * I, gate_up_cols(g, 0, u, 0, I), out.gate_up.data() + blk * gu_words);
+      });
       out.int4_src_bytes += int4_src_bytes(g, pg) + int4_src_bytes(u, pu);
     } else {
       if (src.has(moe_expert_part(blk, "gate_proj")))
@@ -161,17 +172,21 @@ void repack_moe_layer(const model::ModelDesc& d, const MoeSource& src, MoeHost& 
                                  "one per-expert form per checkpoint");
       const LinearSrc gu =
           expert_linear(src, moe_expert_part(blk, "gate_up_proj"), H, 2 * I, what, pg, out);
-      common::repack_int4_layout1_cols(H, 2 * I, gate_up_cols(gu, 0, gu, I, I),
-                                       out.gate_up.data() + blk * gu_words);
+      repack([&out, H, I, gu_words, blk, gu] {
+        common::repack_int4_layout1_cols(H, 2 * I, gate_up_cols(gu, 0, gu, I, I), out.gate_up.data() + blk * gu_words);
+      });
       out.int4_src_bytes += int4_src_bytes(gu, pg);
     }
     // down
     const std::string dp = shared ? sdn.parts.at(0) : moe_expert_part(blk, "down_proj");
     const LinearSrc dn = expert_linear(src, dp, I, H, what, pd, out);
-    common::repack_int4_layout1_cols(I, H, common::cols_concat({{dn.qweight, dn.scales, dn.N}}),
-                                     out.down.data() + blk * dn_words);
+    repack([&out, H, I, dn_words, blk, dn] {
+      common::repack_int4_layout1_cols(I, H, common::cols_concat({{dn.qweight, dn.scales, dn.N}}),
+                                       out.down.data() + blk * dn_words);
+    });
     out.int4_src_bytes += int4_src_bytes(dn, pd);
   }
+  common::parallel_for(repacks.size(), 0, [&](size_t i) { repacks[i](); });
 }
 
 }  // namespace loader

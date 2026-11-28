@@ -1,5 +1,5 @@
 #!/bin/bash
-# Spec 12 §8 "Before 12b": plan 12a repeated on Qwen3.8 itself, on the Mac CPU, overnight.
+# The int8-KV probe (kv_int8_probe.py) repeated on Qwen3.8 itself, on the Mac CPU, overnight.
 # The bf16 base checkpoint (Qwen/Qwen3.8-27B) in a Linux container capped at 28 GB, the model
 # layer-streamed (tools/oracle/stream.py), the five int8 KV schemes carried in the batch
 # (tools/oracle/kv_int8_probe.py). Run from the repo (or worktree) root on the Mac:

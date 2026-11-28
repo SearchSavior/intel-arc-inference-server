@@ -1,4 +1,4 @@
-// probe_ink_w4a8 - plan 41e Task 1: can int8 DPAS gain on Inkling's NVFP4 experts at all? The production prompt
+// probe_ink_w4a8 - can int8 DPAS gain on Inkling's NVFP4 experts at all? The production prompt
 // expert GEMM (pf_moe_q4gemm.cl's MS 8 form: each 64-k group's B image decoded once a work-group into local memory,
 // three buffers, a split barrier) with the image in int8 and the A rows int8 (one fp32 scale a row):
 //

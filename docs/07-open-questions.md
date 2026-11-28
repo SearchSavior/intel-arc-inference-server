@@ -11,7 +11,7 @@ landscape (DPAS is the card's matrix multiply-accumulate instruction) is in [01-
 format decisions in [02-formats.md](02-formats.md), the time decomposition and the rejected optimisations in
 [05-perf-model.md](05-perf-model.md), and the execution model in [04-architecture.md](04-architecture.md).
 
-## Recently answered
+## Answered
 
 - Is W4A4 (int4 weights times int4 activations) usable? No. The DPAS rate is real, 4.000x bf16, but int4
   activations roughly double the output error ([05-perf-model.md](05-perf-model.md)).
@@ -26,7 +26,7 @@ format decisions in [02-formats.md](02-formats.md), the time decomposition and t
   ([14-golden-gate.md](14-golden-gate.md)) now covers the kernel.
 - Can a profile see inside the prefill walk? Yes. `B70_PREFILL_PROFILE=1` times each phase with Level Zero kernel
   timestamps. It perturbs the walk, so it attributes time between phases but does not give the headline number.
-- Can a SYCL kernel share a Level Zero command list with ours? No longer asked: the sycl-tla path was removed and
+- Can a SYCL kernel share a Level Zero command list with ours? Not asked any more: the sycl-tla path was removed and
   nothing in the engine uses SYCL.
 
 ## 1. What would an int4 `lm_head` cost in accuracy?

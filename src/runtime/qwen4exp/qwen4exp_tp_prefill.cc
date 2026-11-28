@@ -1,7 +1,7 @@
-// Qwen4ExpTpEngine::prefill and its accessors - plan 21v2b Task 4, compiled into b70_qwen4exp_prefill (the one-card
+// Qwen4ExpTpEngine::prefill and its accessors - compiled into b70_qwen4exp_prefill (the one-card
 // engine's arrangement: qwen4exp_prefill_engine.cc), so a decode-only target links what it always linked.
 //
-// Each pair of chunks (plan 21-QFN-v2b Task 4 Step 2; the prompt's last may be one): the host (both cards' prefill
+// Each pair of chunks (the prompt's last may be one): the host (both cards' prefill
 // lists idle) resets the pair's crossing events, writes each chunk's ids and Control (the card's, at pos / C) on each
 // card, appends both cards' walks a unit at a time (prefill_pair_tp: Qwen3.8's wavefront - a chunk's crossing after
 // unit u on the card's copy-engine list beside the other chunk's unit u; each wait appended after the signal it waits
@@ -85,7 +85,7 @@ struct Q4TpPrefillState {
     size_t hidden = 0;
     std::array<Q4TpPrefill, kTpPfChunks> tp;
     ze_command_list_handle_t bcs = nullptr;   // the copy engine's list (null: crossings on the compute list)
-    // Task 5, the MTP head's card: the head pass's R rows, its Control for the chunk (host), its own rows at one
+    // the MTP head's card: the head pass's R rows, its Control for the chunk (host), its own rows at one
     // card's widths (Qwen4ExpMtpPrefill::partials / q16)
     std::unique_ptr<l0::Mem> mtp_R, hctl, mtp_part, mtp_q16;
     std::unique_ptr<Q4PfRingState> ring;   // the host-memory experts read ahead (null: no expert table)
@@ -144,8 +144,6 @@ void Qwen4ExpTpEngine::prepare_prefill() {
            kernels::qwen4exp::tp_prefill_variants(d, model_.ple.scale == loader::Q4PleScale::Bf16, rows), d.kv8))
     require(std::ifstream(kernels::path(v)).good(),
             v + " is not compiled (" + kernels::path(v) + "): build with B70_Q4EXP=ON and B70_TP=ON");
-  require(d.forms.shared == model::Q4Form::Int4,
-          "tensor parallel prefill runs the int4 shared expert (our export's); this checkpoint's is bf16");
   auto* ps = new Q4TpPrefillState(cards_[0]->ctx, cards_[1]->ctx, 2 * d.layers);
   pf_ = std::unique_ptr<Q4TpPrefillState, void (*)(Q4TpPrefillState*)>(ps, &destroy_tp_prefill);
   ps->timeout_ns = uint64_t(opt_.timeout_ms) * 1000000ull;
@@ -158,9 +156,9 @@ void Qwen4ExpTpEngine::prepare_prefill() {
                 prefill_sizes(cards_[r]->desc, max_len_, rows).total() + tp_prefill_bytes(d, rows),
             "card " + std::to_string(r) + "'s prefill allocation is not the plan's (prefill_sizes + tp_prefill_bytes)");
   }
-  if (mtp_) {   // Task 5: the head's pass on card 1
+  if (mtp_) {   // the head's pass on card 1
     for (const std::string& v :
-         kernels::qwen4exp::kv8_variants(kernels::qwen4exp::mtp_prefill_variants(mtp_bind_.single, rows, d.hc_int8), d.kv8))
+         kernels::qwen4exp::kv8_variants(kernels::qwen4exp::mtp_prefill_variants(rows), d.kv8))
       require(std::ifstream(kernels::path(v)).good(), v + " is not compiled (" + kernels::path(v) + "): build with B70_MTP=ON");
     Q4TpPrefillState::Dev& D = *ps->dev[1];
     l0::Context& c1 = cards_[1]->ctx;
@@ -218,7 +216,7 @@ void Qwen4ExpTpEngine::prepare_prefill() {
       if (Q4LendState* L = ps->dev[r]->lend.get()) {
         const bool was = L->state == Q4LendState::State::Lent;
         L->lend();
-        if (cpu_ && !was && L->state == Q4LendState::State::Lent) cpu_->set_rows(r, L->lent);   // PERF-124
+        if (cpu_ && !was && L->state == Q4LendState::State::Lent) cpu_->set_rows(r, L->lent);
       }
   };
   pf_settle_ = [ps] { return ps->settle(); };
@@ -265,8 +263,8 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
       fail("card " + std::to_string(r) + "'s last decode step is still running");
     c.pending = false;
   }
-  // Task 5: the prefill's GDN path reads gdn_state directly, so the rows a commit left are replayed into it first
-  // (PERF-51); a verify waiting for its commit is dropped (the prompt continues from pos).
+  // the prefill's GDN path reads gdn_state directly, so the rows a commit left are replayed into it first
+  // a verify waiting for its commit is dropped (the prompt continues from pos).
   if (mtp_) {
     flush_gdn();
     verify_k_ = kNoVerify;
@@ -277,7 +275,7 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
     if (Q4LendState* L = P.dev[r]->lend.get()) {
       const bool was = L->state == Q4LendState::State::Lent;
       L->reclaim();
-      if (cpu_ && was) cpu_->set_rows(r, L->orig);   // PERF-124: the CPU's copy of the rows
+      if (cpu_ && was) cpu_->set_rows(r, L->orig);   // the CPU's copy of the rows
     }
   std::array<Qwen4ExpMtpPrefill, kTpPfChunks> mp;   // the head's pass on card 1, a chunk each (qwen4exp_prefill.h)
   if (mtp_)
@@ -286,7 +284,6 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
       mp[h].bufs = mtp_.get();
       mp[h].R = D.mtp_R.get();   // one: the pair's passes run in order on card 1's list
       mp[h].embed = mtp_bind_.embed;
-      mp[h].single = mtp_bind_.single;
       mp[h].hctl = D.hctl->as<Control>() + h;
       mp[h].partials = D.mtp_part.get();
       mp[h].q16 = D.mtp_q16.get();
@@ -344,9 +341,9 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
              " did not finish within " + std::to_string(opt_.timeout_ms) + " ms" + got + ")");
       }
   };
-  // Spec 7's prefix cache: with a block hook every chunk ends at a block end or at the prompt end (the one-card
+  // prefix cache: with a block hook every chunk ends at a block end or at the prompt end (the one-card
   // engine's rule, one shared function); the hook runs after each pair that ends mid-prompt on a block end, with both
-  // cards idle (Qwen3.8's tp rule: the block ends inside a pair are not hooked), and at the prompt's end. PERF-36: a
+  // cards idle (Qwen3.8's tp rule: the block ends inside a pair are not hooked), and at the prompt's end. a
   // 4096-row chunk's snapshot points are 4096 apart, and the prompt's last kPrefillTail positions run in 2048-row chunks
   // (the one-card engine's rule).
   const bool hooked = static_cast<bool>(block_hook_);

@@ -76,7 +76,7 @@ struct Buffers {
   static void upload_rope(std::span<const std::pair<l0::Context*, Buffers*>> cards, std::vector<l0::CmdList>& lists,
                           const loader::Inkling2Checkpoint& checkpoint);
   // Every zero_on_reset buffer; the position-indexed caches (the full visits' K / V and scales, the drafter's full
-  // layer) only in positions [0, written) - nothing past what a session wrote is ever non-zero (PERF-90).
+  // layer) only in positions [0, written) - nothing past what a session wrote is ever non-zero.
   void zero(l0::Context& ctx, uint32_t written, uint32_t max_len, uint32_t full_slots);
 };
 

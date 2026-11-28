@@ -1,5 +1,5 @@
-// Spec 15e: src/kernels/moe.cl at M = 2..4 rows (the MTP verify lists' MoE block, spec 15e
-// Review Focus 3) against M = 1 on each row alone, on the card. Needs a B70; no checkpoint.
+// src/kernels/moe.cl at M = 2..4 rows (the MTP verify lists' MoE block)
+// against M = 1 on each row alone, on the card. Needs a B70; no checkpoint.
 //
 // moe_route / moe_gate_up / moe_down read and write every buffer at the row's own group id
 // (get_group_id(1)) and no line of moe.cl depends on M but the grid, so an M-row launch must
@@ -9,13 +9,13 @@
 //
 //   1. M rows with distinct logits (one row with exact ties at the top-8 boundary, one with
 //      every row's x different): the route rows, h and the folded resid of row m of
-//      moe_M<M> == moe_M1 run on row m alone, for M = 2, 3, 4 and (PERF-56: the wide lookup
+//      moe_M<M> == moe_M1 run on row m alone, for M = 2, 3, 4 and (the wide lookup
 //      verify lists) 16, 32, 64;
 //   2. the rows reversed inside the launch: each row's bits are unchanged (a row's result
 //      does not depend on its neighbours or its position);
 //   3. the MoE scratch's own rows (kDeepM = 64 per layer slot, runtime::moe_scratch_layout) are
 //      where capture binds an M-row launch: the strides used here are its;
-//   4. PERF-120: the union read of the MTP verify list's 4 rows and the 16- and 32-row lists (moe_M<M>_..._U: moe_union_plan, moe_gate_up_union,
+//   4. The union read of the MTP verify list's 4 rows and the 16- and 32-row lists (moe_M<M>_..._U: moe_union_plan, moe_gate_up_union,
 //      moe_down_union, moe_finish) - every row below n_active bitwise moe_M1's on that row (route, h, resid; rows 20..28 route as row
 //      2 does, so an expert has more rows than a pass takes), every row past it left as it was; n_active M and M - 3.
 #include <algorithm>
@@ -117,7 +117,7 @@ Out run(Dev& d, uint32_t M, const std::vector<float>& logits, const std::vector<
           d.read<uint16_t>(h, size_t(M) * kS.slots() * kS.inter), d.read<uint16_t>(rb, resid.size())};
 }
 
-// PERF-120: the union build (moe_variant's `_U`) of M rows, n_act of them live (Control's word CTRL_NACT = 1).
+// the union build (moe_variant's `_U`) of M rows, n_act of them live (Control's word CTRL_NACT = 1).
 Out run_union(Dev& d, uint32_t M, uint32_t n_act, const std::vector<float>& logits, const std::vector<uint16_t>& x,
               const std::vector<uint16_t>& resid, const l0::Mem& gu, const l0::Mem& dn) {
   l0::Module mod(d.ctx, kernels::path(kernels::moe_variant(M, kS.experts, kS.top_k, kS.hidden, kS.inter) + "_U"));
@@ -186,13 +186,13 @@ int main() {
   l0::Mem gub = d.upload(gu.data(), gu.size() * 4), dnb = d.upload(dn.data(), dn.size() * 4);
   std::mt19937 rng(1505);
   std::uniform_real_distribution<float> ld(-3.f, 3.f), xd(-0.1f, 0.1f), rd(-2.f, 2.f);
-  // PERF-56: the wide lookup verify lists' 16 / 32 / 64 rows beside the MTP lists' 2..4
+  // the wide lookup verify lists' 16 / 32 / 64 rows beside the MTP lists' 2..4
   const uint32_t kMax = 64, LW = kS.router_n, RW = moe_ref::kWords, HW = kS.slots() * kS.inter;
   std::vector<float> logits(size_t(kMax) * LW);
   for (float& v : logits) v = ld(rng);
   // Row 1: exact ties across the top-8 boundary (the lower ids taken, per row).
   for (uint32_t e : {9u, 40u, 41u, 77u, 130u, 131u, 200u, 201u, 250u}) logits[size_t(1) * LW + e] = 5.f;
-  // PERF-120: rows 20..28 route as row 2 (its logits; their own x): nine rows an expert, past a union pass's 8.
+  // rows 20..28 route as row 2 (its logits; their own x): nine rows an expert, past a union pass's 8.
   for (uint32_t m = 20; m <= 28; ++m) std::copy_n(logits.begin() + LW * 2, LW, logits.begin() + size_t(LW) * m);
   std::vector<uint16_t> x(size_t(kMax) * kS.hidden), resid(size_t(kMax) * kS.hidden);
   for (uint16_t& v : x) v = common::f32_to_bf16(xd(rng));

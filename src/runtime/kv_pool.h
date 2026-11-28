@@ -1,13 +1,13 @@
 #pragma once
-// Spec 31 §5.4 (plan 31 Task 3): the slots' KV page pool on the host. A card's KV is `total` pages of kKvPage
+// the slots' KV page pool on the host. A card's KV is `total` pages of kKvPage
 // positions (runtime/buffer_sizes.h); `seqs` sequences each own a table of the pages that hold their positions 0,
 // kKvPage, 2 kKvPage, ... - the host mirror of the device page table Engine binds (Engine::kv_page_table). A
 // sequence takes pages before a step writes them and gives them all back when it is reset or evicted.
 //
 // Every page has a reference count: 0 on the free list, 1 in one table. Above 1 is a page shared on purpose
-// (read-only prefix pages, spec 31 §9: share, make_private before a write); take and release keep the count, so a
+// (read-only prefix pages: share, make_private before a write); take and release keep the count, so a
 // shared page returns to the free list only when its last holder releases it, then zeroed whole. A release names the rows to zero on the pages it frees - every row below the
-// sequence's written bound, none above (PERF-90's written-range reset, per page): the engine zeroes those before a
+// sequence's written bound, none above (written-range reset, per page): the engine zeroes those before a
 // page is handed out again, so a fresh sequence's pages are as zero as a fresh slot's.
 //
 // The free list is a stack: a fresh pool hands out pages 0, 1, 2, ... in order, and a released page is the next one
@@ -76,7 +76,7 @@ class KvPool {
     return zero;
   }
 
-  // Spec 31 §9 (stage 2): `seq`'s next table entry becomes `from`'s page `index` - the positions [index kKvPage,
+  // stage 2: `seq`'s next table entry becomes `from`'s page `index` - the positions [index kKvPage,
   // (index + 1) kKvPage) both hold, read-only while both do (the page's count says how many). `seq` must hold exactly
   // `index` pages and `from` more than `index`; throws std::invalid_argument otherwise. Returns the page.
   uint32_t share(uint32_t seq, uint32_t index, uint32_t from) {

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""A synthetic Kolibri-1 checkpoint at the REAL widths, in the int4 export's form (spec 20c Task 1).
+"""A synthetic Kolibri-1 checkpoint at the REAL widths, in the int4 export's form.
 
     make_synth.py <out-dir> --layers N --attn int4|bf16 --tokenizer <dir> [--seed 0]
 
-Spec 20c needs a checkpoint the engine and the reference both read before 20b's real one exists
-(spec 20 decision 1): every tensor named, typed and shaped as `tools/quantize_kolibri1.sh` (AutoRound
+The tests need a checkpoint the engine and the reference both read before the real one exists
+: every tensor named, typed and shaped as `tools/quantize_kolibri1.sh` (AutoRound
 0.17.0 @ 6afaecdb, `--format auto_round:auto_gptq`) exports the real model, but with random weights
 and only the first N layers (1..50; the default 5 holds both kinds: 4 sliding + the full layer 4):
 
@@ -15,7 +15,7 @@ and only the first N layers (1..50; the default 5 holds both kinds: 4 sliding + 
                 auto_round:auto_gptq, bits 4, group_size 64, sym, extra_config bits 16 for the
                 router mlp.gate (our export's rules) and - the bf16 arm - attention)
   int4          every routed and shared expert's gate/up/down_proj (the shared experts as the
-                our export ships them, ruling 2026-10-31) (and q/k/v/o_proj in the int4 arm), packed
+                our export ships them) (and q/k/v/o_proj in the int4 arm), packed
                 by RTN (pack_rtn_g64): per 64-row group of K, scale = max|w| / 8 rounded to f16,
                 q = clamp(round(w / scale) + 8, 0, 15), nibbles low-first along K; qweight I32
                 [K/8, N], scales F16 [K/64, N], qzeros I32 [K/64, N/8] all 0x77777777 - the bytes of

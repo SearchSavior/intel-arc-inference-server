@@ -1,14 +1,14 @@
-// prefill_gate_test - spec 2 §6.1: the tie-aware golden gate, after
+// prefill_gate_test - the tie-aware golden gate, after
 // `Engine::prefill` instead of after `T` × `ingest({id})`.
 //
 // It is `golden_gate_test`'s section 4 with **two changes and nothing else**:
 //
 //   * ingestion is ONE `prefill(ids)` call rather than one replay per id;
-//   * there is no per-layer tap (ruling R6: the prefill walk writes no
+//   * there is no per-layer tap (the prefill walk writes no
 //     `debug_resid`), so `golden_gate_test`'s sections 2 and 3 - the tap tables
 //     and the per-layer `gdn_state` cosines - collapse to ONE `gdn_state`
 //     comparison after the prefill, per GDN layer, printed with `**LOW**` under
-//     `kBar` and **not gating**, exactly as the 2026-08-25 ruling that
+//     `kBar` and **not gating**, exactly as the 2026-08-25 decision that
 //     `kBar`'s comment records requires.
 //
 // Everything else is the machinery itself, not a copy of it:
@@ -21,14 +21,14 @@
 //
 // argv: [1] golden dir, [2] prompt dir, [3] snapshot,
 //       [4] comma-separated prompt names (default "prose,code,cjk"),
-//       [5] prefill chunk width (default 0 = the engine's chunk cap; plan 5d: run with
+//       [5] prefill chunk width (default 0 = the engine's chunk cap; run with
 //           --chunk-cap 4096 for chunks above 2048, tests/chunk_cap_arg.h),
 //       [6] prefill backend, l0 or l0-int8 (default: l0),
 //       [7] bf16 near-tie flips accepted per prompt (default 0; see main()).
-// Arguments 4 and 5 are what make the >= 2048-id multi-chunk gate of spec §6.2
-// a registration rather than a second binary (plan 6b Task 13 Step 6); argument
-// 6 is what makes spec 2.1 §2 bar 3 a second registration rather than a second
-// binary (plan 9e Task 1).
+// Arguments 4 and 5 are what make the >= 2048-id multi-chunk gate
+// a registration rather than a second binary; argument
+// 6 is what makes the backend choice a second registration rather than a second
+// binary.
 //
 // Label `checkpoint golden prefill`: it needs the 19 GB checkpoint, a B70, and
 // the ~1 GB of oracle output that lives only on the GPU machine. Absent goldens are a
@@ -74,8 +74,8 @@ using golden::read_ids;
 
 constexpr uint32_t kMaxLen = 16384;
 constexpr uint32_t kGen = 32;
-// The loaded model's widths, set from its descriptor right after the load (spec 15d, as
-// golden_gate_test since 15c): 5120 and 48 x 128 x 128 on Qwen3.8, 2048 and
+// The loaded model's widths, set from its descriptor right after the load (as
+// golden_gate_test): 5120 and 48 x 128 x 128 on Qwen3.8, 2048 and
 // 32 x 128 x 128 on Ornith.
 uint32_t kHid = 0;
 size_t kGdnElems = 0;
@@ -110,7 +110,7 @@ struct Verdict {
 
 // The oracle's masked runner-up and whether (top1 - top2) is within one bf16 ulp
 // of top1: the margin a single bf16 rounding of the logits can erase. Used only
-// by argv[7] (spec 5's accepted near-tie, 2026-09-24).
+// by argv[7] (accepted near-tie, 2026-09-24).
 bool bf16_near_tie(const float* row, uint32_t used, uint32_t top1, uint32_t* second) {
   uint32_t s2 = top1 == 0 ? 1u : 0u;
   for (uint32_t i = 0; i < used; ++i)
@@ -125,7 +125,7 @@ bool bf16_near_tie(const float* row, uint32_t used, uint32_t top1, uint32_t* sec
 }  // namespace
 
 int main(int argc, char** argv) {
-  b70test::take_chunk_cap_arg(argc, argv);   // plan 5d: --chunk-cap 4096 (the test seam)
+  b70test::take_chunk_cap_arg(argc, argv);   // --chunk-cap 4096 (the test seam)
   // Ornith (golden_common.h): `--judge=<f32 dir>` - the gate judges
   // against the f32 teacher-forced reference; the bf16 golden is printed beside it.
   const std::string judge_dir = golden::take_judge(argc, argv);
@@ -135,23 +135,23 @@ int main(int argc, char** argv) {
   const std::string snap = argc > 3 ? argv[3] : "urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ";
   const std::vector<std::string> prompts = split_commas(argc > 4 ? argv[4] : "prose,code,cjk");
   const uint32_t chunk = argc > 5 ? uint32_t(std::atoi(argv[5])) : 0u;
-  // argv[6]: the prefill backend (spec 2.1) -- l0 or l0-int8; default l0.
+  // argv[6]: the prefill backend -- l0 or l0-int8; default l0.
   runtime::PrefillBackend backend = runtime::prefill::default_prefill_backend();
   if (argc > 6) CHECK(runtime::parse_prefill_backend(argv[6], backend));
   // argv[7]: near-tie flips allowed per prompt (default 0: the gate as it always
   // was). A DETERMINED row the engine gets wrong is accepted instead of failing
   // only if the engine picked the oracle's runner-up AND the oracle's own top-2
-  // margin is at most one bf16 ulp of its top logit. Ruling 2026-09-24
-  // (spec 5 amendment): the l0-int8 path's one such flip, cjk row 9, margin
+  // margin is at most one bf16 ulp of its top logit. The
+  // l0-int8 path's one such flip, cjk row 9, margin
   // 0.0625 at 13.94, is accepted. Absent argv[7], the allowance is 1 on l0-int8
-  // (the ruling travels with the backend, so a registration that runs
+  // (the setting travels with the backend, so a registration that runs
   // the build's default gets it) and 0 on every other backend, l0 included.
   const uint32_t near_tie_allowed =
       argc > 7 ? uint32_t(std::atoi(argv[7]))
                : (backend == runtime::PrefillBackend::L0Int8 ? 1u : 0u);
-  // argv[8] (spec 9): the lm_head form, bf16 (the checkpoint's; default) or int8. The
+  // argv[8]: the lm_head form, bf16 (the checkpoint's; default) or int8. The
   // oracle is the bf16 CPU model either way, so an int8 run grades the head's error on
-  // top of the engine's (spec 9 §4 L3).
+  // top of the engine's.
   loader::LmHeadForm lm_head = loader::LmHeadForm::Checkpoint;
   if (argc > 8) CHECK(loader::parse_lm_head_form(argv[8], lm_head));
   std::printf("lm_head: %s\n", loader::lm_head_form_name(lm_head));
@@ -170,15 +170,15 @@ int main(int argc, char** argv) {
 
   l0::Context ctx(0);
   loader::LoadedModel model = loader::load(ctx, snap, kMaxLen, /*mtp=*/false, lm_head);
-  // debug_resid=false: ruling R6 gives the prefill walk no per-layer tap, so
+  // debug_resid=false: the prefill walk has no per-layer tap, so
   // there is nothing for it to fill and the 64 device copies a token would be
   // paid for nothing.
-  // spec 14: 64 / 48 on Qwen3.8 (spec 15d: 40 / 30 on Ornith)
+  // 64 / 48 on Qwen3.8 (40 / 30 on Ornith)
   const uint32_t kLayers = model.desc->layers, kGdnLayers = model.desc->gdn_layers;
   kHid = model.desc->hidden;
   kGdnElems = size_t(model.desc->gdn_v_heads) * Qwen35::kGdnHeadDim * Qwen35::kGdnHeadDim;
   const bool kMoe = model.desc->is_moe();
-  // Ruling 2026-11-12 (plan 2026-11-12, W4A8 on l0-int8): on a MoE model's l0-int8 gate, judged by the f32
+  // W4A8 on l0-int8: on a MoE model's l0-int8 gate, judged by the f32
   // reference, a determined row the engine misses passes when the judge's margin of its token over the engine's is
   // under 8 bf16 ulps AND either the bf16 twin (the golden) misses the row too (not an extra miss) or the engine's
   // logits row is no further from f32 (cosine) than the twin's, less 1e-5 - 2026-10-31's near-miss rule, as the
@@ -188,19 +188,19 @@ int main(int argc, char** argv) {
   if (near_miss_rule) std::printf("near-miss rule (l0-int8 on a MoE model): f32 margin < 8 bf16 ulps and (the bf16 "
                                   "twin misses it too, or logits cosine vs f32 >= the twin's - 1e-5)\n");
   const char* const scan_entry = runtime::prefill::gdn_scan_entry_name();
-  // PERF-114: l0-int8 runs on the int8 context (the CLIs turn it on with it) on a dense model.
+  // l0-int8 runs on the int8 context (the CLIs turn it on with it) on a dense model.
   const bool int8_ctx = backend == runtime::PrefillBackend::L0Int8 && !model.desc->is_moe();
   runtime::Engine eng(ctx, std::move(model), kMaxLen, /*debug_resid=*/false,
                       int8_ctx ? runtime::KvCache::Int8 : runtime::default_kv_cache());
   eng.set_prefill_backend(backend);
   std::printf("prefill backend: %s\n", runtime::prefill_backend_name(backend));
-  // The scan selector's DISPATCH PROOF (parity-program design §11). A gate run
+  // The scan selector's DISPATCH PROOF. A gate run
   // under a scan selector (gone since the zero-config cleanup) was not evidence unless it said which kernel it
   // launched: the 2026-09-21 "green" split record was executing `pf_gdn_scan`.
   std::printf("gdn scan entry: %s\n", scan_entry);
   // The decode list is 12 launches per layer + 6 at the boundary: 774 on Qwen3.8
-  // (645 + lever L1's 129); 13 per MoE
-  // layer, 526 on Ornith (spec 15c).
+  // (645 + 129); 13 per MoE
+  // layer, 526 on Ornith.
   CHECK_EQ(eng.step().kernel_count, (kMoe ? size_t(13) : size_t(12)) * kLayers + 6);   // decode is untouched
   l0::CmdList imm = l0::CmdList::immediate(ctx);
   const size_t gdn_stride = kGdnElems * sizeof(float);
@@ -242,7 +242,7 @@ int main(int argc, char** argv) {
 
     // ---- 2. the ONE gdn_state comparison R6 leaves (diagnostic, not gating) -
     std::printf("  gdn_state after the prefill, per GDN layer (DIAGNOSTIC - the 2026-08-25\n"
-                "  ruling in golden_common.h's kBar comment: tokens gate, tensors diagnose)\n"
+                "  decision in golden_common.h's kBar comment: tokens gate, tensors diagnose)\n"
                 "    layer      cosine      relL2     |oracle|      |err|\n");
     {
       std::vector<float> got(kGdnElems);
@@ -330,7 +330,7 @@ int main(int argc, char** argv) {
       etok.push_back(id);
 
       // `ok` (the bf16 golden's token) drives the teacher-forcing; the verdict is the f32
-      // judge's when one is given (golden_common.h, ruling 2026-10-23), else the bf16
+      // judge's when one is given (golden_common.h), else the bf16
       // golden's as always.
       const bool ok = id == uint32_t(gtok[p]);
       const uint32_t jrow_i = p == 0 ? T - 1 : T + p - 1;
@@ -398,7 +398,7 @@ int main(int argc, char** argv) {
       if (jr.near)
         std::printf("  f32 near-tie: gap %.4f <= 1 bf16 ulp %.4f, %zu ids%s", jr.gap, jr.ulp, jd.set.size(),
                     !jok && jd.contains(id) ? " - PASSES ONLY BY THE NEAR-TIE RULE" : "");
-      if (J) {   // plan 2026-11-12 Task 8's margin table: the judge's top-1 lead and the engine's lead of that token,
+      if (J) {   // margin table: the judge's top-1 lead and the engine's lead of that token,
                  // both in bf16 ulps of the judge's top logit (negative engine: another token is ahead)
         float j2 = -INFINITY, e2 = -INFINITY;
         for (uint32_t i = 0; i < Qwen35::kVocabUsed; ++i)

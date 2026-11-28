@@ -1,4 +1,4 @@
-// kolibri_partial_test - spec 20 §4's development mode on the REAL checkpoint, one card: load only its
+// kolibri_partial_test - the development mode on the REAL checkpoint, one card: load only its
 // first N layers (loader::load_kolibri1 layers_limit; default 30 - fits one card at int4), ingest each
 // golden prompt one replay at a time, and compare the residual tap of layers 0..N-1 with the reference's
 // resid.L* (kolibri_ref.py run on the WHOLE model: its layer l's output does not depend on layers > l),
@@ -12,8 +12,7 @@
 // passes when it is no further from f32 than the bf16 golden - per layer, the MEDIAN over every prompt row of the
 // tap's cosine to the judge's residual within kCosSlack (2, forced_judge.h) of the golden's own cosine distance (the
 // minima printed beside: one row's number); routing, the (row, layer) sets differing from the judge's no more often
-// than the golden's do. The proposed bars above are then printed, not gated. Under B70_KOLIBRI_ATTN=eager (flash
-// is the default) the judge's verdicts are DIAGNOSTIC, printed, not gated.
+// than the golden's do. The proposed bars above are then printed, not gated.
 //
 // argv: <real checkpoint> <oracle-out/kolibri/golden> [N] [--judge=<dir>]. Exit 77 (SKIP) without the checkpoint (spec
 // 20b), the golden set (kolibri_oracle.sh real) or, given, the judge.
@@ -79,9 +78,8 @@ int main(int argc, char** argv) {
   runtime::kolibri::KolibriEngine& eng = *rig.eng;
   const model::Kolibri1Desc& d = eng.model().desc;
   CHECK_EQ(d.layers, N);
-  std::printf("%s: layers [0, %u) of %u, %s attention, %s attention arm\n", snap.c_str(), N,
-              eng.model().checkpoint_layers, runtime::kolibri::kol_attn_name(eng.attention()),
-              model::kol_attn_form_name(d.attn));
+  std::printf("%s: layers [0, %u) of %u, flash attention, %s attention arm\n", snap.c_str(), N,
+              eng.model().checkpoint_layers, model::kol_attn_form_name(d.attn));
   std::vector<std::vector<double>> cos(N);
   std::vector<std::vector<double>> jcos_e(N), jcos_g(N);   // with the judge: the engine's / the golden's tap vs f32
   uint64_t jdiff_e = 0, jdiff_g = 0;                        // ... and their route sets differing from the judge's
@@ -182,12 +180,6 @@ int main(int argc, char** argv) {
   std::printf("routing against the f32 judge: %llu (row, layer) sets - the engine's differ at %llu, the bf16 golden's "
               "at %llu (the bar)%s\n", (unsigned long long)rows, (unsigned long long)jdiff_e,
               (unsigned long long)jdiff_g, jdiff_e <= jdiff_g ? "" : "  ** FAIL **");
-  if (eng.attention() == runtime::kolibri::KolAttn::Eager) {   // ruling 2026-10-29 (the header)
-    std::printf("eager attention: DIAGNOSTIC - taps %s, routing %s; recorded, not gated\n", ok ? "kept" : "above the slack",
-                jdiff_e <= jdiff_g ? "kept" : "above the bar");
-    std::puts("kolibri_partial_test OK");
-    return 0;
-  }
   CHECK(ok);
   CHECK(jdiff_e <= jdiff_g);
   std::puts("kolibri_partial_test OK");

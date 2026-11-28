@@ -1,4 +1,4 @@
-// Spec 16b P4 (plan 16b Review Focus 4): a hand-off that never arrives is a clear error
+// a hand-off that never arrives is a clear error
 // within its bound, never a hang - and the engine recovers after reset().
 //
 // Device 1's list waits on the cross-device event device 0 never signals (drop_next_handoff:

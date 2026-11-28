@@ -1,5 +1,5 @@
-// Spec 17a (plan 17a Task 1): the tensor-parallel shapes probe_tp reads (tools/probe/tp_shapes.h), from
-// `ModelDesc` through a tp_rank / tp_size view - spec 17 §R2.5. Qwen3.8: 128 all-reduces a token (+ the head's
+// the tensor-parallel shapes probe_tp reads (tools/probe/tp_shapes.h), from
+// `ModelDesc` through a tp_rank / tp_size view. Qwen3.8: 128 all-reduces a token (+ the head's
 // exchange), 20 KiB a row; the per-card linears (qkv‖z 5120 x 8192 L1, out_proj / o_proj 3072 x 5120,
 // q‖k‖v 5120 x 7168, gate‖up 5120 x 17408, down 8704 x 5120, the int8 head 5120 x 124160); every K slice a whole
 // number of 64-groups; the fused layouts re-fused per card from the card's heads.

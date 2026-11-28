@@ -1,4 +1,4 @@
-// probe_flash_attn - spec 6 P1: the flash-attention tile probe.
+// probe_flash_attn - the flash-attention tile probe.
 //
 //
 //   probe_flash_attn <pos> <C> [--arms all|none|<name>[,<name>...]] [--qscale S]
@@ -63,7 +63,7 @@ using runtime::prefill::PtrArg;
 constexpr uint32_t kHD = 256;
 // Qwen3.8's 24 / 4 heads, or (--heads 16x2) Ornith's: set once in main before anything reads them.
 uint32_t kQH = 24, kKvH = 4, kQRow = kQH * kHD, kKvRow = kKvH * kHD;
-constexpr double kPeakTflops = 183.45;   // bf16 DPAS peak (spec 6 §5 F2)
+constexpr double kPeakTflops = 183.45;   // bf16 DPAS peak
 
 // The arms. Same list as tools/probe/CMakeLists.txt's PFA foreach; nothing checks the two
 // against each other, a missing binary is reported by name and skipped.
@@ -75,7 +75,7 @@ struct Arm {
            std::to_string(hpw) + "_Q" + std::to_string(qreg);
   }
 };
-// Phase 3 Task 1: today's tile (R8 Q0 - the same text as pf_flash_attn, so it must be bitwise the control), Q held in
+// today's tile (R8 Q0 - the same text as pf_flash_attn, so it must be bitwise the control), Q held in
 // registers (R8 Q1) and the 16 / 32-row work-groups with and without it, at Ornith's GQA group of 8.
 const Arm kArmsO[] = {{64, 8, 8, 0, true},  {64, 8, 8, 1, true},  {64, 16, 8, 0, true},
                       {64, 16, 8, 1, true}, {64, 32, 8, 0, true}, {64, 32, 8, 1, true}};
@@ -205,7 +205,7 @@ int main(int argc, char** argv) {
 
     runtime::prefill::Context cx(ctx);
     runtime::prefill::KernelCache kcache(ctx);
-    // Since plan 6b attn_chunk runs pf_flash_attn by default on L0; the control here is,
+    // attn_chunk runs pf_flash_attn by default on L0; the control here is,
     // and stays, the composed path.
     runtime::prefill::set_attn_mode_for_test(runtime::prefill::AttnMode::Composed);
 

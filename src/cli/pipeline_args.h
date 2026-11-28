@@ -9,14 +9,14 @@
 //                               cards for the whole model, Qwen3.8-Flash-Next's pp on two cards
 //                               for the whole model: qwen4exp_auto_devices); 1: one card;
 //                               pp: the model's layers split over GPUs 0 and 1 of what Level Zero
-//                               shows (spec 16).
-//                               tp (Qwen3.8 - spec 17b-d): tensor parallel, every layer's linears
+//                               shows.
+//                               tp (Qwen3.8): tensor parallel, every layer's linears
 //                               split over GPUs 0 and 1 (half the heads, half the MLP, half the
 //                               head's vocabulary a card), the two halves added after each layer
 //                               by P2P writes; needs peer access both ways. Prefill by the
-//                               wavefront (17c), --spec mtp / auto / lookup with the MTP head whole
-//                               on each card, b70-serve with the prefix cache (17d); no l0-int8 prefill (refused by name).
-//                               replica (b70-serve, Qwen3.8 and Ornith - spec 13 §11, plan 13b): the
+//                               wavefront, --spec mtp / auto / lookup with the MTP head whole
+//                               on each card, b70-serve with the prefix cache; no l0-int8 prefill (refused by name).
+//                               replica (b70-serve, Qwen3.8 and Ornith): the
 //                               model on both cards, one engine each, two requests served at once
 //                               (each bitwise what it is alone on its card); every other model and
 //                               b70-decode refuse it by name, one visible card is refused.
@@ -49,7 +49,7 @@ struct PipelineArgs {
   bool have_split = false;
   bool on() const { return devices > 1; }   // pipeline parallel (replica keeps devices 1: one engine per card)
   bool replica() const { return mode == Parallel::Replica; }
-  bool tp() const { return mode == Parallel::Tp; }   // spec 17b (devices stays 1: on() is pipeline parallel's)
+  bool tp() const { return mode == Parallel::Tp; }   // (devices stays 1: on() is pipeline parallel's)
   // The mode was named (1 or pp) - each family's default applies otherwise.
   bool given() const { return mode != Parallel::Auto; }
 };
@@ -64,10 +64,10 @@ inline void parse_parallel(const std::string& v, PipelineArgs& a) {
   } else if (v == "pp") {
     a.mode = Parallel::Pp;
     a.devices = 2;
-  } else if (v == "replica") {   // plan 13b: one engine per card (b70-serve, Qwen3.8)
+  } else if (v == "replica") {   // one engine per card (b70-serve, Qwen3.8)
     a.mode = Parallel::Replica;
     a.devices = 1;
-  } else if (v == "tp") {   // spec 17b: tensor parallel (b70-decode, Qwen3.8)
+  } else if (v == "tp") {   // tensor parallel (b70-decode, Qwen3.8)
     a.mode = Parallel::Tp;
     a.devices = 1;
   } else {
@@ -75,10 +75,10 @@ inline void parse_parallel(const std::string& v, PipelineArgs& a) {
   }
 }
 
-// Spec 17b: --parallel tp's refusals that need no device. What 17b / 17c do not run under tensor parallel is refused
+// --parallel tp's refusals that need no device. What does not run under tensor parallel is refused
 // by name, with the plan that builds it (or why not).
 struct TpContext {
-  // A drafter the caller does not serve under TP: b70-decode's --spec dflash (spec 19 v3c: b70-serve
+  // A drafter the caller does not serve under TP: b70-decode's --spec dflash (b70-serve
   // --parallel tp serves the split drafter, with prompt lookup inside it).
   bool dflash = false;
   bool profile = false;        // --profile
@@ -97,7 +97,7 @@ inline void check_tp(const PipelineArgs& a, const TpContext& c) {
                              "dflash serves the drafter split over both cards");
   if (c.profile) throw std::runtime_error("--profile instruments one device's list; it has no --parallel tp");
 }
-// Spec 17d: b70-serve --parallel tp's model, by config.json's architecture before any device (Qwen3.8 only: its per-card
+// b70-serve --parallel tp's model, by config.json's architecture before any device (Qwen3.8 only: its per-card
 // descriptor is the one built, model::tp_card_desc).
 inline void check_tp_model(const std::string& architecture, const std::string& model) {
   if (architecture == "Qwen3_5ForConditionalGeneration") return;
@@ -151,7 +151,7 @@ inline void parse_pipeline_split(const std::string& v, PipelineArgs& a) {
 struct PipelineContext {
   bool prefill = false;      // --prefill
   bool bench_prefill = false;   // --bench --prefill-length N
-  bool mtp = false;          // --spec mtp (spec 16d: allowed with pipeline parallel)
+  bool mtp = false;          // --spec mtp (allowed with pipeline parallel)
   bool profile = false;      // --profile
 };
 
@@ -163,17 +163,17 @@ inline void check_pipeline(const PipelineArgs& a, const PipelineContext& c) {
       throw std::runtime_error("--pipeline-split belongs to --parallel pp (the layer device 1 starts at)");
     return;
   }
-  // Spec 16c: --prefill and --bench --prefill-length run the two-card chunk pipeline (the flash
+  // --prefill and --bench --prefill-length run the two-card chunk pipeline (the flash
   // attention, the only prefill attention).
-  // (Spec 16d lifted 16b's --spec mtp refusal: the head, its embedding replica and the draft lists
+  // (--spec mtp is accepted: the head, its embedding replica and the draft lists
   // run on device 1, the verify lists on both.)
   if (c.profile)
     throw std::runtime_error("--profile instruments one device's list; it has no --parallel pp");
 }
 
-// Plan 13b: --parallel replica's refusals that need no device.
-// The architectures (config.json's architectures[0]) with sequence slots - several requests on one card (plan 13c;
-// plan 31 Task 12: Ornith too) - and with a replica engine: runtime::Engine's models, one engine per card.
+// --parallel replica's refusals that need no device.
+// The architectures (config.json's architectures[0]) with sequence slots - several requests on one card (
+// Ornith too) - and with a replica engine: runtime::Engine's models, one engine per card.
 inline bool slots_architecture(const std::string& architecture) {
   return architecture == "Qwen3_5ForConditionalGeneration" ||      // Qwen3.8 (model::qwen38)
          architecture == "Qwen3_5MoeForConditionalGeneration";     // Ornith (model::ornith)
@@ -210,7 +210,7 @@ inline void require_two_devices_for_replica(uint32_t gpus) {
 
 // --max-num-seqs N (vLLM's flag, the same meaning): how many requests run at once - the user's
 // choice, and the context follows (the card's KV page pool, shared by its requests: cli::settle_pool). N = 1 (the default): one slot. N > 1: two cards run replica, each card its slots (card 0 the
-// odd one), one card its slots (plan 13c); at most kSlotsPerCard slots a card. Several slots a card are Qwen3.8's and
+// odd one), one card its slots; at most kSlotsPerCard slots a card. Several slots a card are Qwen3.8's and
 // Ornith's (b70_serve.cc refuses the others by config.json).
 inline constexpr uint32_t kSlotsPerCard = runtime::SlotDims::kMaxSeqs;
 // Before the device: --parallel tp keeps one slot (TP + slots was ruled out, 2026-11-11) and pp runs one request;

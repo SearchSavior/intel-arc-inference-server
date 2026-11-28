@@ -1,8 +1,8 @@
 #pragma once
-// CPU references for spec 21-QFN-v1d's Qwen3.8-Flash-Next prefill kernels (src/kernels/qwen4exp/q4_pf_moe.cl,
+// CPU references for Qwen3.8-Flash-Next prefill kernels (src/kernels/qwen4exp/q4_pf_moe.cl,
 // q4_pf_attn.cl, q4_pf_ple.cl and q4_qsa.cl / q4_ple.cl's prefill forms) - each function with a twin on the
-// device; edit the two together. Built on 21-QFN-v1c's tests/kernels/qwen4exp_ref.h (the decode chains: route, combine,
-// the PLE block, the indexer keys and the selection, the attentions) and spec 15d's pf_moe_ref.h (the grouped
+// device; edit the two together. Built on tests/kernels/qwen4exp_ref.h (the decode chains: route, combine,
+// the PLE block, the indexer keys and the selection, the attentions) and pf_moe_ref.h (the grouped
 // layout, dequant_block), which it includes and does not change - so "prefill combines by decode's rule" is a
 // comparison between two functions of this directory (qwen4exp_pf_ref_test.cc), not a claim.
 //
@@ -12,13 +12,12 @@
 //                      expert's block 512 last with its C tokens in order, pair_row, the header
 //   gather()           q4_pf_gather: row r of the sorted A operand (zeros for padding)
 //   dequant_gu/_dn     q4_pf_dequant_gu / _dn: block e < 512 the int4 layout-1 dequant (pf_moe_ref's), block 512
-//                      the shared expert - its int4 layout-1 blocks dequantised (ours) or its bf16 gemv_bf16 tiles
-//                      copied into row-major [K][N] (Intel's)
+//                      the shared expert - its int4 layout-1 blocks dequantised
 //   combine()          q4_pf_moe_combine: q4_moe_down's epilogue over sorted rows - the 10 routed terms in RANK
 //                      order (the route row's slot order: grouped_mm's), each rf(rf(y) x w) then added (no fma),
 //                      r_b = rne, + rne(rf(y_shared) x sg), one rounding; NOT folded into H (the next combine does)
 //   dense_rows()       the rows of a chunk at `pos` whose position p <= 2050 (<= 2051 visible positions: QSA is
-//                      exactly causal attention there - spec 21-QFN-v1 §2.3) - pf_flash_attn's rows; the rest sparse
+//                      exactly causal attention there) - pf_flash_attn's rows; the rest sparse
 //   qsa_prep_chunk()   q4_qsa_prep at M = C (-DQSA_PF) + q4_qsa_ring: the chunk's query heads, every block the
 //                      chunk completes (its raw keys from the chunk, positions before pos from the tail ring),
 //                      then the ring's update - the last min(8, C) raw keys (decode's ring after the same ids)
@@ -30,7 +29,7 @@
 //                      pos) or the position-indexed id ring (before pos) - no ring write in the gather
 //   ple_gate_row()     q4_pf_ple_gate: decode's block up to `gated` and its norm `gn` (one row, 4 streams)
 //   ple_conv_row()     q4_pf_ple_conv: the dilated conv over gn of p - 9, p - 6, p - 3 and p, silu, H += out
-//   ple_chunk()        the three launches over a chunk (gate, conv, ring) - Review Focus 4: a row's conv must not
+//   ple_chunk()        the three launches over a chunk (gate, conv, ring) - a row's conv must not
 //                      read a ring slot this chunk overwrites, so the ring is written last
 //
 // What is NOT bit-exact between these and the device: the grouped GEMMs' sums (DPAS order), the sparse flash's
@@ -131,23 +130,16 @@ inline std::vector<uint16_t> gather(const Sorted& st, const uint16_t* x, uint32_
   return g;
 }
 
-// A gemv_bf16-tiled {K, N} weight as row-major bf16 [K][N] (Intel's bf16 shared expert, block 512).
-inline std::vector<uint16_t> untile_bf16(const uint16_t* tiles, uint32_t K, uint32_t N) {
-  std::vector<uint16_t> out(size_t(K) * N);
-  for (uint32_t k = 0; k < K; ++k)
-    for (uint32_t n = 0; n < N; ++n) out[size_t(k) * N + n] = tiles[q4ref::tile_index(K, k, n)];
-  return out;
-}
 // q4_pf_dequant_gu: block e of the gate||up batch as bf16 [2560][1280] (interleave16 kept); block 512 the shared
-// expert - int4 layout-1 (sh4, ours) or bf16 tiles (shb, Intel's): exactly one of the two is non-null.
-inline std::vector<uint16_t> dequant_gu(const uint32_t* gu, const uint32_t* sh4, const uint16_t* shb, uint32_t e) {
+// expert's int4 layout-1 block (sh4).
+inline std::vector<uint16_t> dequant_gu(const uint32_t* gu, const uint32_t* sh4, uint32_t e) {
   if (e < kE) return pf_moe_ref::dequant_block(gu + size_t(e) * q4ref::gate_up_block_words(), kH, 2 * kI);
-  return sh4 ? pf_moe_ref::dequant_block(sh4, kH, 2 * kI) : untile_bf16(shb, kH, 2 * kI);
+  return pf_moe_ref::dequant_block(sh4, kH, 2 * kI);
 }
 // q4_pf_dequant_dn: block e of the down batch as bf16 [640][2560].
-inline std::vector<uint16_t> dequant_dn(const uint32_t* dn, const uint32_t* sh4, const uint16_t* shb, uint32_t e) {
+inline std::vector<uint16_t> dequant_dn(const uint32_t* dn, const uint32_t* sh4, uint32_t e) {
   if (e < kE) return pf_moe_ref::dequant_block(dn + size_t(e) * q4ref::down_block_words(), kI, kH);
-  return sh4 ? pf_moe_ref::dequant_block(sh4, kI, kH) : untile_bf16(shb, kI, kH);
+  return pf_moe_ref::dequant_block(sh4, kI, kH);
 }
 
 // q4_pf_moe_combine for every token of the chunk into y_out [C][2560]: `y` the down GEMM's sorted rows (rne(Σ),
@@ -272,7 +264,7 @@ inline std::vector<uint16_t> sparse_row_eager(const float* q, const uint16_t* kc
   return o;
 }
 
-// --- PLE over a chunk (spec 21-QFN-v1 §2.4; Review Focus 4) ----------------------------------------------------------------
+// --- PLE over a chunk ----------------------------------------------------------------
 // The history of every row of a chunk at `pos` (ids [C] the chunk's tokens): positions >= pos from the chunk,
 // positions before pos from the id ring (slot q % 16, written by earlier chunks / decode steps).
 inline std::vector<loader::Q4PleHistory> ple_ids_chunk(const uint32_t* ids, uint32_t pos, uint32_t C,

@@ -1,4 +1,4 @@
-// Spec 17b T4 (plan 17b's review, Task 2): a crossing that never arrives is a clear error within the bounds, never a
+// review: a crossing that never arrives is a clear error within the bounds, never a
 // hang, and reset() recovers.
 //
 //   for each card r: a clean step, then drop_next(r) - the next step submits only the other card's list, so the

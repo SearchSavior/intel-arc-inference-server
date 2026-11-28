@@ -5,45 +5,43 @@
 #include "loader/small_layout.h"
 #include "model/qwen4exp.h"
 
-// Spec 21-QFN-v1b: Qwen3.8-Flash-Next on the card as device-free arithmetic - the ONE home of every weight
+// Qwen3.8-Flash-Next on the card as device-free arithmetic - the ONE home of every weight
 // allocation's size and of every offset inside a packed block, header-only so the planner
 // (runtime/qwen4exp/qwen4exp_sizes.h, no loader library), the loader (loader/qwen4exp_loader.cc allocates
-// exactly these) and 21-QFN-v1c's kernels' host half share it.
+// exactly these) and kernels' host half share it.
 //
-// Per layer (model::Qwen4ExpDesc's shapes; the forms are the checkpoint's - ours / Intel's):
+// Per layer (model::Qwen4ExpDesc's shapes; the forms are the checkpoint's):
 //
-//   hc_attn, hc_mlp   one allocation per gated residual (Q4HcOffsets):
-//                       down||inject  bf16 gemv_bf16 tiles {K 10240, N 336}: down's 320 rows, block_inject's 4,
-//                                     zero rows 324..335                                   6,881,280 B
-//                       up            bf16 tiles {K 320, N 10240}                          6,553,600 B
-//                       norm          fp32 (1 + w) [10240]                                    40,960 B
-//                     13,475,840 B each, 26,951,680 B a layer
-//                     int8 (Qwen4ExpDesc::hc_int8, PERF-66): each linear as int8 tiles [N/16][K/16][16 k][16 n]
-//                     (n-major always: not the heads' PERF-111 k-major order) followed by its fp16 scales [K/32][N] (one per 32 k of a row,
+//   hc_attn, hc_mlp   one allocation per gated residual (Q4HcOffsets), int8 (the checkpoint ships them bf16):
+//                     each linear as int8 tiles [N/16][K/16][16 k][16 n] (n-major always: not the heads'
+//                     k-major order) followed by its fp16 scales [K/32][N] (one per 32 k of a row,
 //                     loader::quantise_int8_g32_tiled) - the kernels find the scales right after the tiles:
-//                       down||inject  3,440,640 + 215,040 B   up  3,276,800 + 204,800 B   norm  40,960 B
+//                       down||inject  {K 10240, N 336}: down's 320 rows, block_inject's 4, zero rows 324..335
+//                                     3,440,640 + 215,040 B
+//                       up            {K 320, N 10240}  3,276,800 + 204,800 B
+//                       norm          fp32 (1 + w) [10240]  40,960 B
 //                     7,178,240 B each (the final mixer: 7,004,160 B)
 //   GDN layers        qkv||z {2560, 16384} (S 1), a||b bf16 tiles {2560, 128} (96 used), out_proj
-//                     {6144, 2560}: int4 GPTQ layout 0 (words [K/8][N] + f16 scales [K/64][N]) - ours - or
-//                     bf16 tiles - Intel's; the small block make_small_layout(2560, 10240, 48) (conv taps
+//                     {6144, 2560}: int4 GPTQ layout 0 (words [K/8][N] + f16 scales [K/64][N]); the small
+//                     block make_small_layout(2560, 10240, 48) (conv taps
 //                     fp32, -exp(A_log), dt_bias fp32, the gated norm plain w bf16): 164,480 B
 //   QSA layers        q||gate||k||v {2560, 13312} (k at column 12288, v at 12800), the indexer bf16 tiles
-//                     {2560, 640}, o_proj {6144, 2560} (int4 layout 0 or bf16 tiles); the small block
+//                     {2560, 640}, o_proj {6144, 2560} (int4 layout 0; the MTP head's bf16 tiles); the small block
 //                     (Q4QsaSmall): q_norm, k_norm [256], the indexer's q / k norms [128], fp32 (1 + w)
 //   router            bf16 tiles {2560, 528}: rows 0..511 mlp.gate, row 512 shared_expert_gate, 513..527 zero
 //   gate_up, down     int4 layout-1 blocks, block e at q4_gate_up_offset(d, e) = e x 1,740,800 B
 //                     (cols_interleave16(gate, up) {2560, 1280}) and q4_down_offset(d, e) = e x 870,400 B
 //                     ({640, 2560}): 512 x 2,611,200 = 1,336,934,400 B a layer. Each expert's two blocks are
-//                     ONE contiguous range each (spec 22: its host mirror copies or reads one range per
+//                     ONE contiguous range each (its host mirror copies or reads one range per
 //                     expert; its indirection table replaces exactly these two offsets)
-//   shared            ONE allocation: ours int4 - a gate||up layout-1 block then a down block, an expert's
-//                     shapes (2,611,200 B); Intel's bf16 - tiles {2560, 1280} (gate||up interleave16) then
-//                     {640, 2560} (9,830,400 B)
+//   shared            ONE allocation: int4 - a gate||up layout-1 block then a down block, an expert's
+//                     shapes (2,611,200 B); the MTP head's bf16 - tiles {2560, 1280} (gate||up interleave16)
+//                     then {640, 2560} (9,830,400 B)
 //   ple (layer 1)     key||value bf16 tiles {2560, 12800}, then norm_key, norm_query, norm_conv fp32 (1 + w)
 //                     [10240] each, then the conv taps fp32 [10240][4] (Q4PleOffsets): 65,822,720 B
 //
 // Top level: embed bf16 [vocab][hidden] 1,271,398,400 B (device 0, gathered); the final mixer (down {10240,
-// 320} + up + norm: 13,148,160 B) and lm_head (bf16 tiles 1,271,398,400 B, or spec 9's int8 + fp32 row
+// 320} + up + norm: 13,148,160 B) and lm_head (bf16 tiles 1,271,398,400 B, or int8 + fp32 row
 // scales 636,692,480 B) on the last device; the MTP head (when loaded, the last device): its QSA layer at
 // bf16 dense / shared arms with int4 g64 experts, its fc block (Q4MtpFcOffsets) and its own final mixer:
 // 1,518,728,192 B (derived; qwen4exp_repack_test pins the formula). The RoPE table
@@ -60,8 +58,8 @@ inline constexpr size_t q4_layout0_bytes(uint32_t K, uint32_t N) {
 inline constexpr size_t q4_bf16_bytes(uint32_t K, uint32_t N) { return size_t(K) * N * 2; }
 
 // The descriptor of the MTP head's layer: one QSA layer whose dense projections and shared expert are bf16
-// in both checkpoints (21-QFN-v1a's expected_names: `mtp.*` is outside AutoRound's block), its routed experts int4
-// g64 (shipped, or RTN-quantised at load from bf16 - spec 15e's rule, loader/rtn.h).
+// (expected_names: `mtp.*` is outside AutoRound's block), its routed experts int4
+// g64 (shipped, or RTN-quantised at load from bf16 - rule, loader/rtn.h).
 inline model::Qwen4ExpDesc q4_mtp_desc(const model::Qwen4ExpDesc& d) {
   model::Qwen4ExpDesc m = d;
   m.forms.dense = model::Q4Form::Bf16;
@@ -82,22 +80,20 @@ inline size_t q4_gate_up_offset(const model::Qwen4ExpDesc& d, uint32_t e) { retu
 inline size_t q4_down_offset(const model::Qwen4ExpDesc& d, uint32_t e) { return size_t(e) * q4_down_block_bytes(d); }
 
 // --- a hyper-connection block (one gated residual, or the final mixer: no inject rows) ----------------------
-inline constexpr uint32_t kQ4HcGroup = 32;   // the int8 form's k a scale (spec 21-QFN-v2 §7 lever 5: basalt's "hc8")
+inline constexpr uint32_t kQ4HcGroup = 32;   // the int8 form's k a scale (basalt's "hc8")
 inline constexpr size_t q4_hc_i8_bytes(uint32_t K, uint32_t N) {
   return size_t(K) * N + size_t(K / kQ4HcGroup) * N * 2;
 }
 struct Q4HcOffsets {
   uint32_t down_n = 0;                        // 336 (inject) or 320 (the final mixer)
-  bool int8 = false;                          // hc_int8: each linear's scales follow its tiles
   size_t down = 0, up = 0, norm = 0, total = 0;   // byte offsets; total = the allocation
 };
 inline Q4HcOffsets q4_hc_offsets(const model::Qwen4ExpDesc& d, bool inject) {
   Q4HcOffsets o;
   o.down_n = inject ? d.hc_down_rows() : d.hc_low;
-  o.int8 = d.hc_int8;
   o.down = 0;
-  o.up = o.down + (o.int8 ? q4_hc_i8_bytes(d.hc_n(), o.down_n) : q4_bf16_bytes(d.hc_n(), o.down_n));
-  o.norm = o.up + (o.int8 ? q4_hc_i8_bytes(d.hc_low, d.hc_n()) : q4_bf16_bytes(d.hc_low, d.hc_n()));
+  o.up = o.down + q4_hc_i8_bytes(d.hc_n(), o.down_n);   // each linear's scales follow its tiles
+  o.norm = o.up + q4_hc_i8_bytes(d.hc_low, d.hc_n());
   o.total = o.norm + size_t(d.hc_n()) * 4;
   return o;
 }
@@ -239,7 +235,7 @@ inline bool q4_device_has_qsa(const model::Qwen4ExpDesc& d, const model::Q4Place
   return false;
 }
 
-// What ONE decode token reads of layer `layer` (derived; spec 21-QFN-v1 §3's rows): both HCs, the mixer's
+// What ONE decode token reads of layer `layer` (derived; rows): both HCs, the mixer's
 // projections and small block, the router, top_k routed experts' blocks, the shared expert, and on the PLE
 // layer its key||value projection and norms (the 16 table rows are host reads, not counted here).
 inline size_t q4_layer_read_per_token(const model::Qwen4ExpDesc& d, uint32_t layer) {

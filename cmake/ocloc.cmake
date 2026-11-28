@@ -42,7 +42,7 @@ add_custom_target(ocloc_toolchain ALL
 # a per-kernel OPTION removes the failure mode where a new kernel grows a divide
 # and nobody remembers the flag; kernels with no divide and no sqrt (gemv,
 # gemv_bf16, embed_gather, argmax) are unaffected, which the full suite proves
-# every time it stays green (controller ruling 2026-08-25, plan 3 Task 4).
+# every time it stays green.
 #
 # OPTIONS appends further `-cl-` build options for one kernel. One rule:
 # `-cl-denorms-are-zero` is FORBIDDEN project-wide -- the 27B's int4 scales go

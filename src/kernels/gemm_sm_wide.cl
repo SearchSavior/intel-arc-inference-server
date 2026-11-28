@@ -1,10 +1,10 @@
-// gemm_sm_wide.cl - the small-M GEMM past 16 rows (spec 32e, plan 32e Task 2): M = 32 / 64 activation rows against
+// gemm_sm_wide.cl - the small-M GEMM past 16 rows: M = 32 / 64 activation rows against
 // the int4 decode weights through bf16 DPAS, with gemm_sm's per-row arithmetic under another thread shape.
 //
 // gemm_sm (gemm_sm.cl) holds every row's activations of a group beside two accumulator sets in one sub-group, which
 // spills past 16 rows. The wide form keeps gemm_sm's arguments in gemm_sm's order (w, scales, x, out), its output layout
 // out[(s M + m) N + n] (one slice under SPLITK 1) and its grid, so a capture site swaps the variant name, the entry
-// point and the work-group size only. Two thread shapes (plan 34a Task 1 measured them; kernels::SmallMTuning names
+// point and the work-group size only. Two thread shapes (measured; kernels::SmallMTuning names
 // which a shape binds at which M):
 //   RC (row chunk)  the work-group gains a row-chunk dimension: sub-group (column c, K-slice ks, chunk rc) runs rows
 //                   RC rc .. RC rc + RC - 1 against the same 16 weight columns as its siblings (each chunk is
@@ -13,7 +13,7 @@
 //                   block by row block - its A operands, four DPAS into ONE group accumulator, the scale step. 128 GRF.
 // Either way each 8-row block's A operands of k16 steps 0, 1 and 2, 3 come from two 2D block reads of the rows
 // (8 rows x 16 k x 2 blocks; x in elements, width and pitch 2K bytes, height the sub-group's rows) that the DPAS
-// read in place - no row loads and moves (spec 34).
+// read in place - no row loads and moves.
 //
 // Compile-time knobs (src/kernels/CMakeLists.txt, from kernels::small_m_tuning):
 //   M, K, N, S   rows (a multiple of 8, 17..64), the weight shape, the output's split-K slices (S | K/64)
@@ -26,7 +26,7 @@
 //   AHALF        1: the row-chunk shape holds half its A operands at a time (k16 steps 0, 1 for every row block,
 //                then 2, 3) - the 32-row chunk fits 128 GRF, eight threads a vector engine instead of four
 //
-// **Property R (spec 32e; held by tests/kernels/gemm_sm_test.cc):** a DPAS output element is one chain of bf16 x bf16
+// **Property R (held by tests/kernels/gemm_sm_test.cc):** a DPAS output element is one chain of bf16 x bf16
 // products added in k order; which 8-row block or sub-group a row sits in does not enter it. What does - the k
 // pairing and order, the zero accumulator per g64 group, acc += group x scale in fp32, S and the SLM reduce in slice
 // order - is gemm_sm's. So row m at 32 or 64 rows is bitwise row m of gemm_sm at 16 rows of the same shape.

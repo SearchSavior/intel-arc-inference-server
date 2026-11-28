@@ -1,4 +1,4 @@
-// Spec 28 (the special-token logit gap): the engine's PLAIN decode row at one position of a forced context, with the
+// the special-token logit gap: the engine's PLAIN decode row at one position of a forced context, with the
 // per-layer residual taps, for a layer bisection against a CPU reference (tools/oracle/row_taps_ref.py).
 //   probe_row_taps <snapshot> <cases> [--lm-head bf16|int8] [--prefill-backend l0|l0-int8] [--max-len N]
 // Cases file, one case a line: "<label> <prompt ids file> <force ids file> <row> <prefill len> <out stem>".

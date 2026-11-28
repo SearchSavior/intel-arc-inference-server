@@ -5,7 +5,7 @@
 // the same order*, so the device output can be compared **bit for bit**. Every
 // line below has a twin in prep.cl and the two must be edited together.
 //
-// The rounding discipline (plan 3, Task 2 preamble) - torch rounds per op, so
+// The rounding discipline - torch rounds per op, so
 // the engine does too:
 //   * a GEMV's split-K partials are summed in fp32 and rounded to bf16 ONCE -
 //     that bf16 value is the linear's output in the reference;
@@ -22,7 +22,7 @@
 //   1. **`1.0f / sqrt(x)`, never `rsqrt`.** OpenCL's `rsqrt` (and the host's)
 //      is a ~2 ulp approximation with no cross-implementation guarantee, so a
 //      bit-exact comparison through it is not available. Correctly rounded
-//      `sqrt` followed by a correctly rounded divide is (controller ruling,
+//      `sqrt` followed by a correctly rounded divide is (the decision recorded
 //      2026-08-25; docs/12-kernels.md, "Rounding discipline").
 //   2. **The square-accumulate is an explicit `fma`.** `sum += v*v` may or may
 //      not be contracted into a fused multiply-add by either compiler; writing
@@ -104,8 +104,8 @@ inline void res_norm(const float* partials, uint16_t* resid, const float* norm_w
   }
 }
 
-// prep_res_fold / prep_norm_finish: prep_res_norm in two launches (spec 1.5
-// lever L1), and the reference is the same two halves.
+// prep_res_fold / prep_norm_finish: prep_res_norm in two launches,
+// and the reference is the same two halves.
 //
 // Everything per element is prep_res_norm's chain unchanged - same partial
 // order, same two RNE steps - so `resid` out of `res_fold` is bit-identical to

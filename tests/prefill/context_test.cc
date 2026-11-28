@@ -1,5 +1,5 @@
-// The prefill execution context: one ze_context, one immediate list (spec 2.1
-// §3.5). Needs a B70 and the `noop` / `pf_probe_chain` binaries and nothing
+// The prefill execution context: one ze_context, one immediate list.
+// Needs a B70 and the `noop` / `pf_probe_chain` binaries and nothing
 // else -- no checkpoint, so no ctest label.
 //
 // **The 9,000-launch chain is the point of this file.** `gdn_chunk` appends ten
@@ -45,7 +45,7 @@
 
 namespace {
 constexpr uint32_t kN = 4096;        // elements in the chained buffer
-// 9,000 is the margin (spec §8 risk 7): S3's finished L0 backend will append
+// 9,000 is the margin: S3's finished L0 backend will append
 // 8,689 launches per chunk between two waits, and this chain has to cover that
 // without the pass-2 doubling (2 x kExpected = 80,991,000) overflowing uint32_t.
 constexpr uint32_t kLaunches = 9000;

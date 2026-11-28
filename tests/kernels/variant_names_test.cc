@@ -1,6 +1,6 @@
-// Spec 15b: the kernel variant names the runtime builds from a model descriptor.
+// the kernel variant names the runtime builds from a model descriptor.
 // Host-only, no device and no compiled kernels: at Qwen3.8's shapes
-// every name is exactly the one main built before spec 15b (so no binary is
+// every name is exactly the one main built before (so no binary is
 // renamed - the kernel command-line diff covers the build side), and Ornith's
 // shapes add the suffixes of kernels/shape_suffix.h.
 #include <cstdio>
@@ -20,7 +20,7 @@ struct Names {
   std::string embed, gdn, gdn_slots, gated, attn_prep, attn_prep_s1, attn_dec, attn_red, attn_v2;
   std::string pf_embed, pf_ab, pf_gated, pf_conv, pf_wy, pf_scan, pf_prep_q16, pf_attn, pf_flash;
   std::string silu, res_fold, norm_finish, gemv_qkvz, gemv_ab, argmax;
-  // Spec 15 §13: a||b's int4 form, bound when the checkpoint quantised in_proj_a / in_proj_b
+  // a||b's int4 form, bound when the checkpoint quantised in_proj_a / in_proj_b
   // (capture.cc gdn_layer picks by the loaded weight's kind).
   std::string gemv_ab_int4;
 };
@@ -90,7 +90,7 @@ int main() {
   CHECK_EQ(q.gdn_slots, std::string("gdn_step_slots_M2"));
   CHECK_EQ(q.silu, std::string("prep_silu_mul_M1"));
   CHECK_EQ(q.argmax, std::string("argmax_stage1_M1"));
-  // Spec 28c: the DPAS verify attention (src/kernels/CMakeLists.txt's B70_VERIFY_DPAS block), at
+  // the DPAS verify attention (src/kernels/CMakeLists.txt's B70_VERIFY_DPAS block), at
   // Qwen3.8's heads with no suffix; the runtime forms it from the descriptor's heads.
   const model::ModelDesc& qd = model::qwen38();
   CHECK_EQ(kernels::attn_verify_dpas_variant(2, 32, false, qd.fa_q_heads, qd.fa_kv_heads),
@@ -101,7 +101,7 @@ int main() {
            std::string("attn_verify_dpas_M4_T32_KV8"));
   CHECK_EQ(kernels::attn_verify_dpas_variant(4, 32, true), std::string("attn_verify_dpas_M4_T32_KV8"));
 
-  // Ornith: every shape-baking kernel names its own binary (built from spec 15c).
+  // Ornith: every shape-baking kernel names its own binary (built).
   const Names o = names(model::ornith());
   CHECK_EQ(o.embed, std::string("embed_gather_M1_D2048"));
   CHECK_EQ(o.gdn, std::string("gdn_step_M1_GK16V32"));
@@ -126,14 +126,14 @@ int main() {
   CHECK_EQ(o.norm_finish, std::string("prep_norm_finish_M1_K2048_G20_W20"));
   CHECK_EQ(o.gemv_qkvz, std::string("gemv_M1_K2048_N12288_S1_L1"));
   CHECK_EQ(o.gemv_ab, std::string("gemv_bf16_M1_K2048_N128_C16_S16"));
-  // Spec 15 §13: the int4 checkpoint's a||b (the bf16 name above is a checkpoint that keeps
+  // the int4 checkpoint's a||b (the bf16 name above is a checkpoint that keeps
   // in_proj_a / in_proj_b bf16), and its tokenizer's 248077 ids - Qwen3.8's argmax binary.
   CHECK_EQ(o.gemv_ab_int4, std::string("gemv_M1_K2048_N128_S1_L1"));
   CHECK_EQ(o.argmax, std::string("argmax_stage1_M1"));
   // Qwen3.8's checkpoints ship a||b bf16: their int4 row exists in the descriptor
   // (the same contract at K 5120) but no binary is built for it - a capture would name it.
   CHECK_EQ(q.gemv_ab_int4, std::string("gemv_M1_K5120_N128_S1_L1"));
-  // Spec 15c: the MoE block's binaries (src/kernels/CMakeLists.txt's Ornith block) and the
+  // the MoE block's binaries (src/kernels/CMakeLists.txt's Ornith block) and the
   // geometry capture.cc binds them with: the router || shared-gate GEMV at 272 columns,
   // moe_gate_up over 9 slots x 16 work-groups of 256, moe_down over 128 n-tiles of 288.
   const model::MoeDesc& om = model::ornith().moe;

@@ -7,14 +7,14 @@ to understand why the kernel work went where it did, and how to measure a step w
 
 The document has three parts:
 
-1. **Part 1** is the step as the code runs it today: one card, several requests at once, replica, tensor parallel and
+1. **Part 1** is the step as the code runs it: one card, several requests at once, replica, tensor parallel and
    pipeline parallel.
 2. **Part 2** is the first one-card decode profile, kept as the record of the method and its lessons. Its absolute
    numbers come from the first build (a 42.141 ms step, taken to 36.32 ms by the three changes it describes), not
-   today's. Current speeds are in the [README](../README.md#speed).
+   the current step's. Current speeds are in the [README](../README.md#performance).
 3. **The prefill walk** covers how a prompt chunk is made up and timed.
 
-## Part 1: what a step is today
+## Part 1: what a step is
 
 ### Decode on one card, one request
 
@@ -122,7 +122,7 @@ card 0 runs a chunk's first layers and hands its rows to card 1 while starting o
 
 ### Read this before any number below
 
-This profile records the first build, not today's step. Two things it measures have since been replaced: the decode
+This profile records the first build, not the current step. Two things it measures have since been replaced: the decode
 attention (`attn_decode`, now `attn_decode_v2` and its int8-cache twin) and the output head (bf16 then, int8 per row
 now). The method and the lessons still hold; the per-kernel times do not describe the current engine. Part 1 is the
 current step.
@@ -137,8 +137,8 @@ carries a flush an unprofiled list never pays. Four consequences follow:
 - A single run's mean is not an attribution: it carries the instrument's drift. "The attribution floor" below prices
   that drift; read it before believing any difference under about 0.3 ms.
 
-The numbers below are measurements unless a sentence says they are derived (arithmetic over two measurements) or
-estimated (from a model or an extrapolation).
+The numbers below are measurements unless a sentence says they are computed (arithmetic over two measurements) or
+projected (from a model or an extrapolation).
 
 ### How it was measured
 
@@ -152,7 +152,7 @@ an uninstrumented list (an ordinary decode), then builds a second, profiled list
 profiled positions were 4096 to 4127, so 17 attention blocks were live at the then `ATTN_BLOCK` of 256 positions.
 
 The launch count in the first tables, 645, is that run's. The residual-norm split described below turned each of the
-129 `prep_res_norm` sites into two launches, so the walk is now 774, and a run today prints 774 wherever 645 appears.
+129 `prep_res_norm` sites into two launches, so the walk is now 774, and a run prints 774 wherever 645 appears.
 
 Two runs of the same command three minutes apart agreed on the sum of kernel durations to 0.006% (41571.315 against
 41568.965 us) and on the fence wall time to 0.031%. Per-family spreads ran from 0.02% (`attn_decode`) to 2.5%
@@ -168,7 +168,7 @@ isolation ([12-kernels.md](12-kernels.md)).
 |---|---|---|---|---|
 | `gemv` (int4, five shapes) | 256 | 24.629 | 23.995 | +2.6% |
 | `gemv_bf16`, `lm_head` | 1 | 4.376 | 4.351 | +0.6% |
-| `attn_decode` | 16 | 5.782 | (2.360, estimated) | +145% |
+| `attn_decode` | 16 | 5.782 | (2.360, projected) | +145% |
 | `prep_res_norm` | 129 | 2.871 | | |
 | `gemv_bf16`, `a‖b` | 48 | 2.335 | (never probed) | |
 | `gdn_step` | 48 | 0.733 | | |
@@ -186,12 +186,12 @@ in flight.
 | | us per step | us per launch | kind |
 |---|---|---|---|
 | profiled gap (fence wall minus sum of durations) | 851.4 | 1.320 | measured, upper bound |
-| uninstrumented gap | 473 | 0.733 | derived |
+| uninstrumented gap | 473 | 0.733 | computed |
 
-The derived row is the honest one. The bench step is 42.141 ms, of which 0.097 ms is host time outside the fence, so
+The computed row is the honest one. The bench step is 42.141 ms, of which 0.097 ms is host time outside the fence, so
 the fence covers 42.044 ms; the kernel durations sum to 41.571 ms; the difference is 0.473 ms. So kernel count is not a
 lever: 0.473 ms is 1.1% of the step, and fusing kernels just to have fewer of them is not worth it at 0.7 us each. The
-instrument's own cost is 0.379 ms per step (derived), all of it in the gap and none in a kernel's duration.
+instrument's own cost is 0.379 ms per step (computed), all of it in the gap and none in a kernel's duration.
 
 Split by share of the bench step: GEMV 68.8%, `attn_decode` 13.7%, `prep` 8.5%, the `a‖b` GEMV 5.5%, `gdn_step`
 1.7%, the other attention kernels 0.3%, embedding and argmax 0.04%, dispatch 1.1%, host 0.2%. 98.6% of the step is
@@ -207,7 +207,7 @@ the kernels agree: a latency-bound kernel with one load in flight per thread get
 about 60-75 ns. That held at 8, 16, 32, 128 and 320 subgroups across two kernels, sub-linearly at the top (16 times the
 subgroups bought 9.1 times on `a‖b`).
 
-`attn_decode` took 2.45 times its estimate, and four cost models failed to explain why. It measured 5.782 ms in the
+`attn_decode` took 2.45 times its projection, and four cost models failed to explain why. It measured 5.782 ms in the
 step against 2.360 ms extrapolated from a two-point line. Four models, each written down with predictions before the
 run that tested it, missed by 14% to 55%. The first model's "depth-independent term" was an artefact of fitting
 through a point where the one live block held 65 of 256 positions. The lesson: where a quantity has resisted four fits,
@@ -244,7 +244,7 @@ so 0.15 ms per token is all that is left there.
 
 The norm split: RMSNorm's mean is over the whole row, so no tiling inside one launch could help, but two launches did.
 The fold is 60% of the win. The rescale pass, which looked like a formality, is the other 40%, because one work-group
-walked it at 4.5 GB/s. The launch count rose from 645 to 774 (0.095 ms, derived) to save 2.409 ms, a 25:1 trade, and
+walked it at 4.5 GB/s. The launch count rose from 645 to 774 (0.095 ms, computed) to save 2.409 ms, a 25:1 trade, and
 the measured answer to the worry that kernel count matters.
 
 The retile: `ATTN_BLOCK` 32 was 0.070 ms per token better and was rejected because it needs a 101.4 MB `attn_part`
@@ -338,7 +338,7 @@ one extra wait to close each; that costs -2.0%, inside the run-to-run spread.
 
 ### The launch count
 
-The counts below are derived from the walk in `src/runtime/prefill/step.cc` and checked by `prefill_smoke_test`.
+The counts below come from the walk in `src/runtime/prefill/step.cc` and checked by `prefill_smoke_test`.
 Prefill runs entirely on Level Zero. A chunk of C = 2048 positions is 9073 launches with composed attention, or 8449
 with the default flash attention, and 0 host waits; `step_head` adds 5 once per `prefill()`. A chunk of only a few rows
 runs each int4 linear as one launch instead of walking it slab by slab, so a short chunk has far fewer launches.
@@ -363,7 +363,7 @@ The linears are the walk: `linear_l0` is over 60% of a chunk. With one wait per 
 throughput figure, since it adds 15,232 waits. The int8 prefill ([16-int8-prefill.md](16-int8-prefill.md)) attacks the
 GEMM half.
 
-The delta-net scan was the biggest miss in this project's estimates. A projection that widened decode's `gdn_step` to
+The delta-net scan was the biggest miss in this project's projections. A projection that widened decode's `gdn_step` to
 M = 2048 said 15.4 ms per chunk; the first working version measured 984.1 ms, 64 times more. Rewrites, and then the
 split-bf16 DPAS scan, brought it down. A projection that stretches a kernel written for one shape to a
 shape three orders of magnitude away measures nothing.
@@ -371,6 +371,6 @@ shape three orders of magnitude away measures nothing.
 ### Chunk width: fixed and per-position cost
 
 A single-chunk sweep at C = 256, 512, 1024 and 2048, on an older stack, measured 411.5 ms fixed per chunk and 0.852 ms
-per position (derived from a two-point fit). At C = 256 the fixed part is 70% of the chunk, which is why throughput
+per position (from a two-point fit). At C = 256 the fixed part is 70% of the chunk, which is why throughput
 rose with chunk width across that range. The widest chunk is now 4096. The scratch memory is sized by the chunk cap,
 so the width is chosen per session, not changed freely.

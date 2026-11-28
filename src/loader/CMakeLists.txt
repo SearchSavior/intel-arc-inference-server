@@ -7,7 +7,7 @@ find_package(Threads REQUIRED)
 target_include_directories(b70_loader PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(b70_loader PUBLIC b70_l0 b70_model Threads::Threads)
 
-# --- Spec 20c: Kolibri-1 -------------------------------------------------------------------
+# --- Kolibri-1 -------------------------------------------------------------------
 # The Kolibri-1 loader, beside loader.cc (not touched): the host half
 # (kolibri1_repack.cc, kolibri1_rope.cc - no Level Zero, run on any host by
 # tests/loader/kolibri1_repack_test.cc) and the upload onto one or two devices (kolibri1_loader.cc).
@@ -15,7 +15,7 @@ add_library(b70_kolibri_loader STATIC kolibri1_repack.cc kolibri1_rope.cc kolibr
 target_include_directories(b70_kolibri_loader PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(b70_kolibri_loader PUBLIC b70_loader b70_kolibri_model b70_l0)
 
-# --- Spec 21-QFN-v1b: Qwen3.8-Flash-Next (qwen4_exp) -----------------------------------------------------
+# --- Qwen3.8-Flash-Next (qwen4_exp) -----------------------------------------------------
 # The qwen4_exp loader, beside loader.cc and the Kolibri loader (neither touched): the host half
 # (qwen4exp_repack.cc, qwen4exp_ple.cc - no Level Zero, run on any host by tests/loader/qwen4exp_repack_test.cc
 # and qwen4exp_ple_test.cc), the PLE table's pinning into host USM (qwen4exp_ple_usm.cc, Level Zero: its own
@@ -26,11 +26,11 @@ add_library(b70_qwen4exp_loader STATIC qwen4exp_repack.cc qwen4exp_tp_split.cc q
 target_include_directories(b70_qwen4exp_loader PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(b70_qwen4exp_loader PUBLIC b70_loader b70_qwen4exp_model b70_qwen4exp_plan b70_l0)
 
-# --- Spec 19b: the DFlash drafter ----------------------------------------------------------------
+# --- the DFlash drafter ----------------------------------------------------------------
 # Beside the target's loader (not touched): the host half (dflash_repack.cc - the checkpoint held to its config and
 # names, every piece in its device form, no Level Zero: tests/loader/dflash_loader_test.cc runs it on any host) and
 # the upload beside a loaded target (dflash_loader.cc: loader::load_drafter).
-# Spec 19 v3c: + dflash_tp_split.cc - a TP card's half of every drafter linear, on the host.
+# + dflash_tp_split.cc - a TP card's half of every drafter linear, on the host.
 add_library(b70_dflash_loader STATIC dflash_repack.cc dflash_loader.cc dflash_tp_split.cc flash_next_dflash.cc)
 target_include_directories(b70_dflash_loader PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(b70_dflash_loader PUBLIC b70_loader b70_dflash_model b70_l0)

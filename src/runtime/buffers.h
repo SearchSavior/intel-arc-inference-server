@@ -15,13 +15,13 @@ class CmdList;
 
 namespace runtime {
 
-// The decode step's allocations, split three ways (spec 2 §3.6, plan 6b Task 1)
+// The decode step's allocations, split three ways
 // **without moving one byte of decode's**:
 //
 //   PersistentBuffers - everything that survives a token boundary and is SHARED
 //                       between the captured decode list and the prefill path.
 //   DecodeScratch     - decode's per-step scratch, sized by kM = 8.
-//   PrefillScratch    - the prefill path's per-chunk scratch, sized by its chunk cap (plan 5d).
+//   PrefillScratch    - the prefill path's per-chunk scratch, sized by its chunk cap.
 //
 // `DecodeBuffers` survives as a **view** over the first two, with every public
 // field name it ever had, so `capture.cc`'s 129 `res_norm` sites and its 17
@@ -29,36 +29,36 @@ namespace runtime {
 // byte for byte. Its `(ctx, max_len)` constructor still OWNS both groups, so
 // every existing construction site compiles and behaves exactly as before.
 //
-// **Ruling R7: `PrefillScratch` is allocated lazily**, on the first
+// **`PrefillScratch` is allocated lazily**, on the first
 // `Engine::prefill()`. A decode-only Engine therefore has byte-identical device
-// residency to today's, which is what makes spec §6.5 ("decode is untouched")
+// residency to today's, which is what makes ("decode is untouched")
 // checkable rather than argued.
 //
-// **The sizes come from runtime/buffer_sizes.h** (spec 6 §10, max_len auto): each
+// **The sizes come from runtime/buffer_sizes.h** (max_len auto): each
 // struct inherits its constants and a static `sizes(max_len, desc)` from a `*Dims`
 // base there, and its constructor allocates exactly what `sizes()` returns - the one
 // formula the memory planner (runtime/memory_plan.h) adds up before allocating.
 
 // Everything that survives a token boundary. Layouts are decode's, unchanged.
-// kConvRing = 32 (ring depth >= M + 3, spec §9.4; 32 since open-work 28): PersistentDims.
+// kConvRing = 32 (ring depth >= M + 3; 32 now): PersistentDims.
 struct PersistentBuffers : PersistentDims {
-  // Spec 14: per-layer state is sized from the model descriptor (gdn_layers,
+  // per-layer state is sized from the model descriptor (gdn_layers,
   // fa_layers); there is no default - a caller has to say which model.
-  // Spec 12b: `kv` is the KV cache's form (`--kv-cache`); kv_k / kv_v are laid out by
+  // `kv` is the KV cache's form (`--kv-cache`); kv_k / kv_v are laid out by
   // `kv_lay` (runtime/buffer_sizes.h KvLayout) - at bf16 exactly today's allocation.
   PersistentBuffers(l0::Context& ctx, uint32_t max_len, const model::ModelDesc& desc,
                     KvCache kv = default_kv_cache());
-  // Spec 16b (pipeline parallel): one stage's state - `gdn_layers` GDN and `fa_layers` FA
+  // pipeline parallel: one stage's state - `gdn_layers` GDN and `fa_layers` FA
   // slices (PersistentDims::stage_sizes), in the same layout and allocation order.
   PersistentBuffers(l0::Context& ctx, uint32_t max_len, const model::ModelDesc& desc, KvCache kv,
                     uint32_t gdn_layers, uint32_t fa_layers);
 
   l0::Mem control;        // shared, sizeof(Control)
-  // Spec 15b: the widths are the descriptor's; the brackets give Qwen3.8's.
+  // the widths are the descriptor's; the brackets give Qwen3.8's.
   l0::Mem gdn_state;      // fp32 [gdn_layers][v-heads 48][128 k][128 v] = 150.99 MB (Qwen3.8: 48)
   l0::Mem conv_ring;      // bf16 [gdn_layers][16][conv dim 10240]       = 15.73 MB (Qwen3.8)
   l0::Mem kv_k, kv_v;     // bf16 [fa_layers][max_len][kv-heads 4][256] each = 536.87 MB each @16384 (Qwen3.8: 16)
-                          // int8 (spec 12b): [fa_layers][max_len][4][256] int8 + [fa_layers][max_len][4] fp16
+                          // int8: [fa_layers][max_len][4][256] int8 + [fa_layers][max_len][4] fp16
   uint32_t max_len;
   KvLayout kv_lay;        // the form and the layout of kv_k / kv_v (fa_layers layers)
 
@@ -66,7 +66,7 @@ struct PersistentBuffers : PersistentDims {
   // The five fills Engine::reset() does, in the order the constructor does
   // them. It is one place, so "reset writes exactly what construction wrote"
   // is a property of the code rather than of two lists agreeing.
-  // PERF-90: the KV only at positions [0, kv_end) of every layer (and at int8 their
+  // the KV only at positions [0, kv_end) of every layer (and at int8 their
   // scales) - Engine::reset passes the positions written since the last zero; the
   // rest is still zero, so the bytes match a whole fill.
   void zero(l0::CmdList& imm, uint32_t kv_end = UINT32_MAX);
@@ -83,7 +83,7 @@ struct DecodeScratch : DecodeScratchDims {
   // chose it - are DecodeScratchDims's (runtime/buffer_sizes.h).
   DecodeScratch(l0::Context& ctx, uint32_t max_len, const model::ModelDesc& desc, uint32_t rows = kWideM);
 
-  // Spec 15b: hidden, head counts and widths are the descriptor's (Qwen3.8 in brackets).
+  // hidden, head counts and widths are the descriptor's (Qwen3.8 in brackets).
   l0::Mem resid;          // bf16 [M][hidden 5120]
   l0::Mem x;              // bf16 [M][max(intermediate, 2 x hidden)]  (prep output; Qwen3.8 17408)
   l0::Mem partials;       // fp32 [max S][M][max N] (Qwen3.8 [8][M][34816]) = 8.91 MB
@@ -96,7 +96,7 @@ struct DecodeScratch : DecodeScratchDims {
   l0::Mem attn_out;       // bf16 [M][6144]
   l0::Mem logits;         // fp32 [M][248320] = 7.95 MB
   l0::Mem argmax_part;    // fp32+idx pairs, stage-1 output: [M][243][2]
-  // Spec 15c: a MoE model's router logits, route rows and SiLU x up rows - one
+  // a MoE model's router logits, route rows and SiLU x up rows - one
   // allocation at runtime::moe_scratch_layout's offsets; null on a dense model.
   std::unique_ptr<l0::Mem> moe;
 
@@ -107,42 +107,42 @@ struct DecodeScratch : DecodeScratchDims {
 };
 
 // The prefill path's per-chunk scratch. Every size is derived from
-// `model::Qwen35`, the model descriptor (spec 15b), the chunk cap and `max_len`; the totals are
+// `model::Qwen35`, the model descriptor, the chunk cap and `max_len`; the totals are
 // pinned by tests/runtime/buffers_test.cc with the arithmetic spelled out there.
 //
-// **Plan 5d: the chunk cap (`kC` below, `chunk_cap()`) is a session value, 2048 or 4096**
+// **the chunk cap (`kC` below, `chunk_cap()`) is a session value, 2048 or 4096**
 // (PrefillScratchDims::kCDefault / kCMax), chosen by the memory planner
-// (runtime::prefill_chunk_cap_that_fits, context first). Ruling A13's
-// paragraph stands for the 2048 default. The int8 path at 4096 rows (2026-11-01 / 11-06, plan
-// 5d "As built"): the linears alone gain nothing (h8 -1.1 %), the whole prefill +4.2 % at
+// (runtime::prefill_chunk_cap_that_fits, context first). The paragraph below
+// stands for the 2048 default. The int8 path at 4096 rows (2026-11-01 / 11-06):
+// the linears alone gain nothing (h8 -1.1 %), the whole prefill +4.2 % at
 // pp4096, +5.3 % at 32k, +1.5 % at 128k (the other per-chunk fixed costs halve) - below the
 // plan's +5 % bar at pp4096, so 2048 stays the engine's default; the CLIs take 4096 when the plan has room
-// (cli/max_len.h settle_chunk_cap; Qwen3.8 since open-work 18).
+// (cli/max_len.h settle_chunk_cap; Qwen3.8).
 //
-// **kC = 2048, not plan 6b's 4096 - ruling A13, and every byte was recomputed
-// rather than halved.** Basis (spec §3.3, progress ledger): four of P2's six
+// **kC = 2048, not 4096 - and every byte was recomputed
+// rather than halved.** Basis (progress ledger): four of P2's six
 // production shapes reach their best rate at M = 2048 and every shape but
 // out/o_proj is slower at 4096; the counterweight (the dequant scratch is
 // written once per chunk, so its share doubles) was weighed and the two nearly
 // cancel over a 4096-token prefill, leaving 2048 ahead on time and **halving
 // the activation scratch** on a part already resident at ~17-19 GB.
 //
-// **The `M = 64` attention route is NOT here - ruling A14 retired it.** Plan
-// 6b's `attn_q` / `attn_gate` / `attn_part` (408,944,640 B, of which
+// **The `M = 64` attention route is NOT here - it was retired.** The earlier
+// `attn_q` / `attn_gate` / `attn_part` (408,944,640 B, of which
 // `attn_part` alone was 405,798,912) existed only to feed decode's
 // `attn_decode`/`attn_reduce` recompiled at M = 64, and the composed path
 // (QKᵀ GEMM + our causal softmax + PV GEMM) deletes both kernels from prefill.
-// In their place are plan 6d-composed's six fields - `pf_q`, `pf_attn`,
+// In their place are six fields - `pf_q`, `pf_attn`,
 // `pf_s`, `pf_p`, `pf_o`, `pf_rowsum` - sized here **now**, at that plan's own
 // figures, so L3 lands without resizing this struct. `pf_kt` is deliberately
 // absent: the batched-GEMM probe
 // measured `transB` native and bitwise identical to a packed operand, so the
 // transpose fallback is not built.
 struct PrefillScratch : PrefillScratchDims {
-  // kCDefault = 2048 (ruling A13), kCMax = 4096 (plan 5d), kGdnChunk = 64 and kNormGroups:
+  // kCDefault = 2048, kCMax = 4096, kGdnChunk = 64 and kNormGroups:
   // PrefillScratchDims. `kC` in the comments below is this scratch's chunk_cap().
 
-  // Throws std::invalid_argument for a cap check_prefill_chunk_cap refuses. `kv8_len` (3j): the most positions one
+  // Throws std::invalid_argument for a cap check_prefill_chunk_cap refuses. `kv8_len`: the most positions one
   // sequence holds - the pool's per-request cap; 0 = max_len (one sequence, and the two-card pipeline).
   PrefillScratch(l0::Context& ctx, uint32_t max_len, const model::ModelDesc& desc, uint32_t chunk_cap,
                  uint32_t kv8_len = 0);
@@ -157,71 +157,71 @@ struct PrefillScratch : PrefillScratchDims {
   l0::Mem mixer_out;    // bf16 [kC][6144]    (out_proj / o_proj input, R2)
   l0::Mem logits;       // fp32 [1][248320]   (last position only)
   l0::Mem argmax_part;  // fp32 [1][243][2]
-  // gdn_chunk's own scratch (plan 6b Tasks 6-8)
+  // gdn_chunk's own scratch
   l0::Mem gdn_xb;       // bf16 [kC][10240]  conv+SiLU, then l2normed in place
   l0::Mem gdn_seed;     // bf16 [3][10240]   the ring's last 3 positions
   l0::Mem gdn_g;        // fp32 [kC][48]     the intra-chunk cumulative gate
   l0::Mem gdn_beta;     // fp32 [kC][48]
   l0::Mem gdn_A;        // fp32 [kC/kGdnChunk][48][64][64]  A, then T in place
   l0::Mem gdn_A2;       // fp32 [kC/kGdnChunk][48][64][64] in size; holds the packed hi / lo
-                        // bf16 words (2,560 uints per tile, runtime/prefill/gdn_a2_pack.h, 3n)
+                        // bf16 words (2,560 uints per tile, runtime/prefill/gdn_a2_pack.h)
   l0::Mem gdn_w, gdn_u; // bf16 [kC][48][128] each
-  // composed attention (plan 6d-composed Task 5's fields, allocated here)
-  l0::Mem pf_q;         // bf16 [kC][24][256]  RoPE'd queries (ruling A9)
+  // composed attention (fields, allocated here)
+  l0::Mem pf_q;         // bf16 [kC][24][256]  RoPE'd queries
   l0::Mem pf_attn;      // bf16 [kC][24][256]  attn_chunk's output, pre-gate
   // pf_s / pf_p (the composed path's S and P, [s_heads()][kC][max_len]) are lazy since
-  // spec 6: pf_s_buffer() / pf_p_buffer() below.
+  // pf_s_buffer() / pf_p_buffer() below.
   l0::Mem pf_o;         // fp32 [24][kC][256]           O = PV, all heads
   l0::Mem pf_rowsum;    // fp32 [24][kC]
-  // Spec 15d: a MoE model's routing, sorted rows, expert activations and the per-chunk
+  // a MoE model's routing, sorted rows, expert activations and the per-chunk
   // expert weight batch - one allocation at runtime::moe_prefill_layout's offsets; null
   // on a dense model (runtime/prefill/moe.cc).
   std::unique_ptr<l0::Mem> moe;
   uint32_t max_len;
-  // 3j: the positions kv8_raw_buffer() holds, K's then V's at k + kv8_len x kv-heads x 256. One sequence prefills at
+  // The positions kv8_raw_buffer() holds, K's then V's at k + kv8_len x kv-heads x 256. One sequence prefills at
   // a time and its rows are slot-relative (kv_base apart), so with several sequences it is the per-request cap, not
   // max_len (the pool's positions) - runtime::plan_pool counts it the same way.
   uint32_t kv8_len;
 
-  // The most rows a chunk may have in this scratch (plan 5d): every per-chunk buffer above
+  // The most rows a chunk may have in this scratch: every per-chunk buffer above
   // has this many. Every site that bounds a chunk asks it.
   uint32_t chunk_cap() const { return chunk_cap_; }
   size_t bytes() const;
-  // The model this scratch was sized for (spec 15b: its widths are the descriptor's).
+  // The model this scratch was sized for (its widths are the descriptor's).
   const model::ModelDesc& desc() const { return *desc_; }
   // Heads that share one QKᵀ / softmax launch on the composed attention path:
   // one GQA group (6 on Qwen3.8, 8 on Ornith: ModelDesc::fa_gqa). A tile spanning
   // a group boundary would need two B pointers in one batched launch, which is
-  // why it is the group and not A14's illustrative 4 (plan 6d-composed, "The
+  // why it is the group and not A14's illustrative 4 ("The
   // head tile Lh").
   uint32_t s_heads() const { return desc_->fa_gqa(); }
   // What `attn_chunk` divides by to pick its head tile at the actual depth
-  // (plan 6d-composed Task 4 Step 3). One accessor, so the rule reads the
+  // One accessor, so the rule reads the
   // allocation instead of a second copy of the constant.
-  // 0 until the composed path has run (spec 6).
+  // 0 until the composed path has run.
   size_t pf_s_bytes() const { return pf_s ? pf_s->size() : 0; }
 
-  // Spec 2.1 §3.3: the l0 backend's expansion, allocated on first use (ruling R7's pattern one
+  // the l0 backend's expansion, allocated on first use (pattern one
   // level down) so a session pays only for the backend it runs.
   l0::Mem& slab_buffer();      // L0: bf16 [widest int4 K][1024] (Qwen3.8 35,651,584 B = 17408*1024*2;
-                               // spec 15d: Ornith's 4096, out_proj / o_proj)
-  // Spec 6 (plan 6b): the composed attention's score scratch, allocated on the first
+                               // Ornith's 4096, out_proj / o_proj)
+  // the composed attention's score scratch, allocated on the first
   // composed `attn_chunk` (the tests' reference, set_attn_mode_for_test). The
   // flash path never touches them; int8 flash uses its smaller kv8_raw_buffer instead.
   l0::Mem& pf_s_buffer();      // fp32 [s_heads()][kC][max_len]  S = QK^T
   l0::Mem& pf_p_buffer();      // bf16 [s_heads()][kC][max_len]  P = softmax(S)
   l0::Mem& kv8_raw_buffer();   // bf16 [2][kv8_len][4][256], exact int8 values, scales applied by flash
-                               // (PERF-107: a tp card's l0-int8 split chunk, its own rows as their rotated bf16)
-  // Phase 3 Task 2 (MoE, l0): weight `w`'s pf_gemm B slab, `bytes` long, allocated on the first call (`fresh` true:
+                               // (a tp card's l0-int8 split chunk, its own rows as their rotated bf16)
+  // MoE, l0: weight `w`'s pf_gemm B slab, `bytes` long, allocated on the first call (`fresh` true:
   // the caller fills it - prefill::tiled_slab) and kept for the session; runtime::route_slab_bytes counts them.
   l0::Mem& gemm_slab(const void* w, size_t bytes, bool& fresh);
-  // Open-work 38: weight `w`'s slab if gemm_slab made one, else null (linear_l0 reads a resident bf16 linear).
+  // weight `w`'s slab if gemm_slab made one, else null (linear_l0 reads a resident bf16 linear).
   const l0::Mem* find_gemm_slab(const void* w) const {
     const auto it = gemm_slabs_.find(w);
     return it == gemm_slabs_.end() ? nullptr : &it->second;
   }
   size_t lazy_bytes() const;
-  // The lazy allocations (PrefillLazySizes' names), null until their accessor above makes them. Spec 39: public so the
+  // The lazy allocations (PrefillLazySizes' names), null until their accessor above makes them. Public so the
   // reflected walks reach them; the accessors are the way in.
   std::unique_ptr<l0::Mem> slab, pf_s, pf_p, kv8_raw;
 
@@ -235,7 +235,7 @@ struct PrefillScratch : PrefillScratchDims {
   std::map<const void*, l0::Mem> gemm_slabs_;
 };
 
-// Spec 8 (plan 8b): the MTP head's state, allocated ONLY when the model carries the
+// the MTP head's state, allocated ONLY when the model carries the
 // head (`loader::load(..., mtp = true)`); an Engine without it allocates none of this.
 //
 //   hctl       the head's own `Control` block (shared): its embed_gather, attention and
@@ -253,14 +253,14 @@ struct PrefillScratch : PrefillScratchDims {
 //   logits     fp32 [kMaxK][kVocab]: draft i's logits (q_i for the host sampler).
 struct MtpBuffers : MtpDims {
   // kSlots = 4 (M <= 4: K <= 3 drafts + the pending token), kMaxK = 3: MtpDims.
-  // `kv` (spec 12b): the head's KV is in the main cache's form - one layer of KvLayout.
-  // `slots` (spec 19a, plan 19a Task 4): the GDN state slots, kSlots (4) for every engine
+  // `kv`: the head's KV is in the main cache's form - one layer of KvLayout.
+  // `slots`: the GDN state slots, kSlots (4) for every engine
   // and pipeline stage; tools/probe/probe_mtp_steps alone builds a second set at 8 for its
   // verify lists at M = 5..8 (build_verify binds `gdn_step_slots_M<M>_N8` over them).
-  // `seqs` (spec 13c): the engine's sequence slots - gdn_spec and hh hold every further sequence's too (MtpDims::sizes).
+  // `seqs`: the engine's sequence slots - gdn_spec and hh hold every further sequence's too (MtpDims::sizes).
   MtpBuffers(l0::Context& ctx, uint32_t max_len, const model::ModelDesc& desc,
              KvCache kv = default_kv_cache(), uint32_t slots = kSlots, uint32_t seqs = 1);
-  // Spec 17d: a tensor-parallel card's (MtpDims::tp_sizes): the GDN slots at the card's shapes, the head's KV layer
+  // a tensor-parallel card's (MtpDims::tp_sizes): the GDN slots at the card's shapes, the head's KV layer
   // at the whole head's.
   MtpBuffers(l0::Context& ctx, uint32_t max_len, const model::ModelDesc& card, const model::ModelDesc& head,
              KvCache kv);
@@ -276,12 +276,12 @@ struct MtpBuffers : MtpDims {
   // GDN state slots: slot 0 is gdn_state, gdn_spec holds slots - 1 more. A verify list
   // at M rows needs M <= slots; row m writes slot (live + m) % slots.
   uint32_t slots = kSlots;
-  uint32_t seqs = 1;   // spec 13c: the sequence slots gdn_spec / hh are sized for
+  uint32_t seqs = 1;   // the sequence slots gdn_spec / hh are sized for
 
   size_t bytes() const;
   // What Engine::reset() zeroes when MTP is on (all of it: the head's KV rows are
   // only ever read after being written, but a reset session must not depend on it).
-  // PERF-90: kv_end as PersistentBuffers::zero's.
+  // kv_end as PersistentBuffers::zero's.
   void zero(l0::CmdList& imm, uint32_t kv_end = UINT32_MAX);
 
  private:
@@ -289,7 +289,7 @@ struct MtpBuffers : MtpDims {
              const KvLayout& kv, uint32_t slots, uint32_t seqs);   // the delegate
 };
 
-// Spec 13c (plan 13c Task 2): an engine's further sequence slots - what PersistentBuffers (slot 0's state, the KV at
+// an engine's further sequence slots - what PersistentBuffers (slot 0's state, the KV at
 // every slot's positions) and MtpBuffers (with MTP: every slot's GDN states and hh rows, MtpDims' `seqs`) do not hold.
 // Allocated only with seqs > 1; sizes SlotDims::sizes (runtime/buffer_sizes.h):
 //
@@ -297,7 +297,7 @@ struct MtpBuffers : MtpDims {
 //   rings     slots 1..seqs-1's conv ring, one whole-model ring each, slot-major
 //   controls  shared: their Control blocks, their head Control blocks, the row lists' Control / head Control /
 //             gather Control and the two row tables, at SlotDims' offsets
-//   pages     device: the KV page table (plan 19v3b Task 0), `kv_pages` u32 - the engine writes it; zero() keeps it
+//   pages     device: the KV page table, `kv_pages` u32 - the engine writes it; zero() keeps it
 struct SlotBuffers : SlotDims {
   SlotBuffers(l0::Context& ctx, const model::ModelDesc& desc, uint32_t seqs, bool mtp, uint32_t kv_pages);
   std::unique_ptr<l0::Mem> states;
@@ -311,12 +311,12 @@ struct SlotBuffers : SlotDims {
   uint8_t* control_block(size_t off) const { return controls.as<uint8_t>() + off; }
 };
 
-// Spec 39: Engine's own prefill allocations (EnginePrefillSizes), each null until the first prefill that needs it.
+// Engine's own prefill allocations (EnginePrefillSizes), each null until the first prefill that needs it.
 struct EnginePrefillBuffers {
   std::unique_ptr<l0::Mem> mtp_hid, df_taps;
 };
 
-// Spec 39: runtime::Engine's own allocations (EngineSizes, runtime/buffer_sizes.h: what each is and when it is made),
+// runtime::Engine's own allocations (EngineSizes, runtime/buffer_sizes.h: what each is and when it is made),
 // each null until the engine makes it from its EngineSizes member.
 struct EngineBuffers {
   std::unique_ptr<l0::Mem> tap, df_slots, gdn_pend, gdn_x, conv_x, head_gate;
@@ -324,7 +324,7 @@ struct EngineBuffers {
   void zero(l0::CmdList& imm);   // the zero_on_reset ones: the drafter's slots
 };
 
-// Spec 39: each group holds exactly one allocation of each of its sizes struct's members (by name), so bytes() and
+// each group holds exactly one allocation of each of its sizes struct's members (by name), so bytes() and
 // zero() walk the annotations (runtime/gpu_state.h) and a buffer outside the plan does not compile.
 static_assert(gs::buffers_problem<l0::Mem, PersistentBuffers, PersistentSizes>().empty(),
               gs::buffers_problem<l0::Mem, PersistentBuffers, PersistentSizes>());
@@ -366,9 +366,9 @@ struct DecodeBuffers {
   // --- per-step scratch (overwritten every token) ---
   l0::Mem &resid, &x, &partials, &ab_out, &norm_sumsq, &gdn_o, &attn_q, &attn_gate,
       &attn_part, &attn_out, &logits, &argmax_part;
-  l0::Mem* moe;   // spec 15c: DecodeScratch::moe, null on a dense model
+  l0::Mem* moe;   // DecodeScratch::moe, null on a dense model
   uint32_t max_len;
-  KvLayout kv_lay;   // spec 12b: kv_k / kv_v's form and layout (PersistentBuffers::kv_lay)
+  KvLayout kv_lay;   // kv_k / kv_v's form and layout (PersistentBuffers::kv_lay)
 
   size_t persistent_bytes() const;   // printed at startup, asserted by the test
   size_t scratch_bytes() const;

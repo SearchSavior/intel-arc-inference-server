@@ -29,9 +29,8 @@
 #define MIX_ROW get_group_id(0)
 #define MIX_STREAM get_group_id(1)
 #endif
-// INK_GLUE_BF16 (prompt pass, lossy): the rows kept between glue kernels - the cross-pass messages and the
-// controllers' mixed rows - are stored as bf16 (one rounding at the store); every sum stays fp32. Off, the
-// rows are fp32 and the text below is the exact path.
+// The prompt pass (INK_PREFILL) keeps the rows passed between glue kernels - the cross-pass messages and the
+// controllers' mixed rows - as bf16 (one rounding at the store); every sum stays fp32. Decode keeps them fp32.
 // Decode runs one work-group a row, so each lane's strided loop over the row is unrolled (H / WG steps) and its loads
 // are in flight together: the same sums in the same order. The prompt pass has the rows to hide the latency.
 #if H % WG != 0
@@ -67,7 +66,7 @@ inline void ink_tree_sums(float* x, uint n, uint lane, __local float* scratch) {
 #else
 #define GLUE_SG
 #endif
-#if INK_GLUE_BF16
+#if INK_PREFILL
 #define GLUE_T ushort
 #define GLUE_LOAD(x) bf16f(x)
 #define GLUE_STORE(x) rne_bf16(x)

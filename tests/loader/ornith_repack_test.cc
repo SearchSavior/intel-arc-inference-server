@@ -1,4 +1,4 @@
-// Spec 15c: the MoE layer repack (loader/moe.h) on a synthetic checkpoint, host-only.
+// the MoE layer repack (loader/moe.h) on a synthetic checkpoint, host-only.
 //
 // The test WRITES its fixture - a one-layer safetensors checkpoint in the per-expert
 // GPTQ naming loader/moe_layout.h assumes (AutoRound's export), at a small MoE shape
@@ -11,14 +11,14 @@
 //   2. EVERY expert block (shared last) of gate||up and down: each nibble and scale of
 //      the layout-1 tiles equals its source column - gate||up interleaved in 16-column
 //      blocks - in the block of THAT expert. Every expert's weights are distinct, so a
-//      wrong block stride or a swapped expert fails here (spec 15c Review Focus 2);
+//      wrong block stride or a swapped expert fails here;
 //   3. the per-expert FUSED form (`experts.E.gate_up_proj`, gate = first half) repacks
 //      to the same bytes as the separate form of the same weights;
 //   4. g128 scales on one expert are expanded onto g64 (LinearSrc::classify's rule);
 //   5. the refusals: a missing expert, an int4 router, mixed per-expert forms, a
 //      shape that is not the descriptor's;
 //   6. moe_layer_bytes at Ornith's real shape (the planner's and the loader's figure);
-//   7. spec 20 §9: the same weights written as compressed-tensors pack-quantized
+//   7. The same weights written as compressed-tensors pack-quantized
 //      (weight_packed [N][K/8] + weight_scale [N][K/g] + weight_shape, g128 on one
 //      expert) repack to the same bytes - the MoE experts go through LinearSrc::classify's
 //      one conversion point.
@@ -77,7 +77,7 @@ Packed random_packed(uint32_t K, uint32_t N, std::mt19937& rng, uint32_t group =
   for (uint16_t& s : p.scales) s = common::f32_to_f16(sd(rng));
   return p;
 }
-// Spec 20 §9: write int4 linears as compressed-tensors pack-quantized instead of GPTQ.
+// write int4 linears as compressed-tensors pack-quantized instead of GPTQ.
 bool g_ct = false;
 
 void add_packed(std::map<std::string, Tensor>& ts, const std::string& prefix, const Packed& p) {
@@ -366,7 +366,7 @@ int main() {
         "the descriptor says"));
   fs::remove(root);
 
-  // 6: Ornith's real figures (loader/moe_layout.h's derivation, spec 15 §2).
+  // 6: Ornith's real figures (loader/moe_layout.h's derivation).
   const model::ModelDesc& o = model::ornith();
   const loader::MoeLayerBytes ob = loader::moe_layer_bytes(o);
   CHECK_EQ(ob.router, size_t(1114112));          // 272 x 2048 x 2

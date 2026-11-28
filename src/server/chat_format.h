@@ -7,7 +7,7 @@
 //   Qwen        Qwen3.8 (and anything not listed): the template reads
 //               enable_thinking only; the output opens with reasoning when the prompt ends
 //               in "<think>\n"; tool calls are Qwen XML (server/toolcall.h).
-//   Kolibri     Kolibri-1 (model_type kolibri1, spec 20e): ChatML; the template also reads the
+//   Kolibri     Kolibri-1 (model_type kolibri1): ChatML; the template also reads the
 //               request's chat_template_kwargs (reasoning_effort none | minimal | low | medium |
 //               high | xhigh | max, enable_thinking, preserve_thinking); the MODEL opens its
 //               reasoning with <think> (the prompt never ends in it), so the output parser keys
@@ -16,7 +16,7 @@
 //               message's list of text parts is joined with "\n" first (vLLM's "string" content
 //               format). EOS [127906, 127901] and the sampling defaults (generation_config.json:
 //               T 1.0, top-p 0.97, top-k 128 - Options::sampling_defaults) are b70-serve's.
-//   Inkling     Inkling 2 Mini (model_type inkling2_loop, spec 41f): the template reads the request's
+//   Inkling     Inkling 2 Mini (model_type inkling2_loop): the template reads the request's
 //               chat_template_kwargs - reasoning_effort (none | minimal | low | medium | high | xhigh | max, or
 //               a number in [0, 0.99]; the template's default 0.9), which it writes into a system message:
 //               there is no hard "thinking off", `none` is effort 0; enable_thinking false (top-level or a
@@ -45,7 +45,7 @@ struct ChatFormat {
   const char* name() const;
   // The request's chat_template_kwargs reach the template beside enable_thinking.
   bool template_kwargs() const { return kind == Kind::Kolibri || kind == Kind::Inkling; }
-  // The template reads every message's content as a string (spec 20e: Kolibri-1).
+  // The template reads every message's content as a string (Kolibri-1).
   bool string_content() const { return kind == Kind::Kolibri; }
 };
 

@@ -1,5 +1,5 @@
 #pragma once
-// Spec 17a: the TP all-reduce's crossing protocol, as host code over 32-bit words - the mirror of
+// the TP all-reduce's crossing protocol, as host code over 32-bit words - the mirror of
 // tools/probe/probe_tp.cl's tp_send / tp_wait (line for line) and the CPU-sum step probe_tp's host thread runs for
 // routes (H) host-bar and (H') host-read. tests/runtime/tp_crossing_protocol_test.cc runs it on host threads (two
 // "cards" and the CPU); probe_tp uses cpu_sum_chunk itself on the GPU machine, with an sfence for the write-combined BAR.
@@ -14,10 +14,10 @@
 //   [slot 0 data | slot 1 data | trailers [2][G] | pad to 4 KiB | flags [2][G] x 16 words | pad to 4 KiB]
 //
 // Per chunk j at call n (n = 1, 2, ... from a counter the kernel owns, one per work-group, so replays with frozen
-// arguments progress - spec 16 §2):
+// arguments progress):
 //   send:  data stores, trailer[slot][j] = n, a system-scope release fence, flag[slot][j] = n (release store);
 //   wait:  spin (bounded) on flag[slot][j] == n with acquire loads; trailer[slot][j] must be n, else the flag came
-//          without its data - STALE (the "silent hand-off" spec 16 §2 warns about); the data read with
+//          without its data - STALE (the "silent hand-off" failure); the data read with
 //          system-scope loads; the first failure recorded in state, the list allowed to finish.
 // The cross-card add is in ONE fixed order on every route: card 0's word + card 1's (combine). Routes (H) / (H'):
 // the CPU waits on both mailboxes, adds in that order, and sends the sum on with the same send; a failure it saw

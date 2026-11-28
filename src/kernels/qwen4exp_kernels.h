@@ -9,7 +9,7 @@
 #include "kernels/prefill/pf_kernels.h"
 #include "model/qwen4exp.h"
 
-// Spec 21-QFN-v1c: Qwen3.8-Flash-Next's decode binaries by name - the host half of the spec 21-QFN-v1c block in
+// Qwen3.8-Flash-Next's decode binaries by name - the host half of the block in
 // src/kernels/CMakeLists.txt, in its own header so kernels.h (shared with every branch in flight) is not
 // edited. Every family-only binary is prefixed `q4_` and carries in its name every define its code depends
 // on, so a host / device disagreement names a binary that does not exist and throws at capture. The reused
@@ -24,12 +24,11 @@
 //
 // The source files (src/kernels/qwen4exp/):
 //   q4_hc.cl              q4_hc_combine_norm, q4_hc_up_mix                    plain OpenCL C (up-mix _B: sub-groups)
-//                         q4_hc_down_i8, q4_hc_slab_i8 (PERF-66's int8 form)  sub-groups / plain
+//                         q4_hc_down_i8, q4_hc_slab_i8 (int8 form)  sub-groups / plain
 //   q4_ple.cl             q4_ple_gather, q4_ple_block, q4_ple_check           plain OpenCL C
 //   q4_qsa.cl             q4_qsa_prep, q4_qsa_score, q4_qsa_select            plain OpenCL C
 //                         (_I4H: q4_qsa_score on sub-groups, int4 DPAS)
 //   q4_qsa_attn.cl        q4_qsa_attn, q4_qsa_reduce (flash, sub-groups)       card only
-//   q4_qsa_attn_eager.cl  q4_qsa_attn_eager (the reference's bf16 chain)      plain OpenCL C
 //   q4_moe.cl             q4_route, q4_moe_gate_up, q4_moe_down               block reads under
 //                                                                             cl_intel_subgroups, plain otherwise
 // and prep.cl's prep_gated_head at -DGDN_GATE_SIGMOID=1 (the `_SIG` binary; every existing prep.cl binary's
@@ -51,8 +50,8 @@ inline constexpr unsigned kVocab = 248320, kVocabUsed = 248077, kPleEos = 248044
 inline constexpr unsigned kGdnHeads = 48, kGdnHd = 128, kQkvzN = 16384, kGdnZN = 6144, kAbN = 128;
 
 // --- the device-side constants -----------------------------------------------------------------------------
-inline constexpr unsigned kTailSlots = 8;     // the open block's raw keys, slot p % 8 (Review Focus 3: 4 would let
-                                              // a 4-row launch overwrite a completing row's keys; spec 21-QFN-v1 §4.2 said 4)
+inline constexpr unsigned kTailSlots = 8;     // the open block's raw keys, slot p % 8 (4 would let
+                                              // a 4-row launch overwrite a completing row's keys)
 inline constexpr unsigned kListMax = 2052;    // 2048 + 3 tail + 1: the positions a row may attend (<= 2051)
 inline constexpr unsigned kListRow = 2064;    // u32 words of one row's list: positions [0, count), the count at
                                               // word kCountWord, padding to 64 B (8256 B)
@@ -60,8 +59,8 @@ inline constexpr unsigned kCountWord = kListMax;
 inline constexpr unsigned kPleRing = 16;      // the PLE id ring and conv ring: slot p % 16 (rows p - 3, p - 6, p - 9)
 inline constexpr unsigned kScoreWg = 256, kSelectWg = 1024, kAttnTgt = 32, kRouteLanes = 256;
 inline constexpr unsigned kHcWg = 256, kUpMixWg = 64, kPrepWg = 128, kPleWg = 160, kPleBlockWg = 256;
-inline constexpr unsigned kAttnWg = 256, kEagerWg = 256, kPleCheckWg = 64;
-inline constexpr unsigned kUpKs = 4, kDnKs = 2;   // q4_moe K splits, PROVISIONAL (Task 7 sweeps)
+inline constexpr unsigned kAttnWg = 256, kPleCheckWg = 64;
+inline constexpr unsigned kUpKs = 4, kDnKs = 2;   // q4_moe K splits, PROVISIONAL (to be swept)
 inline constexpr unsigned kArgmaxChunk = 1024, kArgmaxWg = 256, kEmbedWg = 256;
 inline constexpr unsigned kSlots = kTopK + 1;     // 10 routed + the shared expert (slot 10)
 inline constexpr unsigned kAttnPart = kHd + 2;    // {mx, sm, acc[256]} per (q head, slice, row)
@@ -77,13 +76,13 @@ inline constexpr unsigned argmax_groups() { return (kVocab + kArgmaxChunk - 1) /
 namespace route {
 inline constexpr unsigned kWords = 32;
 inline constexpr unsigned kIds = 0;         // 10 ids in RANK order (descending p, ties to the lower id): the
-                                            // combine's order (grouped_mm's topk slot order, spec 21-QFN-v1 §12)
+                                            // combine's order (grouped_mm's topk slot order)
 inline constexpr unsigned kWeights = 16;    // fp32 bits of the bf16 renormalised weight, slot order
 inline constexpr unsigned kSharedGate = 26; // fp32 bits of rne(sigmoid(rne(shared gate logit)))
 inline constexpr unsigned kP10 = 27, kP11 = 28;   // diagnostics: p of rank 9 and of rank 10 (the first not taken)
 }  // namespace route
 
-// What a q4_hc_combine_norm folds into H before the norm (spec 21-QFN-v1 §4.1: the pending H = H0 + y (x) inj of
+// What a q4_hc_combine_norm folds into H before the norm (the pending H = H0 + y (x) inj of
 // the block before, vLLM's fusion).
 //   Embed   layer 0: H = the embedding row repeated into the 4 streams (nothing pending)
 //   Slices  the mixer's GEMV split-K slices: y = rne(sum_s slices[s]) (S 4 int4, S 1 bf16)
@@ -102,15 +101,15 @@ inline std::string hc_combine_norm_variant(unsigned M, HcSrc src, unsigned S, bo
   }
   return norm ? v : v + "_NN";
 }
-// "q4_hc_up_mix_M1_I_B" (a gated residual: 320 + 4 inject rows) | "q4_hc_up_mix_M1_B" (the final mixer), "_Q8_B" for
-// the int8 up tiles (PERF-66, model::Qwen4ExpDesc::hc_int8). PERF-106: _B the weights by sub-group block reads, one
-// work-group a row at every M. Grid (2560 / 16, M).
-inline std::string hc_up_mix_variant(unsigned M, bool inject, bool hc8 = false) {
+// "q4_hc_up_mix_M1_I_Q8_B" (a gated residual: 320 + 4 inject rows) | "q4_hc_up_mix_M1_Q8_B" (the final mixer) over the
+// int8 up tiles (`hc8` false: "_B" over bf16 tiles, qwen4exp_kernels_test's comparison form). _B
+// the weights by sub-group block reads, one work-group a row at every M. Grid (2560 / 16, M).
+inline std::string hc_up_mix_variant(unsigned M, bool inject, bool hc8 = true) {
   return "q4_hc_up_mix" + m_(M) + (inject ? "_I" : "") + (hc8 ? "_Q8_B" : "_B");
 }
-// PERF-66: the int8 down||inject GEMV in gemv_bf16's place (its arguments, grid N / 16): "q4_hc_down_i8_M1_N336_KS32".
-// KS: the sub-groups splitting a tile's K (DN_KS; PERF-106 lead 3: 32, was 16 - another slice and merge order,
-// judged). `act` (_A, PERF-106 lead 4, the bench's candidate): it writes the up-mix's activations (the 320 SiLUs and
+// the int8 down||inject GEMV in gemv_bf16's place (its arguments, grid N / 16): "q4_hc_down_i8_M1_N336_KS32".
+// KS: the sub-groups splitting a tile's K (DN_KS; 32, was 16 - another slice and merge order,
+// judged). `act` (_A, the bench's candidate): it writes the up-mix's activations (the 320 SiLUs and
 // the 4 inject values) in place of the raw sums.
 inline constexpr unsigned kHcDownI8Ks = 32;
 inline constexpr unsigned hc_down_i8_wg() { return 16 * kHcDownI8Ks; }
@@ -118,14 +117,14 @@ inline std::string hc_down_i8_variant(unsigned M, bool inject, bool act = false)
   return "q4_hc_down_i8" + m_(M) + "_N" + std::to_string(inject ? kHcDownN : kHcLow) + "_KS" +
          std::to_string(kHcDownI8Ks) + (act ? "_A" : "");
 }
-// q4_ple.cl: the gather by the table's scale dtype (decision 7: bf16 the default file), the block, the check.
+// q4_ple.cl: the gather by the table's scale dtype (bf16 the default file), the block, the check.
 inline std::string ple_gather_variant(unsigned M, bool bf16_scale) {
   return "q4_ple_gather" + m_(M) + (bf16_scale ? "_BF16" : "_F32");
 }
 inline std::string ple_block_variant(unsigned M) { return "q4_ple_block" + m_(M); }
 // q4_ple_check lives in every q4_ple binary; the engine binds the gather's.
 inline std::string ple_check_variant(bool bf16_scale) { return ple_gather_variant(1, bf16_scale); }
-// q4_expert_check.cl: the expert tier's load check (plan 21-QFN-v2a Task 8), one binary; WG 64.
+// q4_expert_check.cl: the expert tier's load check, one binary; WG 64.
 inline std::string expert_check_variant() { return "q4_expert_check"; }
 inline constexpr uint32_t kExpertCheckWg = 64;
 // The indexer scores in int4 x int4 on DPAS after the 128-point Hadamard (`_I4H`, QSA_I4H=1) in every decode, verify, draft
@@ -137,16 +136,17 @@ inline constexpr unsigned kI4KeySlot = kIdxDim / 2 + 8, kI4RowBytes = kIdxHeads 
 inline std::string qsa_variant(unsigned M, bool bf16 = false) {
   return "q4_qsa" + m_(M) + "_T" + std::to_string(kTopBlocks) + "_W" + std::to_string(kSelectWg) + (bf16 ? "" : "_I4H");
 }
-// "q4_qsa_attn_M1_T32" (q4_qsa_attn + q4_qsa_reduce) | "q4_qsa_attn_eager_M1" (one kernel, B70_Q4_ATTN=eager).
-inline std::string qsa_attn_variant(unsigned M, bool eager) {
-  return eager ? "q4_qsa_attn_eager" + m_(M) : "q4_qsa_attn" + m_(M) + "_T" + std::to_string(kAttnTgt);
+// "q4_qsa_attn_M1_T32" (q4_qsa_attn + q4_qsa_reduce).
+inline std::string qsa_attn_variant(unsigned M) {
+  return "q4_qsa_attn" + m_(M) + "_T" + std::to_string(kAttnTgt);
 }
 inline std::string route_variant(unsigned M) { return "q4_route" + m_(M) + "_E512_T10_N528_L256"; }
-// The shared expert's form: int4 layout-1 blocks (ours: _SH4) or bf16 gemv_bf16 tiles (Intel's: _SHB).
-// `table` (the expert tier, plan 21-QFN-v2a Task 8): w is the layer's u64 table row (_TBL). `union_read` (open-work
-// item 48, q4_moe_union.cl: _U): each distinct expert read once for every row that chose it - the same entry points,
+// The shared expert's form: int4 layout-1 blocks (_SH4: the model's layers) or bf16 gemv_bf16 tiles (_SHB: the MTP
+// head's layer, loader::q4_mtp_desc - built at M = 1, direct only: the draft step).
+// `table` (the expert tier): w is the layer's u64 table row (_TBL). `union_read`
+// (q4_moe_union.cl: _U): each distinct expert read once for every row that chose it - the same entry points,
 // arguments, grids and bits as the per-row binary at M rows.
-// cpu (PERF-124 step 4, the table form): the host-RAM experts the CPU computes (q4_moe.cl / q4_moe_union.cl CPU_ROUTE).
+// cpu (the table form): the host-RAM experts the CPU computes (q4_moe.cl / q4_moe_union.cl CPU_ROUTE).
 inline std::string moe_variant(unsigned M, bool shared_bf16, bool table = false, bool union_read = false,
                                bool cpu = false) {
   return "q4_moe" + m_(M) + "_E512_T10_D2560_I640" + (shared_bf16 ? "_SHB" : "_SH4") + (table ? "_TBL" : "") +
@@ -154,12 +154,12 @@ inline std::string moe_variant(unsigned M, bool shared_bf16, bool table = false,
 }
 inline std::string gated_head_sig_variant(unsigned M) { return "prep_gated_head" + m_(M) + "_SIG"; }
 
-// Plan 21-QFN-v2b: a tensor-parallel card's decode binaries (model::q4_tp_card's shapes; src/kernels/CMakeLists.txt's
-// "Plan 21-QFN-v2b" block): the MoE at the half width 320 with the card's fp32 partial (MOE_TP_PART, DN_KS 1), the GDN at
+// a tensor-parallel card's decode binaries (model::q4_tp_card's shapes; src/kernels/CMakeLists.txt's
+// tensor-parallel block): the MoE at the half width 320 with the card's fp32 partial (MOE_TP_PART, DN_KS 1), the GDN at
 // Qwen3.8's card heads, QSA at 12 q / 1 kv heads, tp_sum at hidden 2560 (FOLD_G 20; S the local slices) after the
 // send-folded out_proj / o_proj gemv.
 inline constexpr unsigned kTpInter = kInter / 2;
-// cpu (PERF-124 under tp, _TBL only): the card's host-RAM half experts computed on the CPU (q4_moe.cl CPU_ROUTE).
+// cpu (under tp, _TBL only): the card's host-RAM half experts computed on the CPU (q4_moe.cl CPU_ROUTE).
 inline std::string tp_moe_variant(bool table, unsigned rank, unsigned M = 1, bool union_read = false,
                                   bool cpu = false) {
   return "q4_moe_M" + std::to_string(M) + "_E512_T10_D2560_I320_SH4" + (table ? "_TBL" : "") + "_TP_R" +
@@ -172,20 +172,20 @@ inline constexpr unsigned tp_moe_gate_up_groups() { return kSlots * (2 * kTpInte
 inline constexpr unsigned tp_moe_down_wg() { return 16 * kSlots * 1; }                          // 176: DN_KS 1
 inline std::string tp_gated_head_sig_variant(unsigned M = 1) { return "prep_gated_head_M" + std::to_string(M) + "_GK8V24_SIG"; }
 inline std::string tp_gdn_variant() { return "gdn_step_M1_GK8V24"; }
-// Task 5 Step 0 (MTP under tp): the verify's GDN step at the card's heads - PERF-51's DEFERRED build, layer-major as
+// MTP under tp: the verify's GDN step at the card's heads - DEFERRED build, layer-major as
 // gdn_defer_variant (one layer's pending rows at 8 / 24 heads a parity): gdn_step_defer_M<M>_GK8V24_G1
 inline std::string tp_gdn_defer_variant(unsigned M) { return "gdn_step_defer_M" + std::to_string(M) + "_GK8V24_G1"; }
 static_assert(gdn_pend_layer_bytes(8, 24) == 536576, "src/kernels/CMakeLists.txt's tp PEND_PAR");
 inline std::string tp_attn_prep_variant(unsigned M = 1) { return "attn_prep_M" + std::to_string(M) + "_Q12KV1"; }
 inline std::string tp_qsa_attn_variant(unsigned M = 1) { return "q4_qsa_attn_M" + std::to_string(M) + "_T32_Q12KV1"; }
 inline constexpr unsigned kTpFoldG = 20, kTpWg = 256, kTpOutS = 4, kTpFinishWg = 256;
-// out_proj / o_proj's crossing: the card's 4 slices summed in one card's order into one row (PERF-109: one card's S8). `wired` (PERF-44): the
+// out_proj / o_proj's crossing: the card's 4 slices summed in one card's order into one row (one card's S8). `wired`: the
 // gemv sends its own work-groups' chunks (tp_out_gemv_variant) and tp_sum waits on those (TP_WIRE_COLS 64).
 inline std::string tp_sum_variant(unsigned rank, unsigned M = 1, bool wired = false) {
   return "tp_cross_M" + std::to_string(M) + "_K" + std::to_string(kHidden) + "_G" + std::to_string(kTpFoldG) + "_S" + std::to_string(kTpOutS) +
          "_X_R" + std::to_string(rank) + "_sum" + (wired ? "_W64" : "");
 }
-// PERF-44: out_proj / o_proj's gemv (the card's K rows x 2560, S 4, int4 L0) with tp_send folded in (gemv.cl
+// out_proj / o_proj's gemv (the card's K rows x 2560, S 4, int4 L0) with tp_send folded in (gemv.cl
 // GEMV_TP_SEND): gemv(w, scales, x, out, peer_land, send_ctr); its landing has kTpOutFoldG chunks a row (one a
 // work-group).
 inline std::string tp_out_gemv_variant(unsigned M, unsigned K) {
@@ -203,9 +203,7 @@ inline std::string attn_prep_q4_variant(unsigned M, unsigned S) {
   return S == 1 ? attn_prep_s1_variant(M, kQHeads, kKvHeads) : attn_prep_variant(M, kQHeads, kKvHeads);
 }
 inline std::string bf16_variant(unsigned K, unsigned N) { return gemv_bf16_variant(1, K, N, gemv_bf16_tiling(N)); }
-inline std::string hc_down_variant(bool inject, bool hc8 = false) {
-  return hc8 ? hc_down_i8_variant(1, inject) : bf16_variant(kHcN, inject ? kHcDownN : kHcLow);
-}
+inline std::string hc_down_variant(bool inject) { return hc_down_i8_variant(1, inject); }
 inline std::string idx_variant() { return bf16_variant(kHidden, kIdxN); }
 inline std::string router_variant() { return bf16_variant(kHidden, kRouterN); }
 inline std::string ab_variant() { return bf16_variant(kHidden, kAbN); }
@@ -214,21 +212,20 @@ inline std::string lm_head_variant(bool int8) {
   return int8 ? gemv_i8w_variant(1, kHidden, kVocab) : bf16_variant(kHidden, kVocab);
 }
 // The dense arms (model::Qwen4ExpDesc's {S, layout}: int4 layout 0 qkv||z S 1, q||gate||k||v S 2 PROVISIONAL, out / o
-// S 8 (PERF-109); or Intel's bf16 tiles).
-inline std::string qkvz_variant(bool int4) { return int4 ? gemv_variant(1, kHidden, kQkvzN, 1, 0) : bf16_variant(kHidden, kQkvzN); }
+// S 8; the MTP head's QSA layer: bf16 tiles).
+inline std::string qkvz_variant() { return gemv_variant(1, kHidden, kQkvzN, 1, 0); }
 inline std::string qkvg_variant(bool int4, unsigned S = 2) {
   return int4 ? gemv_variant(1, kHidden, kQkvgN, S, 0) : bf16_variant(kHidden, kQkvgN);
 }
 inline std::string out_variant(bool int4, unsigned S = 8) {   // GDN out_proj and QSA o_proj: both 6144 x 2560
   return int4 ? gemv_variant(1, kGdnZN, kHidden, S, 0) : bf16_variant(kGdnZN, kHidden);
 }
-// Decision 10's evidence only (qwen4exp_kernels_test --bench-attn): attention v2 at the QSA shape, dense.
+// evidence only (qwen4exp_kernels_test --bench-attn): attention v2 at the QSA shape, dense.
 inline std::string attn_v2_q4_variant(unsigned M) { return attn_v2_variant(M, kAttnTgt, kQHeads, kKvHeads); }
 
-// Plan 21-QFN-v3a (--kv-cache int8, Qwen4ExpDesc::kv8): a binary's int8-KV twin - attn_prep_* (kv8.cl's writer at
+// --kv-cache int8, Qwen4ExpDesc::kv8: a binary's int8-KV twin - attn_prep_* (kv8.cl's writer at
 // these heads), q4_qsa_attn_M* and q4_pf_sparse_attn_* (their KV8 builds): name + "_KV8"; the prompt pass's q16 writer
 // (and its _KVO), dense flash and gate: kv8.cl's pf_attn_prep_kv8[_KVO] / pf_flash_attn_kv8 / pf_attn_gate_kv8 at the
-// same heads. Every other name (the eager attention has no int8 form) is returned as it is.
 inline std::string kv8_variant(const std::string& v) {
   const auto starts = [&](const char* p) { return v.rfind(p, 0) == 0; };
   if (starts("attn_prep_M") || starts("q4_qsa_attn_M") || starts("q4_pf_sparse_attn_Q")) return v + "_KV8";
@@ -243,16 +240,15 @@ inline std::vector<std::string> kv8_variants(std::vector<std::string> v, bool kv
   return v;
 }
 
-// Every binary an M = 1 decode list binds, for a dense arm (int4 / bf16), a shared-expert form, a head
-// form, an attention form (`eager`: B70_Q4_ATTN=eager binds q4_qsa_attn_eager for q4_qsa_attn + reduce) and
+// Every binary an M = 1 decode list binds, for a head form and
 // the PLE scale form. Two-card lists add nothing new (the materialising _Y_NN is in every list: the PLE
 // layer's prologue). Capture checks each exists before appending a command;
 // tests/kernels/qwen4exp_variant_names_test.cc holds the union to the CMake block's list.
-// The split-K slices a mixer GEMV leaves for the combine to sum: the int4 dense form's 8, the bf16 form's 1.
+// The split-K slices a mixer GEMV leaves for the combine to sum: the int4 dense form's 8, the bf16 form's 1 (the MTP
+// head's layer).
 inline constexpr unsigned kHcSlicesInt4 = 8, kHcSlicesBf16 = 1;
-inline std::vector<std::string> decode_variants(bool int4_dense, bool shared_bf16, bool int8_head, bool eager,
-                                                bool ple_bf16_scale = true, bool hc8 = false) {
-  const unsigned S = int4_dense ? kHcSlicesInt4 : kHcSlicesBf16;
+inline std::vector<std::string> decode_variants(bool int8_head, bool ple_bf16_scale = true) {
+  const unsigned S = kHcSlicesInt4;
   std::vector<std::string> v = {
       embed_variant(1),
       hc_combine_norm_variant(1, HcSrc::Embed, 0, true),
@@ -260,24 +256,24 @@ inline std::vector<std::string> decode_variants(bool int4_dense, bool shared_bf1
       hc_combine_norm_variant(1, HcSrc::Y, 0, true),
       hc_combine_norm_variant(1, HcSrc::None, 0, true),
       hc_combine_norm_variant(1, HcSrc::Y, 0, false),
-      hc_down_variant(true, hc8),
-      hc_down_variant(false, hc8),
-      hc_up_mix_variant(1, true, hc8),
-      hc_up_mix_variant(1, false, hc8),
-      qkvz_variant(int4_dense),
+      hc_down_variant(true),
+      hc_down_variant(false),
+      hc_up_mix_variant(1, true),
+      hc_up_mix_variant(1, false),
+      qkvz_variant(),
       ab_variant(),
       gdn_variant(1),
       gated_head_sig_variant(1),
-      out_variant(int4_dense),
-      qkvg_variant(int4_dense),
+      out_variant(true),
+      qkvg_variant(true),
       idx_variant(),
-      attn_prep_q4_variant(1, int4_dense ? 2u : 1u),
+      attn_prep_q4_variant(1, 2u),
       qsa_variant(1),
-      qsa_attn_variant(1, eager),
+      qsa_attn_variant(1),
       router_variant(),
       route_variant(1),
-      moe_variant(1, shared_bf16),
-      moe_variant(1, shared_bf16, true),   // the expert tier's table form (plan 21-QFN-v2a Task 8)
+      moe_variant(1, false),
+      moe_variant(1, false, true),         // the expert tier's table form
       expert_check_variant(),              // its load check (engine construction, not the list)
       ple_gather_variant(1, ple_bf16_scale),
       ple_block_variant(1),
@@ -288,32 +284,30 @@ inline std::vector<std::string> decode_variants(bool int4_dense, bool shared_bf1
   };
   return v;
 }
-// The descriptor's form (ours: int4 dense and shared; Intel's: bf16 both - 21-QFN-v1b's q4_forms reads them all-or-
-// nothing). `two_cards` binds nothing new (the materialising _Y_NN is every list's: the PLE prologue).
-inline std::vector<std::string> decode_variants(const model::Qwen4ExpDesc& d, bool int8_head, bool eager, bool two_cards,
+// The descriptor's forms (int4 dense and shared: loader::q4_forms refuses any other). `two_cards` binds nothing new (the
+// materialising _Y_NN is every list's: the PLE prologue).
+inline std::vector<std::string> decode_variants(const model::Qwen4ExpDesc& d, bool int8_head, bool two_cards,
                                                 bool ple_bf16_scale = true) {
   (void)two_cards;
-  return kv8_variants(decode_variants(d.forms.dense == model::Q4Form::Int4, d.forms.shared == model::Q4Form::Bf16,
-                                      int8_head, eager, ple_bf16_scale, d.hc_int8),
-                      d.kv8);
+  return kv8_variants(decode_variants(int8_head, ple_bf16_scale), d.kv8);
 }
 
 // =================================================================================================================
-// Spec 21-QFN-v1d: Qwen3.8-Flash-Next's PREFILL binaries by name - the host half of src/kernels/CMakeLists.txt's spec 21-QFN-v1d
-// block. A chunk of at most kPfC positions on the `l0` backend (runtime/qwen4exp/qwen4exp_prefill.h has the walk):
-// the linears as slab GEMMs (prefill/pf_gemm.cl's pf_gemm_T0 over int4 dequant slabs or bf16 slabs), 21-QFN-v1c's HC /
+// Qwen3.8-Flash-Next's PREFILL binaries by name - the host half of src/kernels/CMakeLists.txt's
+// prefill block. A chunk of at most kPfC positions on the `l0` backend (runtime/qwen4exp/qwen4exp_prefill.h has the walk):
+// the linears as slab GEMMs (prefill/pf_gemm.cl's pf_gemm_T0 over int4 dequant slabs or bf16 slabs), HC /
 // indexer / PLE-gather sources rebuilt at M = kPfC, Qwen3.8's GDN chain (gdn_chunk_q4) with the sigmoid gated head,
-// spec 6's flash at 24 / 2 heads for the rows with <= 2051 visible positions and q4_pf_sparse_attn over each row's
-// own list past them, the MoE through a 512-expert ushort sort and spec 15d's grouped GEMMs. New sources
+// flash at 24 / 2 heads for the rows with <= 2051 visible positions and q4_pf_sparse_attn over each row's
+// own list past them, the MoE through a 512-expert ushort sort and grouped GEMMs. New sources
 // (src/kernels/qwen4exp/):
-//   q4_pf_moe.cl    q4_pf_sort, q4_pf_gather, q4_pf_dequant_{gu,dn}[_shb], q4_pf_moe_combine
+//   q4_pf_moe.cl    q4_pf_sort, q4_pf_gather[_routed], q4_pf_dequant_{gu,dn}, q4_pf_moe_combine
 //   q4_pf_attn.cl   q4_pf_sparse_attn (DPAS over a gathered list)                               card only
 //   q4_pf_ple.cl    q4_pf_ple_gate, q4_pf_ple_conv, q4_pf_ple_ring                               plain OpenCL C
 // and three existing sources gain a define each, every existing binary's preprocessed source token for token as it
 // was (commit 6499948's rule): prefill/pf_gated_head.cl GDN_GATE_SIGMOID (`pf_gated_head_SIG`), q4_qsa.cl QSA_PF
 // (the M = kPfC prep without the in-launch ring write + q4_qsa_ring; `_PF`), q4_ple.cl PLE_PF (the gather's tokens
 // from the chunk's id buffer, no ring write; `_PF`).
-// PERF-36: the binaries that bake the chunk's rows (M = C: the HC, the indexer, the PLE gather and block, the head pass,
+// the binaries that bake the chunk's rows (M = C: the HC, the indexer, the PLE gather and block, the head pass,
 // tp's fold) are also built at kPfCWide; a variant's `C` is the scratch's chunk rows (runtime::qwen4exp::kPfC or
 // kPfCWide), never a chunk's own (the fold's slots are M rows apart). In these sources M only bounds n_active, so a
 // row's bits are the same at either build.
@@ -321,7 +315,7 @@ inline constexpr unsigned kPfC = 2048, kPfCWide = 4096, kPfTm = 32, kPfSlab = 10
 inline constexpr size_t kPfBatchBytes = size_t(512) << 20;   // gate||up: 513 blocks of 6,553,600 B, 81 a batch, 7
                                                              // batches; down: 3,276,800 B, 163 a batch, 4 (derived)
 inline constexpr unsigned kPfSortWg = 256, kPfGatherWg = 64, kPfDequantWg = 16;
-// PERF-27: hidden columns a combine work-group - q4_pf_moe_combine 64 lanes x 8, q4_pf_moe_combine_f32 64 x 4
+// hidden columns a combine work-group - q4_pf_moe_combine 64 lanes x 8, q4_pf_moe_combine_f32 64 x 4
 inline constexpr unsigned kPfCombineCols = 512, kPfCombineF32Cols = 256;
 inline constexpr unsigned kPfKt = 32, kPfSparseWg = 32;      // q4_pf_sparse_attn: list entries a tile, 2 sub-groups
 inline constexpr unsigned kPfPleWg = 256, kPfRingWg = 128;   // q4_pf_ple_*; q4_qsa_ring (= kPrepWg)
@@ -340,35 +334,33 @@ inline std::string pf_moe_variant() {   // "q4_pf_moe_E512_T10_D2560_I640_L256"
   return "q4_pf_moe_E" + std::to_string(kExperts) + "_T" + std::to_string(kTopK) + "_D" + std::to_string(kHidden) +
          "_I" + std::to_string(kInter) + "_L" + std::to_string(kPfSortWg);
 }
-inline std::string pf_sparse_attn_variant(bool eager) {   // "q4_pf_sparse_attn_Q24KV2" | "_EAGER"
-  return std::string("q4_pf_sparse_attn_Q") + std::to_string(kQHeads) + "KV" + std::to_string(kKvHeads) +
-         (eager ? "_EAGER" : "");
+inline std::string pf_sparse_attn_variant() {   // "q4_pf_sparse_attn_Q24KV2"
+  return std::string("q4_pf_sparse_attn_Q") + std::to_string(kQHeads) + "KV" + std::to_string(kKvHeads);
 }
 inline std::string pf_ple_variant(unsigned C = kPfC) { return "q4_pf_ple_C" + std::to_string(C); }   // "q4_pf_ple_C2048"
 // prefill/slab_bf16.cl's bf16 slab at this family's shapes (its entry point keeps the name kol_pf_bf16_slab).
 inline std::string pf_bf16_slab_variant(unsigned K, unsigned N) {
   return "q4_pf_bf16_slab_K" + std::to_string(K) + "_N" + std::to_string(N);
 }
-// PERF-66: the int8 down||inject slab in the bf16 slab's place (its arguments and grid): "q4_hc_slab_i8_N336".
-inline std::string pf_hc_slab_variant(bool hc8) {
-  return hc8 ? "q4_hc_slab_i8_N" + std::to_string(kHcDownN) : pf_bf16_slab_variant(kHcN, kHcDownN);
-}
+// the int8 down||inject slab in the bf16 slab's place (its arguments and grid): "q4_hc_slab_i8_N336".
+inline std::string pf_hc_slab_variant() { return "q4_hc_slab_i8_N" + std::to_string(kHcDownN); }
 // The int4 (layout 0) slabs: whole 1024-column slabs through prefill/pf_dequant_slab.cl (qkv||z, q||gate||k||v), a
 // zero-padded tail through prefill/slab_dequant_int4.cl (out_proj / o_proj: 2560 = 1024 + 1024 + 512).
 inline bool pf_int4_slab_tail(unsigned N) { return N % kPfSlab != 0; }
-// PERF-36: a chunk wider than kPfC rows (`wide`) dequantises the whole slabs with the block-store form (_BS) and runs
-// pf_gemm_T0_R (the N-fastest order) - Qwen3.8's open-work 18 pair, both bit-identical to the plain pair.
+// a chunk wider than kPfC rows (`wide`) dequantises the whole slabs with the block-store form (_BS) and runs
+// pf_gemm_T0_R (the N-fastest order) - Qwen3.8's wide-chunk pair, both bit-identical to the plain pair.
 inline std::string pf_int4_slab_variant(unsigned K, unsigned N, bool wide = false) {
   return pf_int4_slab_tail(N) ? "pf_int4_slab_K" + std::to_string(K) + "_N" + std::to_string(N)
                               : pf_dequant_slab_variant(K, N, 0, wide);
 }
-// 21-QFN-v1c's sources at M = kPfC; the up-mix in the _R form (kPfHcUpRows rows of kPfHcUpCols columns a work-group,
+// sources at M = kPfC; the up-mix in the _R form (kPfHcUpRows rows of kPfHcUpCols columns a work-group,
 // grid (2560 / kPfHcUpCols, C / kPfHcUpRows)) - each row bitwise the one-row form's.
 inline std::string pf_hc_combine_norm_variant(HcSrc src, bool norm, unsigned C = kPfC) {
   return hc_combine_norm_variant(C, src, 1, norm);
 }
-// "q4_hc_up_mix_M2048_I_D512_R4C64": UP_DOWN = the GEMM's pitch; + "_Q8" over the int8 up tiles (PERF-66)
-inline std::string pf_hc_up_mix_variant(unsigned C = kPfC, bool hc8 = false) {
+// "q4_hc_up_mix_M2048_I_D512_R4C64_Q8": UP_DOWN = the GEMM's pitch; "_Q8" over the int8 up tiles (`hc8`
+// false: over bf16 tiles, the kernels tests' comparison form)
+inline std::string pf_hc_up_mix_variant(unsigned C = kPfC, bool hc8 = true) {
   return "q4_hc_up_mix" + m_(C) + "_I_D" + std::to_string(kPfHcDownLd) + "_R" + std::to_string(kPfHcUpRows) + "C" +
          std::to_string(kPfHcUpCols) + (hc8 ? "_Q8" : "");
 }
@@ -386,7 +378,7 @@ inline std::string pf_ple_gather_variant(bool bf16_scale, unsigned C = kPfC) {
 inline std::string pf_embed_variant() { return pf_embed_gather_variant(kHidden); }          // pf_embed_gather_D2560
 inline std::string pf_ab_variant() { return pf_ab_proj_variant(kHidden); }                  // pf_ab_proj_D2560
 inline std::string pf_router_variant() { return pf_moe_router_variant(kHidden, kRouterN); }
-// MoE-model prefill phase 3 Task 8: what the walk binds for the router and a||b now - their weights re-laid as
+// MoE-model prefill what the walk binds for the router and a||b now - their weights re-laid as
 // pf_gemm_T0's B slabs each chunk, the GEMM's rows at pitch P read by q4_route (ROUTE_LN = P) and pf_gdn_gate
 // (AB_STRIDE = P). The two GEMVs above stay for the kernel tests' decode-row references.
 inline constexpr unsigned kPfRouterPitch = 768, kPfAbPitch = 256;   // kernels::pf_route_slab_pitch(528 / 128)
@@ -394,22 +386,21 @@ inline std::string pf_router_slab_variant() { return kernels::pf_route_slab_vari
 inline std::string pf_ab_slab_variant() { return kernels::pf_route_slab_variant(kHidden, 128); }
 inline std::string pf_route_gemm_variant() { return route_variant(1) + "_P" + std::to_string(kPfRouterPitch); }
 inline std::string pf_gdn_gate_gemm_variant() { return kernels::pf_gdn_gate_gemm_variant(16, 48, kPfAbPitch); }
+// The batch walk's grouped GEMMs over dequantised blocks (the kernel tests' reference for pf_moe_q4gemm; no chunk binds them).
 inline std::string pf_gemm_gu_variant() { return pf_moe_gemm_variant(kHidden, 2 * kInter, false, true); }
 inline std::string pf_gemm_dn_variant() { return pf_moe_gemm_variant(kInter, kHidden, false, false); }
-// PERF-27: the walk's gate||up, the shared expert's rows read from x itself (SH_X: "pf_moe_q4gemm_K2560_N1280_SILU[_TBL]_SHX")
+// the walk's gate||up, the shared expert's rows read from x itself (SH_X: "pf_moe_q4gemm_K2560_N1280_SILU[_TBL]_SHX")
 inline std::string pf_moe_gu_variant(bool table) { return pf_moe_q4gemm_variant(kHidden, 2 * kInter, true, table) + "_SHX"; }
-// PERF-21: the sigmoid head one sub-group a (position, head) on the scan's bf16 o (pf_gated_head_SIG_OB)
+// the sigmoid head one sub-group a (position, head) on the scan's bf16 o (pf_gated_head_SIG_OB)
 inline std::string pf_gated_head_sig_variant() { return pf_gated_head_variant() + "_SIG_OB"; }
 inline std::string pf_attn_prep_q4_variant() { return pf_attn_prep_q16_variant(kQHeads, kKvHeads); }
 inline std::string pf_flash_q4_variant() { return pf_flash_attn_variant(kQHeads, kKvHeads); }
 inline std::string pf_gate_q4_variant() { return pf_attn_variant(kQHeads, kKvHeads); }
 
-// Every binary a prefill chunk binds (runtime/qwen4exp/qwen4exp_prefill.cc), for a dense arm (int4 / bf16), an
-// attention form and the PLE scale form (the shared expert's form is an entry point of q4_pf_moe, not a binary). The
-// last row's head is decode's binaries (decode_variants: the capture checks them). Two cards add nothing (the chunk
-// crosses by copy).
-inline std::vector<std::string> prefill_variants(bool int4_dense, bool eager, bool ple_bf16_scale = true,
-                                                unsigned C = kPfC, bool hc8 = false) {
+// Every binary a prefill chunk binds (runtime/qwen4exp/qwen4exp_prefill.cc), for an attention form and the PLE scale
+// form. The last row's head is decode's binaries (decode_variants: the capture checks them). Two cards add nothing (the
+// chunk crosses by copy).
+inline std::vector<std::string> prefill_variants(bool ple_bf16_scale = true, unsigned C = kPfC) {
   const bool wide = C > kPfC;
   std::vector<std::string> v = {
       pf_embed_variant(),
@@ -418,20 +409,20 @@ inline std::vector<std::string> prefill_variants(bool int4_dense, bool eager, bo
       pf_hc_combine_norm_variant(HcSrc::Y, true, C),
       pf_hc_combine_norm_variant(HcSrc::None, true, C),
       pf_hc_combine_norm_variant(HcSrc::Y, false, C),
-      pf_hc_slab_variant(hc8),
+      pf_hc_slab_variant(),
       pf_gemm_variant(false),
       pf_gemm_variant(false, wide),
-      pf_hc_up_mix_variant(C, hc8),
+      pf_hc_up_mix_variant(C),
       pf_ab_variant(),
       pf_gdn_conv_variant(),
-      pf_gdn_intra_variant(),       // PERF-19: A / solve / W-U / A2 in one launch (Qwen3.8's binary)
-      pf_gdn_scan_variant() + "_OB",    // PERF-20 / PERF-21: Qwen3.8's one-card scan (o as bf16 words) and front
+      pf_gdn_intra_variant(),       // A / solve / W-U / A2 in one launch (Qwen3.8's binary)
+      pf_gdn_scan_variant() + "_OB",    // Qwen3.8's one-card scan (o as bf16 words) and front
       pf_gdn_front_variant() + "_PL",   // MoE-model prefill phase 2: conv + l2norm in one launch
       pf_gdn_front_variant() + "_PL_PB",   // a chunk past kPfSmallMaxRows rows: qkv||z as bf16 (pf_gemm_T0_B16)
       kernels::pf_gemm_bf16c_variant(),
-      kernels::pf_gemm_bf16c_variant(wide),   // PERF-36's 4096-row chunk: pf_gemm_T0_B16_R
+      kernels::pf_gemm_bf16c_variant(wide),   // 4096-row chunk: pf_gemm_T0_B16_R
       pf_gated_head_sig_variant() + "_PB",
-      pf_router_slab_variant(),     // phase 3 Task 8: the router and a||b on the dense GEMM
+      pf_router_slab_variant(),     // the router and a||b on the dense GEMM
       pf_ab_slab_variant(),
       pf_route_gemm_variant(),
       pf_gdn_gate_gemm_variant(),
@@ -440,45 +431,32 @@ inline std::vector<std::string> prefill_variants(bool int4_dense, bool eager, bo
       pf_attn_prep_q4_variant(),
       pf_qsa_variant(C),
       pf_flash_q4_variant(),
-      pf_sparse_attn_variant(eager),
+      pf_sparse_attn_variant(),
       pf_gate_q4_variant(),
       pf_router_variant(),
       route_variant(1),
       pf_moe_variant(),
-      pf_gemm_gu_variant(),
-      pf_gemm_dn_variant(),
-      pf_moe_sort_mw_variant(kExperts, kTopK),            // plan 2026-11-12 Task 7: the sort and the fused GEMMs
-      pf_moe_gu_variant(false),                           // PERF-27: the shared expert's rows from x
+      pf_moe_sort_mw_variant(kExperts, kTopK),            // the sort and the fused GEMMs
+      pf_moe_gu_variant(false),                           // the shared expert's rows from x
       pf_moe_q4gemm_variant(kInter, kHidden, false),
       pf_moe_gu_variant(true),                            // the expert tier's table form
       pf_moe_q4gemm_variant(kInter, kHidden, false, true),
       pf_ple_gather_variant(ple_bf16_scale, C),
       pf_bf16_slab_variant(kHidden, kPleKvN),
       pf_ple_variant(C),
+      pf_int4_slab_variant(kHidden, kQkvzN, wide),
+      pf_int4_slab_variant(kHidden, kQkvgN, wide),
+      pf_int4_slab_variant(kGdnZN, kHidden),
   };
-  if (int4_dense) {
-    v.push_back(pf_int4_slab_variant(kHidden, kQkvzN, wide));
-    v.push_back(pf_int4_slab_variant(kHidden, kQkvgN, wide));
-    v.push_back(pf_int4_slab_variant(kGdnZN, kHidden));
-  } else {
-    v.push_back(pf_bf16_slab_variant(kHidden, kQkvzN));
-    v.push_back(pf_bf16_slab_variant(kHidden, kQkvgN));
-    v.push_back(pf_bf16_slab_variant(kGdnZN, kHidden));
-  }
   return v;
 }
-inline std::vector<std::string> prefill_variants(const model::Qwen4ExpDesc& d, bool eager, bool ple_bf16_scale = true,
-                                                unsigned C = kPfC) {
-  return prefill_variants(d.forms.dense == model::Q4Form::Int4, eager, ple_bf16_scale, C, d.hc_int8);
-}
 
-// Plan 21v2b Task 4: a tensor-parallel card's prefill binaries (src/kernels/CMakeLists.txt's "Plan 21v2b Task 4" block;
+// a tensor-parallel card's prefill binaries (src/kernels/CMakeLists.txt's tensor-parallel prefill block;
 // the walk: runtime/qwen4exp/qwen4exp_prefill.cc, tp). The card's linears, GDN at 8 / 24 heads, the attention at 12 q /
 // 1 kv heads, the MoE at the half width 320 with the down's fp32 rows and the fp32 combine, the fold of the two cards'
-// partials (_S2). Flash attention only (the eager form is one card's).
 inline constexpr unsigned kTpGdnK = 8, kTpGdnV = 24, kTpQHeads = 12, kTpKvHeads = 1;
 inline constexpr unsigned kTpPfGuWgN = 128;   // pf_moe_q4gemm_K2560_N640_SILU's columns a work-group (WGN 4)
-inline std::string tp_pf_moe_gu_variant(bool table) {   // PERF-27: "pf_moe_q4gemm_K2560_N640_SILU[_TBL]_SHX"
+inline std::string tp_pf_moe_gu_variant(bool table) {   // "pf_moe_q4gemm_K2560_N640_SILU[_TBL]_SHX"
   return pf_moe_q4gemm_variant(kHidden, 2 * kTpInter, true, table) + "_SHX";
 }
 inline std::string tp_pf_moe_dn_variant(bool table) {   // "pf_moe_q4gemm_K320_N2560_F32[_TBL]"
@@ -491,11 +469,11 @@ inline std::string tp_pf_sparse_attn_variant() { return "q4_pf_sparse_attn_Q12KV
 inline std::vector<std::string> tp_prefill_variants(const model::Qwen4ExpDesc& one, bool ple_bf16_scale = true,
                                                    unsigned C = kPfC) {
   const model::Qwen4ExpDesc c = model::q4_tp_card(one, 0);
-  const bool i4 = one.forms.dense == model::Q4Form::Int4, wide = C > kPfC;
+  const bool wide = C > kPfC;
   std::vector<std::string> v = {
       pf_embed_variant(), pf_hc_combine_norm_variant(HcSrc::Embed, true, C), pf_hc_combine_norm_variant(HcSrc::None, true, C),
-      tp_pf_fold_variant(true, C), tp_pf_fold_variant(false, C), tp_head_fold_variant(), pf_hc_slab_variant(one.hc_int8),
-      pf_gemm_variant(false), pf_gemm_variant(false, wide), pf_hc_up_mix_variant(C, one.hc_int8),
+      tp_pf_fold_variant(true, C), tp_pf_fold_variant(false, C), tp_head_fold_variant(), pf_hc_slab_variant(),
+      pf_gemm_variant(false), pf_gemm_variant(false, wide), pf_hc_up_mix_variant(C),
       pf_gdn_conv_variant(kTpGdnK, kTpGdnV),
       pf_gdn_intra_variant(kTpGdnK, kTpGdnV), pf_gdn_scan_variant(kTpGdnK, kTpGdnV) + "_OB",
       pf_gdn_front_variant(kTpGdnK, kTpGdnV) + "_PL", pf_gdn_front_variant(kTpGdnK, kTpGdnV) + "_PL_PB",
@@ -511,64 +489,62 @@ inline std::vector<std::string> tp_prefill_variants(const model::Qwen4ExpDesc& o
   for (const model::Q4LinearId id :
        {model::Q4LinearId::GdnQkvz, model::Q4LinearId::QsaQkvg, model::Q4LinearId::GdnOut}) {
     const model::Q4Linear l = c.linear(id);
-    v.push_back(i4 ? pf_int4_slab_variant(l.shape.K, l.shape.N, wide) : pf_bf16_slab_variant(l.shape.K, l.shape.N));
+    v.push_back(pf_int4_slab_variant(l.shape.K, l.shape.N, wide));
   }
   return v;
 }
 
 // =================================================================================================================
-// Spec 21-QFN-v1e: Qwen3.8-Flash-Next's MTP head and spec 8's verify lists by name - the host half of src/kernels/
-// CMakeLists.txt's spec 21-QFN-v1e block (B70_Q4EXP and B70_MTP). What the lists bind (runtime/qwen4exp/qwen4exp_capture.cc):
-//   verify at M = k + 1 (1..4), every device: 21-QFN-v1c's decode list at M rows - every 21-QFN-v1c kernel rebuilt at M = 2..4 (the
+// Qwen3.8-Flash-Next's MTP head and verify lists by name - the host half of src/kernels/
+// CMakeLists.txt's block (B70_Q4EXP and B70_MTP). What the lists bind (runtime/qwen4exp/qwen4exp_capture.cc):
+//   verify at M = k + 1 (1..4), every device: decode list at M rows - every kernel rebuilt at M = 2..4 (the
 //     q4_ sources, attn_prep _Q24KV2 / _S1, prep_gated_head _SIG, embed_gather D2560, the GEMVs at this family's
-//     shapes) - with the GDN step `gdn_step_defer_M<M>_G1` (PERF-51: verify-cost-m8's DEFERRED build, no per-row state,
+//     shapes) - with the GDN step `gdn_step_defer_M<M>_G1` (verify-cost-m8's DEFERRED build, no per-row state,
 //     the committed rows replayed by the next launch; PEND_PAR = ONE layer's pending rows: the engine lays a layer's
 //     two parities side by side, layer-major, so it does not bake a layer count - Qwen3.8's `gdn_step_defer_M<M>`
-//     bakes 48 layers a parity) and, on the PLE layer at M > 1, q4_pf_ple (21-QFN-v1d's three-launch
+//     bakes 48 layers a parity) and, on the PLE layer at M > 1, q4_pf_ple (three-launch
 //     cut of q4_ple_block, which is M = 1 only) at C = 4; argmax_stage1_M<M> is Qwen3.8's (vocab 248077 used);
 //   the head's KV pass in every verify list (last device): q4_mtp (norm, fuse) at M, fc_embedding gemv_bf16 {2560,
 //     2560} at M and fc_hidden at M = 4 a row, the attn side's gated residual (_X: H materialised by the fuse), the
 //     head's bf16 q||gate||k||v and indexer at M, attn_prep _Q24KV2_S1 and q4_qsa at M;
 //   a draft step (M = 1): q4_mtp_M1, the fc's, the head's QSA layer (bf16 dense, int4 experts, bf16 shared: _SHB) and
-//     its final mixer, lm_head, argmax - every 21-QFN-v1c M = 1 binary but q4_mtp and the fc's;
-//   the prefill's head pass (M = kPfC): q4_mtp _PF (the chunk's ids), the fc's as bf16 slabs {2560, 2560}, then 21-QFN-v1d's
+//     its final mixer, lm_head, argmax - every M = 1 decode binary but q4_mtp and the fc's;
+//   the prefill's head pass (M = kPfC): q4_mtp _PF (the chunk's ids), the fc's as bf16 slabs {2560, 2560}, then the prefill's
 //     binaries (combine _X / _Y_NN, the HC down slab, up_mix, the k||v slab of q||gate||k||v, the indexer slab,
 //     pf_attn_prep_q16, q4_qsa _PF).
-// The norm form of pre_fc_norm_hidden (decision 4) is a binary: `_SINGLE` (one RMS over the row's 10240, vLLM's) or
-// `_STREAM` (per stream), B70_Q4_MTP_NORM.
+// The norm form of pre_fc_norm_hidden is a binary: `_SINGLE` (one RMS over the row's 10240, vLLM's) or
 inline constexpr unsigned kMtpVerifyRows = 4;   // = runtime::qwen4exp::kVerifyRows
 inline constexpr unsigned kMtpWg = 256;
-// "q4_mtp_M1_SINGLE" | "_STREAM", + "_PF" at M = kPfC (the prefill's head pass: tokens from the chunk's ids).
-inline std::string mtp_variant(unsigned M, bool single, bool pf = false) {
-  return "q4_mtp" + m_(M) + (single ? "_SINGLE" : "_STREAM") + (pf ? "_PF" : "");
+// "q4_mtp_M1_SINGLE", + "_PF" at M = kPfC (the prefill's head pass: tokens from the chunk's ids).
+inline std::string mtp_variant(unsigned M, bool pf = false) {
+  return "q4_mtp" + m_(M) + "_SINGLE" + (pf ? "_PF" : "");
 }
 inline std::string gdn_defer_variant(unsigned M) { return "gdn_step_defer_M" + std::to_string(M) + "_G1"; }
 static_assert(gdn_pend_layer_bytes(16, kGdnHeads) == 1073152, "src/kernels/CMakeLists.txt's PEND_PAR (_G1)");
 inline std::string pf_ple_verify_variant() { return "q4_pf_ple_C" + std::to_string(kMtpVerifyRows); }   // q4_pf_ple_C4
 inline std::string bf16_m_variant(unsigned M, unsigned K, unsigned N) { return gemv_bf16_variant(M, K, N, gemv_bf16_tiling(N)); }
 inline std::string fc_variant(unsigned M) { return bf16_m_variant(M, kHidden, kHidden); }   // gemv_bf16_M<M>_K2560_N2560
-// The dense / head linears at M rows (21-QFN-v1c's M = 1 helpers above are these at M = 1). Spec 28d: the int4 / int8 forms
+// The dense / head linears at M rows (M = 1 helpers above are these at M = 1). The int4 / int8 forms
 // by `k` - gemv_kind(M) in the lists (gemv / gemv_i8w at M = 1, gemm_sm at M >= 2, kSmallMTuning's Flash-Next rows),
 // Gemv under the tests' override (runtime::CaptureOptions::force_linear) and by default here.
-inline std::string qkvz_m_variant(unsigned M, bool int4, LinearKind k = LinearKind::Gemv) {
-  return int4 ? int4_linear_variant(k, M, kHidden, kQkvzN, 1, 0) : bf16_m_variant(M, kHidden, kQkvzN);
+inline std::string qkvz_m_variant(unsigned M, LinearKind k = LinearKind::Gemv) {
+  return int4_linear_variant(k, M, kHidden, kQkvzN, 1, 0);
 }
 inline std::string qkvg_m_variant(unsigned M, bool int4, LinearKind k = LinearKind::Gemv) {
   return int4 ? int4_linear_variant(k, M, kHidden, kQkvgN, 2, 0) : bf16_m_variant(M, kHidden, kQkvgN);
 }
-inline std::string out_m_variant(unsigned M, bool int4, LinearKind k = LinearKind::Gemv) {
-  return int4 ? int4_linear_variant(k, M, kGdnZN, kHidden, 8, 0) : bf16_m_variant(M, kGdnZN, kHidden);
+inline std::string out_m_variant(unsigned M, LinearKind k = LinearKind::Gemv) {
+  return int4_linear_variant(k, M, kGdnZN, kHidden, 8, 0);
 }
 inline std::string lm_head_m_variant(unsigned M, bool int8, LinearKind k = LinearKind::Gemv) {
   return int8 ? int8_linear_variant(k, M, kHidden, kVocab) : bf16_m_variant(M, kHidden, kVocab);
 }
 
-// Every binary a verify list at M binds (one device or the last of two: the union), for the dense arm, the shared
-// form, the head form, the attention form, the PLE scale form and the norm form. Two cards add nothing new (the
-// materialising _Y_NN is every list's).
-inline std::vector<std::string> verify_variants(unsigned M, bool int4_dense, bool shared_bf16, bool int8_head, bool eager,
-                                                bool ple_bf16_scale, bool single, LinearKind k, bool hc8 = false) {
-  const unsigned S = int4_dense ? kHcSlicesInt4 : kHcSlicesBf16;
+// Every binary a verify list at M binds (one device or the last of two: the union), for the head form, the PLE
+// scale form. Two cards add nothing new (the materialising _Y_NN is every list's).
+inline std::vector<std::string> verify_variants(unsigned M, bool int8_head, bool ple_bf16_scale,
+                                                LinearKind k) {
+  const unsigned S = kHcSlicesInt4;
   std::vector<std::string> v = {
       embed_variant(M),
       hc_combine_norm_variant(M, HcSrc::Embed, 0, true),
@@ -576,24 +552,24 @@ inline std::vector<std::string> verify_variants(unsigned M, bool int4_dense, boo
       hc_combine_norm_variant(M, HcSrc::Y, 0, true),
       hc_combine_norm_variant(M, HcSrc::None, 0, true),
       hc_combine_norm_variant(M, HcSrc::Y, 0, false),
-      hc8 ? hc_down_i8_variant(M, true) : bf16_m_variant(M, kHcN, kHcDownN),
-      hc8 ? hc_down_i8_variant(M, false) : bf16_m_variant(M, kHcN, kHcLow),
-      hc_up_mix_variant(M, true, hc8),
-      hc_up_mix_variant(M, false, hc8),
-      qkvz_m_variant(M, int4_dense, k),
+      hc_down_i8_variant(M, true),
+      hc_down_i8_variant(M, false),
+      hc_up_mix_variant(M, true),
+      hc_up_mix_variant(M, false),
+      qkvz_m_variant(M, k),
       bf16_m_variant(M, kHidden, kAbN),
       gdn_defer_variant(M),
       gated_head_sig_variant(M),
-      out_m_variant(M, int4_dense, k),
-      qkvg_m_variant(M, int4_dense, k),
+      out_m_variant(M, k),
+      qkvg_m_variant(M, true, k),
       bf16_m_variant(M, kHidden, kIdxN),
-      attn_prep_q4_variant(M, int4_dense ? 2u : 1u),
+      attn_prep_q4_variant(M, 2u),
       qsa_variant(M),
-      qsa_attn_variant(M, eager),
+      qsa_attn_variant(M),
       bf16_m_variant(M, kHidden, kRouterN),
       route_variant(M),
-      moe_variant(M, shared_bf16, false, M > 1),   // the union-read MoE at M >= 2
-      moe_variant(M, shared_bf16, true, M > 1),
+      moe_variant(M, false, false, M > 1),   // the union-read MoE at M >= 2
+      moe_variant(M, false, true, M > 1),
       ple_gather_variant(M, ple_bf16_scale),
       bf16_m_variant(M, kHidden, kPleKvN),
       M == 1 ? ple_block_variant(1) : pf_ple_verify_variant(),
@@ -601,7 +577,7 @@ inline std::vector<std::string> verify_variants(unsigned M, bool int4_dense, boo
       argmax1_variant(M),
       argmax2_variant(),
       // the head's KV pass
-      mtp_variant(M, single),
+      mtp_variant(M),
       fc_variant(M),
       fc_variant(kMtpVerifyRows),
       qkvg_m_variant(M, false),
@@ -610,38 +586,35 @@ inline std::vector<std::string> verify_variants(unsigned M, bool int4_dense, boo
   return v;
 }
 // Without `k`: the lists' rule, gemv_kind(M).
-inline std::vector<std::string> verify_variants(unsigned M, bool int4_dense, bool shared_bf16, bool int8_head, bool eager,
-                                                bool ple_bf16_scale, bool single) {
-  return verify_variants(M, int4_dense, shared_bf16, int8_head, eager, ple_bf16_scale, single, gemv_kind(M));
+inline std::vector<std::string> verify_variants(unsigned M, bool int8_head, bool ple_bf16_scale) {
+  return verify_variants(M, int8_head, ple_bf16_scale, gemv_kind(M));
 }
-inline std::vector<std::string> verify_variants(const model::Qwen4ExpDesc& d, unsigned M, bool int8_head, bool eager,
-                                                bool ple_bf16_scale, bool single, LinearKind k) {
-  return kv8_variants(verify_variants(M, d.forms.dense == model::Q4Form::Int4, d.forms.shared == model::Q4Form::Bf16,
-                                      int8_head, eager, ple_bf16_scale, single, k, d.hc_int8),
-                      d.kv8);
+inline std::vector<std::string> verify_variants(const model::Qwen4ExpDesc& d, unsigned M, bool int8_head,
+                                                bool ple_bf16_scale, LinearKind k) {
+  return kv8_variants(verify_variants(M, int8_head, ple_bf16_scale, k), d.kv8);
 }
-inline std::vector<std::string> verify_variants(const model::Qwen4ExpDesc& d, unsigned M, bool int8_head, bool eager,
-                                                bool ple_bf16_scale, bool single) {
-  return verify_variants(d, M, int8_head, eager, ple_bf16_scale, single, gemv_kind(M));
+inline std::vector<std::string> verify_variants(const model::Qwen4ExpDesc& d, unsigned M, bool int8_head,
+                                                bool ple_bf16_scale) {
+  return verify_variants(d, M, int8_head, ple_bf16_scale, gemv_kind(M));
 }
 // Every binary a draft step binds (the last device, M = 1): the head's layer is bf16 dense and bf16 shared
 // (loader::q4_mtp_desc) with int4 experts, whatever the main model's form.
-inline std::vector<std::string> draft_variants(bool int8_head, bool eager, bool single, bool hc8 = false) {
-  return {mtp_variant(1, single),
+inline std::vector<std::string> draft_variants(bool int8_head) {
+  return {mtp_variant(1),
           fc_variant(1),
           fc_variant(kMtpVerifyRows),
           hc_combine_norm_variant(1, HcSrc::None, 0, true),
           hc_combine_norm_variant(1, HcSrc::Slices, 1, true),
           hc_combine_norm_variant(1, HcSrc::Y, 0, true),
-          hc_down_variant(true, hc8),
-          hc_down_variant(false, hc8),
-          hc_up_mix_variant(1, true, hc8),
-          hc_up_mix_variant(1, false, hc8),
+          hc_down_variant(true),
+          hc_down_variant(false),
+          hc_up_mix_variant(1, true),
+          hc_up_mix_variant(1, false),
           qkvg_variant(false),
           idx_variant(),
           attn_prep_q4_variant(1, 1u),
           qsa_variant(1),
-          qsa_attn_variant(1, eager),
+          qsa_attn_variant(1),
           out_variant(false),
           router_variant(),
           route_variant(1),
@@ -649,21 +622,21 @@ inline std::vector<std::string> draft_variants(bool int8_head, bool eager, bool 
           lm_head_variant(int8_head),
           argmax1_variant(1),
           argmax2_variant(),
-          draft_prob_variant(kVocab, kVocabUsed)};   // open-work 49: the head's probability for the step-K choice
+          draft_prob_variant(kVocab, kVocabUsed)};   // the head's probability for the step-K choice
 }
 // Every binary the prefill's head pass binds (the last device, a chunk).
-inline std::vector<std::string> mtp_prefill_variants(bool single, unsigned C = kPfC, bool hc8 = false) {
-  return {mtp_variant(C, single, true),
+inline std::vector<std::string> mtp_prefill_variants(unsigned C = kPfC) {
+  return {mtp_variant(C, true),
           pf_bf16_slab_variant(kHidden, kHidden),
           pf_gemm_variant(false),
           pf_gemm_variant(false, C > kPfC),
           pf_hc_combine_norm_variant(HcSrc::None, true, C),
           pf_hc_combine_norm_variant(HcSrc::Y, false, C),
-          pf_hc_slab_variant(hc8),
-          pf_hc_up_mix_variant(C, hc8),
+          pf_hc_slab_variant(),
+          pf_hc_up_mix_variant(C),
           pf_bf16_slab_variant(kHidden, kQkvgN),
           pf_bf16_slab_variant(kHidden, kIdxN),
-          kernels::kv_only(pf_attn_prep_q4_variant()),   // PERF-85: the kv heads only
+          kernels::kv_only(pf_attn_prep_q4_variant()),   // the kv heads only
           pf_qsa_variant(C),
           hc_combine_norm_variant(1, HcSrc::None, 0, true)};   // prefill_head's final mixer over R (H materialised)
 }

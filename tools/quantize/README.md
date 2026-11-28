@@ -38,7 +38,7 @@ them.
 |---|---|---|
 | `quantize_qwen38_tuned.sh` | **0.17.0, intel/auto-round main `6afaecdbe4092dc803f3e91026fe81a65b64b372`** (`AR_COMMIT`) + `auto-round-local.patch` | the calibrated path packs `lm_head` on 0.17.0 (checked below) |
 | `quantize_qwen38_rtn.sh` | **0.17.0 @ `6afaecdb` + `auto-round-local.patch`, with `--disable_low_cpu_mem_usage`** (since 2026-10-06; 0.14.2 before) | that flag takes the path that packs `lm_head`; the default low-CPU-memory RTN path still drops it on 0.17.0 (below). Holds the whole bf16 model in RAM: refuses below `RTN_MIN_RAM_GB` (64) available |
-| `quantize_kolibri1.sh` | 0.17.0 @ `6afaecdb` | the ruling of 2026-10-05; Kolibri keeps lm_head bf16, so the bug is not exercised |
+| `quantize_kolibri1.sh` | 0.17.0 @ `6afaecdb` | the 2026-10-05 decision; Kolibri keeps lm_head bf16, so the bug is not exercised |
 | `quantize_qwen38_mxfp4.sh` | none - llm-compressor `model_free_ptq` | only borrows the auto-round venv's python |
 | `quantize/quantize_qwen4exp.sh` (Flash-Next) | **the LATEST of our fork: the hash branch `local-patches-v2` of `~/auto-round` (`AR_REPO`, `AR_REF`) has when the run starts** (2026-11-13: `8186d8b66af4bd56c9c352951786216bff7281f5` = intel/auto-round main `42db5d3a` + the cached-OpenCodeInstruct commit; version string 0.17.0), **no patch file** (`AR_PATCH=0`); the resolved hash and its upstream base go into the export's README and `qwen4exp_recipe.json`; `tools/quantize/ar_latest.sh` | per-block resume, the vectorised QSA indexer, its own MTP export, OpenCodeInstruct from the cache; the old pin `a6cf7487` (= `b58069ea` + the same commit) is the branch `pin-a6cf7487-2026-11-13`; see "Qwen3.8-Flash-Next: our AutoRound export" below |
 | `quantize/quantize_dflash.sh` (the DFlash 2 drafter) | the same: the latest `local-patches-v2` head, hash and upstream base recorded in `dflash_recipe.json` and the README, `AR_PATCH=0` | the calibration rows are our own tensors, so neither fix of the patch is on its path; see "The DFlash 2 drafter" below |
@@ -162,10 +162,10 @@ Also present in 0.16.0 and relevant to the W4A8 probe:
 `--act_bits`,
 `--act_group_size`, `--act_data_type`, `--disable_act_dynamic`.
 
-## Kolibri-1 (spec 20 §3.1): `tools/quantize_kolibri1.sh`
+## Kolibri-1: `tools/quantize_kolibri1.sh`
 
 One command for `Aleph-Alpha/Kolibri-1-BF16` -> `urakozz/Kolibri-1-W4A16-g64-AutoRound-GPTQ`, with
-the recipe of spec 20 §3.1 encoded stage by stage (helpers in `kolibri/`, facts and checks in
+the recipe encoded stage by stage (helpers in `kolibri/`, facts and checks in
 the stage list below):
 
 | stage | what | helper |
@@ -181,7 +181,7 @@ the stage list below):
 Fixed (not overridable): W4A16, group 64, symmetric, `auto_round:auto_gptq`, model dtype bf16; bf16
 for the router `mlp.gate` (not an `nn.Linear` in our port, so nothing can quantise it), `expert_bias`,
 `shared_experts` (`ignore_layers`), norms, `embed_tokens`, `lm_head`. Attention: `ATTN=int4|bf16|both`
-(default both - spec 20 decision 2 is decided by the `eval` table). The model class is our
+(default both - the `eval` table decides). The model class is our
 transformers port `tools/oracle/third_party/kolibri1/`, wired in through a shim directory
 (`$OUT/Kolibri-1`: the snapshot's files symlinked, config.json with an `auto_map`, the two .py
 files). Resumable: a finished stage writes `$OUT/.done-<stage>`; `--only STAGE`, `--from STAGE`,
@@ -195,7 +195,7 @@ MODEL=Aleph-Alpha/Kolibri-1-BF16 OUT=/data/kolibri1-w4g64 DEVICE=cuda NSAMPLES=1
 tools/quantize_kolibri1.sh --dry-run          # the exact commands, nothing run
 ```
 
-**AutoRound for Kolibri is NOT the Qwen3.8 pin.** The ruling (2026-10-05): intel/auto-round
+**AutoRound for Kolibri is NOT the Qwen3.8 pin.** The decision (2026-10-05): intel/auto-round
 main at `6afaecdbe4092dc803f3e91026fe81a65b64b372` (0.17.0), the `AR_COMMIT` in the script, installed
 into `VENVPY` on first use from `AR_SRC` (a clean checkout at that commit - verified - or the pip
 git URL); `kolibri_recipe.json` and the card record it. Both Qwen3.8 scripts use the same commit
@@ -219,7 +219,7 @@ GPUs for generation (~1.4M generated tokens): vLLM + `aleph-alpha-inference` on 
 `coverage` and `eval` run the reference over ~2.3M and ~1.3M tokens: hours on a 44-thread CPU, far
 less with `DEVICE=cuda`. `rtn`: well under an hour per arm. `tune`: AutoRound loads one 3 GB block
 of 384 experts at a time; on one H100-class GPU estimate 10-30 h per arm at 1024 x 2048 samples (the
-first block's time in the log x 50 is the honest figure - spec 20 decision 1 measures it). On the
+first block's time in the log x 50 is the honest figure - the first run measures it). On the
 GPU machine: `DEVICE=xpu` for AutoRound works in principle; `calib` cannot run there at a useful speed.
 
 **Tested on the Mac** (tiny random Kolibri from `kolibri/make_tiny.py`: 5 layers, 16 experts, hidden
@@ -235,14 +235,13 @@ greedy top-up, restore + check accepting the right export and rejecting a bad qz
 permuting g_idx, a changed expert_bias, a quantised shared expert, a column-permuted qweight and an
 asymmetric config, the KL arithmetic, the card's choice, the prompt lists).
 
-## Qwen3.8-Flash-Next: our AutoRound export (`tools/quantize/quantize_qwen4exp.sh`, spec 21-QFN-v2 §2)
+## Qwen3.8-Flash-Next: our AutoRound export (`tools/quantize/quantize_qwen4exp.sh`)
 
 The rulings (2026-11-12): our own export of the bf16 original `Qwen/Qwen3.8-Flash-Next` (360 GB), int4 g64
 symmetric everywhere it quantises (the routed and shared experts, QSA q/k/v/o, GDN qkv / z / out, `lm_head`, the MTP
 head's routed experts), **tuned** (sign-SGD, 200 iterations, 128 x 2048 rows, batch 8 - the Qwen3.8 tuned recipe's
 sizes - of **nvidia/OpenCodeInstruct** through the checkpoint's chat template: the model is for agentic coding,
-), **no comparison with Intel's checkpoint** - quality is ours against the bf16
-original and the f32 judge. The commands follow.
+); quality is ours against the bf16 original and the f32 judge. The commands follow.
 
 ### The commands (on the GPU machine, in the repo tree)
 
@@ -297,8 +296,8 @@ scripts' 0.17.0 `6afaecdb`:
 | resume after a stop | none | `AR_RESUME_DIR` per block (`utils/resume.py`) |
 | the 12 QSA layers | transformers' per-token indexer loop | vectorised indexer (#2579) |
 | fused experts (`mlp.experts.gate_up_proj [512, 1280, 2560]`) | the same `modeling/fused_moe` code (not run here) | "Fused-MoE checkpoint detected: building a meta skeleton and materializing weights per block"; exported per expert |
-| the MTP head (`mtp.*`, not a transformers module) | has `AR_DISABLE_COPY_MTP_WEIGHTS` (not run here) | `missing_tensors.py`: copied, fused experts split per expert, every linear not ignored RTN int4 g64, the rest declared bits 16 in `extra_config` - no pass of our own; ours ignores the head's attention and shared expert (spec 21-QFN-v2 §2) |
-| Qwen4's predefined ignore list | `hyper_connection`, `mlp.gate`, `shared_expert` | same - ours drops `shared_expert` (our shared experts are int4, spec 21-QFN-v1 §5 "Ours"; `autoround_run.py`) |
+| the MTP head (`mtp.*`, not a transformers module) | has `AR_DISABLE_COPY_MTP_WEIGHTS` (not run here) | `missing_tensors.py`: copied, fused experts split per expert, every linear not ignored RTN int4 g64, the rest declared bits 16 in `extra_config` - no pass of our own; ours ignores the head's attention and shared expert |
+| Qwen4's predefined ignore list | `hyper_connection`, `mlp.gate`, `shared_expert` | same - ours drops `shared_expert` (our shared experts are int4; `autoround_run.py`) |
 
 What the script does about the rest (`autoround_run.py`, `head_rtn.py`):
 
@@ -337,8 +336,8 @@ model.visual.`).
 ### Proven on the tiny model (2026-11-11 evening, test machine)
 
 `make_tiny_vl.py`: `qwen4exp_make_tiny.py`'s fused `bf16` form (hidden 128, layers lllq, 16 experts top-4, the PLE at
-layer 1, the MTP head) + a 1-block vision tower + the tokenizer (qikp's tiny) + the processor files (Intel's
-snapshot until the original's are downloaded). The downloaded qikp tiny itself cannot be used: hidden 16, so no
+layer 1, the MTP head) + a 1-block vision tower + the tokenizer (qikp's tiny) + the processor files (the
+original's snapshot, or our export's). The downloaded qikp tiny itself cannot be used: hidden 16, so no
 linear is a multiple of 64, and per-expert (not fused) experts. `selftest` (2 iterations, 8 x 128 rows):
 
 | | card (XPU) | test-machine CPU (`DEVICE=cpu`) |
@@ -377,7 +376,7 @@ each of its 2.52 G expert weights (the rounding value 4 + its gradient 4 + a bf1
 snapshot 4; AutoRound printed `state 14.5` = 6/14 of it = 33.8 GiB in all) plus the bf16 weights - ~39 GiB, more
 than one card has, whatever the batch: `batch_size`, `nsamples` and `low_gpu_mem_usage` (on: the calibration
 activations live on the CPU) only move the activations, not the state. On Xe the kernel driver lets the allocation
-exceed VRAM and evicts the overflow to host RAM (the Xe hazard of spec 21-QFN-v2 §8), so the run works and is slowed by
+exceed VRAM and evicts the overflow to host RAM (the Xe hazard), so the run works and is slowed by
 it by an amount not measured; it is in the 57 min. **Two cards do not help:** `--device 0,1` (tried 2026-11-11 on
 the stand-in) ran AutoRound's data-parallel path with the whole block on xpu:1 (32 GB resident, all the compute,
 "Major device (xpu:1) has reached memory threshold") and xpu:0 at 7.6 GB idle; block 0 had not finished after 64 min (one card: 57); and
@@ -395,39 +394,36 @@ cap.
 prints the seconds per block and its own time left; the `-- seconds per finished block` line lists each one. A
 block far above ~60 min, or RAM in `status` near 115 GB, is the moment to `stop` (the run resumes later).
 
-## Qwen3.8-Flash-Next (spec 21-QFN-v1b): synthetic checkpoints, the PLE int8 file, the export check
+## Qwen3.8-Flash-Next: synthetic checkpoints, the PLE int8 file, the export check
 
-`tools/quantize/qwen4exp/` holds what spec 21-QFN-v1's engine needs before (and beside) 21q's own AutoRound run.
-Every script runs in `agnes-ref-img` with 21-QFN-v1a's transformers 5.19.0 site first on `PYTHONPATH`
+`tools/quantize/qwen4exp/` holds what the engine needs before (and beside) our own AutoRound run.
+Every script runs in `agnes-ref-img` with the reference's transformers 5.19.0 site first on `PYTHONPATH`
 (`tools/oracle/qwen4exp_env.sh`; default `$B70_DATA/oracle-out/flash-next/python-site`):
 
-- `make_synth.py <out> --form ours|intel --tokenizer <the original's small files> [--layers 4]
+- `make_synth.py <out> --form ours --tokenizer <the original's small files> [--layers 4]
   [--ple-base 1000] [--mtp] [--seed 0]` - a checkpoint at the REAL widths with random weights, every tensor
   named as `qwen4exp_ref.expected_names(tc, form)` names it (checked both ways at the end): the original's
   `config.json` at N layers (2..48; 4 holds the PLE layer 1 and the QSA layer 3) with a reduced PLE base
-  (the same hash and gather over small primes), our form (int4 g64 experts / shared / dense) or Intel's
-  (int4 g128 experts with F16 scales, the rest bf16), the PLE table as 128 bf16 shards plus the three I64
+  (the same hash and gather over small primes), our form (int4 g64 experts / shared / dense), the PLE table as 128 bf16 shards plus the three I64
   tensors by the formula, `--mtp` the head (bf16, per-expert `.weight` experts). The packer is Kolibri's
-  `pack_rtn_g64` at group g (`(q - 8) x scale`, qzeros 0x77777777). One layer at a time; ~1.4 GB a layer
-  in either form + 2.54 GB of embedding and head (+ 5.2 GB with `--mtp`), derived; measured at N = 4 with
-  `--mtp` on the Mac: 13.52 GB ours (1650 s), 13.68 GB Intel's form (748 s).
-- `ple_int8.py <snapshot> <out> [--scale bf16|f32]` - decision 7's file: the checkpoint's 128 PLE shards
+  `pack_rtn_g64` (`(q - 8) x scale`, qzeros 0x77777777). One layer at a time; ~1.4 GB a layer + 2.54 GB of
+  embedding and head (+ 5.2 GB with `--mtp`), derived; measured at N = 4 with `--mtp` on the Mac: 13.52 GB
+  (1650 s).
+- `ple_int8.py <snapshot> <out> [--scale bf16|f32]` - the PLE int8 file: the checkpoint's 128 PLE shards
   re-cut PER HEAD (head h's rows `[offset_h, offset_h + prime_h)` are its own tensor, head-local row r =
   global row `offset_h + r`; no shard boundary is a head boundary on the real table) and quantised by
-  spec 9's row rule (`s = max|w| / 127` fp32, bf16 rounds it once; `q = clamp(rne(w / s), -127, 127)`; a
+  the head's row rule (`s = max|w| / 127` fp32, bf16 rounds it once; `q = clamp(rne(w / s), -127, 127)`; a
   zero row s = 0): `ple.h<h>.q` I8 `[prime_h][160]`, `ple.h<h>.s` BF16 / F32 `[prime_h]`, the I64 tensors
   copied after checking them against the formula, one file per head + an index, metadata `{source:
   <repo>@<revision>, rule: row-int8-spec9, scale}`. Streams 65,536 rows at a time; the real table: 51.2 GB
   of q + 0.64 GB of bf16 scales out (derived). The engine reads `<snapshot>-ple-int8/` (only there),
   as does `qwen4exp_ref.py --ple int8:<dir>` (the engine-format reference).
-- `check.py <ckpt> [--ple <dir>]` - would the engine accept it: `quantization_config` (g64 ours, g128
-  Intel's), names = `expected_names` both ways, dtypes and shapes at the real widths, qzeros, finite
+- `check.py <ckpt> [--ple <dir>]` - would the engine accept it: `quantization_config` (g64), names = `expected_names` both ways, dtypes and shapes at the real widths, qzeros, finite
   scales, no g_idx, the I64 tensors = the formula; with `--ple` the file's heads, constants and sampled
   rows re-quantised from the source bit for bit. Prints `ACCEPTED`.
-- `test_qwen4exp_quant.py` - the names both ways for both forms (and `--mtp`), check.py's refusals (a
-  missing tensor, a wrong qzeros word, a g64 expert in Intel's form), the packer at g64 / g128 against
-  dequant.py, gate rows first as the reference reads them, the PLE file's marker rows (each head's first /
-  last row, a shard boundary inside a head, a zero row, both scale dtypes, byte-equal to 21-QFN-v1a's
+- `test_qwen4exp_quant.py` - the names both ways (and `--mtp`), check.py's refusals (a missing tensor, a
+  wrong qzeros word, a g128 expert), the packer at g64 against dequant.py, gate rows first as the reference reads them, the PLE file's marker rows (each head's first /
+  last row, a shard boundary inside a head, a zero row, both scale dtypes, byte-equal to the reference's
   `write_ple_int8`), and the hash constants for the reduced base and 20,000,000 against transformers'
   builders. Small fixtures (16 experts, a 1024-row vocabulary): ~3-4 min in an 8 GB / 4-CPU container.
 
@@ -436,17 +432,17 @@ docker run --rm --memory 8g --cpus 4 -v "$B70_DATA/oracle-out:$B70_DATA/oracle-o
   -e TORCH_EXTENSIONS_DIR=$B70_DATA/oracle-out/flash-next/torch-ext -v "$PWD":/ws -w /ws agnes-ref-img:latest \
   python3 tools/quantize/qwen4exp/test_qwen4exp_quant.py
 # a synthetic checkpoint, its PLE file beside it and the check - the layout qwen4exp_load_synth_*_test reads
-# (validation: r31.synth writes $B70_DATA/oracle-out/flash-next/synth/{ours,intel}/ckpt and ckpt-ple-int8 under $DATA)
+# (validation: r31.synth writes $B70_DATA/oracle-out/flash-next/synth/ours/ckpt and ckpt-ple-int8 under $DATA)
 python3 tools/quantize/qwen4exp/make_synth.py $B70_DATA/oracle-out/flash-next/synth/ours/ckpt --form ours --mtp \
   --tokenizer $B70_DATA/oracle-out/flash-next/orig-small
 python3 tools/quantize/qwen4exp/ple_int8.py $B70_DATA/oracle-out/flash-next/synth/ours/ckpt $B70_DATA/oracle-out/flash-next/synth/ours/ckpt-ple-int8
 python3 tools/quantize/qwen4exp/check.py $B70_DATA/oracle-out/flash-next/synth/ours/ckpt --ple $B70_DATA/oracle-out/flash-next/synth/ours/ckpt-ple-int8
 ```
 
-## The DFlash 2 drafter (`tools/quantize/quantize_dflash.sh`, the open-work list "DFlash drafter quant")
+## The DFlash 2 drafter (`tools/quantize/quantize_dflash.sh`)
 
 `z-lab/Qwen3.8-27B-DFlash2` -> W4A16 g64 symmetric `auto_round:auto_gptq`, tuned (200 iterations, 128 samples, seed
-42, batch 8). The commands and stages are in the script's header and in the open-work list. What is particular:
+42, batch 8). The commands and stages are in the script's header. What is particular:
 
 - **The model AutoRound tunes** is `dflash/model.py`: `tools/oracle/dflash_ref.py`'s non-causal forward as torch
   modules, batched (`test_dflash_quant.py` checks it equal to `dflash_ref` / `dflash_accept.forward_blocks` in

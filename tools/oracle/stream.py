@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Layer-streamed weights for the CPU oracle (spec 14, the Mac path).
+"""Layer-streamed weights for the CPU oracle (the Mac path).
 
 A 27B-class checkpoint dequantised to bf16 is 54-62 GB; a Mac's Docker VM is 34-64 GB.
 So the model is built on `meta` exactly as dump.py builds it, the small

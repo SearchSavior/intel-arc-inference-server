@@ -371,7 +371,7 @@ QuantConfig QuantConfig::parse(const common::json::Value& config_json) {
         ++q.dynamic_rule_count;
         continue;
       }
-      // Spec 25b: a "+:" rule that is exactly a restatement of the top level changes nothing (AutoRound's GPTQ g128 writer
+      // a "+:" rule that is exactly a restatement of the top level changes nothing (AutoRound's GPTQ g128 writer
       // can emit one). Exactly {bits, group_size, sym}, each equal - anything else is the
       // broken-MTP-config pattern (a "+:" rule that CHANGES a module's quantisation) and stays refused.
       if (rule.rfind("+:", 0) == 0 && restates_top_level(val, q)) {
@@ -438,7 +438,7 @@ LinearSrc LinearSrc::classify(const SafetensorsSet& set, const std::string& pref
     auto sc = ts.find(prefix + ".scales");
     if (sc == ts.end()) throw std::runtime_error(prefix + ": qweight without scales");
     if (qw->second.dtype != "I32") throw std::runtime_error(prefix + ".qweight dtype " + qw->second.dtype);
-    // F16 (every checkpoint we have) or BF16 (spec 25 §5.2 item 3: converted exactly or refused, below).
+    // F16 (every checkpoint we have) or BF16 (converted exactly or refused, below).
     const bool bf16_scales = sc->second.dtype == "BF16";
     if (sc->second.dtype != "F16" && !bf16_scales)
       throw std::runtime_error(prefix + ".scales dtype " + sc->second.dtype);
@@ -462,7 +462,7 @@ LinearSrc LinearSrc::classify(const SafetensorsSet& set, const std::string& pref
     s.qweight = reinterpret_cast<const uint32_t*>(set.data(qw->second));
     s.scales = reinterpret_cast<const uint16_t*>(set.data(sc->second));
     if (bf16_scales) {
-      // BF16 scales (spec 25 §5.2 item 3): each value to f16 exactly or a throw naming the tensor and the element
+      // BF16 scales: each value to f16 exactly or a throw naming the tensor and the element
       // (the sign survives: bf16_to_f16_exact compares the sign bit too). The converted copy is the scales the
       // kernels read, owned by the LinearSrc like the g128 expansion.
       const size_t n = size_t(rows) * s.N;
@@ -607,7 +607,7 @@ QuantScan assert_quant_invariants(const SafetensorsSet& set) {
       const uint16_t* p = reinterpret_cast<const uint16_t*>(set.data(t));
       size_t n = set.bytes(t) / 2;
       if (t.dtype == "BF16") {
-        // Spec 25 §5.2 item 3: a BF16 scale must survive the exact conversion classify does (or the load throws);
+        // a BF16 scale must survive the exact conversion classify does (or the load throws);
         // the same NaN / Inf / subnormal accounting as the f16 words.
         scan.gptq_bf16_scales = true;
         for (size_t i = 0; i < n; ++i)

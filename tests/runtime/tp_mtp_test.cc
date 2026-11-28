@@ -1,5 +1,5 @@
-// Spec 17d: MTP speculative decoding, the snapshots' restore and the server's calls under tensor parallelism over two
-// B70s (runtime::TpEngine with the MTP head whole on each card, plan 17d).
+// MTP speculative decoding, the snapshots' restore and the server's calls under tensor parallelism over two
+// B70s (runtime::TpEngine with the MTP head whole on each card).
 //
 //   one card   runtime::Engine on card 0 with the head (freed before the TP cards load): long32k[:6000] prefilled and
 //              64 greedy ids (the cold run, each deciding row kept), and its snapshot at 4096 (save_state / save_kv:
@@ -18,7 +18,7 @@
 //                    contexts and their judges are shared). The acceptance (accepted / drafted) is printed;
 //                T1  after each run both Controls agree and the head's hidden row and KV layer are bitwise between
 //                    the cards (both run the same head on the same residual);
-//                D9  the gathers: every verify row's full row (read_logits_into, both halves) has the merged id as
+//                the gathers: every verify row's full row (read_logits_into, both halves) has the merged id as
 //                    its argmax, and a draft picked by the gathered draft row's argmax (draft(k, pick)) is the merged
 //                    draft;
 //                S1  the block hook under TP: long32k[:6000] fires at 4096 (the pair stride) and at the end; the
@@ -126,7 +126,7 @@ Run speculative(runtime::TpEngine& e, uint32_t K, bool check_gathers, float* pin
       e.commit(0, e.verify_ids()[0]);
     } else {
       if (check_gathers) {
-        // D9 on the draft rows: the gathered row's argmax is the merged draft.
+        // The gathers on the draft rows: the gathered row's argmax is the merged draft.
         e.draft(k, [&](uint32_t i) {
           e.read_draft_logits_into(pinned, i);
           const uint32_t a = argmax_of(pinned);
@@ -139,7 +139,7 @@ Run speculative(runtime::TpEngine& e, uint32_t K, bool check_gathers, float* pin
         e.draft(k);
       }
       e.verify(k);
-      if (check_gathers) {   // D9 on the verify rows
+      if (check_gathers) {   // The gathers on the verify rows
         e.read_logits_into(pinned, k + 1);
         for (uint32_t m = 0; m <= k; ++m) CHECK_EQ(argmax_of(pinned + size_t(m) * kV), e.verify_ids()[m]);
       }
@@ -466,7 +466,7 @@ int main(int argc, char** argv) {
     });
     e.prefill(six);
     e.set_block_hook({});
-    CHECK(hook_ends == (std::vector<uint32_t>{2048u, kSnap, 6000u}));   // all tail (open-work 29): every block end
+    CHECK(hook_ends == (std::vector<uint32_t>{2048u, kSnap, 6000u}));   // all tail: every block end
     CHECK_EQ(tp_state.size(), one_state.size());   // the one-card host layouts
     CHECK_EQ(tp_kv.size(), one_kv.size());
     const std::vector<uint8_t> cold_state = bytes_of(e.state_bytes(), [&](void* h) { e.save_state(h); });

@@ -1,6 +1,6 @@
-// Spec 8 §3.6 (plan 8c Task 2), host only: the server over a scripted speculative
+// host only: the server over a scripted speculative
 // engine. Every request is served at --mtp 0 (step() only, today's server), at a fixed
-// K = 3 and with --mtp auto (spec 8 §10), in bursts of 1..K+1 ids from step_many(); the
+// K = 3 and with --mtp auto, in bursts of 1..K+1 ids from step_many(); the
 // responses must be the same bytes (modulo the `created` clock), with the engine left at
 // the same position.
 #include <cstdint>
@@ -31,7 +31,7 @@ struct Fixture {
     o.port = 0;
     o.served_model = "mock-model";
     o.eos_ids = {248046};
-    o.mtp_auto = mtp_auto;   // spec 8 §10
+    o.mtp_auto = mtp_auto;
     return o;
   }
   MockTok tok;
@@ -98,7 +98,7 @@ void same_as_plain(const char* what, const std::string& path, const json& body, 
   CHECK_EQ(plain.pos, expect_pos);
   const std::vector<std::vector<uint32_t>> patterns = {{4}, {1, 4, 2, 3}, {2}, {3, 1}};
   for (const auto& pattern : patterns) {
-    // Fixed K = 3, then spec 8 §10's --mtp auto (K chosen per iteration).
+    // Fixed K = 3, then --mtp auto (K chosen per iteration).
     for (const bool mtp_auto : {false, true}) {
       const Run spec = serve(3, pattern, path, body, script, think_tag, mtp_auto);
       if (spec.body != plain.body) {
@@ -117,7 +117,7 @@ void same_as_plain(const char* what, const std::string& path, const json& body, 
               plain.pos);
 }
 
-// Spec 8 §10: --mtp auto over a long greedy output. Every burst full (the head always
+// --mtp auto over a long greedy output. Every burst full (the head always
 // right): K stays 3. One id per burst (every first draft rejected): K drops to 0 with a
 // K = 1 probe every 5th iteration. Either way the response is --mtp 0's.
 void auto_trajectory() {
@@ -152,7 +152,7 @@ void auto_trajectory() {
 
 int main() {
   const uint32_t prompt = 3;   // "one two three"
-  // Review Focus 1: EOS at accepted position 2 of a 4-id burst. The server consumes
+  // EOS at accepted position 2 of a 4-id burst. The server consumes
   // a, b and the EOS (as a run of step() calls would), drops c, and rewinds to 3 kept.
   {
     const auto script = [](MockTok& t) {
@@ -183,7 +183,7 @@ int main() {
     same_as_plain("stop string inside a burst, streamed", "/v1/completions",
                   completion(50, true, {"STOP"}), script, prompt + 3);
   }
-  // Review Focus 2: max_tokens reached mid-burst (5 = 4 + 1 of the second burst).
+  // max_tokens reached mid-burst (5 = 4 + 1 of the second burst).
   {
     const auto script = [](MockTok& t) { return words(t, "p0 p1 p2 p3 p4 p5 p6 p7 p8"); };
     const Run spec = serve(3, {4}, "/v1/completions", completion(5, false), script);
@@ -202,7 +202,7 @@ int main() {
     CHECK(exact.truncations.empty());
     CHECK_EQ(exact.pos, prompt + 8);
   }
-  // Review Focus 5: a streamed tool call (3-byte pieces), thinking on, in bursts; the
+  // a streamed tool call (3-byte pieces), thinking on, in bursts; the
   // OutputStream sees the same pieces in the same order, so every frame is the same.
   {
     const std::string text =

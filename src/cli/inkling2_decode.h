@@ -28,7 +28,7 @@ inline std::string no_fit(const model::Inkling2Desc& d, const loader::Inkling2We
   return msg + "Use --max-len auto or at most " + std::to_string(kv8 ? int8 : bf16) + ".";
 }
 
-// The served context on one card of `capacity` bytes (plan 41f Task 3): --max-len auto the planner's largest fit
+// The served context on one card of `capacity` bytes: --max-len auto the planner's largest fit
 // (at most the trained context), an explicit one checked; what does not fit is refused with what does. `replica`
 // plans this on each card. `int8_pass`: the int8 prompt pass (on the int8 cache).
 inline uint32_t served_max_len(const model::Inkling2Desc& d, const loader::Inkling2WeightLayout& w, size_t capacity,

@@ -8,7 +8,7 @@
 // the 608 GB/s theoretical peak. Random data is incompressible within a cache
 // line, which is what model weights look like. See docs/01-hardware.md.
 //
-// `probe_bw --sweep` times the read forms of bw_sum.cl's BW_SWEEP / BW_LSC modules (PERF-111: what holds the
+// `probe_bw --sweep` times the read forms of bw_sum.cl's BW_SWEEP / BW_LSC modules (what holds the
 // read at ~590 GB/s against the 638 GB/s peak). Stages, each a table:
 //   A  every form (load width, plain / block / 2D loads, loads in flight, SIMD16 / SIMD32), contiguous, both
 //      address modes, 4096 sub-groups, work-group 256

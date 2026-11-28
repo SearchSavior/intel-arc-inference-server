@@ -1,6 +1,6 @@
 #pragma once
-// Spec 13 (plan 13b Task 1): what the batching scheduler (server/scheduler.h) needs from a
-// batched engine. Plan 13c implements it on runtime::Engine (per-slot state, KV base and
+// what the batching scheduler (server/scheduler.h) needs from a
+// batched engine. runtime::Engine implements it (per-slot state, KV base and
 // Control; one captured decode list per batch size); tests/server/mock.h has a host mock
 // (MockBatchEngine) the scheduler is written and tested against.
 //
@@ -11,11 +11,11 @@
 //     pos advances by one) and leaves the next id pending.
 // Calls come from one thread (the scheduler's tick loop); nothing here is thread-safe.
 //
-// Plan 13b (spec 13 §11, the two-engine mode): an engine whose slots are separate devices
+// the two-engine mode: an engine whose slots are separate devices
 // (cli::ReplicaEngine: one runtime::Engine per card) also says how a prompt is cut between
 // ticks (prefill_cut), runs a prefill call beside a step (overlaps_prefill), fails one slot
 // without the others (SlotsFailed), verifies drafts proposed outside it per row
-// (SpecRow::propose, prompt lookup; open-work 27: lookup inside MTP, SpecRow::mtp_lookup) and
+// (SpecRow::propose, prompt lookup; lookup inside MTP, SpecRow::mtp_lookup) and
 // feeds --prefix-split-last's last prompt id through the decode replay (Chunk::replay).
 #include <cstddef>
 #include <cstdint>
@@ -31,9 +31,9 @@
 
 namespace server {
 
-// Plan 13b: some rows (or chunks) of one call failed and the others completed - an engine
+// some rows (or chunks) of one call failed and the others completed - an engine
 // whose slots are independent devices throws this, so that a failure on one card ends that
-// slot's request only (Review Focus 2). `errors` is per row / chunk in call order (empty: it
+// slot's request only. `errors` is per row / chunk in call order (empty: it
 // completed); `runs` per row the result it would have returned (step_batch: one id; step_spec:
 // the run; prefill: nothing), empty for a failed row.
 struct SlotsFailed : std::runtime_error {
@@ -54,20 +54,20 @@ struct BatchEngineIface {
   virtual ~BatchEngineIface() = default;
 
   virtual uint32_t slots() = 0;              // B: sequences one decode step can carry
-  virtual uint32_t max_len() = 0;            // positions per slot (plan 13b: the largest slot's)
-  // Plan 13b: the positions slot `slot` holds (a replica engine's cards may differ).
+  virtual uint32_t max_len() = 0;            // positions per slot (the largest slot's)
+  // the positions slot `slot` holds (a replica engine's cards may differ).
   virtual uint32_t slot_max_len(uint32_t /*slot*/) { return max_len(); }
   virtual uint32_t pos(uint32_t slot) = 0;   // ids the slot's session holds
   virtual void reset(uint32_t slot) = 0;     // empty the slot (pos 0, nothing pending)
 
   // One prefill call over one or more slots: chunk interleaving passes one chunk of one
-  // slot; batched admission (spec 13 §8) passes every admitted prompt in one call.
+  // slot; batched admission passes every admitted prompt in one call.
   struct Chunk {
     uint32_t slot;
     const uint32_t* ids;
     uint32_t n;      // > 0
     bool last;       // the prompt ends here: the first generated id is then pending
-    // Plan 13b (--prefix-split-last): the ids go through the decode replay one each
+    // --prefix-split-last: the ids go through the decode replay one each
     // (EngineIface::ingest), not the prefill - the last prompt id, after the prefill to
     // len - 1 whose end the prompt-end snapshot holds.
     bool replay = false;
@@ -76,16 +76,16 @@ struct BatchEngineIface {
     const Sampling* sampling = nullptr;
   };
   virtual void prefill(const std::vector<Chunk>& chunks) = 0;
-  // PERF-91 per slot: EngineIface::pending_id's twin - the slot's pending id read without a decode step, which the
+  // Per slot: EngineIface::pending_id's twin - the slot's pending id read without a decode step, which the
   // scheduler then sends before that step runs. std::nullopt (the default): the scheduler learns it from the step.
   virtual std::optional<uint32_t> pending_id(uint32_t /*slot*/, const Sampling& /*sampling*/) { return std::nullopt; }
-  // Plan 13b: how many of `remaining` prompt ids the slot's next prefill call takes at `pos`;
+  // how many of `remaining` prompt ids the slot's next prefill call takes at `pos`;
   // 0 = the scheduler's own rule (SchedulerOptions::chunk). A replica engine returns its
   // card's own cut (runtime::prefill_chunk_rows, the cut one runtime::Engine::prefill call
   // makes): the chunk boundaries are part of what a prefill computes, so a prompt cut between
   // ticks must be cut where the serial server's one call cuts it (bitwise per card, R1).
   virtual uint32_t prefill_cut(uint32_t /*slot*/, uint32_t /*pos*/, uint32_t /*remaining*/) { return 0; }
-  // Plan 13b: true when each slot is its own device (one card per slot), so a slot's prefill
+  // true when each slot is its own device (one card per slot), so a slot's prefill
   // runs while the scheduler keeps stepping the others. The scheduler then starts one chunk per
   // prefilling slot with prefill_begin (which returns at once - every prefilling slot at the
   // same time), polls prefill_ready(slot) each tick, and joins a finished one with
@@ -99,7 +99,7 @@ struct BatchEngineIface {
   // Replica x slots (several slots per card, cli::ReplicaEngine over cli::SlotsEngine): the card slot `slot` runs on.
   // With overlaps_prefill() a card runs one call at a time, so the scheduler keeps at most one chunk in flight per
   // card and touches none of a card's slots while its chunk runs (the card is busy: the call would wait behind it).
-  // The default - each slot its own card - is plan 13b's replica; an engine without overlaps_prefill() is one device
+  // The default - each slot its own card - is replica; an engine without overlaps_prefill() is one device
   // whatever this says.
   virtual uint32_t card_of(uint32_t slot) { return slot; }
 
@@ -107,7 +107,7 @@ struct BatchEngineIface {
   // per row in order, the slot's pending id (consumed). The next pending id is the argmax,
   // or with !sampling->greedy a draw from the filtered row (server::filter_probs) with
   // *rng - the request's own generator, so a seeded request draws the same ids whatever
-  // else shares the step (plan 13b Review Focus 4).
+  // else shares the step.
   struct Row {
     uint32_t slot;
     const Sampling* sampling;
@@ -115,7 +115,7 @@ struct BatchEngineIface {
   };
   virtual std::vector<uint32_t> step_batch(const std::vector<Row>& rows) = 0;
 
-  // Spec 19d (spec 19 §5 "Batching": one drafter ring per slot, the draft list batching slots as the verify does):
+  // one drafter ring per slot, the draft list batching slots as the verify does:
   // speculative decoding under the scheduler. spec_k() == 0 (the default) means the scheduler calls step_batch()
   // only, exactly as before. Otherwise step_spec(rows) runs ONE draft / verify / accept iteration over every row
   // (distinct slots, each with an id pending): row r drafts up to rows[r].k ids (<= spec_k(); 0 = a plain step; the
@@ -127,13 +127,13 @@ struct BatchEngineIface {
   // a stop or max_tokens inside it): the slot is then exactly what that many plain steps leave - EngineIface's
   // truncate_to, per slot. The slot's snapshots (save_state) carry its ring, keyed by drafter_key().
   //
-  // Plan 13b (prompt lookup per request, Review Focus 4): a row with `propose` set verifies
+  // prompt lookup per request: a row with `propose` set verifies
   // drafts proposed OUTSIDE the engine, as EngineIface::step_drafts does: the engine calls
   // propose(x) exactly once with the slot's pending id x, verifies what it answers (at most
   // verify_k() ids; the proposer has already cut them to the row's k) and returns x and the
   // kept drafts. verify_k() == 0 (the default): no row ever carries a proposer.
   //
-  // Open-work 27 under replica (one request a card): a row with `mtp_lookup` set is the serial server's lookup inside
+  // under replica (one request a card): a row with `mtp_lookup` set is the serial server's lookup inside
   // MTP iteration on its card - EngineIface::step_drafts_or_confirmed(*sampling, k, *propose, choose, confirm), with
   // `choose` / `confirm` the request's own (unset: none). mtp_lookup() == false (the default): no row ever sets it.
   using Proposer = std::function<std::vector<uint32_t>(uint32_t pending)>;
@@ -142,14 +142,14 @@ struct BatchEngineIface {
     const Sampling* sampling;
     std::mt19937_64* rng;
     uint32_t k;      // drafts asked for this iteration (the request's own policy, server::AdaptiveK)
-    const Proposer* propose = nullptr;   // plan 13b: the request's own drafts (prompt lookup)
-    bool mtp_lookup = false;                                // open-work 27: lookup inside MTP (propose set)
+    const Proposer* propose = nullptr;   // the request's own drafts (prompt lookup)
+    bool mtp_lookup = false;                                // lookup inside MTP (propose set)
     const EngineIface::DraftChoice* choose = nullptr;       // ... the request's per-step choice (server::StepK)
-    const EngineIface::LookupConfirm* confirm = nullptr;    // ... open-work 28's confirmed entry
-    // Plan 41f under replica: lookup inside the card's tap drafter - EngineIface::step_drafts_or_many(*sampling, k,
+    const EngineIface::LookupConfirm* confirm = nullptr;    // ... confirmed entry
+    // under replica: lookup inside the card's tap drafter - EngineIface::step_drafts_or_many(*sampling, k,
     // *propose), the serial server's lookup-inside-DFlash iteration (propose set).
     bool dflash_lookup = false;
-    // Plan 41f: with a lookup inside the proposer, where the card writes EngineIface::lookup_cap before it proposes
+    // with a lookup inside the proposer, where the card writes EngineIface::lookup_cap before it proposes
     // (the serial loop cuts the proposal to it).
     uint32_t* lookup_cap = nullptr;
     // Where the card writes EngineIface::drafted(k) after the row's iteration (the drafts it verified).
@@ -157,21 +157,21 @@ struct BatchEngineIface {
   };
   virtual uint32_t spec_k() { return 0; }
   virtual uint32_t verify_k() { return 0; }
-  // Open-work 27 / 28 / 13 under replica: every slot's engine runs lookup inside MTP, slot `slot`'s deepest lookup
+  // Under replica: every slot's engine runs lookup inside MTP, slot `slot`'s deepest lookup
   // verify (EngineIface::lookup_wide_k), and every slot's engine chooses its drafts (EngineIface::chooses_drafts).
   virtual bool mtp_lookup() { return false; }
-  // Plan 41f: every card's tap drafter's window (EngineIface::dflash_window), 0 when a card has none.
+  // every card's tap drafter's window (EngineIface::dflash_window), 0 when a card has none.
   virtual uint32_t dflash_window() { return 0; }
   virtual uint32_t lookup_wide_k(uint32_t /*slot*/) { return 0; }
-  // Plan 41f: slot `slot`'s deepest lookup verify beside it (EngineIface::lookup_deep_k, spec 32's 32- / 64-row lists).
+  // slot `slot`'s deepest lookup verify beside it (EngineIface::lookup_deep_k, 32- / 64-row lists).
   virtual uint32_t lookup_deep_k(uint32_t /*slot*/) { return 0; }
   virtual bool chooses_drafts() { return false; }
-  // Spec 13c (the 8-row budget, spec 13 §9): the most rows one step_spec may carry when `active` rows decode (each
-  // row's pending id counts one, each draft one more); 0 = no limit, every engine before 13c. The scheduler clips the
+  // the 8-row budget: the most rows one step_spec may carry when `active` rows decode (each
+  // row's pending id counts one, each draft one more); 0 = no limit, every engine before slots. The scheduler clips the
   // rows' K to it - every row keeps its pending id, the drafts go to the longest-running requests first - and feeds
   // each request's policy the K it was given.
   virtual uint32_t row_budget(uint32_t /*active*/) { return 0; }
-  // Plan 40a Task 5: a step's cost in plain steps when its rows draft `ks` (one entry a row; server::RowCost) - the
+  // a step's cost in plain steps when its rows draft `ks` (one entry a row; server::RowCost) - the
   // scheduler then deals the drafts for the most expected ids per cost within the budget; 0: no table (the deal above).
   virtual double row_cost(const std::vector<uint32_t>& /*ks*/) { return 0; }
   // Replica x slots: the budget of one card's step when `active` of its rows decode - with overlaps_prefill() the
@@ -184,7 +184,7 @@ struct BatchEngineIface {
     for (uint32_t id : step_batch(plain)) out.push_back({id});
     return out;
   }
-  // Per-card stepping (--parallel replica, plan 41f): steps_per_card() true means each card steps on its own -
+  // Per-card stepping (--parallel replica): steps_per_card() true means each card steps on its own -
   // step_spec_begin(rows), every row on ONE card, starts that card's step_spec and returns; step_ready(card) polls it;
   // step_spec_end(card) joins it and returns its runs (or throws what step_spec throws, SlotsFailed for some rows).
   // The scheduler then starts a card's next step as soon as that card is free, so one card's 1-row step never waits for
@@ -203,7 +203,7 @@ struct BatchEngineIface {
       throw std::logic_error("BatchEngineIface::truncate_to: no speculative run to shorten on this engine");
   }
 
-  // Spec 31: an engine whose slots share one pool of KV pages, each page block() positions (kv_pool_pages() > 0; 0 =
+  // an engine whose slots share one pool of KV pages, each page block() positions (kv_pool_pages() > 0; 0 =
   // no pool: each slot its own fixed length - one request on a card, or a test engine). slot_max_len is then the per-request cap, the same for every slot. A
   // slot holds pages_held(slot) pages; take_pages(slot, upto) makes them cover positions [0, upto), those its next
   // step writes its own (a shared one copied) - false when the free pages do not cover it. reset(slot) gives all of
@@ -213,25 +213,25 @@ struct BatchEngineIface {
   virtual uint32_t kv_pool_pages() { return 0; }
   virtual uint32_t pages_free() { return 0; }
   virtual uint32_t pages_held(uint32_t /*slot*/) { return 0; }
-  // Plan 31 Task 9 (--parallel replica): each card has its own pool; its free pages (one card: pages_free()).
+  // --parallel replica: each card has its own pool; its free pages (one card: pages_free()).
   virtual uint32_t card_pages_free(uint32_t /*card*/) { return pages_free(); }
   virtual uint32_t card_pool_pages(uint32_t /*card*/) { return kv_pool_pages(); }
   virtual bool take_pages(uint32_t /*slot*/, uint32_t /*upto*/) { return true; }
-  // Spec 31 §9 (shared prefix pages): slot's next page becomes `from`'s page `index`, read-only for both until one
+  // shared prefix pages: slot's next page becomes `from`'s page `index`, read-only for both until one
   // writes there (take_pages then gives the writer a private copy). The caller vouches for the same KV there (the
   // same ids, the page whole). False - nothing changed - when it cannot (no pool, or the tables do not line up).
   virtual bool share_page(uint32_t /*slot*/, uint32_t /*index*/, uint32_t /*from*/) { return false; }
 
-  // Spec 7 (plan 7b's snapshot calls), per slot. The host layouts are EngineIface's: one
+  // (snapshot calls), per slot. The host layouts are EngineIface's: one
   // state blob of state_bytes(), KV in save_kv's layout, kv_bytes(n) for n positions.
   // Defaults throw, so an engine without them runs with the prefix cache off only.
   virtual uint32_t block() { return 2048; }
   virtual size_t state_bytes() { return unsupported<size_t>(); }
   virtual size_t kv_bytes(uint32_t) { return unsupported<size_t>(); }
-  // Spec 12b: the KV cache's form (0 = bf16, 1 = int8), which keys the prefix cache so a
+  // the KV cache's form (0 = bf16, 1 = int8), which keys the prefix cache so a
   // bf16 entry is never restored into an int8 engine (EngineIface::kv_form's twin).
   virtual uint64_t kv_form() { return 0; }
-  // Spec 19d: EngineIface::drafter_key's twin (every slot's ring is the same drafter's).
+  // EngineIface::drafter_key's twin (every slot's ring is the same drafter's).
   virtual uint64_t drafter_key() { return 0; }
   virtual void save_state(uint32_t /*slot*/, void*) { unsupported<int>(); }
   virtual void load_state(uint32_t /*slot*/, const void*, uint32_t /*pos*/) { unsupported<int>(); }

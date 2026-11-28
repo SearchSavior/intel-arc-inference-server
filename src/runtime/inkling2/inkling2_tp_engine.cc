@@ -391,7 +391,7 @@ void TpEngine::load_state(const void* host, uint32_t pos) {
 
 void TpEngine::save_kv(uint32_t begin, uint32_t end, void* host) {
   // Inside a mid-prompt hook the positions are final: the copies run on each card's copy engine beside the next
-  // chunks (PERF-89, Engine::kv_store_) and are joined at the prompt's end.
+  // chunks (Engine::kv_store_) and are joined at the prompt's end.
   std::array<l0::CmdList*, 2> lists{};
   std::array<std::optional<l0::CmdList>, 2> own;
   for (uint32_t c = 0; c < 2; ++c) {

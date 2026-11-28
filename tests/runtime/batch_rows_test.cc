@@ -1,9 +1,9 @@
-// Spec 13a (plan 13a Task 2 Step 1): runtime/batch_rows.h on the host - the row table's device layout, the rules a
-// table keeps, the slots' KV bases, and the memory of spec 13 §9.1 / §9.2's layouts by the code's own formulas.
+// runtime/batch_rows.h on the host - the row table's device layout, the rules a
+// table keeps, the slots' KV bases, and the memory of layouts by the code's own formulas.
 // No device. The weights are memory_plan_test's derived byte counts (the int8 head; the MTP head apart).
 //
-// Pinned: §9.1's per-slot rows (KV a position with the head's layer, the state a slot) exactly, and every layout
-// total §9.1 / §9.2 quote to their printed precision (0.01 GB; "~" ones to 0.1 GB); the largest batch that
+// Pinned: the per-slot rows (KV a position with the head's layer, the state a slot) exactly, and every layout
+// total quoted to their printed precision (0.01 GB; "~" ones to 0.1 GB); the largest batch that
 // fits Qwen3.8 with MTP.
 #include <cstdint>
 #include <cstdio>
@@ -26,7 +26,7 @@ using runtime::SlotSpec;
 constexpr size_t kLmBf16 = 2542796800ull, kLmInt8 = 1271398400ull + 993280ull;
 constexpr size_t kQwenInt8Weights = 18086971392ull - 4194304ull - kLmBf16 + kLmInt8;   // 16,812,371,968
 constexpr size_t kMtpWeights = 424673280ull * 2 + 5ull * 5120 * 4 + 2048;               // 849,451,008
-// Spec 13 §9.1: 32.53 GB, the 1.5 GB reserve.
+// 32.53 GB, the 1.5 GB reserve.
 constexpr size_t kBudget = 32530000000ull - 1500000000ull;
 constexpr double kGB = 1e9;
 
@@ -50,7 +50,7 @@ void check_device_layout() {
   CHECK_EQ(kernels::batch_row::kSrc, 2u);
   CHECK_EQ(kernels::batch_row::kDst, 3u);
   CHECK_EQ(kernels::batch_row::kSlot, 4u);
-  CHECK_EQ(sizeof(runtime::BatchRowTable), size_t{1024});   // plan 40a Task 3: 32 rows
+  CHECK_EQ(sizeof(runtime::BatchRowTable), size_t{1024});   // 32 rows
 }
 
 void check_rules() {
@@ -67,11 +67,11 @@ void check_rules() {
   CHECK_EQ(t[5].src, 2u);
   CHECK_EQ(t[7].dst, 11u);
   CHECK(runtime::run_lengths(t) == (std::vector<uint32_t>{4, 4}));
-  // A run may write its own src (the tile is read before the first write: spec 8's in-place row 0).
+  // A run may write its own src (the tile is read before the first write: in-place row 0).
   CHECK(!throws([&] { runtime::make_rows(lay, {{1, 10, 2, 1, {1, 5}}, {3, 10, 1, 3, {3}}}); }));
   // The rules.
   CHECK(throws([&] { runtime::make_rows(lay, {}); }));                                            // no row
-  // Plan 40a Task 3: 9 rows in two runs is a step (the 16-row list's); a run of 9 rows is not.
+  // 9 rows in two runs is a step (the 16-row list's); a run of 9 rows is not.
   CHECK(!throws([&] { runtime::make_rows(lay, {{0, 0, 5, 0, {4, 5, 6, 7, 8}}, {1, 0, 4, 1, {9, 10, 11, 12}}}); }));
   {
     std::vector<runtime::BatchRow> r9(9);
@@ -99,7 +99,7 @@ void check_rules() {
   CHECK(throws([&] { runtime::check_rows(r, lay); }));
 }
 
-// Spec 31: a KV page pool's sequences - every one at the per-request cap. A row's base is its sequence's region of
+// a KV page pool's sequences - every one at the per-request cap. A row's base is its sequence's region of
 // the page table (kv_pages(cap) entries a sequence, whole pages); a row may sit anywhere below the cap, never at it.
 void check_pool_layout() {
   const uint32_t cap = 36864 + 1000;   // 19 pages
@@ -125,11 +125,11 @@ void print(const char* name, const runtime::BatchMemory& m) {
 void check_memory() {
   const model::ModelDesc& q = model::qwen38();
   using runtime::KvCache;
-  // §9.1's per-slot rows, exactly: KV a position with the head's layer (int8), the state of an MTP slot.
+  // The per-slot rows, exactly: KV a position with the head's layer (int8), the state of an MTP slot.
   const runtime::BatchMemory q1 = runtime::batch_memory(q, {{1, true}}, KvCache::Int8, 0, 0);
   const runtime::BatchMemory q0 = runtime::batch_memory(q, {{0, true}}, KvCache::Int8, 0, 0);
   CHECK_EQ(q1.kv - q0.kv, size_t{35088});
-  CHECK_EQ(q0.state, size_t{4} * 150994944 + 31457280);   // 0.635 GB (the conv ring 32 deep: open-work 28)
+  CHECK_EQ(q0.state, size_t{4} * 150994944 + 31457280);   // 0.635 GB (the conv ring 32 deep)
   // Without MTP: no head layer, one GDN state.
   CHECK_EQ(runtime::batch_memory(q, {{1, false}}, KvCache::Int8, 0, 0).kv -
                runtime::batch_memory(q, {{0, false}}, KvCache::Int8, 0, 0).kv,
@@ -140,15 +140,15 @@ void check_memory() {
   const auto mk = runtime::main_and_short;
   const runtime::BatchMemory qd = runtime::batch_memory(q, mk(4, 131072, 32768, true), KvCache::Int8, kQwenInt8Weights, kMtpWeights);
   print("Qwen3.8 1 x 131072 + 3 x 32768, MTP (decided)", qd);
-  // 2026-10-27: the prefill default is l0 (spec 13 §9.1 priced l0-int8): the shared scratch loses
-  // Int8State and keeps the slab, 0.087 GB less on Qwen3.8 than §9.1's rows.
-  // 3e adds one layer's unscaled bf16 K/V temporary at the longest slot's capacity.
-  // Spec 32e's MTP buffers on one sequence (MtpDims::sizes: gdn_pend_'s two parities, 2 x 51.5 MB, and hh at 65
+  // 2026-10-27: the prefill default is l0 (the rows were priced for l0-int8): the shared scratch loses
+  // Int8State and keeps the slab, 0.087 GB less on Qwen3.8 than those rows.
+  // The first int8 prefill sizing adds one layer's unscaled bf16 K/V temporary at the longest slot's capacity.
+  // MTP buffers on one sequence (MtpDims::sizes: gdn_pend_'s two parities, 2 x 51.5 MB, and hh at 65
   // rows, +0.5 MB) and the a||b dense GEMM's B slabs (route_slab_bytes: 48 x 5120 x 256 bf16, 125.8 MB) with its
-  // pitch-256 output rows (+1 MB) add 0.230 GB to open-work 28's 0.808.
+  // pitch-256 output rows (+1 MB) add 0.230 GB to 0.808.
   const double raw128 = gb(size_t{131072} * 4 * 256 * 2 * 2);
   CHECK_NEAR(gb(qd.weights), 17.70, 0.015);
-  CHECK_NEAR(gb(qd.scratch), 1.038 + raw128, 0.015);   // open-work 28: the decode scratch at 16 rows
+  CHECK_NEAR(gb(qd.scratch), 1.038 + raw128, 0.015);   // the decode scratch at 16 rows
   CHECK_NEAR(gb(qd.total()), 29.323 + raw128, 0.015);
   CHECK_NEAR((double(kBudget) - double(qd.total())) / kGB, 1.707 - raw128, 0.015);
   const runtime::BatchMemory q4 = runtime::batch_memory(q, mk(4, 65536, 65536, true), KvCache::Int8, kQwenInt8Weights, kMtpWeights);
@@ -160,7 +160,7 @@ void check_memory() {
   print("Qwen3.8 1 x 131072 (today's engine), MTP",
         runtime::batch_memory(q, mk(1, 131072, 0, true), KvCache::Int8, kQwenInt8Weights, kMtpWeights));
 
-  // §9.2's refusal rule: the largest batch that fits.
+  // The refusal rule: the largest batch that fits.
   CHECK_EQ(runtime::largest_batch(q, 4, 131072, 32768, true, KvCache::Int8, kQwenInt8Weights, kMtpWeights, kBudget), 4u);
   std::printf("largest batch (1 x 131072 + short 32768, int8 KV, one card): Qwen3.8 MTP 4\n");
 }

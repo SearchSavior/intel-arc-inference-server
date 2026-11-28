@@ -13,11 +13,6 @@ namespace {
 using model::Kolibri1Desc;
 using model::KolAttnForm;
 
-bool ends_with(const std::string& s, const char* suf) {
-  const size_t n = std::strlen(suf);
-  return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
-}
-
 const char* const kAttnParts[] = {"q_proj", "k_proj", "v_proj", "o_proj"};
 const char* const kNorms[] = {"input_layernorm", "post_attn_norm", "post_attention_layernorm", "post_ffn_norm"};
 const char* const kMlp[] = {"gate_proj", "up_proj", "down_proj"};
@@ -88,7 +83,7 @@ void KolCheckpoint::check_names() const {
     if (all.contains(name)) continue;
     // `.g_idx` beside an expected int4 linear is allowed (assert_quant_invariants proves it the
     // identity); `.qzeros` is expected (AutoRound writes it).
-    if (ends_with(name, ".g_idx") && all.contains(name.substr(0, name.size() - 6) + ".qweight")) continue;
+    if (name.ends_with(".g_idx") && all.contains(name.substr(0, name.size() - 6) + ".qweight")) continue;
     if (n_bad++ < 5) bad += (bad.empty() ? "" : ", ") + name;
   }
   if (n_bad != 0)
@@ -98,7 +93,7 @@ void KolCheckpoint::check_names() const {
                              " - refusing to guess what they are (a quantised lm_head or shared expert, an "
                              "extra expert or layer, another packing are all outside the one supported format)");
   for (const std::string& name : exp) {
-    if (ends_with(name, ".qzeros")) continue;   // never read; assert_quant_invariants checks it when shipped
+    if (name.ends_with(".qzeros")) continue;   // never read; assert_quant_invariants checks it when shipped
     if (!set_.tensors().contains(name))
       throw std::runtime_error("load_kolibri1: the checkpoint has no tensor '" + name + "', which " + d_.name +
                                " needs");
@@ -279,7 +274,7 @@ size_t KolCheckpoint::skip_layers_from(uint32_t from) {
   size_t n = 0;
   for (const auto& [name, info] : set_.tensors()) {
     (void)info;
-    if (name.rfind("model.layers.", 0) != 0) continue;
+    if (!name.starts_with("model.layers.")) continue;
     const uint32_t l = uint32_t(std::stoul(name.substr(13)));
     if (l >= from && consumed_.insert(name).second) ++n;
   }
@@ -290,15 +285,11 @@ size_t KolCheckpoint::unconsumed(std::string* names) const {
   size_t n = 0;
   for (const auto& [name, info] : set_.tensors()) {
     (void)info;
-    if (consumed_.contains(name) || ends_with(name, ".qzeros") || ends_with(name, ".g_idx")) continue;
+    if (consumed_.contains(name) || name.ends_with(".qzeros") || name.ends_with(".g_idx")) continue;
     if (names && n < 5) *names += (names->empty() ? "" : ", ") + name;
     ++n;
   }
   return n;
-}
-
-QuantConfig check_kolibri1_checkpoint_config(const common::json::Value& config) {
-  return QuantConfig::parse(config);
 }
 
 }  // namespace loader

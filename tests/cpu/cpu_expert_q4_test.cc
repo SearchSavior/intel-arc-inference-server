@@ -1,4 +1,4 @@
-// PERF-124 step 4: cpu::q4_expert (the host-RAM expert from its layout-1 blocks, AVX2, and AVX-512 where the CPU has it)
+// cpu::q4_expert (the host-RAM expert from its layout-1 blocks, AVX2, and AVX-512 where the CPU has it)
 // against the card's host twin (tests/kernels/qwen4exp_ref.h: q4_moe.cl's split_dot at UP_KS 4 / DN_KS 2, silu_up with
 // exp_torch) - BITWISE, every down sum of every row, at 1..8 rows, one thread and four. Random blocks (every nibble, scales 2^-9..2^-5) and bf16 x.
 // Also a tensor-parallel card's half expert (inter 320, the tp binaries' DN_KS 1: the card's fp32 partial), and two

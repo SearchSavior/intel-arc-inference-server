@@ -1,4 +1,4 @@
-// probe_moe_prefill.cl - PROBE kernels of plan 2026-11-12 (Ornith MoE prefill) Task 1: the grouped expert GEMM read
+// probe_moe_prefill.cl - PROBE kernels of Ornith MoE prefill: the grouped expert GEMM read
 // straight from the int4 layout-1 expert blocks (no per-chunk bf16 weight pass). No runtime path binds them; the
 // probe's control runs the production binaries (pf_moe_dequant_* + pf_moe_gemm), which is what makes the memcmp a
 // gate. One source, the form by define:
@@ -21,7 +21,7 @@
 //   1  the same float, rounded by the hardware f32 -> bf16 conversion (RNE; cl_intel_bfloat16_conversions)
 //   2  the magic exponent: as_float(0x41800000 | q << 19) = 16 + q, fma(that, scale, -24 scale) = (q - 8) scale
 //      exactly (both products exact: 4-bit x 11-bit significands), then the hardware conversion
-//   4  (phase 3 Task 1, FORM 1 only) the EXACT integer (q - 8) as bf16, no scale: the same magic exponent, 16 + q - 24
+//   4  (FORM 1 only) the EXACT integer (q - 8) as bf16, no scale: the same magic exponent, 16 + q - 24
 //      = q - 8 exactly, and the bf16 bits are the float's top half. The group's scale is applied to the group's DPAS
 //      partial sum instead (below), so the weight the model sees is the checkpoint's integer exactly.
 // EPI 1: gate||up's SiLU epilogue (pf_moe_gemm.cl's chain, verbatim) -> h bf16 [rows][N/2]; EPI 0: down,

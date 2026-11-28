@@ -1,5 +1,5 @@
 // pf_gemm (our DPAS GEMM on the L0 list) against a HOST fp64 reference at every shape the
-// prefill walk will hand it (spec 2.1 §2 bar 1; until 2026-10-27 the reference was sycl-tla's
+// prefill walk will hand it (until 2026-10-27 the reference was sycl-tla's
 // gemm_bf16_batched, matched bitwise). Only the LOGICAL rectangle (rows < M, cols < N) is
 // compared: pf_gemm computes 256-padded rows and columns that the walk never reads. P·V's
 // device K is the 256-padded depth; the extra P columns are exact +0.0 and add nothing.
@@ -213,7 +213,7 @@ void silu_case(Dev& d, uint32_t M) {
   CHECK_EQ(words, size_t(0));
 }
 
-// (e) Open-work 3a: gemm_l0 / gemm_l0_silu hand an untransposed one-batch GEMM of M <=
+// (e) gemm_l0 / gemm_l0_silu hand an untransposed one-batch GEMM of M <=
 // kPfSmallMaxRows rows to pf_gemm_small (pf_small_tile), which must be pf_gemm bit for bit over
 // the M rows - the same DPAS chain per accumulator. pf_gemm launched directly is the reference;
 // two slabs (the second at a column offset) of a full-width output.
@@ -260,7 +260,7 @@ void small_case(Dev& d, uint32_t M, uint32_t K, bool silu) {
   CHECK_EQ(differ, size_t(0));
 }
 
-// (f) Open-work 3b: an int4 linear of M <= kPfQ4MaxRows rows (kPfQ4SiluMaxRows with gate||up's
+// (f) an int4 linear of M <= kPfQ4MaxRows rows (kPfQ4SiluMaxRows with gate||up's
 // SiLU epilogue) runs as pf_gemm_q4 (pf_q4_tile) - the int4 words converted in registers, one
 // launch over the whole N - which must be the slab walk (pf_dequant_slab + gemm_l0 per 1024
 // columns, linear_l0's) bit for bit over the M rows. Random words (every nibble) and positive f16
@@ -427,14 +427,14 @@ void attention_case(Dev& d, uint32_t C, uint32_t depth) {
 
 int main() {
   Dev d;
-  // Open-work 3d: the gate||up fused path above 192 rows retains every slab-walk word,
+  // The gate||up fused path above 192 rows retains every slab-walk word,
   // including partial row tiles and the 320-row endpoint. Larger chunks keep the slab.
   std::puts("pf_gemm_q4's 193-320-row SiLU range vs the slab walk, bitwise:");
   for (uint32_t M : {300u, 193u, 224u, 237u, 240u, 241u, 248u, 250u, 256u, 257u, 288u, 319u, 320u})
     q4_case(d, M, 5120, 34816, 0, true);
   for (uint32_t M : {321u, 352u, 384u}) CHECK(runtime::prefill::pf_q4_tile(M, true) == nullptr);
   std::puts("pf_gemm vs a host fp64 reference over the logical rectangle (cos and max-ulp bars):");
-  // Controller ruling: the brief's heterogeneous braced list of pairs will not deduce
+  // The brief's heterogeneous braced list of pairs will not deduce
   // under -Werror, so this is a typed array of the same five cells instead.
   const std::pair<uint32_t, uint32_t> shapes[] = {{5120, 16384}, {6144, 5120}, {5120, 34816},
                                                    {17408, 5120}, {5120, 14336}};

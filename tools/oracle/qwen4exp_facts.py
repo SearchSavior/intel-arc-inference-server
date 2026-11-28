@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Spec 21-QFN-v1a Task 2: the Qwen3.8-Flash-Next (qwen4_exp) checkpoint facts, from SMALL FILES ONLY.
+"""the Qwen3.8-Flash-Next (qwen4_exp) checkpoint facts, from SMALL FILES ONLY.
 
     qwen4exp_facts.py <snapshot dir | hf:REPO[@REV]> [--qwen38-tokenizer FILE] [--cache DIR]
                       [--section config,ple,tensors,quant,tokens,bytes]
@@ -18,11 +18,11 @@ Sections:
           table; layer_multipliers recomputed by splitmix64 (seed 1234) - both held to the checkpoint's
           I64 tensors when they can be read
   tensors the tensor list grouped (layer index -> N), dtype, shape, count, bytes
-  quant   quantization_config (Intel's: packing, group, sym, ignore list, extra_config); one routed
+  quant   quantization_config (packing, group, sym, ignore list, extra_config); one routed
           expert's qzeros words (sym = 0x77777777 under auto_gptq's zero - 1 convention)
   tokens  tokenizer.json against Qwen3.8's (byte sha256, then vocab / merges / added tokens /
           normalizer / pre_tokenizer / decoder), the chat template's sha256, generation_config
-  bytes   spec 21-QFN-v1 §3's per-token decode bytes and the planner's per-layer bytes, derived
+  bytes   per-token decode bytes, derived
 """
 import os
 import sys
@@ -407,27 +407,15 @@ def sec_bytes(info: dict, cfg: dict) -> None:
         ("QSA projections (int4) + indexer (bf16)", "int4 g64 + bf16",
          nq * (sum(i4(o, i) for o, i in qsa.values()) + bf(5 * tc["indexer_head_dim"], H))),
         ("PLE projections key 10240 x 2560 + value 2560 x 2560", "bf16", bf(HC, tc["ple_embed_dim"]) + bf(H, tc["ple_embed_dim"])),
-        ("lm_head (spec 9: int8 + an f32 scale a row)", "int8", tc["vocab_size"] * H + tc["vocab_size"] * 4),
+        ("lm_head (int8 + an f32 scale a row)", "int8", tc["vocab_size"] * H + tc["vocab_size"] * 4),
     ]
-    print("## derived bytes (spec 21-QFN-v1 §3), per decoded token")
+    print("## derived bytes, per decoded token")
     print("| part | format | GB |")
     print("|---|---|---:|")
     for n, f, b in rows:
         print(f"| {n} | {f} | {b / 1e9:.3f} |")
     print(f"| **total** | | **{sum(b for _, _, b in rows) / 1e9:.3f}** |")
     print(f"decode roofline at 590 GB/s: {590 / (sum(b for _, _, b in rows) / 1e9):.1f} t/s (derived)")
-    # the planner's per-layer bytes with Intel's interim forms (21-QFN-v1b Task 2): experts at int4 g64 after the exact
-    # g128 -> g64 scale expansion, everything else bf16 as shipped
-    ex_layer = E * expert
-    gdn_bf = sum(bf(o, i) for o, i in gdn.values()) + 2 * bf(tc["linear_num_value_heads"], H) \
-        + 10240 * tc["linear_conv_kernel_dim"] * 2 + 3 * tc["linear_num_value_heads"] * 2 + 128 * 2
-    qsa_bf = sum(bf(o, i) for o, i in qsa.values()) + bf(5 * tc["indexer_head_dim"], H) + 2 * 256 * 2 + 2 * 128 * 2
-    common = 2 * hc_one + bf(E, H) + 3 * bf(I, H) + H * 2
-    print("## the planner's per-layer bytes, Intel's interim forms (experts g64 after the expansion, the rest bf16)")
-    print(f"  experts {ex_layer} B ({ex_layer / 1e9:.3f} GB); GDN dense {gdn_bf} B; QSA dense {qsa_bf} B; "
-          f"HC + router + shared {common} B")
-    print(f"  a GDN layer {(ex_layer + gdn_bf + common) / 1e9:.3f} GB, a QSA layer {(ex_layer + qsa_bf + common) / 1e9:.3f} GB "
-          f"(derived)")
 
 
 def main(argv=None) -> None:

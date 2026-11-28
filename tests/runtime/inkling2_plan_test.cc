@@ -1,11 +1,11 @@
-// Plan 41f Task 3: Inkling 2 Mini's served context on one card - cli::inkling2::served_max_len, what b70-serve plans
+// Inkling 2 Mini's served context on one card - cli::inkling2::served_max_len, what b70-serve plans
 // with --max-len auto (one card, and on each card under replica) from the checkpoint's headers, no device:
 //   inkling2_plan_test <snapshot>
 // On a 32 GB card (b70-decode --plan's capacity) with the prompt pass's 4096-row chunks (every served request
 // prefills): with the drafter 248,064 positions in bf16 and 436,480 with the int8 cache, without it 308,736 / 608,000;
 // b70-decode --plan's 302,080 / 531,456 are the same plan without the prompt pass's scratch; every plan fits and the
 // next 256 positions do not; an explicit --max-len that does not fit is refused naming what fits (the int8 cache's reach too).
-// Plan 41k: with a second argument (the DFlash 2 drafter's folder) the same plans with that drafter in DSpark's place -
+// with a second argument (the DFlash 2 drafter's folder) the same plans with that drafter in DSpark's place -
 // its weights, five 2048-position rings and no per-position cache - printed against DSpark's; they hold more positions.
 #include <cstdio>
 #include <string>

@@ -1,4 +1,4 @@
-// q4_hc.cl - spec 21-QFN-v1c: Qwen3.8-Flash-Next's hyper-connections (spec 21-QFN-v1 §2.2, §4.1). The residual is H, 4
+// q4_hc.cl - Qwen3.8-Flash-Next's hyper-connections. The residual is H, 4
 // streams x 2560 bf16 per row; a gated residual is THREE launches - q4_hc_combine_norm, gemv_bf16 {10240, 336}
 // (down's 320 rows and block_inject's 4, padded; gemv_bf16.cl unchanged, fp32 out) and q4_hc_up_mix. Two families,
 // each compiled only when its defines are given:
@@ -32,9 +32,9 @@
 // for step (torch's Vectorized<float>::exp; tests/kernels/eager_attn_ref.h's), so this file and tests/kernels/qwen4exp_ref.h
 // (hc_combine_norm, hc_up_mix) agree bit for bit.
 //
-// **PERF-66: the int8 form** (spec 21-QFN-v2 §7 lever 5; loader::Q4HcOffsets under Qwen4ExpDesc::hc_int8): each
+// **the int8 form** (loader::Q4HcOffsets; the only form the lists bind): each
 // linear's weights are int8 tiles [N/16][K/16][16 k][16 n] (element (k, n) at (n / 16) x 16K + 16k + n % 16; n-major,
-// kept so: the output heads' k-major order, PERF-111, is not carried here - these kernels split a tile's K across
+// kept so: the output heads' k-major order, is not carried here - these kernels split a tile's K across
 // sub-groups over only 20-21 tiles (N 320 / 336), a shape the order was never measured on) and its
 // fp16 scales [K/32][N] follow the tiles directly (one per 32 k of a column: loader::quantise_int8_g32_tiled). Judged,
 // not bitwise against the bf16 form; each kernel below is bitwise its host twin (tests/kernels/qwen4exp_ref.h). With
@@ -50,7 +50,7 @@
 //       the prefill's down||inject slab in place of kol_pf_bf16_slab (same arguments and grid):
 //       out[k][c] = rne_bf16(f32(q) x f32(s)) for n = n0 + c < N, else 0
 //
-// **PERF-106: the decode mixers tuned** (each form bitwise the one before it):
+// **the decode mixers tuned** (each form bitwise the one before it):
 //   UP_BLK 1 (_B)    the up-mix reads its weights by sub-group block reads: a sub-group (16 lanes) is one stream's 16
 //                    columns, one weight tile, so a lane gets 16 k (int8) / 8 k (bf16) a read instead of one scalar
 //                    load a k at stride 16; the fma chain and its order are unchanged
@@ -230,7 +230,7 @@ inline float8 up_bf16_8k(__global const ushort* tile) {   // one k-octet of a bf
 //   up        bf16 gemv_bf16 tiles {K 320, N 10240}: [n_tile][k_octet][8 k][16 n]; _Q8: int8 tiles, then the scales
 //   xn        bf16 [M][4][2560]   x bf16 [M][2560]   inj fp32 [M][4]
 #ifdef UP_ROWS
-// _R<UP_ROWS>[C<UP_COLS>] (the prefill's, M = 2048; decode's at M = UP_ROWS >= 2, PERF-106): one work-group owns
+// _R<UP_ROWS>[C<UP_COLS>] (the prefill's, M = 2048; decode's at M = UP_ROWS >= 2): one work-group owns
 // UP_ROWS rows of UP_COLS columns (4 x UP_COLS lanes, a lane a (stream, column)), so each up weight is read once for
 // UP_ROWS rows and each row's 320 activations are computed once for UP_COLS columns; every row's arithmetic is the
 // one-row form's, in its order. Grid (2560 / UP_COLS, M / UP_ROWS).

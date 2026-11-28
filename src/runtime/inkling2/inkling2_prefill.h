@@ -20,7 +20,7 @@ std::vector<PrefillChunk> prefill_chunks(const model::Inkling2Desc& desc, uint32
         rows <= model::Inkling2Desc::trained_max_len - position)
     pre(desc.visits.size() == model::Inkling2Desc::visit_count);
 
-// PERF-12: a full visit's prompt attention over `rows` rows at `pos`, in this many key spans (split-K; 1: one walk).
+// a full visit's prompt attention over `rows` rows at `pos`, in this many key spans (split-K; 1: one walk).
 // The PAIR grid is ceil(rows / 16) x 8 kv heads work-groups; under half of kSplitGroups the keys split towards
 // kSplitGroups work-groups, a span at least kSplitKeys keys.
 inline constexpr uint32_t kSplitGroups = 256, kSplitKeys = 4096;

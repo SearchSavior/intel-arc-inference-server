@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 #
-# A CPU reference of the DFlash and DFlash 2 drafters (spec 19 §2, plan 19a Task 1).
+# A CPU reference of the DFlash and DFlash 2 drafters.
 #
 # The semantics are ported from vLLM (Apache-2.0, SPDX-FileCopyrightText: Copyright
 # contributors to the vLLM project), our checkout at
@@ -601,7 +601,7 @@ def selector_walk(S: torch.Tensor, cand: torch.Tensor, p: int, temperature: floa
 
 @dataclass
 class ContextKV:
-    """Target-derived K/V of committed positions (spec 19 §2 'State'). k/v: per layer
+    """Target-derived K/V of committed positions. k/v: per layer
     [N, n_kv, hd] after k_norm + RoPE (v after v_scale); fc: the hidden_norm(fc(taps)) plane."""
     pos: torch.Tensor
     k: list[torch.Tensor]
@@ -628,7 +628,7 @@ class Drafter:
     candidate_selector.*). Linear weights are upcast to float32 once; the codebooks, embedding
     and head keep their stored dtype and are upcast per use (`upcast_head` caches the head)."""
 
-    V1_TOP_K = 16   # v1 has no selector; DraftOut still reports a top-16 for the D1 gate
+    V1_TOP_K = 16   # v1 has no selector; DraftOut still reports a top-16 for the reference gate
 
     def __init__(self, cfg: DFlashConfig, tensors: dict[str, torch.Tensor], embed: torch.Tensor,
                  lm_head: torch.Tensor, mask_embedding: torch.Tensor | None = None,

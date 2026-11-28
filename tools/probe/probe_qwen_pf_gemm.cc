@@ -2,7 +2,7 @@
 // pf_dequant_slab, then pf_gemm) at a full chunk, against candidate arms built from the same sources
 // with one define each. 
 //
-// The walk is probe_prefill_split's (3i's distinct-layer walk: one live allocation of independent
+// The walk is probe_prefill_split's (the distinct-layer walk: one live allocation of independent
 // synthetic weights per layer of each of the five int4 linear families, visited in ascending order).
 // Arms per family and row count:
 //   ctl        the production walk (pf_dequant_slab + gemm_l0 / gemm_l0_silu)

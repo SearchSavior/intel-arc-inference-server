@@ -21,7 +21,7 @@
 #define STATIC_KW KW
 #endif
 #pragma OPENCL FP_CONTRACT OFF
-// INK_KV8 (PERF-102, `--kv-cache int8`; undefined on every other command line): the fused prep of a FULL visit with the
+// INK_KV8 (`--kv-cache int8`; undefined on every other command line): the fused prep of a FULL visit with the
 // int8 cache - launched for the full visits only (ring 0), the window visits keep the default build. K and V as the
 // bf16 cache would hold them (rne_bf16 of the clipped / normed row), rotated (kv8_scheme.h, head_dim 128) and stored
 // as int8 [max_len][8][128] with an fp16 scale a (position, kv head) in ks / vs [max_len][8]; q rotated to match.

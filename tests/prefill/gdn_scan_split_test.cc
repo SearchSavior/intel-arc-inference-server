@@ -1,11 +1,11 @@
-// Opt-in D3 arithmetic discriminator.  These fixtures invoke only the scan
+// Opt-in split-bf16 arithmetic discriminator.  These fixtures invoke only the scan
 // entry point: their expected values are hand-derived scalar recurrences, not
 // the scan implementation or the chunk reference.  Removing any of the three
 // low DPAS chains (S, A2, D) changes a checked value by orders of magnitude.
 //
-// Open-work 3n: the walk's entry reads A2 as the packed hi / lo words
+// The walk's entry reads A2 as the packed hi / lo words
 // (runtime/prefill/gdn_a2_pack.h), so every fixture's fp32 A2 is packed on the
-// host for it, and the same fixture is run through the pre-3n entry
+// host for it, and the same fixture is run through the earlier entry
 // (`pf_gdn_scan_dpas_split_staged`, fp32 A2) as well: state and o bitwise equal.
 #include <cmath>
 #include <cstdint>
@@ -83,7 +83,7 @@ Output run_entry(Dev& d, const Input& in, bool staged) {
   return out;
 }
 
-// The walk's entry, checked bitwise against the pre-3n one on the same fixture.
+// The walk's entry, checked bitwise against the earlier one on the same fixture.
 Output run(Dev& d, const Input& in) {
   const Output got = run_entry(d, in, false);
   const Output ref = run_entry(d, in, true);

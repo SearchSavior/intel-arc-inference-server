@@ -1,4 +1,4 @@
-// Spec 20c Task 4 (K1): Kolibri-1's kernels on the card, at the real shapes, against
+// K1: Kolibri-1's kernels on the card, at the real shapes, against
 // tests/kernels/kolibri_ref.h. Needs a B70, no checkpoint (synthetic weights). Every binary here is
 // one the decode list binds (kernels::kolibri names).
 //
@@ -6,16 +6,14 @@
 //      prep_res_fold SP4 _Z over o_proj's slices + kol_post_add - a, resid and both Σ² bitwise
 //      (no exp anywhere; sqrt / divide correctly rounded)
 //   2. kol_attn_prep S2, sliding at 37 and 4097 (ring row 1) and full at 0 and 100000 - q, k, v
-//      bitwise; a full layer's k at 0 equals its k at 100000 (NoPE, Review Focus 4)
+//      bitwise; a full layer's k at 0 equals its k at 100000 (NoPE)
 //   3. the router: gemv_bf16 2560 -> 512 (rows 384.. zero) + kol_route - ids exact, weights within 2
 //      ulp; crafted rows: a tie at the cut to the lower id, every real logit -1e30 (ids 0..5), the
-//      padded slots' logits +80 never selected (Review Focus 3)
+//      padded slots' logits +80 never selected
 //   4. kol_moe_gate_up / kol_moe_down with a forced route row (ids 0 .. 383 spread, the shared slot's
-//      own int4 block - ruling 2026-10-31), within 2 bf16 ulps; then the shared slot alone (routed weights zero) and the routed
+//      own int4 block), within 2 bf16 ulps; then the shared slot alone (routed weights zero) and the routed
 //      slots alone (shared weights zero); bitwise replay
-//   5. eager attention (kol_attn_eager.cl, both builds) bitwise against attention_eager: sliding at
-//      5, 512, 513, 4103 (a wrapped ring), 9000; full at 30000
-//   6. flash (kol_attn.cl) against the fp64 form within spec 10's bar (cosine 0.99999): sliding at
+//   5. flash (kol_attn.cl) against the fp64 form within bar (cosine 0.99999): sliding at
 //      1, 513, 4103, full at 1 and 30000; and sliding at 9000 bitwise sliding at 808 (the same ring
 //      rows: the ring is only addressing)
 #include <algorithm>
@@ -382,58 +380,8 @@ int main() {
     l0::Mem rkb = d.upload(rk.data(), rk.size() * 2), rvb = d.upload(rv.data(), rv.size() * 2);
     l0::Mem fkb = d.upload(fk.data(), fk.size() * 2), fvb = d.upload(fv.data(), fv.size() * 2);
     l0::Mem qb = d.upload(q.data(), q.size() * 4);
-    l0::Mem sb = d.zeros(size_t(QH) * ML * 4), part = d.zeros(size_t(QH) * kk::kAttnTgt * kk::kAttnPart * 4);
+    l0::Mem part = d.zeros(size_t(QH) * kk::kAttnTgt * kk::kAttnPart * 4);
     l0::Mem ob = d.zeros(size_t(QN) * 2);
-    // eager, bitwise
-    for (int sliding = 1; sliding >= 0; --sliding) {
-      l0::Module em(d.ctx, kernels::path(kk::attn_eager_variant(1, sliding)));
-      for (uint32_t pos : sliding ? std::vector<uint32_t>{5, 512, 513, 4103, 9000} : std::vector<uint32_t>{30000}) {
-        c->pos = pos;
-        void* kk_ = sliding ? rkb.ptr() : fkb.ptr();
-        void* vv_ = sliding ? rvb.ptr() : fvb.ptr();
-        const uint32_t stride = ML;
-        l0::Kernel s = em.kernel("kol_attn_eager_score");
-        s.group_size(kk::kAttnWg);
-        s.arg_ptr(0, ctrl.ptr());
-        s.arg_ptr(1, qb.ptr());
-        s.arg_ptr(2, kk_);
-        s.arg_ptr(3, sb.ptr());
-        s.arg<uint32_t>(4, stride);
-        d.run(s, KVH, kk::kAttnTgt);
-        l0::Kernel sm = em.kernel("kol_attn_eager_softmax");
-        sm.group_size(kk::kAttnWg);
-        sm.arg_ptr(0, ctrl.ptr());
-        sm.arg_ptr(1, sb.ptr());
-        sm.arg<uint32_t>(2, stride);
-        d.run(sm, QH, 1);
-        l0::Kernel pv = em.kernel("kol_attn_eager_pv");
-        pv.group_size(kk::kAttnWg);
-        pv.arg_ptr(0, ctrl.ptr());
-        pv.arg_ptr(1, sb.ptr());
-        pv.arg_ptr(2, vv_);
-        pv.arg_ptr(3, part.ptr());
-        pv.arg<uint32_t>(4, stride);
-        d.run(pv, KVH, kk::kAttnTgt);
-        l0::Kernel rd = em.kernel("kol_attn_eager_reduce");
-        rd.group_size(kk::kAttnWg);
-        rd.arg_ptr(0, ctrl.ptr());
-        rd.arg_ptr(1, part.ptr());
-        rd.arg_ptr(2, ob.ptr());
-        d.run(rd, QH, 1);
-        const std::vector<uint16_t> o = d.read<uint16_t>(ob, QN);
-        const uint32_t lo = kr::key_lo(pos, sliding);
-        const uint32_t blk = kr::eager_block(pos + 1 - lo);
-        size_t bad = 0;
-        for (uint32_t h = 0; h < QH; ++h) {
-          const kr::EagerHead e = kr::attention_eager(q.data() + size_t(h) * HD, sliding ? rk.data() : fk.data(),
-                                                      sliding ? rv.data() : fv.data(), lo, pos, sliding, h / (QH / KVH), blk);
-          for (uint32_t dd = 0; dd < HD; ++dd) bad += o[size_t(h) * HD + dd] != rne(e.o[dd]);
-        }
-        std::printf("  eager %s at %u: %zu of %u outputs differ from attention_eager\n", sliding ? "sliding" : "full", pos,
-                    bad, QN);
-        CHECK(bad == 0);
-      }
-    }
     // flash, against fp64
     std::vector<uint16_t> o9000;
     for (int sliding = 1; sliding >= 0; --sliding) {

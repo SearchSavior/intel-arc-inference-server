@@ -18,9 +18,11 @@
 #include <string_view>
 #include <vector>
 
+#include "cli/bench_prompt.h"
 #include "model/qwen35.h"
 #include "runtime/engine.h"
 #include "runtime/prefill/backend.h"
+#include "server/adaptive_k.h"
 #include "server/deps.h"
 #include "server/prefix_cache.h"
 #include "l0/memory.h"
@@ -54,14 +56,14 @@ struct TokAdapter : server::TokIface {
 
 struct TemplateAdapter : server::TemplateIface {
   explicit TemplateAdapter(const std::string& dir) : tmpl(dir) {}
-  // Spec 23e: a --chat-template FILE - the template from `file` ("" = the snapshot's own).
+  // a --chat-template FILE - the template from `file` ("" = the snapshot's own).
   TemplateAdapter(const std::string& dir, const std::string& file) : tmpl(dir, file) {}
 
   std::string render(const nlohmann::ordered_json& messages, const nlohmann::ordered_json& tools,
                      bool enable_thinking) override {
     return tmpl.render(messages, tools, enable_thinking);
   }
-  // Spec 18d: the request's chat_template_kwargs as template variables (Kolibri-1).
+  // the request's chat_template_kwargs as template variables (Kolibri-1).
   std::string render_with_kwargs(const nlohmann::ordered_json& messages, const nlohmann::ordered_json& tools,
                                  bool enable_thinking, const nlohmann::json& kwargs) override {
     return tmpl.render(messages, tools, enable_thinking, kwargs);
@@ -70,11 +72,11 @@ struct TemplateAdapter : server::TemplateIface {
   chat::Template tmpl;
 };
 
-// Host sampling (spec §3.5, plan 7d Task 5): temperature/top-k/top-p over one
+// Host sampling: temperature/top-k/top-p over one
 // replay's logits row, seeded and reproducible. The filter (top-k, softmax at
 // temperature, top-p, the `vocab_used` mask) is `server::filter_probs`
-// (src/server/spec_accept.h), shared with the speculative acceptance rule (spec 8
-// plan 8c) so p and q are filtered exactly as this row is;
+// (src/server/spec_accept.h), shared with the speculative acceptance rule
+// so p and q are filtered exactly as this row is;
 // `std::discrete_distribution` draws inside the kept prefix.
 inline uint32_t sample(const float* logits, uint32_t vocab_used, const server::Sampling& s,
                        std::mt19937_64& rng, std::span<const uint32_t> tail = {}) {
@@ -82,17 +84,16 @@ inline uint32_t sample(const float* logits, uint32_t vocab_used, const server::S
 }
 
 struct EngineAdapter : server::EngineIface {
-  // `imm` and `host_logits` are created ONCE here, not per token (Task 5
-  // Step 3): the immediate command list and the readback buffer are reused
+  // `imm` and `host_logits` are created ONCE here, not per token: the immediate command list and the readback buffer are reused
   // across every sampled step for the life of the adapter.
-  // `mtp_k` > 0 (spec 8, `b70-serve --spec mtp`) needs an engine with the head loaded.
-  // `lookup` (spec 19e; no b70-serve flag selects it now) verifies the server's prompt-lookup drafts
+  // `mtp_k` > 0 (`b70-serve --spec mtp`) needs an engine with the head loaded.
+  // `lookup` (no b70-serve flag selects it now) verifies the server's prompt-lookup drafts
   // through the same verify lists, which the engine captures only with the head loaded.
-  // `dflash` (spec 19c, `b70-serve --spec dflash`): draft with the drafter the engine was built with (attached -
+  // `dflash` (`b70-serve --spec dflash`): draft with the drafter the engine was built with (attached -
   // runtime::Engine::tap_drafter()), `mtp_k` its deepest K (--spec-max, 1..7): step_many() then drafts with it
   // instead of the MTP head - the server's loop, the AdaptiveK policy and truncate_to() are the same. Through the
   // runtime::TapDrafter interface, so this header links nothing of the drafter's.
-  // `dflash_lookup` (spec 19f, on under `--spec dflash`): with `dflash`, step_drafts_or_many() on - prompt
+  // `dflash_lookup` (on under `--spec dflash`): with `dflash`, step_drafts_or_many() on - prompt
   // lookup inside DFlash (server::LookupInDFlash decides; the lookup drafts go through the tap verify list).
   explicit EngineAdapter(runtime::Engine& engine, uint32_t vocab, uint32_t mtp_k = 0,
                          bool lookup = false, bool dflash = false, bool dflash_lookup = false)
@@ -116,23 +117,23 @@ struct EngineAdapter : server::EngineIface {
     }
     if (k_ > 0 && !df_ && !eng.mtp()) throw std::runtime_error("--spec mtp needs the model's MTP head loaded");
     if (lookup_ && k_ > 0) throw std::runtime_error("external prompt-lookup drafts and the MTP head are one proposer each; pick one");
-    // TODO(spec 19e Task 2, engine part, card): a model without an MTP head has no verify lists
+    // TODO(engine part, card): a model without an MTP head has no verify lists
     // today; it needs the M = 2..8 verify lists captured on their own.
     if (lookup_ && !eng.mtp())
       throw std::runtime_error("external prompt-lookup drafts need the verify lists, which runtime::Engine "
                                "captures with the MTP head loaded (Qwen3.8); this model has none");
     if (k_ > 0 || lookup_) {
-      // Pinned readback rows (probe-mtp §3: pageable costs 2.5x): q [K][V], p [K+1][V] - MTP and lookup at
-      // kMaxDraft (3); spec 19c: DFlash's p rows alone, up to [8][V] (its q is the 16-candidate readback).
+      // Pinned readback rows (pageable costs 2.5x): q [K][V], p [K+1][V] - MTP and lookup at
+      // kMaxDraft (3); DFlash's p rows alone, up to [8][V] (its q is the 16-candidate readback).
       spec_logits_ = std::make_unique<l0::Mem>(
           engine.context(), l0::MemKind::Host,
           size_t(std::max<uint32_t>({2 * runtime::Engine::kMaxDraft + 1, kMaxIterK + 1,
-                                     runtime::Engine::kWideK + 1})) *   // open-work 28: a wide lookup's p rows
+                                     runtime::Engine::kWideK + 1})) *   // a wide lookup's p rows
               model::Qwen35::kVocab * sizeof(float));
     }
   }
 
-  // The deepest K any proposer runs (spec 19c: DFlash's 7) - the per-K counters' size.
+  // The deepest K any proposer runs (DFlash's 7) - the per-K counters' size.
   static constexpr uint32_t kMaxIterK = 7;
 
   // b70-serve's reconfigure in place (cli/serve_reconfigure.h), between requests: the proposer this adapter was built
@@ -151,7 +152,7 @@ struct EngineAdapter : server::EngineIface {
     eng.reset();
   }
 
-  // Task 5 Step 4's measurement hook. `src/server` is protected (it has no
+  // measurement hook. `src/server` is protected (it has no
   // "generation finished" callback in Deps), so the only place left to time
   // just the generation loop -- prefill excluded, HTTP excluded -- is here,
   // where every request's `prefill()` and `step()` calls actually land. A
@@ -191,11 +192,11 @@ struct EngineAdapter : server::EngineIface {
                  mtp_drafted ? double(mtp_accepted) / double(mtp_drafted) : 0.0,
                  (unsigned long long)mtp_iters_at_k[0], (unsigned long long)mtp_iters_at_k[1],
                  (unsigned long long)mtp_iters_at_k[2], (unsigned long long)mtp_iters_at_k[3]);
-      if (df_)   // spec 19c: K 4..7 as well
+      if (df_)   // K 4..7 as well
         std::print(stderr, ", K 4/5/6/7: {:d}/{:d}/{:d}/{:d}", (unsigned long long)mtp_iters_at_k[4],
                    (unsigned long long)mtp_iters_at_k[5], (unsigned long long)mtp_iters_at_k[6],
                    (unsigned long long)mtp_iters_at_k[7]);
-      // spec 19f / open-work 27: the lookup iterations (not in the counts above) and the ids they produced
+      // the lookup iterations (not in the counts above) and the ids they produced
       if (dflash_lookup_ || lk_iters_ > 0)
         std::print(stderr, "; lookup: {:d} iterations, {:d}/{:d} drafts accepted, {:d} of {:d} ids",
                    (unsigned long long)lk_iters_, (unsigned long long)lk_accepted_,
@@ -216,7 +217,10 @@ struct EngineAdapter : server::EngineIface {
   uint32_t step(const server::Sampling& sampling) override {
     sample_first(sampling);
     flush_commit();
+    const uint32_t n = eng.pos();
+    const auto t = std::chrono::steady_clock::now();
     const uint32_t id = eng.generate(1)[0];
+    time_verify(n, 1, t);   // the plain step
     if (!sampling.greedy) sample_into_control(sampling, eng.buffers().logits.ptr(), {&id, 1});   // id: not yet in `seen`
     ++gen_tokens_;
     return id;
@@ -224,14 +228,14 @@ struct EngineAdapter : server::EngineIface {
 
   uint32_t max_len() override { return eng.max_len(); }
   uint32_t pos() override { return pending_ ? pending_pos_ + pending_j_ + 1 : eng.pos(); }
-  // PERF-91: with no deferred commit, cur_token[0] - what step() and every iteration below read as x.
+  // with no deferred commit, cur_token[0] - what step() and every iteration below read as x.
   std::optional<uint32_t> pending_id(const server::Sampling& sampling) override {
     if (pending_) return std::nullopt;
     sample_first(sampling);
     return eng.control()->cur_token[0];
   }
 
-  // --- spec 8 §3.3 / §3.6: one speculative iteration (plan 8c Task 2) ------------------
+  // --- one speculative iteration ------------------
   //
   // At pos = n with x_n pending: draft(k) -> verify(k) -> accept on the host. Returns
   // x_n, d_1 .. d_j. The commit (pos = n + j + 1, pending = next) is DEFERRED to the
@@ -239,11 +243,11 @@ struct EngineAdapter : server::EngineIface {
   // (the verify rows' GDN slots and hidden rows stay valid until the next verify).
   uint32_t mtp_k() override { return k_; }
 
-  // `k_req` (spec 8 §10): the iteration's K, <= mtp_k(); `--spec mtp` varies it per
+  // `k_req`: the iteration's K, <= mtp_k(); `--spec mtp` varies it per
   // iteration, 0 is one plain step.
   std::vector<uint32_t> step_many(const server::Sampling& sampling, uint32_t k_req) override {
     sample_first(sampling);
-    if (df_) return step_dflash(sampling, k_req);   // spec 19c
+    if (df_) return step_dflash(sampling, k_req);
     flush_commit();
     const uint32_t k = std::min({k_req, k_, eng.max_verify_k()});
     ++mtp_iters_at_k[k];
@@ -254,29 +258,41 @@ struct EngineAdapter : server::EngineIface {
     server::AcceptResult a{};
     constexpr size_t V = model::Qwen35::kVocab;
     if (sampling.greedy) {
+      const auto td = std::chrono::steady_clock::now();
       eng.draft(k);
+      time_draft(n, k, td);
+      const auto tv = std::chrono::steady_clock::now();
       eng.verify(k);
+      pending_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv).count();
+      pending_rows_ = k + 1;
+      pending_pos_ = n;
       a = server::accept_greedy(eng.verify_ids(), eng.draft_ids().data(), k);
     } else {
       seed_rng(sampling);
       float* q = spec_logits_->as<float>();
       float* p = q + runtime::Engine::kMaxDraft * V;
-      // RNG order (Review Focus 4): the k draft samples, then accept_sampled's
+      // RNG order: the k draft samples, then accept_sampled's
       // uniforms, then its one correction/bonus draw.
       std::vector<uint32_t> hist{x};   // the pending id and the drafts so far: what the penalty adds to the seen ids
+      const auto td = std::chrono::steady_clock::now();
       eng.draft(k, [&](uint32_t i) {
         imm.copy(q + i * V, eng.mtp_logits_device() + i * V, V * sizeof(float));
         hist.push_back(server::sample_draft(q + i * V, vocab_used, sampling, rng, hist));
         return hist.back();
       });
+      time_draft(n, k, td);
+      const auto tv = std::chrono::steady_clock::now();
       eng.verify(k);
+      pending_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv).count();
+      pending_rows_ = k + 1;
+      pending_pos_ = n;
       imm.copy(p, eng.verify_logits_device(), (k + 1) * V * sizeof(float));
       a = server::accept_sampled(p, q, eng.draft_ids().data(), k, vocab_used, V, sampling, rng, hist);
     }
     return spec_run(n, x, k, a, eng.draft_ids());
   }
 
-  // Open-work 13: the MTP head's drafts chosen one at a time (EngineIface::step_chosen), greedy - the draft lists with
+  // the MTP head's drafts chosen one at a time (EngineIface::step_chosen), greedy - the draft lists with
   // the probability (runtime::Engine::draft's `more`).
   bool chooses_drafts() override { return !df_ && k_ > 0 && eng.draft_probs(); }
   std::vector<uint32_t> step_chosen(const server::Sampling& sampling, uint32_t k_req,
@@ -292,13 +308,19 @@ struct EngineAdapter : server::EngineIface {
     const uint32_t n = eng.pos();
     const uint32_t x = eng.control()->cur_token[0];
     int v = -1;
+    const auto td = std::chrono::steady_clock::now();
     eng.draft(k, {}, [&](uint32_t i, float p) {
       v = choose(i + 1, p);
       return v < 0;
     });
+    time_draft(n, k, td);
     const uint32_t kv = v < 0 ? static_cast<uint32_t>(eng.draft_ids().size()) : static_cast<uint32_t>(v);
     ++mtp_iters_at_k[kv];
+    const auto tv = std::chrono::steady_clock::now();
     eng.verify(kv);
+    pending_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv).count();
+    pending_rows_ = kv + 1;
+    pending_pos_ = n;
     const server::AcceptResult a = server::accept_greedy(eng.verify_ids(), eng.draft_ids().data(), kv);
     return spec_run(n, x, kv, a, eng.draft_ids());
   }
@@ -328,12 +350,12 @@ struct EngineAdapter : server::EngineIface {
     return out;
   }
 
-  // --- spec 19c: one DFlash iteration (step_many with the drafter) ------------------------------
+  // --- one DFlash iteration (step_many with the drafter) ------------------------------
   //
   // At pos = n with x_n pending: the drafter's draft list (K drafts into cur_token[1..K], greedy at T = 0 or
   // Gumbel at the request's temperature) -> verify(K) -> accept on the host: greedy, the longest prefix the
-  // target's argmax agrees with (output == plain decode, D2); sampled, server::accept_sparse with the drafter's
-  // sparse q (D4: the output is distributed as the target's filtered p). The commit is deferred exactly as MTP's
+  // target's argmax agrees with (output == plain decode); sampled, server::accept_sparse with the drafter's
+  // sparse q (the output is distributed as the target's filtered p). The commit is deferred exactly as MTP's
   // (truncate_to may commit fewer) - and it replays the drafter's projection of the committed rows. A v1 drafter
   // (greedy only) serves a sampled request with plain steps.
   std::vector<uint32_t> step_dflash(const server::Sampling& sampling, uint32_t k_req) {
@@ -347,6 +369,10 @@ struct EngineAdapter : server::EngineIface {
     const uint32_t x = control->cur_token[0];
     server::AcceptResult a{};
     std::vector<uint32_t> drafts;
+    // The drafter's draft pass and the verify are one submission (the verify rides inside draft_with): the call less
+    // the draft pass measured at load is the round's verify width (the draft pass is priced on its own); its deferred
+    // commit is timed into it by timed_commit.
+    const auto tv = std::chrono::steady_clock::now();
     if (sampling.greedy) {
       const runtime::dflash::DFlashDraftOut& o =
           df_->draft_with([&](l0::CmdList& list) { eng.verify(k, &list); }, k, 0.0f, 0);
@@ -355,10 +381,14 @@ struct EngineAdapter : server::EngineIface {
     } else {
       a = dflash_sampled(sampling, x, k, drafts);
     }
+    pending_ms_ = std::max(0.0, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv).count() -
+                                    draft_ms_);
+    pending_rows_ = k + 1;
+    pending_pos_ = n;
     return spec_run(n, x, k, a, drafts);
   }
 
-  // The sampled half (spec 19c Task 3, D4): one 64-bit draw from the request's RNG keys the drafter's Gumbel walk
+  // The sampled half: one 64-bit draw from the request's RNG keys the drafter's Gumbel walk
   // (df_select.cl's murmur3 keying), then the acceptance's uniforms and its one correction / bonus draw (RNG order:
   // seed, uniforms, draw). A fresh key every iteration: no position's Gumbel noise is reused across iterations, so
   // each d_j is a fresh draw from q_j - what server::accept_sparse's losslessness assumes.
@@ -370,7 +400,7 @@ struct EngineAdapter : server::EngineIface {
     const runtime::dflash::DFlashDraftOut& o =
         df_->draft_with([&](l0::CmdList& list) { eng.verify(k, &list); }, k, T, seed);
     drafts.assign(o.ids, o.ids + k);
-    // q_j = softmax(scores_j / T) over row j's 16 candidates - what the walk drew d_j from (spec 19 §2)
+    // q_j = softmax(scores_j / T) over row j's 16 candidates - what the walk drew d_j from
     server::SparseQ q[kMaxIterK];
     for (uint32_t j = 0; j < k; ++j)
       q[j] = server::dflash_q(o.cand[j], o.scores[j], runtime::dflash::DFlashDraftOut::kTopK, T);
@@ -382,13 +412,13 @@ struct EngineAdapter : server::EngineIface {
     return server::accept_sparse(p, q, drafts.data(), k, vocab_used, V, sampling, rng, hist);
   }
 
-  // --- spec 19e: one iteration over drafts proposed outside the engine (prompt lookup) -----
+  // --- one iteration over drafts proposed outside the engine (prompt lookup) -----
   //
   // At pos = n with x_n pending: propose(x_n) -> d_1..d_k written to cur_token[1..k] (the
   // verify list's inputs; Engine::draft writes the same slots) -> verify(k) -> accept on the
   // host (greedy: argmax; sampled: the point-mass rule) -> the commit deferred as above.
-  // **Unvalidated on the card** (written on the Mac): D2 (greedy output == --spec off on the
-  // golden set and A4) and the sampled run's reproducibility are card rows (plan 19e Task 2).
+  // **Unvalidated on the card** (written on the Mac): the greedy-lossless check (greedy output == --spec off on the
+  // golden set and A4) and the sampled run's reproducibility are card rows.
   uint32_t verify_k() override { return lookup_ ? runtime::Engine::kMaxDraft : 0; }
 
   std::vector<uint32_t> step_drafts(const server::Sampling& sampling,
@@ -404,7 +434,11 @@ struct EngineAdapter : server::EngineIface {
     if (k == 0) return {step(sampling)};   // no match, or the last positions of max_len
     const uint32_t n = eng.pos();
     for (uint32_t i = 0; i < k; ++i) control->cur_token[1 + i] = d[i];
+    const auto tv = std::chrono::steady_clock::now();
     eng.verify(k);
+    pending_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv).count();
+    pending_rows_ = k + 1;
+    pending_pos_ = n;
     server::AcceptResult a{};
     if (sampling.greedy) {
       a = server::accept_greedy(eng.verify_ids(), d.data(), k);
@@ -420,7 +454,7 @@ struct EngineAdapter : server::EngineIface {
     return spec_run(n, x, k, a, d);
   }
 
-  // --- spec 19f: prompt lookup inside DFlash (prompt lookup inside DFlash) --------------------------
+  // --- prompt lookup inside DFlash (prompt lookup inside DFlash) --------------------------
   //
   // At pos = n with x_n pending: propose(x_n) (server::LookupInDFlash over the server's matcher). Lookup drafts
   // d_1..d_k (k <= --spec-max, the engine's max_verify_k) go into cur_token[1..k] - the drafter's draft list is NOT
@@ -428,7 +462,7 @@ struct EngineAdapter : server::EngineIface {
   // sampled: the point-mass rule, server::accept_point_mass) and the deferred commit, whose Engine::commit replays the
   // drafter's projection of the committed rows exactly as after a DFlash iteration: the ring stays current and the exit
   // to DFlash is warm. No drafts: one DFlash iteration at k (step_dflash). The verify list's GEMM / attention binding
-  // is the engine's (spec 28b / 28c rebind the M >= 2 lists; nothing here depends on which kernels they bind).
+  // is the engine's (the M >= 2 lists are rebound there; nothing here depends on which kernels they bind).
   uint32_t dflash_window() override { return dflash_lookup_ ? df_->window() : 0; }
 
   std::vector<uint32_t> step_drafts_or_many(const server::Sampling& sampling, uint32_t k_dflash,
@@ -443,7 +477,7 @@ struct EngineAdapter : server::EngineIface {
     return lookup_run(sampling, x, d);
   }
 
-  // --- open-work 27: prompt lookup inside MTP (under `--spec auto` / `mtp`) ----------------------------------------------
+  // --- prompt lookup inside MTP (under `--spec auto` / `mtp`) ----------------------------------------------
   //
   // step_drafts_or_many's lookup iteration on the MTP head's verify lists (M <= kMaxDraft + 1 = 4: K <= 3 lookup
   // drafts, the head's --spec-max): the head's draft lists are not run, the verify rewrites the head's KV and hidden
@@ -457,12 +491,12 @@ struct EngineAdapter : server::EngineIface {
     return step_drafts_or_confirmed(sampling, k_mtp, propose, choose, {});
   }
 
-  // Open-work 28: lookup runs of up to 15 drafts in the engine's wide verify list (runtime::Engine::kWideK), and
+  // lookup runs of up to 15 drafts in the engine's wide verify list (runtime::Engine::kWideK), and
   // lookup entered on a short match the head confirms (EngineIface::step_drafts_or_confirmed): with a candidate, the
   // head drafts as step_chosen does but its first two drafts are compared with the candidate before `choose` answers
   // (the answers are then given in order, only when the drafts disagree); agreement verifies the candidate.
   uint32_t lookup_wide_k() override { return mtp_lookup() && eng.wide_built() ? runtime::Engine::kWideK : 0; }
-  // Spec 32: the widest list (32 or 64 rows), unless B70_SPEC_LOOKUP_ROWS keeps the runs narrower (Engine::widest_k).
+  // the widest list (32 or 64 rows), unless B70_SPEC_LOOKUP_ROWS keeps the runs narrower (Engine::widest_k).
   uint32_t lookup_deep_k() override {
     return mtp_lookup() && eng.widest_k() > runtime::Engine::kWideK ? eng.widest_k() : 0;
   }
@@ -515,7 +549,11 @@ struct EngineAdapter : server::EngineIface {
     const uint32_t kv = v < 0 ? std::min<uint32_t>(k, static_cast<uint32_t>(eng.draft_ids().size()))
                               : static_cast<uint32_t>(v);
     ++mtp_iters_at_k[kv];
+    const auto tv = std::chrono::steady_clock::now();
     eng.verify(kv);
+    pending_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv).count();
+    pending_rows_ = kv + 1;
+    pending_pos_ = n;
     const server::AcceptResult a = server::accept_greedy(eng.verify_ids(), eng.draft_ids().data(), kv);
     return spec_run(n, x, kv, a, eng.draft_ids());
   }
@@ -525,9 +563,9 @@ struct EngineAdapter : server::EngineIface {
   // point-mass rule) and the deferred commit; returns x and the kept drafts (counted as lookup's, lk_*).
   std::vector<uint32_t> lookup_run(const server::Sampling& sampling, uint32_t x, const std::vector<uint32_t>& d) {
     auto* control = eng.control();
-    // Open-work 28: more drafts than the head's lists take go to the wide list (15 rows of drafts; a shorter run is
+    // more drafts than the head's lists take go to the wide list (15 rows of drafts; a shorter run is
     // padded with its last draft - the padding sits past the drafts the acceptance reads, so it never changes a kept
-    // id or the row after them). Spec 32: more than 15 go to the narrowest of the 32- and 64-row lists that holds
+    // id or the row after them). More than 15 go to the narrowest of the 32- and 64-row lists that holds
     // them and that Engine::max_wide_k allows at this position (greedy requests: a sampled one reads every row's
     // logits back, and its readback holds 16 rows).
     const bool wide = d.size() > k_ && eng.max_wide_k() > 0;
@@ -543,6 +581,7 @@ struct EngineAdapter : server::EngineIface {
       return {step(sampling)};
     }
     const uint32_t n = eng.pos();
+    const auto tv = std::chrono::steady_clock::now();
     if (wide) {
       uint32_t* const cur = kl == runtime::Engine::kWideK ? control->wide_cur : control->deep_cur;
       for (uint32_t i = 0; i < kl; ++i) cur[1 + i] = d[std::min(i, k - 1)];
@@ -552,6 +591,9 @@ struct EngineAdapter : server::EngineIface {
       for (uint32_t i = 0; i < k; ++i) control->cur_token[1 + i] = d[i];
       eng.verify(k);
     }
+    pending_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv).count();
+    pending_rows_ = k + 1;
+    pending_pos_ = n;
     server::AcceptResult a{};
     if (sampling.greedy) {
       a = server::accept_greedy(eng.verify_ids(), d.data(), k);
@@ -581,19 +623,83 @@ struct EngineAdapter : server::EngineIface {
                              ", " + std::to_string(pending_pos_ + pending_j_ + 1) + "]");
     const uint32_t m = p - pending_pos_ - 1;
     gen_tokens_ -= pending_j_ - m;
-    if (pending_lookup_) lk_ids_ -= pending_j_ - m;   // spec 19f: the lookup share counts kept ids only
+    if (pending_lookup_) lk_ids_ -= pending_j_ - m;   // the lookup share counts kept ids only
     pending_ = false;
     pending_lookup_ = false;
+    const auto t = std::chrono::steady_clock::now();
     eng.commit(m, m < pending_j_ ? pending_drafts_[m] : pending_next_);
+    time_verify(pending_pos_, pending_rows_, t, pending_ms_);   // the verify with its (shortened) commit
   }
 
   void flush_commit(bool defer_projection = false) {
     if (pending_) {
       pending_ = false;
       pending_lookup_ = false;
-      eng.commit(pending_j_, pending_next_, defer_projection);
+      timed_commit(defer_projection);
+      return;
     }
     if (!defer_projection) eng.flush_projection();
+  }
+
+  // --- the round costs measured as the server serves (server::LiveCost) -------------------------------
+  //
+  // set_live_costs points the adapter at the server's LiveCost; every speculative round then times its verify (with
+  // the deferred commit folded in, as Inkling's does - a drafted round's whole host cost), its plain step and its
+  // draft pass into it, and measure_costs seeds it at load from a 4,096-id prompt.
+  void set_live_costs(server::LiveCost* live) { live_ = live; }
+
+  std::pair<std::array<double, server::LiveCost::kRows>, double> measure_costs(server::LiveCost& live) {
+    constexpr uint32_t kDepth = server::LiveCost::kFirstDepth, kTimed = 8;
+    std::vector<uint32_t> ids(kDepth);
+    for (uint32_t i = 0; i < kDepth; ++i) ids[i] = cli::kBenchPrompt[i % cli::kBenchPromptLen];
+    reset();
+    eng.prefill(ids);
+    std::array<double, server::LiveCost::kRows> ms{};
+    double draft_ms = 0;
+    const auto since = [](auto t) {
+      return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+    };
+    auto* control = eng.control();
+    const uint32_t kMeas = std::min<uint32_t>(server::LiveCost::kRows, eng.max_verify_k() + 1);
+    for (uint32_t rows = 1; rows <= kMeas; ++rows) {
+      const uint32_t k = rows - 1;
+      for (uint32_t i = 0; i < k; ++i) control->cur_token[1 + i] = cli::kBenchPrompt[i % cli::kBenchPromptLen];
+      for (uint32_t i = 0; i <= kTimed; ++i) {
+        const auto t = std::chrono::steady_clock::now();
+        eng.verify(k);
+        eng.commit(0, control->cur_token[1]);   // one id: the round's commit, whatever its width
+        if (i) ms[rows - 1] += since(t) / kTimed;
+      }
+    }
+    for (uint32_t rows = kMeas + 1; rows <= server::LiveCost::kRows; ++rows)   // no list that wide: extrapolate
+      ms[rows - 1] = ms[kMeas - 1] + (ms[kMeas - 1] - ms[kMeas - 2]) * (rows - kMeas);
+    for (uint32_t i = 0; k_ > 0 && i <= kTimed; ++i) {
+      const auto t = std::chrono::steady_clock::now();
+      if (df_) (void)df_->draft(eng, std::min(k_, eng.max_draft()), 0.0f, 0);
+      else eng.draft(std::min(k_, eng.max_draft()));
+      if (i) draft_ms += since(t) / kTimed;
+    }
+    reset();
+    if (k_ > 0) live.seed(kDepth, ms, draft_ms);
+    draft_ms_ = draft_ms;
+    return {ms, draft_ms};
+  }
+
+  void time_verify(uint32_t pos, uint32_t rows, std::chrono::steady_clock::time_point t, double more_ms = 0) {
+    if (live_)
+      live_->verify(pos, rows,
+                    more_ms + std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count());
+  }
+  // The pending run's deferred commit, its time added to the run's verify (pending_ms_) - the round's whole cost.
+  void timed_commit(bool defer_projection) {
+    const auto t = std::chrono::steady_clock::now();
+    eng.commit(pending_j_, pending_next_, defer_projection);
+    if (!defer_projection) eng.flush_projection();
+    time_verify(pending_pos_, pending_rows_, t, pending_ms_);
+  }
+  void time_draft(uint32_t pos, uint32_t k, std::chrono::steady_clock::time_point t) {
+    if (live_)
+      live_->draft(pos, k, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count());
   }
 
   void seed_rng(const server::Sampling& sampling) {
@@ -603,7 +709,7 @@ struct EngineAdapter : server::EngineIface {
     }
   }
 
-  // Spec 7 (plan 7c): plan 7b's snapshot calls, forwarded. With MTP (spec 8) a
+  // snapshot calls, forwarded. With MTP a
   // speculative run's commit may still be deferred: a save or a replay commits it first
   // (the request-end snapshot follows a run the server kept whole), a restore discards it
   // as reset() does.
@@ -611,7 +717,7 @@ struct EngineAdapter : server::EngineIface {
   size_t state_bytes() override { return eng.state_bytes(); }
   size_t kv_bytes(uint32_t n) override { return eng.kv_bytes(n); }
   uint64_t kv_form() override { return eng.kv_cache() == runtime::KvCache::Int8 ? 1 : 0; }
-  // Spec 19d: the engine's drafter (its ring rides in save_state), 0 without one.
+  // the engine's drafter (its ring rides in save_state), 0 without one.
   uint64_t drafter_key() override { return eng.tap_drafter() ? eng.tap_drafter()->key() : 0; }
   void save_state(void* host) override {
     flush_commit();
@@ -623,7 +729,7 @@ struct EngineAdapter : server::EngineIface {
     first_host_ = false;
     eng.load_state(host, p);
   }
-  // PERF-92: the prompt pass's last logits row (fp32, kVocab) then cur_token[0] - read in the prompt-end hook, where
+  // the prompt pass's last logits row (fp32, kVocab) then cur_token[0] - read in the prompt-end hook, where
   // the prefill has left both. load_head puts the id back and keeps the row on the host for sample_first.
   size_t head_bytes() override { return size_t(model::Qwen35::kVocab) * sizeof(float) + sizeof(uint32_t); }
   void save_head(void* host) override {
@@ -656,9 +762,9 @@ struct EngineAdapter : server::EngineIface {
   // The first id after a prefill or ingest: the prompt pass left the argmax of its last row in cur_token[0]. A
   // sampled request draws it from that row instead (`first_row_`: the prefill's own logits, or the replay's after an
   // ingest), before pending_id() or the first step reads it - so sampling applies from the first generated id on.
-  // PERF-92: after load_head the row is already on the host (`first_host_`).
+  // after load_head the row is already on the host (`first_host_`).
   void sample_first(const server::Sampling& sampling) {
-    eng.greedy_head(sampling.greedy);   // PERF-123: a greedy request needs only the verify rows' argmax
+    eng.greedy_head(sampling.greedy);   // a greedy request needs only the verify rows' argmax
     if (first_host_) {
       first_host_ = false;
       if (!sampling.greedy) {
@@ -676,7 +782,7 @@ struct EngineAdapter : server::EngineIface {
   // Reads back the replay's fp32 logits row (`eng.buffers().logits`, [1][
   // model::Qwen35::kVocab] = 993 KB), samples over the first `vocab_used` of
   // them, and writes the sampled id into `cur_token[0]` -- exactly the ingest
-  // protocol `Control` already supports (spec §3.5) -- so the NEXT
+  // protocol `Control` already supports -- so the NEXT
   // `generate(1)` embeds it and returns it as the following step's pending
   // id. `generate(1)` above already returned the id the *previous* step
   // sampled; this call replaces the argmax the device just wrote for the
@@ -703,28 +809,34 @@ struct EngineAdapter : server::EngineIface {
   std::mt19937_64 rng;
   bool rng_seeded = false;
   const void* first_row_ = nullptr;   // the last prompt row's logits while the first id is the prompt pass's argmax
-  bool first_host_ = false;           // PERF-92: that row is in host_logits (load_head)
+  bool first_host_ = false;           // that row is in host_logits (load_head)
   uint32_t gen_tokens_ = 0;
   std::chrono::steady_clock::time_point gen_start_{};
-  // Spec 8.
+  // Speculative decoding.
   uint32_t k_ = 0;
-  bool lookup_ = false;                    // spec 19e: step_drafts() on
-  runtime::TapDrafter* df_ = nullptr;   // spec 19c: step_many() drafts with it (the engine's drafter)
-  bool dflash_lookup_ = false;          // spec 19f: step_drafts_or_many() on
-  bool pending_lookup_ = false;         // spec 19f: the pending run was a lookup verify
-  uint64_t lk_iters_ = 0, lk_drafted_ = 0, lk_accepted_ = 0, lk_ids_ = 0;   // spec 19f, since the last prefill
-  uint64_t lk_wide_ = 0, lk_confirmed_ = 0;   // open-work 28: lookup iterations on the wide list, entered confirmed
-  uint64_t lk_deep_ = 0;                      // spec 32: lookup iterations on the 32-row list
-  uint64_t lk_deep64_ = 0;                    // spec 32e: on the 64-row list
+  bool lookup_ = false;                    // step_drafts() on
+  runtime::TapDrafter* df_ = nullptr;   // step_many() drafts with it (the engine's drafter)
+  bool dflash_lookup_ = false;          // step_drafts_or_many() on
+  bool pending_lookup_ = false;         // the pending run was a lookup verify
+  uint64_t lk_iters_ = 0, lk_drafted_ = 0, lk_accepted_ = 0, lk_ids_ = 0;   // since the last prefill
+  uint64_t lk_wide_ = 0, lk_confirmed_ = 0;   // lookup iterations on the wide list, entered confirmed
+  uint64_t lk_deep_ = 0;                      // lookup iterations on the 32-row list
+  uint64_t lk_deep64_ = 0;                    // on the 64-row list
   std::unique_ptr<l0::Mem> spec_logits_;   // pinned q rows then p rows, MTP and lookup
   bool pending_ = false;
   uint32_t pending_pos_ = 0, pending_j_ = 0, pending_next_ = 0;
   std::vector<uint32_t> pending_drafts_;
   uint64_t mtp_iters = 0, mtp_drafted = 0, mtp_accepted = 0;   // since the last prefill
   uint64_t mtp_iters_at_k[kMaxIterK + 1] = {};  // step_many calls per K
+  // The round costs this adapter times into `live_` (server::LiveCost) as the server serves: each verify width with
+  // its deferred commit, the plain step and the draft pass. None: nothing is timed.
+  server::LiveCost* live_ = nullptr;
+  uint32_t pending_rows_ = 0;   // the pending run's verify rows, timed into live_ with its commit
+  double pending_ms_ = 0;
+  double draft_ms_ = 0;   // the draft pass measured at load (measure_costs): one-card DFlash times it with its verify
 };
 
-// Spec 7 §3.1: the prefix cache's pinned host memory. l0::MemKind::HostLocked allocations of the
+// the prefix cache's pinned host memory. l0::MemKind::HostLocked allocations of the
 // whole budget at server start (the P0 probe measured ~100 ms per GiB to allocate, too slow
 // per entry), carved first-fit in 64 KiB units with coalescing frees. Host-resident and
 // device-visible, so the engine's snapshot copies run at the probe's 12-14 GB/s.

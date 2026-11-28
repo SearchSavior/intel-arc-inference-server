@@ -1,4 +1,4 @@
-// probe_verify_m: spec 8 P0 (plan 8a Task 3) - the main model's verify step at
+// probe_verify_m: the main model's verify step at
 // M = 1..4 rows, the draft step's pieces, the GDN slot copy and the host round trip.
 //
 //   probe_verify_m <snapshot> [--depth 4096] [--replays 64] [--rounds 3] [--device 0]
@@ -25,9 +25,9 @@
 // 4. Host round trip: execute + fence of a one-noop list; a 4-byte and a 5 MB
 //    device -> host readback on an immediate list; medians of 200 / 200 / 20.
 //
-// Spec 28b: the 1v rows also time each M >= 2 list forced onto today's gemv (runtime::CaptureOptions), interleaved,
+// the 1v rows also time each M >= 2 list forced onto today's gemv (runtime::CaptureOptions), interleaved,
 // and the profile groups gemm_sm / gemm_sm_i8w with the GEMVs they replace.
-// `--verify8 1` (spec 28a, plan 28a Task 3) replaces all of the above with the VERIFY lists at
+// `--verify8 1` replaces all of the above with the VERIFY lists at
 // M = 1..8: the model loaded with its MTP head and the int8 lm_head, M = 1..4 over the engine's
 // own 4-slot MtpBuffers and M = 5..8 over a probe-owned 8-slot one (probe_mtp_steps' B70_VERIFY_M8
 // arrangement), every list driven as Engine::verify(k) + commit(0) drives its own, with pos
@@ -35,10 +35,10 @@
 //   1v. the unprofiled verify step at M = 1..8, interleaved pairs against M = 1 (the pair's
 //       order alternating by round), median of --rounds over --replays calls each;
 //   1p. the profiled lists (runtime::build_verify with ProfileEvents): per-family ms at M = 1..8
-//       and the grouping spec 28 §6 needs - int4 GEMV, the int8 head, attention, gdn_step,
-//       everything else - with the non-GEMV share applied to 1v's unprofiled step (the events'
+//       and the grouping - int4 GEMV, the int8 head, attention, gdn_step,
+//       everything else - with the non-GEMV share applied to the unprofiled step (the events'
 //       flush per launch inflates the profiled absolutes; shares, not times, carry over).
-// `--experts 1` (plan 31 Task 11, a MoE model - Ornith): how many distinct experts a batched step would read. Each
+// `--experts 1` (a MoE model - Ornith): how many distinct experts a batched step would read. Each
 // of the golden, A4 and long prompts is prefilled alone on a one-request engine, then one draft(3) + verify(3) - four
 // rows of that request - and every layer's four route rows are read back from the MoE scratch. Printed: the mean
 // distinct routed experts per layer for 1 / 2 / 4 / 8 rows taken from 1, 2 or 4 different prompts (consecutive rows
@@ -87,7 +87,7 @@ constexpr uint32_t kPrompt[] = {
     49813, 78911, 1141, 20459, 13,    3113,  7840,  279,  2981, 1000, 381,  16850, 1495, 13};
 constexpr size_t kPromptLen = sizeof(kPrompt) / sizeof(kPrompt[0]);
 
-// ---- plan 31 Task 11: distinct experts per batched step (--experts) -----------------------
+// ---- distinct experts per batched step (--experts) -----------------------
 std::vector<uint32_t> read_ids_file(const std::string& p) {
   std::vector<uint32_t> v;
   if (FILE* f = std::fopen(p.c_str(), "r")) {
@@ -178,7 +178,7 @@ int run_experts(l0::Context& ctx, const std::string& path) {
   return 0;
 }
 
-// ---- spec 28a: the verify lists at M = 1..8 (--verify8) ---------------------------------
+// ---- the verify lists at M = 1..8 (--verify8) ---------------------------------
 int run_verify8(l0::Context& ctx, const std::string& path, uint32_t depth, uint32_t replays,
                 uint32_t rounds) {
   uint32_t max_len = 16384;
@@ -206,7 +206,7 @@ int run_verify8(l0::Context& ctx, const std::string& path, uint32_t depth, uint3
   std::map<uint32_t, runtime::CapturedStep> lists, lists_g;
   for (uint32_t M = 1; M <= max_m; ++M)
     lists.emplace(M, runtime::build_verify(ctx, e.model(), e.buffers(), buf_for(M), M));
-  // Spec 28b: the same lists forced onto today's gemv (runtime::CaptureOptions) - the pre-28b step, in the same
+  // the same lists forced onto today's gemv (runtime::CaptureOptions) - the earlier step, in the same
   // session, interleaved with the production (gemm_sm) one.
   const runtime::CaptureOptions force_gemv{runtime::LinearForce::Gemv};
   for (uint32_t M = 2; M <= max_m; ++M)
@@ -265,7 +265,7 @@ int run_verify8(l0::Context& ctx, const std::string& path, uint32_t depth, uint3
         ratiog[M].push_back(tg / t1);
       }
     }
-  std::printf("\n1v. the verify step (unprofiled), interleaved with M = 1 (and, spec 28b, with the same list forced onto "
+  std::printf("\n1v. the verify step (unprofiled), interleaved with M = 1 (and, with the same list forced onto "
               "gemv), %u calls each, median of %u, depth %u:\n| M | ms/step | range | x M=1 (paired median) | ratio "
               "range | M=1 ms in the pairs | gemv-forced ms | gemv-forced x M=1 |\n|---|---|---|---|---|---|---|---|\n",
               replays, rounds, depth);
@@ -321,7 +321,7 @@ int run_verify8(l0::Context& ctx, const std::string& path, uint32_t depth, uint3
     for (uint32_t M = 1; M <= max_m; ++M) grp[g][M] += v[M];
   }
   row("sum", tot);
-  std::printf("\ngrouped (spec 28 §6), profiled ms/step:\n"
+  std::printf("\ngrouped, profiled ms/step:\n"
               "| group | M=1 | M=2 | M=3 | M=4 | M=5 | M=6 | M=7 | M=8 | M=8 / M=1 |\n|---|---|---|---|---|---|---|---|---|---|\n");
   for (auto& [g, v] : grp) row(g, v);
   row("sum", tot);

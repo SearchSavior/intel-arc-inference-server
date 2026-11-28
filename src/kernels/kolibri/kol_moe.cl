@@ -1,12 +1,12 @@
-// kol_moe.cl - spec 20c: Kolibri-1's routed experts - the 384-expert router and the MoE block (6 of
+// kol_moe.cl - Kolibri-1's routed experts - the 384-expert router and the MoE block (6 of
 // 384 + the int4 shared expert). Two families, each compiled only when its defines are given:
 //
 //   kol_route(logits, bias, route)                    ROUTE_E   grid (1, M), WG ROUTE_WG (256)
 //   kol_moe_gate_up(route, x, w_gu, w_sh_gu, h)       MOE_E     grid (SLOTS x NT_UP / 4, M), WG 64 x UP_KS
 //   kol_moe_down(route, h, w_dn, w_sh_dn, mo)         MOE_E     grid (HIDDEN / 16, M), WG 16 x SLOTS x DN_KS
 //
-// spec 15c's moe.cl carried to Kolibri's semantics (tools/oracle/kolibri_ref.py,
-// spec 20a) - the layout-1 GEMV inner loop
+// moe.cl carried to Kolibri's semantics (tools/oracle/kolibri_ref.py)
+// - the layout-1 GEMV inner loop
 // (tile_dot) and the fixed-order, atomic-free reductions are theirs; what differs is why this is a new
 // source and moe.cl is untouched:
 //
@@ -14,7 +14,7 @@
 //       out_dtype fp32); sel = logit + bias (fp32, the bias widened) selects the top 6, ties to the
 //       lower id; the weights are sigmoid(logit) of the selected - not of sel, not renormalised. 384
 //       experts on 512 slots (the GEMV's zero rows) on 256 lanes, lane l owning experts l and l + 256:
-//       a slot >= ROUTE_E is never ranked (sel -INF), whatever the real scores are (Review Focus 3).
+//       a slot >= ROUTE_E is never ranked (sel -INF), whatever the real scores are.
 //   * the slot order is ASCENDING EXPERT ID, and the combine is fp32: acc = 0; for j ascending:
 //       acc = acc + f32(rne(down_j)) · w_j (the product rounded, THEN the add - no fma: the reference's
 //       index_add_ of y.float() * w), + f32(rne(shared down)), ONE rounding to bf16.
@@ -185,7 +185,7 @@ __kernel void kol_route(__global const ushort* restrict weights, __global const 
   if (lane < ROUTE_SLOTS) lr[lane] = red[0][lane];
   barrier(CLK_LOCAL_MEM_FENCE);
 #elif ROUTE_CAND
-// ROUTE_CAND (PERF-28, Inkling: 128 experts, top 8, a lane each, 8 sub-groups): only the candidates are ranked - the
+// ROUTE_CAND (Inkling: 128 experts, top 8, a lane each, 8 sub-groups): only the candidates are ranked - the
 // experts at or above the smallest of the 8 sub-group maxima. Those 8 maxima are 8 experts at or above it, so every
 // expert of the top 8 is a candidate, and every expert that outranks a candidate is one too: a candidate's rank over
 // the candidates is its rank over all 128. The rank-8 selection value (`next`) is a candidate's when there are 9 or
@@ -786,7 +786,7 @@ __kernel void kol_moe_union_finish(__global const uint* route, __global const fl
                                   __global float* pending, __global float* residual, __global ushort* draft_tap) {
   const uint i = get_global_id(0);
 #if INK_MOE_FINISH_RSPLIT && !INK_MOE_TP_SUM
-  // PERF-38 (Inkling one card): grid (HIDDEN / 128, M), a work-group a row; row r's convolution inputs r - 3 .. r
+  // Inkling one card: grid (HIDDEN / 128, M), a work-group a row; row r's convolution inputs r - 3 .. r
   // summed again here in slot order (the serial walk's sums), so every value is the walk's: bitwise.
   const uint r = get_group_id(1);
   float x[4];

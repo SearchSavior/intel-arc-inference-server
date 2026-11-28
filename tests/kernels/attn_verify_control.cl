@@ -1,8 +1,6 @@
-// attn_verify_control.cl (3l): src/kernels/attn_verify_dpas.cl frozen at main 865da900, byte for byte below this
+// attn_verify_control.cl: src/kernels/attn_verify_dpas.cl frozen at main 865da900, byte for byte below this
 // comment, for tests/kernels/attn_verify_bitwise_test.cc's comparisons. Never edit; never bound by the engine.
-// attn_verify_dpas.cl - spec 28c: the verify step's attention on DPAS, in v2's blocking and partials.
-// (§2, §8).
-// (Task 2).
+// attn_verify_dpas.cl - the verify step's attention on DPAS, in v2's blocking and partials.
 //
 // `attn_verify_dpas` (bf16 KV) / `attn_verify_dpas_kv8` (int8 KV, KV8 = 1) replace attn_v2.cl's
 // `attn_decode_v2` / kv8.cl's `attn_decode_v2_kv8` in an M >= 2 verify list when the capture's rule
@@ -15,7 +13,7 @@
 //     attn_part fp32 [24][TGT][M][258] {mx (natural log), sm, acc[256]} - attn_v2.cl's meaning
 //
 // ---------------------------------------------------------------------------------------------
-// v2's blocking, exactly (attn_v2.cl's header, change 1 - Review Focus 1 of the plan)
+// v2's blocking, exactly (attn_v2.cl's header, change 1)
 // ---------------------------------------------------------------------------------------------
 // Row m of a launch at pos attends to keys [0, pos + m]. Its stride is ppw(pos + m + 1); the rows
 // of one launch have at most two strides: rows [0, msplit) at s0 and [msplit, n_act) at s1. For
@@ -43,7 +41,7 @@
 //     ~16 significant bits of q, against fp32 q in v2; QSPLIT = 0: hi alone (prefill's rounding);
 //   s = S * 1/16 (KV8: (S * k_scale) * 1/16); a row's keys past its bound pos + m, and every key of a
 //     row outside the group being walked, are -INF;
-//   online softmax per row in fp32 with `exp` (spec 10 §8): mnew = max(m, max over the tile's keys);
+//   online softmax per row in fp32 with `exp`: mnew = max(m, max over the tile's keys);
 //     when mnew = -INF the row has seen no key yet and the tile is skipped whole (corr 1, p 0 - as
 //     v2's waves: exp(-INF - -INF) is the only NaN); else corr = exp(m - mnew), p = exp(s - mnew);
 //     sm = sm corr + sum p (fp32 p), O = O corr + P V with P = rne_bf16(p) (KV8: rne_bf16(p v_scale))
@@ -60,14 +58,14 @@
 // acc = fma(acc_a, a, acc_b b); both -INF: unchanged), the last slice writing the partial.
 //
 // ---------------------------------------------------------------------------------------------
-// Property R (spec 28c N2a: a row bitwise equal at the same key count in any M >= 2 launch)
+// Property R (a row bitwise equal at the same key count in any M >= 2 launch)
 // ---------------------------------------------------------------------------------------------
 // Row m's tiles, their slices and the merge order depend only on its own key count (its stride and
 // block start); a tile past its bound but inside the group's walk is all -INF for it, which leaves
 // its state bit for bit (corr = exp(0) = 1, p = 0, 0 x V = 0; or the whole-skip above); a DPAS output
 // row depends only on its A row; the row max and sum are per row (one component of the sub-group
 // reductions). So nothing in a row's result depends on M, its slot, or the other rows - PROVIDED one
-// lever setting (KT, KS, DSPLIT, QSPLIT, PSPLIT, GRF) serves every M of a KV form (Review Focus 2; one CMake
+// lever setting (KT, KS, DSPLIT, QSPLIT, PSPLIT, GRF) serves every M of a KV form (one CMake
 // line per form). PACK changes a row's slot only. Checked bitwise on the card, not assumed.
 //
 // ---------------------------------------------------------------------------------------------
@@ -115,7 +113,7 @@
 #define EAGER 0
 #endif
 #ifdef FA_Q_HEADS
-#error "attn_verify_dpas: Qwen3.8's 24 / 4 heads only (spec 28c §3); other heads keep attn_v2"
+#error "attn_verify_dpas: Qwen3.8's 24 / 4 heads only; other heads keep attn_v2"
 #endif
 #if !((M >= 2 && M <= 8) || M == 16)
 #error "attn_verify_dpas: M is 2..8 (16 for the probe's record)"

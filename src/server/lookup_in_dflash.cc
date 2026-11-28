@@ -20,8 +20,8 @@ std::vector<uint32_t> LookupInDFlash::propose(const PromptLookup& m, uint32_t ca
   if (cap_k > 0) k = std::min(k, cap_k);
   const uint32_t min_n = std::min(lookup_ ? kStayMatch : kEnterMatch, m.options().max_match);
   std::vector<uint32_t> d;
-  if (lookup_ && hot_ && o_.wide_k > k && source_before > 0) {   // open-work 28: a hot run goes wide where it can
-    d = m.propose(width_, min_n, nullptr, source_before);   // spec 32: the width the run has earned
+  if (lookup_ && hot_ && o_.wide_k > k && source_before > 0) {   // a hot run goes wide where it can
+    d = m.propose(width_, min_n, nullptr, source_before);   // the width the run has earned
     if (d.size() < kWideMin && d.size() > k) d.resize(k);
   } else if (source_before > 0) {
     d = m.propose(k, min_n, nullptr, source_before);
@@ -47,9 +47,9 @@ void LookupInDFlash::observe(uint32_t proposed, uint32_t kept) {
   wide += was_wide;
   deep += o_.deep_k != 0 && proposed > o_.wide_k;
   hot_ = was_wide ? kept >= kWideMin : kept == proposed;
-  // Spec 32: a wide verify kept whole lets the next one ask for deep_k (the adapter checks the drafts in the narrowest
+  // a wide verify kept whole lets the next one ask for deep_k (the adapter checks the drafts in the narrowest
   // list that holds them: the source's remaining continuation decides the width), one kept at least half drops a
-  // width (63 -> 31 -> 15), any other verify (or a cold run) goes back to wide_k. Spec 32e: two wide misses in a row
+  // width (63 -> 31 -> 15), any other verify (or a cold run) goes back to wide_k. Two wide misses in a row
   // keep the request at wide_k.
   if (was_wide) {
     misses_ = kept < proposed ? misses_ + 1 : 0;

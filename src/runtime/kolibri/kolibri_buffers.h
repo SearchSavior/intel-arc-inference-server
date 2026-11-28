@@ -11,15 +11,14 @@ namespace l0 {
 class CmdList;
 }
 
-// Spec 20c: one device's Kolibri-1 decode allocations (runtime/kolibri/kolibri_sizes.h sizes every
+// one device's Kolibri-1 decode allocations (runtime/kolibri/kolibri_sizes.h sizes every
 // one; the constructor allocates exactly those): the persistent group of the device's layers - the
 // full layers' growing KV and the sliding layers' rings - and the whole decode scratch.
 namespace runtime::kolibri {
 
 struct KolibriBuffers {
-  // `attn`: the decode attention the capture will bind; by default the one B70_KOLIBRI_ATTN selects.
   KolibriBuffers(l0::Context& ctx, const model::Kolibri1Desc& d, const model::KolPlacement& p, uint32_t device,
-                 uint32_t max_len, KolAttn attn = kolibri_attn());
+                 uint32_t max_len);
 
   // --- persistent: zeroed by zero() (KolibriEngine::reset) -------------------------------------------
   l0::Mem control;                 // runtime::Control, shared memory
@@ -28,12 +27,10 @@ struct KolibriBuffers {
   // --- decode scratch: never zeroed (no step reads scratch it has not written first) -------------------
   l0::Mem resid, x, a, mo, partials, sumsq_a, sumsq_r, attn_q, attn_part, attn_out, logits_r, routes, moe_h,
       logits, argmax_part;
-  std::unique_ptr<l0::Mem> attn_scores;   // B70_KOLIBRI_ATTN=eager only: fp32 [M][q_heads][max_len]
 
   const model::Kolibri1Desc& desc;
   model::KolPlacement placement;
   uint32_t device, max_len;
-  KolAttn attn;
 
   // Layer `layer`'s K / V rows on this device (it must live here): a full layer's
   // [max_len][kv_heads][128] or a sliding layer's ring [kRing][kv_heads][128].
@@ -57,9 +54,9 @@ struct KolibriVerifyBuffers {
   size_t bytes() const;
 };
 
-// Spec 39: one allocation of each sizes member's name (runtime/gpu_state.h).
-static_assert(gs::buffers_problem<l0::Mem, KolibriBuffers, PersistentSizes, ScratchSizes, EagerSizes>().empty(),
-              gs::buffers_problem<l0::Mem, KolibriBuffers, PersistentSizes, ScratchSizes, EagerSizes>());
+// one allocation of each sizes member's name (runtime/gpu_state.h).
+static_assert(gs::buffers_problem<l0::Mem, KolibriBuffers, PersistentSizes, ScratchSizes>().empty(),
+              gs::buffers_problem<l0::Mem, KolibriBuffers, PersistentSizes, ScratchSizes>());
 static_assert(gs::buffers_problem<l0::Mem, KolibriVerifyBuffers, ScratchSizes, VerifySizes>().empty(),
               gs::buffers_problem<l0::Mem, KolibriVerifyBuffers, ScratchSizes, VerifySizes>());
 

@@ -7,7 +7,7 @@
 
 // Every size here comes from runtime/buffer_sizes.cc - the formulas, the model
 // constants they read and the arithmetic tests/runtime/buffers_test.cc pins all live
-// there (spec 6 §10: the memory planner adds up the same functions). What stays here
+// there (the memory planner adds up the same functions). What stays here
 // is what is not a size: the memory kind of each allocation and the zero fills.
 namespace runtime {
 
@@ -42,7 +42,7 @@ PersistentBuffers::PersistentBuffers(l0::Context& ctx, uint32_t max_len, const P
 }
 
 namespace {
-// PERF-90: one K or V allocation of layout L at positions [0, end) of every layer, and at int8 their scales; the whole
+// one K or V allocation of layout L at positions [0, end) of every layer, and at int8 their scales; the whole
 // allocation, as before, once end reaches max_len.
 void zero_kv(l0::CmdList& imm, l0::Mem& m, const KvLayout& L, uint32_t end) {
   if (end >= L.max_len) {
@@ -87,7 +87,7 @@ DecodeScratch::DecodeScratch(l0::Context& ctx, const DecodeScratchSizes& s)
       attn_out(ctx, l0::MemKind::Device, s.attn_out),
       logits(ctx, l0::MemKind::Device, s.logits),
       argmax_part(ctx, l0::MemKind::Device, s.argmax_part),
-      // Spec 15c: sized by moe_scratch_layout (0 bytes, so no allocation, when dense).
+      // sized by moe_scratch_layout (0 bytes, so no allocation, when dense).
       moe(s.moe ? std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, s.moe) : nullptr) {}
 
 size_t DecodeScratch::bytes() const { return gs::buffer_bytes<l0::Mem, DecodeScratchSizes>(*this); }
@@ -132,7 +132,7 @@ PrefillScratch::PrefillScratch(l0::Context& ctx, uint32_t max_len, const model::
   // Nothing is zero-filled: no prefill kernel reads scratch it has not first
   // written, and the prefill determinism gate is the standing proof of that -
   // the same rule, and the same reason, Engine::reset() gives for decode.
-  // Spec 15d: a MoE model's prefill MoE scratch (runtime::moe_prefill_layout), one
+  // a MoE model's prefill MoE scratch (runtime::moe_prefill_layout), one
   // allocation, eager like the rest; none on a dense model.
   if (s.moe) moe = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, s.moe);
 }
@@ -156,7 +156,7 @@ l0::Mem& PrefillScratch::pf_p_buffer() {
 }
 l0::Mem& PrefillScratch::kv8_raw_buffer() {
   if (!kv8_raw) {
-    const size_t bytes = sizes(kv8_len, *desc_, chunk_cap_).kv8_raw;   // 3j: one sequence's positions
+    const size_t bytes = sizes(kv8_len, *desc_, chunk_cap_).kv8_raw;   // one sequence's positions
     if (bytes == 0) throw std::runtime_error("int8 raw prefill scratch requires 24 query / 4 KV heads (or a TP card's 12 / 2)");
     kv8_raw = std::make_unique<l0::Mem>(*ctx_, l0::MemKind::Device, bytes);
   }
@@ -175,7 +175,7 @@ size_t PrefillScratch::lazy_bytes() const {
   return gs::buffer_bytes<l0::Mem, PrefillLazySizes>(*this) + g;
 }
 
-// --- MtpBuffers (spec 8) -----------------------------------------------------
+// --- MtpBuffers -----------------------------------------------------
 
 MtpBuffers::MtpBuffers(l0::Context& ctx, uint32_t max_len, const model::ModelDesc& desc,
                        KvCache kv, uint32_t n_slots, uint32_t n_seqs)
@@ -214,7 +214,7 @@ void MtpBuffers::zero(l0::CmdList& imm, uint32_t kv_end) {
 
 size_t MtpBuffers::bytes() const { return gs::buffer_bytes<l0::Mem, MtpSizes>(*this); }
 
-// --- SlotBuffers (spec 13c) --------------------------------------------------
+// --- SlotBuffers --------------------------------------------------
 
 SlotBuffers::SlotBuffers(l0::Context& ctx, const model::ModelDesc& desc, uint32_t n_seqs, bool mtp, uint32_t kv_pages)
     : states(SlotDims::sizes(desc, n_seqs, mtp).states
@@ -234,7 +234,7 @@ void SlotBuffers::zero(l0::CmdList& imm) {
   gs::zero<l0::Mem, SlotSizes>(*this, [&](l0::Mem& m) { imm.fill(m.ptr(), 0u, m.size()); });   // pages: kept
 }
 
-// --- EngineBuffers (spec 39) -------------------------------------------------
+// --- EngineBuffers -------------------------------------------------
 
 size_t EngineBuffers::bytes() const { return gs::buffer_bytes<l0::Mem, EngineSizes>(*this); }
 

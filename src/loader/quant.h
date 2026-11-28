@@ -66,7 +66,7 @@ struct QuantConfig {
   // (4.25 bits, not 4.125). A dedicated g128 kernel is a recorded future idea
   // (docs/13-loader.md, "g128 checkpoints").
   //
-  // **The third spelling: llm-compressor's compressed-tensors** (spec 20 §9, docs/13
+  // **The third spelling: llm-compressor's compressed-tensors** (docs/13
   // "compressed-tensors symmetric checkpoints"). `quant_method: compressed-tensors`,
   // `format: pack-quantized`, and per `config_groups.*.weights` {num_bits 4, type int,
   // symmetric true, strategy group, group_size 64 | 128, actorder}. Accepted only when
@@ -158,7 +158,7 @@ struct QuantScan {
   size_t ct_linears = 0, ct_g_idx_tensors = 0, gptq_linears = 0;
   uint32_t ct_group_mask = 0;
   bool ct_bf16_scales = false;
-  // GPTQ `.scales` stored BF16 (spec 25 §5.2 item 3; no checkpoint we have ships them): every value proved
+  // GPTQ `.scales` stored BF16 (no checkpoint we have ships them): every value proved
   // exactly representable in f16, like the compressed-tensors ones.
   bool gptq_bf16_scales = false;
 };
@@ -177,7 +177,7 @@ struct QuantScan {
 // than treated as corruption.
 //
 // compressed-tensors tensors are held to the same rules: a `.weight_zero_point`
-// anywhere is a throw (asymmetric - spec 20 §9 refuses it); every `.weight_g_idx` must
+// anywhere is a throw (asymmetric - refused); every `.weight_g_idx` must
 // be the identity k / group, the group read from the module's `.weight_scale` columns;
 // every `.weight_scale` value must be finite and, if bf16, exactly representable in f16
 // (the device reads f16 scales); the group must be 64 or 128. Subnormal-in-f16 values

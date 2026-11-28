@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""Shared pieces of the Kolibri-1 quantisation stages (tools/quantize_kolibri1.sh, spec 20 §3.1).
+"""Shared pieces of the Kolibri-1 quantisation stages (tools/quantize_kolibri1.sh).
 
 Paths, the model shim (the bf16 snapshot plus our transformers port, wired through `auto_map`), the
 packed-row files every stage passes on, the pinned German document source, and the reference
@@ -25,7 +25,7 @@ IM_END, ENDOFTEXT = 127906, 127901          # <|im_end|> (EOS), <|endoftext|> (p
 EOS_IDS = (IM_END, ENDOFTEXT)               # generation_config.json eos_token_id
 SAMPLING = {"temperature": 1.0, "top_p": 0.97, "top_k": 128}   # generation_config.json / the model card
 
-# Calibration categories and their share of the base rows (spec 20 §3.1: >= 50 % German - chat with
+# Calibration categories and their share of the base rows (>= 50 % German - chat with
 # reasoning and tool calls, long documents - ~30 % English chat, ~20 % code). de_topup rows are what
 # the coverage stage adds on top.
 CAT_FRACTIONS = {"de_chat": 0.20, "de_tool": 0.10, "de_doc": 0.20, "en_chat": 0.30, "code": 0.20}
@@ -42,7 +42,7 @@ WIKI_REV = "b04c8d1ceb2f5cd4588862100d08de323dccfbaa"
 WIKI_CALIB_FILE = "20231101.de/train-00000-of-00020.parquet"
 WIKI_EVAL_FILE = "20231101.de/train-00019-of-00020.parquet"
 
-# The bars (spec 20 §3 / §3.1): Aleph Alpha's FP8 KL DE 0.060 (target), the community GPTQ 0.069
+# The bars: Aleph Alpha's FP8 KL DE 0.060 (target), the community GPTQ 0.069
 # (minimum), English no worse than KL 0.013.
 BAR_DE_TARGET, BAR_DE_MIN, BAR_EN = 0.060, 0.069, 0.013
 PUBLISHED = [("Aleph-Alpha/Kolibri-1 (FP8, official)", 0.060, 0.928, 0.010, 0.972),

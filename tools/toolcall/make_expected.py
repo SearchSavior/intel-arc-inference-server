@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build tests/server/toolcall_expected.json (spec 7 C6) from engine outputs.
+"""Build tests/server/toolcall_expected.json from engine outputs.
 
     make_expected.py <toolcall-out dir> <set dir> <out json>
 

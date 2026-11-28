@@ -1,4 +1,4 @@
-// probe_turn_chunks - 3l (2): the whole-chunk wall time of one short turn deep in a session, the split-K
+// probe_turn_chunks - the whole-chunk wall time of one short turn deep in a session, the split-K
 // prefill attention (runtime::prefill::FlashSplit::Auto, the engine's rule) against today's one-pass launch
 // (FlashSplit::Off, the test seam), on one engine.
 //
@@ -60,7 +60,7 @@ int main(int argc, char** argv) try {
   engine.prepare_prefill();
   const model::ModelDesc& d = *engine.model().desc;
   l0::Mem state(ctx, l0::MemKind::Host, engine.state_bytes());
-  std::printf("# 3l (2) probe_turn_chunks kv=%s max_len=%u rounds=%u\n", argv[2], max_len, rounds);
+  std::printf("# probe_turn_chunks kv=%s max_len=%u rounds=%u\n", argv[2], max_len, rounds);
   for (uint32_t depth : depths) {
     std::vector<uint32_t> ids;
     for (uint32_t p = engine.pos(); p < depth; ++p) ids.push_back(base[p % base.size()]);

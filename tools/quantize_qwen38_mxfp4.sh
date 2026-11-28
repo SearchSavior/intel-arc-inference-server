@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One command: quantize Qwen3.8-27B to MXFP4A16 for the Intel Arc B70 engine.
 #
-# Recipe (ruling A20, 2026-09-05):
+# Recipe (2026-09-05):
 #   - scheme MXFP4A16 = fp4 (e2m1) WEIGHTS, block 32, shared e8m0 scale per
 #     block; activations stay bf16. NOT "MXFP4": that preset also quantizes
 #     activations to fp4 (W4A4) - the trade that was declined. The

@@ -1,4 +1,4 @@
-// probe_draft_cost - spec 19a (plan 19a Task 4): what one DFlash2 block's weight reads cost
+// probe_draft_cost - what one DFlash2 block's weight reads cost
 // on the card - the drafter's linears at M = 8 rows in int8 (W8A16, gemv_i8w), bf16
 // (gemv_bf16) and our int4 W4A16 g64 (gemv.cl, layout 0), and the int8 target head over
 // the block's K = 7 draft rows.

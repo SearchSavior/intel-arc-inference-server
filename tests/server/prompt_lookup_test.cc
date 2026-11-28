@@ -1,4 +1,4 @@
-// Host-only (spec 19e, plan 19e Task 2, Review Focus 2-3): the prompt-lookup matcher against a
+// Host-only: the prompt-lookup matcher against a
 // brute-force reference, its edge cases, and its cost on a 262144-id context. No device.
 #include <algorithm>
 #include <chrono>
@@ -24,7 +24,7 @@ struct Ref {
 // The definition in prompt_lookup.h, by scanning every earlier end: the longest common
 // suffix with the whole sequence, capped; the most recent on ties; boundaries never match
 // (they are unique ids, so a plain comparison handles them).
-// `source_before` (spec 19f): only ends whose continuation's source s[e + 1] lies before it.
+// `source_before`: only ends whose continuation's source s[e + 1] lies before it.
 Ref brute(const std::vector<uint32_t>& s, uint32_t n, uint32_t max_match,
           uint32_t source_before = PromptLookup::kNone) {
   Ref r;
@@ -245,7 +245,7 @@ void edge_cases() {
 
 // truncate(n) then appending gives the matcher a fresh build of the same ids would: a
 // session's next request reuses the index from the common prefix.
-// Plan 41f: the walk too - its steps and whether it was cut - equals a fresh build's, so lookup never depends on what
+// the walk too - its steps and whether it was cut - equals a fresh build's, so lookup never depends on what
 // the index held before (a table left larger by a longer earlier request had other collisions: another walk). Varied
 // and two-id text; the count of walks cut at a cap is printed.
 void truncate_equals_rebuild_text(uint32_t vocab, uint64_t seed, uint64_t& cut_walks) {
@@ -289,7 +289,7 @@ double ms_since(std::chrono::steady_clock::time_point t0) {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-// Review Focus 2: O(1) amortised per appended id and a bounded walk per proposal, on a
+// O(1) amortised per appended id and a bounded walk per proposal, on a
 // 262144-id context (Qwen3.8's trained length). Three shapes: code-like (a skewed vocabulary
 // with long echoes of earlier spans), one id repeated (every chain is the whole context),
 // and two ids at random (long chains at every key length).
@@ -342,7 +342,7 @@ void cost_262144() {
   }
 }
 
-// Spec 19f (lookup inside DFlash): a match whose source lies before `source_before` only - the
+// lookup inside DFlash: a match whose source lies before `source_before` only - the
 // uncapped matcher equals the brute force over those ends; a walk that skips the more recent
 // (in-window) candidates does not spend max_steps on them, so a far source behind many near
 // ones is still found.

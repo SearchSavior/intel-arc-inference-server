@@ -1,6 +1,6 @@
-// PERF-53 (plan 21-QFN-v3b, host): every binary Flash-Next's DFlash 2 drafter lists bind (kernels::dflash::
-// flash_next_draft_variants, both head forms) is a compiled file in the build's kernel directory - the CMake PERF-53 block
-// plus the df_attn / df_topk / df_select binaries spec 19b's block builds for Qwen3.8's drafter (the same 32 / 8 x 128
+// host: every binary Flash-Next's DFlash 2 drafter lists bind (kernels::dflash::
+// flash_next_draft_variants, both head forms) is a compiled file in the build's kernel directory - the CMake block
+// plus the df_attn / df_topk / df_select binaries block builds for Qwen3.8's drafter (the same 32 / 8 x 128
 // attention, the same 248320-row head and selector). And the names carry what their code bakes: df_prep and
 // df_proj_wide at hidden 2560 / FF 7680, the fc at K 12800 (5 taps x 2560), the conv kernel projections at N 640, the
 // selector's at N 256. No device.

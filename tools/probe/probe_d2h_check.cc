@@ -1,4 +1,4 @@
-// Plan 41h (both cards): do a card's copies into host memory land before the host sees them done? Each card's device
+// both cards: do a card's copies into host memory land before the host sees them done? Each card's device
 // buffer holds a counter pattern that changes every round; the round copies it to host memory - an immediate list
 // (synchronous), or an asynchronous immediate list and its host_synchronize - into pinned host USM (one allocation
 // reused, as a staging buffer is) or into plain heap memory (a fresh std::vector each round), and compares every

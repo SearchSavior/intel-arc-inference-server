@@ -1,5 +1,5 @@
-// Spec 19b Task 2 (host): the DFlash host twin (tests/kernels/dflash_ref.h) against tools/oracle/dflash_ref.py - the
-// reference the D1 gate is measured against - on its own outputs (tests/loader/dflash_ref_fixture.safetensors, written
+// host: the DFlash host twin (tests/kernels/dflash_ref.h) against tools/oracle/dflash_ref.py - the
+// reference the reference gate is measured against - on its own outputs (tests/loader/dflash_ref_fixture.safetensors, written
 // by tools/oracle/dflash_fixture.py: a tiny random DFlash 2 drafter and the same weights as a v1 drafter).
 //
 //   1. The context projection (Reference numerics): fc -> hidden_norm, per layer k (k_norm, RoPE) and v at every
@@ -10,8 +10,8 @@
 //      choices and ids exact. v1: the same rows and top-16, ids = top-1.
 //   3. Engine numerics (bf16 GEMV inputs, a bf16 ring, the GEMVs' device forms): bf16 drafter + bf16 head gated on
 //      the rows (cosine >= 0.9999) and the scores (cosine >= 0.99); the top-16 order / sets and the walk printed. The
-//      int8 drafter + int8 head arm is reported only. The tiny random drafter's score margins are not the D1
-//      checkpoint's (measured here: rows 0.99996, scores 0.9989-0.99999, walks 7 / 9): D1 gates the real drafter on
+//      int8 drafter + int8 head arm is reported only. The tiny random drafter's score margins are not the real
+//      checkpoint's (measured here: rows 0.99996, scores 0.9989-0.99999, walks 7 / 9): the reference gate gates the real drafter on
 //      the test machine (tools/oracle/dflash_d1.py).
 //   4. The pieces: the window bound per row (a key at p + r - WIN is invisible, at p + r - WIN + 1 visible), the conv's
 //      look-back (row 0 never reads row -1; row r reads r - 1 only), top-k's tie / NaN / mask rules, murmur3 against
@@ -73,7 +73,7 @@ struct Stats {
 };
 
 // The twin's draft vs the fixture's expected outputs. `strict`: ids / order exact and scores within 1e-4 x max;
-// otherwise D1's bars: top-16 sets equal tie-aware, scores cosine, the walk equal.
+// otherwise the reference gate's bars: top-16 sets equal tie-aware, scores cosine, the walk equal.
 Stats compare(const dffix::Fixture& fx, uint32_t version, const dfref::Weights& w, dfref::Numerics nm, bool strict,
               double cos_bar) {
   const dfref::Dims& d = w.d;
@@ -128,7 +128,7 @@ Stats compare(const dffix::Fixture& fx, uint32_t version, const dfref::Weights& 
       CHECK(sd <= 1e-4);
     } else {
       // Engine numerics on tiny random weights: the rows and the scores are gated; the sets and the walk are reported
-      // (the fixture's margins are not D1's checkpoint's - D1 gates those on the real drafter, on the GPU machine).
+      // (the fixture's margins are not the real checkpoint's - the reference gate judges those on the real drafter, on the GPU machine).
       CHECK(hc >= 0.9999);
       CHECK(sc >= cos_bar);
     }
@@ -152,7 +152,7 @@ void test_pieces() {
   };
   CHECK_NEAR(out[0], mean_of(13, 3), 1e-5);
   CHECK_NEAR(out[2 * 8], mean_of(15, 3), 1e-5);
-  // attn_exp (df_exp, spec 19f): every float in [-86, -2^-20] within 2 fp32 ulps of exp (in double, rounded); 0
+  // attn_exp (df_exp): every float in [-86, -2^-20] within 2 fp32 ulps of exp (in double, rounded); 0
   // below -86 and at -inf, exactly 1 at 0, NaN through
   {
     int worst = 0;
@@ -224,7 +224,7 @@ int main(int argc, char** argv) {
   {
     std::printf("engine numerics, int8 drafter, int8 head (reported):\n");
     const dfref::Weights w = dffix::weights(fx, 2, dffix::Form::Int8, dffix::Form::Int8, 8);
-    // no CHECKs beyond the sets: the tiny random drafter is not D1's checkpoint
+    // no CHECKs beyond the sets: the tiny random drafter is not the real checkpoint
     const dfref::Weights& ww = w;
     const std::vector<float> rope = dfref::rope_table(ww.d.theta, ww.d.HD, 64);
     const std::vector<dffix::Case> cs = dffix::cases(fx);

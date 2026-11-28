@@ -1,4 +1,4 @@
-// PERF-124: cpu::expert_forward (AVX2, and AVX-512 where the CPU has it) against the scalar fp32 twin
+// cpu::expert_forward (AVX2, and AVX-512 where the CPU has it) against the scalar fp32 twin
 // (tests/cpu/expert_int4_ref.h), random weights at Flash-Next's expert shape (hidden 2560, inter 640), every M 1..8,
 // one thread and four.
 //

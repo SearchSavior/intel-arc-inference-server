@@ -1,4 +1,4 @@
-// ornith_decode_test - spec 15c's decode gates on the card that are not the golden gate
+// ornith_decode_test - the decode gates on the card that are not the golden gate
 // itself (R3 is golden_gate_test on oracle-out/ornith/golden):
 //
 //   1. the list: Ornith's captured decode step is decode_launches() = 526 launches
@@ -6,15 +6,15 @@
 //   2. replay determinism, bitwise: one prompt ingested and 16 tokens generated twice,
 //      reset between - the generated ids, the final logits row, every layer's router
 //      logits and route rows (ids, weights, gate) and the GDN state all identical. The
-//      expert sum is in fixed slot order and no sum anywhere is atomic (spec 15 §4.2);
-//   3. R2, routing (spec 15 §5): on every prompt position (and the teacher-forced
+//      expert sum is in fixed slot order and no sum anywhere is atomic;
+//   3. R2, routing: on every prompt position (and the teacher-forced
 //      generated ones the dump covers), every layer's engine top-8 expert SET equals
 //      the reference's, computed by the engine's own formula (tests/kernels/moe_ref.h)
 //      from the oracle's router logits - except where the reference's 8th and 9th
 //      probabilities are within kR2TieRel of each other (a near-tie: the boundary
 //      expert may be either); the weights of the matched experts within kR2WeightRel.
 //      Needs `router_logits.L{l}` [rows][256] (and `shared_gate_logits.L{l}` [rows][1]
-//      for the shared gate) in the golden dumps - spec 15a's oracle writes them
+//      for the shared gate) in the golden dumps - the oracle writes them
 //      beside the usual tensors; without them R2 is skipped with a message.
 //      With `--judge=<dir>` (Ornith's gates are judged by the
 //      f32 teacher-forced reference, tools/oracle/ornith_ref.py) the reference route
@@ -28,7 +28,7 @@
 //      0.534 both - the 1e-3 weight bar the bf16 golden itself misses 44789 times).
 //
 // argv: <snapshot> <oracle dir> <prompt ids dir> [lm_head form] [--judge=<dir>]. Exit 77 (SKIP) when
-// the Ornith int4 checkpoint (urakozz/Ornith-1.5-35B-A3B-W4A16-AutoRound-GPTQ, spec 15 §13)
+// the Ornith int4 checkpoint (urakozz/Ornith-1.5-35B-A3B-W4A16-AutoRound-GPTQ)
 // is not on this machine - the Mac and a machine without it skip, they do not fail.
 #include <algorithm>
 #include <cmath>
@@ -55,8 +55,8 @@
 
 namespace {
 
-// R2's tolerances (spec 15 §5): PROPOSED here, to be set from 15a's measured 8th / 9th
-// router-probability gaps (its Task 3) before the gate is binding.
+// R2's tolerances: PROPOSED here, to be set from the oracle's measured 8th / 9th
+// router-probability gaps before the gate is binding.
 constexpr float kR2TieRel = 1e-3f;      // (p8 - p9) / p8 below this: a near-tie
 constexpr float kR2WeightRel = 1e-3f;   // matched experts' weights, relative
 constexpr uint32_t kMaxLen = 16384;

@@ -24,7 +24,7 @@ std::vector<std::array<uint32_t, 2>> tp_prefill_chunks(uint32_t pos, size_t n, u
   size_t off = 0;
   while (off < n) {
     // A pair takes up to two chunks' rows; split evenly on the 64-grid so both halves of the wavefront have work,
-    // A never shorter than B. Spec 17d: never past the next snapshot point (open-work 29: prefill_snapshot_point at
+    // A never shorter than B. Never past the next snapshot point (prefill_snapshot_point at
     // the pair's stride).
     const uint32_t p = pos + uint32_t(off);
     size_t r = std::min<size_t>(n - off, size_t(kTpPrefillChunks) * chunk);
@@ -65,7 +65,7 @@ TpCardSizes tp_card_sizes(const model::ModelDesc& card, const tp::Layout& L, boo
   TpCardSizes s;
   s.land = L.total_bytes();
   s.send_ctr = s.fold_ctr = L.counter_bytes();
-  if (folded) s.send_ctr += size_t(L.fold_g) * 4;   // PERF-44: the folded tp_send tail's arrival counters
+  if (folded) s.send_ctr += size_t(L.fold_g) * 4;   // the folded tp_send tail's arrival counters
   s.state = tp::kStateWords * 4;
   if (folded) s.own = size_t(tp::kMRows) * card.hidden * 4;
   if (tap) s.tap = size_t(card.layers) * card.hidden * 2;
@@ -87,7 +87,7 @@ MemoryPlan tp_card_plan(const model::ModelDesc& card, model::TpCrossing c, uint3
   MemoryPlan p = plan(card, max_len, /*mtp=*/false, model_bytes, path, kv, drafter);
   p.decode_state += tp_crossing_bytes(card, c);
   if (path.prefill) p.prefill_scratch += tp_prefill_extra_bytes(card, path.chunk_cap);
-  // Spec 39: a drafter's tap staging is the prompt's last window here (TpPfCard::df_taps), not plan()'s chunk.
+  // a drafter's tap staging is the prompt's last window here (TpPfCard::df_taps), not plan()'s chunk.
   if (path.prefill && drafter.on() && drafter.window) {
     const size_t taps = tp_pf_device_sizes(card, path.chunk_cap, false, drafter.n_taps, drafter.window).df_taps;
     p.prefill_scratch = p.prefill_scratch - p.drafter_taps + taps;
@@ -106,8 +106,8 @@ uint32_t tp_max_len_that_fits(const model::ModelDesc& card, model::TpCrossing c,
                               const std::array<size_t, 2>& model_bytes, const std::array<size_t, 2>& device_bytes,
                               size_t reserve_bytes, uint32_t cap, KvCache kv, const PrefillPath& path, bool mtp,
                               const DrafterPlan& drafter) {
-  // The crossings (and spec 17c's prefill buffers beside the one-card scratch plan() counts) do not grow with
-  // max_len; spec 17d's head buffers do (its KV layer), so the search holds the whole card plan to each device.
+  // The crossings (and prefill buffers beside the one-card scratch plan() counts) do not grow with
+  // max_len; head buffers do (its KV layer), so the search holds the whole card plan to each device.
   const auto fits = [&](uint32_t len) {
     for (uint32_t r = 0; r < model::kTpSize; ++r)
       if (tp_card_plan(card, c, len, model_bytes[r], kv, path, mtp, drafter).total() + reserve_bytes > device_bytes[r])

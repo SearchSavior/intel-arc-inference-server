@@ -1,17 +1,17 @@
-// Spec 8 M1 (plan 8b Task 2): the MTP head's draft logits against the CPU reference
+// the MTP head's draft logits against the CPU reference
 // head (tools/oracle/mtp_ref.py --dump), on the golden prompts.
 //
-// For each prompt of n ids and the engine's own greedy continuation cont[] (plan 8a's
+// For each prompt of n ids and the engine's own greedy continuation cont[] (the
 // dumps), the reference holds, for rows i < R, the head's depth-1 logits on
 // (h[n-1+i], ids[n+i] = cont[i]) at position n-1+i, attending over depth-1 keys of every
 // earlier row - with h the main model's post-final-norm hidden.
 // The engine reaches the same state by prefilling the prompt and then teacher-forcing
 // cont[] one plain MTP step at a time (verify(0) + commit(0, cont[i+1])); draft(1) at
-// each i is the head on exactly that pair. Bar (spec §4 M1): per-row cosine >= 0.999
+// each i is the head on exactly that pair. Bar: per-row cosine >= 0.999
 // and the reference's argmax among the engine's top 2.
 //
 // Also here: an engine loaded WITHOUT the head allocates no MtpBuffers and throws on
-// every MTP call (the "MTP off is today's engine" half of Task 1's contract).
+// every MTP call (the "MTP off is today's engine" half of contract).
 //
 // The f32 judge: with B70_MTP_JUDGE=<dir> (tools/oracle/qwen_forced.py ornith-mtp:
 // <dir>/<name>.mtp.safetensors, the same rows from the f32 reference teacher-forced on the same continuation) a

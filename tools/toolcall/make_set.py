@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the tool-call acceptance set (spec 5 T0, gate A4).
+"""Build the tool-call acceptance set (gate A4).
 
     make_set.py [--lang en|de] <snapshot> <out dir>
     make_set.py --from <existing set dir> <snapshot> <out dir> [--kwargs JSON]
@@ -25,7 +25,7 @@ Models whose server render is of KEY-SORTED messages and tools (b70-serve holds 
 nlohmann::json, whose objects are sorted) render from key-sorted objects, so the server's
 render of the same request is these ids.
 
---lang de (spec 20e, KL4: Kolibri-1's German A4-style set): the same six templates over the same
+--lang de (Kolibri-1's German A4-style set): the same six templates over the same
 six files with the system prompt and the user turns in German (the DE table below); the tool
 results stay what the tools print. Kolibri-1 (model_type kolibri1) renders from KEY-SORTED
 messages and tools (b70-serve's nlohmann::json), with enable_thinking=False (its
@@ -69,7 +69,7 @@ Guidelines:
 - Do not commit, push or change git state unless the user asks."""
 SYSTEM = SYSTEM_EN   # the name the set and its tests always used
 
-# Spec 20e: the German set's text (KL4). The English strings are the original set's, unchanged.
+# the German set's text (KL4). The English strings are the original set's, unchanged.
 SYSTEM_DE = """Du bist ein Coding-Agent und arbeitest in einem lokalen Checkout von b70-inference-server, einer LLM-Inferenz-Engine für die Intel Arc Pro B70, geschrieben in C++ mit Level-Zero-Kernels, dazu Werkzeuge in Python und Shell. Das Repository liegt unter /work.
 
 Du hilfst bei Aufgaben der Softwareentwicklung: Code finden, ihn erklären, ihn ändern sowie Builds und Tests ausführen. Nutze die Werkzeuge, die dir zur Verfügung stehen, um das Repository zu untersuchen; rate niemals den Inhalt einer Datei, die du nicht gelesen hast. Suche Code bevorzugt mit grep und glob, lies ihn mit read, ändere ihn mit edit (der oldString muss exakt mit der Datei übereinstimmen, einschließlich der Einrückung) und führe Befehle mit bash aus.

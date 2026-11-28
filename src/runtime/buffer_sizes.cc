@@ -11,8 +11,8 @@
 #include "runtime/control.h"
 
 // Every size here is derived from `model::Qwen35` (the shared head dims and
-// vocab), the model descriptor (spec 14: layer counts, intermediate, the GEMV
-// table; spec 15b: hidden, the head counts and their derived widths) and `max_len`; the only
+// vocab), the model descriptor (layer counts, intermediate, the GEMV
+// table; hidden, the head counts and their derived widths) and `max_len`; the only
 // literals are element sizes and the two shapes the kernels fix rather than
 // the model (the attention partial's `+2` and argmax's chunk), both named.
 // Sizes that disagree with the kernels are silent corruption on token 2 -
@@ -25,15 +25,15 @@ using Q = model::Qwen35;
 
 constexpr size_t kBf16 = 2, kFp32 = 4;
 
-// Spec 15b: the per-model widths are the descriptor's - desc.gdn_conv_dim() (GDN
+// the per-model widths are the descriptor's - desc.gdn_conv_dim() (GDN
 // conv1d channels, 10240 on Qwen3.8), desc.gdn_value_dim() and desc.fa_value_dim()
 // (6144 each on Qwen3.8), desc.hidden (5120), the head counts.
 
-// Spec 15b: `x` holds three things - prep's normed hidden row (K = hidden), the
+// `x` holds three things - prep's normed hidden row (K = hidden), the
 // MTP head's two concatenated pre-fc norms ([M][2 x hidden], capture.cc's X stride)
 // and SiLU(gate) x up ([M][intermediate]) - so it is the widest of them. On
-// Qwen3.8 the MLP is (17408 > 10240), which is the size spec 14
-// gave it; Ornith's 512-wide shared expert is not, and 2 x 2048 is.
+// Qwen3.8 the MLP is (17408 > 10240), which is the size it
+// has; Ornith's 512-wide shared expert is not, and 2 x 2048 is.
 uint32_t x_width(const model::ModelDesc& d) { return std::max(d.intermediate, 2 * d.hidden); }
 // Prefill's `mixer_out` is the out_proj / o_proj input (GDN value dim, FA value
 // dim) AND, on the fused-SiLU path, the normed [C][hidden] rows (step.cc): 6144
@@ -42,14 +42,14 @@ uint32_t mixer_width(const model::ModelDesc& d) {
   return std::max({d.gdn_value_dim(), d.fa_value_dim(), d.hidden});
 }
 
-// Spec 15d: on a MoE model the table's GateUp / Down rows are the shared expert, which the
+// on a MoE model the table's GateUp / Down rows are the shared expert, which the
 // loader puts into the expert blocks (loader/moe_layout.h), not into a linear of its own:
 // nothing on the prefill walk runs them as a dense linear.
 bool moe_ffn_row(const model::ModelDesc& d, model::LinearId id) {
   return d.is_moe() && (id == model::LinearId::GateUp || id == model::LinearId::Down);
 }
 // The widest K of a dense int4 linear the prefill walk runs - the L0 slab's rows: the MLP
-// intermediate (down's K) on a dense model, as before spec 15d; the widest of the four
+// intermediate (down's K) on a dense model; the widest of the four
 // mixer linears on a MoE model (Ornith: out_proj / o_proj's 4096).
 uint32_t slab_k(const model::ModelDesc& d) {
   if (!d.is_moe()) return d.intermediate;
@@ -66,19 +66,19 @@ uint32_t slab_k(const model::ModelDesc& d) {
 constexpr uint32_t kAttnPartStride = Q::kFaHeadDim + 2;  // 258
 
 // argmax_stage1 gives one work-group 1024 logits and writes one (max, index)
-// pair per group (plan 3 task 3).
+// pair per group.
 constexpr uint32_t kArgmaxChunk = 1024;
 constexpr uint32_t kArgmaxGroups = (Q::kVocab + kArgmaxChunk - 1) / kArgmaxChunk;  // 243
 
 // `partials` is the S-split accumulator every int4 GEMV writes before its prep
 // kernel sums it. It is the conservative max-S x max-N rectangle over the int4
-// rows of the model table (Qwen3.8, Task 4: [S_max=8][8][34816]), not the max of
+// rows of the model table (Qwen3.8: [S_max=8][8][34816]), not the max of
 // S*N: one buffer has to fit whichever row is running. The bf16 rows are
 // excluded because they do not use it - a||b writes ab_out, lm_head writes
 // logits directly.
 //
 // `rows` is DecodeScratch::kM for decode. The prefill path passes its own
-// chunk width and **S = 1** (ruling R1): split-K exists to buy hardware
+// chunk width and **S = 1**: split-K exists to buy hardware
 // threads at M = 1, and at M = C the M tile axis already saturates the grid,
 // so an [S][C][N] rectangle at S = 8 would be 1.14 TB at C = 2048 for nothing.
 size_t max_int4_n(const model::ModelDesc& desc) {
@@ -163,7 +163,7 @@ PersistentSizes PersistentDims::sizes(uint32_t max_len, const model::ModelDesc& 
   s.control = sizeof(Control);
   s.gdn_state = gdn_state_bytes(desc);
   s.conv_ring = size_t{desc.gdn_layers} * kConvRing * desc.gdn_conv_dim() * kBf16;
-  // bf16 [fa_layers][max_len][kv-heads][256], or (spec 12b) the int8 rows + fp16 scales.
+  // bf16 [fa_layers][max_len][kv-heads][256], or the int8 rows + fp16 scales.
   s.kv_k = kv_layout(max_len, desc, desc.fa_layers, kv).bytes();
   s.kv_v = s.kv_k;
   return s;
@@ -183,10 +183,10 @@ PersistentSizes PersistentDims::stage_sizes(uint32_t max_len, const model::Model
 uint32_t DecodeScratchDims::rows(const model::ModelDesc& desc, bool mtp, KvCache kv, uint32_t seqs) {
   const bool qwen = desc.fa_q_heads == 24 && desc.fa_kv_heads == 4 && desc.gdn_layers == 48 &&
                     desc.gdn_k_heads == kernels::kRefGdnKHeads && desc.gdn_v_heads == kernels::kRefGdnVHeads;
-  // PERF-56: Ornith's 16 / 2 attention heads and 30 delta-net layers of 16 / 32 heads
+  // Ornith's 16 / 2 attention heads and 30 delta-net layers of 16 / 32 heads
   const bool ornith = desc.fa_q_heads == 16 && desc.fa_kv_heads == 2 && desc.gdn_layers == 30 &&
                       desc.gdn_k_heads == 16 && desc.gdn_v_heads == 32;
-  // plan 40a Task 3: the 16- and 32-row lists across sequences (PERF-120: Ornith's too)
+  // the 16- and 32-row lists across sequences (Ornith's too)
   if (mtp && seqs > 1 && (qwen || ornith)) return kWideRowsM;
   return mtp && seqs == 1 && kv == KvCache::Bf16 && (qwen || ornith) ? kDeepM : kWideM;
 }
@@ -220,7 +220,7 @@ MoeScratchLayout moe_scratch_layout(const model::ModelDesc& desc) {
   MoeScratchLayout l;
   if (!desc.is_moe()) return l;
   const model::MoeDesc& m = desc.moe;
-  // PERF-56: rows for the wide lookup verify lists' 64 (Ornith one card); every list indexes its own rows from 0
+  // rows for the wide lookup verify lists' 64 (Ornith one card); every list indexes its own rows from 0
   const size_t kM = DecodeScratchDims::kDeepM;
   l.layer_slots = desc.layers + 1;
   l.logits_layer = kM * m.router_n() * kFp32;
@@ -230,7 +230,7 @@ MoeScratchLayout moe_scratch_layout(const model::ModelDesc& desc) {
   l.h_off = l.route_off + l.layer_slots * l.route_layer;
   l.h = kM * m.slots() * m.expert_intermediate * kBf16;
   l.dn_off = l.h_off + l.h;
-  l.dn = size_t{DecodeScratchDims::kWideRowsM} * m.slots() * desc.hidden * kBf16;   // PERF-120
+  l.dn = size_t{DecodeScratchDims::kWideRowsM} * m.slots() * desc.hidden * kBf16;
   l.plan_off = l.dn_off + l.dn;
   l.plan = size_t{kernels::moe_union_plan_words(DecodeScratchDims::kWideRowsM, m.top_k)} * sizeof(uint32_t);
   l.total = l.plan_off + l.plan;
@@ -245,7 +245,7 @@ PrefillScratchSizes PrefillScratchDims::sizes(uint32_t max_len, const model::Mod
   s.ids = size_t{kC} * sizeof(uint32_t);
   s.resid = size_t{kC} * desc.hidden * kBf16;
   s.x = size_t{kC} * x_width(desc) * kBf16;
-  // S = 1 (ruling R1), so the rectangle is [C][max int4 N] and not
+  // S = 1, so the rectangle is [C][max int4 N] and not
   // [S][C][N] - the sole reason a 2048-row chunk fits at all.
   s.partials = size_t{kC} * max_int4_n(desc) * kFp32;
   // Qwen3.8 on one card: the a||b's dense GEMM rows, fp32 [pad256(kC)][pf_route_slab_pitch(N)] (a MoE model writes
@@ -256,7 +256,7 @@ PrefillScratchSizes PrefillScratchDims::sizes(uint32_t max_len, const model::Mod
   s.norm_sumsq = size_t{kNormGroups} * kC * kFp32;
   s.gdn_o = size_t{kC} * desc.gdn_value_dim() * kFp32;
   s.mixer_out = size_t{kC} * mixer_width(desc) * kBf16;
-  // lm_head runs on the chunk's LAST position only (spec §3.5), so one row.
+  // lm_head runs on the chunk's LAST position only, so one row.
   s.logits = size_t{Q::kVocab} * kFp32;
   s.argmax_part = size_t{kArgmaxGroups} * 2 * kFp32;
   s.gdn_xb = size_t{kC} * desc.gdn_conv_dim() * kBf16;
@@ -277,12 +277,12 @@ PrefillScratchSizes PrefillScratchDims::sizes(uint32_t max_len, const model::Mod
   s.slab = size_t{slab_k(desc)} * kernels::kPfSlabWidth * kBf16;
   s.pf_s = size_t{desc.fa_gqa()} * kC * max_len * kFp32;
   s.pf_p = size_t{desc.fa_gqa()} * kC * max_len * kBf16;
-  // The int8 flash path's widening is built at Qwen3.8's heads, (spec 17c) a tensor-parallel card's 12 / 2 and
-  // (PERF-64) Ornith's 16 / 2.
+  // The int8 flash path's widening is built at Qwen3.8's heads, a tensor-parallel card's 12 / 2 and
+  // Ornith's 16 / 2.
   if ((desc.fa_q_heads == 24 && desc.fa_kv_heads == 4) || (desc.fa_q_heads == 12 && desc.fa_kv_heads == 2) ||
       (desc.fa_q_heads == 16 && desc.fa_kv_heads == 2))
     s.kv8_raw = size_t{max_len} * desc.fa_kv_n() * kBf16 * 2;
-  s.moe = moe_prefill_layout(desc, chunk_cap).total;   // spec 15d: 0 on a dense model
+  s.moe = moe_prefill_layout(desc, chunk_cap).total;   // 0 on a dense model
   return s;
 }
 
@@ -298,7 +298,7 @@ MtpSizes MtpDims::sizes(uint32_t max_len, const model::ModelDesc& desc,
                                 ", each with kSlots GDN states)");
   MtpSizes s{};
   s.hctl = sizeof(Control);
-  // Spec 13c: every further sequence's kSlots states after the first's slots - 1.
+  // every further sequence's kSlots states after the first's slots - 1.
   s.gdn_spec = (size_t{slots - 1} + size_t{slots} * (seqs - 1)) * gdn_state_bytes(desc);
   s.kv_k = kv_layout(max_len, desc, 1, kv).bytes();   // the head's own (17th) KV layer
   s.kv_v = s.kv_k;
@@ -317,15 +317,15 @@ MtpSizes MtpDims::tp_sizes(uint32_t max_len, const model::ModelDesc& card, const
 
 uint32_t MtpDims::hh_rows(uint32_t seqs) {
   const uint32_t one = DecodeScratchDims::kM + 1;
-  // Open-work 28 / spec 32: one sequence's rows reach the deep verify lists' 64 (the slots' layout keeps kM).
+  // One sequence's rows reach the deep verify lists' 64 (the slots' layout keeps kM).
   return seqs <= 1 ? DecodeScratchDims::kDeepM + 1
                    : seqs * one + 2 * DecodeScratchDims::kWideRowsM + DecodeScratchDims::kM;
 }
 
-// --- spec 13c: SlotDims --------------------------------------------------------------------
+// --- SlotDims --------------------------------------------------------------------
 
 namespace {
-// runtime::BatchRowTable (batch_rows.h): kWideRowsM rows of 32 B since plan 40a Task 3
+// runtime::BatchRowTable (batch_rows.h): kWideRowsM rows of 32 B
 constexpr size_t kCtl = sizeof(Control), kTable = size_t{DecodeScratchDims::kWideRowsM} * 32;
 }  // namespace
 
@@ -358,11 +358,11 @@ EngineSizes EngineDims::sizes(const model::ModelDesc& desc, KvCache kv, uint32_t
                               bool drafter, bool debug_tap) {
   EngineSizes s;
   if (debug_tap) s.tap = size_t{desc.layers} * desc.hidden * kBf16;
-  // Plan 40a Task 2: several sequences beside a drafter keep their committed rows pending (below), not in states.
+  // several sequences beside a drafter keep their committed rows pending (below), not in states.
   if (drafter && seqs == 1) s.df_slots = TapVerifyDims::gdn_spec_bytes(desc);
   if ((mtp || drafter) && ((desc.hidden == 5120 && desc.gdn_layers == 48) || (desc.hidden == 2048 && desc.gdn_layers == 30)))
-    s.head_gate = 64;   // PERF-123: Qwen3.8 and Ornith
-  // One sequence with a proposer; plan 31 Task 13 / plan 40a Task 2: several with the MTP head or a drafter, each its
+    s.head_gate = 64;   // Qwen3.8 and Ornith
+  // One sequence with a proposer; several with the MTP head or a drafter, each its
   // own pending rows (a lone request's verify lists the one-slot engine's), no deep lists.
   if (!(mtp || drafter)) return s;
   // The shapes kernels::gdn_defer_built names (engine.cc holds the parities equal to the kernels').
@@ -370,9 +370,9 @@ EngineSizes EngineDims::sizes(const model::ModelDesc& desc, KvCache kv, uint32_t
                     desc.gdn_v_heads == kernels::kRefGdnVHeads;
   const bool ornith = desc.gdn_layers == 30 && desc.gdn_k_heads == 16 && desc.gdn_v_heads == 32;
   if (qwen) s.gdn_pend = size_t{seqs} * 2 * MtpDims::kGdnPendParity;
-  else if (ornith) s.gdn_pend = size_t{seqs} * 2 * MtpDims::kGdnPendParityOrnith;   // PERF-51
+  else if (ornith) s.gdn_pend = size_t{seqs} * 2 * MtpDims::kGdnPendParityOrnith;
   if (seqs != 1) return s;
-  if ((qwen || ornith) && mtp && kv == KvCache::Bf16) {   // PERF-56: Ornith's deep lists too
+  if ((qwen || ornith) && mtp && kv == KvCache::Bf16) {   // Ornith's deep lists too
     s.gdn_x = gdn_state_bytes(desc);
     s.conv_x = size_t{desc.gdn_layers} * (qwen ? MtpDims::kGdnConvXLayer : MtpDims::kGdnConvXLayerOrnith);
   }
@@ -420,7 +420,7 @@ void check_prefill_chunk_cap(const model::ModelDesc& desc, uint32_t chunk_cap) {
     throw std::invalid_argument("prefill chunk cap " + std::to_string(chunk_cap) + " is neither " +
                                 std::to_string(PrefillScratchDims::kCDefault) + " nor " +
                                 std::to_string(PrefillScratchDims::kCMax));
-  (void)desc;   // every model takes either cap (a MoE model's sort has no chunk bound since plan 2026-11-12)
+  (void)desc;   // every model takes either cap (a MoE model's sort has no chunk bound)
 }
 
 uint32_t prefill_chunk_cap_for(uint32_t chunk, const model::ModelDesc& desc) {
@@ -477,14 +477,14 @@ size_t int8_scale_bytes(const model::ModelDesc& desc, uint32_t first, uint32_t l
       if (fl.kind == model::WeightKind::Int4 && !moe_ffn_row(desc, fl.id) && !l0_int8_bf16_linear(desc, fl.id))
         b += 2 * size_t{fl.shape.N} * kFp32;   // ws, 1/ws
   }
-  return b;   // a MoE model: none (open-work 16; the W4A8 experts carry their own group scales)
+  return b;   // a MoE model: none (the W4A8 experts carry their own group scales)
 }
 
 uint32_t prefill_int8_max_k(const model::ModelDesc& desc) {
   return int8_padded_k(desc.is_moe() ? desc.hidden : desc.intermediate);
 }
 
-// --- spec 15d: the MoE prefill scratch ------------------------------------------------
+// --- the MoE prefill scratch ------------------------------------------------
 
 uint32_t moe_prefill_tiles(const model::ModelDesc& desc, uint32_t C) {
   if (!desc.is_moe()) return 0;

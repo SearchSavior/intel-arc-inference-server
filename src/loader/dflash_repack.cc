@@ -241,7 +241,7 @@ void DFlashCheckpoint::open_and_check(bool require_packed_g64) {
     check_quant_scan(*qc, scan);
   }
 
-  // The mask embedding (Review Focus 4).
+  // The mask embedding.
   if (exists(dir_ + "mask_embedding.safetensors")) {
     mask_path_ = dir_ + "mask_embedding.safetensors";
     MappedFile f(mask_path_);
@@ -338,7 +338,7 @@ DFlashHostLinear dflash_candidate_head2(const int8_t* tiled, const float* row_sc
   h.kind = model::WeightKind::Int4;   // a packed-integer head: the int4 vector carries the 2-bit tiles
   const uint32_t G = K / 64;
   h.int4.assign(size_t(N / 16) * G * 72, 0u);
-  // Row blocks of 16 (one tile column each) split over the host's threads (PERF-123: it runs at every MTP load too);
+  // Row blocks of 16 (one tile column each) split over the host's threads (it runs at every MTP load too);
   // every row is quantised as before, so the bytes do not depend on the split.
   const uint32_t blocks = N / 16, threads = std::max(1u, std::min(32u, std::thread::hardware_concurrency()));
   std::vector<std::thread> pool;
@@ -346,7 +346,7 @@ DFlashHostLinear dflash_candidate_head2(const int8_t* tiled, const float* row_sc
     pool.emplace_back([&, t] {
   for (uint32_t n = blocks * t / threads * 16; n < blocks * (t + 1) / threads * 16; ++n)
     for (uint32_t g = 0; g < G; ++g) {
-      auto value = [&](uint32_t k) {   // the loader's order (k-major at a head width, PERF-111)
+      auto value = [&](uint32_t k) {   // the loader's order (k-major at a head width)
         return float(tiled[int8_tiled_index(K, N, g * 64 + k, n)]) * row_scales[n];
       };
       float amax = 0;

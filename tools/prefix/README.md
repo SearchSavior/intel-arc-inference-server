@@ -1,4 +1,4 @@
-# tools/prefix - request logs and the prefix reuse they allow (spec 7 P0)
+# tools/prefix - request logs and the prefix reuse they allow
 
 Record a session:
 

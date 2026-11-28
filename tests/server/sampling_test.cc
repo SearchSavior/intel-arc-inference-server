@@ -1,5 +1,5 @@
-// Host-only: the sampler function over a synthetic logits row (plan 7d Task
-// 5, spec §3.5). Never touches a device -- no Engine, no adapter object is
+// Host-only: the sampler function over a synthetic logits row.
+// Never touches a device -- no Engine, no adapter object is
 // instantiated, only `sample()` from serve_adapters.h.
 #include <algorithm>
 #include <cstdint>

@@ -1,7 +1,7 @@
 #pragma once
-// CPU references for spec 20c's Kolibri-1 kernels (src/kernels/kolibri/*.cl) - the same op chains in
+// CPU references for Kolibri-1 kernels (src/kernels/kolibri/*.cl) - the same op chains in
 // the same orders, every line with a twin in a kernel; edit the two together. The chains are
-// tools/oracle/kolibri_ref.py's (spec 20a), op for op; tests/kernels/kolibri_ref_test.cc holds them to
+// tools/oracle/kolibri_ref.py's, op for op; tests/kernels/kolibri_ref_test.cc holds them to
 // that reference's own outputs (tests/kernels/kolibri_fixture.h) and to the semantics' properties.
 //
 //   norm_finish()   kol_norm_finish: rstd from prep_res_fold's chunk sums (ascending), x̂ rounded to
@@ -17,7 +17,7 @@
 //   combine()       kol_moe_down's epilogue: Σ_j fp32(rne(down_j)) × w_j in ascending id (mul rounded,
 //                   then add), + fp32(rne(shared down)), one rounding; NOT folded into the residual
 //   gate_up() / down()   the whole MoE block over layout-1 blocks, the shared slot's own block included
-//   attention_eager()    kol_attn_eager.cl: eager_attn_ref's chain without a gate, over the row's
+//   attention_eager()    the reference implementation's eager chain (eager_attn_ref without a gate), over the row's
 //                   keys [lo, hi] indexed from lo (the cached decode pass's row)
 //   attention()     decode attention in fp64 over [lo, hi] (a tolerance reference for flash)
 //   ring_row()      the sliding ring's key -> row map
@@ -252,7 +252,7 @@ inline size_t gate_up_block_words() { return size_t(2 * kInter / 16) * (kHidden 
 inline size_t down_block_words() { return size_t(kHidden / 16) * (kInter / 64) * 136; }
 
 // h [7][512] bf16: slot j < 6 the routed expert ids[j] (layout-1 blocks), slot 6 the shared expert (its own
-// int4 layout-1 block, ruling 2026-10-31); h = rne(f32(rne(silu(f32(rne(Σ gate))))) · f32(rne(Σ up))).
+// int4 layout-1 block); h = rne(f32(rne(silu(f32(rne(Σ gate))))) · f32(rne(Σ up))).
 inline std::vector<uint16_t> gate_up(const uint32_t* ids, const uint16_t* x, const uint32_t* gu,
                                      const uint32_t* sh_gu, uint32_t up_ks) {
   std::vector<uint16_t> h(size_t(kSlots) * kInter);
@@ -292,7 +292,7 @@ inline std::vector<uint16_t> down(const uint32_t* ids, const float* w, const std
   return out;
 }
 
-// --- eager decode attention (kol_attn_eager.cl) ---------------------------------------------------
+// --- eager decode attention (the reference implementation's chain) ------------------------------------
 // One q head over the keys [lo, hi] of kv head j in a [rows][kv_heads][128] cache read through
 // ring_row: s_i = rne(f32(rne(q·k)) · scale) for i = p - lo; torch's fp32 softmax over the row in
 // eager_attn_ref::eager_softmax's order (8 lanes over i); P·V in `blk`-key blocks from i = 0.

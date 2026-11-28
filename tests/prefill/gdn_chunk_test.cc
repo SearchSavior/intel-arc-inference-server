@@ -1,15 +1,15 @@
 // `runtime::prefill::gdn_chunk` - the WY-representation chunked gated delta
-// rule, end to end (plan 6b Task 8). One synthetic GDN layer, no checkpoint.
+// rule, end to end. One synthetic GDN layer, no checkpoint.
 //
 // **This is the correctness problem L1 exists to put on the table**: 48 layers
-// of a differently-rounded recurrence. Spec §6.3's rule is that TOKENS gate and
+// of a differently-rounded recurrence. rule is that TOKENS gate and
 // TENSORS diagnose, so cases 1-3 below RECORD a band and fail only on a
 // non-finite value or a max relative difference above 1e-2 - a loose tripwire
 // whose job is to catch a transcription error, not to grade rounding. Cases 4-6
 // are hard, bit-exact structural bars.
 //
 // The band was PRE-REGISTERED, with its mechanism and its arithmetic, in
-// `docs/prefill-l1-preregistration-2026-09-05.md` §2 - committed before this
+// `docs/prefill-l1-preregistration-2026-09-05.md` - committed before this
 // file existed. The fixture below is the one that document names.
 //
 //   1. 4096 positions vs the CPU fp32 RECURRENT reference (`gdn_ref::step`
@@ -27,7 +27,7 @@
 //   6. determinism: the same call twice from a zeroed state - `gdn_state`,
 //      `conv_ring`, `gdn_o` and `y` all bit-identical. No fp atomic exists in
 //      any of the ten kernels; this is the standing proof.
-//   7. open-work 3n: the walk against the pre-3n A2 / scan pair, BIT-IDENTICAL.
+//   7. the packed-A2 walk against the earlier A2 / scan pair, BIT-IDENTICAL.
 //      After every `gdn_chunk` call of several walks (2 x 2048, one call of 100,
 //      37 and 1, 200 as 77 + 77 + 46), `pf_gdn_A2`'s fp32 tile is made from the
 //      same scratch and packed on the host (runtime/prefill/gdn_a2_pack.h): every
@@ -35,10 +35,10 @@
 //      runs on that fp32 tile from the call's starting state: every `gdn_state`
 //      and `gdn_o` word equals the walk's.
 //
-// **kC is the chunk cap: 2048 by default (ruling A13), so plan 6b Task 8's "C = 4096 in
+// **kC is the chunk cap: 2048 by default, so "C = 4096 in
 // one call" is not legal there** - `gdn_chunk` throws above the scratch's chunk cap. The
 // 4096-position bars are then run as 2 x 2048, which also folds the chunk-boundary carry
-// into the headline comparison; case 4's ladder moves to 2048 / 1024 / 64. Plan 5d: with
+// into the headline comparison; case 4's ladder moves to 2048 / 1024 / 64. with
 // --chunk-cap 4096 (tests/chunk_cap_arg.h) the scratch holds 4096 rows and the bars run as ONE call.
 #include <algorithm>
 #include "chunk_cap_arg.h"
@@ -75,7 +75,7 @@ using runtime::prefill::PtrArg;
 namespace G = gdn_ref;
 
 constexpr uint32_t kPositions = 4096;                 // the plan's bar
-uint32_t kC = 2048;   // the chunk cap: 2048 (ruling A13), or 4096 under --chunk-cap 4096 (plan 5d; set first in main)
+uint32_t kC = 2048;   // the chunk cap: 2048, or 4096 under --chunk-cap 4096 (set first in main)
 // The a||b row pitch gdn_chunk's pf_gdn_gate reads: the dense GEMM's pf_route_slab_pitch(128) = 256 on Qwen3.8
 // (runtime::prefill::ab_on_gemm), where decode's gdn_step and the CPU reference read kAbStride = 128. Set in main.
 uint32_t kAbWalk = G::kAbStride;
@@ -89,7 +89,7 @@ constexpr size_t kSmallFloats = loader::kQwen38Small.gdn_block_bytes / 4;       
 // RMS-floored relative difference: `|got - ref| / max(|ref|, rms)`. The floor is
 // what makes "max relative difference" meaningful on a 786,432-element state
 // whose smallest entries are ~0; it is the device attn_test.cc uses, and it is
-// the metric docs/prefill-l1-preregistration-2026-09-05.md §2.1 fixed.
+// the metric docs/prefill-l1-preregistration-2026-09-05.md fixed.
 struct Band {
   double max_rel = 0.0, mean_rel = 0.0, rms = 0.0;
   double worst_ref = 0.0, worst_got = 0.0;
@@ -149,10 +149,10 @@ void report(const char* what, const Band& b) {
               "got %.6e, |ref|/rms %.3f; %zu of %zu over 1e-2)\n",
               what, b.max_rel, b.mean_rel, b.rms, b.worst, b.worst_ref, b.worst_got,
               b.rms > 0 ? std::fabs(b.worst_ref) / b.rms : 0.0, b.over_1e2, b.n);
-  // **The tripwire, and what it is for.** Spec §6.3: tokens gate, tensors
+  // **The tripwire, and what it is for.** tokens gate, tensors
   // diagnose. This fires only on a transcription error, never as a grade. Plan
-  // 6b set it at 1e-2, which the measured band exceeds (see the commit body and
-  // docs/prefill-l1-preregistration-2026-09-05.md §2.3 - a pre-registration MISS
+  // The first version set it at 1e-2, which the measured band exceeds (see the commit body and
+  // docs/prefill-l1-preregistration-2026-09-05.md - a pre-registration MISS
   // on the max, recorded rather than absorbed). 2.5e-1 is chosen from two
   // MEASUREMENTS, not from the band: with the (I + A) sign of the triangular
   // solve wrong, case 1's state read **7.953e+02** and its mean **1.372e+00**;
@@ -174,7 +174,7 @@ struct Fixture {
 };
 
 // The fixture pre-registered in docs/prefill-l1-preregistration-2026-09-05.md
-// §2.3: a gate in the LONG-MEMORY regime the real checkpoint is in
+// a gate in the LONG-MEMORY regime the real checkpoint is in
 // (negA in [-4,-1], dt_bias = -4 => decay ~ 0.92..0.99), not a degenerate one
 // where the state resets every position and every path agrees trivially.
 Fixture make_fixture() {
@@ -204,7 +204,7 @@ Fixture make_fixture() {
 }
 
 // The launches one gdn_chunk call appends: nine on the four intra-chunk launches (Qwen3.8's conv + l2norm run as
-// one), six on the one-card walk's one-launch pf_gdn_intra (PERF-19).
+// one), six on the one-card walk's one-launch pf_gdn_intra.
 size_t walk_launches(const runtime::PrefillScratch& s, bool one_card) {
   return runtime::prefill::gdn_chunk_launches(s.desc(), runtime::PrefillBackend::L0, one_card);
 }
@@ -282,7 +282,7 @@ ScanOutput run_direct_scan(Dev& d, runtime::PrefillScratch& s, l0::Mem& state,
   return out;
 }
 
-// Case 7's walk: `positions` in calls of `width`, each call checked against the pre-3n pair.
+// Case 7's walk: `positions` in calls of `width`, each call checked against the earlier pair.
 // Returns the number of words compared.
 size_t check_vs_staged(Dev& d, runtime::PrefillScratch& s, l0::Mem& d_qkvz, l0::Mem& d_ab,
                        l0::Mem& d_small, l0::Mem& d_state, l0::Mem& d_ring, l0::Mem& d_y,
@@ -339,7 +339,7 @@ void check_selected_dispatch(Dev& d, runtime::PrefillScratch& s, l0::Mem& d_qkvz
                              const char* opposite) {
   // A nonzero state makes S's low chain live.  The normal fixture makes D's
   // residual live; a hard-wired vector dispatch cannot match the split entry.
-  // (Since open-work 3n `s.gdn_A2` holds the packed hi / lo words, which the
+  // (Since the packed-A2 change `s.gdn_A2` holds the packed hi / lo words, which the
   // vector entry reads as fp32 tiles: it differs all the more.)
   constexpr uint32_t C = 64;
   std::vector<float> initial(kStateElems, 1.0f + 0x1p-8f);
@@ -413,7 +413,7 @@ void check_solve_dispatch(Dev& d, runtime::PrefillScratch& s, l0::Mem& d_qkvz,
 }  // namespace
 
 int main(int argc, char** argv) {
-  kC = b70test::take_chunk_cap_arg(argc, argv);   // plan 5d: --chunk-cap 4096 (the test seam)
+  kC = b70test::take_chunk_cap_arg(argc, argv);   // --chunk-cap 4096 (the test seam)
   Dev d;
   std::printf("device: %s\n", d.ctx.name().c_str());
   const Fixture f = make_fixture();
@@ -451,14 +451,14 @@ int main(int argc, char** argv) {
   const Walk got = run_chunked(d, s, d_qkvz, d_ab, d_small, d_state, d_ring, d_y,
                                kPositions, kC);
   // The band below is graded against a selector-dependent kernel, so the run
-  // says which one it launched (parity-program design §11). The dispatch rows
+  // says which one it launched. The dispatch rows
   // prove the mapping; this proves which mapping THIS band was measured under.
   CHECK(runtime::prefill::gdn_scan_launched_entry() != nullptr);
   std::printf("scan entry: LAUNCHED %s\n", runtime::prefill::gdn_scan_launched_entry());
-  // 2 x 2048 at the default cap, ONE call at cap 4096 (plan 5d).
+  // 2 x 2048 at the default cap, ONE call at cap 4096.
   const uint32_t n_calls = (kPositions + kC - 1) / kC;
   CHECK_EQ(got.launches, n_calls * walk_launches(s, true));
-  std::printf("launches: %zu for %u chunk(s) of %u (%zu per gdn_chunk, ruling R3's head included)\n",
+  std::printf("launches: %zu for %u chunk(s) of %u (%zu per gdn_chunk, the head included)\n",
               got.launches, n_calls, kC, walk_launches(s, true));
 
   // --- 1. vs the CPU fp32 recurrent reference -------------------------------
@@ -585,7 +585,7 @@ int main(int argc, char** argv) {
               "gdn_o and y all bit-identical");
   }
 
-  // --- 7. the pre-3n A2 / scan pair, bitwise ---------------------------------
+  // --- 7. the earlier A2 / scan pair, bitwise ---------------------------------
   {
     struct Shape { uint32_t positions, width; };
     const Shape shapes[] = {{kPositions, kC}, {100, 100}, {37, 37}, {1, 1}, {200, 77}};

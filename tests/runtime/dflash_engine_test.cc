@@ -1,4 +1,4 @@
-// Spec 19c on the card: DFlash in the decode loop - runtime::Engine with the real drafter (runtime::dflash::
+// on the card: DFlash in the decode loop - runtime::Engine with the real drafter (runtime::dflash::
 // DFlashDrafter) beside the gate checkpoint (int8 head, bf16 KV).
 //
 // S0 = a prompt prefilled to pos n (the drafter's ring as prefill left it) with its pending id; the reference is T
@@ -7,38 +7,38 @@
 // n .. n + 7.
 //
 //   L    the lists: verify at M = 1..8 = decode_launches (774 on Qwen3.8; the taps are copies), the draft list 87,
-//        the projection 8; the snapshot is the plain engine's state plus the drafter's whole ring (spec 19d,
-//        decision 5: 41,943,040 B).
-//   SR   (spec 19d) save_state / load_state carry the ring: after a reset() (a zero ring) the restore brings the
+//        the projection 8; the snapshot is the plain engine's state plus the drafter's whole ring (
+//        41,943,040 B).
+//   SR save_state / load_state carry the ring: after a reset() (a zero ring) the restore brings the
 //        ring back bitwise, every slot of every layer's K and V.
-//   (Spec 28b,  the verify rows run gemm_sm - logits rows by the f32 judge where one
+//   (the verify rows run gemm_sm - logits rows by the f32 judge where one
 //   exists, taps and committed ring rows bitwise the M = 8 verify's (N3), their distance to the plain steps recorded;
-//   the ids against the plain run by spec 28 N6 - tests/server/spec_judge.h.)
-//   T1   (Task 1, Review Focus 1-2) for k = 1..7: restore S0, the true greedy drafts g[1..k], verify(k): every row's
+//   the ids against the plain run by the f32 judge - tests/server/spec_judge.h.)
+//   T1 for k = 1..7: restore S0, the true greedy drafts g[1..k], verify(k): every row's
 //        TAPS against the reference step's tap row (cosine >= 0.99999; bitwise expected - the M-row kernels sum each
 //        row as M = 1 does - and recorded); commit(k): the ring rows of positions n .. n + k against the reference
 //        ring's (worst row cosine >= 0.9999, bitwise recorded) - the commit projected exactly the verify's rows
 //        0..k. In P (below) the rejected rows' positions keep S0's ring rows bitwise: rows past j are never
 //        projected, and the newest id has no tap.
-//   D3   (spec 19 §6, the M2 extension to M = 5..8) the same verifies: row r's logits and the GDN state slot
+//   Wide verify (the extension to M = 5..8): the same verifies: row r's logits and the GDN state slot
 //        (live + r) % 8 against the reference step r (cosine >= 0.99999; bitwise is recorded), row r's argmax
 //        == g[r + 1].
 //   P    (partial acceptance; the GDN state at the last accepted token) for k = 7 and k = 4, every j in 0..k:
 //        restore S0, drafts g[1..j], a wrong id at j + 1, junk after; verify(k); commit(j, argmax row j): the live
 //        GDN slot equals the reference state after step j (cosine >= 0.99999, bitwise recorded) - the slot index
 //        is the whole commit, no copy and no replay of the accepted rows (vLLM's per-token replay state, for
-//        contrast, re-applies the accepted rows' rank-1 updates); the ring as T1 / Review Focus 1 say; then 64 plain
+//        contrast, re-applies the accepted rows' rank-1 updates); the ring as the design says; then 64 plain
 //        greedy ids == the run that never saw the rejected drafts - the same verify(k) with every draft true,
-//        commit(j), 64 plain ids - bitwise (spec 28 N3 + N4: rows 0..j do not depend on rows past j; the conv
-//        ring's stale positions past n + j are overwritten before any row reads them). Since spec 28b the verify
+//        commit(j), 64 plain ids - bitwise (rows 0..j do not depend on rows past j; the conv
+//        ring's stale positions past n + j are overwritten before any row reads them). Now the verify
 //        rows run gemm_sm, so against the plain run's g[j + 1 .. j + 64] they must be identical up to a first
 //        difference the golden tie rule classes as a near-tie (tests/server/greedy_tie.h). Run at n % 16 == 14 so
 //        pos % 16 wraps inside the verify rows.
-//   D2   (greedy is lossless, on the card) from S0, the loop the server runs - d.draft(K) -> verify(K) -> the
+//   Greedy (lossless, on the card) from S0, the loop the server runs - d.draft(K) -> verify(K) -> the
 //        longest agreeing prefix -> commit - at K = 7, 3 and 1: the 160 ids equal g; acceptance printed.
 //   RF3  near max_len: max_verify_k() falls 7 .. 0, the loop runs to max_len - 1 and emits the plain run's ids;
 //        then verify(1) refuses.
-//   PF   (Task 3, the prefill tail) a 3000-id prompt: one prefill() call fills the ring with the taps of its last
+//   PF   (the prefill tail) a 3000-id prompt: one prefill() call fills the ring with the taps of its last
 //        2048 positions (the window) - the same ring, BITWISE, from the prompt prefilled in two calls split at 1024
 //        (a multiple of 64: prefill_split_test's bitwise case) and in chunks of 1000 (chunk boundaries move no
 //        per-row value... except the GDN scan's 64-chunks: gated at row cosine, median >= 0.9998); and against the
@@ -145,7 +145,7 @@ double worst_row_cos(const std::vector<uint16_t>& a, const std::vector<uint16_t>
   return w;
 }
 
-// A session snapshot: state (since spec 19d with the drafter's whole ring) + KV [0, pos) + the pending id.
+// A session snapshot: state (with the drafter's whole ring) + KV [0, pos) + the pending id.
 struct Snap {
   l0::Mem st, kv;
   uint32_t pos, pending;
@@ -185,7 +185,7 @@ struct Ref {
   std::vector<std::vector<float>> state;       // GDN state after step r, r <= kK
   std::vector<std::vector<uint16_t>> taps;     // step r's tap row, r <= kK
   std::vector<uint16_t> ring;                  // positions n .. n + kK after the reference steps
-  std::vector<greedy_tie::RefStep> steps;      // step i's decision (it decided g[i + 1]) - spec 28 N6's tie rule
+  std::vector<greedy_tie::RefStep> steps;      // step i's decision (it decided g[i + 1]) - tie rule
 };
 Ref reference(Ctx& c, const Snap& s0, uint32_t T) {
   s0.restore(c);
@@ -208,12 +208,12 @@ Ref reference(Ctx& c, const Snap& s0, uint32_t T) {
 }
 
 // The M = 8 verify (k = kK, true drafts) of S0: each row's taps and, after commit(kK), the ring rows n .. n + kK - the
-// reference of spec 28 N3 in the engine (a row's taps and its projection do not depend on M >= 2).
+// reference in the engine (a row's taps and its projection do not depend on M >= 2).
 struct M8 {
   std::vector<std::vector<uint16_t>> taps;
   std::vector<uint16_t> ring;
 };
-// Spec 19 v2: the real queues and buffers, including flushes that must precede a tap overwrite.
+// the real queues and buffers, including flushes that must precede a tap overwrite.
 void batched_case(Ctx& c, const Snap& s0) {
   struct Frame {
     runtime::dflash::DFlashDraftOut draft;
@@ -305,10 +305,9 @@ M8 m8_reference(Ctx& c, const Snap& s0, const Ref& ref) {
 }
 
 // Do the M = k + 1 verify and the M = 8 one bind the same attention kernel at S0's depth (runtime/verify_attn.h:
-// spec 28c's table puts M = 2..5 on v2 below 4096 keys and M = 6..8 on attn_verify_dpas from the first key)? Where
-// they do, a row's taps and its projection are bitwise the M = 8 verify's (N3, unchanged). Where they do not (the
-// coordinator's ruling 2026-11-04: not a weakened bitwise check), the rows are judged like every other two-kernel
-// pair in spec 28 (spec_judge.h's N4 row rule, golden::kCosSlack): the logits and ids by the f32 judge as before,
+// table puts M = 2..5 on v2 below 4096 keys and M = 6..8 on attn_verify_dpas from the first key)? Where
+// they do, a row's taps and its projection are bitwise the M = 8 verify's (N3, unchanged). Where they do not (a judged comparison, not a weakened bitwise check), the rows are judged like every other two-kernel
+// pair in (spec_judge.h's N4 row rule, golden::kCosSlack): the logits and ids by the f32 judge as before,
 // and the taps / ring rows - no f32 reference exists for them - by their cosine distance to the plain M = 1 rows,
 // at most kCosSlack x the M = 8 verify's distance to the same rows.
 bool same_attn_as_m8(Ctx& c, const Snap& s0, uint32_t k) {
@@ -325,7 +324,7 @@ bool near_m8(double cos, double cos8, bool f32_closer = false) {
   return f32_closer || golden::cos_dist_ratio(cos, cos8) <= golden::kCosSlack;
 }
 
-// T1 + D3: verify(k) with the true drafts, then commit(k). Since spec 28b: the
+// T1 + wide verify: verify(k) with the true drafts, then commit(k). Since the
 // logits rows by the f32 judge where one exists (spec_judge.h; else cosine >= 0.99999), the taps and the committed
 // ring rows BITWISE those of the M = 8 verify (N3); their cosines against the plain M = 1 steps are recorded.
 bool t1_d3(Ctx& c, const Snap& s0, const Ref& ref, const std::vector<uint32_t>& prompt, const std::string& tag) {
@@ -375,7 +374,7 @@ bool t1_d3(Ctx& c, const Snap& s0, const Ref& ref, const std::vector<uint32_t>& 
       else
         std::snprintf(m8s, sizeof m8s, "another attention kernel - distance to plain x%.2f of its %.9f (slack %.1f) %s",
                       golden::cos_dist_ratio(ct, ct8), ct8, golden::kCosSlack, t8 ? "ok" : "FAIL");
-      std::printf("  D3 k=%u row %u: logits cos %.9f%s  GDN slot cos %.9f%s  taps cos %.9f%s (the M = 8 row's: %s)  id "
+      std::printf("  wide k=%u row %u: logits cos %.9f%s  GDN slot cos %.9f%s  taps cos %.9f%s (the M = 8 row's: %s)  id "
                   "%s%s\n", k, r, cl, lbits ? " (bitwise)" : "", cs, sbits ? " (bitwise)" : "", ct,
                   tbits ? " (bitwise)" : "", m8s, id_ok ? "ok" : "DIFFERS", spec_judge::row_line(rv).c_str());
       ok &= rv.pass && cs >= 0.99999 && t8 && id_ok;
@@ -401,7 +400,7 @@ bool t1_d3(Ctx& c, const Snap& s0, const Ref& ref, const std::vector<uint32_t>& 
 }
 
 // P: partial acceptance at depth k. The committed ring rows BITWISE the M = 8 verify's (N3; their cosine against the
-// plain steps recorded); the 64 further ids against the clean run (bitwise) and the plain run (spec 28 N6).
+// plain steps recorded); the 64 further ids against the clean run (bitwise) and the plain run.
 bool partial(Ctx& c, const Snap& s0, const Ref& ref, uint32_t k, const std::vector<uint32_t>& prompt,
              const std::string& tag) {
   bool ok = true;
@@ -431,7 +430,7 @@ bool partial(Ctx& c, const Snap& s0, const Ref& ref, uint32_t k, const std::vect
     c.e.verify(k);
     bool rows_ok = true;
     for (uint32_t r = 0; r <= j; ++r) rows_ok &= c.e.verify_ids()[r] == ref.g[r + 1];
-    // rows 0..j follow true drafts only: the same rows D3 judged; the f32 judge decides the committed ring rows
+    // rows 0..j follow true drafts only: the same rows the wide verify judged; the f32 judge decides the committed ring rows
     bool f32_closer = true;
     {
       const std::vector<float> lg = logits_rows(c, j + 1);
@@ -538,7 +537,7 @@ int main(int argc, char** argv) {
     for (uint32_t M = 1; M <= kK + 1; ++M) l_ok &= e.verify_step(M).kernel_count == runtime::decode_launches(md);
     l_ok &= d.draft_step()->kernel_count == runtime::dflash::draft_launches(d.desc());
     l_ok &= d.project_step().kernel_count == runtime::dflash::project_launches(d.desc());
-    l_ok &= e.state_bytes() == kGdnBytes + size_t(md.gdn_layers) * 32 * 10240 * 2 + 41943040;   // + the ring (19d)
+    l_ok &= e.state_bytes() == kGdnBytes + size_t(md.gdn_layers) * 32 * 10240 * 2 + 41943040;   // + the ring
     l_ok &= d.ring_bytes() == 41943040 && d.key() != 0;
     std::printf("L: verify M = 1..8 %zu launches each, draft %zu, projection %zu, state %zu B: %s\n",
                 e.verify_step(1).kernel_count, d.draft_step()->kernel_count, d.project_step().kernel_count,
@@ -547,14 +546,14 @@ int main(int argc, char** argv) {
     ok &= l_ok;
   }
 
-  // --- T1, D3, P at two prompt lengths (n % 16 = 14 wraps the conv ring inside the rows) --------------------
+  // --- T1, wide verify, P at two prompt lengths (n % 16 = 14 wraps the conv ring inside the rows) --------------------
   for (uint32_t n : {1998u, 2062u}) {
     e.reset();
     e.prefill(head(ids, n));
     std::printf("n = %u (n %% 16 = %u)\n", n, n % 16);
     const Snap s0(c);
     batched_case(c, s0);
-    {   // SR (spec 19d): the snapshot carries the ring - a reset zeroes it, the restore brings it back bitwise
+    {   // SR: the snapshot carries the ring - a reset zeroes it, the restore brings it back bitwise
       const std::vector<uint16_t> before = ring_rows(c, 0, d.window());
       e.reset();
       s0.restore(c);
@@ -568,10 +567,10 @@ int main(int argc, char** argv) {
     const std::string tag = "dflash_engine_int8_n" + std::to_string(n);
     const bool a = t1_d3(c, s0, ref, prompt, tag);
     const bool p7 = partial(c, s0, ref, 7, prompt, tag), p4 = partial(c, s0, ref, 4, prompt, tag);
-    std::printf("T1 + D3 at n = %u: %s; P: %s\n", n, a ? "PASS" : "FAIL", p7 && p4 ? "PASS" : "FAIL");
+    std::printf("T1 + wide verify at n = %u: %s; P: %s\n", n, a ? "PASS" : "FAIL", p7 && p4 ? "PASS" : "FAIL");
     ok &= a && p7 && p4;
 
-    // --- D2 on the card: the server's greedy loop at K = 7, 3, 1 ---------------------------------------
+    // --- greedy on the card: the server's greedy loop at K = 7, 3, 1 ---------------------------------------
     for (uint32_t k : {kK, 3u, 1u}) {
       s0.restore(c);
       std::vector<uint32_t> got;
@@ -584,13 +583,13 @@ int main(int argc, char** argv) {
       got.resize(160);
       size_t diff = 0;
       for (size_t i = 0; i < got.size(); ++i) diff += got[i] != ref.g[i];
-      // spec 28 N6: steps2[i] decided ref.g[i] (ref.steps[i - 1]; g[0] is the prefill's)
+      // steps2[i] decided ref.g[i] (ref.steps[i - 1]; g[0] is the prefill's)
       std::vector<greedy_tie::RefStep> steps2{{UINT32_MAX, UINT32_MAX, 1e30}};
       steps2.insert(steps2.end(), ref.steps.begin(), ref.steps.begin() + 159);
       const spec_judge::StreamVerdict sv = spec_judge::streams(
           golden::ForcedJudge{}, tag + "_d2", prompt, std::vector<uint32_t>(ref.g.begin(), ref.g.begin() + 160), steps2,
           got, uint32_t(V), uint32_t(VU));
-      std::printf("  D2 K=%u: 160 ids, %zu differ from plain (%s); %llu iterations, acceptance %.3f (%.2f ids an "
+      std::printf("  greedy K=%u: 160 ids, %zu differ from plain (%s); %llu iterations, acceptance %.3f (%.2f ids an "
                   "iteration)\n",
                   k, diff, sv.line().c_str(), (unsigned long long)iters,
                   drafted ? double(accepted) / double(drafted) : 0.0, double(160) / double(iters));
@@ -666,7 +665,7 @@ int main(int argc, char** argv) {
       for (size_t x = 0; x < row && !any; ++x) any = one[i * row + x] != 0;
       nonzero &= any;
     }
-    // Informational (spec 19f): the window's worst rows by position. On long32k they are the positions the model
+    // Informational: the window's worst rows by position. On long32k they are the positions the model
     // itself amplifies a rounding-sized perturbation at (prefill_split_test's header: 987, 1050, 1212, 1565, 2091),
     // and they move in every pair of paths (one / chunked / decode) alike.
     for (const auto* o : {&chunked, &decode}) {
@@ -680,7 +679,7 @@ int main(int argc, char** argv) {
       for (int k = 0; k < 6; ++k) std::printf(" %u (%.4f)", cs[k].second, cs[k].first);
       std::printf("\n");
     }
-    // The chunked bar is 0.9998: measured on the card (plan 19f, card 0) the chunks of 1000
+    // The chunked bar is 0.9998: measured on the card (card 0) the chunks of 1000
     // gave median cosine 0.9998879 against the earlier 0.9999, the worst rows at long32k positions 2091, 1564 / 1565,
     // 987, 1051, 1212 - the amplifier positions above, and prefill_split_test's own split bar at l0 is median 0.9998.
     // The split (bitwise), decode (0.999) and every-row-projected bars are unchanged.

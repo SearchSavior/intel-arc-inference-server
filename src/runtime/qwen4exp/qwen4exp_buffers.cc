@@ -20,9 +20,9 @@ size_t kv_rows_bytes(const model::Qwen4ExpDesc& d, uint32_t max_len) { return si
 }  // namespace
 
 #define Q4_PS persistent_sizes(d, p, dev, len)
-#define Q4_SS scratch_sizes(scratch ? *scratch : d, len, at, mtp ? kVerifyRows : kM)
+#define Q4_SS scratch_sizes(scratch ? *scratch : d, len, mtp ? kVerifyRows : kM)
 Qwen4ExpBuffers::Qwen4ExpBuffers(l0::Context& ctx, const model::Qwen4ExpDesc& d, const model::Q4Placement& p,
-                                 uint32_t dev, uint32_t len, Q4Attn at, bool mtp, const model::Qwen4ExpDesc* scratch)
+                                 uint32_t dev, uint32_t len, bool mtp, const model::Qwen4ExpDesc* scratch)
     : control(ctx, l0::MemKind::Shared, Q4_PS.control),
       kv(ctx, l0::MemKind::Device, Q4_PS.kv),
       kv_scale(ctx, l0::MemKind::Device, Q4_PS.kv_scale),
@@ -62,12 +62,11 @@ Qwen4ExpBuffers::Qwen4ExpBuffers(l0::Context& ctx, const model::Qwen4ExpDesc& d,
       placement(p),
       device(dev),
       max_len(len),
-      attn(at),
       rows(mtp ? kVerifyRows : kM) {
   model::validate(p, d);
   if (len % d.idx_compress != 0)
     throw std::invalid_argument("Qwen4ExpBuffers: max_len " + std::to_string(len) + " is not whole indexer blocks");
-  if (mtp) {   // spec 21-QFN-v1e: the verify's pending GDN rows (PERF-51) and (the PLE layer's device) its PLE rows
+  if (mtp) {   // the verify's pending GDN rows and (the PLE layer's device) its PLE rows
     const VerifySizes vs = verify_sizes(d, p, dev);
     gdn_pend = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, vs.gdn_pend);
     if (holds_ple()) {
@@ -148,7 +147,7 @@ const l0::Mem* snap_mem(const Qwen4ExpBuffers& b, const Qwen4ExpMtpBuffers* mtp,
   return mtp ? gs::snapshot_buffer<l0::Mem, SnapTensor, MtpSizes>(*mtp, t) : nullptr;
 }
 
-// --- spec 21-QFN-v1e: the MTP head's buffers ------------------------------------------------------------------------------
+// --- the MTP head's buffers ------------------------------------------------------------------------------
 #define Q4_MS mtp_sizes(d, len)
 Qwen4ExpMtpBuffers::Qwen4ExpMtpBuffers(l0::Context& ctx, const model::Qwen4ExpDesc& d, uint32_t len)
     : hctl(ctx, l0::MemKind::Shared, Q4_MS.hctl),

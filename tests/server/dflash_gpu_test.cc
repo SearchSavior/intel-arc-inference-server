@@ -1,17 +1,17 @@
-// Spec 19c on the card, through EngineAdapter - exactly what b70-serve's loop calls, no HTTP: the engine with the
+// on the card, through EngineAdapter - exactly what b70-serve's loop calls, no HTTP: the engine with the
 // DFlash drafter (int8, beside the gate checkpoint's int8 head, bf16 KV).
 //
-//   D2   greedy, 256 ids, K = 7, 3 and the AdaptiveK policy over MtpCost::dflash (the server's --spec dflash
+//   Greedy: 256 ids, K = 7, 3 and the AdaptiveK policy over MtpCost::dflash (the server's --spec dflash
 //        default), against the plain step() loop of the same engine, on the three golden prompts and the 36 A4
-//        tool-call prompts. Spec 28 N6 (plan 28b; the ruling 2026-11-03): the M = k + 1 rows run gemm_sm
+//        tool-call prompts: the M = k + 1 rows run gemm_sm
 //        and are no longer bitwise M = 1, so a run passes when it is identical or the f32 judge rejects no more of
 //        its ids than of the plain run's from their first divergence (tests/server/spec_judge.h; B70_DUMP_FORCED /
 //        B70_FORCED_JUDGE); without a judge the golden tie rule decides. The tie census stays printed (before
-//        28b: identity). Acceptance and ids per iteration printed per
-//        prompt (19a's teacher-forced E_K is the expectation: A4 ~7.2 at K = 7, code ~6.2, prose ~2.2).
+//        gemm_sm: identity). Acceptance and ids per iteration printed per
+//        prompt (DFlash's teacher-forced E_K is the expectation: A4 ~7.2 at K = 7, code ~6.2, prose ~2.2).
 //   RF1  a run truncated inside an accepted burst (truncate_to) and then continued equals the plain run.
 //   S    a seeded sampled run (T 0.7, top-k 20, top-p 0.95) twice from fresh adapters: ids bitwise (the drafter's
-//        Gumbel key and every acceptance draw come from the request's RNG); its acceptance printed (D4 itself is
+//        Gumbel key and every acceptance draw come from the request's RNG); its acceptance printed (the sampled distribution itself is
 //        the host test dflash_accept_test).
 //
 // usage: dflash_gpu_test <target snapshot> <drafter>   (cwd = the source tree). SKIP 77 without either.
@@ -189,7 +189,7 @@ int main(int argc, char** argv) {
     std::printf("BATCH: truncated and complete request-end snapshots bitwise; one final projection\n");
   }
 
-  // --- D2 -------------------------------------------------------------------------------------------------
+  // --- greedy ----------------------------------------------------------------------------------
   uint64_t tot_iters[3] = {}, tot_ids[3] = {}, fails = 0, ties = 0, beyond = 0, judged = 0;
   const golden::ForcedJudge fj;
   for (const Prompt& p : prompts()) {
@@ -203,7 +203,7 @@ int main(int argc, char** argv) {
                                                                uint32_t(model::Qwen35::kVocabUsed),
                                                                spec_judge::engine_plain_row(
                                                                    e, p.ids, uint32_t(model::Qwen35::kVocab)));
-      std::printf("D2 %-28s %-4s %s, %llu iterations, %.2f ids an iteration, acceptance %.3f\n", p.name.c_str(),
+      std::printf("greedy %-28s %-4s %s, %llu iterations, %.2f ids an iteration, acceptance %.3f\n", p.name.c_str(),
                   arm[i], sv.line().c_str(), (unsigned long long)g.iters,
                   double(kGen) / double(std::max<uint64_t>(1, g.iters)),
                   g.drafted ? double(g.accepted) / double(g.drafted) : 0.0);
@@ -219,7 +219,7 @@ int main(int argc, char** argv) {
                 stopped.ids.size(), (unsigned long long)stopped.iters,
                 double(stopped.ids.size()) / double(std::max<uint64_t>(1, stopped.iters)));
   }
-  std::printf("D2: %llu failing runs (spec 28 N6); tie census %llu near-ties, %llu beyond the 1-ulp rule, %llu judged by "
+  std::printf("greedy: %llu failing runs (the f32 judge, else the tie rule); tie census %llu near-ties, %llu beyond the 1-ulp rule, %llu judged by "
               "f32; ids an iteration K=7 %.2f, K=3 %.2f, auto %.2f\n",
               (unsigned long long)fails, (unsigned long long)ties, (unsigned long long)beyond, (unsigned long long)judged,
               double(tot_ids[0]) / double(tot_iters[0]), double(tot_ids[1]) / double(tot_iters[1]),

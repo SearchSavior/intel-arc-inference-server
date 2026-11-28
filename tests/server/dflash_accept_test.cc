@@ -1,11 +1,11 @@
-// Host-only (spec 19c Task 3, spec 19 §6 D4): lossless sampling with the DFlash drafter's SPARSE draft
+// Host-only: lossless sampling with the DFlash drafter's SPARSE draft
 // distribution. The drafter's walk samples each draft from q = softmax(scores / T) over its row's 16 candidates
-// (df_select.cl's Gumbel-argmax); every other id has q = 0. server::accept_sparse is spec 8's rule over that q.
+// (df_select.cl's Gumbel-argmax); every other id has q = 0. server::accept_sparse is rule over that q.
 //
 //   1. dflash_q: the softmax at T over the candidates (a -inf or NaN score is q = 0, never drawn), sums to 1;
 //      dflash_temperature mirrors filter_probs' T (<= 0 is 1.0).
-//   2. D4: 10^6 seeded iterations (drafts sampled from q, accepted against p) - the first emitted token is
-//      distributed as the filtered p_0 and the second, given d_1 was kept, as p_1 (chi-square p-value >= 0.01, spec 8
+//   2. Sampled: 10^6 seeded iterations (drafts sampled from q, accepted against p) - the first emitted token is
+//      distributed as the filtered p_0 and the second, given d_1 was kept, as p_1 (chi-square p-value >= 0.01
 //      M4's bar), unfiltered and at top-k 12 / top-p 0.8 / T 0.7; p puts real mass outside the candidates.
 //   3. q = 0 outside the candidates: no accepted draft is ever outside them (over all draws), and a draft outside
 //      them (not sampled from q) is refused as a logic error.
@@ -133,7 +133,7 @@ void q_case() {
   std::printf("dflash_q: softmax at T over 16 candidates, -inf / NaN scores q = 0, sum 1\n");
 }
 
-// D4 (and 3: q = 0 outside the candidates) over 1e6 seeded iterations.
+// The sampled check (and 3: q = 0 outside the candidates) over 1e6 seeded iterations.
 void chi_square_case(const Sampling& s, const char* name) {
   constexpr uint32_t V = 50, K = 2;
   constexpr int kDraws = 1000000;

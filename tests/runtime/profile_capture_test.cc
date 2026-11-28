@@ -1,11 +1,11 @@
-// profile_capture_test - spec §3.5: the captured decode step, instrumented.
+// profile_capture_test - the captured decode step, instrumented.
 //
-// Task 1 proved the event machinery on a two-noop list. This proves it on the
+// The event machinery was first proved on a two-noop list. This proves it on the
 // real 774-launch step, and it proves the one property that lets the profiler
 // be trusted at all: **an instrumented list computes the same tokens as a
 // plain one.** A profiler that changed what it measures would price a fiction.
 //
-// Three assertions, spec §3.5 in order:
+// Three assertions, in order:
 //
 //   A. **Semantics.** Two `runtime::build` calls against the same model and
 //      the same `DecodeBuffers` - one plain, one profiled. Zero the persistent
@@ -24,13 +24,13 @@
 //   C. **Σ ≤ wall, and the gap.** The per-kernel durations sum to no more than
 //      1.001 x the host-measured fence wall of that same replay, and the
 //      difference - the first in-situ dispatch+gap measurement this project
-//      has - is printed. Plus the structure Task 3's CLI indexes by:
+//      has - is printed. Plus the structure CLI indexes by:
 //      `labels.size() == kernel_count == 774` and `labels[0]` naming the
 //      token-boundary `embed_gather`.
 //
 // Deliberately NOT asserted: any absolute microsecond number. This test is the
 // instrument's calibration, not a benchmark - and a profiled list is never a
-// bench list (spec §3.3), because each signal carries a host-scope flush an
+// bench list, because each signal carries a host-scope flush an
 // unprofiled list never pays.
 //
 // Label `checkpoint`: needs the real 19 GB checkpoint and a B70.
@@ -99,8 +99,8 @@ int main(int argc, char** argv) {
   std::printf("captured: plain %zu kernels, profiled %zu kernels, %zu events, max_len %u\n",
               plain.kernel_count, instr.kernel_count, prof.events.size(), b.max_len);
 
-  // --- C (structure half): what Task 3's CLI indexes by --------------------
-  // Spec §9.1 as amended: 48 GDN layers x 12 + 16 FA layers x 12 + 6
+  // --- C (structure half): what CLI indexes by --------------------
+  // 48 GDN layers x 12 + 16 FA layers x 12 + 6
   // token-boundary kernels (576 + 192 + 6) - 645 plus the 129 launches L1
   // added by splitting every `prep_res_norm` site into `prep_res_fold` +
   // `prep_norm_finish`. replay_determinism_test pins the same 774 (and the
@@ -135,7 +135,7 @@ int main(int argc, char** argv) {
   l0::CmdList imm = l0::CmdList::immediate(ctx);
   runtime::Control* c = b.control.as<runtime::Control>();
 
-  // --- the raw decode loop (spec §8.4/§8.5), as replay_determinism_test -----
+  // --- the raw decode loop, as replay_determinism_test -----
   // Every event is reset before EVERY replay: re-signalling an un-reset event
   // is undefined in Level Zero, and this test replays the profiled list 25
   // times. The reset is host-side and happens before `execute`, so it is not
@@ -145,7 +145,7 @@ int main(int argc, char** argv) {
   };
   auto step = [&](runtime::CapturedStep& s, bool profiled) {
     // The engine-layer precondition every attention kernel's bound assumes;
-    // here this loop is the caller, so the check is here (Task 5 ruling).
+    // here this loop is the caller, so the check is here.
     CHECK(size_t(c->pos) + size_t(c->n_active) <= size_t(b.max_len));
     if (profiled) reset_events();
     q.execute(s.list, &fence);
@@ -255,11 +255,11 @@ int main(int argc, char** argv) {
   // dispatch cost an unprofiled list pays: every signal here carries
   // ZE_EVENT_SCOPE_FLAG_HOST, a per-launch flush after kernelEnd, measured at
   // 1.771 us of inter-kernel gap on a two-noop list against ~1.15 us for the
-  // same list unprofiled (Task 1). Read this number as an upper bound.
+  // same list unprofiled. Read this number as an upper bound.
   std::printf("dispatch+gap: %.3f us\n", wall_us - sum_us);
   std::printf("  (upper bound: each profiled launch signals with "
               "ZE_EVENT_SCOPE_FLAG_HOST, a per-launch flush an unprofiled list never pays - "
-              "1.771 us vs ~1.15 us of gap on the two-noop list of Task 1)\n");
+              "1.771 us vs ~1.15 us of gap on the two-noop list)\n");
   std::printf("  inter-kernel gaps: %.3f us total over %zu boundaries, largest %.3f us\n",
               total_gap_us, prof.events.size() - 1, max_gap_us);
 

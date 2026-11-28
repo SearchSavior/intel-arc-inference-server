@@ -22,10 +22,10 @@ The usual flags:
 | `--ids FILE` | - | prompt ids, whitespace-separated; generated ids go to stdout |
 | `--n N` | - | ids to generate |
 | `--prefill` | off | run the prompt through the chunked prefill |
-| `--spec off\|mtp\|dflash`, `--spec-max K` | `off` | as for `b70-serve` ([README](../README.md#flags)) |
-| `--max-len L\|auto`, `--parallel auto\|1\|pp\|tp`, `--kv-cache`, `--prefill-backend` | `16384`, ... | as for `b70-serve` ([README](../README.md#flags)) |
+| `--spec auto\|off\|mtp\|dflash`, `--spec-max K` | `off` | as for `b70-serve` ([17-running-models.md](17-running-models.md#b70-serve-flags)) |
+| `--max-len L\|auto`, `--parallel auto\|1\|pp\|tp`, `--kv-cache`, `--prefill-backend` | `16384`, ... | as for `b70-serve` ([17-running-models.md](17-running-models.md#b70-serve-flags)) |
 | `--layers N\|auto` | - | load only the first N layers (Kolibri-1, Qwen3.8-Flash-Next) |
-| `--host-experts auto\|gpu\|cpu` | `auto` | as for `b70-serve` ([README](../README.md#flags)) |
+| `--host-experts auto\|gpu\|cpu` | `auto` | as for `b70-serve` ([17-running-models.md](17-running-models.md#b70-serve-flags)) |
 
 Developer flags:
 
@@ -38,7 +38,7 @@ Developer flags:
 | `--prefill-chunk C` | `2048` | positions per prefill chunk, at most 4096 |
 | `--profile`, `--steps N`, `--repeats R` | -, `32`, `1` | per-launch timing of the decode step |
 | `--pipeline-split auto\|N` | `auto` | with `pp`: where the layers are cut |
-| `--dump-taps FILE` | - | Inkling 2 Mini, one card: write the drafter's tap rows (the prompt's last 2048 positions and each generated one), the head's top 64 logits and their log-sum-exp, for an offline drafter acceptance measurement |
+| `--dump-taps FILE` | - | Inkling 2 Mini (one card) or Qwen3.8-Flash-Next (one card or `pp`): write the drafter's tap rows (the prompt's last 2048 positions and each generated one), the head's top 64 logits and their log-sum-exp, for an offline drafter acceptance measurement |
 | `--plan` | off | print the memory plan from the checkpoint's headers (both cards' with `--parallel pp` or `tp`; with `--max-len`, `--spec`), then exit |
 
 Environment variables (test switches, tool settings, the Hugging Face cache): [environment-variables.md](environment-variables.md).

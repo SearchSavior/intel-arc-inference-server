@@ -1,5 +1,5 @@
 // pf_probe_chain.cl -- the ordering and argument-binding probe for
-// `runtime::prefill::Context` (plan 6b Task 2). It exists only for
+// `runtime::prefill::Context`. It exists only for
 // `tests/prefill/context_test.cc` and is bound by nothing else.
 //
 // `buf[i] += step` is a read-modify-write on every element. Launched N times in

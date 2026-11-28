@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One command: z-lab/Qwen3.8-27B-DFlash2 (bf16) -> our AutoRound W4A16 g64 symmetric drafter, tuned on the
-# QUANTISED target's taps over the training opencode recordings (the open-work list, "DFlash drafter quant").
+# QUANTISED target's taps over the training opencode recordings.
 # MODEL=inkling does the same for incoai/Inkling-2-Mini-DFlash2 on thinkingmachines/Inkling-2-Mini (see below).
 #
 #   tools/quantize/quantize_dflash.sh start              start (or resume) the run, detached; on the GPU machine

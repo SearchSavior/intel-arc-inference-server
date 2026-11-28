@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Kolibri 1 (Aleph Alpha, `Aleph-Alpha/Kolibri-1-BF16`) reference - spec 20a.
+"""Kolibri 1 (Aleph Alpha, `Aleph-Alpha/Kolibri-1-BF16`) reference.
 
 The semantics are Aleph Alpha's vLLM plugin (`aleph_alpha_inference/kolibri1.py` @ 049a6a7b,
 Apache-2.0) on top of vLLM's Qwen3-MoE; third_party/kolibri1/modeling_kolibri1.py is our transformers
 port of the same rules (what AutoRound loads). This file is the layer-at-a-time reference: it reads
 the bf16 checkpoint or an int4 AutoRound GPTQ export (dequantised by dequant.py's rule) by tensor
-name, one decoder layer at a time, and dumps what spec 20 §5 needs: per-layer residuals, the routing
+name, one decoder layer at a time, and dumps per-layer residuals, the routing
 per layer per position (ids ascending, weights, the selection-score gap at the top-6 cut), every
 logits row, the greedy ids, and the prompt's perplexity. `run_batch` runs many sequences
 layer-major (each layer's weights read once for all of them) - the quantisation helpers use it for
@@ -693,7 +693,7 @@ def hf_layer_sd(src, c: KConfig, i: int) -> dict:
 
 
 def hf_streamed(src, config: dict, dtype=torch.bfloat16):
-    """The port on meta, layers streamed by stream.attach (the spec 14 pattern)."""
+    """The port on meta, layers streamed by stream.attach (as dump.py --stream does)."""
     st = stream_mod()
     c = KConfig.from_dict(config)
     model, cfg = build_hf(config, device="meta", dtype=dtype)

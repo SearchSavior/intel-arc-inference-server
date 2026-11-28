@@ -1,9 +1,9 @@
-// PERF-113: how far an int8 prompt pass moves the model's next-token distribution from the bf16 pass, at long depth.
+// how far an int8 prompt pass moves the model's next-token distribution from the bf16 pass, at long depth.
 //   probe_int8_kl <snapshot> <backend> <G> <ids file>[:<len>]... [--chunk-cap 2048|4096] [--max-len N]
 // Per prompt (its first <len> ids, all of them without one), on ONE engine: prefill on l0 and decode G greedy ids,
 // keeping the logits row before each (G + 1 rows: the prefill's last row, then G decode steps); then prefill on
 // <backend> (l0-int8) and force the same G ids, keeping its rows. Decode is the same code on both sides, so every
-// difference is what the prompt pass wrote (KV, GDN state, conv ring). PERF-114: l0-int8 runs on the int8 context (KV
+// difference is what the prompt pass wrote (KV, GDN state, conv ring). l0-int8 runs on the int8 context (KV
 // cache), so the reference (l0 on the bf16 cache, the default) runs on its own engine first (two do not fit one card)
 // and the difference is all of what the int8 pass changes, decode reading the int8 cache included. Per prompt and over
 // all of them:

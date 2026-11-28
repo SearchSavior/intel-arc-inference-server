@@ -3,26 +3,26 @@
 
 #include "kernels/shape_suffix.h"
 
-// Every prefill variant name (spec 2, plan 6b Tasks 3-5). `M` is NEVER in a
+// Every prefill variant name. `M` is NEVER in a
 // name and never a `-D`: the prefill path takes the row count as a **runtime**
 // kernel argument, grids are `ceil(M / tile)` and the tail tile masks itself
 // on the device (interfaces.md, "Layout conventions"). What stays in a name is
 // what the binary bakes as a stride or a grid: `K`, the previous GEMV's
 // split-K width `S_PREV`, and the norm's group counts.
 //
-// **S_PREV is 0 or 1 here and nothing else.** Plan 6b ruling R1: the prefill
+// **S_PREV is 0 or 1 here and nothing else.** The prefill
 // path runs every linear at S = 1 -- decode's split-K exists to buy hardware
 // threads at M = 1, and at M = C the M tile axis already saturates the grid.
 // The consequence is that every consumer folds ONE slice, which is the whole
 // reason these variants are cheaper than decode's widened naively (the
 // small-kernel term was measured at decode's S and was 5x overstated).
 //
-// Deliberately absent: `pf_gemv_variant` / `pf_gemv_int4_M`. Plan 6b Task 4's
-// temporary int4 GEMV is SKIPPED by ruling -- plan 6c (L2) lands sycl-tla's
+// Deliberately absent: `pf_gemv_variant` / `pf_gemv_int4_M`. A
+// temporary int4 GEMV is skipped -- sycl-tla's
 // real `gemm_bf16` + `dequant_to_bf16`, which is what will feed these kernels
 // their fp32 `[M][N]` partials at S = 1 by construction.
 //
-// Spec 15b: the kernels that bake a MODEL shape their parameters do not name -
+// the kernels that bake a MODEL shape their parameters do not name -
 // hidden (pf_embed_gather, pf_ab_proj), the GDN heads (pf_gated_head and the
 // pf_gdn_* chain), the FA heads (pf_attn_prep*, pf_attn, pf_flash_attn) - take
 // it as arguments and append kernels/shape_suffix.h's suffix, which is empty
@@ -32,7 +32,7 @@ namespace kernels {
 
 // One int4 linear expanded into the bf16 [K][N] scratch (P3's kernel).
 // `TRANSPOSED` is 0 on the production path: `gemm_bf16` takes B row-major
-// [K][N] with ldb = N (ruling A23/A24 keep the two-pass dequant->GEMM as THE
+// [K][N] with ldb = N (the two-pass dequant->GEMM stays THE
 // GEMM path, so this is the only orientation the walk ever asks for; T1 stays
 // built because the probe measures the contrast).
 inline std::string pf_dequant_variant(unsigned K, unsigned N, unsigned layout,
@@ -48,7 +48,7 @@ inline std::string pf_res_fold_variant(unsigned K, unsigned SP, unsigned G) {
   return "pf_res_fold_K" + std::to_string(K) + "_SP" + std::to_string(SP) + "_G" +
          std::to_string(G);
 }
-// Phase 2 Task 5: pf_norm_fused.cl, pf_res_fold + pf_norm_finish (NORM_G = NORM_WGS = G) in one launch.
+// pf_norm_fused.cl, pf_res_fold + pf_norm_finish (NORM_G = NORM_WGS = G) in one launch.
 inline std::string pf_res_norm_variant(unsigned K, unsigned SP, unsigned G) {
   return "pf_res_norm_K" + std::to_string(K) + "_SP" + std::to_string(SP) + "_G" + std::to_string(G);
 }
@@ -56,12 +56,12 @@ inline std::string pf_norm_finish_variant(unsigned K, unsigned G, unsigned W) {
   return "pf_norm_finish_K" + std::to_string(K) + "_G" + std::to_string(G) + "_W" +
          std::to_string(W);
 }
-// Spec 14: SILU_N is baked (pf_prep.cl); `_I<intermediate>` for any width but
+// SILU_N is baked (pf_prep.cl); `_I<intermediate>` for any width but
 // Qwen3.8's 17408, exactly as kernels::prep_silu_mul_variant.
 inline std::string pf_silu_mul_variant(unsigned I) {
   return std::string("pf_silu_mul") + (I == 17408 ? "" : "_I" + std::to_string(I));
 }
-// Spec 8 (plan 8b Task 3): the MTP head's prefill KV fill (src/kernels/prefill/CMakeLists.txt).
+// the MTP head's prefill KV fill (src/kernels/prefill/CMakeLists.txt).
 inline std::string pf_res_fold_zero_variant(unsigned K, unsigned G) {
   return pf_res_fold_variant(K, 1, G) + "_Z";
 }
@@ -69,7 +69,7 @@ inline std::string pf_norm_finish_strided_variant(unsigned K, unsigned G, unsign
   return pf_norm_finish_variant(K, G, W) + "_X" + std::to_string(X);
 }
 inline std::string pf_bf16_slab_variant(unsigned K) { return "pf_bf16_slab_K" + std::to_string(K); }
-// PERF-85 (pf_norm_fused.cl): the head's input norm in one launch (ZERO_RESID), and the embedding gather with both
+// pf_norm_fused.cl: the head's input norm in one launch (ZERO_RESID), and the embedding gather with both
 // pre-fc norms in one (MTP_FRONT, entry pf_mtp_front).
 inline std::string pf_res_norm_zero_variant(unsigned K, unsigned G) { return pf_res_norm_variant(K, 1, G) + "_Z"; }
 inline std::string pf_mtp_front_variant(unsigned K, unsigned G) {
@@ -82,22 +82,22 @@ inline std::string pf_gated_head_variant(unsigned gdn_k = kRefGdnKHeads,
 inline std::string pf_attn_prep_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads) {
   return "pf_attn_prep" + fa_suffix(q, kv);
 }
-// Ruling A9's bf16-`attn_q` build of the SAME source, bound by the composed
-// attention path (ruling A14). It writes no `attn_gate`: `pf_attn_gate` reads
+// The bf16-`attn_q` build of the SAME source, bound by the composed
+// attention path. It writes no `attn_gate`: `pf_attn_gate` reads
 // the gate columns straight out of `qkv_partials`.
 inline std::string pf_attn_prep_q16_variant(unsigned q = kRefFaQHeads,
                                             unsigned kv = kRefFaKvHeads) {
   return "pf_attn_prep_q16" + fa_suffix(q, kv);
 }
-// PERF-85: the same build over the kv heads only (KV_ONLY, grid (kv-heads, C)) - its name after kv_paged's suffix.
+// the same build over the kv heads only (KV_ONLY, grid (kv-heads, C)) - its name after kv_paged's suffix.
 inline std::string kv_only(const std::string& variant) { return variant + "_KVO"; }
 // The composed path's own two kernels, one binary: `pf_softmax_causal` (the
 // causal row softmax between the QK^T and PV GEMMs) and `pf_attn_gate` (the
-// output gate that lived in decode's `attn_reduce`, ruling A16).
+// output gate that lived in decode's `attn_reduce`).
 inline std::string pf_attn_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads) {
   return "pf_attn" + fa_suffix(q, kv);
 }
-// Spec 6: the fused flash attention (plan 6a's pfa_KT64_R16_H6_Q0), the default prefill
+// the fused flash attention (pfa_KT64_R16_H6_Q0), the default prefill
 // attention on the L0 backends; the composed path above is the tests' reference.
 // It bakes HPW = 6, the GQA group (q-heads per kv-head), so it carries the FA suffix.
 inline std::string pf_flash_attn_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads) {
@@ -116,15 +116,15 @@ inline std::string pf_flash_attn_pair_variant(unsigned q = kRefFaQHeads, unsigne
 inline std::string pf_flash_attn_pairg_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads) {
   return "pf_flash_attn_pairg" + fa_suffix(q, kv);
 }
-// Plan 31 Task 12: the 8-row form with the gate fused (GATE_EPI, the pairg's two arguments) - built paged only, at
+// the 8-row form with the gate fused (GATE_EPI, the pairg's two arguments) - built paged only, at
 // Ornith's 16 / 2 (an Ornith slot's prefill; the pair form takes no page table).
 inline std::string pf_flash_attn_g_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads) {
   return "pf_flash_attn_g" + fa_suffix(q, kv);
 }
-// Spec 12b (`--kv-cache int8`, src/kernels/kv8.cl): the prefill path over the int8 KV
+// `--kv-cache int8`, src/kernels/kv8.cl: the prefill path over the int8 KV
 // cache - the writer (pf_attn_prep_q16's chain, then rotate and quantise), the flash
 // attention reading int8 + scales, and the gate that un-rotates first. Additive.
-// PERF-107: `own` names the l0-int8 prompt pass's twins for a split chunk (kv8.cl KV8_OWN): the writer also stores the
+// `own` names the l0-int8 prompt pass's twins for a split chunk (kv8.cl KV8_OWN): the writer also stores the
 // chunk's rows as bf16 into the widened scratch, the split readers take those rows from it.
 inline std::string pf_attn_prep_kv8_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads, bool own = false) {
   return "pf_attn_prep_kv8" + std::string(own ? "_own" : "") + fa_suffix(q, kv);
@@ -146,7 +146,7 @@ inline std::string pf_flash_attn_kv8_raw_variant(unsigned q = kRefFaQHeads,
 inline std::string pf_flash_attn_kv8_raw_pair_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads) {
   return "pf_flash_attn_kv8_raw_pair" + fa_suffix(q, kv);
 }
-// PERF-114 (the int8 prompt pass, kv8.cl KV8_I8S): the writer with int8 q and fp32 q scales, and the pair (with its kv8_widen)
+// the int8 prompt pass, kv8.cl KV8_I8S: the writer with int8 q and fp32 q scales, and the pair (with its kv8_widen)
 // scoring by int8 DPAS; at Qwen3.8's 24 / 4 and the tensor-parallel card's 12 / 2.
 inline std::string pf_attn_prep_kv8_i8s_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads) {
   return "pf_attn_prep_kv8_I8S" + fa_suffix(q, kv);
@@ -154,7 +154,7 @@ inline std::string pf_attn_prep_kv8_i8s_variant(unsigned q = kRefFaQHeads, unsig
 inline std::string pf_flash_attn_kv8_raw_pair_i8s_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads) {
   return "pf_flash_attn_kv8_raw_pair_I8S" + fa_suffix(q, kv);
 }
-// 3l (2): the split-K forms for short chunks deep in the cache (pf_flash_attn.cl SPLIT,
+// The split-K forms for short chunks deep in the cache (pf_flash_attn.cl SPLIT,
 // kv8.cl KV8_SPLIT) and the merge that folds their spans into pf_o (FLASH_MERGE).
 inline std::string pf_flash_attn_split_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads) {
   return "pf_flash_attn_split" + fa_suffix(q, kv);
@@ -180,18 +180,18 @@ inline std::string pf_ab_proj_variant(unsigned hidden = kRefHidden) {
   return "pf_ab_proj" + hidden_suffix(hidden);
 }
 
-// Spec 17c: tensor parallel prefill's residual fold of the two cards' halves (pf_tp.cl): pf_res_fold at S_PREV 1
+// tensor parallel prefill's residual fold of the two cards' halves (pf_tp.cl): pf_res_fold at S_PREV 1
 // with its one slice replaced by p0 + p1.
 inline std::string pf_tp_res_fold_variant(unsigned K, unsigned G) {
   return "pf_tp_res_fold_K" + std::to_string(K) + "_G" + std::to_string(G);
 }
 
-// --- gdn_chunk's nine kernels, three files (plan 6b Tasks 6-8) --------------
+// --- gdn_chunk's nine kernels, three files --------------
 // One variant per .cl file, several entry points each, because they share the
 // same literals (CONV_ROWS, HEADS, DIM, Q_OFF/K_OFF/V_OFF, RING) and a reader
 // checking `pf_gdn_A`'s `i > j` mask against `pf_gdn_A2`'s `j <= i` should see
 // both on one screen. `gdn_chunk`'s tenth launch is `pf_gated_head` above
-// (ruling R3: the gated head is the GDN mixer's, not the caller's).
+// (the gated head is the GDN mixer's, not the caller's).
 inline std::string pf_gdn_conv_variant(unsigned gdn_k = kRefGdnKHeads,
                                        unsigned gdn_v = kRefGdnVHeads) {
   return "pf_gdn_conv" + gdn_suffix(gdn_k, gdn_v);
@@ -204,7 +204,7 @@ inline std::string pf_gdn_scan_variant(unsigned gdn_k = kRefGdnKHeads,
                                        unsigned gdn_v = kRefGdnVHeads) {
   return "pf_gdn_scan" + gdn_suffix(gdn_k, gdn_v);
 }
-// Phase 3 Task 2 (Ornith, both backends since open-work 35): the router || shared gate and the a||b by the dense GEMM. pf_route.cl's pf_route_slab
+// Ornith, both backends since the router || shared gate and the a||b by the dense GEMM. pf_route.cl's pf_route_slab
 // re-lays the tiled bf16 [N][K] weight as pf_gemm's B [K][P], P = N padded to whole 256-column tiles; the two
 // consumers read the GEMM's rows at pitch P: moe.cl's moe_route built at ROUTER_N = P (decode's binary keeps 272)
 // and pf_gdn_conv.cl's pf_gdn_gate at AB_STRIDE = P.
@@ -221,21 +221,21 @@ inline std::string pf_moe_route_gemm_variant(unsigned experts, unsigned top_k, u
 inline std::string pf_gdn_gate_gemm_variant(unsigned gdn_k, unsigned gdn_v, unsigned pitch) {
   return pf_gdn_conv_variant(gdn_k, gdn_v) + "_AB" + std::to_string(pitch);
 }
-// Phase 2 Task 2: pf_gdn_front.cl, pf_gdn_conv + pf_gdn_l2norm in one launch.
+// pf_gdn_front.cl, pf_gdn_conv + pf_gdn_l2norm in one launch.
 inline std::string pf_gdn_front_variant(unsigned gdn_k = kRefGdnKHeads, unsigned gdn_v = kRefGdnVHeads) {
   return "pf_gdn_front" + gdn_suffix(gdn_k, gdn_v);
 }
-// Phase 2 Task 3: pf_gdn_intra.cl, the intra-chunk stages in one launch (replaces pf_gdn_wy's four).
+// pf_gdn_intra.cl, the intra-chunk stages in one launch (replaces pf_gdn_wy's four).
 inline std::string pf_gdn_intra_variant(unsigned gdn_k = kRefGdnKHeads,
                                         unsigned gdn_v = kRefGdnVHeads) {
   return "pf_gdn_intra" + gdn_suffix(gdn_k, gdn_v);
 }
 
-// The execution-context probe (Task 2); bound by context_test.cc alone.
+// The execution-context probe; bound by context_test.cc alone.
 inline std::string pf_probe_chain_variant() { return "pf_probe_chain"; }
 
-// Spec 2.1: the Level Zero prefill GEMM (pf_gemm.cl) and the slab dequant it pairs with.
-// `raster` (open-work 18): the work-groups numbered N-fastest (RASTER=1), untransposed only.
+// the Level Zero prefill GEMM (pf_gemm.cl) and the slab dequant it pairs with.
+// `raster`: the work-groups numbered N-fastest (RASTER=1), untransposed only.
 inline std::string pf_gemm_variant(bool transB, bool raster = false) {
   return transB ? "pf_gemm_T1" : raster ? "pf_gemm_T0_R" : "pf_gemm_T0";
 }
@@ -249,19 +249,19 @@ inline std::string pf_gemm_silu_variant(bool raster = false) {
 inline std::string pf_gemm_bf16c_variant(bool raster = false) {
   return raster ? "pf_gemm_T0_B16_R" : "pf_gemm_T0_B16";
 }
-// Open-work 3a: pf_gemm for a chunk of few rows (pf_gemm_small.cl) - NA 8-row blocks x NB 16-column
+// pf_gemm for a chunk of few rows (pf_gemm_small.cl) - NA 8-row blocks x NB 16-column
 // atoms a sub-group, SN sub-groups a work-group; bit-identical to pf_gemm_T0 / pf_gemm_T0_SILU.
 inline std::string pf_gemm_small_variant(unsigned NA, unsigned NB, unsigned SN, bool silu) {
   return "pf_gemm_small_A" + std::to_string(NA) + "_B" + std::to_string(NB) + "_S" + std::to_string(SN) +
          (silu ? "_SILU" : "");
 }
-// Open-work 3b: pf_gemm_small reading the int4 weights directly (pf_gemm_q4.cl), one launch per
+// pf_gemm_small reading the int4 weights directly (pf_gemm_q4.cl), one launch per
 // linear at the weight's layout; bit-identical to the slab walk (pf_dequant_slab + the above).
 inline std::string pf_gemm_q4_variant(unsigned NA, unsigned NB, unsigned SN, unsigned layout, bool silu) {
   return "pf_gemm_q4_A" + std::to_string(NA) + "_B" + std::to_string(NB) + "_S" + std::to_string(SN) + "_L" +
          std::to_string(layout) + (silu ? "_SILU" : "");
 }
-// Open-work 3d probe controls: NB1 gate/up passes share bf16 X between their launches.
+// Probe controls: NB1 gate/up passes share bf16 X between their launches.
 inline std::string pf_gemm_q4_split_variant(unsigned NA, unsigned SN, bool up) {
   return pf_gemm_q4_variant(NA, 1, SN, 0, false) + (up ? "_UP_SILU" : "_GATE");
 }
@@ -269,22 +269,24 @@ inline std::string pf_gemm_q4_slm_variant(unsigned NA, unsigned SN) {
   return pf_gemm_q4_variant(NA, 1, SN, 0, false) + "_SLM_SILU";
 }
 inline constexpr unsigned kPfSlabWidth = 1024;   // columns per pf_dequant_slab / slab GEMM
-// `block_store` (open-work 18): the same values stored as 2D block messages (BLOCK_STORE=1).
+// `block_store`: the same values stored as 2D block messages (BLOCK_STORE=1).
 inline std::string pf_dequant_slab_variant(unsigned K, unsigned N, unsigned layout, bool block_store = false) {
   return "pf_dequant_slab_K" + std::to_string(K) + "_N" + std::to_string(N) + "_L" +
          std::to_string(layout) + (block_store ? "_BS" : "");
 }
 
-// Spec 5: the int8 prefill linears (pf_int8.cl).
+// the int8 prefill linears (pf_int8.cl).
 inline std::string pf_quant_had_variant(unsigned K) { return "pf_quant_had_K" + std::to_string(K); }
 inline std::string pf_requant_rot_variant(unsigned layout, bool padded = false) {
   return "pf_requant_rot_L" + std::to_string(layout) + (padded ? "_PAD" : "");
 }
-inline std::string pf_gemm_i8_variant(bool silu) { return silu ? "pf_gemm_i8_SILU" : "pf_gemm_i8"; }
+inline std::string pf_gemm_i8_variant(bool silu, bool resid = false) {
+  return silu ? "pf_gemm_i8_SILU" : resid ? "pf_gemm_i8_RES" : "pf_gemm_i8";
+}
 // pf_gemm_i8's work-group columns (its I8_WIDE tile, 256 x 256): grid (M / 256, N / kPfGemmI8WgN).
 inline constexpr unsigned kPfGemmI8WgN = 256;
 
-// --- Spec 15d: a mixture-of-experts model's prefill (Ornith) -----------------------------
+// --- a mixture-of-experts model's prefill (Ornith) -----------------------------
 // The router || shared-gate GEMV over the chunk: pf_gemv_bf16.cl (entry `pf_ab_proj`) at
 // K = hidden, N = MoeDesc::router_n(), the {16, 16} tiling decode's gemv_bf16 binds there,
 // so each row is bit-identical to decode's router GEMV (pf_gemv_bf16.cl's header).
@@ -298,26 +300,26 @@ inline std::string pf_moe_variant(unsigned experts, unsigned top_k, unsigned hid
   return "pf_moe_E" + std::to_string(experts) + "_T" + std::to_string(top_k) + "_D" +
          std::to_string(hidden) + "_I" + std::to_string(inter);
 }
-// Phase 3 Task 5: pf_moe.cl built with FOLD_G - entry pf_moe_combine_norm, the combine and the next layer's
+// pf_moe.cl built with FOLD_G - entry pf_moe_combine_norm, the combine and the next layer's
 // pf_res_norm (S_PREV 0, G fold groups) in one launch.
 inline std::string pf_moe_combine_norm_variant(unsigned experts, unsigned top_k, unsigned hidden, unsigned inter,
                                                unsigned G) {
   return "pf_moe_combine_norm_E" + std::to_string(experts) + "_T" + std::to_string(top_k) + "_D" +
          std::to_string(hidden) + "_I" + std::to_string(inter) + "_G" + std::to_string(G);
 }
-// pf_moe_sort_mw.cl (plan 2026-11-12 Task 2): the multi-work-group sort, pf_moe_hist / pf_moe_scan /
+// pf_moe_sort_mw.cl: the multi-work-group sort, pf_moe_hist / pf_moe_scan /
 // pf_moe_scatter, at one (experts, top_k).
 inline std::string pf_moe_sort_mw_variant(unsigned experts, unsigned top_k) {
   return "pf_moe_sort_mw_E" + std::to_string(experts) + "_T" + std::to_string(top_k);
 }
-// pf_moe_q4gemm.cl (plan 2026-11-12 Task 3): the grouped GEMM read straight from the int4 blocks, at one expert
+// pf_moe_q4gemm.cl: the grouped GEMM read straight from the int4 blocks, at one expert
 // block's K x N; SiLU epilogue (gate||up) or the plain bf16 one (down). Entry `pf_moe_q4gemm`.
-// `table` (Flash-Next's expert tier, plan 21-QFN-v2a Task 8): W is the layer's u64 table row (_TBL).
+// `table` (Flash-Next's expert tier): W is the layer's u64 table row (_TBL).
 inline std::string pf_moe_q4gemm_variant(unsigned K, unsigned N, bool silu, bool table = false) {
   return "pf_moe_q4gemm_K" + std::to_string(K) + "_N" + std::to_string(N) + (silu ? "_SILU" : "") +
          (table ? "_TBL" : "");
 }
-// pf_moe_w4a8.cl (plan 2026-11-12 Task 5): l0-int8's W4A8 gate||up - pf_quant_g64, pf_moe_gather_i8g,
+// pf_moe_w4a8.cl: l0-int8's W4A8 gate||up - pf_quant_g64, pf_moe_gather_i8g,
 // pf_moe_w4a8 - at hidden K and one block's gate||up N.
 inline std::string pf_moe_w4a8_variant(unsigned K, unsigned N) {
   return "pf_moe_w4a8_K" + std::to_string(K) + "_N" + std::to_string(N);

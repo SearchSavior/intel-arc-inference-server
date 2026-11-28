@@ -40,7 +40,7 @@ inline constexpr std::array<DepthCost, 3> kOneCardCosts{{
     {32768, {{1.000, 1.106, 1.337, 1.457, 1.598, 1.712, 1.815, 1.945}, 0.300}},
     {131072, {{1.000, 1.110, 1.407, 1.512, 1.617, 1.703, 1.781, 1.899}, 0.409}},
 }};
-// Plan 41k: the DFlash 2 drafter (the packed int4 drafter, the 2-bit candidate head; b70-decode --profile --spec
+// the DFlash 2 drafter (the packed int4 drafter, the 2-bit candidate head; b70-decode --profile --spec
 // dflash, main 49f34642, 2026-11-27): one card (card 0) plain 11.71 / 13.42 / 18.75 ms at 4k / 32k / 128k, the draft
 // pass flat at 1.70-1.72 ms - every drafter layer slides over its 2048-position ring.
 inline constexpr WindowCost kOneCardDflashCost{{1.000, 1.170, 1.360, 1.476, 1.614, 1.761, 1.872, 1.960}, 0.145};

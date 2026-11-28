@@ -1,6 +1,6 @@
-// pf_route.cl - phase 2 Task 6: the prefill's
+// pf_route.cl - the prefill's
 // bf16 GEMVs over a chunk (the MoE router || shared gate, the GDN a||b) with MORE ROWS and COLUMNS a work-group,
-// BITWISE pf_gemv_bf16.cl's pf_ab_proj (and so decode's gemv_bf16 row for row, spec 15c).
+// BITWISE pf_gemv_bf16.cl's pf_ab_proj (and so decode's gemv_bf16 row for row).
 //
 // What is kept, term for term: KSPLIT = 16 slices of K, sub-group q owns slice q; inside a slice the k8 groups
 // ascend and each adds its eight products in order with `a += bf16f(w) * bf16f(x)` (the same expression, so the
@@ -95,7 +95,7 @@ __kernel void pf_gemv_rows(__global const ushort* restrict w,
 }
 
 #ifdef ROUTE_SLAB
-// pf_route_slab (phase 3 Task 2; built only with ROUTE_SLAB = the padded width NP, kernels::pf_route_slab_variant) -
+// pf_route_slab (built only with ROUTE_SLAB = the padded width NP, kernels::pf_route_slab_variant) -
 // the weight pf_gemv_rows reads (gemv_bf16's tiled [N][K], common::repack_bf16_tiled: W[n][k] at
 // ((n / 16 * K8 + k / 8) * 8 + k % 8) * 16 + n % 16) re-laid as
 // pf_gemm's untransposed B, bf16 [K][NP] (ldb NP), columns N..NP-1 zero, so the dense GEMM writes the logits (or

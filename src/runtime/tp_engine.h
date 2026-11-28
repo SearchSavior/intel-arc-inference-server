@@ -23,7 +23,7 @@
 #include "runtime/prefill_backend.h"
 #include "runtime/tap_drafter.h"
 
-// Spec 17b: Qwen3.8 decode with tensor parallelism over two B70s (`b70-decode --parallel tp`).
+// Qwen3.8 decode with tensor parallelism over two B70s (`b70-decode --parallel tp`).
 //
 //   card r   its slice of every layer (loader::load_tp: half the GDN and FA heads, half the MLP, its K half of
 //            out_proj / o_proj / down, its vocabulary half of the int8 head), the whole embedding and norms, its
@@ -44,36 +44,35 @@
 // a failure recorded in each card's state words and every later wait skipping its spin. A failed step throws naming
 // what did not arrive and marks the engine: every later step throws until reset().
 //
-// **Prefill (spec 17c).** prefill() runs the prompt through both cards' prefill walks (runtime/prefill/tp_prefill.cc,
+// **Prefill.** prefill() runs the prompt through both cards' prefill walks (runtime/prefill/tp_prefill.cc,
 // compiled into b70_prefill_host as Engine::prefill is: a decode-only binary links no prefill code). The prompt is cut
 // into chunks of at most the chunk cap and the chunks go in PAIRS: each card walks the pair's two chunks layer by
 // layer, half-layer by half-layer (runtime::prefill::step_tp_unit), alternating - chunk A's mixer of layer l, chunk
 // B's, A's MLP, B's - and after each row-parallel linear the card's half crosses to the other card on its COPY ENGINE
-// while its compute engine runs the other chunk's unit (the wavefront: spec 17 §R2.8's option W, decision
-// D8). Each unit then folds both halves (pf_tp_res_fold, card 0's first): the cards stay bitwise each other (T1); one
-// card's prefill sums the K halves in one chain, so the result is judged against it, not bitwise (plan 17c).
+// while its compute engine runs the other chunk's unit (the wavefront). Each unit then folds both halves (pf_tp_res_fold, card 0's first): the cards stay bitwise each other (T1); one
+// card's prefill sums the K halves in one chain, so the result is judged against it, not bitwise.
 //
-// **MTP (spec 17d).** With the MTP head loaded (loader::load_tp's `mtp`) the head is WHOLE on each card at one card's
+// **MTP.** With the MTP head loaded (loader::load_tp's `mtp`) the head is WHOLE on each card at one card's
 // shapes: both cards hold the same residual, so both run the same head on the same input - no crossing - and keep the
 // same head KV (MtpBuffers' TP form). Engine's MTP contract, per card:
 //   draft(k)      each card's draft list i (runtime::build_tp_draft: the head, its lm_head the card's vocabulary
-//                 half, tp.cl's argmax) and the host's merge of the two winners (D2's rule) into both head Controls
+//                 half, tp.cl's argmax) and the host's merge of the two winners (argmax.cl's rule) into both head Controls
 //                 before list i + 1 - a fence per draft list, as one card's draft() has;
 //   verify(k)     each card's verify list at M = k + 1 (runtime::build_tp_verify: the TP walk at M rows with the
 //                 crossings, the per-row GDN slots, the head's KV fill), the per-row merge as a decode step's;
 //   commit(j, t)  both cards: row j's GDN slot live, row j's hidden into hh row 0, pos, the pending id.
 // ingest() / generate() run verify(0) + commit(0) then (pos 0: the plain list and the hidden copy), as Engine's. The
-// verify lists bind DPAS attention by depth (spec 28c's second list), as Engine's. Built for the folded crossing
+// verify lists bind DPAS attention by depth (second list), as Engine's. Built for the folded crossing
 // (kTpDefaultCrossing); the slices form runs plain decode.
 //
-// **The server's calls (spec 17d).** PipelineEngineAdapterT's interface (cli/pipeline_serve_adapter.h), so b70-serve
+// **The server's calls.** PipelineEngineAdapterT's interface (cli/pipeline_serve_adapter.h), so b70-serve
 // --parallel tp is that adapter over this engine: pending / set_draft_input / host_rows, read_logits_into gathering
 // both cards' halves of each row into one full row (the gather; the sampler then filters the
-// whole row on the host exactly as one card's), read_draft_logits_into likewise, and spec 7's snapshots in the
+// whole row on the host exactly as one card's), read_draft_logits_into likewise, and snapshots in the
 // one-card host layouts both ways (runtime/tp_gather.h: save gathers, load scatters; with MTP the head's hidden row
 // and KV layer, card 0's - the cards' are the same bytes), and prefill's block hook (runtime/prefill/tp_prefill.cc).
 //
-// **DFlash (spec 19 v3c).** With a TpTapDrafter (runtime/tap_drafter.h; runtime::dflash::TpDFlashDrafter) the drafter
+// **DFlash.** With a TpTapDrafter (runtime/tap_drafter.h; runtime::dflash::TpDFlashDrafter) the drafter
 // is split over both cards like the target, and Engine's tap-drafter contract runs on both:
 //   verify(k)        each card's tap verify list at M = k + 1 (runtime::build_tp_verify_taps: the TP walk over the
 //                    drafter's 8 GDN slots, the taps copied from the card's own residual into its drafter half), after
@@ -92,7 +91,7 @@ namespace runtime {
 
 struct TpPrefill;   // runtime/prefill/tp_prefill.cc
 
-// Decision D1 (plan 17b's review): the crossing a `--parallel tp` engine runs. One constant. The rule
+// review: the crossing a `--parallel tp` engine runs. One constant. The rule
 // recorded with the decision - slices (bitwise one card) unless they cost more than ~5 % against folded - chose folded
 // on row 79's first measurement (2026-11-10, depth 4096, interleaved, median of 3: one card 33.5 t/s, slices 50.0
 // (1.49x), folded 53.9 (1.61x): slices 7.3 % slower). Folded is bitwise between the cards and judged against one card
@@ -103,7 +102,7 @@ struct TpOptions {
   uint32_t timeout_ms = 30000;                  // one step's fence wait (a step is ~18 ms)
   uint32_t spin_limit = tp::kDefaultSpinLimit;  // flag loads one wait spins before it gives up
   bool debug_resid = false;                     // the per-layer residual tap on both cards (T1 / T2 tests)
-  // Spec 17c's timing seam (tp_prefill_test `time`): the prefill appends no crossing and no wait for one - each fold
+  // timing seam (tp_prefill_test `time`): the prefill appends no crossing and no wait for one - each fold
   // adds whatever its landing slot holds - so the wall is the cards' compute alone. The numbers are WRONG; never set
   // outside that measurement.
   bool prefill_timing_no_crossing = false;
@@ -114,7 +113,7 @@ class TpEngine {
   // `cards` are loader::load_tp's rank 0 (on d0) and rank 1 (on d1), one crossing, loaded at `max_len`. `d1` is a
   // view of d0's context. Throws when either card cannot access the other's memory (each card writes the other's
   // landing buffer).
-  // `drafter` (spec 19 v3c, `--spec dflash`): borrowed, it must outlive the engine; its halves' tap buffers are bound
+  // `drafter` (`--spec dflash`): borrowed, it must outlive the engine; its halves' tap buffers are bound
   // into the verify lists here, then drafter->attach(engine) captures its draft lists (TpDFlashDrafter).
   TpEngine(l0::Context& d0, l0::Context& d1, std::array<loader::LoadedModel, 2> cards, uint32_t max_len,
            const TpOptions& opt = {}, KvCache kv = default_kv_cache(), TpTapDrafter* drafter = nullptr);
@@ -127,7 +126,7 @@ class TpEngine {
   void reset();
   // With MTP each id runs verify(0) + commit(0) (pos 0: the plain list and the hidden copy) - Engine's rule.
   void ingest(const std::vector<uint32_t>& ids);
-  // Spec 17c: the prompt by prefill on both cards (the header's **Prefill**), from pos(): afterwards pos() is
+  // the prompt by prefill on both cards (the header's **Prefill**), from pos(): afterwards pos() is
   // pos + ids.size() and the first generated id is in both Controls' cur_token, as after ingest(). `chunk` (0 = the
   // cap) bounds a chunk's rows. prepare_prefill() allocates the scratch, the crossing's buffers and events (prefill()
   // calls it; the CLI calls it before its timed window); set_prefill_chunk_cap (2048 or 4096) before it.
@@ -143,7 +142,7 @@ class TpEngine {
   bool prefill_overlaps() const;
   std::vector<uint32_t> generate(uint32_t n, const std::function<void(uint32_t)>& on_token = {});
   void set_token(uint32_t id);   // the pending id, into both Controls
-  uint32_t pending() const;      // spec 17d: the pending id (both Controls hold it)
+  uint32_t pending() const;      // the pending id (both Controls hold it)
   double last_tok_per_s() const { return last_tok_per_s_; }
   double last_gen_ms() const { return last_gen_ms_; }
   double last_fence_ms() const { return last_fence_ms_; }
@@ -158,11 +157,11 @@ class TpEngine {
   const loader::LoadedModel& model(uint32_t card) const;
   l0::Context& context(uint32_t card) const;
 
-  // Spec 7's host layouts of ONE card (runtime/tp_gather.h): the same bytes Engine::save_state / save_kv write at the
+  // host layouts of ONE card (runtime/tp_gather.h): the same bytes Engine::save_state / save_kv write at the
   // same position on one card - bitwise equal under the slices crossing.
-  // Spec 17d: with MTP the state ends with the head's hidden row h_{pos-1} and the KV carries the head's layer after
+  // with MTP the state ends with the head's hidden row h_{pos-1} and the KV carries the head's layer after
   // the last FA layer (Engine's MTP layouts); load_* are the scatters - state into slot 0 of each card (gdn_live 0),
-  // pos set, n_active 0, cur_token NOT restored (prefill at least one id after a restore, spec 7 §3.3).
+  // pos set, n_active 0, cur_token NOT restored (prefill at least one id after a restore).
   static constexpr uint32_t kBlock = 2048;   // Engine::kBlock
   size_t state_bytes() const;
   size_t kv_bytes(uint32_t n_pos) const;
@@ -170,38 +169,38 @@ class TpEngine {
   void save_kv(uint32_t begin, uint32_t end, void* host) const;
   void load_state(const void* host, uint32_t pos);
   void load_kv(uint32_t begin, uint32_t end, const void* host);
-  // Spec 7 §3.2 under TP (runtime/prefill/tp_prefill.cc): called after a pair of chunks that ends on a block end of
+  // under TP (runtime/prefill/tp_prefill.cc): called after a pair of chunks that ends on a block end of
   // the hook's stride (both cards finished it), and after the prompt's end - Engine's contract. The stride is a
-  // pair's rows rounded up to whole blocks (2 x the chunk cap: 4096 at cap 2048 - plan 5d's rule (A) for a chunk
-  // wider than a block), one block over the prompt's last prefill_tail() positions (open-work 29); a pair never
+  // pair's rows rounded up to whole blocks (2 x the chunk cap: 4096 at cap 2048 - rule (A) for a chunk
+  // wider than a block), one block over the prompt's last prefill_tail() positions; a pair never
   // straddles one.
   using BlockHook = std::function<void(uint32_t end_pos, bool is_block_end)>;
   void set_block_hook(BlockHook hook) { block_hook_ = std::move(hook); }
 
-  // --- spec 17d: MTP (the header's **MTP**) ------------------------------------------------------------------------
+  // --- MTP (the header's **MTP**) ------------------------------------------------------------------------
   static constexpr uint32_t kMaxDraft = MtpBuffers::kMaxK;   // 3
   bool mtp() const { return mtp_; }
-  // The deepest k verify() takes: kMaxDraft with the MTP head, the drafter's max_k() with a drafter (spec 19 v3c).
+  // The deepest k verify() takes: kMaxDraft with the MTP head, the drafter's max_k() with a drafter.
   uint32_t max_draft() const;
   uint32_t max_verify_k() const;
-  // `more` (open-work 13): Engine::draft's - the head's probability for the merged draft from both cards' halves.
+  // `more`: Engine::draft's - the head's probability for the merged draft from both cards' halves.
   void draft(uint32_t k, const std::function<uint32_t(uint32_t)>& pick = {},
              const std::function<bool(uint32_t, float)>& more = {});
   bool draft_probs() const;
   const std::vector<uint32_t>& draft_ids() const { return draft_ids_; }
   void verify(uint32_t k);
   const uint32_t* verify_ids() const;   // the merged argmax of each verify row (both Controls hold it)
-  // `defer_projection` (spec 19 v3c, a drafter only): the projection of the committed rows rides at the front of the
+  // `defer_projection` (a drafter only): the projection of the committed rows rides at the front of the
   // next submit; snapshots, prefill and reset materialise or drop it as Engine's.
   void commit(uint32_t j, uint32_t next_token, bool defer_projection = false);
   void set_draft_input(uint32_t i, uint32_t id);   // cur_token[1 + i] of both Controls (prompt lookup's drafts)
-  // --- spec 19 v3c: DFlash (the header's **DFlash**) ------------------------------------------------------------
+  // --- DFlash (the header's **DFlash**) ------------------------------------------------------------
   bool has_drafter() const { return drafter_ != nullptr; }
   TpTapDrafter* tap_drafter() const { return drafter_; }
   const dflash::DFlashDraftOut& draft_tap(uint32_t k, float temperature, uint64_t seed);
   bool tap_samples() const { return drafter_ && drafter_->samples(); }
   uint64_t drafter_key() const { return drafter_ ? drafter_->key() : 0; }
-  uint32_t drafter_window() const { return drafter_ ? drafter_->card(0).window() : 0; }   // spec 19f's lookup policy
+  uint32_t drafter_window() const { return drafter_ ? drafter_->card(0).window() : 0; }   // lookup policy
   void flush_projection();
   // The crossing a card's lists use (TpDFlashDrafter's draft lists cross through the same landing buffers and
   // counters), and the drafter's GDN state slots 1..7 of a card (tests).
@@ -214,7 +213,7 @@ class TpEngine {
   // at ::profile_m - one ProfileEvents a card, on its context). Session state is untouched.
   void recapture_verify(const std::array<CaptureOptions, model::kTpSize>& opt);
 
-  // The last step's logits, `rows` full rows of kVocab: each row card 0's half then card 1's (D9: the gather).
+  // The last step's logits, `rows` full rows of kVocab: each row card 0's half then card 1's (the gather).
   void read_logits_into(float* host, uint32_t rows = 1) const;
   void read_draft_logits_into(float* host, uint32_t i) const;   // draft i's full row, the same gather
   float* host_rows(size_t floats);   // pinned host rows of the one context (either card's copies reach them)
@@ -232,7 +231,7 @@ class TpEngine {
   std::string memory_line(uint32_t card) const;
 
   // T4's test hook: the next step submits only the other card's list - card `card`'s parts never arrive. The step
-  // must throw within the bounds, never hang; reset() recovers. Spec 17d: a verify (or draft) step too.
+  // must throw within the bounds, never hang; reset() recovers. a verify (or draft) step too.
   void drop_next(uint32_t card) { drop_ = int(card); }
   // tp_prefill_test's timing seam (TpOptions::prefill_timing_no_crossing) switched between calls.
   void set_options_for_test(const TpOptions& o) { opt_ = o; }
@@ -240,9 +239,9 @@ class TpEngine {
  private:
   struct Card;
   void step_once();
-  // Spec 17d: one step of the given lists (each card's), bounded as step_once; with `crossings` (a decode or verify
+  // one step of the given lists (each card's), bounded as step_once; with `crossings` (a decode or verify
   // list) the cards' state words are read and the head's rows merged after the fences (a draft list merges itself).
-  // Spec 19 v3c: `heads` false - the crossings' state words checked without the head merge (a draft list's);
+  // `heads` false - the crossings' state words checked without the head merge (a draft list's);
   // `front` - lists submitted before each card's own in the same execute (a deferred projection, the drafter's tails).
   using Front = std::array<std::inplace_vector<l0::CmdList*, 2>, model::kTpSize>;   // a card's projection, its tail
   void run_lists(const std::array<l0::CmdList*, model::kTpSize>& lists, bool crossings, const char* what,
@@ -251,8 +250,8 @@ class TpEngine {
   void mtp_normalise_live();
   void require_mtp(const char* what) const;
   void capture_mtp_lists(uint32_t card);
-  void capture_tap_lists(uint32_t card, const CaptureOptions& opt);   // spec 19 v3c
-  void drafter_project_staged(uint32_t from, uint32_t pos, uint32_t n);   // spec 19 v3c, tp_prefill.cc
+  void capture_tap_lists(uint32_t card, const CaptureOptions& opt);
+  void drafter_project_staged(uint32_t from, uint32_t pos, uint32_t n);   // tp_prefill.cc
   void require_spec(const char* what) const;                          // MTP or a drafter
   Front take_front(bool tails);
   void merge_heads();
@@ -270,18 +269,18 @@ class TpEngine {
   int drop_ = -1;
   std::array<bool, model::kTpSize> pending_{};
   double last_tok_per_s_ = 0.0, last_gen_ms_ = 0.0, last_fence_ms_ = 0.0;
-  // Spec 17d: MTP's session state (Engine::Seq's for one sequence), the hook, the pinned rows.
+  // MTP's session state (Engine::Seq's for one sequence), the hook, the pinned rows.
   static constexpr uint32_t kNoVerify = 0xFFFFFFFFu;
   bool mtp_ = false;
   uint32_t verify_k_ = kNoVerify, verify_pos_ = 0;
   std::vector<uint32_t> draft_ids_;
-  // Spec 19 v3c: the borrowed drafter, its deferred projection (each card's list) and its pending tails.
+  // the borrowed drafter, its deferred projection (each card's list) and its pending tails.
   TpTapDrafter* drafter_ = nullptr;
   std::array<l0::CmdList*, model::kTpSize> pending_projection_{};
   std::array<l0::CmdList*, model::kTpSize> pending_tail_{};
   BlockHook block_hook_;
   [[=gs::Outside("pinned host memory: outside the device plan")]] std::unique_ptr<l0::Mem> host_rows_;
-  // Spec 17c: the prefill half (allocated by prepare_prefill; deleted through the pointer prefill code set, so this
+  // the prefill half (allocated by prepare_prefill; deleted through the pointer prefill code set, so this
   // archive needs none of it), its chunk cap and each card's device bytes (memory_use). Declared after cards_: it
   // goes first.
   uint32_t pf_cap_;

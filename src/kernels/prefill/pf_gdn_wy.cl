@@ -53,13 +53,13 @@
 //       Q4 w[i][k]  = rne(SUM_{j<=i} T[i][j] * f32(kb[j][k])) wy_fast.py:112
 //     They are kept because they are the reference vLLM runs, and they are the
 //     dominant term of the numerics band
-//     (docs/prefill-l1-preregistration-2026-09-05.md §2.2). Each expression is
+//     (docs/prefill-l1-preregistration-2026-09-05.md). Each expression is
 //     rounded ONCE, at its end, as FLA's `.to(dtype)` does.
 //   * `T` is **fp32**, deviating from FLA's `solve_tril(..., output_dtype =
-//     k.dtype)` (chunk.py:47-49) - plan 6b ruling R8, deliberate and recorded.
+//     k.dtype)` (chunk.py:47-49) - deliberate and recorded.
 
 // Unset GDN_K_HEADS / GDN_V_HEADS (every Qwen3.8 and Agnes command line) these are
-// Qwen3.8's, token for token; spec 15d: -DGDN_K_HEADS / -DGDN_V_HEADS give another
+// Qwen3.8's, token for token; -DGDN_K_HEADS / -DGDN_V_HEADS give another
 // model's (Ornith 16 / 32: conv rows 8192, 2 v-heads per k-head), named `_GK<k>V<v>`.
 #ifndef GDN_V_HEADS
 #define HEADS 48
@@ -92,13 +92,13 @@
 #define WG_TRI 256        /* pf_gdn_A / pf_gdn_A2 / pf_gdn_wu */
 #define WG_SOLVE 64       /* one lane per column j */
 
-/* pf_gdn_A2's / pf_gdn_A's quadrant tiling after ruling A28 - see (2) below. */
+/* pf_gdn_A2's / pf_gdn_A's quadrant tiling after the quadrant retiling - see (2) below. */
 #define AQ 32             /* quadrant edge: CT / 2, so grid.z is 2 x 2 */
 #define ASG 16            /* SIMD16 - the deliberate width, see (2) */
 #define TI 2              /* output positions per work-item */
 #define TJ 2              /* output columns per work-item */
 
-/* pf_gdn_wu's tiling after ruling A27 - see the header block above (4). */
+/* pf_gdn_wu's tiling after the retiling - see the header block above (4). */
 #define SG 16             /* SIMD16: 16 subgroups of 16 lanes - MEASURED, see (4) */
 #define WU_COLS 64        /* output columns per work-group: 128 / 2 (grid.z) */
 #define TS_LD 68          /* TsT's row stride: 64 padded to a multiple of 4 */
@@ -133,7 +133,7 @@ inline float band_dot(__local const ushort* restrict a, __local const ushort* re
 
 // ---------------------------------------------------------------------------
 // `band_dot`'s tree, for a TI x TJ = 2 x 2 output TILE, over fp32 rows already
-// staged in SLM (ruling A28). `a0`/`a1` are the tile's two LEFT rows (already
+// staged in SLM. `a0`/`a1` are the tile's two LEFT rows (already
 // carrying `ascale`, which is why there is no scale parameter here), `b0`/`b1`
 // its two RIGHT rows; the result is
 //     .s0 = a0.b0   .s1 = a0.b1   .s2 = a1.b0   .s3 = a1.b1
@@ -194,7 +194,7 @@ inline void stage_rows(__global const ushort* restrict xb, uint base_m, uint L, 
 // ---------------------------------------------------------------------------
 // (1) A[i][j] = beta[i] * (k_i . k_j) * exp(gc[i] - gc[j])   for i > j, else 0.
 //
-//     REWRITTEN under ruling A28 (2026-09-05), the same treatment as (2) below
+//     REWRITTEN under (2026-09-05), the same treatment as (2) below
 //     and for the same measured reason: as delivered this was
 //     `for (p = lid; p < CT*CT; p += 256)` -- one output per work-item per step,
 //     with no tile -- an 898-instruction hot loop at **14.5% FMA density**, 57%
@@ -298,7 +298,7 @@ __kernel void pf_gdn_A(__global const ushort* restrict xb,
 }
 
 // ---------------------------------------------------------------------------
-// (1b) `pf_gdn_A` EXACTLY as it stood before ruling A28's rewrite, kept as the
+// (1b) `pf_gdn_A` EXACTLY as it stood before rewrite, kept as the
 //      bitwise reference for `tests/prefill/gdn_wy_test.cc` case 7 and launched
 //      by nothing else. Its grid is (48, nchunks, 1).
 // ---------------------------------------------------------------------------
@@ -337,7 +337,7 @@ __kernel void pf_gdn_A_legacy(__global const ushort* restrict xb,
 //     Identical to (1) except: the left operand is q scaled by Q_SCALE, there
 //     is no beta[i] factor, and the mask INCLUDES the diagonal.
 //
-//     REWRITTEN under ruling A28 (2026-09-05): a QUADRANT grid, fp32 operands
+//     REWRITTEN under (2026-09-05): a QUADRANT grid, fp32 operands
 //     in SLM, and a 2 x 2 output tile.
 //     ------------------------------------------------------------------------
 //     As delivered this was `for (p = lid; p < CT*CT; p += 256)` -- one output
@@ -386,12 +386,11 @@ __kernel void pf_gdn_A_legacy(__global const ushort* restrict xb,
 //       Four `fma` per four operand values takes the density to ~67%.
 //
 //     **A FIFTH change, 2026-09-05, item 0 of the DPAS-scan task: the staging
-//     loop above is now `pf_gdn_A`'s** (docs/prefill-gdn-scan-dpas-2026-09-05.md
-//     §1). As first built it was `for (p = lid; p < AQ*DIM; p += 256)` - one
+//     loop above is now `pf_gdn_A`'s** (docs/prefill-gdn-scan-dpas-2026-09-05.md). As first built it was `for (p = lid; p < AQ*DIM; p += 256)` - one
 //     value per array per iteration with the `< L` test written as a ternary
 //     around a *load*, which IGC has to branch on - and the Xe2 ISA measured its
 //     body at **53 instructions per iteration, 848 per work-item, 47% of the
-//     kernel** (docs/prefill-gdn-a2a-simd32-2026-09-05.md §4.2). `pf_gdn_A`
+//     kernel** (docs/prefill-gdn-a2a-simd32-2026-09-05.md). `pf_gdn_A`
 //     below was written the other way BEFORE it was built and measured 339.
 //     The back-port is exactly that text: clamp the ROW (`min(gi, L-1)` is
 //     always live, so the global read is unconditional and in bounds and the
@@ -471,7 +470,7 @@ __kernel void pf_gdn_A2(__global const ushort* restrict xb,
 }
 
 // ---------------------------------------------------------------------------
-// (2c) `pf_gdn_A2_hilo` - the walk's A2 since open-work 3n (2026-11-10): `pf_gdn_A2`
+// (2c) `pf_gdn_A2_hilo` - the walk's A2 since the packed-A2 change (2026-11-10): `pf_gdn_A2`
 //      above, the same grid, staging, `tile_dot`, gate and mask, line for line,
 //      with ONE difference: instead of storing the fp32 value it stores the scan's
 //      DPAS B-operand words for it, `hi = rne(v)` and `lo = rne(v - hi)`, the split
@@ -557,7 +556,7 @@ __kernel void pf_gdn_A2_hilo(__global const ushort* restrict xb,
 }
 
 // ---------------------------------------------------------------------------
-// (2b) `pf_gdn_A2` EXACTLY as it stood before ruling A28's rewrite, kept as the
+// (2b) `pf_gdn_A2` EXACTLY as it stood before rewrite, kept as the
 //      bitwise reference for `tests/prefill/gdn_wy_test.cc` and launched by
 //      nothing else -- `src/runtime/prefill/gdn.cc` binds only the tiled kernel
 //      above. Its grid is (48, nchunks, 1).
@@ -602,7 +601,7 @@ __kernel void pf_gdn_A2_legacy(__global const ushort* restrict xb,
 //     **THE SIGN.** FLA negates `A` on the way in - `solve_tril.py:82` is
 //     `b_A = -tl.where(m_A, b_A, 0)` - so with `A` stored positive by
 //     `pf_gdn_A` (as `chunk_scaled_dot_kkt.py` stores it), the object this
-//     kernel produces is `(I + A)^-1`. Plan 6b's algebra section writes
+//     kernel produces is `(I + A)^-1`. algebra section writes
 //     `T = (I - A)^-1`, which is a **transcription error in the plan**: at
 //     L = 2 the recurrence needs the coefficient on `Delta_0` in `vn_1` to be
 //     `-beta_1 exp(g_1) (k_1 . k_0)`, i.e. exactly `-A[1][0]`, and
@@ -696,7 +695,7 @@ __kernel void pf_gdn_solve(__global float* restrict A, uint c_count) {
 //      alternative -- a private `float t[CT]` indexed by a runtime `l` -- is
 //      the canonical pattern IGC lowers to scratch, and scratch would be
 //      slower than the SLM read it replaces. Which one is right is a
-//      compiler-evidence question, and §7's evidence gate answers it on
+//      compiler-evidence question, answered on
 //      measured spill; this entry is the one that cannot spill.
 // ---------------------------------------------------------------------------
 __attribute__((reqd_work_group_size(WG_SOLVE, 1, 1)))
@@ -736,7 +735,7 @@ __kernel void pf_gdn_solve_register(__global float* restrict A, uint c_count) {
 // ---------------------------------------------------------------------------
 // (4) vb/kb (Q1/Q2), then u = T*vb and w = T*kb (Q3/Q4), stored bf16.
 //
-//     REWRITTEN under ruling A27 (2026-09-05): an output tile, fp32 operands in
+//     REWRITTEN under (2026-09-05): an output tile, fp32 operands in
 //     SLM, and a MIRROR-PAIRED position block.
 //     ------------------------------------------------------------------------
 //     As delivered by L1-core this was `for (p = lid; p < L*DIM; p += 256)` -
@@ -745,8 +744,7 @@ __kernel void pf_gdn_solve_register(__global float* restrict A, uint c_count) {
 //     `vbs[j*128+x]` and `kbs[j*128+x]` (bf16, each needing the `shl`/`mov`
 //     widen) for **2 FMAs**, with `Ts[i][j]` re-loaded for every `x` and
 //     `vb[j][x]` for every `i`. It measured **2.0595 ms per GDN layer per chunk
-//     = 0.79 TFLOP/s** on 1.636 GFLOP (docs/prefill-gdn-scan-2026-09-05.md
-//     §5.1), ~18% FMA density.
+//     = 0.79 TFLOP/s** on 1.636 GFLOP (docs/prefill-gdn-scan-2026-09-05.md), ~18% FMA density.
 //
 //     Four changes, and nothing else:
 //
@@ -800,7 +798,7 @@ __kernel void pf_gdn_solve_register(__global float* restrict A, uint c_count) {
 //     A28 4.2 derived that dropping to SIMD32 (which is what the legacy entry
 //     point below compiles as) would cost 0.465 ms/layer/chunk against the
 //     tiled SIMD16 kernel's 0.9298, and named register pressure as its risk.
-//     Ruling A28 option (b) built it and MEASURED **1.1505 ms - 1.24x SLOWER**
+//     Option (b) built it and MEASURED **1.1505 ms - 1.24x SLOWER**
 //     (docs/prefill-gdn-a2a-simd32-2026-09-05.md 2). It was reverted by the
 //     pre-registered decision rule. Both halves of the named risk fired:
 //       * no spill (`-abortOnSpill 4` would have failed the build), but the
@@ -941,7 +939,7 @@ __kernel void pf_gdn_wu(__global const ushort* restrict xb,
 }
 
 // ---------------------------------------------------------------------------
-// (4b) `pf_gdn_wu` EXACTLY as it stood before ruling A27's rewrite, kept as the
+// (4b) `pf_gdn_wu` EXACTLY as it stood before rewrite, kept as the
 //      bitwise reference for `tests/prefill/gdn_wy_test.cc` and launched by
 //      nothing else - `src/runtime/prefill/gdn.cc` binds only the tiled kernel
 //      above. Its grid is (48, nchunks, 1): one work-item owns all 128 columns.

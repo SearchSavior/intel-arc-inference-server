@@ -1,5 +1,5 @@
 #pragma once
-// Spec 19b: tests/loader/dflash_ref_fixture.safetensors (tools/oracle/dflash_fixture.py) read into the host twin's
+// tests/loader/dflash_ref_fixture.safetensors (tools/oracle/dflash_fixture.py) read into the host twin's
 // structures (tests/kernels/dflash_ref.h) - read by dflash_ref_test (the twin vs dflash_ref.py).
 #include <cstdint>
 #include <cstring>

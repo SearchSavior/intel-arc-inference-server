@@ -1,5 +1,5 @@
-// q4_qsa_attn.cl - spec 21-QFN-v1c: Qwen3.8-Flash-Next's QSA decode attention over a SELECTED position list (spec 21-QFN-v1
-// §4.2, decision 10: one kernel at every depth - below 2052 visible positions the list is the identity), spec 10
+// q4_qsa_attn.cl - Qwen3.8-Flash-Next's QSA decode attention over a SELECTED position list:
+// one kernel at every depth - below 2052 visible positions the list is the identity;
 // v2's structure (attn_v2.cl / kol_attn.cl: waves of 16 positions, sub-group block reads of K, a fixed-order
 // online softmax in fp32, the slices merged ascending) carried to a gathered list. attn_v2.cl and kol_attn.cl are
 // untouched.
@@ -27,11 +27,10 @@
 // reference's tail: out = rne(f32(rne(o)) x rne(sigmoid(gate))) (`attn_output * torch.sigmoid(gate)` in bf16,
 // M:889-892; the sigmoid through exp_torch, Sleef's expf u10).
 //
-// Flash keeps the probabilities in fp32 (one rounding at the end); the reference rounds scores and
-// probabilities to bf16 (q4_qsa_attn_eager.cl behind B70_Q4_ATTN=eager). Card only: sub-group shuffles,
+// Flash keeps the probabilities in fp32 (one rounding at the end). Card only: sub-group shuffles,
 // reductions and block reads.
 //
-// **KV8** (plan 21-QFN-v3a, `--kv-cache int8`; the `_KV8` binaries, unset in every other): the rotated int8 cache
+// **KV8** (`--kv-cache int8`; the `_KV8` binaries, unset in every other): the rotated int8 cache
 // (kv8_scheme.h, src/common/kv8.h's scheme: kv8.cl's attn_prep_kv8 writes it at this family's heads). attn_q is the
 // ROTATED q (fp32); kv_k / kv_v are int8 [max_len][KV_HEADS][256] with fp16 scales k_scale / v_scale
 // [max_len][KV_HEADS] (two more arguments, last). A position's K row is one 16-byte block read a lane (the same dims a
@@ -55,7 +54,7 @@
 #if M < 1 || M > 4
 #error "q4_qsa_attn: M is 1..4"
 #endif
-// Plan 21-QFN-v2b: a tensor-parallel card's heads (12 q / 1 kv) come in as -DQ4_Q_HEADS / -DQ4_KV_HEADS; unset, one card's.
+// a tensor-parallel card's heads (12 q / 1 kv) come in as -DQ4_Q_HEADS / -DQ4_KV_HEADS; unset, one card's.
 #ifdef Q4_Q_HEADS
 #define Q_HEADS Q4_Q_HEADS
 #define KV_HEADS Q4_KV_HEADS

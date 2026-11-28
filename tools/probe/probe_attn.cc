@@ -1,6 +1,6 @@
 // probe_attn: what does `attn_decode`'s 224 µs/launch buy?
 //
-// Spec 1.5's re-assessment memo (§5.2) ranks this measurement above every
+// re-assessment memo ranks this measurement above every
 // design on its menu: `attn_decode` is 3.585 ms/token - 9.9% of the step and
 // the largest non-GEMV row - and **four pre-registered cost models have died on
 // it** (docs/15, "What the measurement says that nothing else did", the four models). Nobody knows what the

@@ -1,26 +1,26 @@
-// Open-work 27 on the card, through EngineAdapter - what b70-serve --spec auto / mtp's loop calls with prompt lookup
+// on the card, through EngineAdapter - what b70-serve --spec auto / mtp's loop calls with prompt lookup
 // inside MTP, no HTTP: the engine with the MTP head (the int8 head, bf16 KV), server::LookupInDFlash with no window
 // over a server::PromptLookup exactly as Server::generate drives them, and the MTP iterations' per-step draft choice
 // (server::StepK over MtpCost::int8_head, step_chosen) as the greedy server runs them.
 //
-//   D2   greedy, 256 ids, against the plain step() loop of the same engine on the three golden prompts, the 36 A4
+//   Greedy: 256 ids, against the plain step() loop of the same engine on the three golden prompts, the 36 A4
 //        tool-call prompts and the edit / copy set's 8k / 32k prompts (tests/golden/edit-copy: long repeats, where
 //        lookup enters). The bar is every speculative arm's (dflash_lookup_gpu_test's): identity, or - from the first
-//        divergence - the f32 judge rejects no more of its ids than of the plain run's (spec 28 N6,
+//        divergence - the f32 judge rejects no more of its ids than of the plain run's (
 //        tests/server/spec_judge.h), the golden tie rule without a judge; the tie census printed. Per prompt: lookup
 //        iterations / ids in lookup, MTP iterations, ids an iteration; per edit / copy prompt also plain --spec mtp's
 //        (per-step choice, no lookup) ids an iteration and the host-timed ms an id of plain / mtp / mtp-lookup
 //        (busy-machine timing, informational: the server A/B is the measurement).
-//   H    the head stays warm after an mtp-lookup run that used lookup (reemit-8k, 256 ids); open-work 30 (1):
+//   H    the head stays warm after an mtp-lookup run that used lookup (reemit-8k, 256 ids); (1):
 //        (a) no stale row, threshold-free: the run twice, the head's KV cache filled with two different junk patterns
 //            between reset and prefill - every K and V row the run writes (the prompt's and the generated positions')
 //            bitwise equal between the two, the ids too. A row the run never writes keeps its junk and differs.
 //        (b) the head drafts as well after lookup runs: its acceptance (drafts accepted / drafted) over the first
 //            kAfterLookup MTP iterations after each lookup run, against plain --spec mtp's over its whole runs, both
-//            summed over D2's edit / copy prompts (reemit-8k alone has no MTP iteration after a lookup run), at
+//            summed over the greedy check's edit / copy prompts (reemit-8k alone has no MTP iteration after a lookup run), at
 //            least kAfterLookupBar x it.
 //        Printed only: each generated position's head K row against plain --spec mtp's and plain decode's (cosine,
-//        bitwise count; the 16-row list's attention is another kernel than the 4-row lists', open-work 28). A
+//        bitwise count; the 16-row list's attention is another kernel than the 4-row lists'). A
 //        truncate_to inside a lookup burst, then continued: the ids equal the untruncated run's.
 //   S    a seeded sampled mtp-lookup run (T 0.7, top-k 20, top-p 0.95; its MTP iterations step_many at AdaptiveK's K,
 //        as the server's) twice from fresh adapters: ids bitwise; its lookup share printed.
@@ -155,7 +155,7 @@ Gen generate_plain(EngineAdapter& a, const std::vector<uint32_t>& prompt, uint32
   return g;
 }
 
-// Server::generate's loop with lookup inside MTP, minus the text (open-work 28: with the engine's wide list, the long
+// Server::generate's loop with lookup inside MTP, minus the text (with the engine's wide list, the long
 // runs' 16-row verifies and the head-confirmed entries, through step_drafts_or_confirmed as the server): greedy requests' MTP iterations by the per-step
 // choice, sampled ones by AdaptiveK. `cut`: the first lookup burst of >= 3 ids is truncated to 2. `after_reset` runs
 // between reset and prefill; `after_lookup` counts the first kAfterLookup MTP iterations after each lookup run.
@@ -277,9 +277,9 @@ int main(int argc, char** argv) {
   bool ok = true;
   server::Sampling greedy;
 
-  // `H` as the second argument: part H alone (open-work 28's head-row diagnosis).
+  // `H` as the second argument: part H alone (head-row diagnosis).
   const bool only_h = argc > 2 && std::string(argv[2]) == "H";
-  // --- D2 -------------------------------------------------------------------------------------------------
+  // --- greedy ----------------------------------------------------------------------------------
   uint64_t fails = 0, far_lookup_iters = 0, tot_iters = 0, tot_lookup_ids = 0, tot_ids = 0, ties = 0, beyond = 0,
            judged = 0;
   Accept after_far, mtp_far;   // H (b): the head after lookup runs, plain --spec mtp, both over the edit / copy prompts
@@ -293,7 +293,7 @@ int main(int argc, char** argv) {
                                                              uint32_t(model::Qwen35::kVocabUsed),
                                                              spec_judge::engine_plain_row(
                                                                  e, p.ids, uint32_t(model::Qwen35::kVocab)));
-    std::printf("D2 %-28s %s, %llu iterations (%llu lookup, %llu ids in lookup), %.2f ids an iteration",
+    std::printf("greedy %-28s %s, %llu iterations (%llu lookup, %llu ids in lookup), %.2f ids an iteration",
                 p.name.c_str(), sv.line().c_str(),
                 (unsigned long long)g.iters, (unsigned long long)g.lookup_iters, (unsigned long long)g.lookup_ids,
                 double(kGen) / double(std::max<uint64_t>(1, g.iters)));
@@ -316,15 +316,15 @@ int main(int argc, char** argv) {
     tot_lookup_ids += g.lookup_ids;
     tot_ids += kGen;
   }
-  std::printf("D2: %llu failing runs (spec 28 N6); tie census %llu near-ties, %llu beyond the 1-ulp rule, %llu judged "
+  std::printf("greedy: %llu failing runs (the f32 judge, else the tie rule); tie census %llu near-ties, %llu beyond the 1-ulp rule, %llu judged "
               "by f32; %.2f ids an iteration, %.1f %% of the ids from lookup; lookup iterations on the "
               "edit / copy prompts %llu (busy-machine timing above, informational)\n",
               (unsigned long long)fails, (unsigned long long)ties, (unsigned long long)beyond,
               (unsigned long long)judged, double(tot_ids) / double(tot_iters), 100.0 * tot_lookup_ids / tot_ids,
               (unsigned long long)far_lookup_iters);
   ok &= fails == 0;
-  ok &= only_h || far_lookup_iters > 0;   // the long repeats entered lookup (else D2 proved nothing new)
-  // H (b), from D2's runs: the head's acceptance after lookup runs against plain --spec mtp's on the same prompts
+  ok &= only_h || far_lookup_iters > 0;   // the long repeats entered lookup (else the greedy check proved nothing new)
+  // H (b), from the greedy runs: the head's acceptance after lookup runs against plain --spec mtp's on the same prompts
   const bool accept_ok = after_far.iters > 0 && after_far.rate() >= kAfterLookupBar * mtp_far.rate();
   if (!only_h)
     std::printf("H (b): the head's acceptance over the first %u MTP iterations after each lookup run (the edit / copy "
@@ -373,7 +373,7 @@ int main(int argc, char** argv) {
                 g.ids == g2.ids ? "identical" : "DIFFER", stale_prompt, b, stale_gen, end - b, first_stale,
                 stale_ok ? "no stale row" : "STALE");
     ok &= g.lookup_iters > 0 && stale_ok;
-    // Printed only (open-work 28's numbers): the generated positions' head K rows against plain --spec mtp's, and
+    // Printed only (numbers): the generated positions' head K rows against plain --spec mtp's, and
     // plain one-row decode's against MTP's on the same prompt.
     const Gen p1 = generate_plain(mtp, prompt, kGen, greedy, false);
     const std::vector<uint8_t> kv_one = head_rows(mtp, e, b, end);

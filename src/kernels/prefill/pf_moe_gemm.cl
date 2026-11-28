@@ -1,4 +1,4 @@
-// pf_moe_gemm - spec 15d: the GROUPED expert GEMM of a prefill chunk (spec 15 §4.4): ONE
+// pf_moe_gemm - the GROUPED expert GEMM of a prefill chunk: ONE
 // launch covers every expert's tiles. Work-group (tile, n-block) reads its tile's weight
 // block and first sorted row from the tile table pf_moe_sort_mw.cl wrote, and
 // computes that tile's TM = 32 rows x 256 columns of its expert's linear. A padding tile
@@ -13,7 +13,7 @@
 //            4 x 4 float8), its 2D block A read and VNNI-transform B read, its 32-k dpas
 //            body. 4 sub-groups per work-group. B = pf_moe_dequant_*'s bf16 blocks,
 //            expert e at (e - b0) x K x N, row-major [K][N].
-//   I8 = 1   int8 x int8, int32 accumulation (spec 5's h8, pf_int8.cl's pf_gemm_i8): its
+//   I8 = 1   int8 x int8, int32 accumulation (h8, pf_int8.cl's pf_gemm_i8): its
 //            sub-group tile (32 m x 32 n, 4 x 2 int8), its 64-k body; scales only in the
 //            epilogue (acc x ws[n] x xs[row]). 8 sub-groups per work-group. A = the
 //            gathered pf_quant_had rows, xs their per-token scales; B = pf_requant_rot's
@@ -26,7 +26,7 @@
 // SILU_EPI = 0 (bf16 only) is down and writes y = rne(acc) bf16 [rows][N] - the one
 // rounding every consumer of a linear's output applies first (pf_moe_combine's d_b).
 //
-// **Row independence (spec 15d Review Focus 1).** Output row r of a tile is Σ_k A[r][k]
+// **Row independence.** Output row r of a tile is Σ_k A[r][k]
 // B[k][n] through the same dpas instruction sequence whatever the other 31 rows hold:
 // DPAS reduces along K only, a row's accumulator never meets another row's, and the
 // epilogue is per element (its scale is the row's own xs). So permuting the rows inside
@@ -52,7 +52,7 @@
 #define SILU_EPI 0
 #endif
 #if I8 && !SILU_EPI
-#error "pf_moe_gemm: the int8 (h8) form is built for gate||up only (spec 15d: down's K is not whole 1024-k rotation blocks)"
+#error "pf_moe_gemm: the int8 (h8) form is built for gate||up only (down's K is not whole 1024-k rotation blocks)"
 #endif
 #if TM != 32
 #error "pf_moe_gemm: TM must be 32 - one sub-group's row tile is the whole expert tile"
@@ -221,7 +221,7 @@ __kernel void pf_moe_gemm(__global const uint* restrict tiles, __global const us
   // The asymmetry with Bb above is deliberate: `B` is the weight BATCH (rebased at b0, hence
   // e - b0), while `ws` is Int8State::scales_layout1's array over ALL blocks of the layer
   // (runtime/prefill/moe.cc passes it unrebased), hence the global id e. Rebasing this one
-  // too would read another expert's scales the moment b0 != 0 (spec 15d review).
+  // too would read another expert's scales the moment b0 != 0.
   __global const float* restrict wse = ws + (size_t)e * N;
   const float wg = as_float(intel_sub_group_block_read((__global const uint*)(wse + nb)));
   const float wu = as_float(intel_sub_group_block_read((__global const uint*)(wse + nb + 16u)));

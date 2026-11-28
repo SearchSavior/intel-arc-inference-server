@@ -2,7 +2,6 @@
 
 #include <array>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <ranges>
 #include <stdexcept>
@@ -87,13 +86,6 @@ void agree(const SafetensorsSet& st, const std::string& base, Q4Form f, const ch
 
 }  // namespace
 
-bool q4_hc_int8() {
-  const char* e = std::getenv("B70_Q4_HC");
-  if (e == nullptr || *e == '\0' || std::strcmp(e, "bf16") == 0) return false;
-  if (std::strcmp(e, "int8") == 0) return true;
-  throw std::runtime_error(std::string("B70_Q4_HC=") + e + ": expected int8 or bf16 (unset: bf16)");
-}
-
 model::Q4Forms q4_forms(const SafetensorsSet& st, const Qwen4ExpDesc& d) {
   const auto& ts = st.tensors();
   const auto form_of = [&](const std::string& base, const char* what) {
@@ -107,6 +99,16 @@ model::Q4Forms q4_forms(const SafetensorsSet& st, const Qwen4ExpDesc& d) {
   const std::string s0 = Qwen4ExpDesc::layer_prefix(0) + "mlp.shared_expert.gate_proj";
   f.dense = form_of(d0, "dense projection");
   f.shared = form_of(s0, "shared expert");
+  // The model's dense projections and shared experts are int4 g64 (AutoRound's block); only the MTP head's layer is
+  // bf16 (q4_mtp_desc).
+  const auto int4_only = [](Q4Form form, const std::string& name, const char* what) {
+    if (form != Q4Form::Int4)
+      throw std::runtime_error("load_qwen4exp: '" + name + ".weight' is bf16 - this engine serves the export whose " +
+                               what + " are int4 g64 (AutoRound W4A16 g64, urakozz/Qwen3.8-Flash-Next-W4A16-g64-"
+                               "AutoRound-GPTQ)");
+  };
+  int4_only(f.dense, d0, "dense projections");
+  int4_only(f.shared, s0, "shared experts");
   for (uint32_t l = 0; l < d.layers; ++l) {
     const std::string lp = Qwen4ExpDesc::layer_prefix(l);
     if (d.is_qsa(l))
@@ -115,40 +117,30 @@ model::Q4Forms q4_forms(const SafetensorsSet& st, const Qwen4ExpDesc& d) {
       for (const char* n : kGdnDense) agree(st, lp + n, f.dense, "dense projection", d0.c_str());
     for (const char* m : kMlp) agree(st, lp + "mlp.shared_expert." + m, f.shared, "shared expert", s0.c_str());
   }
-  // The main model's routed experts: int4 only, one group size.
-  const std::string e0 = Qwen4ExpDesc::layer_prefix(0) + "mlp.experts.0.gate_proj";
-  f.expert_group = 0;
+  // The main model's routed experts: int4 g64 only.
   for (uint32_t l = 0; l < d.layers; ++l) {
     const std::string lp = Qwen4ExpDesc::layer_prefix(l);
     if (ts.contains(lp + "mlp.experts.gate_up_proj"))
       throw std::runtime_error("load_qwen4exp: '" + lp + "mlp.experts.gate_up_proj' is the bf16 original's fused "
                                "experts - the original is the reference's input, never the engine's (one format: "
-                               "AutoRound int4 g64, or Intel's g128 expanded exactly)");
+                               "AutoRound int4 g64)");
     for (uint32_t e = 0; e < d.experts; ++e)
       for (const char* m : kMlp) {
         const std::string b = lp + "mlp.experts." + std::to_string(e) + "." + m;
         if (ts.contains(b + ".weight"))
           throw std::runtime_error("load_qwen4exp: '" + b + ".weight' is a bf16 routed expert - the main model's "
-                                   "routed experts are int4 (g64, or Intel's g128 expanded at load); a bf16 one is "
-                                   "the reference's input, never the engine's");
+                                   "routed experts are int4 g64; a bf16 one is the reference's input, never the "
+                                   "engine's");
         const auto qw = ts.find(b + ".qweight");
         const auto sc = ts.find(b + ".scales");
         if (qw == ts.end() || sc == ts.end() || qw->second.shape.size() != 2 || sc->second.shape.empty()) continue;
         const uint64_t K = qw->second.shape[0] * 8, rows = sc->second.shape[0];
-        const uint32_t g = rows != 0 && K % rows == 0 ? uint32_t(K / rows) : 0;
-        if (f.expert_group == 0) {
-          if (g != 64 && g != 128)
-            throw std::runtime_error("load_qwen4exp: '" + b + ".scales' has " + std::to_string(rows) + " rows for K = " +
-                                     std::to_string(K) + " - neither g64 nor g128");
-          f.expert_group = g;
-        } else if (g != f.expert_group) {
-          throw std::runtime_error("load_qwen4exp: '" + b + ".scales' is g" + std::to_string(g) + ", but " + e0 +
-                                   " is g" + std::to_string(f.expert_group) +
-                                   " - every routed expert of the checkpoint must share one group size");
-        }
+        if (rows == 0 || K % rows != 0 || K / rows != 64)
+          throw std::runtime_error("load_qwen4exp: '" + b + ".scales' has " + std::to_string(rows) + " rows for K = " +
+                                   std::to_string(K) + " - the routed experts are int4 g64 (" + std::to_string(K / 64) +
+                                   " rows)");
       }
   }
-  if (f.expert_group == 0) f.expert_group = 64;   // no expert shipped: check_names names the first missing one
   // The MTP head's experts (Bf16 when the checkpoint has no head).
   const std::string m0 = "mtp.layers.0.mlp.experts.0.gate_proj";
   f.mtp_experts = ts.contains(m0 + ".qweight") ? Q4Form::Int4 : Q4Form::Bf16;
@@ -246,8 +238,7 @@ void Q4Checkpoint::check_names(bool mtp) const {
   if (n_bad != 0)
     throw std::runtime_error("load_qwen4exp: the checkpoint has " + std::to_string(n_bad) + " tensor(s) " + d_.name +
                              " (model/qwen4exp.h; dense " + model::q4_form_name(d_.forms.dense) + ", shared " +
-                             model::q4_form_name(d_.forms.shared) + ", experts g" +
-                             std::to_string(d_.forms.expert_group) + ") does not describe: " + bad +
+                             model::q4_form_name(d_.forms.shared) + ", experts g64) does not describe: " + bad +
                              (n_bad > 5 ? ", ..." : "") +
                              " - refusing to guess what they are (a quantised router or HC, an extra expert or layer, "
                              "another packing are all outside the one supported format)");
@@ -259,7 +250,7 @@ void Q4Checkpoint::check_names(bool mtp) const {
   }
 }
 
-LinearSrc Q4Checkpoint::int4(const std::string& prefix, uint32_t K, uint32_t N, uint32_t group) {
+LinearSrc Q4Checkpoint::int4(const std::string& prefix, uint32_t K, uint32_t N) {
   LinearSrc s = LinearSrc::classify(set_, prefix);
   if (s.kind != WKind::Int4 || s.packing != Int4Packing::Gptq)
     throw std::runtime_error("load_qwen4exp: '" + prefix + "' is not an int4 GPTQ linear; " + d_.name +
@@ -267,10 +258,9 @@ LinearSrc Q4Checkpoint::int4(const std::string& prefix, uint32_t K, uint32_t N, 
   if (s.K != K || s.N != N)
     throw std::runtime_error("load_qwen4exp: '" + prefix + "' is K=" + std::to_string(s.K) + " N=" + std::to_string(s.N) +
                              ", the descriptor says K=" + std::to_string(K) + " N=" + std::to_string(N));
-  if (s.group != group)
-    throw std::runtime_error("load_qwen4exp: '" + prefix + ".scales' is g" + std::to_string(s.group) + ", expected g" +
-                             std::to_string(group) +
-                             " (int4 g64 everywhere but Intel's routed experts, g128 expanded exactly at load)");
+  if (s.group != 64)
+    throw std::runtime_error("load_qwen4exp: '" + prefix + ".scales' is g" + std::to_string(s.group) +
+                             ", expected g64 (the export is int4 g64 everywhere)");
   for (const std::string& suffix : s.suffixes()) consumed_.insert(prefix + suffix);
   return s;
 }
@@ -311,7 +301,7 @@ void Q4Checkpoint::widen(const TensorInfo& t, float* dst) const {
 }
 
 // Qwen's (1 + w) RMSNorm weight baked to fp32 at load: float(1) + float(w), stored fp32 - the reference
-// computes the whole product in fp32 (loader.cc's SmallBake::OnePlusWFp32, ruling 2026-08-25).
+// computes the whole product in fp32 (loader.cc's SmallBake::OnePlusWFp32).
 void Q4Checkpoint::one_plus_w(const std::string& name, uint32_t n, uint8_t* dst) {
   const TensorInfo t = take(name, n);
   const uint8_t* p = set_.data(t);
@@ -344,7 +334,7 @@ void Q4Checkpoint::dense(const Qwen4ExpDesc& d, const std::string& lp, Q4LinearI
     std::vector<common::Part> parts;
     srcs.reserve(fl.parts.size());
     for (const auto& [part, n] : std::views::zip(fl.parts, part_n)) {
-      srcs.push_back(int4(lp + part, sh.K, n, 64));
+      srcs.push_back(int4(lp + part, sh.K, n));
       parts.push_back({srcs.back().qweight, srcs.back().scales, srcs.back().N});
       L.src_int4_bytes += int4_src_bytes(srcs.back());
     }
@@ -380,15 +370,11 @@ void Q4Checkpoint::hc(const std::string& base, bool inject, std::vector<uint8_t>
     L.src_bf16_bytes += size_t(d_.hc) * HC * 2;
   }
   const LinearSrc up = bf16(base + ".input_mix_weight_up", d_.hc_low, HC);
-  if (o.int8) {   // PERF-66: int8 tiles, their fp16 scales right after them (q4_hc.cl reads them there)
-    quantise_int8_g32_tiled(rows.data(), HC, o.down_n, reinterpret_cast<int8_t*>(out.data() + o.down),
-                            reinterpret_cast<uint16_t*>(out.data() + o.down + size_t(HC) * o.down_n));
-    quantise_int8_g32_tiled(up.weight, d_.hc_low, HC, reinterpret_cast<int8_t*>(out.data() + o.up),
-                            reinterpret_cast<uint16_t*>(out.data() + o.up + size_t(d_.hc_low) * HC));
-  } else {
-    common::repack_bf16_tiled(rows.data(), HC, o.down_n, reinterpret_cast<uint16_t*>(out.data() + o.down));
-    common::repack_bf16_tiled(up.weight, d_.hc_low, HC, reinterpret_cast<uint16_t*>(out.data() + o.up));
-  }
+  // int8 tiles, their fp16 scales right after them (q4_hc.cl reads them there)
+  quantise_int8_g32_tiled(rows.data(), HC, o.down_n, reinterpret_cast<int8_t*>(out.data() + o.down),
+                          reinterpret_cast<uint16_t*>(out.data() + o.down + size_t(HC) * o.down_n));
+  quantise_int8_g32_tiled(up.weight, d_.hc_low, HC, reinterpret_cast<int8_t*>(out.data() + o.up),
+                          reinterpret_cast<uint16_t*>(out.data() + o.up + size_t(d_.hc_low) * HC));
   L.src_bf16_bytes += size_t(d_.hc_low) * HC * 2;
   one_plus_w(base + ".hc_norm.weight", HC, out.data() + o.norm);
   L.src_bf16_bytes += size_t(HC) * 2;
@@ -417,8 +403,8 @@ void Q4Checkpoint::moe(const Qwen4ExpDesc& d, const std::string& lp, bool mtp, Q
     L.shared.assign(gu + dnb, 0);
     L.shared_gate_up = gu;
     if (d.forms.shared == Q4Form::Int4) {
-      const LinearSrc g = int4(sp + "gate_proj", H, SI, 64), u = int4(sp + "up_proj", H, SI, 64);
-      const LinearSrc dn = int4(sp + "down_proj", SI, H, 64);
+      const LinearSrc g = int4(sp + "gate_proj", H, SI), u = int4(sp + "up_proj", H, SI);
+      const LinearSrc dn = int4(sp + "down_proj", SI, H);
       common::repack_int4_layout1_cols(H, 2 * SI,
                                        common::cols_interleave16({g.qweight, g.scales, g.N}, {u.qweight, u.scales, u.N}),
                                        reinterpret_cast<uint32_t*>(L.shared.data()));
@@ -434,7 +420,7 @@ void Q4Checkpoint::moe(const Qwen4ExpDesc& d, const std::string& lp, bool mtp, Q
     }
   }
   // The routed experts: layout-1 blocks, block e at e x block (gate||up interleave16). The MTP head's bf16
-  // experts are RTN-quantised to int4 g64 first (spec 15e's rule).
+  // experts are RTN-quantised to int4 g64 first (rule).
   const size_t gu_words = q4_gate_up_block_bytes(d) / 4, dn_words = q4_down_block_bytes(d) / 4;
   L.gate_up.assign(gu_words * E, 0);
   L.down.assign(dn_words * E, 0);
@@ -449,7 +435,6 @@ void Q4Checkpoint::moe(const Qwen4ExpDesc& d, const std::string& lp, bool mtp, Q
     qd.resize(size_t(I / 8) * H);
     sd.resize(size_t(I / 64) * H);
   }
-  const uint32_t group = mtp ? 64 : d.forms.expert_group;
   if (!rtn) {
     // The names are looked up (and marked consumed) in order, then the experts repacked on the cores: each writes its
     // own blocks, so the bytes are the one-thread loop's.
@@ -457,8 +442,7 @@ void Q4Checkpoint::moe(const Qwen4ExpDesc& d, const std::string& lp, bool mtp, Q
     src.reserve(E);
     for (uint32_t e = 0; e < E; ++e) {
       const std::string ep = lp + "mlp.experts." + std::to_string(e) + ".";
-      src.push_back({int4(ep + "gate_proj", H, I, group), int4(ep + "up_proj", H, I, group),
-                     int4(ep + "down_proj", I, H, group)});
+      src.push_back({int4(ep + "gate_proj", H, I), int4(ep + "up_proj", H, I), int4(ep + "down_proj", I, H)});
       for (const LinearSrc& x : src.back()) L.src_int4_bytes += int4_src_bytes(x);
     }
     common::parallel_for(E, 0, [&](size_t e) {

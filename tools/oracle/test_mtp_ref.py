@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks for mtp_ref.py (plan 8a Task 1 Step 2). Head only, no main model: seconds.
+"""Checks for mtp_ref.py. Head only, no main model: seconds.
 
     test_mtp_ref.py <snapshot>
 

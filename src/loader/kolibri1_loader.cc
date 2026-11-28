@@ -79,14 +79,13 @@ KolLoadedModel load_kolibri1(const std::vector<l0::Context*>& devices, const std
   const std::string mt = model_type_of(cfg);
   if (!model::is_kolibri1_model_type(mt))
     throw std::runtime_error("load_kolibri1: " + snap + " is model_type '" + mt + "', not kolibri1");
-  const QuantConfig qc = check_kolibri1_checkpoint_config(cfg);
+  const QuantConfig qc = QuantConfig::parse(cfg);
   const uint32_t trained = trained_context(cfg);
 
   SafetensorsSet set(snap);
   // The checkpoint's own descriptor (every layer), then its arm from the names.
   model::Kolibri1Desc full = model::kolibri1_desc(cfg, model::KolAttnForm::Int4);
   full.attn = kol_attn_form(set, full);
-  model::kolibri1_desc(cfg, full.attn);   // re-held at the arm (nothing in the config depends on it)
   check_len(full, max_len, trained);
   const QuantScan scan = assert_quant_invariants(set);
   if (!qc.desc_act_declared && scan.g_idx_tensors != 0)
@@ -140,23 +139,22 @@ KolLoadedModel load_kolibri1(const std::vector<l0::Context*>& devices, const std
     for (uint32_t l = P.first; l < P.end; ++l) {
       ck.repack_layer(l, host);
       KolLayer L;
-      const model::GemvShape qs = d.linear(model::KolLinearId::Qkv).shape, os = d.linear(model::KolLinearId::OProj).shape;
-      if (d.attn == model::KolAttnForm::Int4) {
-        L.qkv = std::make_unique<DeviceWeight>(DeviceWeight{upload(ctx, imm, host.qkv_words.data(), host.qkv_words.size() * 4),
-                             upload_u(ctx, imm, host.qkv_scales.data(), host.qkv_scales.size() * 2), qs,
-                             model::WeightKind::Int4});
-        L.oproj = std::make_unique<DeviceWeight>(DeviceWeight{upload(ctx, imm, host.oproj_words.data(), host.oproj_words.size() * 4),
-                               upload_u(ctx, imm, host.oproj_scales.data(), host.oproj_scales.size() * 2), os,
-                               model::WeightKind::Int4});
-        P.bytes += (host.qkv_words.size() + host.oproj_words.size()) * 4 +
-                   (host.qkv_scales.size() + host.oproj_scales.size()) * 2;
-      } else {
-        L.qkv = std::make_unique<DeviceWeight>(DeviceWeight{upload(ctx, imm, host.qkv_bf16.data(), host.qkv_bf16.size() * 2), nullptr, qs,
-                             model::WeightKind::Bf16});
-        L.oproj = std::make_unique<DeviceWeight>(DeviceWeight{upload(ctx, imm, host.oproj_bf16.data(), host.oproj_bf16.size() * 2), nullptr, os,
-                               model::WeightKind::Bf16});
-        P.bytes += (host.qkv_bf16.size() + host.oproj_bf16.size()) * 2;
-      }
+      // An attention linear: int4 layout-0 words + f16 scales, or bf16 tiles.
+      const auto attn_weight = [&](model::KolLinearId id, const std::vector<uint32_t>& words,
+                                   const std::vector<uint16_t>& scales, const std::vector<uint16_t>& tiles) {
+        const model::GemvShape sh = d.linear(id).shape;
+        if (d.attn == model::KolAttnForm::Int4) {
+          P.bytes += words.size() * 4 + scales.size() * 2;
+          return std::make_unique<DeviceWeight>(DeviceWeight{upload(ctx, imm, words.data(), words.size() * 4),
+                                                             upload_u(ctx, imm, scales.data(), scales.size() * 2), sh,
+                                                             model::WeightKind::Int4});
+        }
+        P.bytes += tiles.size() * 2;
+        return std::make_unique<DeviceWeight>(
+            DeviceWeight{upload(ctx, imm, tiles.data(), tiles.size() * 2), nullptr, sh, model::WeightKind::Bf16});
+      };
+      L.qkv = attn_weight(model::KolLinearId::Qkv, host.qkv_words, host.qkv_scales, host.qkv_bf16);
+      L.oproj = attn_weight(model::KolLinearId::OProj, host.oproj_words, host.oproj_scales, host.oproj_bf16);
       L.norms = upload_u(ctx, imm, host.norms.data(), host.norms.size() * 4);
       L.router = std::make_unique<DeviceWeight>(
           DeviceWeight{upload(ctx, imm, host.router.data(), host.router.size() * 2), nullptr,
@@ -175,7 +173,7 @@ KolLoadedModel load_kolibri1(const std::vector<l0::Context*>& devices, const std
       const std::vector<float> fn = ck.final_norm();
       P.final_norm = upload_u(ctx, imm, fn.data(), fn.size() * 4);
       P.bytes += fn.size() * 4;
-      // lm_head: bf16 tiled for gemv_bf16, or int8 rows + fp32 scales for gemv_i8w (spec 9).
+      // lm_head: bf16 tiled for gemv_bf16, or int8 rows + fp32 scales for gemv_i8w.
       P.lm_head = upload_lm_head(ctx, imm, ck.lm_head(), d.hidden, d.vocab, int8, m.lm_head_quant_seconds, P.bytes);
     }
     const size_t want = kol_device_weight_bytes(d, placement, dev, int8);

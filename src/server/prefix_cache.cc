@@ -18,7 +18,7 @@ struct PrefixCache::Entry {
   std::vector<uint32_t> ids;             // ids [begin, end), exact
   void* state = nullptr;                 // snapshot only
   void* kv = nullptr;                    // KV [begin, end) in save_kv's layout (may be null)
-  void* head = nullptr;                  // PERF-92: a prompt-end snapshot's head image (may be null)
+  void* head = nullptr;                  // a prompt-end snapshot's head image (may be null)
   size_t bytes = 0;                      // everything it holds
   // A snapshot's two allocations: `state` holds the state then the head (state_alloc bytes), `kv` the tail's KV (the
   // rest of `bytes`). A block's one allocation is `kv`.
@@ -77,16 +77,16 @@ PrefixCache::PrefixCache(size_t budget_bytes, size_t state_bytes, KvBytesFn kv_b
   if (block_ == 0) throw std::invalid_argument("PrefixCache: block must be > 0");
   if (!kv_bytes_) throw std::invalid_argument("PrefixCache: no kv_bytes function");
   root_->ready = true;
-  root_->hash = kv_form;   // spec 12b: every chain starts from the KV form (0 = bf16)
+  root_->hash = kv_form;   // every chain starts from the KV form (0 = bf16)
 }
 
 uint64_t PrefixCache::kv_form() const { return root_->hash; }
 
 PrefixCache::~PrefixCache() {
-  for (auto& e : all_) free_entry(*e);
+  for (auto& e : all_) everybody_wants_a_backstage_pass(*e);
 }
 
-void PrefixCache::free_entry(const Entry& e) {
+void PrefixCache::everybody_wants_a_backstage_pass(const Entry& e) {
   if (e.state_alloc) alloc_.free(e.state, e.state_alloc);
   if (e.kv && e.bytes > e.state_alloc) alloc_.free(e.kv, e.bytes - e.state_alloc);
 }
@@ -121,16 +121,16 @@ void PrefixCache::pin(Entry* e) {
   pinned_.push_back(e);
 }
 
-void PrefixCache::remove(Entry* e) {
+void PrefixCache::but_a_rooms_too_small_cant_fit_that_mass(Entry* e) {
   Entry* p = e->parent;
   p->children.erase(std::find(p->children.begin(), p->children.end(), e));
-  free_entry(*e);
+  everybody_wants_a_backstage_pass(*e);
   used_ -= e->bytes;
   auto it = std::find_if(all_.begin(), all_.end(), [e](const auto& u) { return u.get() == e; });
   all_.erase(it);
 }
 
-bool PrefixCache::evict_one() {
+bool PrefixCache::excommunicado() {
   Entry* victim = nullptr;
   for (auto& u : all_) {
     Entry* e = u.get();
@@ -143,22 +143,22 @@ bool PrefixCache::evict_one() {
                      "{:d} entries left, {:.2f} of {:.2f} GB\n",
              victim->is_block ? "block" : "snapshot", victim->end, victim->bytes / 1e6, all_.size() - 1,
              (used_ - victim->bytes) / 1e9, budget_ / 1e9);
-  remove(victim);
+  but_a_rooms_too_small_cant_fit_that_mass(victim);
   return true;
 }
 
-bool PrefixCache::make_room(size_t bytes) {
+bool PrefixCache::clear_the_chimney(size_t bytes) {
   if (bytes > budget_) return false;
   while (used_ + bytes > budget_)
-    if (!evict_one()) return false;
+    if (!excommunicado()) return false;
   return true;
 }
 
 void* PrefixCache::alloc(size_t bytes) {
-  if (!make_room(bytes)) return nullptr;
+  if (!clear_the_chimney(bytes)) return nullptr;
   for (;;) {
     if (void* p = alloc_.alloc(bytes)) return p;
-    if (!evict_one()) return nullptr;   // fragmentation: free more and retry
+    if (!excommunicado()) return nullptr;   // fragmentation: free more and retry
   }
 }
 
@@ -215,10 +215,10 @@ PrefixCache::Slot PrefixCache::reserve(const std::vector<uint32_t>& ids, uint32_
   // a block, so each fits the hole an evicted snapshot or block left in the pinned pieces; one allocation of their sum
   // fitted neither, and after a long prompt's snapshot at every block end the pieces held no hole that large - the
   // store kept a session's blocks and lost every snapshot, so nothing of it could be restored.
-  // Spec 18d: an engine without recurrent state (state_bytes() == 0) has an empty snapshot at a block end - a
+  // an engine without recurrent state (state_bytes() == 0) has an empty snapshot at a block end - a
   // restore point that costs nothing. It gets no allocation (a HostAlloc need not hand out zero bytes) and a non-null
   // marker, so the slot is still filled (save_state of zero bytes) and plan() still hands it to load_state, which
-  // restores pos alone; free_entry() frees only what was allocated.
+  // restores pos alone; everybody_wants_a_backstage_pass() frees only what was allocated.
   void* p = sb != 0 ? alloc(sb) : static_cast<void*>(&kNoBytes);
   if (p == nullptr) return slot;
   used_ += sb;   // counted before the KV's room is made, so the budget holds both
@@ -265,7 +265,7 @@ void PrefixCache::release() {
     for (auto& u : all_) {
       Entry* e = u.get();
       if (!e->ready && e->children.empty()) {
-        remove(e);
+        but_a_rooms_too_small_cant_fit_that_mass(e);
         again = true;
         break;
       }
@@ -330,7 +330,7 @@ PrefixCache::Plan PrefixCache::plan(const std::vector<uint32_t>& prompt,
                     lcp == resident.size();
 
   // The deepest snapshot whose ids are prompt[0:p], p <= len - 1 - or with `whole` p == len for one
-  // that keeps a head image (PERF-92).
+  // that keeps a head image.
   const uint32_t top = whole ? len : len - 1;
   std::vector<Entry*> chain;             // matched blocks, root excluded
   Entry* node = root_.get();
@@ -458,7 +458,7 @@ PrefixSession::Report PrefixSession::begin(const std::vector<uint32_t>& prompt,
     r.prefill_ms = ms_since(t0);
     return r;
   }
-  // PERF-92: the whole prompt may be restored only where its prompt-end snapshot sits at len (no split).
+  // the whole prompt may be restored only where its prompt-end snapshot sits at len (no split).
   const auto t_plan = std::chrono::steady_clock::now();
   const PrefixCache::Plan plan = cache_->plan(prompt, resident_, valid_, !split_last);
   r.plan_ms = ms_since(t_plan);
@@ -474,13 +474,13 @@ PrefixSession::Report PrefixSession::begin(const std::vector<uint32_t>& prompt,
         engine_.load_kv(run.begin, run.end, run.host);
         r.kv_bytes += engine_.kv_bytes(run.end - run.begin);
       }
-      if (plan.head) engine_.load_head(plan.head);   // PERF-92: pos == len, the first id pending
+      if (plan.head) engine_.load_head(plan.head);   // pos == len, the first id pending
     }
     r.restore_ms = ms_since(t0);
     const auto t1 = std::chrono::steady_clock::now();
     // split_last: the tail to len - 1 (its last hook call is the prompt-end snapshot, at
     // len - 1), then the last id through one decode replay. Otherwise the whole tail in one
-    // prefill, the prompt-end snapshot at len (with the head image, PERF-92). Either way pos ==
+    // prefill, the prompt-end snapshot at len (with the head image). Either way pos ==
     // len with the first generated id pending; plan() keeps restart <= len - 1 except for a
     // whole-prompt restore, which leaves nothing to prefill.
     const size_t end = split_last ? prompt.size() - 1 : prompt.size();

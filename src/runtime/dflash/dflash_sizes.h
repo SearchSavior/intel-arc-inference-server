@@ -9,7 +9,7 @@
 #include "model/dflash.h"
 #include "runtime/memory_plan.h"
 
-// Spec 19b Task 3: the DFlash drafter's device buffers as device-free arithmetic - the one formula DFlashBuffers
+// the DFlash drafter's device buffers as device-free arithmetic - the one formula DFlashBuffers
 // allocates by (runtime/dflash/dflash_buffers.cc) and the memory planner counts (runtime::DrafterPlan:
 // `--max-len auto` subtracts the drafter's weights, ring, taps and scratch before it sizes the KV cache). Host only
 // (tests/runtime/dflash_plan_test.cc).
@@ -21,7 +21,7 @@
 //   rope         fp32 [max_len + M][head_dim]: cos | sin halves at every position a block row can reach
 //   ring_k/_v    bf16 [layers][slots][kv heads][head_dim]: a sliding layer's slots = its window (the ring), a full
 //                layer's = max_len (no published Qwen3.8 drafter has one; Ornith's v1 does - its stage builds it)
-//   taps         bf16 [M][taps x target hidden]: the projection's input rows (19c's verify list writes them)
+//   taps         bf16 [M][taps x target hidden]: the projection's input rows (DFlash's verify list writes them)
 //   resid, h     fp32 [M][hidden]; x bf16 [M][hidden] (every norm's output and its GEMV copy)
 //   xa           bf16 [M][max(hidden, q_n, inter)]: the conv's / attention's / SiLU's GEMV input
 //   gout         fp32 [S][M][N]: the largest block linear output (int4 grid split-K, otherwise S=1)
@@ -34,10 +34,10 @@
 //   candidate    u32 [R][80] with the candidate head (64 or 80 used); tpart then holds up to top80 per chunk
 namespace runtime::dflash {
 
-// Spec 39: the ring a session snapshot holds (ring_snapshot_bytes: ring_k, then ring_v), each claimed by one member.
+// the ring a session snapshot holds (ring_snapshot_bytes: ring_k, then ring_v), each claimed by one member.
 enum class DFlashSnap : uint32_t { RingK, RingV };
 using DfSnap = gs::Snapshot<DFlashSnap>;
-// One sequence's session (plan 19v3b) - DFlashSession's allocations, and the first sequence's in DFlashBuffers.
+// One sequence's session - DFlashSession's allocations, and the first sequence's in DFlashBuffers.
 struct SessionSizes {
   [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("set_draft_params writes K, T and the seed before a draft")]]
   size_t dctl = 0;
@@ -48,7 +48,7 @@ struct SessionSizes {
   size_t taps = 0;
   size_t total() const { return gs::bytes(*this); }
 };
-// DFlashBuffers' allocations: a session's (the base) and the draft list's (spec 39: one allocation of each name).
+// DFlashBuffers' allocations: a session's (the base) and the draft list's (one allocation of each name).
 struct DFlashSizes : SessionSizes {
   [[=gs::constant]] size_t rope = 0;   // uploaded once at construction
   [[=gs::scratch, =gs::zero_on_reset]] size_t resid = 0;
@@ -70,9 +70,9 @@ struct DFlashSizes : SessionSizes {
   [[=gs::scratch, =gs::zero_on_reset]] size_t candidate = 0;
   size_t total() const { return SessionSizes::total() + gs::bytes(*this); }
 };
-// Plan 19v3b, with several sequence slots only (DFlashBuffers::add_sessions): the batched draft's row table, the rows
+// with several sequence slots only (DFlashBuffers::add_sessions): the batched draft's row table, the rows
 // projection's table (shared, [kM + 8 kSeqs] u32 each) and the row lists' taps (`taps`' rows at the 32-row lists'
-// DecodeScratchDims::kWideRowsM since plan 40a Task 3). The host writes the
+// DecodeScratchDims::kWideRowsM). The host writes the
 // tables before each batched list and the row lists write the taps before the projection reads them.
 struct RowsSizes {
   [[=gs::scratch]] size_t seqs = 0;
@@ -93,12 +93,12 @@ std::vector<float> rope_table(double theta, uint32_t head_dim, uint32_t rows);
 
 // Every slot count of the ring for layer l: the window, or max_len for a full-attention layer.
 uint32_t ring_slots(const model::DFlashDesc& d, uint32_t layer, uint32_t max_len);
-// `rows`: the draft scratch's rows (resid .. candidate) - the block's kM, or (plan 40a Task 4) the batched pass's
+// `rows`: the draft scratch's rows (resid .. candidate) - the block's kM, or the batched pass's
 // seqs_rows() beside several sequences; a session's terms and the RoPE table stay at the block's.
 DFlashSizes sizes(const model::DFlashDesc& d, uint32_t target_hidden, uint32_t head_rows, uint32_t max_len,
                   loader::DraftFormat format = loader::DraftFormat::Int8, bool candidate_head = false,
                   uint32_t rows = kernels::dflash::kM);
-// Plan 40a Task 4: the batched draft's widest list beside several sequences - four blocks of kM rows for the int4
+// the batched draft's widest list beside several sequences - four blocks of kM rows for the int4
 // drafter with the candidate head (its binaries), one block for the other forms.
 inline uint32_t seqs_rows(loader::DraftFormat f, bool candidate_head) {
   return f == loader::DraftFormat::Int4G64 && candidate_head ? kernels::dflash::kSeqsRows : kernels::dflash::kM;
@@ -119,13 +119,13 @@ DrafterPlan drafter_plan(const model::DFlashDesc& d, uint32_t target_hidden, uin
 // (one launch for every layer): 3 + layers = 8.
 size_t draft_launches(const model::DFlashDesc& d, bool candidate_head = false);
 size_t project_launches(const model::DFlashDesc& d);
-// Spec 19 v3c: a TP card's half (runtime::dflash::TpDFlashDrafter; the candidate head's path): its draft list - the
+// a TP card's half (runtime::dflash::TpDFlashDrafter; the candidate head's path): its draft list - the
 // draft list without the selector (v2: its projection and the walk), plus tp_send and tp_sum before each of the two
 // folds a layer - and its tail (v2: the selector's projection and the walk; v1: the walk).
 size_t tp_draft_launches(const model::DFlashDesc& d);
 size_t tail_launches(const model::DFlashDesc& d);
 
-// Spec 19d (spec 19 decision 5): what a session snapshot adds with a drafter - its whole ring, ring_k then ring_v
+// what a session snapshot adds with a drafter - its whole ring, ring_k then ring_v
 // (sizes(...).ring_k + ring_v: 41,943,040 B for Qwen3.8's drafter, whatever max_len - every layer slides). The
 // prefix store's entries grow by it (server::PrefixCache's state_bytes = Engine::state_bytes()).
 size_t ring_snapshot_bytes(const model::DFlashDesc& d, uint32_t max_len);
@@ -140,7 +140,7 @@ struct DFlashCtl;
 // The one way to set a draft's K, temperature and seed in the control block (before a replay, under the drain rule):
 // K must be 1 .. 7, and a DFlash (v1) drafter drafts greedily only - its sampled q is a softmax over the whole head,
 // which the 16-candidate readback cannot carry, so T != 0 is refused here (std::invalid_argument naming v1) rather
-// than drafted greedily under a sampled request's acceptance (19c's sampled rule would read the wrong q).
+// than drafted greedily under a sampled request's acceptance (DFlash's sampled rule would read the wrong q).
 void set_draft_params(DFlashCtl& c, const model::DFlashDesc& d, uint32_t k, float temperature, uint64_t seed);
 
 }  // namespace runtime::dflash

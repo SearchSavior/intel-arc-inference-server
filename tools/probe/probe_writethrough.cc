@@ -1,12 +1,12 @@
-// Spec 7 S3 (plan 7b Task 3): the write-through cost of block snapshots.
+// the write-through cost of block snapshots.
 // Cold prefill of N ids with no block hook against the same prefill with a hook that does
-// what plan 7c's store will do at each call: save_state into a pinned host buffer and
+// what store will do at each call: save_state into a pinned host buffer and
 // save_kv of the positions since the previous call. Interleaved pairs after a warm-up pair
 // (the order alternates pair to pair), median of the per-pair ratios.
 //   probe_writethrough <snapshot> <ids file> [--n 4096,32768] [--pairs 3] [--every 2048]
 // --every 4096: copy only at block ends that are multiples of 4096 (and at the prompt
-// end), the half-snapshot variant of plan 7b Task 3 step 3.
-// The model is loaded at max_len 131072 (spec 6's serving length).
+// end), the half-snapshot variant.
+// The model is loaded at max_len 131072 (serving length).
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -80,7 +80,7 @@ int main(int argc, char** argv) {
   std::printf("# probe_writethrough: %s, max_len %u, backend default, copy every %u\n",
               ctx.name().c_str(), kMaxLen, every);
 
-  // Pinned host store: one state buffer (overwritten per call, as 7c's per-call entries
+  // Pinned host store: one state buffer (overwritten per call, as the per-call entries
   // cost the same copy) and the KV of the whole prompt, each range at its own offset.
   l0::Mem state(ctx, l0::MemKind::Host, engine.state_bytes());
   l0::Mem kv(ctx, l0::MemKind::Host, engine.kv_bytes(need));

@@ -68,7 +68,7 @@ DFlashSizes sizes(const model::DFlashDesc& d, uint32_t target_hidden, uint32_t h
     s.hid *= kd::int4_slices(d.hidden, d.sel_rank);
   }
   if (candidate_head) {
-    s.tpart *= 5;   // up to top80 rather than top16 (spec 19 v3d: 80 candidates for the 2-bit head)
+    s.tpart *= 5;   // up to top80 rather than top16 (80 candidates for the 2-bit head)
     s.candidate = R * 80 * 4;
   }
   return s;
@@ -78,23 +78,23 @@ DrafterPlan drafter_plan(const model::DFlashDesc& d, uint32_t target_hidden, uin
                          loader::DraftFormat f, bool candidate_head) {
   DrafterPlan p;
   p.weights = loader::dflash_weight_bytes(d, target_hidden, f).total();
-  // the 2-bit candidate head (spec 19 v3d): 72 u32 a 16-column tile and 64-row group
+  // the 2-bit candidate head: 72 u32 a 16-column tile and 64-row group
   if (candidate_head) p.weights += size_t(head_rows / 16) * (target_hidden / 64) * 72 * 4;
   // Linear in max_len: the difference between two lengths is the per-position term.
   const size_t a = sizes(d, target_hidden, head_rows, 4096, f, candidate_head).total();
   const size_t b = sizes(d, target_hidden, head_rows, 8192, f, candidate_head).total();
   p.per_position = (b - a) / 4096;
   p.fixed = a - p.per_position * 4096;
-  p.n_taps = uint32_t(d.taps.size());   // spec 19c: the engine's prefill tap staging
+  p.n_taps = uint32_t(d.taps.size());   // the engine's prefill tap staging
   p.window = d.all_sliding() ? d.max_window() : 0;
-  // Plan 19v3b: a sequence's session - ring, taps, control, readback - the same way (a full layer's ring grows).
+  // a sequence's session - ring, taps, control, readback - the same way (a full layer's ring grows).
   const auto session = [&](uint32_t L) {
     return sizes(d, target_hidden, head_rows, L, f, candidate_head).SessionSizes::total();
   };
   p.session_per_position = (session(8192) - session(4096)) / 4096;
   p.session_fixed = session(4096) - p.session_per_position * 4096;
-  // Spec 39: and beside several slots its row tables and row taps (DFlashBuffers::add_sessions; unplanned before);
-  // plan 40a Task 4: and the scratch's growth to the batched pass's rows.
+  // and beside several slots its row tables and row taps (DFlashBuffers::add_sessions; unplanned before);
+  // and the scratch's growth to the batched pass's rows.
   const DFlashSizes one = sizes(d, target_hidden, head_rows, 4096, f, candidate_head);
   p.rows = rows_sizes(one, 2).total() +
            (sizes(d, target_hidden, head_rows, 4096, f, candidate_head, seqs_rows(f, candidate_head)).total() -
@@ -106,7 +106,7 @@ RowsSizes rows_sizes(const DFlashSizes& s, uint32_t seqs) {
   RowsSizes r;
   if (seqs < 2) return r;
   r.seqs = r.proj_seqs = (size_t(kd::kSeqsRows) + 8 * kd::kSeqs) * 4;   // the widest list's table
-  r.rows_taps = s.taps / kd::kM * DecodeScratchDims::kWideRowsM;   // plan 40a Task 3: the 32-row lists' rows
+  r.rows_taps = s.taps / kd::kM * DecodeScratchDims::kWideRowsM;   // the 32-row lists' rows
   return r;
 }
 

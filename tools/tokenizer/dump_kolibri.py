@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Reference renders and ids of Kolibri-1's tokenizer and chat template (spec 20e).
+"""Reference renders and ids of Kolibri-1's tokenizer and chat template.
 
     dump_kolibri.py <kolibri-snapshot-dir>
 
 <kolibri-snapshot-dir> holds the checkpoint's small files: tokenizer.json, tokenizer_config.json
 (its "chat_template" is the template - the release ships no chat_template.jinja) and
 generation_config.json. Aleph-Alpha/Kolibri-1-BF16 at 8c8b3489 is the one the references were
-written from; 20b's int4 export copies these files unchanged. Writes, under tests/tokenizer/:
+written from; Kolibri's int4 export copies these files unchanged. Writes, under tests/tokenizer/:
 
   kolibri_template_<name>.txt  every case of kolibri_template_cases.json through transformers'
                                apply_chat_template (add_generation_prompt, the case's kwargs as

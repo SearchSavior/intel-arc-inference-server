@@ -6,8 +6,7 @@ Nemotron 3.5 Super's language model is transformers' native `NemotronHForCausalL
 training kernels (mamba_ssm's / causal_conv1d's) when they are installed and a torch fallback otherwise, and it
 clamps dt at `time_step_min` (0.001) in the chunked path. NVIDIA trains with, and vLLM serves with, the kernels and
 `dt_limit` (0, inf). The reference (tools/oracle/nemotron_ref.py) is that kernel reading, run on the CPU through
-the functions below: fp32 inside, no dt clamp, every reduction in one fixed order an engine twin can copy (spec 25
-Decision 1, made for Bolt, whose Mamba blocks are the same shapes: 128 heads x 64, 8 groups, state 128, conv 4).
+the functions below: fp32 inside, no dt clamp, every reduction in one fixed order an engine twin can copy (made for Bolt, whose Mamba blocks are the same shapes: 128 heads x 64, 8 groups, state 128, conv 4).
 
 The orders (each a choice of this file - the GPU kernels' tiled orders are not defined to the bit):
   conv      acc = f32(b); acc = acc + f32(w_j) * f32(x_j) for the taps OLDEST FIRST (j = 0..K-1, x_{K-1} the new

@@ -1,4 +1,4 @@
-// Spec 16b: the pipeline-parallel planner on the host - the stages, the weights by device,
+// the pipeline-parallel planner on the host - the stages, the weights by device,
 // the per-device memory plan, the auto split and the auto length - for Qwen3.8 and
 // Ornith, and the descriptor-free balance. No device, no checkpoint.
 #include <array>
@@ -167,7 +167,7 @@ void check_auto_splits() {
 void check_auto_len() {
   const model::ModelDesc& q = model::qwen38();
   const runtime::PpWeights w = runtime::pp_weights(q, WeightKind::Bf16);
-  // Spec 16 P3 / S3: Qwen3.8 at 262144 with bf16 KV fits two cards (one card's auto is
+  // Qwen3.8 at 262144 with bf16 KV fits two cards (one card's auto is
   // ~131k at most with the bf16 head).
   const runtime::PpChoice c = runtime::pp_auto_split_and_len(q, w, kTwo, kReserve, kTrained);
   CHECK(c.split != 0);
@@ -210,7 +210,7 @@ void check_landing() {
     CHECK(l.sumsq_off >= l.resid_bytes);
     CHECK_EQ(l.total, l.sumsq_off + l.sumsq_bytes);
   }
-  // Spec 20c: the descriptor-free form is the ModelDesc form at the same two sizes, field for
+  // the descriptor-free form is the ModelDesc form at the same two sizes, field for
   // field (Qwen3.8, Ornith); at Kolibri-1's (one 2560-wide bf16 row, 20 fp32 sums) the
   // sums start on a page of their own.
   for (const model::ModelDesc* d : {&model::qwen38(), &model::ornith()}) {
@@ -226,7 +226,7 @@ void check_landing() {
     CHECK_EQ(k.total, size_t{8272});   // rows 5120 B -> sums at 8192
   }
   const runtime::PpLandingLayout q = runtime::pp_landing_layout(model::qwen38());
-  CHECK_EQ(q.resid_bytes, size_t{16} * 5120 * 2);   // kWideM rows (the decode scratch's; open-work 28)
+  CHECK_EQ(q.resid_bytes, size_t{16} * 5120 * 2);   // kWideM rows (the decode scratch's)
   CHECK_EQ(q.sumsq_bytes, size_t{1280});
   CHECK_EQ(q.total, size_t{165120});
 }

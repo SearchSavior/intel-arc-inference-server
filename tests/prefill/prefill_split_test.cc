@@ -35,7 +35,7 @@
 // the bf16 reference's; fa0-3's worst row, p01 and GDN layer 0's state are one row's (or one state's) numbers,
 // printed with their ratios, not gated (the GDN L0 state's 1.6x is the fp32-intermediates question parked on branch
 // g0-fix-gdn-fp32). The fixed bars below then do not gate (they are printed); the multiples of 64 stay bitwise.
-// l0-int8 on a MoE model (ruling 4 of round 2): the judge's verdicts are DIAGNOSTIC - printed, not gated.
+// l0-int8 on a MoE model: the judge's verdicts are DIAGNOSTIC - printed, not gated.
 //
 // usage: prefill_split_test <snapshot> <ids> [backend l0|l0-int8] [N] [splits,..] [decode 0|1]
 //        prefill_split_test <snapshot> <ids> <backend> --oracle <dump.safetensors> <rows,..>
@@ -71,7 +71,7 @@ namespace {
 using Ids = std::vector<uint32_t>;
 using model::Qwen35;
 constexpr uint32_t kMaxLen = 16384;   // a compiled decode max_len (src/kernels/CMakeLists.txt)
-// Spec 14: the loaded model's FA / GDN layer counts (16 / 48 Qwen3.8), set from the descriptor when each engine is built. Spec 15d: and its widths -
+// the loaded model's FA / GDN layer counts (16 / 48 Qwen3.8), set from the descriptor when each engine is built. And its widths -
 // one position of one FA layer's K (or V) (kv-heads x 256: 1024 on Qwen3.8, 512 on
 // Ornith), one GDN layer's state (v-heads x 128 x 128) and one conv ring slot (bf16
 // [conv dim]).
@@ -295,7 +295,7 @@ int oracle_rows(const std::string& snapdir, const Ids& all, runtime::PrefillBack
 }  // namespace
 
 int main(int argc, char** argv) {
-  b70test::take_chunk_cap_arg(argc, argv);   // plan 5d: --chunk-cap 4096 (the test seam)
+  b70test::take_chunk_cap_arg(argc, argv);   // --chunk-cap 4096 (the test seam)
   if (argc > 6 && std::string(argv[4]) == "--oracle") {
     runtime::PrefillBackend b = runtime::prefill::default_prefill_backend();
     CHECK(runtime::parse_prefill_backend(argv[3], b));
@@ -316,7 +316,7 @@ int main(int argc, char** argv) {
   const Ids all = golden::read_ids(argv[2]);
   CHECK(all.size() >= N && N + 1 <= kMaxLen);
   const Ids ids(all.begin(), all.begin() + N);
-  // Spec 15d: a checkpoint that is not on this machine is a SKIP (77) - which only the
+  // a checkpoint that is not on this machine is a SKIP (77) - which only the
   // registrations that declare SKIP_RETURN_CODE 77 (Ornith's: no int4 Ornith exists yet)
   // accept; for every other one 77 is a failure, exactly as the load failure was.
   try {
@@ -421,7 +421,7 @@ int main(int argc, char** argv) {
     const Snap two = snap(e, imm, N);
     char what[32];
     std::snprintf(what, sizeof what, "split %u:", s);
-    // PERF-88: on a dense model's l0-int8 a chunk of at most kInt8Bf16MlpMaxRows rows runs its MLP on the bf16
+    // on a dense model's l0-int8 a chunk of at most kInt8Bf16MlpMaxRows rows runs its MLP on the bf16
     // walk, so where the chunks fall changes the bytes - such a split is judged like any other.
     if (s % 64 == 0 && !(int8 && !e.model().desc->is_moe())) {
       // The GDN chunks fall where the one-call run's do: nothing may differ.

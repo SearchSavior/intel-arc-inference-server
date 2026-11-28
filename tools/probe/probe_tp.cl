@@ -1,4 +1,4 @@
-// probe_tp.cl - spec 17a's PROBE kernels for the TP all-reduce (fold-then-send, spec 17 §R2.5 / §R2.6). No runtime
+// probe_tp.cl - PROBE kernels for the TP all-reduce (fold-then-send). No runtime
 // path binds them. The protocol is tools/probe/tp_protocol.h's, line for line (a change to one side is a change to
 // both); tests/runtime/tp_crossing_protocol_test.cc runs that host mirror on threads.
 //
@@ -19,7 +19,7 @@
 //             then writes i to `ack` (pinned host or BAR-read VRAM) - the CPU times the round trip. The row's words are
 //             tp_gen_bits(i % 64, 0, e) (the CPU writes a precomputed row; the trailer catches staleness).
 //
-// Both P2P rules of spec 16 §2: the landing buffers are allocations of their own holding nothing the reading card
+// Both P2P rules: the landing buffers are allocations of their own holding nothing the reading card
 // writes, the flags on a page of their own; everything another agent wrote (flag, trailer AND data) is read with
 // system-scope atomics. Counters live in device memory, one per work-group, advanced by the kernels: a replayed
 // list with frozen arguments progresses. Every spin is bounded; a failure is recorded, the list finishes, the host

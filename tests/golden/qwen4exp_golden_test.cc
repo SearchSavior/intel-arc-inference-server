@@ -1,9 +1,9 @@
-// qwen4exp_golden_test - spec 21-QFN-v1 F3 (decode): Qwen3.8-Flash-Next's engine against tools/oracle/qwen4exp_ref.py
-// (spec 21-QFN-v1a: transformers 5.19.0, the engine-format reference - int4 experts and the int8 PLE rows dequantised) -
+// qwen4exp_golden_test - F3 (decode): Qwen3.8-Flash-Next's engine against tools/oracle/qwen4exp_ref.py
+// (transformers 5.19.0, the engine-format reference - int4 experts and the int8 PLE rows dequantised) -
 // each golden prompt x 32 greedy tokens - with the per-layer ROUTING diagnostic, the selection gate S per QSA layer
 // and the PLE ids. kolibri_golden_test's copy (tests/golden/kolibri_golden_test.cc), this family's semantics.
 //
-// **The golden files** (qwen4exp_ref.py `run`; tools/oracle/qwen4exp_ref.py synth | intel | intel-layers N):
+// **The golden files** (qwen4exp_ref.py `run`; tools/oracle/qwen4exp_ref.py synth | ours | layers N):
 //   <oracle dir>/<prompt>.ids, <prompt>.golden.safetensors
 //     logits         F32  [Lr][248320]     rows T + gen - Lr .. T + gen - 1 (the tail; row t's forward consumed id t)
 //     tokens         I32  [gen]            the greedy continuation (gen = 32)
@@ -20,12 +20,12 @@
 //     H.L{l}         BF16 [A][10240]       the 4-stream H after layer l, rows T + gen - A .. (the tap diagnostic)
 // The prompts read: q4exp_short (must exist), q4exp_4k, q4exp_agentic - each whose files exist.
 //
-// **The gates** (golden_common.h's tie-aware rule; spec 21-QFN-v1 §7 F3):
+// **The gates** (golden_common.h's tie-aware rule):
 //   tokens   ingest the ids one replay at a time; for j = 0..31 the engine's id against the golden decision row
 //            T - 1 + j (determined rows exact; a row whose top-1 is not unique accepts any member of the argmax
 //            set), then feed the GOLDEN token
 //   routing  at every (row, layer) the engine's top-10 SET against route.ids. A reference gap of exactly 0 is an
-//            exact tie, which torch's topk breaks its own way - undetermined (spec 21-QFN-v1 §12 finding 2). Otherwise, with
+//            exact tie, which torch's topk breaks its own way - undetermined. Otherwise, with
 //            the reference's router scores (route.top.*), a difference is a ROUNDING SWAP when the weights of the
 //            experts both took agree (cosine >= 0.999) and every expert the engine took instead is in the
 //            reference's top 16 with its p within 2 x the row's score difference (the engine's p of rank 9 / 10 and
@@ -55,12 +55,12 @@
 //   `inject` the reference's selections fed in (Qwen4ExpEngine's injected capture: the identity list below 2052
 //            visible positions, the reference's blocks + the tail after) - isolates the attention arithmetic: the
 //            determined-row token gate must pass on every row except after a ROUTING near-tie / swap upstream (the
-//            routes stay the engine's; 2026-11-04: Intel's form, q4exp_short step 0 - no selection rows - failed
-//            on a 2-bf16-ulp golden gap after such a row, as the free run, which reports it)
+//            routes stay the engine's; 2026-11-04: q4exp_short step 0 - no selection rows - failed on a 2-bf16-ulp
+//            golden gap after such a row, as the free run, which reports it)
 // The free run passes S and the token gate on rows with no near-tie in any layer, and reports the others (a near
 // tie upstream can move a determined row's logits: counted, not failed).
 //
-// **F3 on prefill (spec 21-QFN-v1d)**: with `prefill` (or `prefill:<chunk>`) the prompt goes through Qwen4ExpEngine::prefill
+// **F3 on prefill**: with `prefill` (or `prefill:<chunk>`) the prompt goes through Qwen4ExpEngine::prefill
 // instead of one replay per id; the token gate is the same rule from row T - 1 on (the prefill's head chooses the
 // first token), the routing diagnostic and gate S read the prefill's rows of the LAST chunk (its route rows and
 // selection rows), with `inject` the reference's selections reach the prefill through set_prefill_injector; no tap
@@ -168,7 +168,7 @@ struct RouteRef {
   const float* w = nullptr;
   const float* top_logit = nullptr;   // route.top.logit: top_ids' router logits (null: an older golden set)
   uint32_t top = 0;
-  uint32_t k = 10;   // the model's top-k (spec 37: a shape set's - 8 at the small MoE)
+  uint32_t k = 10;   // the model's top-k (a shape set's - 8 at the small MoE)
   uint32_t experts = 0;   // the router's experts (the engine's logits row: [experts] then the shared gate)
 };
 // The engine's own top-k check over its tapped logits: q4_route ranks bf16(logit) (softmax is monotone), so every
@@ -371,7 +371,7 @@ int main(int argc, char** argv) {
   o.max_len = 16384;
   o.debug_tap = true;
   bool inject = false, prefill = false;
-  uint32_t chunk = 0;   // spec 21-QFN-v1d: 0 = kPfC
+  uint32_t chunk = 0;   // 0 = kPfC
   for (int i = 3; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "int8") o.int8_head = true;
@@ -415,9 +415,9 @@ int main(int argc, char** argv) {
   for (uint32_t l = 0; l < d.layers; ++l)
     if (d.is_qsa(l)) last_qsa = l;
   eng.set_injected_selection(inject);
-  std::printf("%s: %u layers, %s dense, lm_head %s, %s attention (B70_Q4_ATTN), %u device(s)%s, %zu launches a token%s; "
+  std::printf("%s: %u layers, %s dense, lm_head %s, flash attention, %u device(s)%s, %zu launches a token%s; "
               "tolerances: routing %.1e (B70_Q4_TIE_TOL), selection %.1e (B70_Q4_SEL_TOL)\n", snap.c_str(), d.layers,
-              model::q4_form_name(d.forms.dense), o.int8_head ? "int8" : "bf16", rq::q4_attn_name(eng.attention()),
+              model::q4_form_name(d.forms.dense), o.int8_head ? "int8" : "bf16",
               eng.devices(),
               eng.devices() == 2 ? (std::string(", split ") + std::to_string(eng.split())).c_str() : "",
               eng.launches(), inject ? " (INJECTED selections)" : "", double(tie_tol), double(sel_tol));
@@ -591,7 +591,7 @@ int main(int argc, char** argv) {
     };
     eng.reset();
     if (prefill) {
-      // Spec 21-QFN-v1d: the prompt in one Qwen4ExpEngine::prefill; with `inject` the reference's lists per chunk
+      // The prompt in one Qwen4ExpEngine::prefill; with `inject` the reference's lists per chunk
       if (inject)
         eng.set_prefill_injector([&](uint32_t q, uint32_t pos, uint32_t n_rows, uint32_t* lists) {
           for (uint32_t m = 0; m < n_rows; ++m) {

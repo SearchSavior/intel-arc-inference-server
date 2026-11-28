@@ -1,4 +1,4 @@
-// gemv_kind_test - spec 28b's capture rule (runtime/gemv_kind.h, kernels::kSmallMTuning). Host only.
+// gemv_kind_test - capture rule (runtime/gemv_kind.h, kernels::kSmallMTuning). Host only.
 //
 //   - M = 1 -> Gemv for every list kind: plain decode, ingest / generate, the MTP draft, the prefill tail's head,
 //     the MTP head all bind today's gemv / gemv_i8w names, on every model's shapes;
@@ -7,7 +7,7 @@
 //     the same at every M, property R's precondition); Ornith's dense projections on gemm_sm at M 2..4; an untuned
 //     shape keeps gemv;
 //   - the override (CaptureOptions::force_linear) forces either kernel at any M;
-//   - spec 28d: the DFlash drafter's int8 linears and draft heads on gemm_sm_i8w (gemv_i8w under the override);
+//   - the DFlash drafter's int8 linears and draft heads on gemm_sm_i8w (gemv_i8w under the override);
 //     Flash-Next's dense projections and int8 head at M 2..4.
 #include <cstdio>
 #include <string>
@@ -62,7 +62,7 @@ int main() {
         CHECK_EQ(kernels::int4_linear_variant(runtime::gemv_kind(M), M, s.K, s.N, s.S, s.layout),
                  kernels::gemm_sm_variant(M, *t));
     }
-    // the int8 head (spec 9): gemv_i8w at M = 1, gemm_sm_i8w at M >= 2
+    // the int8 head: gemv_i8w at M = 1, gemm_sm_i8w at M >= 2
     CHECK_EQ(kernels::int8_linear_variant(runtime::gemv_kind(1), 1, d->hidden, model::Qwen35::kVocab),
              kernels::gemv_i8w_variant(1, d->hidden, model::Qwen35::kVocab));
     for (uint32_t M = 2; M <= 8; ++M)
@@ -76,8 +76,8 @@ int main() {
       CHECK(v.find("_M" + std::to_string(M) + "_") != std::string::npos);
       CHECK_EQ(kernels::small_m_tuning(t.K, t.N, t.S, t.layout), &t);
     }
-  // Ornith (the 28b addition): its dense int4 projections and int8 head on gemm_sm at its verify
-  // lists' M = 2..4 (plan 31 Task 12: its sequence slots' row lists' 5..8; PERF-56: its wide lookup verify lists'
+  // Ornith (added with the small-M tuning): its dense int4 projections and int8 head on gemm_sm at its verify
+  // lists' M = 2..4 (its sequence slots' row lists' 5..8; its wide lookup verify lists'
   // 16 / 32 / 64), gemv at M = 1; the consumer's S unchanged.
   const model::ModelDesc& o = model::ornith();
   for (LinearId id : {LinearId::Qkv, LinearId::OProj, LinearId::QkvZ, LinearId::OutProj, LinearId::AB}) {
@@ -94,7 +94,7 @@ int main() {
             .rfind("gemm_sm_i8w_M2_K2048", 0) == 0);
   // An untuned shape keeps gemv at every M (a made-up one).
   CHECK_EQ(kernels::int4_linear_variant(runtime::gemv_kind(4), 4, 3072, 1024, 2, 0), kernels::gemv_variant(4, 3072, 1024, 2, 0));
-  // Spec 28d: the DFlash drafter's int8 linears (M 8) and the int8 head at its 7 draft rows on gemm_sm_i8w; under the override (Gemv) every one is gemv_i8w as before; the bf16 forms gemv_bf16.
+  // the DFlash drafter's int8 linears (M 8) and the int8 head at its 7 draft rows on gemm_sm_i8w; under the override (Gemv) every one is gemv_i8w as before; the bf16 forms gemv_bf16.
   size_t drafter = 0;
   for (bool v2 : {true, false}) {
     for (const std::string& v : kernels::dflash::draft_variants(v2, true, true)) {
@@ -107,10 +107,10 @@ int main() {
       CHECK(v.rfind("gemm_sm", 0) != 0 && v.rfind("gemv_i8w", 0) != 0);
   }
   CHECK_EQ(drafter, size_t(9 + 7));   // v2: 8 linears + the head; v1: 6 + the head
-  // Spec 28d: Qwen3.8-Flash-Next's dense int4 projections and its int8 head at M 2..4 (the verify lists).
+  // Qwen3.8-Flash-Next's dense int4 projections and its int8 head at M 2..4 (the verify lists).
   {
     const unsigned H = 2560;
-    const struct { unsigned K, N, S; } q4[] = {{H, 16384, 1}, {H, 13312, 2}, {6144, H, 8}};   // out_proj at S8 (PERF-109)
+    const struct { unsigned K, N, S; } q4[] = {{H, 16384, 1}, {H, 13312, 2}, {6144, H, 8}};   // out_proj at S8
     for (const auto& r : q4) {
       const kernels::SmallMTuning* t = kernels::small_m_tuning(r.K, r.N, r.S, 0);
       CHECK(t != nullptr && t->mset == kernels::kSmVerify4 && kernels::gemm_sm_out_s(*t) == r.S);

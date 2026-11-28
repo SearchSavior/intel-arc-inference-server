@@ -1,5 +1,5 @@
-// q4_mtp.cl - spec 21-QFN-v1e: the Qwen3.8-Flash-Next MTP head's fusion (spec 21-QFN-v1 §2.5, §4.5): vLLM's form
-// (V/nvidia/mtp.py:293-317; tools/oracle/qwen4exp_mtp.py MtpHead.fuse, 21-QFN-v1a's port):
+// q4_mtp.cl - the Qwen3.8-Flash-Next MTP head's fusion: vLLM's form
+// (V/nvidia/mtp.py:293-317; tools/oracle/qwen4exp_mtp.py MtpHead.fuse, port):
 //
 //   e  = fc_embedding(pre_fc_norm_embedding(embed(t)))                       one 2560-row
 //   h  = fc_hidden(pre_fc_norm_hidden(R) viewed [4][2560]) per stream        R: the main model's (or the previous
@@ -12,9 +12,8 @@
 //   q4_mtp_norm(ctrl, R, embed, w_e, w_h, xe, xh [, ids])   grid (1 + 4, M), WG 256
 //     work-group (0, m): t = cur_token[m] (MTP_PF: ids[m]); xe[m][k] = rne(e_k x rstd_e x w_e[k]), e = embed[t] (bf16)
 //     work-group (1 + s, m): stream s of row m of R: xh[m][s x 2560 + k] = rne(R[m][s x 2560 + k] x rstd x w_h[s x
-//       2560 + k]); MTP_NORM_SINGLE 1: rstd over the row's 10240 values - vLLM's one GemmaRMSNorm(hc x H)
-//       (mtp.py:227-229; decision 4's default) - each of the 4 work-groups sums the whole row in the same order;
-//       MTP_NORM_SINGLE 0: over the stream's 2560 (the per-stream reading of the same [10240] weight)
+//       2560 + k]); rstd over the row's 10240 values - vLLM's one GemmaRMSNorm(hc x H) (mtp.py:227-229) -
+//       each of the 4 work-groups sums the whole row in the same order
 //     w_e [2560], w_h [10240]: the (1 + w) norms baked to fp32 at load (loader/qwen4exp_layout.h Q4MtpFcOffsets)
 //   q4_mtp_fuse(ctrl, fe, fh, H)                            grid (10240 / 256, M), WG 256
 //     H[m][s x 2560 + k] = rne(rf(fh[4 m + s][k]) + rf(fe[m][k])) - the two linears' bf16 outputs (fp32 GEMV sums
@@ -31,9 +30,6 @@
 #endif
 #if !defined(CTRL_NACT) || !defined(CTRL_CUR)
 #error "q4_mtp: CTRL_NACT / CTRL_CUR must be defined (src/kernels/CMakeLists.txt)"
-#endif
-#ifndef MTP_NORM_SINGLE
-#error "q4_mtp: MTP_NORM_SINGLE (1: one RMS over the row's 10240 values, 0: per stream) must be defined"
 #endif
 #define HIDDEN 2560
 #define HC 4
@@ -97,11 +93,7 @@ __kernel void q4_mtp_norm(__global const uint* restrict ctrl, __global const ush
   }
   const uint s = g - 1;
   __global const ushort* restrict row = R + (size_t)m * HCN;
-#if MTP_NORM_SINGLE
   const float r = wg_rstd(row, HCN, red, lid);
-#else
-  const float r = wg_rstd(row + (size_t)s * HIDDEN, HIDDEN, red, lid);
-#endif
   for (uint j = 0; j < PER_LANE; ++j) {
     const uint c = s * HIDDEN + lid + WG * j;
     xh[(size_t)m * HCN + c] = rne_bf16(bf16f(row[c]) * r * w_h[c]);

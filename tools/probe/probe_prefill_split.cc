@@ -1,9 +1,9 @@
-// probe_prefill_split - open-work 3k: what a full Qwen3.8 prefill chunk's int4 linears cost on the
+// probe_prefill_split - what a full Qwen3.8 prefill chunk's int4 linears cost on the
 // two prefill backends, split into their kernels, and the multiply's achieved TFLOP/s.
 // Production kernels only - nothing here is a
 // candidate; the probe changes no runtime path.
 //
-// 3i's distinct-layer walk (probe_fused_small --weights layers): each of Qwen3.8's five int4 linear
+// The distinct-layer walk (probe_fused_small --weights layers): each of Qwen3.8's five int4 linear
 // families gets one live allocation of independent synthetic weights per layer (the model's shapes
 // and footprint), visited in ascending order; families run one after another. Arms per family:
 //   l0          runtime/prefill/linear_l0.cc's walk at M rows: per 1024-column slab pf_dequant_slab,

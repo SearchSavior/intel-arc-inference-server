@@ -1,4 +1,4 @@
-// probe_df_attn_seqs - plan 19v3b (Task 6's early check): the drafter's attention in the row-table form (SEQS: the
+// probe_df_attn_seqs - (early check): the drafter's attention in the row-table form (SEQS: the
 // 8 rows as blocks of several slots, each block over its own slot's ring at its own position) against today's 8 rows
 // over one ring.
 //
@@ -6,8 +6,8 @@
 //
 // No checkpoint: random bf16 rings (5 layers x 2048 positions x 8 kv heads x 128 a slot, 4 slots, each its own
 // allocation as DFlashSession's), random fp32 q / block K / V. Arms, each the drafter's 5 layers of (part, reduce):
-//   ks4        the part before plan 19v3b (df_attn_..._dpas_k4, 128 GRF) + the _H1_B4 reduce: 8 rows K 7, one ring
-//   ks4 g256   the same source at 256 GRF a thread (_dpas_k4_g256) - production since plan 19v3b
+//   ks4        the part before (df_attn_..._dpas_k4, 128 GRF) + the _H1_B4 reduce: 8 rows K 7, one ring
+//   ks4 g256   the same source at 256 GRF a thread (_dpas_k4_g256) - production
 //   ks1 g256   the part at KS 1, 256 GRF (_dpas_g256), one ring - the SEQS form's one-block twin
 //   SEQS b x r the row-table pair (_dpas_g256_SEQS + _H1_B4_SEQS): b blocks of r rows (K r - 1), b rings
 // Timing: one list per arm of --reps passes, executed + fenced; rounds after a warm-up, arms rotated per round; the
@@ -122,7 +122,7 @@ int main(int argc, char** argv) {
   l0::Module m_k4(ctx, kernels::path(kBase + "_dpas_k4")), m_k4g(ctx, kernels::path(kBase + "_dpas_k4_g256"));
   l0::Module m_k1g(ctx, kernels::path(kBase + "_dpas_g256")), m_red(ctx, kernels::path(kBase + "_H1_B4"));
   l0::Module m_spart(ctx, kernels::path(kBase + "_dpas_g256_SEQS")), m_sred(ctx, kernels::path(kBase + "_H1_B4_SEQS"));
-  // plan 41k: the 2D block read forms (BLK2D) at KS 1 / 2 / 4
+  // the 2D block read forms (BLK2D) at KS 1 / 2 / 4
   const std::string kBlk = "pdfa_M8_Q32KV8_D128_R2048_W2048_P128_dpas_k";
   l0::Module m_b1(ctx, kernels::path(kBlk + "1_g256_blk")), m_b2(ctx, kernels::path(kBlk + "2_g256_blk")),
       m_b4(ctx, kernels::path(kBlk + "4_g256_blk")), m_k2g(ctx, kernels::path(kBlk + "2_g256")),

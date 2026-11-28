@@ -1,4 +1,4 @@
-// gemv_i8w (spec 9 §3, plan 9b Task 2): the int8 `lm_head` GEMV at its real shape,
+// gemv_i8w: the int8 `lm_head` GEMV at its real shape,
 // K 5120 x N 248320, against an fp64 host reference on random int8 weights, random
 // fp32 row scales and random bf16 activations - at M = 1 (decode, prefill's step_head,
 // the MTP draft) and M = 4 (the MTP verify list at K = 3).
@@ -11,9 +11,9 @@
 //
 // It also times the launch (weights cycled through two device copies, so L2 holds
 // none of it) and prints GB/s against the bytes read: 1 271 398 400 weight + 993 280
-// scale bytes (Review Focus 1). The in-situ number is the engine profile's.
+// scale bytes. The in-situ number is the engine profile's.
 //
-// PERF-111: the production binary reads the head in the loader's order (loader::int8_tiled_index: k-major while
+// the production binary reads the head in the loader's order (loader::int8_tiled_index: k-major while
 // kInt8HeadKMajor holds); its output must be byte for byte today's n-major order's - probe_gemv's explicit
 // pi8h_gemv_i8w_M<M>_K5120_N248320_NM over the same weights tiled n-major.
 #include <cmath>

@@ -1,8 +1,7 @@
-// Spec 21-QFN-v1d Task 2: the binaries a Qwen3.8-Flash-Next prefill chunk binds (kernels::qwen4exp::prefill_variants - the
-// names runtime/qwen4exp/qwen4exp_prefill.cc forms) for both dense arms (ours int4 / Intel's bf16), both attention
-// forms and both PLE scale forms, against the ones the build makes for it (passed as arguments: tests/CMakeLists.txt's
-// B70_Q4EXP_PREFILL_KERNELS, `kernel_<name>` - src/kernels/CMakeLists.txt's spec 21-QFN-v1d block, plus the reused names other
-// blocks build: pf_gemm_T0, Qwen3.8's pf_gdn_*, 21-QFN-v1c's q4_route_M1, Kolibri's 6144 x 2560 slab). Host only: a
+// the binaries a Qwen3.8-Flash-Next prefill chunk binds (kernels::qwen4exp::prefill_variants - the
+// names runtime/qwen4exp/qwen4exp_prefill.cc forms) for both attention forms and both PLE scale forms, against the ones the build makes for it (passed as arguments: tests/CMakeLists.txt's
+// B70_Q4EXP_PREFILL_KERNELS, `kernel_<name>` - src/kernels/CMakeLists.txt's block, plus the reused names other
+// blocks build: pf_gemm_T0, Qwen3.8's pf_gdn_*, q4_route_M1, Kolibri's 6144 x 2560 slab). Host only: a
 // name the walk would ask for that no CMake line builds fails here on the Mac, not at prepare_prefill on the GPU machine; and
 // nothing listed is dead. Also pins the prefill constants the walk and the planner share with the kernels' names.
 #include <cstdio>
@@ -12,7 +11,6 @@
 
 #include "check.h"
 #include "kernels/qwen4exp_kernels.h"
-#include "model/qwen4exp.h"
 
 int main(int argc, char** argv) {
   namespace kq = kernels::qwen4exp;
@@ -36,8 +34,7 @@ int main(int argc, char** argv) {
   CHECK(kq::kPfBatchBytes / gu == 81 && (kq::kExperts + 1 + 80) / 81 == 7);
   CHECK(kq::kPfBatchBytes / dn == 163 && (kq::kExperts + 1 + 162) / 163 == 4);
   CHECK_EQ(kq::pf_moe_variant(), std::string("q4_pf_moe_E512_T10_D2560_I640_L256"));
-  CHECK_EQ(kq::pf_sparse_attn_variant(false), std::string("q4_pf_sparse_attn_Q24KV2"));
-  CHECK_EQ(kq::pf_sparse_attn_variant(true), std::string("q4_pf_sparse_attn_Q24KV2_EAGER"));
+  CHECK_EQ(kq::pf_sparse_attn_variant(), std::string("q4_pf_sparse_attn_Q24KV2"));
   CHECK_EQ(kq::pf_ple_variant(), std::string("q4_pf_ple_C2048"));
   CHECK_EQ(kq::pf_bf16_slab_variant(10240, 336), std::string("q4_pf_bf16_slab_K10240_N336"));
   CHECK_EQ(kq::pf_int4_slab_variant(2560, 16384), std::string("pf_dequant_slab_K2560_N16384_L0"));
@@ -48,9 +45,9 @@ int main(int argc, char** argv) {
   CHECK_EQ(kq::pf_qsa_variant(), std::string("q4_qsa_M2048_T512_W1024_PF_I4H"));
   CHECK_EQ(kq::pf_qsa_variant(kq::kPfC, true), std::string("q4_qsa_M2048_T512_W1024_PF"));
   CHECK_EQ(kq::pf_ple_gather_variant(true), std::string("q4_ple_gather_M2048_BF16_PF"));
-  CHECK_EQ(kq::pf_hc_up_mix_variant(), std::string("q4_hc_up_mix_M2048_I_D512_R4C64"));
-  CHECK_EQ(kq::pf_hc_up_mix_variant(kq::kPfC, true), std::string("q4_hc_up_mix_M2048_I_D512_R4C64_Q8"));
-  CHECK_EQ(kq::pf_hc_slab_variant(true), std::string("q4_hc_slab_i8_N336"));
+  CHECK_EQ(kq::pf_hc_up_mix_variant(), std::string("q4_hc_up_mix_M2048_I_D512_R4C64_Q8"));
+  CHECK_EQ(kq::pf_hc_up_mix_variant(kq::kPfC, false), std::string("q4_hc_up_mix_M2048_I_D512_R4C64"));
+  CHECK_EQ(kq::pf_hc_slab_variant(), std::string("q4_hc_slab_i8_N336"));
   CHECK_EQ(kq::pf_hc_combine_norm_variant(kq::HcSrc::Slices, true), std::string("q4_hc_combine_norm_M2048_S1"));
   CHECK_EQ(kq::pf_embed_variant(), std::string("pf_embed_gather_D2560"));
   CHECK_EQ(kq::pf_ab_variant(), std::string("pf_ab_proj_D2560"));
@@ -62,16 +59,9 @@ int main(int argc, char** argv) {
   CHECK_EQ(kq::pf_attn_prep_q4_variant(), std::string("pf_attn_prep_q16_Q24KV2"));
   CHECK_EQ(kq::pf_gate_q4_variant(), std::string("pf_attn_Q24KV2"));
   std::set<std::string> bound;
-  model::Qwen4ExpDesc intel = model::qwen4exp();
-  intel.forms = {model::Q4Form::Bf16, model::Q4Form::Bf16, model::Q4Form::Bf16, 128};
-  model::Qwen4ExpDesc ours8 = model::qwen4exp(), intel8 = intel;   // PERF-66: the int8 hyper-connection mixers
-  ours8.hc_int8 = intel8.hc_int8 = true;
-  const model::Qwen4ExpDesc* forms[] = {&model::qwen4exp(), &intel, &ours8, &intel8};
-  for (const model::Qwen4ExpDesc* f : forms)
-    for (bool eager : {false, true})
-      for (bool ple_bf16 : {false, true})
-        for (unsigned C : {kq::kPfC, kq::kPfCWide})   // PERF-36: the 2048- and the 4096-row chunk's scratch
-          for (const std::string& v : kq::prefill_variants(*f, eager, ple_bf16, C)) bound.insert(v);
+  for (bool ple_bf16 : {false, true})
+    for (unsigned C : {kq::kPfC, kq::kPfCWide})   // the 2048- and the 4096-row chunk's scratch
+      for (const std::string& v : kq::prefill_variants(ple_bf16, C)) bound.insert(v);
   for (const std::string& v : bound)
     if (!built.count(v)) {
       std::fprintf(stderr, "the Qwen3.8-Flash-Next prefill walk binds %s, which B70_Q4EXP_PREFILL_KERNELS does not list\n",

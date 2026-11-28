@@ -1,7 +1,7 @@
-// Spec 21-QFN-v1b Task 2: model::Qwen4ExpDesc against the checkpoint's own facts (spec 21-QFN-v1 §1).
+// model::Qwen4ExpDesc against the checkpoint's own facts.
 // Host only, no argument.
 //
-// The original's config.json is NOT vendored (plan 21-QFN-v1b Task 2's fallback): the checkpoint's licence is
+// The original's config.json is NOT vendored (fallback): the checkpoint's licence is
 // `qwen-community-1.0` (its card's front matter), whose text this repository has not read, so the test
 // builds the same JSON in code - every structural key of Qwen/Qwen3.8-Flash-Next's config.json with its
 // value, and make_synth.py's 4-layer synthetic (layers 4, ngram_vocab_size_base 1000, a
@@ -140,7 +140,7 @@ int main() {
   CHECK_EQ(d.qsa_before(4), 1u);
   CHECK_EQ(d.gdn_before(3), 3u);
 
-  // --- the linear table: ours (int4 dense) and Intel's (bf16 dense) --------------------------------------
+  // --- the linear table: the model's (int4 dense) and the MTP head's layer (bf16 dense, loader::q4_mtp_desc) ---
   {
     const model::Q4Linear qkvz = d.linear(Q4LinearId::GdnQkvz);
     CHECK(qkvz.shape.K == 2560 && qkvz.shape.N == 16384 && qkvz.shape.S == 1 && qkvz.kind == model::WeightKind::Int4);
@@ -153,10 +153,10 @@ int main() {
     CHECK(d.linear(Q4LinearId::Router).shape.N == 528 && d.linear(Q4LinearId::Router).parts[1] == "mlp.shared_expert_gate");
     CHECK(d.linear(Q4LinearId::PleKv).shape.K == 2560 && d.linear(Q4LinearId::PleKv).shape.N == 12800);
     CHECK(d.linear(Q4LinearId::LmHead).shape.N == 248320);
-    Qwen4ExpDesc intel = d;
-    intel.forms = {Q4Form::Bf16, Q4Form::Bf16, Q4Form::Bf16, 128};
-    CHECK(intel.linear(Q4LinearId::GdnQkvz).kind == model::WeightKind::Bf16);
-    CHECK(intel.linear(Q4LinearId::QsaO).kind == model::WeightKind::Bf16 && intel.linear(Q4LinearId::QsaO).shape.S == 1);
+    Qwen4ExpDesc head = d;
+    head.forms.dense = head.forms.shared = Q4Form::Bf16;
+    CHECK(head.linear(Q4LinearId::QsaQkvg).kind == model::WeightKind::Bf16);
+    CHECK(head.linear(Q4LinearId::QsaO).kind == model::WeightKind::Bf16 && head.linear(Q4LinearId::QsaO).shape.S == 1);
     bool threw = false;
     try {
       d.linear(Q4LinearId::kCount);
@@ -197,10 +197,9 @@ int main() {
     CHECK_EQ(s4.layers, 4u);
     CHECK_EQ(s4.ple_base, uint64_t(1000));
     CHECK_EQ(s4.qsa_before(4), 1u);
-    CHECK(s4.forms.dense == Q4Form::Int4 && s4.forms.expert_group == 64);
-    const Qwen4ExpDesc r = model::qwen4exp_desc(common::json::parse(real), Q4Forms{Q4Form::Bf16, Q4Form::Bf16,
-                                                                                   Q4Form::Bf16, 128});
-    CHECK(r.layers == 48 && r.ple_base == 20000000 && r.forms.expert_group == 128);
+    CHECK(s4.forms.dense == Q4Form::Int4);
+    const Qwen4ExpDesc r = model::qwen4exp_desc(common::json::parse(real), Q4Forms{});
+    CHECK(r.layers == 48 && r.ple_base == 20000000);
     // A seed in the config is read (and held by the check); a synthetic with N = 1 drops the PLE layer.
     const Qwen4ExpDesc sd = model::qwen4exp_desc(
         common::json::parse(replaced(synth4_config(), "\"split_ngram_parts\"", "\"seed\": 99, \"split_ngram_parts\"")),

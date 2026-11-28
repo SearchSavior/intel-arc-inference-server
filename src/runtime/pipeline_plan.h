@@ -8,24 +8,24 @@
 #include "runtime/buffer_sizes.h"
 #include "runtime/memory_plan.h"
 
-// Spec 16b (pipeline parallel decode across two B70s): the split and the per-device
-// memory plan, as device-free arithmetic - the planner half of spec 16, beside
+// pipeline parallel decode across two B70s: the split and the per-device
+// memory plan, as device-free arithmetic - the planner half, beside
 // runtime/memory_plan.h and over the same size functions (runtime/buffer_sizes.h), so
 // tests/runtime/pipeline_plan_test.cc runs on any host.
 //
 // **The split comes from the descriptor.** Layers [0, s) run on device 0 with the
 // embedding; layers [s, layers) on device 1 with the final norm, lm_head and the argmax.
 // Which layers are GDN and which FA, and every byte, are ModelDesc's - so Qwen3.8 (64
-// layers) and Ornith (40) split without code changes (spec 16b Review Focus 5).
+// layers) and Ornith (40) split without code changes.
 //
-// **`--pipeline-split auto` balances BYTES, not layers** (spec 16 decision 2, and vLLM's
+// **`--pipeline-split auto` balances BYTES, not layers** (and vLLM's
 // PP = 2 lesson on these cards: an even layer split leaves the lm_head card heavier, and
 // the smaller remainder sets the KV both cards can hold). The bytes are everything the
 // device will hold at the session's max_len: its weights, the RoPE table, its layers' KV
 // and GDN state, the decode scratch, the hand-off buffers.
 namespace runtime {
 
-// --- the hand-off (spec 16 §2 decision 3) -------------------------------------------------
+// --- the hand-off -------------------------------------------------
 
 // Device 0's list ends with a device-to-device copy of the residual into device 1's landing
 // buffer and a barrier signalling a cross-device event; device 1's list starts by waiting on
@@ -34,7 +34,7 @@ namespace runtime {
 
 // --- the stages --------------------------------------------------------------------------
 
-inline constexpr uint32_t kPpDevices = 2;   // spec 16 builds and gates two (§7)
+inline constexpr uint32_t kPpDevices = 2;   // two devices are built and gated
 
 // The layers one device runs, and where its GDN / FA layers sit in the model's per-kind
 // order (the index the persistent state is sliced by: GDN 0..gdn_layers-1, FA
@@ -69,10 +69,10 @@ struct PpWeights {
   std::vector<size_t> layer;   // per layer: its linears, small blocks, MoE blocks
   size_t embed = 0;            // device 0: embed_tokens
   size_t head = 0;             // the last device: lm_head and the final norm
-  // Spec 16d: the MTP head's weights (its linears, norms, FA block, a MoE head's experts) on
+  // the MTP head's weights (its linears, norms, FA block, a MoE head's experts) on
   // the last device.
   // Not in total() or stage(): pp_plan adds them (and the replicated embedding) under
-  // PpExtras::mtp, so every spec 16b / 16c plan is unchanged.
+  // PpExtras::mtp, so every plan without them is unchanged.
   size_t mtp = 0;
   size_t total() const;
   // A stage's share: its layers, and the embedding / head when it holds them.
@@ -99,7 +99,7 @@ struct PpLandingLayout {
   size_t total = 0;
 };
 PpLandingLayout pp_landing_layout(const model::ModelDesc& d);
-// Spec 20c: the same layout from the two regions' sizes alone - the form a model without a
+// the same layout from the two regions' sizes alone - the form a model without a
 // ModelDesc (Kolibri-1, its own engine) builds its hand-off with. The ModelDesc form above is
 // this one at (kM rows x hidden bf16, norm_sumsq's size), byte for byte.
 PpLandingLayout pp_landing_layout(size_t resid_bytes, size_t sumsq_bytes);
@@ -110,36 +110,35 @@ size_t pp_link_bytes(const model::ModelDesc& d, uint32_t device);
 // table (both devices hold one: every FA layer's attn_prep reads it); kv = its FA layers'
 // K and V; decode_state = control + its GDN state + conv ring + the decode scratch (each
 // device has the whole DecodeScratch: the lists are per device and scratch is per list) +
-// the hand-off buffers. No MTP (16d).
+// the hand-off buffers. No MTP.
 //
-// Spec 16c, with a prefill path (`pf.prefill`): each device also holds a whole
+// with a prefill path (`pf.prefill`): each device also holds a whole
 // PrefillScratch (eager, and the l0 backend's slab) in prefill_scratch, its own Int8State
 // on l0-int8 (the scratch for the model's widest h8 K, and the column scales of ITS layers'
 // linears only) in int8, and the prefill hand-off (runtime/pipeline_prefill_plan.h:
 // pp_prefill_link_bytes - device 1's two landing slots) in decode_state, as `prefill_link`.
-// The block-end shadows a prefix cache's hook needs are not planned (b70-serve's pipeline is
-// spec 16d).
-// `pp_no_prefill()` (the default everywhere) is spec 16b's decode-only plan, unchanged.
+// The block-end shadows a prefix cache's hook needs are not planned (b70-serve's pipeline does not plan them).
+// `pp_no_prefill()` (the default everywhere) is decode-only plan, unchanged.
 inline PrefillPath pp_no_prefill() {
   PrefillPath p;
   p.prefill = false;
   return p;
 }
 //
-// Spec 16d (`PpExtras`, b70-serve --parallel pp and MTP across the split; the overloads below take
+// (`PpExtras`, b70-serve --parallel pp and MTP across the split; the overloads below take
 // it, the ones without are PpExtras{} and unchanged):
-//   mtp   the MTP head on the last device (spec 16 §3.1): its weights (PpWeights::mtp) and
-//         a REPLICA of the embedding (as 16b's placement anticipated:
+//   mtp   the MTP head on the last device: its weights (PpWeights::mtp) and
+//         a REPLICA of the embedding (as the pipeline-parallel placement anticipated:
 //         the drafts and the head's KV fill gather embed rows of ids produced on device 1) in
 //         `model`; MtpBuffers (its control, the verify slots of ITS GDN layers, the head's KV
 //         layer, hh / dh, the draft logits) in decode_state. On device 0 only the verify slots of its own GDN layers
 //         (pp_gdn_spec_bytes) in decode_state. With a prefill path, device 1 also holds the
 //         head's prefill hidden rows and two head Control blocks (decode_state) and, on
 //         l0-int8, the L0 slab step_mtp_kv's bf16 linears walk (prefill_scratch).
-//   hook  a spec 7 block hook on the prefill (b70-serve's prefix cache): each device's two
+//   hook  a block hook on the prefill (b70-serve's prefix cache): each device's two
 //         block-end shadows of its GDN state and conv ring (and device 1's two of the head's
 //         hidden row with mtp), in prefill_scratch where PipelineEngine::memory_use counts them.
-//   drafter  (spec 19d, `--spec dflash --parallel pp`; not with mtp - one proposer) a DFlash drafter on the last
+//   drafter  (`--spec dflash --parallel pp`; not with mtp - one proposer) a DFlash drafter on the last
 //         device beside lm_head: its weights and buffers (DrafterPlan, in `drafter`) and the embedding
 //         replica (in `model`) the draft list gathers; on EACH device the verify slots of its own GDN layers
 //         for TapVerifyDims::kSlots (pp_gdn_spec_bytes(d, gdn, 8), decode_state); with a prefill path, the
@@ -147,16 +146,16 @@ inline PrefillPath pp_no_prefill() {
 struct PpExtras {
   bool mtp = false;
   bool hook = false;
-  DrafterPlan drafter;             // spec 19d: on() = a DFlash drafter on the last device
+  DrafterPlan drafter;             // on() = a DFlash drafter on the last device
 };
 struct PpDevicePlan : MemoryComponents {
   PpStage stage;
   size_t weights = 0, rope = 0, link = 0, prefill_link = 0;
-  // Spec 16d's terms, each already inside one of the five components (0 without them).
+  // terms, each already inside one of the five components (0 without them).
   size_t embed_replica = 0, mtp_weights = 0;     // in model
   size_t mtp_buffers = 0, mtp_prefill = 0;       // in decode_state
   size_t shadows = 0;                            // in prefill_scratch
-  // Spec 19d's terms (a drafter): its verify slots (decode_state), its prefill tap stagings (prefill_scratch);
+  // terms (a drafter): its verify slots (decode_state), its prefill tap stagings (prefill_scratch);
   // its weights and buffers are MemoryComponents::drafter, the replica embed_replica.
   size_t drafter_slots = 0, drafter_taps = 0;
 };
@@ -171,17 +170,17 @@ struct PpPlan {
 PpPlan pp_plan(const model::ModelDesc& d, uint32_t split, uint32_t max_len, const PpWeights& w,
                KvCache kv = default_kv_cache(), const PrefillPath& pf = pp_no_prefill(), const PpExtras& x = {});
 
-// Spec 16d: one device's MTP verify slots - gdn_step_slots' `state_spec` for the device's
+// one device's MTP verify slots - gdn_step_slots' `state_spec` for the device's
 // `stage_gdn` GDN layers. The binary bakes one slot's stride as the WHOLE model's
 // (SPEC_SLOT_STRIDE = gdn_layers x one layer's state), and the stage binds its own slice g at
 // `base + g x layer` like every stage buffer, so slots 1 and 2 span the model's stride and
 // slot 3 only the stage's: (kSlots - 2) x gdn_state + stage_gdn x layer. No new binary; the
 // gaps cost (kSlots - 2) x (gdn_layers - stage_gdn) layers' state (Qwen3.8 at the even
 // split: 0.151 GB a card - a stage-stride variant would save it, a measured decision).
-// Spec 19d: `slots` = the verify lists' slot count (MtpDims::kSlots = 4 for MTP, TapVerifyDims::kSlots = 8 for a
+// `slots` = the verify lists' slot count (MtpDims::kSlots = 4 for MTP, TapVerifyDims::kSlots = 8 for a
 // drafter - the gdn_step_slots_M<M>_N<slots> binaries): (slots - 2) whole slots + the stage's share of the last.
 size_t pp_gdn_spec_bytes(const model::ModelDesc& d, uint32_t stage_gdn, uint32_t slots = MtpDims::kSlots);
-// Spec 39: a stage's own allocation beside its PersistentBuffers / DecodeScratch / MtpBuffers (PipelineEngine::Stage):
+// a stage's own allocation beside its PersistentBuffers / DecodeScratch / MtpBuffers (PipelineEngine::Stage):
 // device 0's MTP verify slots or either device's drafter slots, pp_gdn_spec_bytes; and PipelineLink's landing on
 // device 1 (pp_landing_layout's total), which device 0's step writes and device 1's reads.
 struct StageSizes {
@@ -193,7 +192,7 @@ struct LinkSizes {
 };
 static_assert(gs::sizes_problem<StageSizes, EngineSnap>().empty(), gs::sizes_problem<StageSizes, EngineSnap>());
 static_assert(gs::sizes_problem<LinkSizes, EngineSnap>().empty(), gs::sizes_problem<LinkSizes, EngineSnap>());
-// The head's prefill state on the last device (spec 16d): the hidden rows step_mtp_kv
+// The head's prefill state on the last device: the hidden rows step_mtp_kv
 // writes (mtp_prefill_hidden_bytes) and its two Control blocks (one per chunk in flight).
 size_t pp_mtp_prefill_bytes(const model::ModelDesc& d, uint32_t chunk_cap);
 // The launches of a stage's MTP verify list at any M: the stage's decode list (the rows are
@@ -201,7 +200,7 @@ size_t pp_mtp_prefill_bytes(const model::ModelDesc& d, uint32_t chunk_cap);
 // the two add up to runtime::verify_launches(d) (capture.cc asserts it at every capture).
 size_t pp_stage_verify_launches(const model::ModelDesc& d, const PpStage& st);
 
-// Spec 16d: spec 7's KV snapshot over two devices in the ONE-CARD host order (Engine's
+// KV snapshot over two devices in the ONE-CARD host order (Engine's
 // kv_runs): per tensor (K, then V) every main layer's rows - device 0's FA layers, then
 // device 1's, which is the model's FA order - then the MTP head's layer when `head` is set
 // (its KvLayout on the last device), then at int8 every layer's scales the same way. Each

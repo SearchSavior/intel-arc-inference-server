@@ -10,7 +10,7 @@
 #include "model/dflash.h"
 #include "model/qwen35.h"
 
-// Spec 19b Task 1: the host half of the DFlash drafter loader - the checkpoint opened and held to its config and
+// the host half of the DFlash drafter loader - the checkpoint opened and held to its config and
 // its names, and every device-form piece built on demand, with NO Level Zero (tests/loader/dflash_loader_test.cc
 // runs it on any host). loader::load_drafter (dflash_loader.h) uploads each piece as it is built, so the host holds
 // one linear at a time beside the mmapped shards.
@@ -18,11 +18,11 @@
 // **Names both ways.** The checkpoint's tensors (after dflash_ref.py's `_canon`: a leading `model.`, `midlayer.` ->
 // `layers.0.`, `encoder.output_norm_enc.` -> `hidden_norm.`, `encoder.fc.` -> `fc.`) must be exactly
 // dflash_expected_names(desc): a missing one and an unknown one both throw naming it. Refused by name besides:
-// `embed_tokens.weight` / `lm_head.weight` (Review Focus 3: the drafter never owns a copy - it shares the target's),
+// `embed_tokens.weight` / `lm_head.weight` (the drafter never owns a copy - it shares the target's),
 // `d2t` / `t2d` (a draft vocabulary of its own), `mask_hidden`, and every tensor that is not bf16 or has another
 // shape than the descriptor gives it.
 //
-// **The mask embedding** (Review Focus 4): the target's embedding row `mask_id` (the device loader copies it), or -
+// **The mask embedding**: the target's embedding row `mask_id` (the device loader copies it), or -
 // when the checkpoint ships one - `mask_embedding.safetensors` (one tensor `embedding`, [hidden] or [1, hidden], bf16
 // or fp32; optional metadata `mask_token_id`, which must equal the config's): it replaces the row. vLLM's
 // `mask_embedding.pt` is a torch pickle and is refused naming the converter (tools/oracle/dflash_mask_embedding.py).
@@ -41,7 +41,7 @@ std::vector<std::string> dflash_expected_names(const model::DFlashDesc& d);
 std::string dflash_canon(const std::string& name);
 
 // One linear in its device form: Bf16 - gemv_bf16's tiles [N/16][K/8][8][16] as uint16; Int8 - gemv_i8w's tiles
-// [N/16][K/16][16][16] as int8 + fp32 row scales [N]; Int4 (spec 19v2 / 26b, DraftFormat::Int4G64) -
+// [N/16][K/16][16][16] as int8 + fp32 row scales [N]; Int4 (DraftFormat::Int4G64) -
 // GPTQ words and f16 scales (the packed checkpoint's own, else rtn's) repacked into gemv.cl's layout-1 tiles
 // [N/16][K/64][136] u32.
 struct DFlashHostLinear {
@@ -57,10 +57,10 @@ struct DFlashHostLinear {
   model::GemvShape shape() const { return {K, N, slices, kind == model::WeightKind::Int4 ? 1u : 0u}; }
 };
 
-// Spec 19v2 C3: an int4 candidate copy of the loaded int8 head. Quantise its effective fp32 weights directly;
+// an int4 candidate copy of the loaded int8 head. Quantise its effective fp32 weights directly;
 // the original int8 rows remain the exact rerank source. K%64=0, N%16=0, as for every target head.
 DFlashHostLinear dflash_candidate_head(const int8_t* tiled, const float* row_scales, uint32_t K, uint32_t N);
-// Spec 19 v3d Task 7: the same head as 2-bit codes - per column and 64-k group, scale = amax / 1.5 (f16), code c =
+// the same head as 2-bit codes - per column and 64-k group, scale = amax / 1.5 (f16), code c =
 // round(v / scale + 1.5) clamped to 0..3, value (c - 1.5) x scale - in gemm_sm.cl's LAYOUT 3 tiles (72 u32 a
 // 16-column tile and group: 16 lanes x 4 words, word d = k 16 d .. 16 d + 15 two bits each, then 16 f16 scales).
 DFlashHostLinear dflash_candidate_head2(const int8_t* tiled, const float* row_scales, uint32_t K, uint32_t N);

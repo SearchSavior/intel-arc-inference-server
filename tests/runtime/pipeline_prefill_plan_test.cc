@@ -1,7 +1,7 @@
-// Spec 16c: the two-card prefill pipeline's device-free half on the host - the chunks (the
+// the two-card prefill pipeline's device-free half on the host - the chunks (the
 // single card's, exactly), the host's order and its rules (the schedule passes its check,
 // every mutation of it that drops a rule is caught), the landing slots, and the per-device
-// memory plan with a prefill path (16b's decode-only plan unchanged without one). No device.
+// memory plan with a prefill path (the pipeline-parallel decode-only plan unchanged without one). No device.
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -78,7 +78,7 @@ void check_chunks() {
           CHECK(same(runtime::pp_prefill_chunks(base, n, chunk, hooked), engine_chunks(base, n, chunk, hooked)));
           ++cases;
         }
-  // snapshot_test's cases D and E (spec 7): the hooks at 2048 and 4096, the end not one.
+  // snapshot_test's cases D and E: the hooks at 2048 and 4096, the end not one.
   const std::vector<PpChunk> d = runtime::pp_prefill_chunks(0, 5000, 2048, true);
   CHECK_EQ(d.size(), size_t{3});
   CHECK(d[0].hook && d[0].end() == 2048 && d[1].hook && d[1].end() == 4096 && !d[2].hook &&
@@ -93,7 +93,7 @@ void check_chunks() {
   CHECK(throws([] { runtime::pp_prefill_chunks(0, 0, 2048, false); }));
   CHECK(throws([] { runtime::pp_prefill_chunks(0, 10, 0, false); }));
   std::printf("chunks: %zu (base, n, chunk, hooked) cases equal Engine::prefill's loop\n", cases);
-  // Plan 5d, ruling (A): under a 4096-row chunk with the hook, the blocks stay 2048
+  // Under a 4096-row chunk with the hook, the blocks stay 2048
   // (hashing, KV ranges) and hooked chunks end at multiples of 4096 - the chunk rounded up
   // to whole blocks - so every hook still lands on a block end; a resume at an odd block
   // (6144) first runs to the next 4096 multiple. Unhooked, 4096 rows a chunk.
@@ -117,7 +117,7 @@ void check_chunks() {
           CHECK(c.rows <= 4096);
           if (c.hook) CHECK_EQ(c.end() % 4096, 0u);
         }
-  // Open-work 18: Qwen3.8's tail (runtime::kPrefillTail, 6144). A hooked 32k prompt runs 4096-row chunks to
+  // Qwen3.8's tail (runtime::kPrefillTail, 6144). A hooked 32k prompt runs 4096-row chunks to
   // 26624 = (32768 - 6144) rounded down to a block (the last of them 2048 rows), then 2048-row chunks, so the
   // hooks land 2048 apart over the tail: a follow-up turn that leaves the prompt at 32767 restarts at 30720.
   const uint32_t tail = runtime::kPrefillTail;
@@ -256,7 +256,7 @@ void check_link() {
   CHECK_EQ(q.resid_bytes, size_t{20971520});   // 2048 x 5120 bf16
   CHECK_EQ(q.sumsq_bytes, size_t{163840});     // [20][2048] fp32
   CHECK_EQ(q.slot_bytes, size_t{21168128});
-  CHECK_EQ(q.total, size_t{42336256});         // spec 16 §3.3's ~40 MB, derived
+  CHECK_EQ(q.total, size_t{42336256});         // ~40 MB, derived
   const size_t common = 2 * sizeof(runtime::Control) + 32;
   CHECK_EQ(runtime::pp_prefill_link_bytes(model::qwen38(), 0, runtime::PrefillScratchDims::kCDefault), common);
   CHECK_EQ(runtime::pp_prefill_link_bytes(model::qwen38(), 1, runtime::PrefillScratchDims::kCDefault), q.total + common);

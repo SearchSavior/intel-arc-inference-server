@@ -23,7 +23,7 @@
 #include "runtime/qwen4exp/qwen4exp_sizes.h"   // SnapRun, kMaxDraft
 #include "runtime/tp_protocol.h"
 
-// Plan 21-QFN-v2b Task 2: Qwen3.8-Flash-Next decode with tensor parallelism over two B70s (`--parallel tp`) - Qwen3.8's
+// Qwen3.8-Flash-Next decode with tensor parallelism over two B70s (`--parallel tp`) - Qwen3.8's
 // TpEngine arrangement (runtime/tp_engine.h) over this family's lists (runtime/qwen4exp/qwen4exp_capture.h, tp).
 //
 //   card r   its half of every layer (loader::load_qwen4exp at the tp placement: model::q4_tp_card's shapes), the final
@@ -41,24 +41,24 @@
 // At construction: the PLE hash constants on both cards, the expert tier's table check on each card, one discarded
 // warm-up step.
 //
-// PERF-124 (`cpu_experts`, b70-decode / b70-serve --host-experts): each card's host-memory half experts computed on the
+// `cpu_experts`, b70-decode / b70-serve --host-experts: each card's host-memory half experts computed on the
 // CPU (runtime/qwen4exp/qwen4exp_cpu_experts.h, under tp) - a second plain list and a second verify list a card with the
 // CPU's hand-offs, picked per step as Qwen4ExpEngine does; the draft steps run the head whole on card 1 (VRAM) and stay
 // as they are. The CPU's partials are the card's own bit for bit, so the ids are the GPU route's.
 //
-// Plan 21-QFN-v2b Task 5 Step 0, the MTP head (the model loaded with it: whole on card 1, the Split placement): spec 8's
+// the MTP head (the model loaded with it: whole on card 1, the Split placement): the MTP
 // draft / verify / commit as Qwen4ExpEngine's. A verify at k is both cards' verify lists at M = k + 1 (the crossings at
 // M rows; card 1 adds the head's KV pass), the host merging each row's two halves as a decode step's. A draft step runs
 // the head on card 1 up to its normed row, which card 0 reads over peer access for its half of the head (a
 // cross-device event between the two lists); the host merges the two winners. A plain step is verify(0) + commit (the
 // GDN slots), as on one card.
 //
-// Plan 21v2b Task 4, prefill (defined in b70_qwen4exp_prefill: qwen4exp_tp_prefill.cc, the one-card engine's
+// prefill (defined in b70_qwen4exp_prefill: qwen4exp_tp_prefill.cc, the one-card engine's
 // arrangement): each chunk of at most kPfC positions is the tensor-parallel walk (qwen4exp_prefill.h, Q4TpPrefill) on
 // both cards' immediate prefill lists - two crossings a layer, card to card copies and cross-device events - then a
 // bounded wait on both; the prompt's last row runs prefill_head_tp on both cards and the host merges the two heads as a
 // decode step's. Leaves pos += ids.size() and the first generated id pending, the state decode continues from (to the
-// prefill's cosine bar against decode's fill, not bitwise: plan 21d Review Focus 5, and the K halves summed apart).
+// prefill's cosine bar against decode's fill, not bitwise: the K halves are summed apart).
 namespace runtime::qwen4exp {
 
 struct Q4TpPrefillState;   // runtime/qwen4exp/qwen4exp_tp_prefill.cc
@@ -96,7 +96,7 @@ class Qwen4ExpTpEngine {
   std::vector<uint16_t> read_H(uint32_t card);
   std::vector<float> read_logits();
   std::vector<uint32_t> read_routes(uint32_t card);
-  // Plan 21-QFN-v3a Task 0: of the last plain step's routed experts, those card `card` read from host memory
+  // of the last plain step's routed experts, those card `card` read from host memory
   // (step_misses over its half) - a sample off the timed path.
   uint32_t read_step_misses(uint32_t card);
   std::array<uint32_t, tp::kStateWords> state_words(uint32_t card) const;
@@ -112,7 +112,7 @@ class Qwen4ExpTpEngine {
   // The host-memory experts on the CPU (null: not asked for, or none in host memory) - b70-serve's in-place switch.
   CpuExperts* cpu_experts() { return cpu_.get(); }
 
-  // --- plan 21v2b Task 4: prefill (b70_qwen4exp_prefill) ---------------------------------------------------------------
+  // --- prefill (b70_qwen4exp_prefill) ---------------------------------------------------------------
   // Runs `ids` from pos in chunks of `chunk` (0 = model().pf_rows) on both cards, then the head on the last row: pos +=
   // ids.size() on both, the first generated id pending in cur_token. A crossing or a card that does not finish within
   // the bound releases both lists, throws naming the card and the chunk, and the engine stays failed until reset().
@@ -128,15 +128,15 @@ class Qwen4ExpTpEngine {
   size_t prefill_launches() const;   // both cards' prefill lists, since prepare_prefill
   // u32 [layers][pf_rows][32]: every layer's route rows of the last chunk (card 0's; both cards route on the same bits).
   std::vector<uint32_t> read_prefill_routes();
-  // Spec 7's block and hook, Qwen4ExpEngine's contract: with a hook every chunk ends at a block end or at the prompt
+  // block and hook, Qwen4ExpEngine's contract: with a hook every chunk ends at a block end or at the prompt
   // end; the hook runs after each chunk whose end is a multiple of kBlock (both cards idle, pos == end, n_active 0)
   // and once at the prompt end (the first generated id pending).
   static constexpr uint32_t kBlock = 2048;
   using BlockHook = std::function<void(uint32_t end_pos, bool is_block_end)>;
   void set_block_hook(BlockHook hook) { block_hook_ = std::move(hook); }
 
-  // --- plan 21v2b Task 5: the server's calls (cli::pp::PipelineEngineAdapterT) --------------------------------------
-  // Spec 7's snapshots in the ONE-CARD host layouts (runtime/qwen4exp/qwen4exp_sizes.h's state_runs / kv_runs over
+  // --- the server's calls (cli::pp::PipelineEngineAdapterT) --------------------------------------
+  // snapshots in the ONE-CARD host layouts (runtime/qwen4exp/qwen4exp_sizes.h's state_runs / kv_runs over
   // Q4Placement::one: an entry is the same bytes whichever of --parallel 1 / pp / tp wrote it). Each one-card run is
   // cut into the cards' pieces: a GDN layer's state is card 0's v-heads then card 1's; a conv ring row's channels q |
   // k | v, each card 0's part then card 1's; a K / V row's two kv heads card 0's then card 1's (int8: a scale row's
@@ -153,11 +153,11 @@ class Qwen4ExpTpEngine {
   // The last step's logits, both halves (rows 1); pinned host rows for the sampled path.
   void read_logits_into(float* host, uint32_t rows);
   float* host_rows(size_t floats);
-  // Spec 8's MTP (Task 5 Step 0): on iff the model was loaded with its head.
+  // MTP: on iff the model was loaded with its head.
   static constexpr uint32_t kMaxDraft = runtime::qwen4exp::kMaxDraft;
   bool mtp() const { return mtp_ != nullptr; }
   uint32_t max_verify_k() const;
-  // `more(i, p)` (open-work 49, greedy; Qwen4ExpEngine::draft's): p merged from the two halves' softmax max and
+  // `more(i, p)` (greedy; Qwen4ExpEngine::draft's): p merged from the two halves' softmax max and
   // normaliser; false stops drafting there.
   void draft(uint32_t k, const std::function<uint32_t(uint32_t i)>& pick = {},
              const std::function<bool(uint32_t i, float p)>& more = {});
@@ -177,7 +177,7 @@ class Qwen4ExpTpEngine {
   void require_mtp(const char* what) const;
   void step_plain();    // one decode step: both cards' M = 1 lists
   void mtp_step1();     // the head's plain token: verify(0) + commit(0), or at pos 0 the plain list and R_0
-  void flush_gdn();      // PERF-51: the rows the last commit left replayed into gdn_state on both cards (flush lists)
+  void flush_gdn();      // the rows the last commit left replayed into gdn_state on both cards (flush lists)
   [[noreturn]] void fail(const std::string& what);
   void ple_init();
   void expert_check();
@@ -186,7 +186,7 @@ class Qwen4ExpTpEngine {
   loader::Q4LoadedModel model_;
   uint32_t max_len_;
   Q4TpOptions opt_;
-  // PERF-124: before cards_ - their lists wait on its events and read its host buffers, so it is destroyed after them.
+  // before cards_ - their lists wait on its events and read its host buffers, so it is destroyed after them.
   std::unique_ptr<CpuExperts> cpu_;
   std::array<std::unique_ptr<Card>, 2> cards_;
   bool broken_ = false;
@@ -194,7 +194,7 @@ class Qwen4ExpTpEngine {
   double last_tok_per_s_ = 0.0, last_gen_ms_ = 0.0;
   BlockHook block_hook_;
   std::vector<uint32_t> draft_ids_;
-  // Task 5 Step 0: the head's buffers on card 1, its binding, the draft steps' event, the iteration's bookkeeping.
+  // the head's buffers on card 1, its binding, the draft steps' event, the iteration's bookkeeping.
   std::unique_ptr<Qwen4ExpMtpBuffers> mtp_;
   MtpBinding mtp_bind_;
   std::unique_ptr<l0::SyncEvent> draft_ev_;
@@ -208,11 +208,11 @@ class Qwen4ExpTpEngine {
     size_t at, bytes;
   };
   std::vector<Piece> pieces(const SnapRun& r, bool load) const;
-  // Plan 21v2b Task 4: releases a prefill list waiting on a crossing that will not come and waits (bounded) for both
+  // releases a prefill list waiting on a crossing that will not come and waits (bounded) for both
   // prefill lists to go idle; reset() calls it. The prefill state is lazy and declared LAST, destroyed before the
   // cards whose buffers it points into; its deleter is set where it is made (b70_qwen4exp_prefill).
   std::function<bool()> pf_settle_;
-  // Plan 21-QFN-v2b Task 7 Step 2: set by prepare_prefill - points the table rows at the experts copied into the idle
+  // set by prepare_prefill - points the table rows at the experts copied into the idle
   // prefill scratch once that copy has finished (Q4LendState::lend); submit() calls it before each step.
   std::function<void()> pf_lend_;
   std::unique_ptr<Q4TpPrefillState, void (*)(Q4TpPrefillState*)> pf_{nullptr, nullptr};

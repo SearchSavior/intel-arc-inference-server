@@ -1,12 +1,12 @@
 // `attn_prep_chunk` / `attn_chunk` / `attn_gate_chunk` - the COMPOSED prefill
-// attention (ruling A14), end to end against decode's own reference.
+// attention, end to end against decode's own reference.
 //
-// **Label: L1 functional, untuned.** This file grades CORRECTNESS only; plan 6d
+// **Label: L1 functional, untuned.** This file grades CORRECTNESS only
 // owns the tuned version and its 85-100 ms/chunk pre-registration, and nothing
 // here is timed.
 //
 // The reference is `tests/kernels/attn_ref.h` - the same host chain
-// `attn_test.cc` holds the decode trio to - driven TWICE, because ruling A9's
+// `attn_test.cc` holds the decode trio to - driven TWICE, because the
 // bf16 `q` is a named, expected numerics change and must not be allowed to hide
 // a composition bug:
 //
@@ -20,7 +20,7 @@
 //     normalise-before-PV instead of divide-after.
 //
 // Bars, pre-registered in `docs/prefill-l1-engine-preregistration-2026-09-05.md`
-// §2 (committed before this file existed):
+// committed before this file existed:
 //   * reference B, on the gated output: max rms-floored rel <= 1.0e-2,
 //     relative L2 <= 2.0e-3. A19's 3-ulp bar is PRINTED and scored, not gated.
 //   * `kv_k` / `kv_v` bit-identical to `attn_ref::prep`'s;
@@ -49,7 +49,7 @@
 // So: **the gate is the relative L2 at 5.0e-3** (≈ 2.5 bf16 ulp of headroom),
 // and max rel is printed and scored against the pre-registration as a MISS with
 // this mechanism attached. Both bars are in the record; neither is quietly
-// replaced. bf16 attention weights are one of ruling A19's four named numerics
+// replaced. bf16 attention weights are one of four named numerics
 // changes for the composed path, so this is a cost of the design, not a defect
 // in this implementation of it - and the C = 1 case below is the standing proof
 // of that reading: at one query row `Σ p = 1` has a single term, the bf16
@@ -258,12 +258,12 @@ Row case_attn(Dev& d, uint32_t pos, uint32_t C) {
   d.imm.copy(got_q.data(), d.s.pf_q.ptr(), got_q.size() * 2);
   for (size_t i = 0; i < ref_q.size(); ++i) CHECK_EQ(got_q[i], rne(ref_q[i]));
   std::printf("  pf_attn_prep_q16: kv_k/kv_v bit-identical to attn_ref::prep (%zu words each);"
-              " pf_q bit-identical to rne_bf16(fp32 attn_q) over %zu words (ruling A9 is one"
+              " pf_q bit-identical to rne_bf16(fp32 attn_q) over %zu words (the decision is one"
               " rounding at the store)\n", got_k.size(), got_q.size());
 
   // The composed path on the L0 backend (until 2026-10-27 this grid ran on sycl-tla's GEMM,
-  // which pf_gemm matched bitwise - spec 2.1 bar 1). `rows` is pf_o's per-head slot stride,
-  // attn_rows(C, L0) = pad256(C) (spec 2.1 §3.4).
+  // which pf_gemm matched bitwise). `rows` is pf_o's per-head slot stride,
+  // attn_rows(C, L0) = pad256(C).
   runtime::prefill::set_attn_mode_for_test(runtime::prefill::AttnMode::Composed);
   attn_chunk(d.cx, d.kc, d.s, pos, C, d.s.pf_q.as<uint16_t>(), dk.as<uint16_t>(),
              dv.as<uint16_t>(), runtime::PrefillBackend::L0);
@@ -292,7 +292,7 @@ Row case_attn(Dev& d, uint32_t pos, uint32_t C) {
   return r;
 }
 
-// Spec 6 (plan 6b Task 2): on the L0 backend, `attn_chunk` in Flash mode (pf_flash_attn,
+// on the L0 backend, `attn_chunk` in Flash mode (pf_flash_attn,
 // one launch) against the same call in Composed mode, on the same random Q and K/V cache.
 // Bar: per-(row, head) cosine of pf_o >= 0.99999 on every row [0, C) and every head, and
 // no non-finite value. The composed path is the reference here.
@@ -481,9 +481,9 @@ bool case_flash_gate_fused(l0::Context& ctx, l0::CmdList& imm, const model::Mode
 // Every case prints before anything is judged, so a failure leaves the whole
 // grid in the log (golden_gate_test's arrangement, and for its reason).
 int main(int argc, char** argv) {
-  b70test::take_chunk_cap_arg(argc, argv);   // plan 5d: --chunk-cap 4096 (the test seam)
+  b70test::take_chunk_cap_arg(argc, argv);   // --chunk-cap 4096 (the test seam)
   Dev d;
-  // Spec 6: flash against composed on the L0 backend, before the composed grid below.
+  // flash against composed on the L0 backend, before the composed grid below.
   {
     bool ok = case_flash_vs_composed(d.ctx, d.imm, 16384, 2048);
     ok &= case_flash_vs_composed(d.ctx, d.imm, 777, 300);

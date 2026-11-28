@@ -1,6 +1,6 @@
-// Spec 19f (spec 19 §13.1): server::LookupInDFlash - the ENTER / STAY / EXIT transitions on scripted acceptances,
+// server::LookupInDFlash - the ENTER / STAY / EXIT transitions on scripted acceptances,
 // the window filter (a match whose source is inside the drafter's window never enters), the full-depth K and its caps
-// (max_k, the engine's cap, a boundary); open-work 28's wide runs (HOT) and confirmed candidates; spec 32's earned
+// (max_k, the engine's cap, a boundary); wide runs (HOT) and confirmed candidates; earned
 // width. Host only.
 #include <cstdint>
 #include <cstdio>
@@ -150,7 +150,7 @@ void k_caps() {
   std::printf("K: max_k, the engine's cap, a boundary; a context inside the window never enters\n");
 }
 
-// Open-work 28: no window (lookup inside MTP), max_k 3, wide_k 15.
+// no window (lookup inside MTP), max_k 3, wide_k 15.
 void wide_runs() {
   LookupInDFlashOptions o = opts(0, 3);
   o.wide_k = 15;
@@ -208,7 +208,7 @@ void wide_runs() {
   std::printf("wide: hot after a full keep, wide while >= 8 kept and the source holds >= 8; confirmed enters hot\n");
 }
 
-// Spec 32: deep_k 31 beside wide_k 15 - a run earns its width.
+// deep_k 31 beside wide_k 15 - a run earns its width.
 void deep_runs() {
   LookupInDFlashOptions o = opts(0, 3);
   o.wide_k = 15;
@@ -237,7 +237,7 @@ void deep_runs() {
   std::printf("deep: a wide verify kept whole earns 31 drafts, a partial keep or an exit goes back to 15\n");
 }
 
-// Spec 32e: deep_k 63 - a 15-draft verify kept whole asks for 63 next; a keep of at least half drops a width, less
+// deep_k 63 - a 15-draft verify kept whole asks for 63 next; a keep of at least half drops a width, less
 // goes back to 15; two wide misses in a row keep the request at 15 until reset().
 void deep64_runs() {
   LookupInDFlashOptions o = opts(0, 3);

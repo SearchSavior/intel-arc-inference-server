@@ -40,9 +40,9 @@
 #ifndef M
 #define M 1
 #endif
-// out_token[] holds 8 ids (runtime::Control); a larger M writes Control::wide_out[16] (open-work 28: CTRL_OUT 48,
+// out_token[] holds 8 ids (runtime::Control); a larger M writes Control::wide_out[16] (CTRL_OUT 48,
 // CTRL_CUR 32 - argmax_stage2's wide build, argmax_stage2_W16).
-// M = 32 / 64 (spec 32) write Control::deep_out[64] (CTRL_OUT 128, CTRL_CUR 64: argmax_stage2_W32 / _W64).
+// M = 32 / 64 write Control::deep_out[64] (CTRL_OUT 128, CTRL_CUR 64: argmax_stage2_W32 / _W64).
 #if (M > 16 && !((M == 32 || M == 64) && CTRL_OUT == 128)) || (M > 8 && M <= 16 && CTRL_OUT != 48)
 #error "argmax: M 9..16 needs Control::wide_out (CTRL_OUT 48), M 32 / 64 Control::deep_out (CTRL_OUT 128)"
 #endif

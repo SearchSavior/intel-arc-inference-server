@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
     const auto* p = mem->as<uint8_t>();
     CHECK(std::all_of(p, p + mem->size(), [](uint8_t v) { return v == 0; }));
   }
-  // Plan 19v3b: one buffer set allocates exactly the planned bytes; further sequences' sessions are the session terms
+  // one buffer set allocates exactly the planned bytes; further sequences' sessions are the session terms
   // (ring, taps, control, readback) each, zeroed, and session 0 stays the buffers' own members.
   CHECK_EQ(b.bytes(), b.sz.total());
   b.add_sessions(ctx, 4);

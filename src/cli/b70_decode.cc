@@ -1,4 +1,4 @@
-// b70-decode - spec §12, plus spec 1.5 §3.4. Three modes:
+// b70-decode. Three modes:
 //
 //   b70-decode <snapshot-or-repo> --ids <file> --n <N> [--prefill [--prefill-chunk C]]
 //                                         [--max-len 16384] [--spec mtp|dflash]
@@ -16,7 +16,7 @@
 // the loader's report, the timings - goes to stderr, so
 // `b70-decode … --ids p.ids --n 32 > out` is a file of ids.
 //
-// There is no tokenizer here (spec 2 owns it): ids in, ids out.
+// There is no tokenizer here (the tokenizer lives elsewhere): ids in, ids out.
 // tools/oracle/tokenize.py is what turns text into an `--ids` file today.
 #include <print>
 #include <unistd.h>
@@ -39,7 +39,7 @@
 #include <vector>
 
 #include "cli/bench_prompt.h"
-#include "cli/dflash_args.h"   // spec 19c: --spec dflash
+#include "cli/dflash_args.h"   // --spec dflash
 #include "cli/flags.h"
 #include "cli/hardware_gate.h"
 #include "cli/stdout_to_stderr.h"
@@ -84,7 +84,7 @@ using cli::kBenchPromptLen;
 // The MBU line divides by two measured quantities, and only ONE of them is a
 // constant:
 //   W  - bytes every token reads. **This is a property of the checkpoint, not
-//        of the engine**, and since spec 1.6 §5.1 it is no longer one number:
+//        of the engine**, and it is no longer one number:
 //        15.540 GB with a bf16 `lm_head`, 13.673 GB with a packed one (both
 //        measured 2026-08-26). It is therefore read from `LoadReport::
 //        read_per_token`, which is what this load actually made resident, and
@@ -115,8 +115,8 @@ struct Flags {
   Arg<std::string> spec{"off"};   // a developer tool: the plain list unless asked (cli/spec_args.h)
   [[=Help("K", "the proposer's cap (see --spec).", "the most")]] Arg<uint32_t> spec_max;
   [[=Help("PATH", "--spec dflash's drafter. Inkling DFlash 2: packed int4 g64 export or bf16 release (loaded as int8).")]]
-  Arg<std::string> draft_model;   // spec 19c
-  // Spec 6 §10: 16384 stays the default here, so bench rows stay comparable; `auto` plans the largest max_len that
+  Arg<std::string> draft_model;
+  // 16384 stays the default here, so bench rows stay comparable; `auto` plans the largest max_len that
   // fits, as b70-serve's default does.
   [[=Help("L", "KV cache and RoPE capacity. The default is auto for Inkling and 16384 for other\n"
                "models. Auto finds the largest length that fits.")]]
@@ -131,11 +131,11 @@ struct Flags {
   [[=Help("N|auto", "Kolibri-1 / Qwen3.8-Flash-Next: load only the first N layers\n"
                     "(development mode; Flash-Next also takes auto). Flash-Next without it loads whole: the\n"
                     "experts that do not fit the cards are read from pinned host memory.")]]
-  Arg<std::string> layers;   // spec 20c, Kolibri-1; spec 21-QFN-v1c, Qwen3.8-Flash-Next
+  Arg<std::string> layers;   // Kolibri-1, Qwen3.8-Flash-Next
   [[=Help("auto|gpu|cpu", "how experts held in host RAM are served: auto picks per step from a\n"
                           "startup measurement (default), gpu reads them over PCIe into the card, cpu\n"
                           "computes them on the CPU.")]]
-  std::string host_experts = "auto";   // PERF-124 (runtime/qwen4exp/qwen4exp_cpu_experts.h)
+  std::string host_experts = "auto";   // (runtime/qwen4exp/qwen4exp_cpu_experts.h)
   [[=Section("\ndeveloper (benchmarks and profiles):\n"),
     =Help("", "ingest --depth synthetic ids, then time --tg generated ones; a markdown row\non stdout.")]]
   bool bench = false;
@@ -163,7 +163,7 @@ struct Flags {
   std::string dump_taps;
   [[=Section("\nstill being measured (they go when their numbers decide):\n"),
     =Help("bf16|int8", "the KV cache's form; int8 halves it.", "bf16")]]
-  std::string kv_cache;   // spec 12b; empty: runtime::default_kv_cache()
+  std::string kv_cache;   // empty: runtime::default_kv_cache()
   [[=Help("l0|l0-int8",
           "--prefill-length / --prefill: bf16, or int8 - every prompt linear, the context (it\n"
           "turns on --kv-cache int8) and the attention scores: 40-47 % faster prompts than bf16\n"
@@ -225,7 +225,7 @@ void report_generate(const runtime::Engine& eng, uint32_t n) {
              eng.last_gen_ms() > 0.0 ? 100.0 * eng.last_fence_ms() / eng.last_gen_ms() : 0.0);
 }
 
-// --- --profile: the in-situ step anatomy (spec 1.5 §3.4) ---------------------
+// --- --profile: the in-situ step anatomy ---------------------
 //
 // What this mode measures, and what it does not. Each launch signals a
 // kernel-timestamp event, and `kernelStart → kernelEnd` is that kernel's own
@@ -282,16 +282,16 @@ void print_rollup(const char* title, const char* what, std::vector<Agg> rows, ui
   }
 }
 
-// --- --repeats: repeated-run averaging (the memo's §5.4) ---------------------
+// --- --repeats: repeated-run averaging ---------------------
 //
 // The problem it exists for, measured: the profiler reproduces to 0.006% over
 // two runs three minutes apart, but across a day of work on the GPU machine the
 // *untouched* launches of the step drifted +0.30% / +0.50% / +0.56% across
-// spec 1.5's three levers - 0.12 to 0.18 ms per comparison. Two levers in a row
+// three levers - 0.12 to 0.18 ms per comparison. Two levers in a row
 // then missed their in-situ→bench prediction in OPPOSITE directions (L1 by
 // +0.087 ms, L5 by −0.319), which is a resolution limit rather than a missing
 // constant, and every remaining candidate on the menu is smaller than it
-// (spec 1.5's reassessment, its section 5.4).
+// (reassessment, its section 5.4).
 //
 // A "session" here is `--steps` instrumented replays run after rewinding
 // `Control::pos` to the post-ingest value, so **every session profiles the
@@ -401,7 +401,7 @@ int run_profile(l0::Context& ctx, const loader::LoadedModel& model,
 
   auto replay = [&](runtime::CapturedStep& s) {
     // Engine::replay()'s precondition; here this loop is the caller, so the
-    // check is here (the Task-5 ruling recorded in runtime/engine.h).
+    // check is here (see runtime/engine.h).
     if (size_t(c->pos) + size_t(c->n_active) > size_t(buffers.max_len))
       throw std::runtime_error("profile: pos " + std::to_string(c->pos) + " + n_active " +
                                std::to_string(c->n_active) + " exceeds max_len " +
@@ -564,7 +564,7 @@ int run_profile(l0::Context& ctx, const loader::LoadedModel& model,
       (wall_us - sum_us) / double(n), n, sum_us / wall_us);
   // --- the repeatability report, and the attribution floor it prices -------
   //
-  // This is the memo's §5.4 item. Everything above is a mean; this is what the
+  // Everything above is a mean; this is what the
   // mean is worth. Each row's series is that family's us/step in each of the R
   // sessions, and `2sigma-resolvable` is the delta a before/after attribution
   // has to beat for this instrument to see it (2*sd*sqrt(2/R), derived).
@@ -618,7 +618,7 @@ int run_profile(l0::Context& ctx, const loader::LoadedModel& model,
   return 0;
 }
 
-// --- --spec mtp: greedy speculative decoding in --ids mode (spec 8) ------------------
+// --- --spec mtp: greedy speculative decoding in --ids mode ------------------
 //
 // What b70-serve's loop does for a greedy request, without the server: per iteration, K
 // drafts from the head (fixed, or AdaptiveK's choice under `auto` - one policy for the run,
@@ -629,13 +629,13 @@ int run_profile(l0::Context& ctx, const loader::LoadedModel& model,
 // long-context checks diff (queue row 6). The last positions of max_len fall back to K = 0
 // (max_verify_k), and ids past --n are not printed.
 //
-// Spec 16d: the same loop over runtime::PipelineEngine (`--parallel pp --spec mtp`): the engines share the
+// the same loop over runtime::PipelineEngine (`--parallel pp --spec mtp`): the engines share the
 // draft / verify / commit contract; the pending id is read through pending_of.
 uint32_t pending_of(runtime::Engine& e) {
   return e.buffers().control.as<runtime::Control>()->cur_token[0];
 }
 uint32_t pending_of(runtime::PipelineEngine& e) { return e.pending(); }
-uint32_t pending_of(runtime::TpEngine& e) { return e.pending(); }   // spec 17d
+uint32_t pending_of(runtime::TpEngine& e) { return e.pending(); }
 
 template <class Eng>
 int generate_mtp(Eng& eng, uint32_t n, bool mtp_auto, uint32_t mtp_k, loader::LmHeadForm lm_head, bool tp = false) {
@@ -643,7 +643,7 @@ int generate_mtp(Eng& eng, uint32_t n, bool mtp_auto, uint32_t mtp_k, loader::Lm
   if (mtp_auto) {
     server::AdaptiveKOptions o;
     o.max_k = mtp_k;   // --spec-max (default 3, runtime::Engine::kMaxDraft)
-    // Spec 17d: tensor parallel's own table (its verify rows cross at M rows, its draft reads half the head).
+    // tensor parallel's own table (its verify rows cross at M rows, its draft reads half the head).
     o.cost = tp ? server::MtpCost::tp_int8_head()
                 : lm_head == loader::LmHeadForm::Int8 ? server::MtpCost::int8_head() : server::MtpCost::bf16_head();
     policy.emplace(o);
@@ -697,12 +697,12 @@ int generate_mtp(Eng& eng, uint32_t n, bool mtp_auto, uint32_t mtp_k, loader::Lm
   return 0;
 }
 
-// --- --spec dflash: greedy speculative decoding with a DFlash drafter in --ids mode (spec 19c) ----------------
+// --- --spec dflash: greedy speculative decoding with a DFlash drafter in --ids mode ----------------
 //
 // generate_mtp's loop with the engine's drafter as the proposer at a fixed K (--spec-max; the last positions of
 // max_len fall back through max_verify_k): the drafter's draft list -> verify(K) -> the longest prefix the target's
 // argmax agrees with -> commit (which projects the committed rows into the drafter's ring). Greedy, so the ids are
-// the plain run's (D2); stderr adds the iterations and the acceptance.
+// the plain run's; stderr adds the iterations and the acceptance.
 int generate_dflash(runtime::Engine& eng, uint32_t n, uint32_t max_k) {
   runtime::TapDrafter& d = *eng.tap_drafter();
   uint32_t printed = 0;
@@ -1130,7 +1130,7 @@ int run(int argc, char** argv) {
   cli::MaxLenArg max_len_arg = cli::parse_max_len(f.max_len.value);
   uint32_t max_len = max_len_arg.value;   // 0 for auto until cli::settle
   // The zero-config cleanup: the engine decides the device memory the plan leaves free
-  // (runtime::kDefaultReserveGb), the lm_head (int8, as b70-serve: spec 9 - loader::LmHeadForm stays the tests'
+  // (runtime::kDefaultReserveGb), the lm_head (int8, as b70-serve - loader::LmHeadForm stays the tests'
   // seam for the checkpoint's bf16 head) and the card (card 0 of what Level Zero shows; two cards: 0 and 1).
   const size_t mem_reserve = size_t(runtime::kDefaultReserveGb * 1e9);
   const loader::LmHeadForm lm_head = loader::LmHeadForm::Int8;
@@ -1153,7 +1153,7 @@ int run(int argc, char** argv) {
   cli::parse_parallel(f.parallel, pipe);
   if (f.pipeline_split.given) cli::parse_pipeline_split(f.pipeline_split.value, pipe);
   const bool have_layers = f.layers.given;
-  const bool layers_auto = have_layers && f.layers.value == "auto";   // spec 21-QFN-v1c: Qwen3.8-Flash-Next's planner N
+  const bool layers_auto = have_layers && f.layers.value == "auto";   // Qwen3.8-Flash-Next's planner N
   const uint32_t layers = have_layers && !layers_auto ? cli::flags::parse_u32("--layers", f.layers.value) : 0;
   if (have_layers && !layers_auto && layers == 0) throw std::runtime_error("--layers 0 would load no layer");
 
@@ -1162,7 +1162,7 @@ int run(int argc, char** argv) {
         "--prefill belongs to --ids; --bench uses --prefill-length and --profile has no prompt");
   // Three modes, exactly one of them. `--profile` is exclusive with `--bench`
   // for a reason that is not tidiness: a profiled list signals 774 host-visible
-  // events per step, so it can never produce a bench row (spec 1.5 §3.3).
+  // events per step, so it can never produce a bench row.
   const int modes = int(!ids_path.empty()) + int(bench) + int(profile);
   if (modes != 1) {
     usage();
@@ -1188,7 +1188,7 @@ int run(int argc, char** argv) {
     throw std::runtime_error("--spec belongs to --ids (greedy speculative decoding); --bench and"
                              " --profile time the plain list (mtp_gpu_test --bench times MTP)");
   if (have_spec_max && !have_spec) throw std::runtime_error("--spec-max caps a proposer's drafts: name it with --spec");
-  cli::refuse_replica_in_decode(pipe);   // plan 13b: two requests at once is b70-serve's
+  cli::refuse_replica_in_decode(pipe);   // two requests at once is b70-serve's
   cli::resolve_overrides(pipe);   // --pipeline-split under --parallel auto: pp
   const bool pp_given = pipe.given();
   // The model family decides which proposers exist (cli/spec_args.h).
@@ -1201,12 +1201,11 @@ int run(int argc, char** argv) {
   const bool mtp_on = spec.kind == cli::SpecKind::Mtp;
   const bool mtp_auto = mtp_on && spec.adaptive;
   const uint32_t mtp_k = mtp_on ? spec.max_k : 0;
-  // Spec 17b: --parallel tp's refusals, before any device (cli/pipeline_args.h check_tp).
-  // Spec 17d: --spec mtp / auto run under tensor parallel (the head whole on each card); DFlash only in b70-serve
-  // (spec 19 v3c).
+  // --parallel tp's refusals, before any device (cli/pipeline_args.h check_tp).
+  // --spec mtp / auto run under tensor parallel (the head whole on each card); DFlash only in b70-serve
   cli::check_tp(pipe, {spec.kind == cli::SpecKind::DFlash, profile,
-                       fam_kol});   // plan 21v2b: Qwen3.8-Flash-Next runs --parallel tp too (cli/qwen4exp_decode.h)
-  // The prefill flags (spec 2, interfaces.md's CLI contract). They are pure
+                       fam_kol});   // Qwen3.8-Flash-Next runs --parallel tp too (cli/qwen4exp_decode.h)
+  // The prefill flags (interfaces.md's CLI contract). They are pure
   // argument validation and are checked BEFORE l0::Context like every other
   // rejection, so `b70_cli_reject` can grade them without a device - and so a
   // build with -DB70_PREFILL=OFF still refuses them for the right reason
@@ -1235,7 +1234,7 @@ int run(int argc, char** argv) {
   if (have_pp_backend && !runtime::parse_prefill_backend(pp_backend_arg, pp_backend))
     throw std::runtime_error("--prefill-backend expects l0 or l0-int8, got '" +
                              pp_backend_arg + "'");
-  // PERF-114: l0-int8 on a dense model runs on the int8 context (the KV cache), turned on here.
+  // l0-int8 on a dense model runs on the int8 context (the KV cache), turned on here.
   const bool int8_dense = have_pp_backend && pp_backend == runtime::PrefillBackend::L0Int8 &&
                           cli::int8_context_model(path);
   if (have_pp_backend) kv_cache = cli::int8_pass_kv(pp_backend, int8_dense, f.kv_cache, kv_cache);
@@ -1261,12 +1260,12 @@ int run(int argc, char** argv) {
   // The hardware gate (cli/hardware_gate.h): one or two Intel Arc Pro B70s, peer access between two - before
   // any model file is read. Its card memory is what the fit checks before a device opens plan against.
   const cli::Hardware hw = cli::hardware_gate();
-  // Spec 19c: --spec dflash is the Qwen engine's (--ids, one card).
+  // --spec dflash is the Qwen engine's (--ids, one card).
   dflash.on = spec.kind == cli::SpecKind::DFlash;
   if (dflash.on) dflash.max_k = spec.max_k;
   cli::dflash::check_flags(dflash);
   if (dflash.on) cli::dflash::check_engine(dflash, pipe.on(), kv_cache);
-  // Spec 20c: Kolibri-1 (model_type kolibri1) runs runtime::kolibri::KolibriEngine on one or two
+  // Kolibri-1 (model_type kolibri1) runs runtime::kolibri::KolibriEngine on one or two
   // cards - dispatched here, before the Qwen engine's pipeline and kv-cache rules (its own refusals,
   // cli/kolibri_decode.h, replace them: --parallel defaults to 2 there). A path that does not resolve is
   // not Kolibri - the flows below report it, so every rejection keeps its order.
@@ -1288,7 +1287,7 @@ int run(int argc, char** argv) {
     ka.layers = layers;
     ka.pipe = pipe;
     ka.pp_given = pp_given;
-    ka.prefill = prefill;           // spec 20d: --ids through KolibriEngine::prefill
+    ka.prefill = prefill;           // --ids through KolibriEngine::prefill
     ka.pp = have_prefill_len;       // --prefill-length N already set depth = N above
     ka.pp_chunk = pp_chunk;
     ka.pp_backend_given = have_pp_backend;
@@ -1298,10 +1297,10 @@ int run(int argc, char** argv) {
     ka.profile = profile;
     return cli::kolibri::run_decode<StdoutToStderr>(ka);
   }
-  // Spec 21-QFN-v1c: Qwen3.8-Flash-Next (model_type qwen4_exp) runs runtime::qwen4exp::Qwen4ExpEngine on one or two cards -
+  // Qwen3.8-Flash-Next (model_type qwen4_exp) runs runtime::qwen4exp::Qwen4ExpEngine on one or two cards -
   // dispatched here, beside Kolibri-1 and before the Qwen engine's pipeline and kv-cache rules (its own refusals,
-  // cli/qwen4exp_decode.h: the prefill's other backends (21-QFN-v1d: l0 only), --spec mtp (21-QFN-v1e), int8 KV (decision 8), the whole
-  // model without --layers (spec 22)). A path that does not resolve is not this family - the flows below report it.
+  // cli/qwen4exp_decode.h: the prefill's other backends (l0 only), --spec mtp, int8 KV, the whole
+  // model without --layers). A path that does not resolve is not this family - the flows below report it.
   if (cli::qwen4exp::is_qwen4exp(path)) {
     if (dflash.on)
       throw std::runtime_error("--spec dflash is built for Qwen3.8 beside its drafter; Qwen3.8-Flash-Next has none");
@@ -1321,7 +1320,7 @@ int run(int argc, char** argv) {
     qa.layers_auto = layers_auto;
     qa.pipe = pipe;
     qa.pp_given = pp_given;
-    qa.prefill = prefill || !f.dump_taps.empty();   // spec 21-QFN-v1d: --ids through Qwen4ExpEngine::prefill
+    qa.prefill = prefill || !f.dump_taps.empty();   // --ids through Qwen4ExpEngine::prefill
     qa.dump_taps = f.dump_taps;
     qa.host_experts = host_experts;
     qa.host_experts_given = f.host_experts != "auto";
@@ -1344,7 +1343,7 @@ int run(int argc, char** argv) {
   if (have_prefill_len || prefill) cli::check_int8_prefill_kv8(pp_path.backend, kv_cache, int8_dense);
   if (profile && kv_cache == runtime::KvCache::Int8)
     throw std::runtime_error("--profile captures its own bf16-KV list; it has no --kv-cache int8");
-  // Spec 16b: --parallel's refusals are argument-only, so they come before the device too.
+  // --parallel's refusals are argument-only, so they come before the device too.
   cli::check_pipeline(pipe, {prefill, have_prefill_len, mtp_on, profile});
 
   // Everything that can be judged without the device or the 19 GB checkpoint is
@@ -1370,7 +1369,7 @@ int run(int argc, char** argv) {
                                std::to_string(len));
   };
   if (!synthetic) ids = read_ids(ids_path);
-  // Spec 6 §10: auto plans under the trained context, which bounds the run already.
+  // auto plans under the trained context, which bounds the run already.
   uint32_t trained = 0;
   if (max_len_arg.is_auto) {
     trained = loader::trained_context(loader::resolve_snapshot(path));
@@ -1382,7 +1381,7 @@ int run(int argc, char** argv) {
     for (uint32_t i = 0; i < depth; ++i) ids[i] = kBenchPrompt[i % kBenchPromptLen];
   }
 
-  // Spec 17b: tensor parallel, its own flow (cli/tp_decode.h).
+  // tensor parallel, its own flow (cli/tp_decode.h).
   if (pipe.tp()) {
     cli::TpDecodeArgs ta;
     ta.path = path;
@@ -1397,11 +1396,11 @@ int run(int argc, char** argv) {
     ta.lm_head = lm_head;
     ta.kv = kv_cache;
     ta.check_len = check_len;
-    ta.prefill = prefill || have_prefill_len;   // spec 17c
+    ta.prefill = prefill || have_prefill_len;
     ta.bench_prefill = have_prefill_len;
     ta.chunk = pp_chunk;
     ta.backend = pp_path.backend;
-    ta.mtp = mtp_on;   // spec 17d: --ids only (synthetic runs refused --spec above)
+    ta.mtp = mtp_on;   // --ids only (synthetic runs refused --spec above)
     ta.run_mtp = [&](runtime::TpEngine& e) { return generate_mtp(e, n, mtp_auto, mtp_k, lm_head, true); };
     return cli::run_tp_decode<StdoutToStderr>(ta);
   }
@@ -1419,7 +1418,7 @@ int run(int argc, char** argv) {
       if (dflash.on) cli::dflash::check_engine(dflash, true, kv_cache);
     }
   }
-  // Spec 16b: two devices, its own flow (cli/pipeline_decode.h); --parallel 1 goes on below.
+  // two devices, its own flow (cli/pipeline_decode.h); --parallel 1 goes on below.
   if (pipe.on()) {
     cli::PipelineDecodeArgs pa;
     pa.path = path;
@@ -1435,11 +1434,11 @@ int run(int argc, char** argv) {
     pa.kv = kv_cache;
     pa.pipe = pipe;
     pa.check_len = check_len;
-    pa.prefill = prefill;                  // spec 16c
+    pa.prefill = prefill;
     pa.bench_prefill = have_prefill_len;   // --prefill-length N already set depth = N
     pa.chunk = pp_chunk;
     pa.pf = pp_path;
-    pa.mtp = mtp_on;   // spec 16d: --ids only (synthetic runs refused --spec mtp above)
+    pa.mtp = mtp_on;   // --ids only (synthetic runs refused --spec mtp above)
     pa.run_mtp = [&](runtime::PipelineEngine& e) { return generate_mtp(e, n, mtp_auto, mtp_k, lm_head); };
     return cli::run_pipeline_decode<StdoutToStderr>(pa);
   }
@@ -1451,8 +1450,8 @@ int run(int argc, char** argv) {
     StdoutToStderr redirect;
     return loader::load(ctx, path, cli::load_len(max_len_arg, trained), /*mtp=*/mtp_on, lm_head);
   }();
-  cli::dflash::main_candidate_head(ctx, model, mtp_on);   // PERF-123: before the plan
-  // Spec 19c: the drafter beside the target, before the plan. Its load line goes to stderr like the target's (validation
+  cli::dflash::main_candidate_head(ctx, model, mtp_on);   // before the plan
+  // the drafter beside the target, before the plan. Its load line goes to stderr like the target's (validation
   // row 55, 2026-10-27: on stdout it put a line ahead of the ids and r55.decode's cmp against the plain run failed).
   std::unique_ptr<cli::dflash::Loaded> drafter_load;
   if (dflash.on) {
@@ -1460,16 +1459,16 @@ int run(int argc, char** argv) {
     cli::dflash::resolve_format(dflash);
     drafter_load = std::make_unique<cli::dflash::Loaded>(cli::dflash::load(ctx, dflash, model));
   }
-  // Spec 15c: --prefill-length / --prefill on a model whose prefill is not built stop here with the
-  // reason, before a plan or an engine is made for it (spec 15d: Ornith's is built).
+  // --prefill-length / --prefill on a model whose prefill is not built stop here with the
+  // reason, before a plan or an engine is made for it (Ornith's is built).
   if (have_prefill_len || prefill) model::require_prefill(*model.desc);
-  // Plan 5d: the chunk cap --prefill-chunk needs (Ornith above 2048 refused by name), planned.
+  // the chunk cap --prefill-chunk needs (Ornith above 2048 refused by name), planned.
   const uint32_t asked_cap =
       have_prefill_len || prefill ? runtime::prefill_chunk_cap_for(pp_chunk, *model.desc) : 0;
   if (pp_path.prefill)   // decode-only: no cap read
     pp_path.chunk_cap = cli::planned_chunk_cap(asked_cap, *model.desc, max_len_arg, pp_path.backend);
-  // Spec 6 §10: auto plans and re-tables the model; an explicit length is held to the
-  // plan. The prefill scratch is planned only when this run prefills (ruling R7).
+  // auto plans and re-tables the model; an explicit length is held to the
+  // plan. The prefill scratch is planned only when this run prefills.
   const runtime::DrafterPlan drafter_plan = drafter_load ? drafter_load->plan : runtime::DrafterPlan{};
   max_len = cli::settle(ctx, model, max_len_arg, mem_reserve, pp_path, kv_cache, drafter_plan);
   if (max_len_arg.is_auto) check_len(max_len);
@@ -1482,7 +1481,7 @@ int run(int argc, char** argv) {
   if (profile) return run_profile(ctx, model, ids, steps, repeats);
 
   // debug_resid off: the per-layer tap costs 64 device copies a token and only
-  // the golden gate (Task 8) reads it.
+  // the golden gate reads it.
   std::unique_ptr<runtime::dflash::DFlashDrafter> drafter;
   if (drafter_load)
     drafter = std::make_unique<runtime::dflash::DFlashDrafter>(ctx, std::move(drafter_load->w), drafter_load->head_rows,
@@ -1504,18 +1503,18 @@ int run(int argc, char** argv) {
   // `prefill()` returns only after its final `Context::wait()`, and its last
   // launch is `argmax_stage2`, which is the only writer of `cur_token`.
   // The prefill setup (scratch, Context, and on l0-int8 the one-time rotated
-  // column-scale pass, spec 5 T2) happens here, at load, outside the window.
+  // column-scale pass) happens here, at load, outside the window.
   size_t pp_launches_setup = 0;
   if (have_prefill_len || prefill) {
     if (have_pp_backend) eng.set_prefill_backend(pp_backend);
-    eng.set_prefill_chunk_cap(settled.chunk_cap);   // plan 5d: the cap the plan counted
-    eng.set_prefill_dense_bf16(settled.dense_bf16);   // open-work 38: likewise
+    eng.set_prefill_chunk_cap(settled.chunk_cap);   // the cap the plan counted
+    eng.set_prefill_dense_bf16(settled.dense_bf16);   // likewise
     std::print(stderr, "prefill backend: {}\n", runtime::prefill_backend_name(eng.prefill_backend()));
     cli::notice_int8_prefill(eng.prefill_backend(), *eng.model().desc);
     eng.prepare_prefill();
     pp_launches_setup = eng.prefill_launches();
   }
-  // Spec 6: every device byte this engine holds, before the first prefill.
+  // every device byte this engine holds, before the first prefill.
   std::print(stderr, "{}\n", eng.memory_line().c_str());
   const auto t0 = std::chrono::steady_clock::now();
   size_t pp_launches = 0;
@@ -1546,7 +1545,7 @@ int run(int argc, char** argv) {
     std::print(stderr, "prefill: {:d} ids, pos {:d}\n", ids.size(), eng.pos());
 
   if (!bench && mtp_on) return generate_mtp(eng, n, mtp_auto, mtp_k, lm_head);
-  if (!bench && drafter) return generate_dflash(eng, n, dflash.max_k);   // spec 19c
+  if (!bench && drafter) return generate_dflash(eng, n, dflash.max_k);
   if (!bench) {
     eng.generate(n, [](uint32_t id) {
       std::print("{:d}\n", id);
@@ -1598,8 +1597,8 @@ int run(int argc, char** argv) {
   // sha in a recorded measurement.
   const char* sha = std::getenv("B70_GIT_SHA");
   if (sha == nullptr || *sha == '\0') sha = "unknown";
-  // Spec 9: an int8-head row names its head; a bf16 row is byte-identical to before.
-  // Spec 12b: likewise an int8-KV row (`int8-kv`), so the interleaved pairs sort apart.
+  // an int8-head row names its head; a bf16 row is byte-identical to before.
+  // likewise an int8-KV row (`int8-kv`), so the interleaved pairs sort apart.
   const std::string head_tag = std::string(lm_head == loader::LmHeadForm::Int8 ? " int8-head" : "") +
                                (kv_cache == runtime::KvCache::Int8 ? " int8-kv" : "");
   std::print("| b70-decode {}{} | {:d} | {:d} | {:.2f} | {:.2f} |\n", sha, head_tag.c_str(), depth, tg,

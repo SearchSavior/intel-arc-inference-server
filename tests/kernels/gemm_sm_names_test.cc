@@ -1,11 +1,11 @@
-// gemm_sm_names_test - spec 28b: kernels::kSmallMTuning (src/kernels/kernels.h) and the CMake block that
-// builds gemm_sm (src/kernels/CMakeLists.txt, "Spec 28b") name the same binaries. Host only, no device.
+// gemm_sm_names_test - kernels::kSmallMTuning (src/kernels/kernels.h) and the CMake block that
+// builds gemm_sm (src/kernels/CMakeLists.txt) name the same binaries. Host only, no device.
 //
 // usage: gemm_sm_names_test <every kernel_gemm_sm_* target the block made> -- <the consumer builds it made>
 // Every (row, M) of the table at kernels::gemm_sm_built_m must be built, and the block builds nothing else -
 // a row whose knobs the block spells differently is a failure here on the Mac, not a missing file at
 // capture on the GPU machine. The consumers: gate||up's one-slice row needs prep_silu_mul's _S1 build at M 2..8
-// (kernels::gemm_sm_silu_variant), and nothing else. Spec 32e: gemm_sm_wide's rows at 32 / 64 are in the same list.
+// (kernels::gemm_sm_silu_variant), and nothing else. gemm_sm_wide's rows at 32 / 64 are in the same list.
 #include <cstdio>
 #include <set>
 #include <string>
@@ -25,7 +25,7 @@ int main(int argc, char** argv) {
     CHECK(a.rfind("kernel_", 0) == 0);
     (after ? consumers : built).insert(a.substr(7));
   }
-  // The consumer builds a one-slice row of another S needs: gate||up's SiLU (I = N / 2) at the lists' M (open-work 28:
+  // The consumer builds a one-slice row of another S needs: gate||up's SiLU (I = N / 2) at the lists' M (
   // 16, the one-card wide list's, on Qwen3.8's row).
   std::set<std::string> want_c;
   for (const kernels::SmallMTuning& t : kernels::kSmallMTuning)
@@ -36,7 +36,7 @@ int main(int argc, char** argv) {
   std::set<std::string> want;
   for (const kernels::SmallMTuning& t : kernels::kSmallMTuning)
     for (unsigned M : kernels::gemm_sm_built_m(t)) want.insert(kernels::gemm_sm_variant(M, t));
-  // PERF-123: the head's gated builds (head_gate.h) at the verify lists' M 2..8 - the full int8 head (gate 1), the 2-bit
+  // the head's gated builds (head_gate.h) at the verify lists' M 2..8 - the full int8 head (gate 1), the 2-bit
   // candidate pass and the exact rescore of its candidates (gate 2) - beside the plain builds above.
   for (unsigned K : {5120u, 2048u})   // Qwen3.8's and Ornith's heads
   for (unsigned M = 2; M <= 8; ++M) {
@@ -88,7 +88,7 @@ int main(int argc, char** argv) {
   CHECK_EQ(kernels::gemm_sm_out_s(*dn), 4u);
   CHECK_EQ(kernels::gemm_sm_variant(8, *dn), std::string("gemm_sm_M8_K17408_N5120_S4_L0_mg_b2d"));   // every knob named
   CHECK_EQ(kernels::gemm_sm_grid_y(*dn), 4u);
-  // Spec 32e: past 16 rows the int4 rows are gemm_sm_wide (its shape named, its work-group), the int8 head gemm_sm_i8w.
+  // past 16 rows the int4 rows are gemm_sm_wide (its shape named, its work-group), the int8 head gemm_sm_i8w.
   CHECK_EQ(kernels::gemm_sm_variant(64, *gu), std::string("gemm_sm_wide_M64_K5120_N34816_S1_L0_wg_mg_b2d_rc32_ah_u2_sb_pf1"));
   CHECK_EQ(std::string(kernels::gemm_sm_entry(64, *gu)), std::string("gemm_sm_wide"));
   CHECK_EQ(kernels::gemm_sm_wg_size(64, *gu), 512u);
@@ -112,7 +112,7 @@ int main(int argc, char** argv) {
            std::string("gemm_sm_M4_K2048_N128_S1_L1_mg"));   // Ornith's a||b (M 2..4)
   CHECK_EQ(kernels::int8_linear_variant(kernels::LinearKind::SmallM, 2, 2048, 248320),
            std::string("gemm_sm_i8w_M2_K2048_N248320"));      // Ornith's head
-  // PERF-56: Ornith's rows at its wide lookup verify lists' 16 / 32 / 64 rows
+  // Ornith's rows at its wide lookup verify lists' 16 / 32 / 64 rows
   CHECK_EQ(kernels::int4_linear_variant(kernels::LinearKind::SmallM, 16, 2048, 12288, 1, 1),
            std::string("gemm_sm_M16_K2048_N12288_S1_L1_mg"));
   CHECK_EQ(kernels::int4_linear_variant(kernels::LinearKind::SmallM, 64, 2048, 12288, 1, 1),

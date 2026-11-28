@@ -1,5 +1,5 @@
 #pragma once
-// CPU reference for src/kernels/moe.cl (spec 15c) - the same op chain in the same
+// CPU reference for src/kernels/moe.cl - the same op chain in the same
 // order, every line with a twin in the kernel; the two must be edited together.
 //
 //   route()        moe_route: bf16-round the router logits, max (exact), exp, the

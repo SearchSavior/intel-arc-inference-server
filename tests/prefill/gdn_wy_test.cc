@@ -1,4 +1,4 @@
-// pf_gdn_wy.cl's four entry points - `gdn_chunk` part B (plan 6b Task 7): `A`,
+// pf_gdn_wy.cl's four entry points - `gdn_chunk` part B: `A`,
 // the unit-lower-triangular solve, `W`/`U`, and `A2`.
 //
 // One synthetic head set, no checkpoint. `xb`, `g_cum` and `beta` are generated
@@ -14,9 +14,9 @@
 //      equal `nchunks * 48 * L(L-1)/2`.
 //   2. `pf_gdn_solve` - **the algebraic identity, not a reference.** Read `T`
 //      back and form `(I + A) * T` on the host in fp64 from the DEVICE's own
-//      `A` and `T`, so the bar tests the kernel and not the host's solve. Plan
-//      6b's stated `<= 1e-9` is replaced by the DERIVED bound `L * u * max|T|`
-//      (~3.8e-6 at L = 64, u = 2^-24): `T` is fp32 by ruling R8, and no
+//      `A` and `T`, so the bar tests the kernel and not the host's solve. The earlier
+//      stated `<= 1e-9` is replaced by the DERIVED bound `L * u * max|T|`
+//      (~3.8e-6 at L = 64, u = 2^-24): `T` is fp32, and no
 //      triangular solve can put the residual of an fp32 inverse below its own
 //      unit round-off, whichever precision the product is formed in. The
 //      structural half stays exact: `T[i][i] == 1.0f` and `T[i][j] == 0.0f`
@@ -34,7 +34,7 @@
 //      `j >= L` is exactly 0.0f in `A`, `T` (**including the dead diagonal** -
 //      the kernel must not write the identity past L) and `A2`, and `w`/`u`
 //      rows >= L are untouched.
-//   6. **ruling A27's bar: `pf_gdn_wu` BITWISE IDENTICAL to
+//   6. **bar: `pf_gdn_wu` BITWISE IDENTICAL to
 //      `pf_gdn_wu_legacy`**, the kernel exactly as it stood before it was
 //      re-tiled. The rewrite re-associates nothing - every output is still one
 //      accumulator over `j` ascending with `fma` over the same `T` and the same
@@ -42,7 +42,7 @@
 //      rather than a band, and device-vs-device is the only comparison that can
 //      carry it for `w` (whose Q2 factor is an `exp`). The two runs are filled
 //      with different patterns first, so the memcmp is a coverage bar too.
-//   7. **ruling A28's bar: `pf_gdn_A2` BITWISE IDENTICAL to `pf_gdn_A2_legacy`,
+//   7. **bar: `pf_gdn_A2` BITWISE IDENTICAL to `pf_gdn_A2_legacy`,
 //      and `pf_gdn_A` to `pf_gdn_A_legacy`** - both re-tiled onto a quadrant
 //      grid with fp32 operands in SLM, and `tile_dot` is `band_dot`'s tree
 //      written as its own expression, so neither moves a rounding point and
@@ -171,7 +171,7 @@ Fixture make_fixture(uint32_t C, uint32_t seed) {
   return f;
 }
 
-// Every bar of Task 7, at one chunk width.
+// Every bar, at one chunk width.
 void run_case(Dev& d, uint32_t C, bool exhaustive) {
   const uint32_t nch = R::nchunks(C);
   const size_t tri = size_t(nch) * R::kHeads * R::kCT * R::kCT;
@@ -224,7 +224,7 @@ void run_case(Dev& d, uint32_t C, bool exhaustive) {
     CHECK(c.max_ulp <= 4);
   }
 
-  // --- 7a. ruling A28's bar for pf_gdn_A: BITWISE IDENTITY -----------------
+  // --- 7a. bar for pf_gdn_A: BITWISE IDENTITY -----------------
   // Here rather than beside case 7's A2 half, because `pf_gdn_solve` overwrites
   // `d_A` with T in place two lines below, so this is the only point at which
   // the device's `A` still exists. Same argument as case 7: the re-tile
@@ -280,9 +280,9 @@ void run_case(Dev& d, uint32_t C, bool exhaustive) {
             worst = std::max(worst, std::fabs(acc - (i == j ? 1.0 : 0.0)));
           }
       }
-    // **Plan 6b's stated bar of 1e-9 is not achievable in principle and is
+    // **stated bar of 1e-9 is not achievable in principle and is
     // replaced by a DERIVED one, before this measurement was taken as a pass.**
-    // `T` is fp32 (ruling R8 keeps it fp32 where FLA rounds it to bf16), and a
+    // `T` is fp32 (it stays fp32 where FLA rounds it to bf16), and a
     // triangular solve's computed inverse satisfies (T + dT) with
     // |dT| <= L * u * |T|, u = 2^-24 the fp32 unit round-off. The residual
     // |(I-A)T - I| is therefore bounded below by ~L * u * max|T| ~= 3.8e-6 at
@@ -421,7 +421,7 @@ void run_case(Dev& d, uint32_t C, bool exhaustive) {
                 max_abs_over_rms);
     std::printf("        ulp by gate: >=rms/8 %u  >=rms/4 %u  >=rms/2 %u  >=rms %u\n",
                 gate_ulp[0], gate_ulp[1], gate_ulp[2], gate_ulp[3]);
-    // **Plan 6b's `<= 2 bf16 ulp` is kept EXACTLY; only the gate moves, by one
+    // **`<= 2 bf16 ulp` is kept EXACTLY; only the gate moves, by one
     // notch, and the ladder above is printed so the choice is checkable.**
     // `aw = SUM_{j<=i} T[i][j] * kb[j][x]` is a signed sum, and after the
     // (I + A) sign fix `T` is an ALTERNATING series (I - A + A^2 - ...), so it
@@ -438,7 +438,7 @@ void run_case(Dev& d, uint32_t C, bool exhaustive) {
     CHECK(gate_ulp[1] <= 2);   // >= rms/4
   }
 
-  // --- 6. ruling A27's bar: BITWISE IDENTITY to the pre-rewrite kernel ------
+  // --- 6. bar: BITWISE IDENTITY to the pre-rewrite kernel ------
   // `pf_gdn_wu` was re-tiled (an 8 x 2 output tile on a mirror-paired position
   // block, fp32 operands in SLM, T staged transposed, grid.z splitting the 128
   // output columns) and **re-associates nothing**: every output is still one
@@ -509,7 +509,7 @@ void run_case(Dev& d, uint32_t C, bool exhaustive) {
     CHECK(c.max_ulp <= 4);
   }
 
-  // --- 7. ruling A28's bar: BITWISE IDENTITY to the pre-rewrite pf_gdn_A2 ---
+  // --- 7. bar: BITWISE IDENTITY to the pre-rewrite pf_gdn_A2 ---
   // `pf_gdn_A2` was re-tiled (a 2 x 2 output tile on a quadrant grid, fp32
   // operands in SLM with Q_SCALE folded into the staged q, SIMD16) and
   // **re-associates nothing**: `tile_dot` is `band_dot`'s 16 x 8 band tree

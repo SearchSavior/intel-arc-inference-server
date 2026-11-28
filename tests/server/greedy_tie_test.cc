@@ -1,4 +1,4 @@
-// greedy_tie_test - tests/server/greedy_tie.h (spec 28 N6's tie rule for the speculative greedy gates). Host only.
+// greedy_tie_test - tests/server/greedy_tie.h (tie rule for the speculative greedy gates). Host only.
 #include <cmath>
 #include <cstdio>
 #include <vector>

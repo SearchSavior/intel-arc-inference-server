@@ -44,7 +44,7 @@ int main(int argc, char** argv) {
   l0::Context ctx(0);
   {
   loader::LoadedModel m = loader::load(ctx, arg);
-  // Spec 8: without `mtp` the head is skipped, exactly as before.
+  // without `mtp` the head is skipped, exactly as before.
   CHECK(m.mtp == nullptr);
   CHECK_EQ(m.report.mtp_bytes, size_t(0));
   CHECK_EQ(m.report.mtp_tensors, size_t(0));
@@ -64,8 +64,8 @@ int main(int argc, char** argv) {
               m.report.total() / gb, m.report.int4_bytes / gb, m.report.scale_bytes / gb,
               m.report.lm_head_bytes / gb, lm_int4 ? "int4 g64" : "bf16");
   CHECK(m.report.int4_bytes > 12.0e9 && m.report.int4_bytes < 12.4e9);
-  // **The `lm_head` bucket is per checkpoint, so the bar is too** (spec 1.6
-  // §5.1). bf16 is 5120 x 248320 x 2 = 2 542 796 800 B; int4 g64 is K*N/2
+  // **The `lm_head` bucket is per checkpoint, so the bar is too**.
+  // bf16 is 5120 x 248320 x 2 = 2 542 796 800 B; int4 g64 is K*N/2
   // nibbles + K*N/32 scales = 635 699 200 + 39 731 200 = 675 430 400. A single
   // range spanning both would assert nothing; the exact byte count is asserted
   // instead, because both are computable and neither is a measurement.
@@ -201,7 +201,7 @@ int main(int argc, char** argv) {
   };
 
   // --- the norms block, fp32 (1 + w) at both halves --------------------------
-  // Ruling 2026-08-25: fp32 add, STORED fp32 - no cast back to bf16, so the
+  // fp32 add, STORED fp32 - no cast back to bf16, so the
   // multiplier carries no rounding the HF reference does not have.
   const loader::SmallLayout SL = m.desc->small_layout();   // Qwen3.8: loader::kQwen38Small
   std::vector<uint8_t> norms(SL.norms_block_bytes);
@@ -254,7 +254,7 @@ int main(int argc, char** argv) {
   CHECK_NEAR(rp[64], std::cos(1.0), 1e-6);
   CHECK_NEAR(rp[96], std::sin(1.0), 1e-6);
 
-  // Spec 6 §10: the trained context (config.json text_config.max_position_embeddings)
+  // the trained context (config.json text_config.max_position_embeddings)
   // and the RoPE table's own bytes, which the memory planner nets out of the total.
   CHECK_EQ(m.trained_max_len, uint32_t(262144));
   CHECK_EQ(m.report.rope_bytes, size_t(16384) * 256);
@@ -290,7 +290,7 @@ int main(int argc, char** argv) {
   return 0;
 }
 
-// Spec 8 §3.1 (plan 8b Task 1): the MTP head, loaded on request. 15 bf16 tensors,
+// the MTP head, loaded on request. 15 bf16 tensors,
 // 0.849 GB in the checkpoint; every linear read back against a host repack of the
 // mmapped source at tiles that cross the fusion boundaries.
 void check_mtp(l0::Context& ctx, const std::string& arg) {
@@ -302,7 +302,7 @@ void check_mtp(l0::Context& ctx, const std::string& arg) {
   CHECK_EQ(m.report.mtp_bytes, size_t(424673280) * 2 + 5 * 5120 * 4 + loader::kFaBlockBytes);
   CHECK_EQ(m.report.unconsumed, size_t(0));
   const loader::MtpHead& h = *m.mtp;
-  CHECK(h.gate_up && h.down && !h.moe);   // spec 15e: a dense head's FFN
+  CHECK(h.gate_up && h.down && !h.moe);   // a dense head's FFN
   struct Row { const loader::DeviceWeight* w; uint32_t K, N; };
   for (const Row& r : {Row{&h.fc, 10240, 5120}, Row{&h.qkv, 5120, 14336}, Row{&h.o, 6144, 5120},
                        Row{h.gate_up.get(), 5120, 34816}, Row{h.down.get(), 17408, 5120}}) {
@@ -372,11 +372,11 @@ void check_mtp(l0::Context& ctx, const std::string& arg) {
               m.report.mtp_tensors, m.report.mtp_checkpoint_bytes / 1e9, m.report.mtp_bytes / 1e9);
 }
 
-// Spec 9 §3 (plan 9b Task 1): `--lm-head int8` - the bf16 head quantised on the host at
+// `--lm-head int8` - the bf16 head quantised on the host at
 // load. Bytes derived: 5120 x 248320 int8 = 1 271 398 400, plus 248320 fp32 scales =
 // 993 280. Rows read back against a host quantisation of the mmapped source, at tiles
 // that cross the first and last n-tile and a K-block edge; the quantisation time is
-// printed and held to spec 9 §3's 10 s.
+// printed and held to 10 s.
 void check_lm_int8(l0::Context& ctx, const std::string& arg) {
   loader::LoadedModel m =
       loader::load(ctx, arg, 16384, /*mtp=*/false, loader::LmHeadForm::Int8);

@@ -1,4 +1,4 @@
-// golden_gate_test - the trust chain closed (spec §11, plan 3 Task 8).
+// golden_gate_test - the trust chain closed.
 //
 // Everything before this test compares a kernel against a host reference that
 // *this project wrote*. This one compares the whole engine against a reference
@@ -84,7 +84,7 @@
 
 // Everything this test and prefill_gate_test share: the golden-file reader, the
 // fp64 metrics, the masked argmax, the tie-aware decision rule and kBar. Moved
-// out verbatim (plan 6b Task 12 Step 1); this file keeps its Verdict and main.
+// out verbatim; this file keeps its Verdict and main.
 #include "golden_common.h"
 
 namespace {
@@ -105,11 +105,11 @@ using golden::read_ids;
 
 constexpr uint32_t kMaxLen = 16384;
 constexpr uint32_t kGen = 32;
-// The loaded model's widths (spec 15c: set from the descriptor right after the load -
+// The loaded model's widths (set from the descriptor right after the load -
 // 5120 and 48 x 128 x 128 on Qwen3.8, 2048 and 32 x 128 x 128 on Ornith).
 uint32_t kHid = 0;
 size_t kGdnElems = 0;
-// Spec 15c: true when the FFN folds into the residual inside its own layer (a MoE
+// True when the FFN folds into the residual inside its own layer (a MoE
 // model's moe_down, ModelDesc::ffn_fold_s() == 0). Then tap[i] is layer i's OUTPUT -
 // the oracle's resid.L{i} - and a layer's contribution between two taps is mixer.L{i} +
 // mlp.L{i}; on a dense model tap[i] still has layer i's MLP un-folded (see the header).
@@ -148,7 +148,7 @@ int main(int argc, char** argv) {
   const std::string gdir = argc > 1 ? argv[1] : "oracle-out";
   const std::string pdir = argc > 2 ? argv[2] : "tests/golden/prompts";
   const std::string snap = argc > 3 ? argv[3] : "urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ";
-  // argv[4] (spec 9): the lm_head form, bf16 (the checkpoint's; default) or int8.
+  // argv[4]: the lm_head form, bf16 (the checkpoint's; default) or int8.
   loader::LmHeadForm lm_head = loader::LmHeadForm::Checkpoint;
   if (argc > 4) CHECK(loader::parse_lm_head_form(argv[4], lm_head));
   std::printf("lm_head: %s\n", loader::lm_head_form_name(lm_head));
@@ -177,13 +177,13 @@ int main(int argc, char** argv) {
   kFfnInLayer = model.desc->ffn_fold_s() == 0;
   const ::model::ModelDesc& desc = *model.desc;
   CHECK(model.embed.size() >= size_t(Qwen35::kVocab) * kHid * 2);
-  // Spec 14: the layer count is the loaded model's (64 Qwen3.8).
+  // The layer count is the loaded model's (64 Qwen3.8).
   const uint32_t kLayers = model.desc->layers, kGdnLayers = model.desc->gdn_layers;
   runtime::Engine eng(ctx, std::move(model), kMaxLen, /*debug_resid=*/true);
   CHECK(eng.debug_resid());
   // The decode list is 12 launches per layer + 6 at the boundary: 774 on Qwen3.8
   // (645 + lever L1's 129); 13 per MoE
-  // layer, 526 on Ornith's 40 (spec 15c) - runtime::decode_launches.
+  // layer, 526 on Ornith's 40 - runtime::decode_launches.
   CHECK_EQ(eng.step().kernel_count, (desc.is_moe() ? size_t(13) : size_t(12)) * kLayers + 6);
   CHECK_EQ(eng.step().kernel_count, runtime::decode_launches(desc));
   l0::CmdList imm = l0::CmdList::immediate(ctx);
@@ -253,7 +253,7 @@ int main(int argc, char** argv) {
       const uint16_t* mix = g.bf16("mixer.L" + ls, size_t(T) * kHid);
       const uint16_t* prev =
           l == 0 ? nullptr : g.bf16("resid.L" + std::to_string(l - 1), size_t(T) * kHid);
-      // Spec 15c: with the FFN folded inside the layer the tap IS the layer output.
+      // With the FFN folded inside the layer the tap IS the layer output.
       const uint16_t* out = kFfnInLayer ? g.bf16("resid.L" + ls, size_t(T) * kHid) : nullptr;
       double lmin = 2.0, lrel = 0.0, lnb = 0.0, lerr = 0.0;
       uint32_t at = 0;
@@ -332,7 +332,7 @@ int main(int argc, char** argv) {
         const Metric mt =
             compare_bf16(tap[tw].data() + size_t(l) * kHid, expect.data(), kHid, sa, sb);
         // The MLP folded between the two taps: layer i-1's on a dense model, layer i's
-        // own when the FFN folds inside the layer (spec 15c).
+        // own when the FFN folds inside the layer.
         const uint16_t* pmlp =
             kFfnInLayer ? g.bf16("mlp.L" + ls, size_t(T) * kHid) + size_t(tw) * kHid
             : l == 0    ? nullptr

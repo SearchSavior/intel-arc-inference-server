@@ -17,7 +17,7 @@
 //      `if (m < m_count) out[(size_t)m * N + n] = ...`. That is
 //      gemv_bf16.cl's `out[(size_t)m * N + n]` unchanged -- this kernel writes
 //      one fp32 rectangle, not decode's `[S][M][N]`, which is legal because the
-//      prefill path is S = 1 (plan 6b ruling R1).
+//      prefill path is S = 1.
 //
 // **The tree order is untouched**: `stride = KSPLIT/2 ... 1`, `q < stride`,
 // barrier after every step, and the per-slot trees are independent, so slot 0

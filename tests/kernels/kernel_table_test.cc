@@ -1,6 +1,6 @@
 // Every row of model::Qwen35's linear table must have a compiled device
 // binary. The table (shape + S + layout) and src/kernels/CMakeLists.txt's
-// variant matrix are two lists maintained by hand, and plan 3 binds ~650
+// variant matrix are two lists maintained by hand, and the runtime binds ~650
 // kernels off the first one - a row whose .bin was never compiled is a
 // zeModuleCreate failure 64 layers into a load, not a build error. This test
 // makes it a build-tree error instead. No device, no checkpoint, milliseconds.
@@ -28,7 +28,7 @@ int main() {
     std::vector<model::FusedLinear> v;
     for (size_t i = 0; i < size_t(LinearId::kCount); ++i) v.push_back(model::qwen38().linear(LinearId(i)));
     v.push_back(model::qwen38().lm_head(model::WeightKind::Int4));
-    v.push_back(model::qwen38().lm_head(model::WeightKind::Int8));   // spec 9: made at load
+    v.push_back(model::qwen38().lm_head(model::WeightKind::Int8));   // made at load
     return v;
   }();
   for (const model::FusedLinear& fl : rows) {
@@ -36,7 +36,7 @@ int main() {
     // bf16 rows have one tiled layout and no split-K variant; their `layout`
     // and `S` columns are fillers (docs/13-loader.md), so they are not part of
     // the name. What they DO carry is a tiling - a work-group width and a K
-    // split - and it is per shape (spec 1.5 lever L2): the name below therefore
+    // split - and it is per shape: the name below therefore
     // goes through the same `gemv_bf16_tiling` the runtime binds with, so this
     // test checks the binary runtime::build will actually open, not a sibling.
     const std::string variant =

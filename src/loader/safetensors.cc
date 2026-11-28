@@ -5,6 +5,8 @@
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <format>
 #include <cstdlib>
 #include <memory>
 #include <string>
@@ -85,7 +87,7 @@ SafetensorsSet::SafetensorsSet(const std::string& snapshot_dir, bool single_file
                                const std::function<bool(const std::string&)>& skip) {
   std::ifstream ixf(snapshot_dir + "model.safetensors.index.json");
   if (!ixf && single_file_ok && std::ifstream(snapshot_dir + "model.safetensors")) {
-    // One file, its header the manifest (spec 19b): the same bounds check as an indexed shard's.
+    // One file, its header the manifest: the same bounds check as an indexed shard's.
     const std::string fname = "model.safetensors";
     files_.emplace_back(snapshot_dir + fname);
     names_.push_back(fname);
@@ -323,6 +325,50 @@ void SafetensorsSet::read_into(const TensorInfo& t, void* dst, unsigned readers)
   if (short_read)
     throw std::runtime_error(names_[t.file] + ": a read of bytes [" + std::to_string(begin) + ", " +
                              std::to_string(end) + ") came back short - the file is shorter than its header says");
+}
+
+LayerReadAhead::LayerReadAhead(const SafetensorsSet& set, const std::string& prefix, uint32_t layers)
+    : set_(set), by_(layers), read_(layers) {
+  const std::string p = prefix + "layers.";
+  for (const auto& [name, t] : set.tensors()) {
+    if (!name.starts_with(p)) continue;
+    const unsigned long l = std::stoul(name.substr(p.size()));
+    if (l < layers) by_[l].push_back(&t);
+  }
+}
+
+LayerReadAhead::~LayerReadAhead() {
+  if (ahead_.valid()) ahead_.wait();
+}
+
+void LayerReadAhead::before(uint32_t l) {
+  if (!ahead_.valid() || next_ != l) start(l);
+  const auto t0 = std::chrono::steady_clock::now();
+  bytes_ += ahead_.get();
+  waited_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  if (l > 0 && !read_[l - 1].empty()) {
+    set_.release_mapped(read_[l - 1]);
+    read_[l - 1].clear();
+  }
+  if (l + 1 < by_.size()) start(l + 1);
+}
+
+std::string LayerReadAhead::line() const {
+  return std::format("  disk        the layers' {:.3f} GB read at {:.2f} GB/s ({:d} O_DIRECT readers, one layer ahead); "
+                     "the repack waited {:.1f} s for it\n",
+                     bytes_ / 1e9, read_s_ > 0 ? bytes_ / 1e9 / read_s_ : 0.0, kReaders, waited_);
+}
+
+void LayerReadAhead::start(uint32_t l) {
+  if (ahead_.valid()) ahead_.wait();
+  next_ = l;
+  read_[l] = set_.ranges(by_[l]);
+  ahead_ = std::async(std::launch::async, [this, &r = read_[l]] {
+    const auto t0 = std::chrono::steady_clock::now();
+    const size_t b = set_.read_mapped(r, kReaders);
+    read_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return b;
+  });
 }
 
 }  // namespace loader

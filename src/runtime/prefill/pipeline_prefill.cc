@@ -1,4 +1,4 @@
-// Spec 16c: `PipelineEngine::prefill` - pipeline-parallel PREFILL across two B70s - and its
+// `PipelineEngine::prefill` - pipeline-parallel PREFILL across two B70s - and its
 // accessors, compiled into b70_prefill_host for Engine::prefill's reason
 // (engine_prefill.cc): a decode-only binary links b70_runtime and must not acquire the
 // prefill library. PipelineEngine reaches this half through PipelinePrefillBase's virtual
@@ -17,10 +17,10 @@
 //             norm-finish, layers (s, L)), timestamp, [hooked: shadow j % 2], signal done1
 //             j % 2.
 //   host      [WaitN] done N j % 2 with a bound.
-//             [Hook] spec 7's hook from the shadows. [Head] step_head on device 1's list.
+//             [Hook] hook from the shadows. [Head] step_head on device 1's list.
 //             [Drain] both lists idle, bounded.
 //
-// **MTP (spec 16d).** With the head on device 1, device 1's chunk also fills the head's KV
+// **MTP.** With the head on device 1, device 1's chunk also fills the head's KV
 // after its layers, as Engine::prefill does after step_chunk: the chunk's ids into its own
 // scratch (step_mtp_kv's embed_gather reads them there), h_{pos-1} (MtpBuffers::hh row 0)
 // into the hidden rows' row 0, step_mtp_kv over a per-chunk head Control (hctl j % 2: the
@@ -63,7 +63,7 @@
 #include "runtime/prefill/step.h"
 
 namespace runtime {
-static_assert(PipelineEngine::kBlock == kPpPfBlock, "spec 7's block is one number");
+static_assert(PipelineEngine::kBlock == kPpPfBlock, "the pipeline's block is one number");
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -131,7 +131,7 @@ class Releaser {
 };
 
 // One device's prefill half.
-// Spec 39: the pipeline prefill's own allocations, by the memory line's component (memory() below) - each device's
+// the pipeline prefill's own allocations, by the memory line's component (memory() below) - each device's
 // Control blocks and stamps (decode state) and its block-end shadows of the GDN state and conv ring (prefill scratch);
 // device 1's hand-off landing and the head's prefill rows and Control blocks (decode state), the head's shadows and the
 // drafter's tap staging (prefill scratch); and device 0's ids (host memory, outside the device plan). Every one is
@@ -173,7 +173,7 @@ struct PfDevice {
   prefill::Context cx;
   prefill::KernelCache kc;
   PrefillScratch scratch;
-  // Spec 5's h8 state, this device's linears' scales only. Declared after the context and
+  // h8 state, this device's linears' scales only. Declared after the context and
   // before nothing that names it.
   std::unique_ptr<prefill::Int8State> int8;
   // Host USM, not Shared: the host writes chunk j + 1's Control and reads chunk j's stamps while
@@ -184,7 +184,7 @@ struct PfDevice {
   l0::Mem ctl;   // Control [kDepth]: chunk j's pos / n_active in j % 2
   l0::Mem ts;    // uint64 [kDepth][2]: chunk j's walk start / end, device timestamps
   std::array<std::unique_ptr<l0::SyncEvent>, kDepth> done;
-  // Spec 7's block-end shadows (only with a hook): this device's GDN state / conv ring.
+  // block-end shadows (only with a hook): this device's GDN state / conv ring.
   std::array<std::unique_ptr<l0::Mem>, kDepth> shadow_gdn, shadow_conv;
   Control* control(uint32_t j) { return ctl.as<Control>() + j % kDepth; }
   uint64_t* stamps(uint32_t j) { return ts.as<uint64_t>() + size_t(j % kDepth) * 2; }
@@ -246,7 +246,7 @@ struct PipelinePrefill final : PipelinePrefillBase {
   MemoryComponents memory(uint32_t d) const override {
     const PfDevice& p = *dev.at(d);
     MemoryComponents c;
-    // Spec 39: device 1 holds this struct's own allocations (but ids, device 0's host memory).
+    // device 1 holds this struct's own allocations (but ids, device 0's host memory).
     const bool last = d == kPpDevices - 1;
     c.prefill_scratch = p.scratch.bytes() + p.scratch.lazy_bytes() + gs::buffer_bytes<l0::Mem, PfDeviceShadowSizes>(p) +
                         (last ? gs::buffer_bytes<l0::Mem, PpPfShadowSizes>(*this) : 0);
@@ -256,8 +256,8 @@ struct PipelinePrefill final : PipelinePrefillBase {
     return c;
   }
 
-  // Spec 7: each device's shadows, the size of its state (on the first hooked prefill).
-  // Spec 16d: `hh_bytes` > 0 (MTP on) - and device 1's shadows of the head's hidden row.
+  // each device's shadows, the size of its state (on the first hooked prefill).
+  // `hh_bytes` > 0 (MTP on) - and device 1's shadows of the head's hidden row.
   // And `head_kv_bytes` > 0 - device 1's shadows of the head's KV row at the block end - 1.
   void ensure_shadows(const PersistentBuffers& p0, const PersistentBuffers& p1, size_t hh_bytes = 0,
                       size_t head_kv_bytes = 0) {
@@ -281,7 +281,7 @@ struct PipelinePrefill final : PipelinePrefillBase {
   uint8_t* slot(uint32_t j) const { return landing.as<uint8_t>() + lay.slot(j); }
   uint32_t* ids_of(uint32_t j) const { return ids.as<uint32_t>() + size_t(j % kDepth) * cap; }
 
-  uint32_t cap;         // plan 5d: the chunk cap every per-chunk buffer here has
+  uint32_t cap;         // the chunk cap every per-chunk buffer here has
   PpPfLinkLayout lay;
   l0::Mem ids;          // Host [kDepth][cap] u32: device 0's embed input, by chunk parity
   l0::Mem landing;      // device 1, written only by device 0
@@ -289,7 +289,7 @@ struct PipelinePrefill final : PipelinePrefillBase {
   std::array<std::unique_ptr<l0::SyncEvent>, kDepth> ready;   // device 0 -> 1, per slot
   std::array<std::unique_ptr<l0::SyncEvent>, kDepth> hold;    // the back-pressure test's hook
   bool in_flight = false;   // a prefill's lists may still hold work / waits
-  // Spec 16d, MTP on: device 1's head prefill state - the hidden rows step_mtp_kv writes
+  // MTP on: device 1's head prefill state - the hidden rows step_mtp_kv writes
   // ([cap + 1][hidden] bf16, row 0 = h_{pos-1}), two head Control blocks (chunk parity), and
   // with a hook two shadows of hh row 0. Allocated by ensure_mtp / ensure_shadows.
   std::unique_ptr<l0::Mem> mtp_hid, mtp_ctl;
@@ -297,7 +297,7 @@ struct PipelinePrefill final : PipelinePrefillBase {
   // And the head's KV row at the block end - 1 ([K row][V row][K scale][V scale]), copied after
   // the hooked chunk and before the next chunk's step_mtp_kv rewrites it (save_kv's snap_head_kv_).
   std::array<std::unique_ptr<l0::Mem>, kDepth> shadow_head_kv;
-  // Spec 19d, a drafter: the prefill's tap staging per chunk parity, on device 1 ([cap][taps][hidden] bf16: both
+  // a drafter: the prefill's tap staging per chunk parity, on device 1 ([cap][taps][hidden] bf16: both
   // devices' walks write their own taps' columns; the host projects a chunk's rows once both have finished it).
   std::array<std::unique_ptr<l0::Mem>, kDepth> taps;
   void ensure_taps(l0::Context& d1, size_t bytes) {
@@ -331,7 +331,7 @@ struct PipelineEngine::PrefillDriver {
   int64_t drop_chunk;        // drop_next_handoff(): device 0 hands this chunk over to nobody
   std::unique_ptr<Releaser> releaser;
   bool hook_threw = false;
-  // Spec 19d, a drafter: its tap sites (runtime::tap_sites), the first position tapped (the call's last window()),
+  // a drafter: its tap sites (runtime::tap_sites), the first position tapped (the call's last window()),
   // and the chunks (wait() projects a chunk's rows).
   const std::vector<std::vector<uint32_t>>* df_sites = nullptr;
   uint32_t df_from = 0;
@@ -396,13 +396,13 @@ struct PipelineEngine::PrefillDriver {
     prefill::step_stage(D.cx, D.kc, D.scratch, S.model, e.max_len_, ctl, c.pos, c.rows, nullptr,
                         S.persist.gdn_state, S.persist.conv_ring, S.persist.kv_k, S.persist.kv_v,
                         S.persist.kv_lay, backend, q(1), S.range, df_sites ? &tp1 : nullptr);
-    if (S.mtp) mtp_kv(D, S, c, j);   // spec 16d: the head's KV, as Engine::prefill
+    if (S.mtp) mtp_kv(D, S, c, j);   // the head's KV, as Engine::prefill
     D.cx.timestamp(D.stamps(j) + 1);
     shadow(D, S, c, s);
     D.cx.signal(D.done[s]->handle());
   }
 
-  // Spec 16d: Engine::prefill's MTP steps for chunk j, on device 1's list in order (the file
+  // Engine::prefill's MTP steps for chunk j, on device 1's list in order (the file
   // header has why each is where it is).
   void mtp_kv(PfDevice& D, Stage& S, const PpChunk& c, uint32_t j) {
     const size_t row = size_t(S.model.desc->hidden) * 2;
@@ -427,7 +427,7 @@ struct PipelineEngine::PrefillDriver {
     }
   }
 
-  // Spec 7: after a hooked chunk, this device's GDN state and conv ring as they are at its
+  // after a hooked chunk, this device's GDN state and conv ring as they are at its
   // end - in order on its list, before anything of the next chunk.
   void shadow(PfDevice& D, Stage& S, const PpChunk& c, uint32_t s) {
     if (!c.hook) return;
@@ -450,7 +450,7 @@ struct PipelineEngine::PrefillDriver {
     const double busy = D.cx.timestamp_ms(t[0], t[1]);
     e.pf_stats_.busy_ms[d] += busy;
     e.pf_stats_.busy_max_ms[d] = std::max(e.pf_stats_.busy_max_ms[d], busy);
-    // Spec 19d: both devices have finished chunk j (device 0's wait comes first in every order): its tapped rows into
+    // both devices have finished chunk j (device 0's wait comes first in every order): its tapped rows into
     // the drafter's ring now - before its hook (save_state reads the ring) and before chunk j + 2 reuses the staging.
     // Engine::drafter_project_staged's rule: at prefill width on device 1's prefill context where the drafter has it
     // (the ring's rows then bitwise one card's), waited for here; else a replay per 8 rows.
@@ -466,7 +466,7 @@ struct PipelineEngine::PrefillDriver {
     }
   }
 
-  // Spec 7 at a mid-prompt block end: both devices have finished chunk j; chunk j + 1 may be
+  // at a mid-prompt block end: both devices have finished chunk j; chunk j + 1 may be
   // running. The hook sees pos at the block end and save_state() reads the shadows.
   void hook(const PpChunk& c, uint32_t j) {
     const uint32_t s = j % kDepth;
@@ -476,7 +476,7 @@ struct PipelineEngine::PrefillDriver {
       e.snap_gdn_[d] = p.dev[d]->shadow_gdn[s].get();
       e.snap_conv_[d] = p.dev[d]->shadow_conv[s].get();
     }
-    if (e.mtp()) {   // spec 16d
+    if (e.mtp()) {
       e.snap_hh_ = p.shadow_hh[s].get();
       e.snap_head_kv_ = p.shadow_head_kv[s].get();
       e.snap_end_ = c.end();
@@ -502,7 +502,7 @@ struct PipelineEngine::PrefillDriver {
         S.ctl->pos = c.end();
         S.ctl->n_active = 0;
       }
-      if (e.mtp()) {   // spec 16d: and h_{end-1}
+      if (e.mtp()) {   // and h_{end-1}
         Stage& S1 = e.st(kPpDevices - 1);
         S1.imm.copy(S1.mtp->hh.ptr(), p.shadow_hh[s]->ptr(), size_t(S1.model.desc->hidden) * 2);
         // and the head's row end - 1, which the next chunk may have rewritten
@@ -526,7 +526,7 @@ struct PipelineEngine::PrefillDriver {
     Stage& S = e.st(1);
     S.ctl->pos = c.end() - 1;
     S.ctl->n_active = 1;
-    // Spec 16d: with the head, step_mtp_kv already normalised every row of the last chunk
+    // with the head, step_mtp_kv already normalised every row of the last chunk
     // into the hidden rows; the head reads row C (Engine::prefill's step_head call).
     const void* normed = S.mtp ? p.mtp_hid->as<uint8_t>() + size_t(c.rows) * S.model.desc->hidden * 2
                                : nullptr;
@@ -587,7 +587,7 @@ void PipelineEngine::prepare_prefill() {
                              "phase waits would serialise the pipeline; each device's busy time "
                              "is reported instead");
   if (kv_ == KvCache::Int8) prefill::require_kv8_path(b);
-  // Spec 16d: the head's prefill runs on the L0 backends only (pf_gemm) - already required.
+  // the head's prefill runs on the L0 backends only (pf_gemm) - already required.
   if (!pf_) {
     const uint32_t cap = prefill_chunk_cap();
     check_prefill_chunk_cap(d, cap);
@@ -600,10 +600,10 @@ void PipelineEngine::prepare_prefill() {
                                "at C = " + std::to_string(C) + " do not add up to one card's");
     pf_ = std::make_unique<PipelinePrefill>(st(0).ctx, st(1).ctx, d, max_len_, cap);
   }
-  if (mtp()) as_pf(*pf_).ensure_mtp(st(1).ctx, d);   // spec 16d
+  if (mtp()) as_pf(*pf_).ensure_mtp(st(1).ctx, d);
   if (kv_ == KvCache::Int8)
     for (auto& dev : as_pf(*pf_).dev) dev->scratch.kv8_raw_buffer();
-  // Phase 3 Task 2: each device's router / a||b B slabs over its layers, once (pipeline_plan counts them).
+  // each device's router / a||b B slabs over its layers, once (pipeline_plan counts them).
   for (uint32_t i = 0; i < kPpDevices; ++i) {
     PfDevice& D = *as_pf(*pf_).dev[i];
     prefill::make_route_slabs(D.cx, D.kc, D.scratch, st(i).model, stage(i).first, stage(i).last);
@@ -616,7 +616,7 @@ void PipelineEngine::prepare_prefill() {
     PfDevice& D = *p.dev[i];
     const loader::LoadedModel& m = st(i).model;
     if (!D.int8) D.int8 = std::make_unique<prefill::Int8State>(D.ctx, prefill_int8_max_k(d), p.cap);
-    if (d.is_moe()) continue;   // open-work 16: no h8 linear on a MoE model (W4A8 routed experts only)
+    if (d.is_moe()) continue;   // no h8 linear on a MoE model (W4A8 routed experts only)
     for (const auto& [key, w] : m.linears)
       if (key.second != model::LinearId::LmHead && key.second != model::LinearId::AB &&
           w.kind == model::WeightKind::Int4 && !l0_int8_bf16_linear(d, key.second))
@@ -652,7 +652,7 @@ void PipelineEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   if (hooked)
     p.ensure_shadows(st(0).persist, st(1).persist, mtp() ? size_t(st(1).model.desc->hidden) * 2 : 0,
                      mtp() ? head_row_bytes(*st(1).mtp) : 0);
-  mtp_before_prefill();   // spec 16d: the live verify slot into slot 0 on both devices
+  mtp_before_prefill();   // the live verify slot into slot 0 on both devices
   const std::vector<PpChunk> chunks =
       pp_prefill_chunks(base, ids.size(), chunk, hooked, kPpPfBlock, prefill_tail(st(0).model.desc->is_moe()));
   const std::vector<PpPfStep> steps = pp_prefill_schedule(chunks);
@@ -661,7 +661,7 @@ void PipelineEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
 
   const PrefillBackend backend = prefill_backend();
   PrefillDriver drv{*this, p, ids, base, backend, drop_next_ ? 0 : -1, nullptr, false};
-  // Spec 19d: with a drafter, every chunk taps its rows inside the drafter's window of this call's end (Engine's rule;
+  // with a drafter, every chunk taps its rows inside the drafter's window of this call's end (Engine's rule;
   // positions before the call keep the ring's own rows - the session's, or a restored snapshot's).
   std::vector<std::vector<uint32_t>> df_sites;
   if (drafter_) {
@@ -686,7 +686,7 @@ void PipelineEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
       pf_stats_.expected_launches[i] +=
           prefill::step_stage_launches(*st(i).model.desc, backend, c.rows, stage(i), kv_, c.pos);
   pf_stats_.expected_launches[1] += prefill::kStepHeadLaunches;
-  if (mtp()) {   // spec 16d: step_mtp_kv per chunk; the head's two norm launches are skipped
+  if (mtp()) {   // step_mtp_kv per chunk; the head's two norm launches are skipped
     for (const PpChunk& c : chunks) pf_stats_.expected_launches[1] += prefill::step_mtp_kv_launches(c.pos, c.rows);
     pf_stats_.expected_launches[1] -= 2;
   }
@@ -699,7 +699,7 @@ void PipelineEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     drv.releaser.reset();   // signals any hold still pending
     if (drv.hook_threw) throw;   // the hook's own exception; the state is at its block end
     // A bound passed or a hand-off was bad: release device 1, let both lists drain (bounded),
-    // and mark the session as 16b's failed step does.
+    // and mark the session as the pipeline-parallel failed step does.
     snap_gdn_ = {};
     snap_conv_ = {};
     const bool drained = p.settle(opt_.prefill_timeout_ms);

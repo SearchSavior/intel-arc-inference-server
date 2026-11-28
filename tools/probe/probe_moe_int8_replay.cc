@@ -1,4 +1,4 @@
-// Open-work 35: replay one served context on a MoE model - the prompt through Engine::prefill on the given backend
+// replay one served context on a MoE model - the prompt through Engine::prefill on the given backend
 // (chunk cap 4096, the int8 head, max_len 16384, as b70-serve ran it), the generated ids before the row through
 // ingest (decode steps, teacher-forced), then the row's logits: its top two ids and the gap in bf16 ulp of the top.
 // The arms that named the router / a||b group (each prefill group switched to its l0 form in turn) are in

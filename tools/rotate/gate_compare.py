@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Spec 5's gates A2 and A3 from two prefill_gate_test logs (plan 5b Task 3).
+"""gates A2 and A3 from two prefill_gate_test logs.
 
     gate_compare.py <l0 log> <l0-int8 log>
 
@@ -18,7 +18,7 @@ same prompts at the same chunk width. Per prompt it reads
 
 and fails loudly (exit 2) on anything it cannot find, rather than guessing.
 
-The bars (plan 5b Task 3, amending spec 5 section 3):
+The bars (amending section 3):
 
   A3  per prompt: the int8 verdict is PASS whenever the l0 verdict is PASS, with
       the same determined-exact count. PASS means every determined row exact and
@@ -28,7 +28,7 @@ The bars (plan 5b Task 3, amending spec 5 section 3):
 
 The logit-cos rows are the decode steps after the prefill, against the oracle.
 Every one of them reads the KV and GDN state the prefill wrote, so they carry
-the prefill's error; spec 5's A2 (prompt-logit relative L2) would need an
+the prefill's error; A2 (prompt-logit relative L2) would need an
 all-positions logits dump the engine does not have.
 
 Exit 0 when both bars pass on every prompt, 1 when one fails (the prompt and

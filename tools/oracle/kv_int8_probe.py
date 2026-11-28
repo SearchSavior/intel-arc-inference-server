@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Spec 12a: an int8 KV cache, the accuracy probe on the CPU (spec 12 §2, §4 Q1).
+"""an int8 KV cache, the accuracy probe on the CPU.
 
 Three int8 schemes against bf16 KV, all symmetric (q = rne(x / s) clamped to
 [-127, 127], s = amax / 127, scales fp32 unless named), K quantised AFTER the
@@ -50,7 +50,7 @@ E2E_VARIANTS = ("bf16", "pt", "kivi", "rot", "rotkv", "f32attn")
 REPLAY_SCHEMES = ("pt", "pt16", "kivi", "rot")
 # Diagnostics beside the three schemes: K alone (V bf16) and V alone (K bf16), to say which
 # side carries the error; `V:rot` rotates V per token like K and un-rotates the output
-# (o @ R^T, foldable into o_proj's per-head columns) - not a spec 12 scheme.
+# (o @ R^T, foldable into o_proj's per-head columns).
 REPLAY_PARTS = ("K:pt", "K:kivi", "K:rot", "V:pt", "V:rot", "KV:rot")
 
 
@@ -219,7 +219,7 @@ def replay_operands(q, k, v):
 
 
 def rotation_check(q, k, n: int = 64) -> float:
-    """Review Focus 2 on real rows: max |(qR).(kR) - q.k| / (|q||k|) in fp64."""
+    """on real rows: max |(qR).(kR) - q.k| / (|q||k|) in fp64."""
     r = hadamard(256, 0)
     g = q.shape[0] // k.shape[0]
     qs = q[:, -n:].double()
@@ -248,7 +248,7 @@ def attend_variant(name, q, k, v, off, scaling, chunk: int = 256):
     elif name == "rot":
         r = _rot32()
         qo, ko, vo = _bf(q.float() @ r), _bf(quant_per_token(k.float() @ r)), _bf(quant_per_token(v))
-    elif name == "rotkv":   # beyond spec 12: V rotated too, the output un-rotated in fp32
+    elif name == "rotkv":   # beyond V rotated too, the output un-rotated in fp32
         r = _rot32()
         qo, ko = _bf(q.float() @ r), _bf(quant_per_token(k.float() @ r))
         vo = _bf(quant_per_token(v.float() @ r))
@@ -361,7 +361,7 @@ def cmd_run(a) -> None:
           flush=True)
     with open(os.path.join(a.snapshot, "config.json"), encoding="utf-8") as f:
         quantised = bool(json.load(f).get("quantization_config"))
-    # Spec 12b's Qwen3.8 repeat runs on the bf16 base checkpoint (Qwen/Qwen3.8-27B): no
+    # Qwen3.8 repeat runs on the bf16 base checkpoint (Qwen/Qwen3.8-27B): no
     # quantization_config, every tensor shipped bf16 - dump.convert copies those as they are
     # (the same streamed path; group_size is then never read).
     group_size = D.check_quant_config(a.snapshot) if quantised else 0

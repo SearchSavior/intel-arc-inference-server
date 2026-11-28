@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One command: Kolibri-1 (Aleph-Alpha/Kolibri-1-BF16) -> int4 g64 symmetric AutoRound, GPTQ export,
-# German-first calibration - spec 20 §3.1, the ruling, encoded stage by stage.
+# German-first calibration - the decision, encoded stage by stage.
 #
 #   tools/quantize_kolibri1.sh [--only STAGE | --from STAGE] [--dry-run] [--list]
 #
@@ -17,7 +17,7 @@
 #   check     the engine's acceptance of every export (loader rules + bf16 tensors bitwise)  .../check.py
 #   card      the model card for urakozz/Kolibri-1-W4A16-g64-AutoRound-GPTQ  .../card.py
 #
-# Settings that are spec 20 §3.1 and not overridable: scheme W4A16, group_size 64, symmetric,
+# Settings that are fixed and not overridable: scheme W4A16, group_size 64, symmetric,
 # format auto_round:auto_gptq, model dtype bf16, bf16 for the router, expert_bias, shared experts,
 # norms, embed_tokens and lm_head (no --quant_lm_head), seqlen 2048 for the real run.
 #
@@ -26,7 +26,7 @@
 #   OUT       work + output directory                          ($HOME/models/kolibri1-w4g64)
 #   DEVICE    cpu | xpu | cuda: AutoRound's device_map, the reference passes, hf generation (cpu)
 #   NSAMPLES  base calibration rows of SEQLEN tokens           (1024 = 2.1M tokens; spec: 1024-2048)
-#   ATTN      int4 | bf16 | both - attention precision arms    (both: spec 20 decision 2 = measure both)
+#   ATTN      int4 | bf16 | both - attention precision arms    (both = measure both)
 #   ITERS (200), SEQLEN (2048), EVAL_ROWS (32 per held-out set), COVERAGE_FLOOR (2048),
 #   COVERAGE_ROUNDS (4), GEN_BACKEND (auto | vllm | hf), TP (vLLM tensor parallel, 1), ARM (card: auto),
 #   BATCH (AutoRound batch size, 8), COMPILE (AutoRound torch.compile: auto | on | off),

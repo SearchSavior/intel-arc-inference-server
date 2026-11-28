@@ -1,4 +1,4 @@
-// Spec 20c Task 3: the Kolibri-1 loader's host half (loader/kolibri1_repack.h) on a synthetic
+// the Kolibri-1 loader's host half (loader/kolibri1_repack.h) on a synthetic
 // checkpoint in Kolibri's naming, host only.
 //
 // The test WRITES its fixture: a two-layer checkpoint (layer 0 sliding, layer 1 too - the
@@ -14,14 +14,14 @@
 //      extra tensor, each by name;
 //   3. EVERY expert block (gate||up interleave16 and down), word by word and scale by scale
 //      against ITS expert's tensors, block e at e x kol_layer_bytes(d).gate_up / experts
-//      (plan 15c's Review Focus 2: test expert slices individually);
+//      (test expert slices individually);
 //   4. the shared expert's int4 blocks (our export quantises it), word
 //      by word and scale by scale as a routed expert's;
 //   5. the router: rows 0..7 the checkpoint's, rows 8..15 (of router_n 16) zero;
 //   6. expert_bias widened exactly, zero past the experts; the norms widened verbatim (plain w);
 //   7. the attention rows: int4 q||k||v / o_proj layout 0, bf16 tiles in the other arm;
 //   8. nothing unconsumed after a full walk;
-//   9. the derived per-layer and per-device bytes of the REAL descriptor (plan 20c Task 3).
+//   9. the derived per-layer and per-device bytes of the REAL descriptor.
 #include <unistd.h>
 
 #include <cstdint>
@@ -313,7 +313,7 @@ void check_arm(KolAttnForm arm) {
 }  // namespace
 
 int main() {
-  // 9. the derived bytes of the real model (plan 20c Task 3 Step 3)
+  // 9. the derived bytes of the real model
   {
     const Kolibri1Desc& d = model::kolibri1();
     const loader::KolLayerBytes b = loader::kol_layer_bytes(d);

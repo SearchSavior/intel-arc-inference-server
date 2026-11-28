@@ -1,4 +1,4 @@
-// Plan 41h (both cards): where Inkling's `--parallel pp` plain decode step spends its time over one card's.
+// both cards: where Inkling's `--parallel pp` plain decode step spends its time over one card's.
 //   probe_ink_pp_step SNAPSHOT [depth=4096] [steps=200] [one]
 // After a `depth`-id prompt (synthetic ids), drafter off, bf16 cache, each a mean over `steps` replays:
 //   one card        card 0's own engine: append()

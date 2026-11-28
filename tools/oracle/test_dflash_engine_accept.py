@@ -72,7 +72,7 @@ class AcceptanceTest(unittest.TestCase):
             self.assertEqual(report['corpora']['code']['7']['gap'], 0.0)
 
     def test_precision_gate_is_one_sided(self):
-        # Spec 19 v3 §3.2: acceptance may rise; only a drop of more than 0.05 fails (the gap is engine - baseline).
+        # acceptance may rise; only a drop of more than 0.05 fails (the gap is engine - baseline).
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             dump, _ = self.baseline_fixture(root)

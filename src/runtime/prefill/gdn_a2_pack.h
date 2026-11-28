@@ -2,7 +2,7 @@
 #include <cstdint>
 #include <cstring>
 
-// Open-work 3n: the packed A2 that `pf_gdn_A2_hilo` (pf_gdn_wy.cl entry (2c)) writes and
+// The packed A2 that `pf_gdn_A2_hilo` (pf_gdn_wy.cl) writes and
 // `pf_gdn_scan_dpas_split` (pf_gdn_scan.cl entry (3)) reads - the host's statement of the layout,
 // for the tests and probes that feed the scan without running the A2 kernel, or that check the
 // kernel's words against `pf_gdn_A2`'s fp32 tile. The two .cl files carry the same numbers.

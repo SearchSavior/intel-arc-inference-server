@@ -1,4 +1,4 @@
-// probe_small_m - spec 28 P0 (plan 28a): Qwen3.8's decode linears at M = 1..16 rows through
+// probe_small_m - Qwen3.8's decode linears at M = 1..16 rows through
 // today's kernels (gemv / gemv_i8w / gemv_bf16) and through stand-in small-M DPAS GEMMs
 // (tools/probe/probe_small_m.cl), on one card.
 //
@@ -8,17 +8,17 @@
 //                          [--grf 128|256] [--s N] [--rounds 5] [--launches 40]
 //   probe_small_m levers   [--shape all] [--orient wB,wA] [--rounds 5]
 //   probe_small_m numerics <snapshot> [--shape all] [--trials 1000]
-//   probe_small_m prod     [--shape all] [--m 2,4,8,16] [--rounds 5]   (plan 28b: production gemm_sm + levers;
-//                          Qwen3.8's shapes, the token sum over them; --m 32,64: spec 32a's probe builds, 128 and
-//                          256 GRF, property R against M = 16 and N2 on random rows; spec 32e: the psm_v2 arms
+//   probe_small_m prod     [--shape all] [--m 2,4,8,16] [--rounds 5]   (production gemm_sm + levers;
+//                          Qwen3.8's shapes, the token sum over them; --m 32,64: probe builds, 128 and
+//                          256 GRF, property R against M = 16 and N2 on random rows; the psm_v2 arms
 //                          at 32 / 64 rows - property R against gemm_sm at 16 rows over --trials trials, N2 on
 //                          the first, the device's work-group / SLM limits and each arm's spill, the int4 token sum;
-//                          [--v2 label,...]: only those psm_v2 arms, plan 34a's A2D arms among them - swap_a2d,
+//                          [--v2 label,...]: only those psm_v2 arms, A2D arms among them - swap_a2d,
 //                          swap_a2d_pf1, swap_a2d_pf2, rc32_a2d_pf1_g256 and the 64-row ablation swap_a2d_nodq)
 //   (every mode: [--device 0]; the card is whatever ZE_AFFINITY_MASK leaves at index 0)
 //
 // check:    every built variant of the selected shapes and M against the fp64 reference
-//           (spec 28 N2; the int arm against the reference over its own quantised rows, the
+//           (the int arm against the reference over its own quantised rows, the
 //           quantiser bitwise against the host's), the controls too, and property R on random
 //           rows (rows bitwise across M >= 2 and with the other rows randomised, a few trials).
 //           No timing. Exit 1 on any failure.
@@ -27,7 +27,7 @@
 //           `launches` launches cycling NB copies of the weights past the 24 MB L2, executed
 //           in a rotating order per round after a warm-up (interleaved); medians over rounds of us/launch and of each round's ratios.
 //           Then the GEMM sum of a token (each shape x its layers + the head) per arm at each M
-//           against the control's at M = 1 - spec 28 §6 (a).
+//           against the control's at M = 1 - (a).
 // levers:   at M = 8 (bf16): per shape and orientation, the base arm against each lever one at
 //           a time (in-work-group split-K 2x8 / 8x4, magic dequant, prefetch 1 / 2 / 3 groups,
 //           256 GRF), the S sweep, and the 2x8 work-group shape at M = 2 / 4 / 16 (8x4 at 16)
@@ -40,7 +40,7 @@
 //           against gemv at the same M, real and random rows; property R over `trials` trials.
 //
 // Any timed arm whose binary carries a GRF mode other than its name says (the zebin's
-// .ze_info `grf_count`) is refused before it runs (spec 28 §2.1's pitfall).
+// .ze_info `grf_count`) is refused before it runs (pitfall).
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -79,7 +79,7 @@
 namespace {
 
 using Clock = std::chrono::steady_clock;
-constexpr uint32_t kMaxM = 64;   // spec 32a: prod at 32 / 64 rows (the other modes stop at 16)
+constexpr uint32_t kMaxM = 64;   // prod at 32 / 64 rows (the other modes stop at 16)
 
 // --- shapes ---------------------------------------------------------------------------
 // kind: 0 int4 (layout L), 2 int8 head, 3 bf16 a||b (control only)
@@ -390,8 +390,8 @@ struct Opts {
   std::vector<char> types = {'b', 'i'}, orients = {'B', 'A'};
   std::string splitk = "grid", wgshape = "2x8", deq = "shift";
   uint32_t prefetch = 0, grf = 128, s = 0, rounds = 5, launches = 40, device = 0, trials = 1000;
-  std::vector<std::string> v2;   // prod: the psm_v2 arms by label (empty: plan 32e's twelve)
-  std::vector<std::string> wide; // prod: item 41's gemm_sm_wide.cl arms by label (64 rows)
+  std::vector<std::string> v2;   // prod: the psm_v2 arms by label (empty: twelve)
+  std::vector<std::string> wide; // prod: the gemm_sm_wide.cl arms by label (64 rows)
 };
 std::vector<std::string> split(const std::string& s) {
   std::vector<std::string> v;
@@ -756,7 +756,7 @@ int run_shapes(l0::Context& ctx, const Opts& o) {
     }
     done.push_back(&s);
   }
-  // Spec 28 §6 (a): a token's linears (layers x us; the head x 1) at M through an arm, against the
+  // a: a token's linears (layers x us; the head x 1) at M through an arm, against the
   // same shapes through today's kernels at M = 1. A shape the arm has no number for (a||b, or a
   // missing binary) enters the arm's sum through the control at M - it stays on today's kernel.
   std::printf("\n## the GEMM sum of a token over the %zu shapes timed (layers x median us) - derived\n\n"
@@ -840,23 +840,23 @@ int run_levers(l0::Context& ctx, const Opts& o) {
   return 0;
 }
 
-// ================================ prod (plan 28b) ============================================
+// ================================ prod ============================================
 // The production gemm_sm rows (kernels::kSmallMTuning) and their lever alternates (gemm_sm_levers.h) per Qwen3.8
-// shape at each M >= 2 of --m, interleaved with today's gemv at M = 1 and at M: the lever decision of plan 28b at
-// every M, and the GEMM sum of a token through the production rows against gemv's at M = 1 (spec 28 §6 (a)).
+// shape at each M >= 2 of --m, interleaved with today's gemv at M = 1 and at M: the lever decision at
+// every M, and the GEMM sum of a token through the production rows against gemv's at M = 1 ((a)).
 std::unique_ptr<Launch> make_prod(l0::Context& ctx, const kernels::SmallMTuning& t, uint32_t M) {
   auto L = std::make_unique<Launch>();
   L->name = kernels::gemm_sm_variant(M, t);
   L->M = M;
   L->mod = std::make_unique<l0::Module>(ctx, kernels::path(L->name));
-  L->k = std::make_unique<l0::Kernel>(*L->mod, kernels::gemm_sm_entry(M, t));   // spec 32e: gemm_sm_wide past 16
+  L->k = std::make_unique<l0::Kernel>(*L->mod, kernels::gemm_sm_entry(M, t));   // gemm_sm_wide past 16
   L->k->group_size(kernels::gemm_sm_wg_size(M, t));
   L->gx = t.N / kernels::gemm_sm_cols(t);
   L->gy = kernels::gemm_sm_grid_y(t);
   L->S = kernels::gemm_sm_out_s(t);
   return L;
 }
-// Spec 32a: the production row at M (both GRF modes) on M random rows: rows 0..15 bitwise the M = 16 build's from
+// the production row at M (both GRF modes) on M random rows: rows 0..15 bitwise the M = 16 build's from
 // the same first 16 rows (property R across M and the GRF boundary; the other rows are absent there), and N2
 // against fp64 on the first 512 columns of every row. Uses copy 0 of the timing inputs.
 bool deep_numerics(l0::Context& ctx, l0::Queue& q, l0::Fence& f, const Inputs& in, const kernels::SmallMTuning& t,
@@ -890,7 +890,7 @@ bool deep_numerics(l0::Context& ctx, l0::Queue& q, l0::Fence& f, const Inputs& i
     kernels::SmallMTuning g = t;
     g.grf256 = g256;
     g.g256_from = 0;
-    g.wide_32 = g.wide_64 = kernels::kWideNone;   // gemm_sm's row (spec 32e: production binds gemm_sm_wide past 16)
+    g.wide_32 = g.wide_64 = kernels::kWideNone;   // gemm_sm's row (production binds gemm_sm_wide past 16)
     const std::string n = kernels::gemm_sm_variant(M, g);
     if (!file_exists(kernels::path(n))) continue;
     auto L = make_prod(ctx, g, M);
@@ -908,14 +908,14 @@ bool deep_numerics(l0::Context& ctx, l0::Queue& q, l0::Fence& f, const Inputs& i
   }
   return ok;
 }
-// Spec 32e (plan 32e Task 1): the psm_v2 arms (probe_small_m.cl, V2) of an int4 production row at 32 / 64 rows.
+// the psm_v2 arms (probe_small_m.cl, V2) of an int4 production row at 32 / 64 rows.
 struct V2Arm {
   std::string base;   // rc16 | rc32 | swap
   uint32_t pf = 0;    // weight prefetch, groups ahead
   bool g256 = false;
-  bool a2d = false;   // spec 34: the A operands by 2D block reads
-  bool nodq = false;  // plan 34a: the dequant ablation (wrong output: timed only, never checked or ranked)
-  std::string wide;   // item 41: a gemm_sm_wide.cl arm by its label (tools/probe/CMakeLists.txt's psm_wide_*)
+  bool a2d = false;   // the A operands by 2D block reads
+  bool nodq = false;  // the dequant ablation (wrong output: timed only, never checked or ranked)
+  std::string wide;   // a gemm_sm_wide.cl arm by its label (tools/probe/CMakeLists.txt's psm_wide_*)
   uint32_t rc(uint32_t M) const {
     if (!wide.empty()) return wide.rfind("rc32", 0) == 0 ? 32 : wide.rfind("rc16", 0) == 0 ? 16 : M;
     return base == "rc16" ? 16 : base == "rc32" ? 32 : M;
@@ -926,7 +926,7 @@ struct V2Arm {
            (g256 ? "_g256" : "");
   }
 };
-// The 32e arms when `pick` is empty; else the arms named in it (32e's and plan 34a's A2D arms).
+// The default arms when `pick` is empty; else the arms named in it (the earlier and A2D arms).
 std::vector<V2Arm> v2_arms(const std::vector<std::string>& pick) {
   std::vector<V2Arm> v;
   for (const char* b : {"rc16", "rc32", "swap", "swap256"})
@@ -979,7 +979,7 @@ void print_device_limits(l0::Context& ctx) {
               c.maxSharedLocalMemory, c.numSubGroupSizes);
 }
 // A v2 arm's kernel properties; false (printed) when the work-group or its SLM is over the device's limit, or (an
-// A2D arm, plan 34a) when the binary spills or keeps private memory.
+// A2D arm) when the binary spills or keeps private memory.
 bool v2_fits(l0::Context& ctx, const Launch& L, uint32_t wg, bool no_spill) {
   ze_kernel_properties_t p{};
   p.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
@@ -1124,7 +1124,7 @@ int run_prod(l0::Context& ctx, const Opts& o) {
       if (!grf_ok(kernels::gemm_sm_variant(M, *t), prod256)) continue;
       auto pr = make_timed(ctx, make_prod(ctx, *t, M), in, nl);
       std::vector<std::unique_ptr<Timed>> al;
-      // Spec 32a: at 32 / 64 rows the production row's knobs at the other GRF mode is the one alternate (the lever
+      // at 32 / 64 rows the production row's knobs at the other GRF mode is the one alternate (the lever
       // rows are not built there), and property R / N2 are checked before the timing.
       if (M > 16) {
         if (!deep_numerics(ctx, q, f, in, *t, M)) deep_fail = true;
@@ -1134,7 +1134,7 @@ int run_prod(l0::Context& ctx, const Opts& o) {
         g.wide_32 = g.wide_64 = kernels::kWideNone;   // gemm_sm's row
         g.grf256 = !prod256;
         const std::string n = kernels::gemm_sm_variant(M, g);
-        // spec 32e: a row on gemm_sm_wide has no gemm_sm alternate (it spills there; the psm_v2 arms are its controls)
+        // a row on gemm_sm_wide has no gemm_sm alternate (it spills there; the psm_v2 arms are its controls)
         if (kernels::gemm_sm_wide_arm(M, *t)) std::printf("| %s | %u | not timed (gemm_sm_wide row) |\n", n.c_str(), M);
         else if (!file_exists(kernels::path(n))) std::printf("| %s | %u | NO BINARY |\n", n.c_str(), M);
         else if (grf_ok(n, g.grf256)) al.push_back(make_timed(ctx, make_prod(ctx, g, M), in, nl));
@@ -1145,7 +1145,7 @@ int run_prod(l0::Context& ctx, const Opts& o) {
         if (!grf_ok(n, a.grf256)) continue;
         al.push_back(make_timed(ctx, make_prod(ctx, a, M), in, nl));
       }
-      // Spec 32e: the psm_v2 arms (int4 rows): limits and spill, property R / N2, then timed with the rest.
+      // the psm_v2 arms (int4 rows): limits and spill, property R / N2, then timed with the rest.
       std::vector<std::string> al_v2(al.size());
       if (M > 16 && s.kind == 0) {
         std::vector<std::unique_ptr<Launch>> v2, nodq;
@@ -1222,7 +1222,7 @@ int run_prod(l0::Context& ctx, const Opts& o) {
     }
     std::printf("| %u | %.1f | %.1f | %.4f | %.4f |\n", M, base, p, p / base, b / base);
   }
-  // Spec 32a: the added rows' marginal rate over 16 rows (the faster GRF mode per shape), TFLOP/s.
+  // the added rows' marginal rate over 16 rows (the faster GRF mode per shape), TFLOP/s.
   double flop_row = 0, b16 = 0;
   for (const Shape* s : done) {
     flop_row += 2.0 * s->K * s->N * s->layers;
@@ -1235,8 +1235,8 @@ int run_prod(l0::Context& ctx, const Opts& o) {
     std::printf("DEEP_SUM M=%u best_us=%.1f m16_us=%.1f added_ms=%.3f marginal_tflops=%.1f\n", M, b, b16,
                 (b - b16) / 1e3, flop_row * (M - 16) / ((b - b16) * 1e-6) / 1e12);
   }
-  // Spec 32e: a token's int4 linears (the head left out) through each v2 arm and through the best arm per shape,
-  // against the production gemm_sm at 16 rows and at M (plan 32e's gate G1 is on these sums).
+  // a token's int4 linears (the head left out) through each v2 arm and through the best arm per shape,
+  // against the production gemm_sm at 16 rows and at M (gate G1 is on these sums).
   if (!v2_us.empty()) {
     auto int4_sum = [&](const std::map<std::string, std::map<uint32_t, double>>& byS, uint32_t M, int* on) {
       double t = 0;
@@ -1249,7 +1249,7 @@ int run_prod(l0::Context& ctx, const Opts& o) {
         }
       return t;
     };
-    std::printf("\n## spec 32e: a token's int4 linears (layers x median us, no head) - derived\n\n"
+    std::printf("\n## a token's int4 linears (layers x median us, no head) - derived\n\n"
                 "| arm | M | int4 sum ms |\n|---|---|---|\n");
     for (uint32_t M : o.ms) {
       const double p = int4_sum(prod_us, M, nullptr);

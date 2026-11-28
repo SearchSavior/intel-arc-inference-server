@@ -1,4 +1,4 @@
-// Spec 19e (plan 19e Task 2), host only: the server with external prompt lookup over a scripted engine
+// host only: the server with external prompt lookup over a scripted engine
 // that verifies external drafts (MockEngine::step_drafts, a greedy target whose output is the
 // script). Every response must be the plain server's bytes (modulo the `created` clock),
 // with the engine left at the same position; the drafts must be exactly what a fresh
@@ -204,7 +204,7 @@ void equality_cases() {
   same_as_plain("chat tool call", "/v1/chat/completions", chat, tool);
 }
 
-// K follows spec 8 §10's policy with free drafts: every draft right keeps K at max; with no
+// K follows policy with free drafts: every draft right keeps K at max; with no
 // match at all every iteration is a plain step (no drafts, nothing verified).
 void policy_and_counts() {
   const auto echo_long = [](MockTok& t) {

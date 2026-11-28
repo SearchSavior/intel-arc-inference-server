@@ -1,6 +1,6 @@
-// attn_verify_dpas_test - spec 28c's gates N1 / N2a / N2b on the card for the PRODUCTION binaries
+// attn_verify_dpas_test - gates N1 / N2a / N2b on the card for the PRODUCTION binaries
 // attn_verify_dpas_M<M>_T32[_KV8] (src/kernels/attn_verify_dpas.cl at the CMake block's lever line) followed by
-// the attn_v2_M<M>_T32[_KV8] binary's reduce - exactly the pair the capture binds (plan 28c Task 6).
+// the attn_v2_M<M>_T32[_KV8] binary's reduce - exactly the pair the capture binds.
 //
 //   attn_verify_dpas_test [<dump dir>]
 //
@@ -8,16 +8,16 @@
 // gate, at the positions attn_v2_test walks (depth 0 -> 1, tiny pos, the 64-block edges, the stride's first step
 // 2048 -> 2049 keys inside one launch, the end of the cache), M = 2..8 bf16 and int8:
 //   N1   every gated row against tests/kernels/attn_verify_ref.h (fp64): cosine >= kN1 = 0.999997 per (q head, row),
-//        finite (spec 28c §4's 0.99999, tightened 2026-11-04: see kN1);
+//        finite (0.99999, tightened 2026-11-04: see kN1);
 //        v2's own worst cosine on the same inputs printed beside it;
 //   N2b  every row against v2 M = 1 at pos + m (cosine >= kN1, max abs printed);
 //   rep  two runs bitwise;
 //   N2a  property R: per (KV form, position) 1000 trials - a probe row (q, gate) at a random slot of a random M launch
 //        positioned so that it keeps its key count, the other rows random: its gated row bitwise the same every time.
-// Part D (real, when <dump dir> is plan 28c Task 4's capture, probe_decode_attn capture --rows 8): FA layer 15's KV and
+// Part D (real, when <dump dir> is capture, probe_decode_attn capture --rows 8): FA layer 15's KV and
 //   the q / gate of 8 plain steps from each depth in {512, 4096, 32768, 130816}, KV at 131072 rows: N1, N2b and rep at
 //   every M, N2a with 100 trials a depth. Without a dump part D is skipped (printed) and part S decides.
-// Part W (spec 32, bf16 KV): the 32- and 64-row builds (the 16-row line in row chunks of 16) - every row bitwise the
+// Part W (bf16 KV): the 32- and 64-row builds (the 16-row line in row chunks of 16) - every row bitwise the
 //   16-row build's row launched at its chunk's position (16 c rows on), and N1 against fp64; synthetic KV at the
 //   positions below 4,096 keys, and the dump's KV at 32,768 (its 8 q / gate rows repeated) when given.
 #include <algorithm>
@@ -52,14 +52,14 @@
 namespace {
 
 namespace avr = attn_verify_ref;
-// N1's bar. Spec 28c §4 says 0.99999; the kernel with P in bf16 alone met it here (0.999991 - 0.999994 on random data,
-// 0.9999880 on the int8 dump's row at 4096, which the ruling of 2026-11-03 accepted) and still moved real
+// N1's bar. The design says 0.99999; the kernel with P in bf16 alone met it here (0.999991 - 0.999994 on random data,
+// 0.9999880 on the int8 dump's row at 4096, which was accepted on 2026-11-03) and still moved real
 // DFlash verify rows off the f32 top (docs/07-open-questions.md, "Recently answered"): random rows do not show the cancellation that
 // amplifies P's rounding on real heads. P as hi + lo (PSPLIT=1) measures 0.9999984 - 0.99999999 on both parts, so the
 // bar sits between the two kernels: a return to P in bf16 fails it. That also retires the int8 4096 exception.
 constexpr double kN1 = 0.999997;
 constexpr uint32_t kQH = 24, kKvH = 4, kHD = 256, kRow = kQH * kHD;
-constexpr uint32_t kTgt = runtime::DecodeScratch::kAttnV2Blocks, kPart = 258, kMaxM = 64;   // 64: spec 32's part W
+constexpr uint32_t kTgt = runtime::DecodeScratch::kAttnV2Blocks, kPart = 258, kMaxM = 64;   // 64: part W
 
 // The production lever line's work-group (attn_verify_dpas.cl: 16 RB DS KS). The test reads the levers from the
 // binary's own reqd_work_group_size through the kernel properties instead of repeating CMake's line.
@@ -169,7 +169,7 @@ struct Rig {
     imm.fill(part.ptr(), 0xFFFFFFFFu, part.size());
     l0::CmdList l = l0::CmdList::regular(ctx);
     if (M > 16)
-      l.launch(dec, M / 16, kKvH, kTgt);   // spec 32: the row chunks of 16 (RCHUNK, grid dimension 0)
+      l.launch(dec, M / 16, kKvH, kTgt);   // the row chunks of 16 (RCHUNK, grid dimension 0)
     else
       l.launch(dec, kKvH, kTgt, 1);
     l.launch(red, kQH, M);
@@ -252,7 +252,7 @@ std::vector<T> read_file(const std::string& p, size_t n) {
   return v;
 }
 
-// Spec 19v3a: the new int8 rows, without a checkpoint or optional dump. Also a bounded smoke run on their own.
+// the new int8 rows, without a checkpoint or optional dump. Also a bounded smoke run on their own.
 bool kv8_m8(l0::Context& ctx) {
   constexpr uint32_t L = 32768 + 8;
   std::mt19937 rng(193);
@@ -288,7 +288,7 @@ bool kv8_m8(l0::Context& ctx) {
   return ok;
 }
 
-// PERF-56 (`--ornith-wide`): Ornith's 16 q / 2 kv heads in its wide lookup verify lists - attn_verify_dpas in row
+// `--ornith-wide`: Ornith's 16 q / 2 kv heads in its wide lookup verify lists - attn_verify_dpas in row
 // chunks of 8 (attn_verify_dpas_M<W>_T32_Q16KV2, W = 16 / 32 / 64) and the attn_v2_M<W>_T32_Q16KV2 reduce, synthetic
 // bf16 KV: every gated row against v2's M = 1 step at pos + m (attn_v2_M1_T32_Q16KV2: N2b, cosine >= kN1), two runs
 // bitwise, and the 32- / 64-row launches' rows bitwise the 16-row launch at their 16-row block's position.
@@ -396,7 +396,7 @@ int main(int argc, char** argv) {
     std::printf("attn_verify_dpas_kv8_m8_test: %s\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;
   }
-  if (argc > 1 && std::string(argv[1]) == "--ornith-wide") {   // PERF-56
+  if (argc > 1 && std::string(argv[1]) == "--ornith-wide") {
     const bool pass = ornith_wide(ctx);
     std::printf("attn_verify_dpas_ornith_wide_test: %s\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;
@@ -498,7 +498,7 @@ int main(int argc, char** argv) {
       part_w(r, 32768 - 1, q, g, "real");
     }
   }
-  // ---- sweep (spec 28c diagnostic, `--sweep` as the only argument): every position 0 .. 4088 at M = 2, 3, 4, 8 -
+  // ---- sweep (diagnostic, `--sweep` as the only argument): every position 0 .. 4088 at M = 2, 3, 4, 8 -
   // each DPAS row against v2's M = 1 step at pos + m (cosine), the worst per M with where it is ----
   if (argc > 1 && std::string(argv[1]) == "--sweep") {
     constexpr uint32_t L = 4096;

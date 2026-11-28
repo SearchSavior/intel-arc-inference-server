@@ -6,7 +6,7 @@
 #include "common/repack.h"
 
 namespace common {
-// GPTQ layout 0 (spec 1 §6.3): qweight[K/8][N] u32, nibble i of word (r, n)
+// GPTQ layout 0: qweight[K/8][N] u32, nibble i of word (r, n)
 // is the weight at k = r*8 + i, column n; scales f16 [K/64][N]; symmetric,
 // zero point 8 (stored as 7 in the checkpoint's v1 qzeros, which we drop).
 struct Int4Gptq {
@@ -23,7 +23,7 @@ struct Int4Gptq {
   }
   size_t bytes() const { return qweight.size() * 4 + scales.size() * 2; }
 
-  // Layout 1 (spec 1 §6.3): per (n_tile of 16, k_group of 64) one 544-byte
+  // Layout 1: per (n_tile of 16, k_group of 64) one 544-byte
   // tile: 128 u32 nibbles indexed [k_octet j][lane l] = word (g*8+j, n_tile*16+l),
   // then 16 f16 scales packed two per u32. Tiles ordered g-inner, n_tile-outer,
   // so one subgroup streams contiguous memory along K.

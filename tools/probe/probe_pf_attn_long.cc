@@ -13,7 +13,7 @@
 // is compared with the control's (the count of differing words and the largest ulp distance are printed).
 // Timing: L0 kernel timestamps, a 5-round warm-up, then N rounds interleaving the control and every arm; the
 // headline is the median paired ratio arm / control. PROBE-ONLY: no runtime path binds an arm.
-// Spec 38a Task 1: `pfaw*` and `pfas_wide*` arms are the WIDE form (32 rows a work-group: grid ceil(C / 32), also
+// `pfaw*` and `pfas_wide*` arms are the WIDE form (32 rows a work-group: grid ceil(C / 32), also
 // inside --sub launches); `pfas_*` arms are skeletons (FA_SKELETON: softmax arithmetic stubbed), timed and not
 // compared.
 #include <algorithm>

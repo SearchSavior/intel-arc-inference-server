@@ -1,5 +1,5 @@
-// kv8_scheme.h - the int8 KV cache's scale format and signs (spec 12's `rotkv`; src/common/kv8.h is the host twin,
-// edit the three together): kv8.cl's Qwen3.8 kernels at head_dim 256 and PERF-102's KV8 builds at head_dim 128
+// kv8_scheme.h - the int8 KV cache's scale format and signs (`rotkv`; src/common/kv8.h is the host twin,
+// edit the three together): kv8.cl's Qwen3.8 kernels at head_dim 256 and KV8 builds at head_dim 128
 // (kol_attn.cl, kol_pf_attn.cl, inkling2/ink_prep.cl), which use the first 128 signs.
 #ifndef B70_KV8_SCHEME_H
 #define B70_KV8_SCHEME_H
@@ -35,7 +35,7 @@ inline float kv8_f16f(ushort h) {
 }
 
 #ifdef KV8_N
-// PERF-102: the scheme at head_dim KV8_N (128), kv8.h's rotate_n / rotate_q_n / unrotate_n / quantise_n op for op, on
+// the scheme at head_dim KV8_N (128), kv8.h's rotate_n / rotate_q_n / unrotate_n / quantise_n op for op, on
 // a work-group of KV8_N work-items, work-item i owning element i of one row. Every work-item calls these (barriers);
 // `buf` is KV8_N floats of SLM, free again when a call returns. K and V are rotated by 1/16 as at 256; q, and the
 // attention output on its way back, by 16 / KV8_N - so q . k and the output are the bf16 cache's.

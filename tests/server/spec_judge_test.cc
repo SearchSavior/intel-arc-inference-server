@@ -1,4 +1,4 @@
-// spec_judge_test - tests/server/spec_judge.h's grading without and with an f32 judge (spec 28 N4 / N6; the
+// spec_judge_test - tests/server/spec_judge.h's grading without and with an f32 judge (the
 // the 2026-11-04 rule: a divergence whose context has no f32 reference AWAITS it - the test SKIPs (77), it
 // does not FAIL; a judged divergence and every other check still fail). Host only: the judges are written here.
 #include <cmath>

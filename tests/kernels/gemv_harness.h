@@ -86,7 +86,7 @@ inline GemvResult run_gemv(l0::Context& ctx, l0::Queue& q, l0::Fence& fence,
   l0::Module mod(ctx, kernels::path(c.variant ? std::string(c.variant)
                                               : kernels::gemv_variant(c.M, c.K, c.N, c.S, c.L)));
   l0::Kernel k = mod.kernel("gemv");
-  // A named override is a probe build at gemv's 64 work-items; the engine's binary takes its shape's (PERF-108).
+  // A named override is a probe build at gemv's 64 work-items; the engine's binary takes its shape's.
   k.group_size(c.variant ? 64 : kernels::gemv_wg_size(c.K, c.N, c.S, c.L));
   auto bind = [&](int i) {
     k.arg_ptr(0, wbufs[i].ptr());
@@ -125,12 +125,12 @@ inline GemvResult run_gemv(l0::Context& ctx, l0::Queue& q, l0::Fence& fence,
 // its tiling has one, is merged inside the work-group, so `out` is final.
 // `t` is that tiling (COLS_PER_WG, KSPLIT) and it picks the compiled variant,
 // the work-group size and the grid together (kernels::gemv_bf16_variant). The
-// default is the build every caller used before spec 1.5's lever L2.
+// default is the build every caller used before the retiling.
 inline GemvResult run_gemv_bf16(l0::Context& ctx, l0::Queue& q, l0::Fence& fence,
                                 const common::Bf16Tiled& w, const std::vector<uint16_t>& x,
                                 uint32_t M, int timed_launches,
                                 kernels::GemvBf16Tiling t = {kernels::kGemvBf16Cols, 1}, uint32_t rowg = 0) {
-  // rowg > 0 (item 40): the ROWG build at M rows a group, rowg groups - x and the output hold M x rowg rows.
+  // rowg > 0: the ROWG build at M rows a group, rowg groups - x and the output hold M x rowg rows.
   const uint32_t rows = rowg ? M * rowg : M;
   GemvResult r;
   r.weight_bytes = w.bytes();

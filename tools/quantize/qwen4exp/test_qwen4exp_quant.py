@@ -1,27 +1,27 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""Checks for spec 21-QFN-v1b's Qwen3.8-Flash-Next tools (tools/quantize/qwen4exp/). CPU, no model download.
+"""Checks for Qwen3.8-Flash-Next tools (tools/quantize/qwen4exp/). CPU, no model download.
 
     test_qwen4exp_quant.py [test_name ...]
 
-Run in agnes-ref-img with 21-QFN-v1a's transformers 5.19.0 site first on PYTHONPATH (qwen4exp_ref.text_config
+Run in agnes-ref-img with transformers 5.19.0 site first on PYTHONPATH (qwen4exp_ref.text_config
 needs it); the original's small files (config.json, tokenizer files) at Q4EXP_ORIG (default
 $B70_DATA/oracle-out/flash-next/orig-small). The synthetic checkpoints here are the REAL widths with 16 experts and a
 1024-row vocabulary (make_synth's test-only knobs) so a test writes ~0.4 GB, not 6:
 
-  test_synth_names      make_synth --layers 4 in both forms (and --mtp): the names equal
+  test_synth_names      make_synth --layers 4 (with and without --mtp): the names equal
                         qwen4exp_ref.expected_names both ways, and check.py ACCEPTS each
-  test_check_refuses    check.py refuses a missing tensor, a wrong qzeros word, a g64 expert in Intel's form
-  test_pack_g64_g128    the packer against dequant.py's rule at both group sizes; qzeros 0x77777777; the
+  test_check_refuses    check.py refuses a missing tensor, a wrong qzeros word, a g128 expert
+  test_pack_g64         the packer against dequant.py's rule at g64; qzeros 0x77777777; the
                         nibble order (k = 8r + j in nibble j of word r, low first)
-  test_gate_up_order    Review Focus 2 at the source: the reference reads the synthetic's expert as
+  test_gate_up_order    at the source: the reference reads the synthetic's expert as
                         cat(gate_proj, up_proj) - gate rows first - and gate and up differ
-  test_ple_int8_rows    Review Focus 3: marker rows at every head's first / last row and at a shard boundary
-                        inside a head land at head-local rows; spec 9's scales; a zero row; --scale bf16
+  test_ple_int8_rows    marker rows at every head's first / last row and at a shard boundary
+                        inside a head land at head-local rows; scales; a zero row; --scale bf16
                         rounds the scale once; the file equals qwen4exp_make_tiny.write_ple_int8's; the
                         reference's int8 reader dequantises it; check.py --ple ACCEPTS it
   test_hash_tensors     the I64 tensors equal the formula (qwen4exp_facts) for the reduced base and for
-                        20,000,000 (21-QFN-v1a's facts-sheet values), and transformers 5.19.0's own builders
+                        20,000,000 (facts-sheet values), and transformers 5.19.0's own builders
 """
 import json
 import os
@@ -75,7 +75,7 @@ def synth(form: str, mtp: bool = False) -> str:
 
 
 def test_synth_names():
-    for form, mtp in (("ours", False), ("intel", False), ("intel", True)):
+    for form, mtp in (("ours", False), ("ours", True)):
         d = synth(form, mtp)
         MS.check_names(d, mtp)
         errs = CK.check(d, sample=8)
@@ -83,14 +83,14 @@ def test_synth_names():
         with open(os.path.join(d, "config.json")) as f:
             cfg = json.load(f)
         assert cfg["text_config"]["num_hidden_layers"] == 4 and cfg["text_config"]["ngram_vocab_size_base"] == 1000
-        assert cfg["quantization_config"]["group_size"] == (64 if form == "ours" else 128)
+        assert cfg["quantization_config"]["group_size"] == 64
         print(f"  {form}{' + mtp' if mtp else ''}: names = expected_names both ways, check.py ACCEPTED")
 
 
 def test_check_refuses():
     from safetensors.torch import load_file, save_file
-    src = synth("intel")
-    for what in ("missing", "qzeros", "g64"):
+    src = synth("ours")
+    for what in ("missing", "qzeros", "g128"):
         d = tempfile.mkdtemp(prefix="q4bad-") + "/ckpt"
         shutil.copytree(src, d)
         ix = json.load(open(os.path.join(d, "model.safetensors.index.json")))
@@ -103,8 +103,8 @@ def test_check_refuses():
         elif what == "qzeros":
             sd[name + ".qzeros"][0, 0] = 0x77777776
         else:
-            w = MS.dequant(sd[name + ".qweight"], sd[name + ".scales"], 128)
-            qw, sc, qz = MS.pack(w, 64)
+            w = MS.dequant(sd[name + ".qweight"], sd[name + ".scales"], 64)
+            qw, sc, qz = MS.pack(w, 128)
             sd[name + ".qweight"], sd[name + ".scales"], sd[name + ".qzeros"] = qw, sc, qz
         save_file(sd, os.path.join(d, fn), metadata={"format": "pt"})
         json.dump(ix, open(os.path.join(d, "model.safetensors.index.json"), "w"))
@@ -113,9 +113,9 @@ def test_check_refuses():
         print(f"  {what}: refused ({errs[0][:90]})")
 
 
-def test_pack_g64_g128():
+def test_pack_g64():
     g = torch.Generator().manual_seed(3)
-    for grp in (64, 128):
+    for grp in (64,):
         w = (torch.randn(48, 256, generator=g) / 16).to(torch.bfloat16)
         w[5, :grp] = 0                                                    # an all-zero group: scale 0, q 8
         qw, sc, qz = MS.pack(w, grp)
@@ -141,7 +141,7 @@ def test_pack_g64_g128():
 
 def test_gate_up_order():
     r = MS.ref()
-    d = synth("intel")
+    d = synth("ours")
     cfg = json.load(open(os.path.join(d, "config.json")))
     tc = r.text_config(d, raw=cfg)
     ck = r.Ckpt(d)
@@ -150,8 +150,8 @@ def test_gate_up_order():
     for layer, e in ((0, 0), (3, 3)):
         gu, dn = lx.expert(layer, e)
         b = f"model.language_model.layers.{layer}.mlp.experts.{e}."
-        gate = _dequant.dequant_gptq(ck.get(b + "gate_proj.qweight"), ck.get(b + "gate_proj.scales"), 128).t()
-        up = _dequant.dequant_gptq(ck.get(b + "up_proj.qweight"), ck.get(b + "up_proj.scales"), 128).t()
+        gate = _dequant.dequant_gptq(ck.get(b + "gate_proj.qweight"), ck.get(b + "gate_proj.scales"), 64).t()
+        up = _dequant.dequant_gptq(ck.get(b + "up_proj.qweight"), ck.get(b + "up_proj.scales"), 64).t()
         assert torch.equal(gu[:I], gate) and torch.equal(gu[I:], up) and not torch.equal(gate, up)
         assert dn.shape == (tc.hidden_size, I)
     print("  the reference reads cat(gate_proj, up_proj): gate rows [0, 640), up [640, 1280); they differ")
@@ -221,7 +221,7 @@ def test_ple_int8_rows():
                 assert float(s) == 0.0 and bool((q == 0).all())
             else:
                 assert torch.equal(q, torch.round(w[gr] / s_want).clamp(-127, 127)), gr
-        # The same bytes as 21-QFN-v1a's writer (qwen4exp_make_tiny.write_ple_int8, the reference's int8 input).
+        # The same bytes as writer (qwen4exp_make_tiny.write_ple_int8, the reference's int8 input).
         cfg = json.load(open(os.path.join(src, "config.json")))
         tc = MS.ref().text_config(src, raw=cfg)
         other = tempfile.mkdtemp(prefix="q4ple-tiny-")
@@ -287,7 +287,7 @@ def test_hash_tensors():
     tt = json.load(open(os.path.join(d, "config.json")))["text_config"]
     PI.check_constants(tt, "model.language_model.layers.1.ple.ple_embedding.", tm)
     print(f"  base 20,000,000: multipliers {mult}, 16 primes 20000003..20000171, 320001446 rows (padded 320001536) "
-          f"= 21-QFN-v1a's facts and transformers' builders; base 1000 likewise; the synthetic's I64 tensors = the formula")
+          f"= the checkpoint facts and transformers' builders; base 1000 likewise; the synthetic's I64 tensors = the formula")
 
 
 def test_scales_f16():

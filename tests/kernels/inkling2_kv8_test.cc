@@ -1,11 +1,11 @@
-// PERF-102 (plan 41d Task 1): Inkling's int8 cache kernels against src/common/kv8.h at head_dim 128.
+// Inkling's int8 cache kernels against src/common/kv8.h at head_dim 128.
 //   * the writer: the fused prep's INK_KV8 build stores encode_n<128> of exactly the bf16 rows the default build
 //     stores, and q rotated by rotate_q_n<128> of the default build's q - bitwise;
 //   * the readers: kol_attn's KV8 decode (M 1 and 8) and kol_pf_attn's KV8 prompt flash over a cache encoded by
 //     kv8.h, against a double-precision twin on the same codes (relative bias, per-token sink, un-rotation, gate);
 //     the flash also bitwise across a split of its rows.
 // inkling2_kv8_test [BASELINE_KERNEL_DIR]: the readers also run from another build's binaries (an earlier reader form)
-// on the same inputs, and their outputs must be the same bits (PERF-42's carry: same values, same sum order).
+// on the same inputs, and their outputs must be the same bits (carry: same values, same sum order).
 #include <bit>
 #include <algorithm>
 #include <cmath>
@@ -241,7 +241,7 @@ int main(int argc, char** argv) {
     };
     out = run_decode(false);
     if (!baseline.empty()) CHECK(run_decode(true) == out);
-    if (M > 1) {   // plan 41h: a deep verify's attention, the split prompt flash on Control (32 spans), matches too
+    if (M > 1) {   // a deep verify's attention, the split prompt flash on Control (32 spans), matches too
       l0::Module verify(ctx, kernels::path(ink::prefill_attn(false) + "_KV8_PAIR_VERIFY"));
       auto flash = verify.kernel("kol_pf_flash_attn");
       flash.group_size(ink::kPrefillAttnGroup);
@@ -369,7 +369,7 @@ int main(int argc, char** argv) {
                                  pos + row, h), "int8-score prompt flash");
         }
     }
-    // PERF-12: the split-K forms (three key spans, then the merge) against the same twins.
+    // the split-K forms (three key spans, then the merge) against the same twins.
     {
       constexpr uint32_t spans = 3, span = pos / spans / 64 * 64;
       std::vector<float> partials(size_t(spans) * C * Q * (HD + 2));

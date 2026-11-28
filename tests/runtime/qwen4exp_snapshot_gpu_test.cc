@@ -1,15 +1,15 @@
-// Spec 21-QFN-v1e Task 2 (plan 21-QFN-v1e Review Focus 1 and 5, spec 21-QFN-v1 F4's restores): Qwen4ExpEngine's prefix-cache snapshot
-// calls on the card with a checkpoint - GPU only (labels checkpoint;qwen4exp). The synthetic checkpoints (21-QFN-v1b's
-// make_synth.py: 4 real-width layers - three GDN, the PLE layer among them, one QSA) carry it; Intel's truncated
-// model at --layers 18 when present. The host side (the layouts, round trips across placements) is
+// Restores: Qwen4ExpEngine's prefix-cache snapshot
+// calls on the card with a checkpoint - GPU only (labels checkpoint;qwen4exp). The synthetic checkpoints
+// (make_synth.py: 4 real-width layers - three GDN, the PLE layer among them, one QSA) carry it; our export truncated
+// at --layers 18 when present. The host side (the layouts, round trips across placements) is
 // qwen4exp_snapshot_test's.
 //
 //   qwen4exp_snapshot_gpu_test <checkpoint> <ids> [pp2[:split]] [cross] [layers:N] [int8] [mtp] [kv8]
 //
-// `kv8` (plan 21-QFN-v3a): the int8 KV cache (its scales ride the snapshots as their own runs) - every check the same.
+// `kv8`: the int8 KV cache (its scales ride the snapshots as their own runs) - every check the same.
 //
-// `mtp` (Task 3): the head loaded - the snapshots carry its open-block keys, R_{p-1}, its K / V and compressed keys
-// (Review Focus 5: the head's last), every continuation runs draft / verify / commit at K = 2, and the head's R, K / V
+// `mtp`: the head loaded - the snapshots carry its open-block keys, R_{p-1}, its K / V and compressed keys
+// (the head's last), every continuation runs draft / verify / commit at K = 2, and the head's R, K / V
 // and keys of [0, pos - 1) are compared too.
 //
 // The prompt: <ids> cycled to kN = 5004 positions (3 chunks: the QSA selection is active past 2050); then 32 greedy
@@ -23,11 +23,11 @@
 //        PLE ids BITWISE the cold run's (qwen4exp_rig::read_state);
 //     b. restores at the REQUEST ENDS 2049, 2050, 2051 (the QSA cut), 2052 and 5000: a session that prefilled [0, at),
 //        saved there and prefilled the rest, against a reset + restore + the same tail prefill - bitwise (against ONE
-//        cold prefill of the whole prompt a split off the 64-row grid differs where 21-QFN-v1d's GDN WY sub-chunks move, plan
-//        21-QFN-v1d departure 5);
+//        cold prefill of the whole prompt a split off the 64-row grid differs where GDN WY sub-chunks move, plan
+//        21);
 //     c. the history before 0: a restore at 1 (one id prefilled) continues bitwise (the PLE ids before 0 are EOS on
 //        the host, the conv rows zeros).
-//   cross (two GPUs; spec 16b's rule): a snapshot taken under --pp 2 (pp2:<s>, default 2) restores under --pp 1 and
+//   cross (two GPUs; rule): a snapshot taken under --pp 2 (pp2:<s>, default 2) restores under --pp 1 and
 //     continues bitwise as the two-card session does, and the reverse - one host layout.
 // Exit 77 (SKIP) when the checkpoint is absent or two GPUs are needed.
 #include <algorithm>
@@ -77,7 +77,7 @@ struct Out {
   std::vector<uint16_t> R, hk, hv, hkeys;
 };
 
-// The continuation: kGen greedy ids - with the MTP head through draft / verify / commit at K = 2 (spec 8's greedy
+// The continuation: kGen greedy ids - with the MTP head through draft / verify / commit at K = 2 (greedy
 // acceptance), so the snapshots' head parts are exercised, not only carried.
 Ids continue_ids(rq::Qwen4ExpEngine& e) {
   if (!e.mtp()) return e.generate(kGen);
@@ -181,7 +181,7 @@ int run_default(rq::Qwen4ExpEngine& e, const Ids& prompt) {
   e.set_block_hook([&](uint32_t end, bool) { at_hook[end] = save(e); });
   e.reset();
   e.prefill(prompt);
-  // PERF-30: under pp chunks 0 and 1 run as one pair, so the block end 2048 inside it is not hooked; a prefill of
+  // under pp chunks 0 and 1 run as one pair, so the block end 2048 inside it is not hooked; a prefill of
   // [0, 2048) alone (the same first chunk) saves there at its prompt end
   CHECK(at_hook.count(4096) && at_hook.count(kN) && at_hook.count(2048) == (e.devices() == 1));
   const Out cold = finish(e);

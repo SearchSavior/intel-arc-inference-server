@@ -1,21 +1,22 @@
 #pragma once
 // `--spec auto|off|mtp|dflash` and its one cap, `--spec-max K` - the speculative proposer
-// (spec 19 decision 3: one per server), shared by b70-serve and b70-decode. The zero-config cleanup (
+// (one per server), shared by b70-serve and b70-decode. The zero-config cleanup (
 // 2026-11-06) merged the old `--mtp off|K|auto` into it and dropped the tuning flags (--mtp-max, --mtp-cost,
 // --spec-cost, --spec-min-match, --spec-history, --draft-format): the engine uses the measured defaults.
 //
-//   auto           MTP with an adaptive K (spec 8 §10) on the Qwen family (Qwen3.8, Ornith - an MTP head and its
-//                  cost table;  no extra VRAM by default, DFlash only when asked) and on
-//                  Qwen3.8-Flash-Next (the head beat plain on real text, its own cost table);
+//   auto           MTP with an adaptive K on the Qwen family (Qwen3.8, Ornith - an MTP head and its
+//                  cost table) and on Qwen3.8-Flash-Next (the head beat plain on real text, its own cost table);
+//                  b70-serve's Qwen3.8 takes the DFlash 2 drafter instead when it is in the HF cache and a card
+//                  serves at most its slots (auto_keeps_mtp below), as Inkling's auto does;
 //                  none elsewhere (Kolibri-1 has no head). b70-serve's default; b70-decode's is off (its auto
 //                  is the MTP rule; Qwen3.8-Flash-Next decodes plain there).
 //   off            no proposer.
 //   mtp            the checkpoint's MTP head: K <= --spec-max (1..3, default 3) per iteration, chosen per request
 //                  from its own acceptance (the Qwen family and Qwen3.8-Flash-Next).
-//   dflash         the DFlash drafter (spec 19c, Qwen3.8 only; --draft-model PATH, required: no default
+//   dflash         the DFlash drafter (Qwen3.8 only; --draft-model PATH, required: no default
 //                  drafter, cli/dflash_args.h check_flags says which two): K <= --spec-max (1..7,
 //                  default 7) drafts a block.
-//                  b70-serve on one card folds prompt lookup into it (spec 19f, ruling 2026-11-14), as it does
+//                  b70-serve on one card folds prompt lookup into it, as it does
 //                  into the MTP head: prompt lookup is on inside every proposer, with no value or switch of its own.
 //
 // Kolibri-1 (Kolibri DSpark, SpecFamily::Kolibri; b70-serve only): no MTP head, its own verify lists at M = K + 1 <= 8
@@ -90,6 +91,18 @@ inline Spec resolve_spec(const std::string& arg, SpecFamily family, const std::s
   s.kind = SpecKind::Mtp;
   s.adaptive = true;   // the Qwen family and Qwen3.8-Flash-Next: the families above returned
   return s;
+}
+
+// b70-serve's --spec auto on Qwen3.8 (the dense model; Ornith has no drafter): `drafter` is the DFlash 2 drafter's
+// repo found in the HF cache (empty: none), `per_card` the requests a card serves at once, `slots` what a card serves
+// with the drafter (cli/dflash_args.h kDflashSlots). "" when auto takes the drafter, else why it keeps the MTP head.
+inline std::string auto_keeps_mtp(const std::string& drafter, uint32_t per_card, uint32_t slots) {
+  if (drafter.empty())
+    return "no DFlash 2 drafter in the HF cache; hf download urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound adds it";
+  if (per_card > slots)
+    return "--max-num-seqs gives a card " + std::to_string(per_card) + " requests at once; the DFlash 2 drafter serves " +
+           "up to " + std::to_string(slots);
+  return "";
 }
 
 }  // namespace cli

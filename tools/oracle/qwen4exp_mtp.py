@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Spec 21-QFN-v1a Task 4: the Qwen3.8-Flash-Next MTP head, vLLM's semantics on transformers 5.19.0's modules.
+"""the Qwen3.8-Flash-Next MTP head, vLLM's semantics on transformers 5.19.0's modules.
 
 transformers drops `mtp.*` (`_keys_to_ignore_on_load_unexpected`, M:1314/1590), so vLLM v0.31.1rc0-138
-(`b52ae2aa7f`, vllm/models/qwen4_exp/nvidia/mtp.py) is the reference for the head's wiring (decision 1):
+(`b52ae2aa7f`, vllm/models/qwen4_exp/nvidia/mtp.py) is the reference for the head's wiring:
 
     e  = fc_embedding(pre_fc_norm_embedding(embed(t_{i+1})))                         mtp.py:293-294
     h  = fc_hidden(pre_fc_norm_hidden(R_i) viewed [hc][H]) per stream, flattened       mtp.py:299-306
          pre_fc_norm_hidden is GemmaRMSNorm(hc * H) (mtp.py:227-229): ONE RMS over all 10240 values ("single",
-         decision 4);
-         "per_stream" reads the same [10240] weight as 4 groups of 2560 (the alternative decision 4 measures)
+         the default);
+         "per_stream" reads the same [10240] weight as 4 groups of 2560 (the alternative)
     H  = h + e on every stream (unit injection: prev_block_output = e, prev_injection = None, mtp.py:307-317;
          a missing injection is unit weight, hyperconnection.py:58-62 / ops/hc.py:225-228)
     M  = the head's decoder layer (layer type qwen_sparse_attention = indexed_attention, its own KV and
@@ -20,7 +20,7 @@ transformers drops `mtp.*` (`_keys_to_ignore_on_load_unexpected`, M:1314/1590), 
 
 Positions: draft step 1 from row i runs at rope position i (the proposer keeps the target positions,
 llm_base_proposer.py "rotate the input ids and leave the positions unchanged"), step d at i + d - 1.
-Selection on later steps (decision 5, ruled "reuse"): vLLM reuses step 0's QSA token list on steps >= 1
+Selection on later steps (ruled "reuse"): vLLM reuses step 0's QSA token list on steps >= 1
 (`skip_topk`, mtp.py:258-261, indexer_qsa.py:260-261 / 409-412) ONLY when `index_share_for_mtp_iteration`
 is set (llm_base_proposer.py:578-613, 1592-1603)
 - a speculative-config option whose default is the draft HF config's value, which Qwen3.8-Flash-Next's
@@ -30,7 +30,7 @@ A reused list is the step-0 row's positions verbatim: a later step's query atten
 nor the earlier draft keys (they are written to the cache, not in the list).
 
 The layer is transformers' own `Qwen4ExpTextDecoderLayer` with qwen4exp_ref's cached indexer; the
-weights are read from the checkpoint's `mtp.*` (Intel's per-expert bf16 `.weight` experts, or the
+weights are read from the checkpoint's `mtp.*` (our export's per-expert bf16 `.weight` experts, or the
 original's fused ones, lazily); `mtp.hyper_connection_mixer.block_inject_weight` is dropped if present
 (vLLM's mapper, mtp.py:351 / 438; neither checkpoint ships one).
 """
@@ -206,7 +206,7 @@ def chain(R: torch.Tensor, head: MtpHead, ids, k: int, share_sel: bool = True, r
     """Draft steps 1..k from every row i < T - 1 (or `rows`): step 1 on (R_i, t_{i+1}) at position i,
     teacher-forced for all rows in ONE call (the proposer's step 0 over the accepted tokens); step d >= 2
     on (M_{d-1}, argmax of step d - 1) at position i + d - 1, over the head cache cut to positions 0..i
-    plus this chain's own earlier steps; with share_sel the step-1 token list is reused (decision 5).
+    plus this chain's own earlier steps; with share_sel the step-1 token list is reused.
     Returns {"logits": [k] x [rows][V] f32, "tokens": [rows][k], "M": [rows][hc*H] of the last step,
     "sel": [rows][W] step 1's lists, "rows": the row indices}."""
     ids = torch.as_tensor(ids)
@@ -302,7 +302,7 @@ def trace_routes(head: MtpHead, R: torch.Tensor, ids, chunk: int = 2048) -> dict
 
 
 # ------------------------------------------------------------------------------------------------
-# Spec 21-QFN-v1e: the engine-format head and the acceptance run (F5's numbers until spec 22)
+# the engine-format head and the acceptance run (F5's numbers)
 
 def rtn_dequant(w: torch.Tensor) -> torch.Tensor:
     """loader::rtn_int4_g64 then its dequantisation: bf16 [N][K] -> bf16 [N][K]. Per output row and group of 64:
@@ -320,8 +320,8 @@ def rtn_dequant(w: torch.Tensor) -> torch.Tensor:
 
 
 def engine_format(head: MtpHead) -> MtpHead:
-    """The head's routed experts as the engine loads them (21-QFN-v1b: the checkpoints ship the head's experts bf16, the
-    loader RTN-quantises them to int4 g64 - spec 15e's rule): every expert quantised and dequantised. Gate and up
+    """The head's routed experts as the engine loads them (the checkpoints ship the head's experts bf16, the
+    loader RTN-quantises them to int4 g64 - rule): every expert quantised and dequantised. Gate and up
     rows quantise independently (the RTN is per output row), so the fused [2I][H] form is quantised as one."""
     lazy = head.lazy
     orig = lazy.expert
@@ -361,7 +361,7 @@ def cmd_accept(argv) -> None:
     accept_by_depth[d] the expected tokens an iteration at K drafts. A source's continuation is CONT_IDS, or the
     golden set's `tokens` (--golden: q4exp_short, q4exp_agentic from <DIR>/<p>.golden.safetensors), or the
     reference's own greedy continuation of --gen ids. The head is the engine's (--experts rtn, the default) or the
-    checkpoint's bf16 experts. Test-machine CPU (r34.accept), hours on Intel's checkpoint."""
+    checkpoint's bf16 experts. Test-machine CPU (r34.accept), hours on the real checkpoint."""
     import argparse
     import json
     import time

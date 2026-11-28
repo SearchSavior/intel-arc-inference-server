@@ -40,7 +40,7 @@ work that preceded this project gave three independent signs of that
 - Measured MBU (memory bandwidth utilisation, the share of the card's bandwidth actually used) sat at 50-63% on
   those models. The card was idle, waiting for work.
 
-So the first goal was not a faster GEMM. It was a decode step that does no host work per token. Today 99.7% of a
+So the first goal was not a faster GEMM. It was a decode step that does no host work per token. 99.7% of a
 decode step runs inside the GPU fence, and the host spends 97 us per token. What remains is kernel
 efficiency, which is a different problem ([05-perf-model.md](05-perf-model.md)).
 
@@ -81,7 +81,7 @@ The four modes:
   speed, but each card holds only half the weights, so it serves models that are too big for one card or have no
   tensor-parallel path. The prefix cache and the MTP head work across the split.
 
-Speed numbers per mode are in the [README](../README.md#speed) and [17-running-models.md](17-running-models.md).
+Speed numbers per mode are in the [README](../README.md#performance) and [17-running-models.md](17-running-models.md).
 
 ### Several requests at once: `--max-num-seqs`
 
@@ -159,7 +159,7 @@ head's 3. A run earns the wider lists:
 - a request whose last two wide checks both missed (a rename, whose copied runs break every few dozen tokens) stays
   at 16 rows.
 
-The 64-row list is used up to about 90,000 tokens of context; past that it no longer pays against 32. Every row of
+The 64-row list is used up to about 90,000 tokens of context; past that it does not pay against 32. Every row of
 the 32- and 64-row lists is bitwise the 16-row list's row at the same position, because the GEMM, the attention and
 the delta-net step are built so that a row's arithmetic does not depend on how many rows run beside it. The wider
 lists change speed, never output. Sampled requests and `replica` keep the 16-row list.
@@ -171,9 +171,8 @@ Where each proposer runs:
 | `mtp` | yes | yes | yes | yes | yes |
 | `dflash` | yes, with prompt lookup | yes, a drafter on each card | yes, see below | yes | refused |
 
-DFlash under `tp` splits the drafter over both cards. It is kept as an explicit choice, but it is not faster than
-DFlash on one card for one session, and the server says so at startup, recommending one card
-(`--parallel 1 --spec dflash`), `replica` (a drafter per card) or `--spec mtp` on two cards.
+DFlash under `tp` splits the drafter over both cards; one session runs faster than on one card (both rows in
+[benchmarks.md](benchmarks.md)).
 
 Where speculative output differs from the plain run, it is checked against a float32 CPU reference, the f32 judge
 ([14-golden-gate.md](14-golden-gate.md)). Commands and measured speeds are in
@@ -243,7 +242,7 @@ sufficient.
 
 One side effect is worth keeping in view: once the host touches nothing between tokens, submitting `N` tokens per
 `zeCommandQueueExecuteCommandLists` is a loop unroll rather than a redesign. Streaming wants per-token granularity,
-so nothing does it today, but nothing rules it out either.
+so nothing does it, but nothing rules it out either.
 
 ### Prefill: one in-order Level Zero list, no host waits
 
@@ -414,7 +413,7 @@ finished chunk is also written (`--prefix-cache-gb`, default `auto`: at most 32 
 The attention layers' KV cache can be cut at any position, but the delta-net layers keep a running state that cannot
 be rewound, so reuse needs snapshots of that state. The store (`src/server/prefix_cache.{h,cc}`) keeps KV blocks of
 2048 positions and state snapshots (at the end of every block, of every prompt and of every request) in a tree keyed
-by exact token ids, and evicts the least recently used leaves.
+by exact token ids, and evicts the leaves unused for longest.
 
 If a request's token ids extend the resident session, it simply continues it. Otherwise it gets a prefix cache hit
 from the deepest snapshot that is a prefix of its prompt: the state and the KV the card does not already hold are

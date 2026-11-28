@@ -1,6 +1,6 @@
 #!/bin/bash
 # tools/toolcall/a4_ref.sh - the A4 tool-call set and its CPU reference run for a MoE model
-# (spec 15e Task 3: Ornith; spec 20e KL4: Kolibri-1; spec 21-QFN-v1e Task 5:
+# (Ornith; Kolibri-1;
 # Qwen3.8-Flash-Next) - and for Qwen3.8 itself - from the repo (or worktree) root.
 #
 #   tools/toolcall/a4_ref.sh qwen set|ref|status    Qwen3.8's own A4 reference (the one r11.a4 / r75.gates score
@@ -21,13 +21,13 @@
 #                                                   kolibri: the committed German set
 #                                                   tests/golden/toolcall-kolibri-de (make_set.py
 #                                                   --lang de, made from the release's tokenizer,
-#                                                   which 20b's export copies) copied to $OUT/set;
+#                                                   which the export copies) copied to $OUT/set;
 #                                                   qwen4exp: make_set.py --from tests/golden/toolcall
 #                                                   on the ORIGINAL's small files (TOK_DIR, default
 #                                                   the HF cache's Qwen/Qwen3.8-Flash-Next: config,
-#                                                   tokenizer.json, chat_template.jinja - Intel's
-#                                                   checkpoint ships Qwen3.8's tokenizer.json, without
-#                                                   the original's \p{M} split, spec 21-QFN-v1e) with
+#                                                   tokenizer.json, chat_template.jinja - Qwen3.8's
+#                                                   tokenizer.json lacks the original's \p{M} split)
+#                                                   with
 #                                                   transformers 5.19.0; the template is byte-identical
 #                                                   to Qwen3.8's, so a scenario's ids differ only where
 #                                                   the split does - the log (and $OUT/set/SAME) says
@@ -50,18 +50,18 @@
 #
 # The references (tools/toolcall/oracle_generate.py, by config.json's model_type):
 #   ornith  tools/oracle/ornith_ref.py's layer-streamed Qwen3_5MoeForCausalLM on the INT4
-#           checkpoint dequantised (15a: the engine's own weights), 384 new ids;
+#           checkpoint dequantised (the engine's own weights), 384 new ids;
 #   kolibri tools/oracle/kolibri_ref.py's KolibriRef in bf16 mode (`--model kolibri`) on the 156 GB
-#           bf16 SOURCE (Aleph-Alpha/Kolibri-1-BF16 - KL4's reference; it runs wherever 20b runs,
-#           decision 1: MODEL_DIR, DEVICE=cuda|xpu where there is one), 384 new ids (the set renders
+#           bf16 SOURCE (Aleph-Alpha/Kolibri-1-BF16 - the KL4 reference; it runs wherever the int4 export runs,
+#           MODEL_DIR, DEVICE=cuda|xpu where there is one), 384 new ids (the set renders
 #           thinking off). Score with `score.py --format hermes` (0 parse failures of the reference:
 #           the hard bar).
-#   qwen4exp tools/oracle/qwen4exp_ref.py's layer-streamed model (spec 21-QFN-v1a) on Intel's W4A16
-#           AutoRound checkpoint (Intel/Qwen3.8-Flash-Next-W4A16-AutoRound: int4 g128 experts
+#   qwen4exp tools/oracle/qwen4exp_ref.py's layer-streamed model on our W4A16 g64
+#           AutoRound export (urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ: its int4 linears
 #           dequantised, the PLE table from <snapshot>/ple-int8/ or <snapshot>-ple-int8/ when present - the engine's format),
 #           384 new ids, transformers 5.19.0 from the qwen4exp site first on PYTHONPATH (SITE, default
 #           $B70_DATA/oracle-out/flash-next/python-site - tools/oracle/qwen4exp_env.sh makes it in the container once). Q4_LAYERS=N truncates as the engine's --layers N (a test run;
-#           the A4 reference is the whole model). Prepared for spec 22: the engine's A4 run on the
+#           the A4 reference is the whole model). Prepared for the engine's A4 run on the
 #           whole model waits for it (validation row 34's r34.a4_ref makes the reference).
 #           Score with `score.py` (Qwen XML; 0 parse failures of the reference).
 # Then on the GPU machine: tools/toolcall/engine_generate.sh with the same set and N_NEW, and
@@ -120,7 +120,7 @@ case "$m" in
   ornith) repo=urakozz/Ornith-1.5-35B-A3B-W4A16-AutoRound-GPTQ; new=${NEW_TOKENS:-384}; set_dir=ornith/a4 ;;
   kolibri) repo=Aleph-Alpha/Kolibri-1-BF16; new=${NEW_TOKENS:-384}; set_dir=kolibri/a4 ;;
   inkling) repo=thinkingmachines/Inkling-2-Mini; new=${NEW_TOKENS:-384}; set_dir=inkling/a4 ;;
-  qwen4exp) repo=Intel/Qwen3.8-Flash-Next-W4A16-AutoRound; new=${NEW_TOKENS:-384}; set_dir=flash-next/a4-ours ;;
+  qwen4exp) repo=urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ; new=${NEW_TOKENS:-384}; set_dir=flash-next/a4-ours ;;
   *) sed -n '2,/^set -eu/p' "$0" | sed '$d' >&2; exit 2 ;;
 esac
 case "$step" in set | ref | status) ;; *) sed -n '2,/^set -eu/p' "$0" | sed '$d' >&2; exit 2 ;; esac
@@ -131,7 +131,7 @@ if [ "$m" = qwen ] && [ "$step" = set ]; then   # Qwen3.8's own committed set: t
   echo "a4_ref: qwen set: tests/golden/toolcall -> $OUT/set ($(ls "$OUT"/set/*.ids | wc -l | tr -d ' ') scenarios)"
   exit 0
 fi
-# Qwen3.8-Flash-Next's set is the ORIGINAL's tokenizer and template (its small files), not Intel's.
+# Qwen3.8-Flash-Next's set is the ORIGINAL's tokenizer and template (its small files).
 if [ "$m" = qwen4exp ] && [ "$step" = set ]; then
   repo=Qwen/Qwen3.8-Flash-Next
   if [ -n "${TOK_DIR:-}" ]; then MODEL_DIR=$TOK_DIR; else unset MODEL_DIR; fi
@@ -186,7 +186,7 @@ missing = [f for f in sorted(files) if not os.path.exists(os.path.join(d, f))]
 if missing:
     sys.exit(f"a4_ref: {d} lacks {len(missing)} shards, e.g. {missing[:2]}")
 EOF
-if [ "$step" = set ] && [ "$m" = kolibri ]; then   # the committed German set (spec 20e)
+if [ "$step" = set ] && [ "$m" = kolibri ]; then   # the committed German set
   mkdir -p "$OUT/set"
   cp tests/golden/toolcall-kolibri-de/* "$OUT/set/"
   echo "a4_ref: kolibri set: tests/golden/toolcall-kolibri-de -> $OUT/set ($(ls "$OUT"/set/*.ids | wc -l | tr -d ' ') scenarios)"

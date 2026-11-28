@@ -3,7 +3,7 @@
 
 #include "cpu/expert_int4.h"   // Pool
 
-// PERF-124 step 4: one Qwen3.8-Flash-Next routed expert computed on the CPU straight from the blocks the card reads
+// one Qwen3.8-Flash-Next routed expert computed on the CPU straight from the blocks the card reads
 // (loader/qwen4exp_layout.h, layout 1: per 16-column n-tile and k-group 128 u32 of nibbles - word j of lane l at
 // [j x 16 + l], k = 64 g + 8 j + i in bits 4 i - then the 16 lanes' f16 scales), so a host-RAM expert needs no second
 // copy. Bit for bit q4_moe.cl / q4_moe_union.cl at hidden 2560, inter 640, UP_KS 4, DN_KS 2 (and at a tensor-parallel

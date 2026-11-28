@@ -1,7 +1,7 @@
-// Spec 16b: the --parallel flag and the pipeline's overrides (cli/pipeline_args.h) on the host -
+// the --parallel flag and the pipeline's overrides (cli/pipeline_args.h) on the host -
 // the parse and every refusal that needs no device. The CLI's own registrations
 // (cli_reject_pipeline_*, cli_reject_pp_*) drive the shipped binary on the GPU machine; this is the same
-// logic without it. Spec 16d: and b70-serve's (cli/pipeline_serve.h) - what --parallel pp serves
+// logic without it. And b70-serve's (cli/pipeline_serve.h) - what --parallel pp serves
 // and what it refuses before the device (the test machine's cli_reject_serve_pp_* drive the binary). The
 // served name (cli/served_name.h), the --spec rule (cli/spec_args.h) and the hardware gate's rule
 // (cli/hardware_check.h, on made-up driver reports) are checked here too.
@@ -46,7 +46,7 @@ void check_parse() {
   CHECK(p.mode == cli::Parallel::One && !p.on() && p.given());
   cli::parse_parallel("auto", p);
   CHECK(p.mode == cli::Parallel::Auto && !p.given());
-  // Spec 17b: tp - tensor parallel, b70-decode's (on() stays false: that is pipeline parallel's flow).
+  // tp - tensor parallel, b70-decode's (on() stays false: that is pipeline parallel's flow).
   cli::parse_parallel("tp", p);
   CHECK(p.mode == cli::Parallel::Tp && p.tp() && !p.on() && !p.replica() && p.given() && p.devices == 1u);
   cli::check_tp(p, {});   // plain decode: nothing to refuse
@@ -66,7 +66,7 @@ void check_parse() {
   cli::check_tp(not_tp, {true, true, true});   // not tp: nothing to refuse here
   for (const char* bad : {"0", "2", "3", "", "two", "PP", "TP", "4096"})
     CHECK(says([&] { cli::parse_parallel(bad, p); }, "--parallel expects auto, 1, pp, replica or tp"));
-  // Plan 13b: replica - one engine per card, not pipeline parallel (on() stays false).
+  // replica - one engine per card, not pipeline parallel (on() stays false).
   cli::parse_parallel("replica", p);
   CHECK(p.mode == cli::Parallel::Replica && p.replica() && !p.on() && p.given() && p.devices == 1u);
   CHECK(says([&] { cli::refuse_replica_in_decode(p); }, "--parallel replica is b70-serve's"));
@@ -136,6 +136,11 @@ void check_names_and_spec() {
   CHECK(says([] { cli::resolve_spec("mtp", SpecFamily::Qwen, "Qwen3.8", false, 0, true); }, "--draft-model needs --spec dflash"));
   CHECK(says([] { cli::parse_spec("eagle"); }, "--spec expects auto, off, mtp or dflash"));
   CHECK(says([] { cli::parse_spec("lookup"); }, "got 'lookup'"));
+  // b70-serve's --spec auto on Qwen3.8: the drafter when it is in the HF cache and a card's requests fit its slots.
+  CHECK(cli::auto_keeps_mtp("urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound", 1, 4).empty());
+  CHECK(cli::auto_keeps_mtp("z-lab/Qwen3.8-27B-DFlash2", 4, 4).empty());
+  CHECK(cli::auto_keeps_mtp("", 1, 4).find("no DFlash 2 drafter in the HF cache") == 0);
+  CHECK(cli::auto_keeps_mtp("z-lab/Qwen3.8-27B-DFlash2", 5, 4).find("gives a card 5 requests") != std::string::npos);
 
 }
 
@@ -151,7 +156,7 @@ void check_refusals() {
   two.devices = 2;
   cli::check_pipeline(two, {});   // --ids / --bench --depth, nothing else: accepted
   cli::PipelineContext c;
-  // Spec 16c: --prefill and --bench --prefill-length run the two-card pipeline (flash attention).
+  // --prefill and --bench --prefill-length run the two-card pipeline (flash attention).
   c = {};
   c.prefill = true;
   cli::check_pipeline(two, c);
@@ -160,7 +165,7 @@ void check_refusals() {
   cli::check_pipeline(two, c);
   c = {};
   c.mtp = true;
-  cli::check_pipeline(two, c);   // spec 16d lifted 16b's --mtp refusal
+  cli::check_pipeline(two, c);   // the --mtp refusal is lifted
   c.prefill = true;
   cli::check_pipeline(two, c);   // ... with the two-card prefill too (the head's KV on device 1)
   c = {};
@@ -176,7 +181,7 @@ void check_device_refusal() {
   cli::require_two_devices(4);
 }
 
-// Spec 16d: b70-serve --parallel.
+// b70-serve --parallel.
 void check_serve() {
   cli::PipelineArgs one, two;
   two.devices = 2;
@@ -199,7 +204,7 @@ void check_serve() {
       c.mtp = mtp;
       cli::check_serve_pipeline(two, c);
     }
-  // Spec 20e: Kolibri-1 is served by its own engine (two cards by default) - nothing refused here; its
+  // Kolibri-1 is served by its own engine (two cards by default) - nothing refused here; its
   // rules are cli::kolibri::check_args's (a --pipeline-split under --parallel auto is Kolibri's default two cards).
   c = {};
   c.model_type = "kolibri1";
@@ -281,7 +286,7 @@ void check_max_num_seqs() {
   CHECK(says([&] { cli::PipelineArgs x; cli::resolve_max_num_seqs(x, 9, 2); }, "two cards run at most 8 requests"));
   CHECK(says([&] { cli::PipelineArgs x; cli::parse_parallel("1", x); cli::resolve_max_num_seqs(x, 5, 2); },
              "--parallel replica runs up to 8 on two"));
-  // Plan 31 Task 12: Ornith has sequence slots too - several requests a card, as Qwen3.8.
+  // Ornith has sequence slots too - several requests a card, as Qwen3.8.
   CHECK(cli::slots_architecture("Qwen3_5MoeForConditionalGeneration"));
   CHECK(cli::slots_architecture("Qwen3_5ForConditionalGeneration"));
   CHECK(!cli::slots_architecture("LlamaForCausalLM"));

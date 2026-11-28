@@ -1,10 +1,10 @@
-// Spec 19 v2: production DFlash list costs, and engine taps on recorded continuations.
+// production DFlash list costs, and engine taps on recorded continuations.
 // probe_dflash_iter TARGET DRAFTER [--depth 4096] [--calls 16] [--rounds 3]
-// probe_dflash_iter TARGET DRAFTER --verify-profile [--depth 4096]: spec 19 v3d Task 1, verify at 1 / 2 / 4 / 8 rows
+// probe_dflash_iter TARGET DRAFTER --verify-profile [--depth 4096]: verify at 1 / 2 / 4 / 8 rows
 //   by kernel family (VPROFILE_* lines); --verify-pairs: only the uninstrumented pairs (VPROFILE_PAIR)
 // probe_dflash_iter TARGET DRAFTER --engine-taps SOURCES.json OUT_DIR [--anchors 16]
 // SOURCES: [{name, prompt_ids, cont_ids}]. Taps use dump_taps.py's safetensors format.
-// probe_dflash_iter TARGET DRAFTER --candidate-head --main-rank SOURCES.json: PERF-123's 2-bit rank of the main argmax
+// probe_dflash_iter TARGET DRAFTER --candidate-head --main-rank SOURCES.json: 2-bit rank of the main argmax
 // --greedy-head: the verify lists take the main head's candidate pass (runtime::Engine::greedy_head)
 #include <algorithm>
 #include <chrono>
@@ -76,7 +76,7 @@ void write_dump(const std::string& path, const Json& meta, const std::vector<int
   for (const auto& [ptr, bytes] : data) out.write(static_cast<const char*>(ptr), bytes);
 }
 
-// Spec 19 v3d Task 7 (--rank-margin): after every recorded draft, the exact int8 head over the draft rows' hidden
+// --rank-margin: after every recorded draft, the exact int8 head over the draft rows' hidden
 // (gemm_sm_i8w, the target's head) beside the candidate head's logits: the candidate rank of the exact top-1 and of
 // the worst of the exact top-16 (ranks from 1; the candidates re-ranked are the first 64 / 80). Recorded only.
 struct RankMargin {
@@ -138,7 +138,7 @@ void rank_margin(runtime::Engine& e, df::DFlashDrafter& d, RankMargin& rm, uint3
   }
 }
 
-// PERF-123 step 2 (--main-rank SOURCES): the main model's verify rows of real DFlash rounds (each source's prompt,
+// --main-rank SOURCES: the main model's verify rows of real DFlash rounds (each source's prompt,
 // then up to 256 greedy ids, all 8 rows of every round) - the 2-bit candidate head (the drafter's, gemm_sm layout 3)
 // over the engine's final-normed rows beside the exact int8 head's logits: the candidate rank of the exact argmax
 // (ties in the 2-bit scores counted against it). C candidates are safe when no row's rank exceeds C.
@@ -493,7 +493,7 @@ void costs(runtime::Engine& e, df::DFlashDrafter& d, uint32_t depth, unsigned ca
   e.recapture_verify({});   // the engine's lists must release vp's events before it dies
 }
 
-// Spec 19 v3d Task 1: a verify list's launch -> its kernel family. Linears are named by their order in the layer
+// a verify list's launch -> its kernel family. Linears are named by their order in the layer
 // (a GDN layer: qkv||z, a||b, out_proj, gate||up, down; an FA layer: q||k||v, o_proj, gate||up, down).
 std::vector<std::string> verify_families(const std::vector<std::string>& labels) {
   std::vector<std::string> out(labels.size());
@@ -658,7 +658,7 @@ void verify_profile(runtime::Engine& e, df::DFlashDrafter& d, uint32_t depth, un
                 median(m_ms), median(one_ms), median(excess), median(ratio));
   }
 }
-// PERF-120: the one-sequence verify lists' DPAS attention at each key-block count of `ts` (CaptureOptions::
+// the one-sequence verify lists' DPAS attention at each key-block count of `ts` (CaptureOptions::
 // probe_attn_tgt; ts[0] the reference), interleaved - every round each count recaptured in turn (rotated), `calls`
 // verifies of 2 / 4 / 8 rows from the same state; then one verify of 8 rows a count, its ids and logits against ts[0].
 void verify_tgt_ab(runtime::Engine& e, uint32_t depth, unsigned calls, unsigned rounds, const std::vector<uint32_t>& ts,
@@ -749,13 +749,13 @@ int main(int argc, char** argv) {
     for (int i = 3; i < argc; ++i) {
       const std::string arg = argv[i];
       if (arg == "--candidate-head") { candidate_head = true; continue; }
-      if (arg == "--candidate-int4") { candidate_bits = 4; continue; }   // spec 19 v3d Task 7: the earlier form
+      if (arg == "--candidate-int4") { candidate_bits = 4; continue; }   // the earlier form
       if (arg == "--candidates-64") { candidates = 64; continue; }
       if (arg == "--verify-profile") { vprofile = true; continue; }
       if (arg == "--verify-pairs") { vprofile = vpairs = true; continue; }
-      if (arg == "--rank-margin") { rm.on = true; continue; }   // spec 19 v3d Task 7, with --engine-taps
+      if (arg == "--rank-margin") { rm.on = true; continue; }   // with --engine-taps
       if (arg == "--probe-one-store") { vbase.probe_gdn_one_store = true; continue; }   // verify-cost-m8: timing only
-      if (arg == "--greedy-head") { greedy_head = true; continue; }   // PERF-123: the verify head's candidate pass
+      if (arg == "--greedy-head") { greedy_head = true; continue; }   // the verify head's candidate pass
       if (i + 1 >= argc) throw std::runtime_error(arg + ": missing value");
       if (arg == "--depth") depth = std::stoul(argv[++i]);
       else if (arg == "--calls") calls = std::stoul(argv[++i]);
@@ -767,14 +767,14 @@ int main(int argc, char** argv) {
       }
       else if (arg == "--anchors") anchors = std::stoul(argv[++i]);
       else if (arg == "--attn-tgt") vbase.probe_attn_tgt = std::stoul(argv[++i]);   // verify-cost-m8
-      else if (arg == "--attn-tgt-ab") {   // PERF-120: e.g. 32,8,4,2
+      else if (arg == "--attn-tgt-ab") {   // e.g. 32,8,4,2
         std::stringstream list(argv[++i]);
         for (std::string t; std::getline(list, t, ',');) tgt_ab.push_back(std::stoul(t));
       }
       else if (arg == "--ab-ksplit") vbase.probe_ab_ksplit = std::stoul(argv[++i]);   // verify-cost-m8
-      else if (arg == "--attn-ks") attn_ks = std::stoul(argv[++i]);   // spec 19 v3d: the profiled list's key split
+      else if (arg == "--attn-ks") attn_ks = std::stoul(argv[++i]);   // the profiled list's key split
       else if (arg == "--engine-taps" && i + 2 < argc) { sources_path = argv[++i]; out = argv[++i]; }
-      else if (arg == "--main-rank") { sources_path = argv[++i]; mrank = true; }   // PERF-123 step 2
+      else if (arg == "--main-rank") { sources_path = argv[++i]; mrank = true; }
       else throw std::runtime_error("unknown option: " + arg);
     }
     if (!calls || !rounds || !anchors) throw std::runtime_error("calls, rounds and anchors must be positive");

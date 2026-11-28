@@ -1,12 +1,12 @@
 // `Engine::prefill` - the chunk walk, the `Control` handoff, and the
-// rejections (plan 6b Task 10 Step 1).
+// rejections.
 //
 // This is the plumbing test: it proves that a prefill runs at all, that it
 // leaves the engine in a state decode continues from, that the walk is the
 // shape the launch arithmetic says it is, and that every precondition throws by
 // name rather than striding a buffer. **What it does NOT do is grade the
 // numbers** - `prefill_gate_test`, `prefill_consistency_test` and
-// `prefill_determinism_test` are the three gates and they are Task 12.
+// `prefill_determinism_test` are the three gates.
 //
 // argv[1] is the snapshot, per the `B70_TEST_SNAPSHOT` convention (see
 // tests/CMakeLists.txt's comment on why every checkpoint test takes it
@@ -71,7 +71,7 @@ void throws_naming(F&& f, const char* needle, const char* what) {
   CHECK(false);
 }
 
-// Spec 6 Review Focus: what one prefill leaves behind, for bitwise comparison.
+// What one prefill leaves behind, for bitwise comparison.
 struct State {
   std::vector<uint8_t> logits, gdn, control;
   bool operator==(const State& o) const {
@@ -94,7 +94,7 @@ State grab(runtime::Engine& e, l0::Context& ctx) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  b70test::take_chunk_cap_arg(argc, argv);   // plan 5d: --chunk-cap 4096 (the test seam)
+  b70test::take_chunk_cap_arg(argc, argv);   // --chunk-cap 4096 (the test seam)
   const std::string snap =
       argc > 1 ? argv[1] : "urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ";
 
@@ -104,7 +104,7 @@ int main(int argc, char** argv) {
   const AttnMode env_mode = runtime::prefill::attn_mode();
   std::printf("attention mode: %s\n", runtime::prefill::attn_mode_name(env_mode));
 
-  // 3j: the engines' KV form (B70_KV_CACHE, the Engine's default) goes into every LIVE launch count, as the
+  // The engines' KV form (B70_KV_CACHE, the Engine's default) goes into every LIVE launch count, as the
   // production counts take it (step_chunk_launches' `kv`): int8 widens each FA layer's raw K/V first, one launch a
   // layer (+16 on Qwen3.8).
   const runtime::KvCache kv = runtime::default_kv_cache();
@@ -117,7 +117,7 @@ int main(int argc, char** argv) {
   runtime::Engine eng(ctx, std::move(model), kMaxLen);
   CHECK(eng.kv_cache() == kv);
 
-  // ---- 1. ruling R7: nothing prefill-shaped is allocated yet ---------------
+  // ---- 1. Nothing prefill-shaped is allocated yet ---------------
   CHECK(eng.prefill_scratch() == nullptr);
   CHECK_EQ(eng.prefill_launches(), size_t(0));
   // int8 KV: 32 KiB of rows + 256 B of scales a position instead of 64 KiB (PersistentDims::sizes). The layout's own
@@ -140,7 +140,7 @@ int main(int argc, char** argv) {
   // The launch arithmetic, pinned. `step_chunk_launches(model::qwen38(), )` is derived from the
   // walk itself (src/runtime/prefill/step.cc's closing block); one chunk from a fresh engine
   // advances the counter by it + 5 for the head (769 + 5 in Flash mode, 945 + 5 composed, at
-  // this C: open-work 3b runs each int4 linear of a chunk this short as ONE pf_gemm_q4 launch), and by the
+  // this C: each int4 linear of a chunk this short as ONE pf_gemm_q4 launch), and by the
   // a||b GEMM's B slabs the first prepare_prefill builds (make_route_slabs: one pf_route_slab a GDN layer, 48).
   // If this ever differs, print both and re-derive the arithmetic from the walk.
   const size_t per_chunk =
@@ -154,16 +154,16 @@ int main(int argc, char** argv) {
               head, ab_slabs, eng.prefill_launches());
   // S3: the L0 backend's linears are the slab walk (2 x N/1024 launches each) and its
   // attention's two GEMMs per kv group are pf_gemm launches -- a chunk waits on the host
-  // nowhere (spec 2.1 §3.3 / §3.4).
+  // nowhere.
   //
   // The parity program's S3 splits the QK^T GEMM into ROW BLOCKS of 256, so the count is
   // a function of C for the first time; S2a then fuses `pf_silu_mul` into the gate||up slab
   // GEMM's epilogue and every layer loses one launch. 8753 at the C = 2048 the bench and the server run
   // (1 + 48 x 129 + 16 x (120 + 4 x 10), derived from src/runtime/prefill/step.cc's closing
-  // block). Open-work 3b: at C <= 192 every int4 linear is one launch (1 + 48 x 13 + 16 x 20 =
-  // 945 composed at this C). Open-work 3d's SLM gate/up epilogue keeps one launch through
+  // block). At C <= 192 every int4 linear is one launch (1 + 48 x 13 + 16 x 20 =
+  // 945 composed at this C). The SLM gate/up epilogue keeps one launch through
   // 320 rows; above that, through 384 rows, every linear but gate||up remains fused.
-  // PERF-19: the one-card walk runs each GDN layer's A / solve / w, u / A2 as one pf_gdn_intra launch (48 x 3
+  // the one-card walk runs each GDN layer's A / solve / w, u / A2 as one pf_gdn_intra launch (48 x 3
   // fewer a chunk, both backends; a pipeline stage and the tp card keep the four). Each norm of the walk is the one
   // fused pf_res_norm launch (two a layer).
   runtime::prefill::set_attn_mode_for_test(AttnMode::Composed);
@@ -171,14 +171,14 @@ int main(int argc, char** argv) {
            size_t(945));
   CHECK_EQ(runtime::prefill::step_chunk_launches(model::qwen38(), runtime::PrefillBackend::L0, 2048),
            size_t(8753));
-  // Spec 6: in Flash mode attention is ONE launch per FA layer, so a chunk drops by
+  // in Flash mode attention is ONE launch per FA layer, so a chunk drops by
   // 16 x (attn_chunk_launches_composed(C) - 1): 8129 on L0 at C = 1000 (drop 368) and 2048 (drop 624),
-  // 1 + 48 x 129 + 16 x 121 (derived); at C = 64 (drop 176) L0 is 769 (open-work 3b: 1 + 48 x 13 + 16 x 9, one
-  // pf_gemm_q4 launch a linear). Open-work 3d keeps L0 at 769 through C = 320 (the SLM gate/up epilogue is one
-  // launch); at C = 321 it is 5057 (gate||up's 68 slab launches: 1 + 48 x 80 + 16 x 76). PERF-88: through
+  // 1 + 48 x 129 + 16 x 121 (derived); at C = 64 (drop 176) L0 is 769 (1 + 48 x 13 + 16 x 9, one
+  // pf_gemm_q4 launch a linear). The SLM epilogue keeps L0 at 769 through C = 320 (the SLM gate/up epilogue is one
+  // launch); at C = 321 it is 5057 (gate||up's 68 slab launches: 1 + 48 x 80 + 16 x 76). through
   // C = kInt8Bf16MlpMaxRows l0-int8 runs every linear on the l0 walk, so it counts as L0 there, and above 4065: each
   // linear is an h8 walk (the quantiser, then as many 1024-column slabs a launch pair as the w8 slab holds,
-  // linear_i8_launches) - gate||up 1 + 2 x 12 and down 1 + 2 x 5 against l0's 68 + 10, and (PERF-113) qkv||z
+  // linear_i8_launches) - gate||up 1 + 2 x 12 and down 1 + 2 x 5 against l0's 68 + 10, and qkv||z
   // 1 + 2 x 6, q||k||v 1 + 2 x 5, out_proj / o_proj 1 + 2 x 3 against 32, 28 and 10:
   // 8129 - 64 x 42 - 48 x 22 - 16 x 20.
   for (runtime::PrefillBackend b : {runtime::PrefillBackend::L0, runtime::PrefillBackend::L0Int8})
@@ -198,7 +198,7 @@ int main(int argc, char** argv) {
       CHECK_EQ(drop, size_t(C <= 256u ? 176 : C <= 321u ? 240 : C == 1000u ? 368 : 624));
     }
   runtime::prefill::set_attn_mode_for_test(env_mode);
-  // 3l (2): a short chunk deep in the cache splits its attention - one merge launch more a FA layer, and with
+  // A short chunk deep in the cache splits its attention - one merge launch more a FA layer, and with
   // int8 KV up to 64 rows read in place (no kv8_widen). Live: a 64-row chunk at pos 1024 (kSplitMinPos) after a
   // 1024-id prefill advances the counter by the count at that pos.
   if (env_mode == AttnMode::Flash) {
@@ -218,15 +218,15 @@ int main(int argc, char** argv) {
     CHECK_EQ(eng.prefill_launches() - before,
              runtime::prefill::step_chunk_launches(model::qwen38(), runtime::PrefillBackend::L0, kShort, kv, 1024) +
                  head);
-    std::printf("3l (2): a %u-row chunk at pos 1024 splits: %zu launches (+16 merges%s)\n", kShort,
+    std::printf("split attention: a %u-row chunk at pos 1024 splits: %zu launches (+16 merges%s)\n", kShort,
                 eng.prefill_launches() - before, kv == KvCache::Int8 ? ", no widening" : "");
     eng.reset();
     eng.prefill(ids(kShort));   // section 2's state again, for the handoff below
   }
-  // Spec 5 (plan 5b Task 1): l0-int8 is L0 but for the int4 linears - every one since PERF-113 - which are the h8
+  // l0-int8 is L0 but for the int4 linears - every one - which are the h8
   // walk: the activation quantiser, then as many 1024-column slabs a launch pair as the w8 slab holds - 42 fewer a
   // layer in the MLP, 22 in a GDN layer's mixer and 20 in an FA layer's, -4064 a chunk - above
-  // kInt8Bf16MlpMaxRows (PERF-88: at or below, every linear is the l0 walk's and the chunk is L0's).
+  // kInt8Bf16MlpMaxRows (at or below, every linear is the l0 walk's and the chunk is L0's).
   {
     runtime::PrefillBackend b{};
     CHECK(runtime::parse_prefill_backend("l0-int8", b) && b == runtime::PrefillBackend::L0Int8);
@@ -279,7 +279,7 @@ int main(int argc, char** argv) {
   // ---- 7. the rejections -------------------------------------------------
   throws_naming([&] { eng.prefill({}); }, "no ids", "empty ids");
   throws_naming([&] { eng.prefill(ids(8), 5000); }, "chunk cap", "chunk > the chunk cap");
-  // Plan 5d: the cap is 2048 or 4096, and sized once - after the scratch exists another cap
+  // the cap is 2048 or 4096, and sized once - after the scratch exists another cap
   // is refused, the same one accepted.
   throws_naming([&] { eng.set_prefill_chunk_cap(3072); }, "neither", "chunk cap 3072");
   if (eng.prefill_chunk_cap() == 2048u) {
@@ -292,7 +292,7 @@ int main(int argc, char** argv) {
   throws_naming([&] { eng.prefill(ids(size_t(kMaxLen) + 1)); }, "max_len",
                 "more ids than max_len");
 
-  // ---- 8. the L0 backend's launch arithmetic, MEASURED (ruling E1) --------
+  // ---- 8. the L0 backend's launch arithmetic, MEASURED --------
   // Section 2 measured one chunk from a fresh engine; this one measures it again after
   // sections 3-7 have used the engine. One chunk on L0 from a reset must advance the SAME
   // counter by `step_chunk_launches(model::qwen38(), L0, C) + kStepHeadLaunches` (769 + 5 = 774
@@ -338,14 +338,14 @@ int main(int argc, char** argv) {
               runtime::prefill::kStepHeadLaunches);
   CHECK_EQ(wide_delta, wide_want);
   CHECK_EQ(wide_want, size_t(env_mode == AttnMode::Flash ? 8134 : 8758) + widen);
-  }   // the first engine is gone: the Review Focus below needs fresh ones
+  }   // the first engine is gone: the check below needs fresh ones
 
-  // ---- 9. spec 6 Review Focus: a composed session after a flash session ----
+  // ---- 9. a composed session after a flash session ----
   // The lazy pf_s / pf_p must be built on first composed use, not assumed. Engine 1, fresh:
   // flash, then reset() and composed. Engine 2, fresh: composed, then reset() and flash.
   // Each mode's two outputs (last logits, GDN state, Control) must be bitwise equal: the
   // first-in-a-fresh-engine run against the run that follows the other mode.
-  // 3j: int8 KV prefills through the flash attention only (attn.cc, require_kv8_path) - the composed
+  // Int8 KV prefills through the flash attention only (attn.cc, require_kv8_path) - the composed
   // attention is the bf16-KV reference, so this section is bf16's.
   if (kv == runtime::KvCache::Int8) {
     std::printf("review focus: skipped at int8 KV (the composed attention is the bf16-KV reference)\n");

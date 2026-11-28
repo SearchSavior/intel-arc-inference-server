@@ -1,9 +1,9 @@
 #pragma once
 
-// Kolibri-1's reasoning and tool calls in the generated text (spec 20e, spec 20 §4).
+// Kolibri-1's reasoning and tool calls in the generated text.
 //
 // Kolibri's chat template (tokenizer_config.json "chat_template") is ChatML with Qwen-style tags,
-// and its tool calls are hermes JSON (the vLLM plugin registers Hermes2ProToolParser; spec 20 §10):
+// and its tool calls are hermes JSON (the vLLM plugin registers Hermes2ProToolParser):
 //   <tool_call>\n{"name": "NAME", "arguments": {...}}\n</tool_call>
 // one call per block, several blocks separated by "\n" (the template's render of an assistant turn
 // with tool_calls). The tags are added tokens (127907-127910, not special), present in the text as
@@ -17,7 +17,7 @@
 // prompt's ending and would put Kolibri's reasoning into content).
 //
 // The reading, whole text and streamed alike (the concatenation of the deltas of any split of a text
-// equals the parse of the whole, call ids aside - spec 7a's rule):
+// equals the parse of the whole, call ids aside - rule):
 //   - optional leading whitespace, then <think>, opens reasoning: verbatim up to </think>, the newline
 //     right after the open tag dropped and the whitespace right before the close tag dropped (the Qwen
 //     rule; the template writes reasoning back as "<think>\n" + reasoning.strip("\n") + "\n</think>\n\n");

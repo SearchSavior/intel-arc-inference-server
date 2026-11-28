@@ -1,4 +1,4 @@
-// kol_prep.cl - spec 20c: Kolibri-1's between-GEMV kernels. Three families, each compiled only when
+// kol_prep.cl - Kolibri-1's between-GEMV kernels. Three families, each compiled only when
 // its defines are given (one binary per family and shape):
 //
 //   kol_norm_finish(sumsq, resid, w, x)                    NORM_G   grid (NORM_WGS, M), WG 256
@@ -6,13 +6,13 @@
 //   kol_attn_prep(ctrl, partials, qkn, rope, attn_q,       QKV_N    grid (Q + 2 KV heads, M), WG 128
 //                 kv_k, kv_v)
 //
-// The reference is tools/oracle/kolibri_ref.py (spec 20a), op for op; tests/kernels/kolibri_ref.h
+// The reference is tools/oracle/kolibri_ref.py, op for op; tests/kernels/kolibri_ref.h
 // repeats every chain below - edit the two together. The rounding discipline is prep.cl's: a linear's
 // split-K partials summed in fp32 and rounded to bf16 once, every elementwise op widened to fp32 and
 // rounded. Kolibri's norm is PLAIN w with x̂ rounded first: `w * bf16(x * rsqrt(mean(x²) + eps))` -
 // two roundings, not prep.cl's one.
 //
-// **The sandwich** (spec 20 §1, plan 20c Review Focus 1): x += post_attn_norm(attn(...)) and
+// **The sandwich**: x += post_attn_norm(attn(...)) and
 // x += post_ffn_norm(moe(...)) - the post norms normalise the sub-block's OWN bf16 output before the
 // add. So a sub-block's output is never folded into the residual directly: prep.cl's prep_res_fold
 // with ZERO_RESID writes it (o_proj's partials) or re-reads it (the MoE output, SP0) into its own row

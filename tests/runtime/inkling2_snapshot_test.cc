@@ -1,11 +1,11 @@
-// Plan 41f Task 4: Inkling 2 Mini's prefix-cache snapshots on the card, through the server's own path
+// Inkling 2 Mini's prefix-cache snapshots on the card, through the server's own path
 // (server::PrefixSession over cli::inkling2::Inkling2EngineAdapterT over runtime::inkling2::Engine):
 //   inkling2_snapshot_test <snapshot> [kv8] [pp]
 // For the plain decode and the drafted one (DSpark, K 7, greedy), each against the same request run cold (reset, one
 // prefill) on the same engine, bitwise:
 //   - a follow-up turn (the first turn's prompt + its output + new ids) restores the first turn's request-end snapshot;
 //   - a prompt that keeps the first 4096 ids and changes the rest restores the mid-prompt snapshot at 4096;
-//   - the same prompt again restores the whole of it (PERF-92: the head image, nothing prefilled);
+//   - the same prompt again restores the whole of it (the head image, nothing prefilled);
 //   - --prefix-split-last's form: the last prompt id through one decode replay; the same prompt again restores its
 //     len - 1 snapshot and equals it;
 //   - a reset after a long session (25,000 ids), then a short prompt, equals that prompt right after the engine's start.
@@ -128,7 +128,7 @@ int main(int argc, char** argv) {
     return 77;
   }
   bool kv8 = false, pp = false;
-  std::string dflash;   // dflash=DIR (plan 41k): the DFlash 2 drafter in DSpark's place, one card
+  std::string dflash;   // dflash=DIR: the DFlash 2 drafter in DSpark's place, one card
   for (int i = 2; i < argc; ++i) {
     kv8 = kv8 || std::string(argv[i]) == "kv8";
     pp = pp || std::string(argv[i]) == "pp";

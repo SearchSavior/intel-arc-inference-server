@@ -9,12 +9,12 @@
 #include "runtime/dflash/dflash_buffers.h"
 #include "runtime/tap_drafter.h"   // the prefill types project_wide takes
 
-// Spec 19b Task 3: the DFlash drafter's two lists, each captured once and replayed (spec 19 §5 "Per iteration"):
+// the DFlash drafter's two lists, each captured once and replayed:
 //
 // **The draft list** (build_dflash_draft): one block of M = 8 rows at the anchor's position p = ctrl.pos, the anchor
 // ctrl.cur_token[0], K = dctl.k drafts (1..7: rows past K are computed and masked - one list for every K), the
-// walk's temperature and seed from dctl. Writes the K drafts into ctrl.cur_token[1..K] (what the verify list reads,
-// spec 8 / 19e) and the readback (DFlashDraftOut: per row the 16 candidates - real ids -, their head logits, the
+// walk's temperature and seed from dctl. Writes the K drafts into ctrl.cur_token[1..K] (what the verify list reads)
+// and the readback (DFlashDraftOut: per row the 16 candidates - real ids -, their head logits, the
 // selector's scores, the choice). In order (dflash_sizes.h draft_launches: 87 for Qwen3.8's DFlash 2 drafter):
 //   df_embed (the target's embedding row of the anchor, the mask row, x input_embedding_scale)
 //   per layer   df_norm (input_layernorm) - [v2: attention_conv's kernel projection GEMV, df_conv_prep] - q||k||v
@@ -28,15 +28,15 @@
 // **The projection list** (build_dflash_project): dctl.proj_n <= 8 tap rows (DFlashBuffers::taps, bf16
 // [8][taps x target hidden]) at positions dctl.proj_pos .. + proj_n - 1 into the ring: fc GEMV, df_norm (hidden_norm),
 // per layer the k||v rows of its q||k||v weight (the same weight the block uses - no copy), df_ctx_store (k_norm,
-// RoPE, bf16, slot pos % ring; rows past proj_n are not stored). 8 launches. It is 19c's commit-side projection of
-// the committed rows and its prefill tail; here it is how a test or the D1 tool fills the ring.
+// RoPE, bf16, slot pos % ring; rows past proj_n are not stored). 8 launches. It is DFlash's commit-side projection of
+// the committed rows and its prefill tail; here it is how a test or the DFlash reference tool fills the ring.
 //
 // **The projection at prefill width** (project_wide; runtime/tap_drafter.h has the contract): a prompt's staged tap
 // rows, any count up to the prefill chunk cap, in one pass over the weights - the same walk with every linear on
 // pf_gemm (slabs of its columns from df_w_slab_i8 / df_w_slab_q4 / df_w_slab_bf16) and df_w_norm / df_w_ctx_store
 // (src/kernels/dflash/df_proj_wide.cl) around them. int8, int4 and bf16.
 //
-// The drafter's embedding and head are the TARGET's (Review Focus 3): DFlashTarget points at them.
+// The drafter's embedding and head are the TARGET's: DFlashTarget points at them.
 namespace runtime::dflash {
 
 struct DFlashTarget {
@@ -48,30 +48,30 @@ struct DFlashTarget {
 };
 DFlashTarget dflash_target(const loader::LoadedModel& m);
 
-// Spec 28d: the int8 linears (the block's M = 8, the int8 head's 7 rows) bind gemm_sm_i8w (gemm_sm.cl, kSmallMTuning's
+// the int8 linears (the block's M = 8, the int8 head's 7 rows) bind gemm_sm_i8w (gemm_sm.cl, kSmallMTuning's
 // kSmDraft8 / kSmDraft7 rows and Qwen3.8's head row) - the lists are M >= 2, runtime::gemv_kind's rule; the bf16 forms
-// stay gemv_bf16. `opt.force_linear` Gemv (tests and probes only) binds gemv_i8w as before 28d.
+// stay gemv_bf16. `opt.force_linear` Gemv (tests and probes only) binds gemv_i8w as before the gemm_sm binding.
 // `opt.profile`: per-launch timestamps, reset by the caller before each replay. One ProfileEvents per live list;
 // signals add overhead, so profile families separately from the uninstrumented lists' wall timings.
 CapturedStep build_dflash_draft(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
                                 DFlashBuffers& b, const l0::Mem& control, const CaptureOptions& opt = {});
-// Plan 19v3b: `session` - the drafter session the list binds (DFlashBuffers::session: its control block, readback,
+// `session` - the drafter session the list binds (DFlashBuffers::session: its control block, readback,
 // ring and taps; 0 the buffers' own); a further slot's draft list binds that slot's Control (`control`, a
 // runtime::Control in the engine's slot block). Weights and scratch are shared by every session.
 CapturedStep build_dflash_draft(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
                                 DFlashBuffers& b, const void* control, uint32_t session, const CaptureOptions& opt = {});
-// Plan 19v3b, the batched draft: one block a slot of `controls` (the engine's slots, 2..4; slot z = session z), the rows
+// the batched draft: one block a slot of `controls` (the engine's slots, 2..4; slot z = session z), the rows
 // and each block's anchor, pos, K, temperature and seed from DFlashBuffers::seqs (set_draft_rows); the same walk with the
 // block-aware launches in their SEQS form (df_embed, the convolutions, df_qkv_prep, df_attn_part / reduce, df_select:
-// each block's drafts into its slot's Control and its session's readback). draft_launches(d) launches. `rows` (plan 40a
-// Task 4): the list's M - kM (the blocks packed), or kSeqsRows (block i at rows kM i ..: the int4 drafter with the
+// each block's drafts into its slot's Control and its session's readback). draft_launches(d) launches. `rows`:
+// the list's M - kM (the blocks packed), or kSeqsRows (block i at rows kM i ..: the int4 drafter with the
 // 2-bit candidate head, its head at the kSeqsRows - 1 rows past row 0; the scratch sized for it, DFlashBuffers::draft_rows).
 CapturedStep build_dflash_draft_seqs(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
                                      DFlashBuffers& b, const std::vector<const void*>& controls,
                                      const CaptureOptions& opt = {}, uint32_t rows = kernels::dflash::kM);
-// Plan 19v3b, the rows projection: build_dflash_project's walk over DFlashBuffers::rows_taps (the row lists' taps), its
+// the rows projection: build_dflash_project's walk over DFlashBuffers::rows_taps (the row lists' taps), its
 // ring store in the SEQS form - each row of DFlashBuffers::proj_seqs' slots committed into that slot's session ring.
-// `rows` (plan 40a Task 4): kM, or kSeqsRows (the int4 drafter's) - the row steps' rows it projects.
+// `rows`: kM, or kSeqsRows (the int4 drafter's) - the row steps' rows it projects.
 CapturedStep build_dflash_project_rows(l0::Context& ctx, const loader::DFlashWeights& w, DFlashBuffers& b,
                                        uint32_t slots, const CaptureOptions& opt = {},
                                        uint32_t rows = kernels::dflash::kM);
@@ -80,7 +80,7 @@ CapturedStep build_dflash_project(l0::Context& ctx, const loader::DFlashWeights&
 bool project_wide(prefill::Context& cx, prefill::KernelCache& kc, PrefillScratch& s, const loader::DFlashWeights& w,
                   DFlashBuffers& b, const void* taps, uint32_t pos, uint32_t n, uint32_t session = 0);
 
-// Spec 19 v3c: a `--parallel tp` card's half of the drafter (runtime::dflash::TpDFlashDrafter; `w` loaded with
+// a `--parallel tp` card's half of the drafter (runtime::dflash::TpDFlashDrafter; `w` loaded with
 // load_drafter's tp_rank, `b` at its descriptor with host candidates, `t` the card's target: the whole embedding, its
 // vocabulary half of the int8 head).
 //   build_dflash_draft_tp  the draft list's walk at the card's shapes up to the candidates - after o and down the

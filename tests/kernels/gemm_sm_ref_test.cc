@@ -1,6 +1,6 @@
-// gemm_sm_ref_test - spec 28's host reference (tests/kernels/gemm_sm_ref.h), host only:
+// gemm_sm_ref_test - host reference (tests/kernels/gemm_sm_ref.h), host only:
 //   1. the layout-1 view reads exactly the layout-0 view's weights and scales (every element);
-//   2. the fp64 reference against gemv.cl's fp32 twin within spec 28 N2's bound, both
+//   2. the fp64 reference against gemv.cl's fp32 twin within bound, both
 //      layouts, M = 1 / 3 / 8 / 16 and S = 1 / 2 / 4 (random weights, random bf16 rows);
 //   3. the int8 head's view: the per-column scale applied once, the twin within N2;
 //   4. the N2 checker refuses an output moved by more than its bound, and passes an exact one;

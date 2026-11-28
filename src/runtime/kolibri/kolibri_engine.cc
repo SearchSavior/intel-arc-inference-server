@@ -16,9 +16,8 @@ double ms_since(Clock::time_point t0) { return std::chrono::duration<double, std
 }  // namespace
 
 struct KolibriEngine::Stage {
-  Stage(l0::Context& c, const model::Kolibri1Desc& d, const model::KolPlacement& p, uint32_t dev, uint32_t max_len,
-        KolAttn a)
-      : ctx(c), buffers(c, d, p, dev, max_len, a), queue(c), fence(queue), imm(l0::CmdList::immediate(c)),
+  Stage(l0::Context& c, const model::Kolibri1Desc& d, const model::KolPlacement& p, uint32_t dev, uint32_t max_len)
+      : ctx(c), buffers(c, d, p, dev, max_len), queue(c), fence(queue), imm(l0::CmdList::immediate(c)),
         ctl(buffers.control.as<Control>()) {}
   l0::Context& ctx;
   KolibriBuffers buffers;
@@ -47,7 +46,7 @@ KolibriEngine::KolibriEngine(std::vector<l0::Context*> devices, loader::KolLoade
 
 KolibriEngine::KolibriEngine(std::vector<l0::Context*> devices, loader::KolLoadedModel model, uint32_t max_len,
                              DebugTap tap, const PipelineOptions& opt)
-    : model_(std::move(model)), max_len_(max_len), opt_(opt), attn_(kolibri_attn()), tap_at_(tap.at) {
+    : model_(std::move(model)), max_len_(max_len), opt_(opt), tap_at_(tap.at) {
   const bool debug_tap = tap.on;
   const model::Kolibri1Desc& d = model_.desc;
   const model::KolPlacement& p = model_.placement;
@@ -72,7 +71,7 @@ KolibriEngine::KolibriEngine(std::vector<l0::Context*> devices, loader::KolLoade
       throw std::invalid_argument("runtime::kolibri::KolibriEngine: a hand-off needs a non-zero bound");
   }
   for (uint32_t i = 0; i < p.devices; ++i) {
-    st_.push_back(std::make_unique<Stage>(*devices[i], d, p, i, max_len, attn_));
+    st_.push_back(std::make_unique<Stage>(*devices[i], d, p, i, max_len));
     taps_.push_back(debug_tap ? std::make_unique<l0::Mem>(*devices[i], l0::MemKind::Device, tap_bytes(d)) : nullptr);
   }
   pending_.assign(p.devices, false);
@@ -106,7 +105,7 @@ void KolibriEngine::reset() {
     if (!settle(i))
       throw std::runtime_error("runtime::kolibri::KolibriEngine::reset: device " + std::to_string(i) +
                                "'s last step is still running after " + std::to_string(opt_.timeout_ms) + " ms");
-  if (pf_settle_ && !pf_settle_())   // spec 20d: no prefill list may still run into the buffers
+  if (pf_settle_ && !pf_settle_())   // no prefill list may still run into the buffers
     throw std::runtime_error("runtime::kolibri::KolibriEngine::reset: a prefill list is still running after " +
                              std::to_string(opt_.prefill_timeout_ms) + " ms");
   for (uint32_t i = 0; i < st_.size(); ++i) st(i).buffers.zero(st(i).imm);
@@ -264,8 +263,8 @@ void KolibriEngine::read_logits_into(float* host) {
 
 uint32_t KolibriEngine::pending() const { return st(uint32_t(st_.size()) - 1).ctl->cur_token[0]; }
 
-// --- spec 20e: prefix-cache snapshots ----------------------------------------------------------------
-// Spec 39: the buffer whose sizes member claims `t` (the `default:` branch that sent any other tensor to ring_v is gone).
+// --- prefix-cache snapshots ----------------------------------------------------------------
+// the buffer whose sizes member claims `t` (the `default:` branch that sent any other tensor to ring_v is gone).
 l0::Mem& KolibriEngine::snap_mem(uint32_t dev, SnapTensor t) const {
   l0::Mem* m = gs::snapshot_buffer<l0::Mem, SnapTensor, PersistentSizes>(st(dev).buffers, t);
   contract_assert(m != nullptr);   // every tensor is claimed (snapshot_problem)
@@ -280,7 +279,7 @@ void KolibriEngine::settle_all(const char* what) {
                                std::to_string(opt_.timeout_ms) + " ms");
 }
 
-// Kolibri DSpark: with a drafter, its ring after the target's state (19d's rule).
+// Kolibri DSpark: with a drafter, its ring after the target's state (DFlash's rule).
 size_t KolibriEngine::state_bytes() const {
   return state_snapshot_bytes(model_.desc) + (drafter_ ? drafter_->ring_bytes() : 0);
 }
@@ -356,7 +355,7 @@ std::vector<uint16_t> KolibriEngine::read_kv(uint32_t layer, uint32_t first, uin
 }
 
 MemoryComponents KolibriEngine::memory_use(uint32_t dev) const {
-  // Spec 39: every allocation of the engine is in a paired buffers struct or says why not.
+  // every allocation of the engine is in a paired buffers struct or says why not.
   static_assert(gs::buffers_problem<l0::Mem, KolibriEngine>().empty(), gs::buffers_problem<l0::Mem, KolibriEngine>());
   const loader::KolDevicePart& P = model_.parts.at(dev);
   const KolibriBuffers& b = st(dev).buffers;
@@ -366,7 +365,7 @@ MemoryComponents KolibriEngine::memory_use(uint32_t dev) const {
   c.decode_state = gs::buffer_bytes<l0::Mem, PersistentSizes>(b, gs::Group::State) + b.scratch_bytes() +
                    (taps_[dev] ? taps_[dev]->size() : 0) +
                    (link_ ? link_->bytes(dev) : 0);
-  c.prefill_scratch = dev < pf_dev_bytes_.size() ? pf_dev_bytes_[dev] : 0;   // spec 20d: 0 until prepared
+  c.prefill_scratch = dev < pf_dev_bytes_.size() ? pf_dev_bytes_[dev] : 0;   // 0 until prepared
   if (dev < vb_.size()) c.decode_state += vb_[dev]->bytes() + (vlink_ ? vlink_->bytes(dev) : 0);   // Kolibri DSpark
   if (dev + 1 == st_.size()) {
     if (drafter_) c.drafter = drafter_->bytes();   // its weights + buffers (the embedding replica is the CLI's)
@@ -378,9 +377,6 @@ MemoryComponents KolibriEngine::memory_use(uint32_t dev) const {
 // --- Kolibri DSpark: speculative decoding ---------------------------------------------------------------------------------
 void KolibriEngine::enable_spec() {
   if (spec_on()) throw std::logic_error("runtime::kolibri::KolibriEngine::enable_spec: the verify lists are already on");
-  if (attn_ != KolAttn::Flash)
-    throw std::runtime_error("runtime::kolibri::KolibriEngine::enable_spec: the verify lists run the flash attention only - "
-                             "unset B70_KOLIBRI_ATTN=eager for --spec");
   settle_all("enable_spec");
   const model::Kolibri1Desc& d = model_.desc;
   for (uint32_t i = 0; i < st_.size(); ++i) {

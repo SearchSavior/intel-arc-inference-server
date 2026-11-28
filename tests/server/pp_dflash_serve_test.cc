@@ -1,4 +1,4 @@
-// Spec 19d (`b70-serve --spec dflash --pp 2`) without a device: cli::pp::PipelineEngineAdapterT's DFlash path -
+// (`b70-serve --spec dflash --pp 2`) without a device: cli::pp::PipelineEngineAdapterT's DFlash path -
 // EngineAdapter::step_dflash's logic over runtime::PipelineEngine's host calls - over FakeTapPipe, a device-free
 // engine with PipelineEngine's interface and a tap drafter's contract:
 //
@@ -6,7 +6,7 @@
 //     argmax of a logits row over a word list - a function of the state and the KV;
 //   - the drafter: a ring of `kW` slots, slot p % kW holding position p's projection (a hash of the ids up to p),
 //     filled as PipelineEngine fills its drafter's: a prefill call projects the window of its end, commit(j) the
-//     verify's rows 0..j, reset() zeroes it; the snapshot carries it (spec 19d) and drafter_key() names it;
+//     verify's rows 0..j, reset() zeroes it; the snapshot carries it and drafter_key() names it;
 //     draft_tap(k, T, seed): with a ring that holds the true projections of the window before the anchor, draft
 //     j >= 2 is the true continuation unless mix(ring, pos, j) % 4 == 0, draft 1 always; with a stale ring every
 //     draft misses. The readback carries each row's 16 candidates (the first 16 words, their scores), the walk's
@@ -16,10 +16,10 @@
 //   1. greedy is lossless through the adapter: step_many at K = 7, 3 and AdaptiveK over MtpCost::dflash give the
 //      plain step() ids, with truncate_to inside a burst; speculation happens (fewer iterations than ids);
 //   2. seeded sampling: a sampled K = 7 run twice from fresh adapters is identical, every id a word;
-//   3. spec 7's request path (server::PrefixSession over the adapter): a turn restored from the previous turn's
+//   3. request path (server::PrefixSession over the adapter): a turn restored from the previous turn's
 //      request-end snapshot after a side request drafts exactly as the uninterrupted session (the per-iteration
 //      acceptance equal), its ids the plain run's; the store's root is store_root(kv form, the drafter's key);
-//      PERF-92: the same prompt again after a side request is restored whole (the prompt-end snapshot's head image,
+//      the same prompt again after a side request is restored whole (the prompt-end snapshot's head image,
 //      nothing prefilled) and drafts exactly as its first run;
 //   4. the adapter's refusals: --spec dflash without a drafter, --spec-max past the drafter's block, with lookup.
 #include <algorithm>
@@ -259,7 +259,7 @@ struct FakeTapPipe {
   }
   void read_draft_logits_into(float*, uint32_t) const { CHECK(false); }
 
-  // --- spec 7 (state = the ring; the KV = the ids) -------------------------------------------------------------------
+  // --- (state = the ring; the KV = the ids) -------------------------------------------------------------------
   size_t state_bytes() const { return 8 + (drafter ? kW * 8 : 0); }
   size_t kv_bytes(uint32_t n) const { return size_t(n) * 4; }
   void save_state(void* host) const {
@@ -427,7 +427,7 @@ void test_prefix() {
               got.log.size(), got.log.front().second);
 }
 
-// PERF-92: the same prompt after a side request - restored whole from the prompt-end snapshot (the drafter's ring in
+// the same prompt after a side request - restored whole from the prompt-end snapshot (the drafter's ring in
 // its state, the pending id and the last row in its head image), nothing prefilled: it drafts as its first run did.
 void test_exact_repeat() {
   FakeTapPipe e(1024, true);
@@ -463,7 +463,7 @@ void test_refusals() {
   FakeTapPipe none(64, false), with(64, true);
   expect([&] { Adapter a(none, kV, kV, 7, false, true); }, "not built with a drafter");
   expect([&] { Adapter a(with, kV, kV, 8, false, true); }, "--spec-max 8");
-  expect([&] { Adapter a(with, kV, kV, 7, true, true); }, "pick one proposer");
+  expect([&] { Adapter a(with, kV, kV, 7, true, true); }, "external prompt-lookup drafts");
   CHECK_EQ(refused, 3);
   std::printf("4. refused: no drafter, --spec-max past the block, with lookup OK\n");
 }

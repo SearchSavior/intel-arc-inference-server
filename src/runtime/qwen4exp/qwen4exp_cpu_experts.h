@@ -16,7 +16,7 @@
 #include "loader/qwen4exp_loader.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"   // kVerifyRows
 
-// PERF-124 step 4: Qwen3.8-Flash-Next's host-RAM experts (the tier's pinned mirrors) computed on the CPU instead of read
+// Qwen3.8-Flash-Next's host-RAM experts (the tier's pinned mirrors) computed on the CPU instead of read
 // by the card over PCIe, for the decode step and the verify (M = 1..kVerifyRows rows), one card, `pp` or `tp`.
 //
 // **Under tp** (the model at the tp placement: each card holds its half of every expert, inter 320) each card hands off

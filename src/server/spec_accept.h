@@ -1,5 +1,5 @@
 #pragma once
-// Spec 8 §3.3 step 3 (plan 8c Task 1): the speculative acceptance rule, on the host.
+// the speculative acceptance rule, on the host.
 // Pure functions over logits rows: no device, no Engine, unit-tested by
 // tests/server/spec_accept_test.cc.
 #include <cstdint>
@@ -11,7 +11,7 @@
 
 namespace server {
 
-// The filter the host sampler applies (spec 7 §3.5, plan 7d Task 5), shared by
+// The filter the host sampler applies, shared by
 // `sample()` (src/cli/serve_adapters.h) and the acceptance rule so that p and q
 // are filtered exactly as a plain sampled step filters its row:
 //
@@ -19,7 +19,7 @@ namespace server {
 //   `vocab_used` (k = min(top_k, vocab_used); top_k == 0 means no cap). Ids >=
 //   vocab_used are never candidates -- that is the vocabulary mask.
 // - softmax over exactly those k, at `temperature` (<= 0 treated as 1.0) - of the model's transformed
-//   logits when Sampling::logit_mult / softcap say so (spec 23e: e.g.
+//   logits when Sampling::logit_mult / softcap say so (e.g.
 //   20 tanh(z x 0.196... / 20), fp32, on the k candidates; monotone, so the raw order is kept).
 // - top-p: walk the k in probability order, cut after the first prefix whose
 //   cumulative mass >= top_p; at least one candidate is always kept.
@@ -44,7 +44,7 @@ struct FilteredProbs {
 FilteredProbs filter_probs(const float* logits, uint32_t vocab_used, const Sampling& s,
                            std::span<const uint32_t> tail = {});
 
-// Spec 24e (decision 1): Hugging Face's repetition penalty (logits_process.py, RepetitionPenaltyLogitsProcessor) on the host
+// Hugging Face's repetition penalty (logits_process.py, RepetitionPenaltyLogitsProcessor) on the host
 // logits row, applied BEFORE filter_probs - before temperature, top-k and top-p, HF's order, so the penalty can demote a
 // leader out of the top-k: each listed id's logit l becomes `l < 0 ? l * penalty : l / penalty`. The ids are gathered
 // first and scattered after, as HF does, so an id listed twice is penalised once. Ids at or above `vocab_used` are
@@ -70,7 +70,7 @@ AcceptResult accept_greedy(const uint32_t* verify_argmax, const uint32_t* drafts
 // normalise(max(0, p - q)) (from p if that is all zero, which cannot happen after
 // a rejection but is guarded); all k kept: the bonus from p_k.
 //
-// RNG order (Review Focus 4): one uniform per draft considered, in order, then
+// RNG order: one uniform per draft considered, in order, then
 // exactly one draw for the correction/bonus. Throws std::logic_error when q(d_i)
 // is 0 (d_i was not sampled from q).
 AcceptResult accept_sampled(const float* p_rows /*[k+1][row_stride]*/,
@@ -78,7 +78,7 @@ AcceptResult accept_sampled(const float* p_rows /*[k+1][row_stride]*/,
                             uint32_t k, uint32_t vocab_used, size_t row_stride,
                             const Sampling& s, std::mt19937_64& rng, std::span<const uint32_t> history = {});
 
-// Spec 19e (plan 19e Review Focus 1): lossless sampling when the drafts are DETERMINISTIC
+// lossless sampling when the drafts are DETERMINISTIC
 // (prompt lookup: the proposal is a point mass, q_i = 1 on d_i and 0 elsewhere). The rule
 // above with that q: accept d_i with probability min(1, p(d_i) / 1) = p(d_i) (the filtered,
 // renormalised p, so 0 when the filter dropped d_i); on the first rejection sample from
@@ -99,7 +99,7 @@ AcceptResult accept_point_mass(const float* p_rows /*[k+1][row_stride]*/, const 
 uint32_t sample_draft(const float* q_row, uint32_t vocab_used, const Sampling& s,
                       std::mt19937_64& rng, std::span<const uint32_t> tail = {});
 
-// --- spec 19c: the DFlash drafter's sparse q (spec 19 §2 "The walk", §6 D4) --------------
+// --- the DFlash drafter's sparse q --------------
 //
 // The drafter's walk (df_select.cl) samples draft row j by Gumbel-argmax of scores[j][c] / T over the row's 16
 // candidates, i.e. from q_j = softmax(scores[j] / T) on cand[j] and q_j = 0 on every other id. SparseQ is that row;
@@ -116,7 +116,7 @@ SparseQ dflash_q(const uint32_t* cand, const float* scores, uint32_t n, float te
 // sharpness follows the request's p.
 float dflash_temperature(const Sampling& s);
 
-// Spec 8's lossless rule (accept_sampled) with a sparse q: accept d_i with probability min(1, p(d_i) / q_i(d_i));
+// lossless rule (accept_sampled) with a sparse q: accept d_i with probability min(1, p(d_i) / q_i(d_i));
 // on the first rejection sample from normalise(max(0, p - q_i)) - p's filtered support only (q = 0 off the
 // candidates leaves p there whole), from p itself if that is all zero (p == q on the candidates: a rejection then
 // came from fp rounding); all k kept: the bonus from p_k. The output is distributed as p whatever q was, as long as

@@ -17,7 +17,7 @@
 
 namespace server {
 
-// ---- PrefixSlots: spec 7 per slot ---------------------------------------------------------
+// ---- PrefixSlots: prefix cache per slot ---------------------------------------------------------
 
 PrefixSlots::PrefixSlots(BatchEngineIface& engine, size_t budget_bytes, HostAlloc& alloc)
     : engine_(engine),
@@ -39,7 +39,7 @@ uint32_t PrefixSlots::match(uint32_t slot, const std::vector<uint32_t>& prompt) 
 uint32_t PrefixSlots::begin(uint32_t slot, const std::vector<uint32_t>& prompt) {
   Slot& s = slots_.at(slot);
   const PrefixCache::Plan plan = cache_.plan(prompt, s.resident, s.valid);
-  // Spec 31: an evicted session's entries are held no longer once it comes back (plan() pinned what it restores).
+  // an evicted session's entries are held no longer once it comes back (plan() pinned what it restores).
   for (auto it = held_.begin(); it != held_.end();) {
     const bool back = it->ids.size() <= prompt.size() && std::equal(it->ids.begin(), it->ids.end(), prompt.begin());
     if (!back) {
@@ -55,7 +55,7 @@ uint32_t PrefixSlots::begin(uint32_t slot, const std::vector<uint32_t>& prompt) 
       engine_.reset(slot);
     } else if (plan.kind == PrefixCache::Plan::Restore) {
       engine_.load_state(slot, plan.state, plan.restart);
-      // Spec 31 §9: a whole block another slot's session holds on this card is shared (its page mapped, read-only
+      // a whole block another slot's session holds on this card is shared (its page mapped, read-only
       // until one of them writes there) instead of copied in from host memory. The donor's ids must also agree on the
       // id after the block when the restore goes past it - the MTP head's KV row at the block's last position pairs
       // it with that id.
@@ -88,7 +88,7 @@ uint32_t PrefixSlots::begin(uint32_t slot, const std::vector<uint32_t>& prompt) 
   return plan.restart;
 }
 
-// Spec 31 §9: a slot other than `slot` whose resident session holds prompt[0:upto] (-1: none).
+// a slot other than `slot` whose resident session holds prompt[0:upto] (-1: none).
 int PrefixSlots::donor_of(uint32_t slot, const std::vector<uint32_t>& prompt, uint32_t upto) const {
   for (uint32_t q = 0; q < slots_.size(); ++q) {
     const Slot& k = slots_[q];
@@ -197,28 +197,28 @@ struct Scheduler::Impl {
   std::vector<std::shared_ptr<Job>> slots;
   std::set<uint32_t> eos;
   uint32_t n_slots = 0, max_len = 0;
-  std::vector<uint32_t> slot_len;             // plan 13b: slot_max_len per slot
+  std::vector<uint32_t> slot_len;             // slot_max_len per slot
   bool spec = false;                          // step_spec rounds (a speculative engine or lookup)
-  bool lookup = false;                        // plan 13b: prompt lookup per request
-  bool mtp_lookup = false;                    // open-work 27: lookup inside MTP per request (replica)
-  bool dflash_lookup = false;                 // plan 41f: lookup inside the drafter per request (replica)
+  bool lookup = false;                        // prompt lookup per request
+  bool mtp_lookup = false;                    // lookup inside MTP per request (replica)
+  bool dflash_lookup = false;                 // lookup inside the drafter per request (replica)
   bool inside = false;                        // either: the request's LookupInDFlash proposes beside the engine
-  std::vector<DraftCalib> calib;              // open-work 27 + 13: per card, the head's calibration there
+  std::vector<DraftCalib> calib;              // per card, the head's calibration there
   uint32_t cap = 0;                           // drafts per row at most (spec_k or verify_k)
-  std::vector<std::unique_ptr<PromptLookup>> matchers;            // plan 13b: one per slot
+  std::vector<std::unique_ptr<PromptLookup>> matchers;            // one per slot
   std::vector<std::deque<std::vector<uint32_t>>> history;        // per slot (lookup_history)
-  size_t inflight = 0;                        // plan 13b: chunks prefill_begin'd, not yet joined
+  size_t inflight = 0;                        // chunks prefill_begin'd, not yet joined
   // Replica x slots: overlaps_prefill(), each slot's card (BatchEngineIface::card_of) and the number of cards.
   bool overlap = false;
   std::vector<uint32_t> slot_card;
   uint32_t n_cards = 0;
-  // Spec 31: the slots share a KV page pool (BatchEngineIface::kv_pool_pages); when each slot's last request ended
+  // the slots share a KV page pool (BatchEngineIface::kv_pool_pages); when each slot's last request ended
   // (idle sessions leave the card least recently used first).
   bool pool = false;
-  std::vector<bool> card_pool;   // plan 31 Task 9: per card
+  std::vector<bool> card_pool;   // per card
   std::vector<uint64_t> ended;
   uint64_t ends = 0;
-  // Plan 41f: per-card stepping (BatchEngineIface::steps_per_card) - each card's step in flight: its requests and rows.
+  // per-card stepping (BatchEngineIface::steps_per_card) - each card's step in flight: its requests and rows.
   bool per_card = false;
   struct CardStep {
     bool on = false;
@@ -251,10 +251,10 @@ Scheduler::Scheduler(BatchEngineIface& engine, SchedulerOptions opts, SlotCacheI
   }
   impl_->eos.insert(opts_.eos_ids.begin(), opts_.eos_ids.end());
   impl_->pool = engine_.kv_pool_pages() != 0;
-  for (uint32_t c = 0; impl_->pool && c < impl_->n_cards; ++c)   // plan 31 Task 9: which cards have a pool
+  for (uint32_t c = 0; impl_->pool && c < impl_->n_cards; ++c)   // which cards have a pool
     impl_->card_pool.push_back(engine_.card_pool_pages(c) != 0);
   impl_->ended.assign(impl_->n_slots, 0);
-  if (opts_.lookup) {   // plan 13b: server.cc's refusals for external lookup, per engine
+  if (opts_.lookup) {   // server.cc's refusals for external lookup, per engine
     if (engine_.verify_k() == 0)
       throw std::invalid_argument("external prompt-lookup drafts: this engine cannot verify them");
     if (engine_.spec_k() != 0)
@@ -267,7 +267,7 @@ Scheduler::Scheduler(BatchEngineIface& engine, SchedulerOptions opts, SlotCacheI
     for (uint32_t s = 0; s < impl_->n_slots; ++s) impl_->matchers.push_back(std::make_unique<PromptLookup>());
     impl_->history.resize(impl_->n_slots);
   }
-  if (opts_.mtp_lookup) {   // open-work 27 under replica: server.cc's refusals, per engine
+  if (opts_.mtp_lookup) {   // under replica: server.cc's refusals, per engine
     if (opts_.lookup)
       throw std::invalid_argument("prompt lookup inside MTP and external prompt-lookup drafts are one proposer each");
     if (!engine_.mtp_lookup() || engine_.spec_k() == 0)
@@ -276,7 +276,7 @@ Scheduler::Scheduler(BatchEngineIface& engine, SchedulerOptions opts, SlotCacheI
     for (uint32_t s = 0; s < impl_->n_slots; ++s) impl_->matchers.push_back(std::make_unique<PromptLookup>());
     impl_->history.resize(impl_->n_slots);
   }
-  if (opts_.dflash_lookup_window != 0) {   // plan 41f under replica: lookup inside each card's drafter
+  if (opts_.dflash_lookup_window != 0) {   // under replica: lookup inside each card's drafter
     if (opts_.lookup || opts_.mtp_lookup)
       throw std::invalid_argument("prompt lookup inside the drafter and external prompt-lookup drafts / lookup inside MTP are one each");
     if (engine_.dflash_window() == 0 || engine_.spec_k() == 0)
@@ -309,7 +309,7 @@ std::shared_ptr<Job> Scheduler::submit(SchedRequest r) {
                                 " tokens; max_model_len is " + std::to_string(impl_->max_len));
   }
   auto job = std::make_shared<Job>();
-  // The room to generate is the granted slot's (plan 13b: per-slot lengths); clamped at the grant.
+  // The room to generate is the granted slot's (per-slot lengths); clamped at the grant.
   job->max_tokens = r.max_tokens;
   job->rng.seed(r.sampling.has_seed ? r.sampling.seed : std::random_device{}());
   job->fin.prompt_tokens = static_cast<uint32_t>(r.prompt.size());
@@ -368,13 +368,13 @@ bool Scheduler::card_busy(uint32_t card) const {
   return false;
 }
 
-// Review Focus 5: the free slot the prompt fits whose resident session matches the most of
-// it (affinity: the card that holds the request's prefix); among equal matches (plan 13b) the
+// the free slot the prompt fits whose resident session matches the most of
+// it (affinity: the card that holds the request's prefix); among equal matches the
 // one whose session holds least - a new conversation does not evict a long one from a card
 // while another card holds nothing. Replica x slots: with no match anywhere, the card with the
 // fewest running requests first, then the most free slots (with a pool: free pages), then the
 // least held there - a slot granted this tick has taken no pages yet, so free pages alone would
-// put requests sent together on one card. One slot per card (plan 13b) or one card (13c): every
+// put requests sent together on one card. One slot per card or one card: every
 // card runs the same count, so the rule is the earlier one. A busy card (a chunk running there) is
 // never asked for its pages - the question would wait on its thread behind the chunk, and the tick
 // with it, so requests sent together prefilled one card after the other: a free slot there counts by
@@ -392,7 +392,7 @@ int Scheduler::pick_slot(const Job& job) const {
   for (uint32_t s = 0; s < impl_->n_slots; ++s) {
     if (impl_->slots[s] || impl_->slot_len[s] < need) continue;
     uint32_t m = cache_ ? cache_->match(s, job.req.prompt) : 0;
-    // Spec 31: in a pool only a match that continues the slot's session counts - a shorter one (a shared first id)
+    // in a pool only a match that continues the slot's session counts - a shorter one (a shared first id)
     // would drop that session from the card for nothing, while a slot holding no pages is free.
     if (pooled(s) && m < cache_held(s)) m = 0;
     if (busy[impl_->slot_card[s]]) {
@@ -400,8 +400,8 @@ int Scheduler::pick_slot(const Job& job) const {
       busy_running = std::min(busy_running, running_on[impl_->slot_card[s]]);
       continue;
     }
-    const uint32_t h = pooled(s) ? engine_.pages_held(s) : cache_ ? cache_->held(s) : 0;   // spec 31: pages held
-    // Plan 31 Task 9: with a pool a card's room is its free pages, not its free slots.
+    const uint32_t h = pooled(s) ? engine_.pages_held(s) : cache_ ? cache_->held(s) : 0;   // pages held
+    // with a pool a card's room is its free pages, not its free slots.
     const uint32_t f = pooled(s) ? engine_.card_pages_free(impl_->slot_card[s]) : free_on[impl_->slot_card[s]];
     const uint32_t r = running_on[impl_->slot_card[s]];
     const bool better = best < 0 || m > best_match ||
@@ -433,12 +433,13 @@ void Scheduler::grant(const std::shared_ptr<Job>& job, uint32_t slot) {
   job->max_tokens = std::min(job->max_tokens,
                              impl_->slot_len[slot] - static_cast<uint32_t>(job->req.prompt.size()));
   job->split = job->req.split_last && cache_ != nullptr;
-  // Open-work 27 under replica: a greedy row's MTP iterations by the per-step choice, as server.cc's (plan 31 Task 13:
+  // under replica: a greedy row's MTP iterations by the per-step choice, as server.cc's (
   // with or without lookup inside MTP, as the serial server's).
   if (!impl_->lookup && impl_->spec && opts_.step_k && job->req.sampling.greedy) {
     StepKOptions o;
     o.max_k = std::min(opts_.spec.max_k, impl_->cap);
     o.cost = opts_.spec.cost;
+    o.live = opts_.spec.live;
     job->step_k = std::make_unique<StepK>(o, impl_->calib.at(impl_->slot_card[slot]));
     Job* raw = job.get();
     raw->choose = [raw](uint32_t j, float p) { return raw->step_k->choose(j, p); };
@@ -460,12 +461,12 @@ void Scheduler::grant(const std::shared_ptr<Job>& job, uint32_t slot) {
       return d;
     };
   }
-  if (impl_->inside) {   // open-work 27 / plan 41f: server.cc's next_lookup_inside, on this request's own state
+  if (impl_->inside) {   // server.cc's next_lookup_inside, on this request's own state
     LookupInDFlashOptions o;
     o.window = impl_->dflash_lookup ? opts_.dflash_lookup_window : 0;   // a drafter's window; MTP sees the whole context
     o.max_k = impl_->cap;
-    o.wide_k = impl_->dflash_lookup ? 0 : engine_.lookup_wide_k(slot);   // open-work 28: MTP's wide verify list
-    o.deep_k = impl_->dflash_lookup ? 0 : engine_.lookup_deep_k(slot);   // spec 32: and its 32- and 64-row lists
+    o.wide_k = impl_->dflash_lookup ? 0 : engine_.lookup_wide_k(slot);   // MTP's wide verify list
+    o.deep_k = impl_->dflash_lookup ? 0 : engine_.lookup_deep_k(slot);   // and its 32- and 64-row lists
     job->inside = std::make_unique<LookupInDFlash>(o);
     Job* raw = job.get();
     job->propose = [this, raw](uint32_t pending) {
@@ -474,7 +475,7 @@ void Scheduler::grant(const std::shared_ptr<Job>& job, uint32_t slot) {
       m.append(pending);
       raw->head_indexed = true;
       std::vector<uint32_t> d = raw->inside->propose(m);
-      if (d.size() > raw->lookup_cap) d.resize(raw->lookup_cap);   // spec 32e, the serial loop's cut
+      if (d.size() > raw->lookup_cap) d.resize(raw->lookup_cap);   // the serial loop's cut
       raw->proposed = static_cast<uint32_t>(d.size());
       return d;
     };
@@ -488,10 +489,10 @@ void Scheduler::grant(const std::shared_ptr<Job>& job, uint32_t slot) {
     };
   }
   try {
-    // Review Focus 5: the prefix plan is taken here, at the grant, against what the slot
+    // the prefix plan is taken here, at the grant, against what the slot
     // and the host store hold now - not when the request arrived.
     uint32_t restart = 0;
-    // Spec 31: a slot whose idle session this request does not continue gives that session up as an eviction does,
+    // a slot whose idle session this request does not continue gives that session up as an eviction does,
     // but holds none of its prefix cache entries: this request continues only m of its ids (PrefixSlots::evict).
     if (pooled(slot) && engine_.pages_held(slot) != 0) {
       const uint32_t m = cache_ ? cache_->match(slot, job->req.prompt) : 0;
@@ -499,8 +500,8 @@ void Scheduler::grant(const std::shared_ptr<Job>& job, uint32_t slot) {
     }
     if (cache_) restart = cache_->begin(slot, job->req.prompt);
     else engine_.reset(slot);
-    // Spec 31: the reservation the admission made room for (tick: reserve_upto) - a restore onto shared pages may
-    // need one more, its first write's private copy (§9): idle sessions on the card make it.
+    // the reservation the admission made room for (tick: reserve_upto) - a restore onto shared pages may
+    // need one more, its first write's private copy: idle sessions on the card make it.
     const uint32_t upto = reserve_upto(*job, slot);
     if (pooled(slot) && !engine_.take_pages(slot, upto) &&
         !(make_room(slot, upto, 1) && engine_.take_pages(slot, upto)))
@@ -514,7 +515,7 @@ void Scheduler::grant(const std::shared_ptr<Job>& job, uint32_t slot) {
   }
 }
 
-// Never throws (plan 13b review): a request ends here whatever its callbacks or the cache do.
+// Never throws: a request ends here whatever its callbacks or the cache do.
 void Scheduler::finish(const std::shared_ptr<Job>& job, Finish::Reason reason, std::string error) {
   if (job->finished_) return;
   job->fin.reason = reason;
@@ -542,7 +543,7 @@ void Scheduler::finish(const std::shared_ptr<Job>& job, Finish::Reason reason, s
       if (cache_) cache_->fail(slot);   // the chunk's positions are not in the cache's view of the slot
     }
     if (cache_) {
-      // Review Focus 2: the slot's final state goes to the host store now, before the
+      // the slot's final state goes to the host store now, before the
       // slot can be granted again.
       try {
         if (reason == Finish::Error) cache_->fail(slot);
@@ -649,7 +650,7 @@ void Scheduler::prefill_done(PrefillCall& call, std::exception_ptr error) {
   }
 }
 
-// PERF-91 (server.cc's generate_tail): the prompt's last chunk left the first id pending. It goes through the per-id
+// server.cc's generate_tail: the prompt's last chunk left the first id pending. It goes through the per-id
 // rules - and out through on_token - now, before the first step; that step returns it first and the round consumes it
 // as before (fed, counted), so the engine and the cache get the same calls in the same order. An id that ends the
 // request still waits for that step: the slot holds it, as the serial server's session does.
@@ -671,9 +672,9 @@ void Scheduler::peek_first(const std::shared_ptr<Job>& j) {
   }
 }
 
-// Spec 19d: one speculative iteration over every decoding slot; each row's run goes through the per-id rules in
-// order, and the ids past the one that ends a request are handed back before its request-end snapshot. Plan 13b:
-// with prompt lookup each row carries its request's proposer; a SlotsFailed fails only the rows it names.
+// one speculative iteration over every decoding slot; each row's run goes through the per-id rules in
+// order, and the ids past the one that ends a request are handed back before its request-end snapshot.
+// With prompt lookup each row carries its request's proposer; a SlotsFailed fails only the rows it names.
 // One speculative step's rows: every decoding request whose card `take` accepts (and has no chunk in flight), its K from
 // its own policy, dealt within the card's (or the engine's) row budget.
 void Scheduler::spec_rows(const std::function<bool(uint32_t card)>& take, std::vector<std::shared_ptr<Job>>& jobs,
@@ -686,12 +687,12 @@ void Scheduler::spec_rows(const std::function<bool(uint32_t card)>& take, std::v
     const uint32_t card = impl_->slot_card[static_cast<uint32_t>(j->slot)];
     if (busy[card] || !take(card)) continue;
     jobs.push_back(j);
-    const uint32_t k = j->step_k   ? j->step_k->begin()
+    const uint32_t k = j->step_k   ? j->step_k->begin(engine_.pos(static_cast<uint32_t>(j->slot)))
                        : j->policy ? j->policy->next(engine_.pos(static_cast<uint32_t>(j->slot)))
                                    : std::min(opts_.spec_fixed_k, cap);
     ks.push_back(std::min(k, cap));
   }
-  // Spec 13c: the engine's row budget for this many rows (0: none) - every row keeps its pending id, and the drafts
+  // the engine's row budget for this many rows (0: none) - every row keeps its pending id, and the drafts
   // left are dealt one at a time round the rows, the longest-running request first, each up to its own K (measured,
   // a probe: K 1 each at four requests beats K 3 for the oldest by 15 %,
   // K 2 / 2 / 1 at three beats 3 / 2 / 0 by 15 %).
@@ -711,7 +712,7 @@ void Scheduler::spec_rows(const std::function<bool(uint32_t card)>& take, std::v
         }
     }
   };
-  // Plan 40a Task 5: with the engine's cost table (row_cost) the drafts are dealt by server::deal_by_cost - the count
+  // with the engine's cost table (row_cost) the drafts are dealt by server::deal_by_cost - the count
   // of drafts with the most expected ids per cost of the step, each row up to its own K (a wider list costs more, so
   // four requests at K 7 only where their acceptance pays for the 32 rows); the requests' own acceptance (alpha).
   const auto deal_cost = [&](std::vector<size_t> by_age, uint32_t budget) {
@@ -742,7 +743,7 @@ void Scheduler::spec_rows(const std::function<bool(uint32_t card)>& take, std::v
     for (size_t i = 0; i < all.size(); ++i) all[i] = i;
     if (!deal_cost(all, budget)) deal(all, budget);
   }
-  if (impl_->pool) {   // spec 31: the pages the verify writes - with no page for the drafts, a plain step
+  if (impl_->pool) {   // the pages the verify writes - with no page for the drafts, a plain step
     std::vector<std::shared_ptr<Job>> kept;
     std::vector<uint32_t> kept_k;
     for (size_t i = 0; i < jobs.size(); ++i) {
@@ -769,11 +770,11 @@ void Scheduler::spec_rows(const std::function<bool(uint32_t card)>& take, std::v
       j->head_indexed = false;
       row.propose = &j->propose;
     }
-    if (impl_->mtp_lookup) {   // open-work 27: the iteration is lookup's when the request's policy proposes
+    if (impl_->mtp_lookup) {   // the iteration is lookup's when the request's policy proposes
       row.mtp_lookup = true;
       row.confirm = &j->confirm;
     }
-    row.dflash_lookup = impl_->dflash_lookup;   // plan 41f: the same, inside the card's drafter
+    row.dflash_lookup = impl_->dflash_lookup;   // the same, inside the card's drafter
     if (impl_->inside) row.lookup_cap = &j->lookup_cap;
     j->drafted = row.k;
     row.drafted = &j->drafted;
@@ -802,7 +803,7 @@ void Scheduler::spec_results(const std::vector<std::shared_ptr<Job>>& jobs,
                              " runs for " + std::to_string(rows.size()) + " rows");
     for (size_t i = 0; i < runs.size(); ++i) {
       if (!failed[i].empty()) continue;
-      const bool own = impl_->lookup || jobs[i]->proposed > 0;   // the request's drafts (open-work 27: lookup's)
+      const bool own = impl_->lookup || jobs[i]->proposed > 0;   // the request's drafts (lookup's)
       const uint32_t most = own ? jobs[i]->proposed : rows[i].k;
       if (runs[i].empty() || runs[i].size() > size_t(most) + 1)
         throw std::logic_error("BatchEngineIface::step_spec returned " + std::to_string(runs[i].size()) +
@@ -819,10 +820,10 @@ void Scheduler::spec_results(const std::vector<std::shared_ptr<Job>>& jobs,
       finish(j, Finish::Error, failed[i]);
       continue;
     }
-    try {   // plan 13b review: a throwing callback ends this request only; the next rows still get their ids
+    try {   // a throwing callback ends this request only; the next rows still get their ids
       const std::vector<uint32_t>& run = runs[i];
       const uint32_t kept_drafts = static_cast<uint32_t>(run.size() - 1);
-      // Open-work 27: each proposer learns from its own iterations, as server.cc's next_lookup_inside.
+      // each proposer learns from its own iterations, as server.cc's next_lookup_inside.
       const bool own = impl_->lookup || j->proposed > 0;
       if (impl_->lookup) {
         if (j->policy) j->policy->observe(j->proposed, kept_drafts);   // server.cc's next_lookup
@@ -846,7 +847,7 @@ void Scheduler::spec_results(const std::vector<std::shared_ptr<Job>>& jobs,
           impl_->matchers[slot]->append(id);
         if (cache_) cache_->fed(slot, id);
         ++j->steps;
-        if (j->steps == 1 && j->first) {   // PERF-91: peeked - its rules have run
+        if (j->steps == 1 && j->first) {   // peeked - its rules have run
           if (id != *j->first) throw std::logic_error("BatchEngineIface::pending_id: the first step returned another id");
           if (j->first_ends) {
             ended = true;
@@ -950,14 +951,14 @@ bool Scheduler::spec_cards() {
 }
 
 bool Scheduler::decode_round() {
-  if (impl_->spec) return spec_round();   // spec 19d; plan 13b: prompt lookup
+  if (impl_->spec) return spec_round();   // prompt lookup
   std::vector<std::shared_ptr<Job>> jobs;
   std::vector<BatchEngineIface::Row> rows;
   const std::vector<bool> busy = chunk_on_card();
   for (std::shared_ptr<Job> j : impl_->slots) {   // a copy: grow() may finish the job and empty its slot
     if (!j || j->state != Job::State::Decoding || busy[impl_->slot_card[static_cast<uint32_t>(j->slot)]]) continue;
     const uint32_t slot = static_cast<uint32_t>(j->slot);
-    if (pooled(slot) && !grow(j, engine_.pos(slot) + 1)) continue;   // spec 31: the page the step writes
+    if (pooled(slot) && !grow(j, engine_.pos(slot) + 1)) continue;   // the page the step writes
     jobs.push_back(j);
     rows.push_back({slot, &j->req.sampling, &j->rng});
   }
@@ -967,7 +968,7 @@ bool Scheduler::decode_round() {
   try {
     try {
       ids = engine_.step_batch(rows);
-    } catch (const SlotsFailed& f) {   // plan 13b: the rows it names fail, the others stand
+    } catch (const SlotsFailed& f) {   // the rows it names fail, the others stand
       ids.assign(rows.size(), 0);
       for (size_t i = 0; i < rows.size(); ++i) {
         failed[i] = i < f.errors.size() ? f.errors[i] : std::string(f.what());
@@ -991,10 +992,10 @@ bool Scheduler::decode_round() {
       continue;
     }
     const uint32_t id = ids[i];
-    try {   // plan 13b review: a throwing on_token ends this request only; the next rows still get their ids
+    try {   // a throwing on_token ends this request only; the next rows still get their ids
       if (cache_) cache_->fed(rows[i].slot, id);
       ++j->steps;
-      if (j->steps == 1 && j->first) {   // PERF-91: peeked - its rules have run
+      if (j->steps == 1 && j->first) {   // peeked - its rules have run
         if (id != *j->first) throw std::logic_error("BatchEngineIface::pending_id: the first step returned another id");
         if (j->first_ends) finish(j, *j->first_ends);
         continue;
@@ -1028,14 +1029,14 @@ std::vector<bool> Scheduler::chunk_on_card() const {
   return on;
 }
 
-// Plan 13b: the overlapping engine's prefills. Joins every slot whose chunk is done (its
+// the overlapping engine's prefills. Joins every slot whose chunk is done (its
 // prefill_done: the cache hooks, Decoding when the prompt is in), then starts the next chunk of
 // every prefilling slot with none in flight - all of them in one prefill_begin, so two prompts
 // prefill on their two cards at once. Returns true when it joined or started anything.
 // Replica x slots: at most one chunk in flight per card - the oldest prefilling request's there.
 // Before the step (!after_step) the joins and the cards with no decoding row; after the step the
-// other cards, so a card with rows decoding runs chunk, step, chunk, step (13c's interleave on
-// one card) and its rows sit out only the ticks its chunk runs. One slot per card (plan 13b): a
+// other cards, so a card with rows decoding runs chunk, step, chunk, step (the slots' interleave on
+// one card) and its rows sit out only the ticks its chunk runs. One slot per card: a
 // prefilling card has no decoding row, so everything starts before the step, as before.
 bool Scheduler::overlapped_prefills(bool after_step) {
   bool did = false;
@@ -1064,7 +1065,7 @@ bool Scheduler::overlapped_prefills(bool after_step) {
     if (j->state == Job::State::Decoding) decoding[impl_->slot_card[s]] = true;
   }
   for (uint32_t c = 0; impl_->per_card && c < impl_->n_cards; ++c)
-    if (impl_->steps[c].on) taken[c] = true;   // plan 41f: the card's step runs; its chunk starts once it is joined
+    if (impl_->steps[c].on) taken[c] = true;   // the card's step runs; its chunk starts once it is joined
   std::vector<std::shared_ptr<Job>> oldest(impl_->n_cards);
   for (uint32_t s = 0; s < impl_->n_slots; ++s) {
     const std::shared_ptr<Job>& j = impl_->slots[s];
@@ -1094,14 +1095,14 @@ bool Scheduler::overlapped_prefills(bool after_step) {
   return true;
 }
 
-// Spec 31 §6: what a request reserves at its grant - its prompt, one page of output and a verify's rows - within
+// what a request reserves at its grant - its prompt, one page of output and a verify's rows - within
 // the cap. Never all of max_tokens: agent clients ask for the whole context, and the pool would serve one at a time.
 uint32_t Scheduler::reserve_upto(const Job& job, uint32_t slot) const {
   const uint64_t upto = uint64_t(job.req.prompt.size()) + engine_.block() + impl_->cap + 1;
   return static_cast<uint32_t>(std::min<uint64_t>(upto, impl_->slot_len[slot]));
 }
 
-// Plan 31 Task 9: the slot's card has a KV page pool (one card: the engine has one).
+// the slot's card has a KV page pool (one card: the engine has one).
 bool Scheduler::pooled(uint32_t slot) const { return impl_->pool && impl_->card_pool[impl_->slot_card[slot]]; }
 
 // The positions the slot's resident session holds by the prefix cache's view (0 without a cache).
@@ -1111,7 +1112,7 @@ uint32_t Scheduler::cache_held(uint32_t slot) const { return cache_ ? cache_->he
 int Scheduler::oldest_idle(uint32_t keep) const {
   int best = -1;
   for (uint32_t s = 0; s < impl_->n_slots; ++s) {
-    // Plan 31 Task 9: a pool is a card's - only that card's sessions free its pages.
+    // a pool is a card's - only that card's sessions free its pages.
     if (s == keep || impl_->slots[s] || engine_.pages_held(s) == 0 || impl_->slot_card[s] != impl_->slot_card[keep])
       continue;
     if (best < 0 || impl_->ended[s] < impl_->ended[static_cast<uint32_t>(best)]) best = static_cast<int>(s);
@@ -1158,7 +1159,7 @@ bool Scheduler::make_room(uint32_t slot, uint32_t upto, uint32_t extra) {
 }
 
 // A running request's pages up to `upto` before a step writes there; idle sessions leave the card for it. With none
-// left the request ends with "length" when `end` (spec 31 §7.3) - false either way.
+// left the request ends with "length" when `end` - false either way.
 bool Scheduler::grow(const std::shared_ptr<Job>& job, uint32_t upto, bool end) {
   const uint32_t slot = static_cast<uint32_t>(job->slot);
   upto = std::min(upto, impl_->slot_len[slot]);   // near the cap the engine drafts fewer
@@ -1199,12 +1200,12 @@ bool Scheduler::tick() {
   for (uint32_t s = 0; s < impl_->n_slots; ++s) {
     const std::shared_ptr<Job> j = impl_->slots[s];
     if (!j || !j->cancelled_) continue;
-    if (card_busy(impl_->slot_card[s])) continue;   // plan 13b: its card finishes the chunk first
+    if (card_busy(impl_->slot_card[s])) continue;   // its card finishes the chunk first
     finish(j, Finish::Cancelled);
     did = true;
   }
 
-  // 2. Grants, in arrival order; a request no free slot fits (plan 13b: per-slot lengths)
+  // 2. Grants, in arrival order; a request no free slot fits (per-slot lengths)
   // goes back to the head of the queue.
   std::vector<std::shared_ptr<Job>> granted;
   {
@@ -1223,7 +1224,7 @@ bool Scheduler::tick() {
   std::vector<std::shared_ptr<Job>> back;
   for (const auto& j : granted) {
     const int slot = pick_slot(*j);
-    // Spec 31: the pool must cover the reservation - idle sessions leave the card for it, else the request waits.
+    // the pool must cover the reservation - idle sessions leave the card for it, else the request waits.
     if (slot < 0 ||
         (pooled(uint32_t(slot)) && !make_room(static_cast<uint32_t>(slot), reserve_upto(*j, static_cast<uint32_t>(slot))))) {
       back.push_back(j);
@@ -1237,7 +1238,7 @@ bool Scheduler::tick() {
     for (auto it = back.rbegin(); it != back.rend(); ++it) impl_->waiting.push_front(*it);
   }
 
-  // 3. At most one prefill call; 4. one decode step. Plan 13b: with overlaps_prefill() (one card
+  // 3. At most one prefill call; 4. one decode step. With overlaps_prefill() (one card
   // per slot) every prefilling slot has a chunk in flight on its card while the others step - the
   // step never waits for a prefill. Replica x slots: a card's rows skip the step while its chunk
   // runs, and a card with rows decoding starts its next chunk after the step.
@@ -1287,7 +1288,7 @@ void Scheduler::start() {
       const double hold = hold_remaining();
       std::unique_lock<std::mutex> lock(impl_->mu);
       const auto woken = [&] { return impl_->stopping || impl_->wake != seen; };
-      if (impl_->inflight != 0 || impl_->steps_inflight != 0)   // plan 13b / 41f: a card's chunk or step runs - poll it
+      if (impl_->inflight != 0 || impl_->steps_inflight != 0)   // a card's chunk or step runs - poll it
         impl_->cv.wait_for(lock, std::chrono::microseconds(200), woken);
       else if (hold >= 0) impl_->cv.wait_for(lock, std::chrono::duration<double>(hold), woken);
       else impl_->cv.wait(lock, woken);

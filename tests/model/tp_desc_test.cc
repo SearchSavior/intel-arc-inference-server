@@ -1,6 +1,6 @@
-// Spec 17b (plan 17b's review, Task 1): a tensor-parallel card's descriptor, plan and kernel names - host only.
+// review: a tensor-parallel card's descriptor, plan and kernel names - host only.
 //
-//   desc    model::tp_card_desc(qwen38, crossing) against spec 17 §R2.5's per-card table: heads, widths, every
+//   desc    model::tp_card_desc(qwen38, crossing) against the per-card table: heads, widths, every
 //           linear's K / N / S / layout (the row-parallel S halved under slices, kept under folded), a||b's padding,
 //           the head's 124160 rows, the small blocks' offsets (gdn_step's NEGA_OFF / DTBIAS_OFF in the CMake block),
 //           the suffixes that name the per-card binaries; Ornith refused by name.
@@ -45,7 +45,7 @@ bool throws(const std::function<void()>& f, const char* what) {
 }
 }  // namespace
 
-// Spec 17c: where a TP prefill cuts a prompt (runtime::tp_prefill_chunks) and its prefill plan.
+// where a TP prefill cuts a prompt (runtime::tp_prefill_chunks) and its prefill plan.
 void check_prefill() {
   using C = std::vector<std::array<uint32_t, 2>>;
   CHECK(runtime::tp_prefill_chunks(0, 2048, 2048) == (C{{0, 1024}, {1024, 1024}}));
@@ -56,7 +56,7 @@ void check_prefill() {
   CHECK(runtime::tp_prefill_chunks(0, 6000, 2048) == (C{{0, 2048}, {2048, 2048}, {4096, 960}, {5056, 944}}));
   CHECK(runtime::tp_prefill_chunks(100, 42, 2048) == (C{{100, 42}}));    // one chunk: no pair
   CHECK(runtime::tp_prefill_chunks(7, 100, 2048) == (C{{7, 64}, {71, 36}}));
-  // Open-work 29: with the hook (block 2048) and the tail (6144), pairs end on 4096 multiples before the tail's start
+  // with the hook (block 2048) and the tail (6144), pairs end on 4096 multiples before the tail's start
   // ((end - 6144) rounded down to 2048) and on every 2048 multiple in it - two 1024-row chunks a pair.
   {
     const auto ch = runtime::tp_prefill_chunks(0, 20000, 2048, 2048, 6144);   // the tail from 12288
@@ -154,7 +154,7 @@ int main() {
         CHECK_EQ(mp.kv, pc.kv_k + pc.kv_v);
         CHECK(mp.decode_state > runtime::tp_crossing_bytes(d, c));
       }
-    // Spec 39: a drafter's prefill tap staging on a card is its window's rows (TpPfCard::df_taps), not a chunk's.
+    // a drafter's prefill tap staging on a card is its window's rows (TpPfCard::df_taps), not a chunk's.
     {
       runtime::DrafterPlan dr;
       dr.weights = 1;

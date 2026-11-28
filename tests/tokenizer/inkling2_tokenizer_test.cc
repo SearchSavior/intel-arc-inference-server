@@ -1,4 +1,4 @@
-// Spec 41f Task 1: Inkling 2 Mini's tokenizer and template through the engine's (the Rust `tokenizers` crate behind
+// Inkling 2 Mini's tokenizer and template through the engine's (the Rust `tokenizers` crate behind
 // tok::Tokenizer, minja behind chat::Template) against Hugging Face's, from tools/tokenizer/dump_inkling2.py's facts:
 //   inkling2_tokenizer_test <tests/tokenizer> <template dir> <tokenizer.json> [<A4 set dir>]
 // <template dir> holds the checkpoint's chat_template.jinja and tokenizer_config.json (tests/tokenizer/inkling2,

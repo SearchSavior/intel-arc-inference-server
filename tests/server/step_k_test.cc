@@ -1,4 +1,4 @@
-// Open-work 13: the per-step draft choice (server::StepK, server::DraftCalib), host only - the calibration's prior and
+// the per-step draft choice (server::StepK, server::DraftCalib), host only - the calibration's prior and
 // learning, the choice from given probabilities and costs (draft on, stop, verify fewer than drafted), the K = 0 run
 // and its probe, the call-order checks, and on a synthetic stream whose drafts are accepted with the head's stated
 // probability: more ids per plain-step cost than the per-request policy (server::AdaptiveK) on the same stream.

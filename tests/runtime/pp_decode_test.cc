@@ -1,4 +1,4 @@
-// Spec 16b P1 (plan 16b Review Focus 1-3, 5): decode across two B70s is BITWISE the
+// 5: decode across two B70s is BITWISE the
 // single-card decode on device 0. Every comparison is memcmp - a difference is a bug, not
 // noise: PP changes where layers run, not what they compute (the same kernels in the same
 // order on the same data, plus the hand-off's copies).
@@ -6,7 +6,7 @@
 //   reference  one card (runtime::Engine on device 0): the prose prompt ingested, then 64
 //              greedy ids; its logits row, every layer's GDN state and conv ring
 //              (save_state), every FA layer's KV over [0, pos) (save_kv) and the Control
-//              block. And a spec 7 restore: a 4395-id prefill, the snapshot at 4395, one id
+//              block. And a restore: a 4395-id prefill, the snapshot at 4395, one id
 //              ingested after it, 64 greedy ids - the same five things.
 //   each configuration  --pp 2 at the auto split, and two uneven
 //              cuts (s = 5: one FA layer on device 0; s = 62: one FA layer on device 1):
@@ -87,7 +87,7 @@ Result record(runtime::PipelineEngine& e, std::vector<uint32_t> ids) {
   return r;
 }
 
-// Review Focus 3: the two Control blocks are one at every step boundary.
+// the two Control blocks are one at every step boundary.
 void check_in_step(const runtime::PipelineEngine& e, const char* where) {
   const runtime::Control& a = e.control(0);
   const runtime::Control& b = e.control(1);
@@ -170,7 +170,7 @@ int main(int argc, char** argv) {
     e.ingest(prompt);
     std::vector<uint32_t> ids = e.generate(kGen);
     ref = record(d0, e, std::move(ids));
-    // Spec 7: prefill to 4395, snapshot, one id by decode, 64 ids.
+    // prefill to 4395, snapshot, one id by decode, 64 ids.
     e.reset();
     e.prepare_prefill();
     e.prefill(std::vector<uint32_t>(longp.begin(), longp.begin() + kRestoreAt));
@@ -192,7 +192,7 @@ int main(int argc, char** argv) {
     runtime::PipelineEngine e(d0, d1, runtime::place_stages(d0, d1, std::move(full), split), kMaxLen,
                               {}, kv);
     const std::string what = std::string("--pp 2, split ") + std::to_string(split) + (c.split ? "" : " (auto)");
-    // Review Focus 5: the split is the descriptor's, the launches the single card's.
+    // the split is the descriptor's, the launches the single card's.
     CHECK_EQ(e.split(), split);
     CHECK_EQ(e.stage(0).gdn + e.stage(1).gdn, desc->gdn_layers);
     CHECK_EQ(e.stage(0).fa + e.stage(1).fa, desc->fa_layers);
@@ -211,7 +211,7 @@ int main(int argc, char** argv) {
       check_same(ref, record(e, std::move(ids)), what + (round ? " (replayed after reset)" : ""));
     }
 
-    // Spec 7 under PP: the one-card snapshot, restored into the pipeline.
+    // under PP: the one-card snapshot, restored into the pipeline.
     e.reset();
     e.load_state(snap_state.data(), kRestoreAt);
     e.load_kv(0, kRestoreAt, snap_kv.data());

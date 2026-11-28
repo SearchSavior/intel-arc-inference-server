@@ -49,7 +49,7 @@ Q4PleTable q4_ple_alloc(l0::Context& ctx, const model::Qwen4ExpDesc& d, const Q4
   t.mem_before = q4_mem_available();
   check_q4_ple_host_fit(t.bytes, t.mem_before);
   const uint32_t H = h.heads();
-  // Plain Host, not HostLocked, as the expert mirrors: locking waits for the two-card startup fix (PERF-70).
+  // Plain Host, not HostLocked, as the expert mirrors: locking waits for the two-card startup fix.
   for (uint32_t i = 0; i < H; ++i) {
     t.q.push_back(std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, h.q_bytes(i), kQ4PlePage));
     t.s.push_back(std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, h.s_bytes(i), kQ4PlePage));
@@ -73,7 +73,7 @@ void q4_ple_fill(Q4PleTable& t, const Q4PleHost& h) {
   const uint32_t H = h.heads();
   const auto range = [&](uint32_t r) -> l0::Mem& { return r < H ? *t.q[r] : *t.s[r - H]; };
   // 1. A tag at the start of every 2 MiB page of every range, then every tag read back: an allocation that aliased
-  //    another's pages shows the later range's tag (spec 22 P0.5's check).
+  //    another's pages shows the later range's tag.
   for (uint32_t r = 0; r < 2 * H; ++r) {
     l0::Mem& m = range(r);
     for (uint64_t p = 0; p * kQ4PlePage + 8 <= m.size(); ++p) {

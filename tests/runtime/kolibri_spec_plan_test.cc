@@ -47,7 +47,7 @@ int main() {
     for (uint32_t M = 1; M <= 8; ++M)
       for (uint32_t dev = 0; dev < 2; ++dev)
         CHECK_EQ(rk::verify_device_launches(d, p, dev, M),
-                 rk::device_launches(d, p, dev, rk::KolAttn::Flash) + (M > 4 ? size_t(25) * 2 : 0));
+                 rk::device_launches(d, p, dev) + (M > 4 ? size_t(25) * 2 : 0));
     std::printf("2. verify launches: %zu (M <= 4), %zu (M 5..8) on two cards\n",
                 rk::verify_device_launches(d, p, 0, 4) + rk::verify_device_launches(d, p, 1, 4),
                 rk::verify_device_launches(d, p, 0, 8) + rk::verify_device_launches(d, p, 1, 8));
@@ -78,7 +78,7 @@ int main() {
     CHECK(plain.max_len > 0 && spec.max_len > 0 && spec.max_len <= plain.max_len);
     CHECK(spec.split >= plain.split);
     const std::vector<rk::DevicePlan> pl = rk::plan(d, model::KolPlacement::two(d, spec.split), spec.max_len, true, false,
-                                                    rk::KolAttn::Flash, true, s);
+                                                    true, s);
     CHECK_EQ(pl[0].drafter, size_t(0));
     CHECK_EQ(pl[1].drafter, s.drafter + s.replica);
     std::printf("4. two 32 GiB cards, int8 head, prefill: plain max_len %u split %u; with DSpark max_len %u split %u "

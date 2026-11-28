@@ -11,8 +11,8 @@
 //      token, and Level Zero freezes kernel arguments at append time
 //      (tests/l0/arg_capture_test.cc measures exactly that). A prefill chunk is
 //      not a replayed list and `Control::cur_token[8]` holds eight ids where a
-//      chunk holds up to `PrefillScratch::kC` = 2048 (interfaces.md ruling
-//      A13), so the ids are uploaded as a device buffer and passed as a
+//      chunk holds up to `PrefillScratch::kC` = 2048 (interfaces.md,
+//      the chunk cap), so the ids are uploaded as a device buffer and passed as a
 //      pointer.
 //   2. **The `#if M > 8` guard is deleted** with the `cur_token` limit it
 //      guarded. `m_count` is a runtime argument; the grid's y extent IS M.

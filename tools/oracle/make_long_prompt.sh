@@ -4,15 +4,15 @@
 # three COMMITTED prompts, deterministically, on the Mac. No model, no
 # tokenizer, no container: it is `cat` and `awk`.
 #
-# Spec 2 §6.2 needs one prompt of >= 2048 ids so that a C = 1024 gate crosses a
+# The long-context gate needs one prompt of >= 2048 ids so that a C = 1024 gate crosses a
 # chunk boundary in attention-over-cache AND in the GDN state carry. The three
 # short prompts are 42 / 61 / 38 = 141 ids, so **twenty repetitions of the trio
 # is 2820 ids** -- comfortably over the bar, with the boundary landing inside a
 # repetition rather than on one.
 #
-# **This builds the ID stream, not the text, and that is deliberate.** Plan 6b
-# Task 13 Step 1 wrote this script to concatenate the three TEXTS and then
-# tokenize the result in the reference container. Two reasons it does not:
+# **This builds the ID stream, not the text, and that is deliberate.** The first
+# version of this script concatenated the three TEXTS and then
+# tokenized the result in the reference container. Two reasons it does not:
 #
 #   1. `dump.py --prompt` takes an **ids file**, not text (`dump.py:220`), and
 #      so does `b70-decode --ids`. The text was only ever an intermediate.
@@ -49,6 +49,6 @@ done
 n="$(wc -w < "$ids" | tr -d ' ')"
 printf '%s: %s ids (%d repetitions of prose+code+cjk)\n' "$ids" "$n" "$reps"
 if [ "$n" -lt 2048 ]; then
-  echo "make_long_prompt.sh: $n ids is under spec 2 §6.2's 2048 -- raise REPS" >&2
+  echo "make_long_prompt.sh: $n ids is under the 2048 minimum -- raise REPS" >&2
   exit 1
 fi

@@ -1,4 +1,4 @@
-// Plan 41k Task 2 (host): the DFlash 2 drafter loaded in DSpark's place (loader::Inkling2Checkpoint with its folder).
+// host: the DFlash 2 drafter loaded in DSpark's place (loader::Inkling2Checkpoint with its folder).
 //   inkling2_dflash_loader_test <Inkling snapshot> <DFlash 2 snapshot>
 // The drafter's descriptor replaces DSpark's; its draft arena holds every tensor in its device form, checked bitwise
 // against the checkpoint read here independently: every linear int8 with one fp32 scale a row (quantise_int8_tiled),

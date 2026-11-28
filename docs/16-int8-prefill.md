@@ -75,7 +75,7 @@ is one.
 
 The mixer linears were not always int8. An earlier build of this all-linears form made one row of the 2,820-token
 long gate pick a token the f32 reference puts 7.9 logits below its own top, so for a while the pass ran int8 in the
-MLP only and kept the mixer in bf16, at about two thirds of the speed-up. On today's kernels the all-linears form
+MLP only and kept the mixer in bf16, at about two thirds of the speed-up. On the current kernels the all-linears form
 passes that gate 32 of 32 and the measurements in "Quality" below, so it is the int8 pass again.
 
 Mixture-of-experts models (MoE: each token is routed to a few of many expert MLPs) such as Ornith run no h8

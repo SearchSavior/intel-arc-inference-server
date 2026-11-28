@@ -44,7 +44,7 @@ std::string request_id(bool chat, uint64_t sequence) {
   return std::string(chat ? "chatcmpl-" : "cmpl-") + std::to_string(sequence);
 }
 
-// Plan 13b: the scheduler's queue is full (the serial server's 503).
+// the scheduler's queue is full (the serial server's 503).
 struct Busy : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
@@ -142,19 +142,18 @@ struct Server::Impl {
   std::atomic<uint64_t> next_log{0};
   uint64_t created = unix_time();
   std::unique_ptr<PrefixSession> prefix;
-  // Spec 19e: the request's ids (and, with lookup_history, earlier requests' generated ids).
+  // the request's ids (and, with lookup_history, earlier requests' generated ids).
   PromptLookup lookup;
   std::deque<std::vector<uint32_t>> lookup_history;
-  // Spec 19f: prompt lookup inside DFlash's policy (its state is per request, its counters the server's).
+  // prompt lookup inside DFlash's policy (its state is per request, its counters the server's).
   std::optional<LookupInDFlash> lookup_in_dflash;
-  // Plan 13b: the scheduler path (an engine of more than one slot).
+  // the scheduler path (an engine of more than one slot).
   BatchEngineIface* batch = nullptr;
   std::mutex prompt_mutex;   // render + encode, one request at a time (as the serial server's queue made them)
   std::unique_ptr<PrefixSlots> slot_cache;
   std::unique_ptr<Scheduler> sched;
-  // Open-work 13: `--mtp auto` chooses each iteration's drafts (server::StepK) for greedy requests on an engine that
-  // reports the head's probabilities - one calibration for the server (the head's, not a request's). B70_MTP_STEP_K=0
-  // keeps the per-request K (A/B runs).
+  // `--mtp auto` chooses each iteration's drafts (server::StepK) for greedy requests on an engine that
+  // reports the head's probabilities - one calibration for the server (the head's, not a request's).
   bool step_k = false;
   DraftCalib draft_calib;
 };
@@ -164,13 +163,13 @@ Server::Server(Deps deps, Options opts, BatchEngineIface* batch)
   impl_->eos.insert(opts_.eos_ids.begin(), opts_.eos_ids.end());
   if (batch != nullptr && batch->slots() > 1) {
     impl_->batch = batch;
-    if (opts_.spec_dflash_lookup && batch->dflash_window() == 0)   // plan 41f: replica's one request a card has it
+    if (opts_.spec_dflash_lookup && batch->dflash_window() == 0)   // replica's one request a card has it
       throw std::invalid_argument("prompt lookup inside the drafter needs the drafter on every card's engine");
-    if (opts_.spec_mtp_lookup && !batch->mtp_lookup())   // open-work 27: replica's one request a card has it
+    if (opts_.spec_mtp_lookup && !batch->mtp_lookup())   // replica's one request a card has it
       throw std::invalid_argument("prompt lookup inside MTP needs the MTP head on every card's engine");
   }
   configure_spec();
-  // Plan 13b: under the scheduler the cache is per slot (PrefixSlots) and deps_.engine is never hooked or driven.
+  // under the scheduler the cache is per slot (PrefixSlots) and deps_.engine is never hooked or driven.
   impl_->prefix = std::make_unique<PrefixSession>(deps_.engine, impl_->batch ? 0 : opts_.prefix_cache_bytes,
                                                   opts_.prefix_alloc);
   if (impl_->batch) {
@@ -186,8 +185,8 @@ Server::Server(Deps deps, Options opts, BatchEngineIface* batch)
     so.lookup_min_match = opts_.lookup_min_match;
     so.lookup_history = opts_.lookup_history;
     so.lookup_adaptive = opts_.lookup_adaptive;
-    so.mtp_lookup = opts_.spec_mtp_lookup;   // open-work 27: per request on its card
-    so.dflash_lookup_window = opts_.spec_dflash_lookup ? b.dflash_window() : 0;   // plan 41f: the same in a drafter
+    so.mtp_lookup = opts_.spec_mtp_lookup;   // per request on its card
+    so.dflash_lookup_window = opts_.spec_dflash_lookup ? b.dflash_window() : 0;   // the same in a drafter
     so.step_k = impl_->step_k;
     if (opts_.prefix_cache_bytes != 0) {
       if (opts_.prefix_alloc == nullptr) throw std::invalid_argument("Server: a prefix cache budget needs an allocator");
@@ -234,7 +233,7 @@ void Server::configure_spec() {
         opts_.lookup_min_match > impl_->lookup.options().max_match)
       throw std::invalid_argument("the lookup minimum match must be in [2, 64]");
   }
-  if (opts_.spec_dflash_lookup) {   // spec 19f
+  if (opts_.spec_dflash_lookup) {
     if (opts_.spec_lookup)
       throw std::invalid_argument("prompt lookup inside DFlash and external prompt-lookup drafts are one proposer each; pick one");
     if (deps_.engine.mtp_k() == 0 || deps_.engine.dflash_window() == 0)
@@ -245,7 +244,7 @@ void Server::configure_spec() {
     impl_->lookup_in_dflash.emplace(o);
   }
   if (!opts_.spec_dflash_lookup && !opts_.spec_mtp_lookup) impl_->lookup_in_dflash.reset();
-  if (opts_.spec_mtp_lookup) {   // open-work 27: the same policy, no window
+  if (opts_.spec_mtp_lookup) {   // the same policy, no window
     if (opts_.spec_lookup || opts_.spec_dflash_lookup)
       throw std::invalid_argument("prompt lookup inside MTP and the other prompt-lookup modes are one proposer each");
     if (!deps_.engine.mtp_lookup())
@@ -253,16 +252,15 @@ void Server::configure_spec() {
     LookupInDFlashOptions o;
     o.window = 0;
     o.max_k = deps_.engine.mtp_k();
-    o.wide_k = deps_.engine.lookup_wide_k();   // open-work 28: long runs in the engine's wide verify list
-    o.deep_k = deps_.engine.lookup_deep_k();   // spec 32: and in its 32- and 64-row lists
+    o.wide_k = deps_.engine.lookup_wide_k();   // long runs in the engine's wide verify list
+    o.deep_k = deps_.engine.lookup_deep_k();   // and in its 32- and 64-row lists
     impl_->lookup_in_dflash.emplace(o);
   }
   {
-    // Open-work 27 under replica: the scheduler's greedy rows choose their drafts per step beside lookup inside MTP,
+    // under replica: the scheduler's greedy rows choose their drafts per step beside lookup inside MTP,
     // as the serial server's do.
-    const char* env = std::getenv("B70_MTP_STEP_K");
     const bool chooses = impl_->batch ? impl_->batch->chooses_drafts() : deps_.engine.chooses_drafts();
-    impl_->step_k = opts_.mtp_auto && chooses && !(env != nullptr && std::string(env) == "0");
+    impl_->step_k = opts_.mtp_auto && chooses;
   }
 }
 
@@ -304,7 +302,7 @@ bool Server::listen() {
     if (impl_->batch) {
       for (uint32_t s = 0; s < impl_->batch->slots(); ++s)
         ctx += (s ? " / " : "") + std::to_string(impl_->batch->slot_max_len(s));
-      // One slot per card (plan 13b) names the cards; several slots on a card (13c, replica x slots) per slot.
+      // One slot per card names the cards; several slots on a card (replica x slots) per slot.
       ctx += impl_->batch->overlaps_prefill() && impl_->batch->slots() == 2 ? " ids (card 0 / card 1)" : " ids per slot";
     } else {
       ctx = std::to_string(e.max_len()) + " ids";
@@ -373,12 +371,12 @@ std::string Server::render_prompt(const Request& r) {
   try {
     if (!r.chat) {
       prompt = r.prompt;
-    } else if (opts_.chat_format.template_kwargs()) {   // spec 20e (Kolibri-1)
+    } else if (opts_.chat_format.template_kwargs()) {   // (Kolibri-1)
       // The top-level reasoning_effort becomes a template kwarg where the format reads one.
       const nlohmann::json kwargs =
           request_template_kwargs(opts_.chat_format, r.template_kwargs, r.reasoning_effort, r.enable_thinking);
       check_template_kwargs(opts_.chat_format, kwargs);
-      // Spec 25e: the kwargs after the reasoning_effort mapping may carry the enable_thinking the request did not; the
+      // the kwargs after the reasoning_effort mapping may carry the enable_thinking the request did not; the
       // template variable is that one (otherwise the kwargs' value IS r.enable_thinking).
       const bool thinking = kwargs.is_object() && kwargs.contains("enable_thinking") && kwargs.at("enable_thinking").is_boolean()
                                 ? kwargs.at("enable_thinking").get<bool>()
@@ -413,7 +411,7 @@ Server::Outcome Server::generate(const Request& r,
   outcome.usage.prompt_tokens = static_cast<uint32_t>(outcome.prompt_ids.size());
   if (gone()) throw ClientGone("the client hung up before its request started");
 
-  // Spec 7 §3.3: restart from the resident session or the deepest host snapshot, prefill
+  // restart from the resident session or the deepest host snapshot, prefill
   // the tail (the block hook writes it through); with the cache off, reset() + prefill.
   PrefixSession& session = *impl_->prefix;
   wait_stored();
@@ -444,7 +442,7 @@ Server::Outcome Server::generate(const Request& r,
 }
 
 // One request's text rules, the serial loop's and the scheduler's alike: each id's text through the streamer and the
-// chat format's tool-call parser (spec 7 §3.5), content held back by the longest stop string less one byte, the stop
+// chat format's tool-call parser, content held back by the longest stop string less one byte, the stop
 // strings, and the end-of-text rules. Every delta goes to `emit` in order.
 struct Server::TextRouter {
   Outcome& out;
@@ -534,11 +532,11 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
 
   outcome.finish_reason = "length";
   bool eos_stop = false;
-  std::optional<AdaptiveK> policy;   // --spec mtp (spec 8 §10) or external lookup (spec 19e)
-  // Spec 8: with MTP a step yields a burst of ids; the loop below still sees them one
+  std::optional<AdaptiveK> policy;   // --spec mtp or external lookup
+  // with MTP a step yields a burst of ids; the loop below still sees them one
   // at a time, and ids past a stop are handed back with truncate_to() after it.
   const bool speculative = deps_.engine.mtp_k() > 0;
-  // Spec 19e: with external lookup the burst comes from step_drafts(), its drafts from the
+  // with external lookup the burst comes from step_drafts(), its drafts from the
   // matcher, which holds exactly the prompt and every id consumed so far (the pending id x
   // is indexed when the engine hands it to the proposer: it is consumed next, always).
   const bool lookup = opts_.spec_lookup;
@@ -548,24 +546,25 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
     o.max_k = std::min(o.max_k, deps_.engine.verify_k());
     policy.emplace(o);
   }
-  // Spec 19f: prompt lookup inside DFlash indexes the matcher as external lookup does; the DFlash iterations' K comes from the
+  // prompt lookup inside DFlash indexes the matcher as external lookup does; the DFlash iterations' K comes from the
   // --spec mtp policy below.
   const bool dflash_lookup = opts_.spec_dflash_lookup;
-  // Open-work 27: lookup inside MTP - the same matcher and policy; its MTP iterations keep the per-step choice below.
+  // lookup inside MTP - the same matcher and policy; its MTP iterations keep the per-step choice below.
   const bool mtp_lookup = opts_.spec_mtp_lookup;
   if (dflash_lookup || mtp_lookup) {
     lookup_begin(impl_->lookup, impl_->lookup_history, opts_.lookup_history, outcome.prompt_ids);
     impl_->lookup_in_dflash->reset();
   }
   bool burst_head_indexed = false;   // burst[0] went into the matcher in the proposer
-  // Spec 8 §10: --spec mtp keeps one policy per request, fed only by this request's own
+  // --spec mtp keeps one policy per request, fed only by this request's own
   // acceptance, so the K sequence (and a seeded request's output) is reproducible.
-  // Open-work 13: a greedy request's drafts chosen every iteration (server::StepK) where the engine can.
+  // a greedy request's drafts chosen every iteration (server::StepK) where the engine can.
   std::optional<StepK> step_k;
   if (speculative && opts_.mtp_auto && impl_->step_k && sampling.greedy && !lookup && !dflash_lookup) {
     StepKOptions o;
     o.max_k = std::min(opts_.mtp_adaptive.max_k, deps_.engine.mtp_k());
     o.cost = opts_.mtp_adaptive.cost;
+    o.live = opts_.mtp_adaptive.live;
     step_k.emplace(o, impl_->draft_calib);
   } else if (speculative && opts_.mtp_auto) {
     AdaptiveKOptions o = opts_.mtp_adaptive;
@@ -601,9 +600,9 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
     ++burst_at;
     return id;
   };
-  // Spec 19f: one iteration asks the policy first (the pending id indexed in the proposer, as next_lookup's); lookup
+  // one iteration asks the policy first (the pending id indexed in the proposer, as next_lookup's); lookup
   // drafts feed the policy's STAY / EXIT, a DFlash iteration feeds AdaptiveK - each proposer learns from its own.
-  // Open-work 27: inside MTP the same, through step_drafts_or_chosen - an MTP iteration is the per-step choice (StepK,
+  // inside MTP the same, through step_drafts_or_chosen - an MTP iteration is the per-step choice (StepK,
   // begun before the engine call: begin() only resets the iteration, so a lookup iteration leaves StepK as it was)
   // or AdaptiveK's K.
   const char* const lookup_call =
@@ -611,7 +610,7 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
   const auto next_lookup_inside = [&]() -> uint32_t {
     if (burst_at == burst.size()) {
       LookupInDFlash& lid = *impl_->lookup_in_dflash;
-      const uint32_t k = step_k ? step_k->begin() : policy ? policy->next(deps_.engine.pos()) : deps_.engine.mtp_k();
+      const uint32_t k = step_k ? step_k->begin(deps_.engine.pos()) : policy ? policy->next(deps_.engine.pos()) : deps_.engine.mtp_k();
       uint32_t proposed = 0;
       burst_head_indexed = false;
       const EngineIface::Proposer propose = [&](uint32_t pending) {
@@ -619,14 +618,14 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
         matcher.append(pending);
         burst_head_indexed = true;
         std::vector<uint32_t> d = lid.propose(matcher);
-        if (d.size() > deps_.engine.lookup_cap(sampling)) d.resize(deps_.engine.lookup_cap(sampling));   // spec 32e
+        if (d.size() > deps_.engine.lookup_cap(sampling)) d.resize(deps_.engine.lookup_cap(sampling));
         proposed = static_cast<uint32_t>(d.size());
         return d;
       };
       if (mtp_lookup) {
         EngineIface::DraftChoice choose;
         if (step_k) choose = [&](uint32_t j, float p) { return step_k->choose(j, p); };
-        // Open-work 28: a short match the head confirms enters lookup (LookupInDFlash::candidate / confirmed).
+        // a short match the head confirms enters lookup (LookupInDFlash::candidate / confirmed).
         std::vector<uint32_t> cand;
         EngineIface::LookupConfirm confirm;
         confirm.candidate = [&]() {
@@ -664,7 +663,7 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
     if (dflash_lookup || mtp_lookup) return next_lookup_inside();
     if (!speculative) return deps_.engine.step(sampling);
     if (burst_at == burst.size() && step_k) {
-      burst = deps_.engine.step_chosen(sampling, step_k->begin(),
+      burst = deps_.engine.step_chosen(sampling, step_k->begin(deps_.engine.pos()),
                                        [&](uint32_t j, float p) { return step_k->choose(j, p); });
       burst_at = 0;
       if (burst.empty()) throw std::runtime_error("EngineIface::step_chosen returned no ids");
@@ -696,7 +695,7 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
     outcome.out_ids.push_back(id);
     return text.push_id(id, is_eos);
   };
-  // PERF-91: the prefill left the first id pending. It goes through the text rules - and out to a streaming client -
+  // the prefill left the first id pending. It goes through the text rules - and out to a streaming client -
   // before the first decode step or proposer iteration runs; that call returns it first and the loop consumes it as
   // before, so the engine, the prefix session and the penalty's seen ids get the same calls in the same order. An id
   // that ends the request still runs that one call, as before: the session holds it.
@@ -807,7 +806,7 @@ void Server::log_request(bool chat, const std::string& body, double t_start,
       {"out_ids", outcome.out_ids},
       {"response_text", outcome.raw_text},
   };
-  if (outcome.slot >= 0) record["slot"] = outcome.slot;   // plan 13b: which card (the serial record is unchanged)
+  if (outcome.slot >= 0) record["slot"] = outcome.slot;   // which card (the serial record is unchanged)
   if (outcome.slot >= 0 && impl_->batch != nullptr && impl_->batch->overlaps_prefill())   // replica x slots: the card
     record["card"] = impl_->batch->card_of(static_cast<uint32_t>(outcome.slot));
   std::string name;
@@ -933,7 +932,7 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
   Request parsed;
   try {
     parsed = parse_request(request.body, chat, opts_.sampling_defaults.value_or(Sampling{}));
-    // Spec 23e: generation_config.json's stop_strings beside the request's own stop.
+    // generation_config.json's stop_strings beside the request's own stop.
     for (const std::string& s : opts_.stop_strings)
       if (!s.empty() && std::find(parsed.stop.begin(), parsed.stop.end(), s) == parsed.stop.end()) parsed.stop.push_back(s);
   } catch (const BadRequest& error) {
@@ -941,7 +940,7 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
     response.set_content(error_body(error.what(), "invalid_request_error"), "application/json");
     return;
   }
-  if (impl_->sched) {   // plan 13b: up to slots() requests at once
+  if (impl_->sched) {   // up to slots() requests at once
     handle_batched(request, response, parsed, t_start);
     return;
   }
@@ -1038,13 +1037,13 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
 }
 
 
-// ---- Plan 13b: the scheduler path -------------------------------------------------------------------------------
+// ---- the scheduler path -------------------------------------------------------------------------------
 //
 // One request under server::Scheduler. The scheduler's tick thread runs generate_tail's per-id rules for it in
 // on_token / on_done (the streamer, the stop strings, the tool-call parser, the repetition penalty's seen ids) -
 // the same steps in the same order as the serial loop - and queues the deltas; the request's own HTTP thread waits
 // for them and writes them out. A write that fails (the client is gone) cancels the request: its slot is free at
-// the next tick (Review Focus 6). So does a closed connection seen while it waits (queued, prefilling, or not
+// the next tick. So does a closed connection seen while it waits (queued, prefilling, or not
 // streamed - nothing written to fail).
 struct Server::BatchedRun {
     std::mutex mu;
@@ -1118,7 +1117,7 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
   sr.on_done = [rp, slot_cache](const Finish& fin) {
     Outcome& o = rp->out;
     rp->fin = fin;
-    // Plan 13b review: done is set whatever the text rules below throw - the HTTP thread waits for it.
+    // done is set whatever the text rules below throw - the HTTP thread waits for it.
     try {
       if (slot_cache && fin.slot >= 0) rp->kind = plan_kind_name(slot_cache->last_kind(uint32_t(fin.slot)));
       if (fin.reason == Finish::Stop || fin.reason == Finish::Length) {

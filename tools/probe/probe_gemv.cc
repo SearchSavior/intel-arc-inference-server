@@ -1,15 +1,15 @@
 // probe_gemv: the production GEMV at every production shape, both layouts,
 // S in {1,2,4,8,16}; GB/s of weight bytes (int4 nibbles + f16 scales), and a
 // correctness check against the CPU reference at every configuration.
-// Decision rules (spec 1 §4.2): layout = higher GB/s summed over the five
+// Decision rules: layout = higher GB/s summed over the five
 // int4 shapes; S per shape = smallest S within 3% of that shape's best.
 //
 // The weights are random, not a uniform fill: the B70 compresses device-local
 // memory losslessly, so a repeated word reads back far above the 608 GB/s
 // theoretical peak (doc 01). Model weights are incompressible; so is this.
 //
-// `probe_gemv --loads` runs a SECOND, separate thing in the same binary: spec
-// 1.7 §3's P1 load-path battery (`run_loads` below). With no argument this
+// `probe_gemv --loads` runs a SECOND, separate thing in the same binary: the
+// P1 load-path battery (`run_loads` below). With no argument this
 // program is byte-for-byte the instrument that produced
 // the earlier record and its output format is unchanged, because
 // that output is a committed record and the battery must not perturb it.
@@ -93,7 +93,7 @@ std::string pgl_name(const char* tag, uint32_t K, uint32_t N, uint32_t S, uint32
 }
 
 int run_loads(l0::Context& ctx, l0::Queue& q, l0::Fence& f) {
-  std::puts("# probe_gemv --loads - the P1 load-path battery (spec 1.7 §3)\n");
+  std::puts("# probe_gemv --loads - the P1 load-path battery\n");
   std::puts("Same arithmetic, same bytes, different message counts. `msgs` is the LSC");
   std::puts("messages one subgroup issues per k-group (64 K elements, 544 weight bytes):");
   std::puts("weights + scales + activations. Rows at the PRODUCTION S are held byte-identical");
@@ -208,7 +208,7 @@ int run_loads(l0::Context& ctx, l0::Queue& q, l0::Fence& f) {
               all_ok ? "every row passed" : "**A ROW FAILED - see the WRONG/DIFFER cells above**");
   return all_ok ? 0 : 1;
 }
-// --- PERF-111: k-major tiles ---------------------------------------------------
+// --- k-major tiles ---------------------------------------------------
 // `probe_gemv --tiles`: each layout-1 / head gemv against its GEMV_KMAJOR (and GEMV_AHEAD) builds, A B A B. The
 // control is the production binary over today's [n_tile][k] tiles; each variant reads the same tiles reordered
 // [k][n_tile] (common::tiles_k_major) or, for `_A4`, today's order. Every variant must match the control byte for
@@ -350,7 +350,7 @@ int run_tiles(l0::Context& ctx, l0::Queue& q, l0::Fence& f) {
 // today's n-major order (_NM, the control) and k-major (_KM), both built with the order spelled out
 // (tools/probe/CMakeLists.txt PI8H_CELLS, this table's order). One weight a shape, random int8 and scales, the
 // k-major copy by common::tiles_k_major; M random activation rows. Warm-up, then NM KM NM KM; the KM output must be
-// the NM output byte for byte. The gate (PERF-111): no regression at any M a model's verify binds.
+// the NM output byte for byte. The gate: no regression at any M a model's verify binds.
 struct I8HeadCell {
   const char* model;
   bool gemm;  // gemm_sm_i8w (else gemv_i8w)
@@ -517,7 +517,7 @@ int main(int argc, char** argv) {
     return ok ? 0 : 1;
   }
   // --pair K N S L <control>: the named control binary (gemv's 64 work-items) against the engine's binary of the shape
-  // (kernels::gemv_variant, its work-group: PERF-108's _KS builds), one warm-up pair, then two interleaved pairs. A
+  // (kernels::gemv_variant, its work-group: _KS builds), one warm-up pair, then two interleaved pairs. A
   // reordered sum is held to the double-precision reference (both errors printed), not to bit-identity.
   if (argc == 7 && std::string(argv[1]) == "--pair") {
     const uint32_t K = uint32_t(std::atoi(argv[2])), N = uint32_t(std::atoi(argv[3])), S = uint32_t(std::atoi(argv[4])),

@@ -1,9 +1,9 @@
-// Spec 39 Task 1: runtime/gpu_state.h's rules and walks on a fixture (a fake allocation type, no device), and
+// runtime/gpu_state.h's rules and walks on a fixture (a fake allocation type, no device), and
 // Flash-Next's reflected sums against the hand-written sums they replaced. Host only.
 //
 // The build-failure half is gpu_state_fail.cc (tests/CMakeLists.txt: gpu_state_unannotated_test,
-// gpu_state_unplanned_test): a sizes member without an annotation, and a buffer without a sizes member (PERF-116's
-// idx_q4), must not compile.
+// gpu_state_unplanned_test): a sizes member without an annotation, and a buffer without a sizes member (idx_q4),
+// must not compile.
 #include <cstdint>
 #include <cstdio>
 #include <array>
@@ -158,7 +158,7 @@ int main() {
       CHECK_EQ(gs::bytes(vs), rq::gdn_pend_bytes(d, p, dev) + rq::ple_verify_bytes(d, p, dev));
       CHECK_EQ(gs::bytes(vs, gs::Group::State), gs::bytes(vs));
     }
-  const rq::ScratchSizes ss = rq::scratch_sizes(d, 32768, rq::kDefaultQ4Attn, rq::kVerifyRows);
+  const rq::ScratchSizes ss = rq::scratch_sizes(d, 32768, rq::kVerifyRows);
   CHECK_EQ(ss.total(), ss.H + ss.xn + ss.x + ss.partials + ss.down_f32 + ss.inj + ss.ab + ss.gdn_o + ss.idx_f32 +
                            ss.idx_q + ss.scores + ss.list + ss.diag + ss.attn_q + ss.attn_gate + ss.attn_part +
                            ss.attn_out + ss.logits_r + ss.routes + ss.moe_h + ss.y + ss.ple_e + ss.ple_kv + ss.ple_ids +

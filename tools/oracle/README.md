@@ -6,7 +6,7 @@ checkpoint, dequantised by the same rule the C++ loader is bit-compared against,
 run through the pure-torch gated-delta-rule that ships in
 `transformers/models/qwen3_5/modeling_qwen3_5.py`. It produces, per prompt, one
 safetensors file of layer-by-layer activations, the GDN states after the prompt,
-every logits row, and the greedy continuation. Plan 3's golden test compares the
+every logits row, and the greedy continuation. The golden test compares the
 engine against that file.
 
 The reference image (`vllm-xpu-env-next-p314-t216-vxkp0:latest` since
@@ -22,31 +22,31 @@ The reference image (`vllm-xpu-env-next-p314-t216-vxkp0:latest` since
 | `tokenize.py` | `encode` a prompt file to ids / `decode` ids back. Raw text, no chat template, no special tokens - except `encode --bos` for a tokenizer that prepends its BOS, which checks that BOS is the only token added. |
 | `dump.py` | Builds `Qwen3_5ForCausalLM` from the config, loads a `dequant.py`-produced bf16 state dict `strict=True`, forwards the prompt with hooks, greedy-decodes, writes one safetensors file. |
 | `run_in_container.sh` | Wraps `docker run` for the GPU machine: read-only HF cache at `/hf`, repo at `/ws`, `$SNAP` resolved to the snapshot directory, **`-u $(id -u):$(id -g)`** so outputs are not root-owned, no memory limit. |
-| `golden.sh` | The production run: the three prompts, serially, `--gen 32`. This is the script that made the files plan 3 compares against - committed rather than retyped. `PROMPTS` names which sets to build; `--max-prompt 4096` since spec 2. |
-| `make_long_prompt.sh` | Builds `tests/golden/prompts/long.ids` (2820 ids) and `long.txt` from the three committed prompts, on the Mac, with no model and no tokenizer. Spec 2 §6.2's ≥ 2048-id prompt. |
+| `golden.sh` | The production run: the three prompts, serially, `--gen 32`. This is the script that made the files the golden tests compare against - committed rather than retyped. `PROMPTS` names which sets to build; `--max-prompt 4096` for the long prompt. |
+| `make_long_prompt.sh` | Builds `tests/golden/prompts/long.ids` (2820 ids) and `long.txt` from the three committed prompts, on the Mac, with no model and no tokenizer. The ≥ 2048-id prompt. |
 | `check.sh` | Re-reads the three written files in a separate process and prints the block quoted under "Sanity checks" below. |
-| `stream.py` | Layer-streamed weights for `dump.py --stream` / `mtp_ref.py --dump --stream` (spec 14, the Mac path below): the model on `meta`, embed/norm/lm_head resident, each decoder layer materialised by a forward pre-hook and dropped after its forward; plus a bit-exact C++ `dequant_t`, the single-thread grouped conv1d, and a hold mode (a layer stays materialised until every sequence of a layer-major batch has run it). |
-| `dflash_ref.py` | Spec 19a: the CPU reference of the DFlash / DFlash 2 drafters (config reader, drafter + target embed/head loader incl. the W4A16 drafter, `context_kv`, `draft_block`); `test_dflash_ref.py` checks it on tiny random weights. "The DFlash reference" below. |
-| `dump_taps.py` | Spec 19a Task 2: the Qwen3.8 bf16 target (layer-streamed, as `kv_int8_probe.py run` builds it) over [prompt + recorded greedy continuation]; per source the residual after the drafter's tap layers (5, 19, 33, 47, 61), the greedy next ids and the top-64 logits. `test_dump_taps.py`: Review Focus 1 (tap i = layer i's OUTPUT) on a tiny checkpoint. "The DFlash P0" below. |
-| `dflash_accept.py` | Spec 19a Task 3: teacher-forced acceptance of the DFlash 2 drafter on those dumps, K = 1..7, arms bf16 / int8 RTN / int8 + int8 head / W4A16; batched over anchors. `test_dflash_accept.py`: the batch against `dflash_ref.draft_block`. |
-| `dflash_p0.sh` | The two above on the Mac in a 28 GB container, resumable, refusing to start beside the 12a repeat; `DRY_RUN=1` plans only. |
-| `ornith_ref.py` | Spec 15a: Ornith 1.5 35B-A3B from its **int4** checkpoint - transformers' `Qwen3_5MoeForCausalLM`, layer-streamed, the routed experts dequantised on demand; `run` (golden file + every layer's router / shared-gate logits and routes, and with `--mtp-out` the MoE MTP head's M1 reference), `facts` (the checkpoint facts spec 15 §13 rests on). `test_ornith_ref.py` checks it on tiny random weights; `ornith_golden.sh` is the Mac run. "The Ornith reference" below. |
-| `kolibri_ref.py` | Spec 20a: the Kolibri-1 reference - layer at a time, bf16 or int4 GPTQ by name (sandwich norms, RoPE sliding / NoPE full layers, window 513 incl. the query, fp32 router on logit + expert_bias with sigmoid weights, ungated shared expert, fp32 head); `run`, `ppl`, `hfcheck`, `facts`, layer-major `run_batch` (the quantisation script's coverage and eval). `test_kolibri_ref.py` (KL0, 21 tests): the transformers port == it bitwise. |
-| `qwen4exp_ref.py` | Spec 21-QFN-v1a: the Qwen3.8-Flash-Next (`qwen4_exp`) CPU reference - transformers **5.19.0**'s own `Qwen4ExpForCausalLM` (refused on another version), layer-streamed, the QSA indexer's block keys cached (bitwise transformers' per-query recomputation), the PLE table by mmap (bf16 shards or 21-QFN-v1b's int8 file), routed experts lazy in every form (fused bf16, int4 g128 / g64, per-expert); `run` (golden layout), `ppl`, `hfcheck`, `trace` (spec 22's routing traces), `facts`; `expected_names`, `PleTable`, the restated ops 21-QFN-v1b / 21-QFN-v1c import. `test_qwen4exp_ref.py` (F1, bitwise on the tiny model). "The Qwen3.8-Flash-Next reference" below. |
-| `qwen4exp_mtp.py` | Spec 21-QFN-v1a Task 4: the MTP head from vLLM's semantics on transformers' modules (`MtpHead.step`, `chain`, `accept`, `trace_routes`); `test_qwen4exp_mtp.py` holds it to an independent build. |
+| `stream.py` | Layer-streamed weights for `dump.py --stream` / `mtp_ref.py --dump --stream` (the Mac path below): the model on `meta`, embed/norm/lm_head resident, each decoder layer materialised by a forward pre-hook and dropped after its forward; plus a bit-exact C++ `dequant_t`, the single-thread grouped conv1d, and a hold mode (a layer stays materialised until every sequence of a layer-major batch has run it). |
+| `dflash_ref.py` | The CPU reference of the DFlash / DFlash 2 drafters (config reader, drafter + target embed/head loader incl. the W4A16 drafter, `context_kv`, `draft_block`); `test_dflash_ref.py` checks it on tiny random weights. "The DFlash reference" below. |
+| `dump_taps.py` | The Qwen3.8 bf16 target (layer-streamed, as `kv_int8_probe.py run` builds it) over [prompt + recorded greedy continuation]; per source the residual after the drafter's tap layers (5, 19, 33, 47, 61), the greedy next ids and the top-64 logits. `test_dump_taps.py`: the check that tap i = layer i's OUTPUT, on a tiny checkpoint. "The DFlash P0" below. |
+| `dflash_accept.py` | Teacher-forced acceptance of the DFlash 2 drafter on those dumps, K = 1..7, arms bf16 / int8 RTN / int8 + int8 head / W4A16; batched over anchors. `test_dflash_accept.py`: the batch against `dflash_ref.draft_block`. |
+| `dflash_p0.sh` | The two above on the Mac in a 28 GB container, resumable, refusing to start beside the int8 KV repeat; `DRY_RUN=1` plans only. |
+| `ornith_ref.py` | Ornith 1.5 35B-A3B from its **int4** checkpoint - transformers' `Qwen3_5MoeForCausalLM`, layer-streamed, the routed experts dequantised on demand; `run` (golden file + every layer's router / shared-gate logits and routes, and with `--mtp-out` the MoE MTP head's M1 reference), `facts` (the checkpoint facts the reference rests on). `test_ornith_ref.py` checks it on tiny random weights; `ornith_golden.sh` is the Mac run. "The Ornith reference" below. |
+| `kolibri_ref.py` | The Kolibri-1 reference - layer at a time, bf16 or int4 GPTQ by name (sandwich norms, RoPE sliding / NoPE full layers, window 513 incl. the query, fp32 router on logit + expert_bias with sigmoid weights, ungated shared expert, fp32 head); `run`, `ppl`, `hfcheck`, `facts`, layer-major `run_batch` (the quantisation script's coverage and eval). `test_kolibri_ref.py` (KL0, 21 tests): the transformers port == it bitwise. |
+| `qwen4exp_ref.py` | The Qwen3.8-Flash-Next (`qwen4_exp`) CPU reference - transformers **5.19.0**'s own `Qwen4ExpForCausalLM` (refused on another version), layer-streamed, the QSA indexer's block keys cached (bitwise transformers' per-query recomputation), the PLE table by mmap (bf16 shards or the int8 PLE file), routed experts lazy in every form (fused bf16, int4 g64, per-expert); `run` (golden layout), `ppl`, `hfcheck`, `trace` (the offload routing traces), `facts`; `expected_names`, `PleTable`, the restated ops the engine-side tools import. `test_qwen4exp_ref.py` (F1, bitwise on the tiny model). "The Qwen3.8-Flash-Next reference" below. |
+| `qwen4exp_mtp.py` | The MTP head from vLLM's semantics on transformers' modules (`MtpHead.step`, `chain`, `accept`, `trace_routes`); `test_qwen4exp_mtp.py` holds it to an independent build. |
 | `qwen4exp_env.sh`, `qwen4exp_requirements.txt` | transformers 5.19.0 + tokenizers 0.23.2 `pip --no-deps --target <dir>` beside the oracle image (the image is never changed); `PYTHONPATH=<dir>` first. |
-| `qwen4exp_tiny_check.py` | Spec 21-QFN-v1a Task 1: the tiny model end to end in 5.19.0 (the layer-type remap, the experts implementation, cached vs uncached, the selection past 2051). |
-| `qwen4exp_facts.py` | Spec 21-QFN-v1a Task 2: the checkpoint facts from small files and headers (local or `hf:REPO` by range requests, no torch): config, the PLE head table and I64 constants against the formula, tensor groups, Intel's quantization_config and qzeros, tokenizer / template, derived bytes. |
-| `qwen4exp_make_tiny.py` | Tiny `qwen4_exp` variants for the tests (hidden 128, any layer pattern, the four checkpoint forms, tied router rows, `mtp.*`, a dequantised twin) and 21-QFN-v1b's int8 PLE file writer. |
-| `offload_curve.py` | Spec 22 P0.6 / P0.7 (plan 22a): from 21-QFN-v1a's routing traces - `counts`, `curve` (h(f) for the uniform and per-layer fills, held out by sha256 halves with the A4 scenarios balanced, and in sample), `swap` (spec 22 §4's adaptive swaps simulated), `mtp` (verify unions over K + 1 rows), `prefill` (streamed bytes a chunk), `profile` (the routing profile 22b loads, `spec22-profile-1`); `project` (decode / MTP / prefill t/s from Task 1's budget, probe_offload's `po` lines and the curves; the last line `STOP` or `GO-CANDIDATE`). numpy + safetensors only. `test_offload_curve.py`. |
-| `qwen4exp_prompts.py` | Spec 21-QFN-v1a Task 5: `tests/golden/prompts/q4exp_*.ids` from the original's tokenizer (re-checks Qwen3.8's ids; renders `q4exp_agentic.json` through the checkpoint's template). |
+| `qwen4exp_tiny_check.py` | The tiny model end to end in 5.19.0 (the layer-type remap, the experts implementation, cached vs uncached, the selection past 2051). |
+| `qwen4exp_facts.py` | The checkpoint facts from small files and headers (local or `hf:REPO` by range requests, no torch): config, the PLE head table and I64 constants against the formula, tensor groups, the quantization_config and qzeros, tokenizer / template, derived bytes. |
+| `qwen4exp_make_tiny.py` | Tiny `qwen4_exp` variants for the tests (hidden 128, any layer pattern, the three checkpoint forms, tied router rows, `mtp.*`, a dequantised twin) and the int8 PLE file writer. |
+| `offload_curve.py` | From the Flash-Next reference's routing traces - `counts`, `curve` (h(f) for the uniform and per-layer fills, held out by sha256 halves with the A4 scenarios balanced, and in sample), `swap` (adaptive swaps simulated), `mtp` (verify unions over K + 1 rows), `prefill` (streamed bytes a chunk), `profile` (the routing profile the offload tier loads, `spec22-profile-1`); `project` (decode / MTP / prefill t/s from the byte budget, probe_offload's `po` lines and the curves; the last line `STOP` or `GO-CANDIDATE`). numpy + safetensors only. `test_offload_curve.py`. |
+| `qwen4exp_prompts.py` | `tests/golden/prompts/q4exp_*.ids` from the original's tokenizer (re-checks Qwen3.8's ids; renders `q4exp_agentic.json` through the checkpoint's template). |
 | `third_party/kolibri1/` | Our transformers 5.x port `Kolibri1ForCausalLM` (from Aleph Alpha's vLLM plugin `aleph-alpha-inference` @ `049a6a7b`, Apache-2.0) - what AutoRound loads (`tools/quantize_kolibri1.sh`) - with the checkpoint's `config.json`, `generation_config.json`, `tokenizer_config.json` and the chat template, unmodified. |
-| `kolibri_fixture.py` | Spec 20c Task 1: `kolibri_ref.py`'s own functions (rms_norm, q/k norm + RoPE, route, the combine, eager attention) on hash inputs at the real widths, written as `tests/kernels/kolibri_fixture.h` for `kolibri_ref_test` / `kolibri1_rope_test`; no checkpoint, seconds - the docker line is in its docstring. |
-| `kolibri_chat_ids.py` | Spec 20c Task 1: a chat-formatted golden prompt's ids through the checkpoint's own template (`apply_chat_template(messages, tools, add_generation_prompt, reasoning_effort)`) - `de_chat`'s, for the real checkpoint's golden set. |
-| `../quantize/kolibri/make_synth.py` | Spec 20c Task 1: a synthetic Kolibri-1 checkpoint at the REAL widths, N layers, int4 or bf16 attention, RTN-packed into AutoRound's `auto_round:auto_gptq` export form (accepted by `check.py`) - what KL2 / KL3 run on before 20b's checkpoint exists. The maintainer's validation builds both arms and their golden sets (prose, de_prose) on the CPU, and the real checkpoint's (prose, code, de_prose, de_chat). |
-| `kv_int8_probe.py` | Spec 12a: int8 KV schemes (per token, KIVI, Hadamard-rotated K, and `rotkv`); `run` = one layer-streamed forward whose batch carries the variants through a patched eager attention (per-position logits metrics, q/K/V capture); `replay` = fp64 attention from a capture at real and tiled depths. |
-| `kv_int8_probe.py` | Spec 12a: int8 KV schemes (per token, KIVI, Hadamard-rotated K, and `rotkv`); `run` = one layer-streamed forward whose batch carries the variants through a patched eager attention (per-position logits metrics, q/K/V capture); `replay` = fp64 attention from a capture at real and tiled depths. Takes the bf16 base checkpoint too (no `quantization_config`) and `--cont-ids` (teacher-forced ids from a file). |
-| `kv8_qwen38_repeat.sh` | Spec 12 §8 "Before 12b" on the Mac: the 12a probe on `Qwen/Qwen3.8-27B` (bf16) in a 28 GB container, golden rows, A4, long32k[:4096] + replay, resumable; how to run and what decides the tolerances: plan 12b "Task A". |
+| `kolibri_fixture.py` | `kolibri_ref.py`'s own functions (rms_norm, q/k norm + RoPE, route, the combine, eager attention) on hash inputs at the real widths, written as `tests/kernels/kolibri_fixture.h` for `kolibri_ref_test` / `kolibri1_rope_test`; no checkpoint, seconds - the docker line is in its docstring. |
+| `kolibri_chat_ids.py` | A chat-formatted golden prompt's ids through the checkpoint's own template (`apply_chat_template(messages, tools, add_generation_prompt, reasoning_effort)`) - `de_chat`'s, for the real checkpoint's golden set. |
+| `../quantize/kolibri/make_synth.py` | A synthetic Kolibri-1 checkpoint at the REAL widths, N layers, int4 or bf16 attention, RTN-packed into AutoRound's `auto_round:auto_gptq` export form (accepted by `check.py`) - what KL2 / KL3 run on before the real int4 checkpoint exists. The maintainer's validation builds both arms and their golden sets (prose, de_prose) on the CPU, and the real checkpoint's (prose, code, de_prose, de_chat). |
+| `kv_int8_probe.py` | Int8 KV schemes (per token, KIVI, Hadamard-rotated K, and `rotkv`); `run` = one layer-streamed forward whose batch carries the variants through a patched eager attention (per-position logits metrics, q/K/V capture); `replay` = fp64 attention from a capture at real and tiled depths. |
+| `kv_int8_probe.py` | Int8 KV schemes (per token, KIVI, Hadamard-rotated K, and `rotkv`); `run` = one layer-streamed forward whose batch carries the variants through a patched eager attention (per-position logits metrics, q/K/V capture); `replay` = fp64 attention from a capture at real and tiled depths. Takes the bf16 base checkpoint too (no `quantization_config`) and `--cont-ids` (teacher-forced ids from a file). |
+| `kv8_qwen38_repeat.sh` | On the Mac: the int8-KV probe on `Qwen/Qwen3.8-27B` (bf16) in a 28 GB container, golden rows, A4, long32k[:4096] + replay, resumable; how to run and what decides the tolerances. |
 
 Prompts live in `tests/golden/prompts/`: `prose.txt` (plain English, **42 ids**),
 `code.txt` (a Python function, **61 ids** - 3 under the ceiling, so do not edit
@@ -105,7 +105,7 @@ is never committed.
 
 A golden set is the oracle's answer **for one set of weights**, so it belongs to
 exactly one checkpoint and overwriting one with another's output silently
-changes what the gate means. Since spec 1.6 §5.1 there are two:
+changes what the gate means. There are two:
 
 | directory | checkpoint | `lm_head` |
 |---|---|---|
@@ -182,7 +182,7 @@ per-prompt logs in `oracle-out/{prose,code,cjk}.log`.
 | code  | 61 | 324.9 s | 118.1 s | 19.0 s | 187.7 s | 61.5 GiB | 350.2 MiB (367,258,272 B) | 290 tensors |
 | cjk   | 38 | 316.1 s | 117.7 s | 13.9 s | 184.4 s | 61.4 GiB | 285.3 MiB (299,192,968 B) | 290 tensors |
 
-### The spec 2 §6.2 long prompt (`$B70_DATA/oracle-out/qwen38/golden/long.*`)
+### The long prompt (`$B70_DATA/oracle-out/qwen38/golden/long.*`)
 
 `tools/oracle/make_long_prompt.sh` builds **`tests/golden/prompts/long.ids`,
 2820 ids** (20 repetitions of prose+code+cjk = 20 × 141), committed. It builds
@@ -207,7 +207,7 @@ OUT_DIR=$B70_DATA/oracle-out/qwen38/golden PROMPTS=long tools/oracle/check.sh
 ```
 
 **Pre-registered cost, so the run has something to be scored against**
-(plan 6b Task 13 Step 4; every line labelled):
+(every line labelled):
 
 | term | figure | grade |
 |---|---:|---|
@@ -218,7 +218,7 @@ OUT_DIR=$B70_DATA/oracle-out/qwen38/golden PROMPTS=long tools/oracle/check.sh
 | peak RSS | ~70 GiB of the machine's 121 GB | **estimated** - 61.4 GiB **measured** at 42 ids, plus the 192 hook activations (192 × 2820 × 5120 × 2 B = 5.54 GB, **derived**), `logits` ((2820+32) × 248320 × 4 B = 2.83 GB, **derived**) and the eager attention scores (24 × 2820² × 4 B = 763 MB, **derived**, transient) |
 | output file | ~8.5 GB | **estimated**, the three terms above plus 151 MB of GDN states and 4 MB of conv states |
 
-**Reconciliation with spec §6.2**, which said "hours-class - estimated from the
+**Reconciliation with the original estimate**, which said "hours-class - estimated from the
 18-minute 32-id runs": that estimate scaled the whole 16 m 48 s three-prompt run
 by prompt length; scaling the three terms separately (fixed load, linear
 prefill, 32 decodes) gives the 20-40 min above. Both are estimates and neither
@@ -310,12 +310,12 @@ finite in all three. `dump.py`'s own aborts (strict load, no surviving meta
 tensor, `tokens` length, every GDN layer's state present, `resid.L63` finite)
 also passed inside each run, or nothing would have been written.
 
-### The Mac path: the oracle in a Linux container, layer-streamed (spec 14, 2026-10-04)
+### The Mac path: the oracle in a Linux container, layer-streamed (2026-10-04)
 
 A 27B-class checkpoint dequantised to bf16 is 54-62 GB, and the x86_64 Mac's own Python
 stops at torch 2.2 (no transformers 5). So the oracle runs on the Mac in a plain Linux
 container, with the weights **streamed one decoder layer at a time** (`stream.py`). The
-container was first built for Agnes 3.0 Flash (spec 14, dropped 2026-11-07) - hence its
+container was first built for Agnes 3.0 Flash (dropped 2026-11-07) - hence its
 name; committed as the image `agnes-ref-img`, it is the Mac oracle image every later model's
 tooling uses. The container (kept between sessions; `docker start agnes-ref` after a Docker restart):
 
@@ -368,9 +368,9 @@ What streaming changes, and what it does not:
 Measured on Agnes 3.0 Flash, 2026-10-04 (prose, 42 ids, `--gen 32`): prompt forward 263 s, 32 greedy steps
 2100 s (~66 s each), wall 2379 s; code 3118 s, cjk 1069 s (the Mac's load varies).
 
-### The DFlash reference (spec 19a, 2026-10-05)
+### The DFlash reference (2026-10-05)
 
-`dflash_ref.py` is spec 19 §2 in plain torch: float32 compute, bf16 weights upcast (the drafter's
+`dflash_ref.py` is the drafter's definition in plain torch: float32 compute, bf16 weights upcast (the drafter's
 linears once at load; the target's embedding / `lm_head` and the selector codebooks per use, in row
 chunks), deterministic. Semantics ported from vLLM's Apache-2.0 `qwen3_dflash.py`,
 `qwen3_dflash2.py` and the DFlash / DFlash 2 speculators (file header).
@@ -407,7 +407,7 @@ On the GPU machine: `tools/oracle/run_in_container.sh 'HF_HUB_CACHE=/hf/hub pyth
 (the script points `HF_HOME` at a scratch dir; `HF_HUB_CACHE` sends `find_snapshot` to the
 read-only cache mount). Not yet run there.
 
-### The DFlash P0 (spec 19a Tasks 2-3, 2026-10-06)
+### The DFlash P0 (2026-10-06)
 
 Two scripts and a driver, on the Mac:
 
@@ -417,7 +417,7 @@ DRY_RUN=1 tools/oracle/dflash_p0.sh                       # the plan, ~1 min, 6 
 nohup tools/oracle/dflash_p0.sh > /dev/null 2>&1 &        # the run (28 GB container)
 ```
 
-- **`dump_taps.py`** runs `Qwen/Qwen3.8-27B` (bf16, layer-streamed, fp32 matmuls as the 12a
+- **`dump_taps.py`** runs `Qwen/Qwen3.8-27B` (bf16, layer-streamed, fp32 matmuls as the int8 KV
   repeat) over each source's [prompt + recorded continuation] and writes
   `$B70_DATA/oracle-out/qwen38/dflash-p0/dumps/<corpus>__<label>.taps.safetensors`: the residual after layers 5, 19,
   33, 47, 61 (`resid.L{i}`, the drafter's `taps[i]`) from `n_prompt - 2048` on (the drafter's
@@ -448,7 +448,7 @@ docker run --rm --memory 6g -v "$PWD":/ws -w /ws agnes-ref-img:latest python3 to
 docker run --rm --memory 6g -v "$PWD":/ws -w /ws agnes-ref-img:latest python3 tools/oracle/test_dflash_accept.py
 ```
 
-### The Ornith reference (spec 15a, from the int4 checkpoint, 2026-10-06)
+### The Ornith reference (from the int4 checkpoint, 2026-10-06)
 
 `ornith_ref.py` runs transformers 5.15's own `Qwen3_5MoeForCausalLM` (eager attention, the
 `grouped_mm` experts implementation unless `--experts eager`, bf16 - the checkpoint's top-level
@@ -468,7 +468,7 @@ distribution for R2's tolerance) - and `$B70_DATA/oracle-out/ornith/mtp-head/m1/
 `<p>.cont256.ids` (mtp_head_ornith_test's M1: the head on this run's post-norm hidden, its 257
 experts RTN-quantised exactly as loader/rtn.h does at load; `--mtp-experts bf16` for the shipped
 weights). The committed `tests/golden/prompts/{prose,code,cjk}.ids` are this checkpoint's
-tokenisation too (checked, spec 15 §13).
+tokenisation too (checked).
 
 Tests (tiny random weights, ~1 min; run 2026-10-06, all pass):
 
@@ -478,22 +478,22 @@ docker run --rm --cpus 2 --memory 6g -v "$PWD":/ws -w /ws -e HF_HOME=/tmp/hf \
   -e TORCH_EXTENSIONS_DIR=/tmp/torch_ext agnes-ref-img:latest python3 tools/oracle/test_ornith_ref.py
 ```
 
-The real run - download first (plan 15a has the disk / RAM / time figures), then
+The real run - download first (it needs the disk, RAM and time of a full int4 checkpoint), then
 `tools/oracle/ornith_golden.sh` (detached, resumable, 28 GB cap, `facts` first) and
 `tools/oracle/ornith_golden.sh --status`.
 
-### The Qwen3.8-Flash-Next reference (spec 21-QFN-v1a, 2026-10-09)
+### The Qwen3.8-Flash-Next reference (2026-10-09)
 
-`qwen4exp_ref.py` runs **transformers 5.19.0**'s own `Qwen4ExpForCausalLM` (decision 1; it refuses any
+`qwen4exp_ref.py` runs **transformers 5.19.0**'s own `Qwen4ExpForCausalLM` (it refuses any
 other version) - eager attention, the `grouped_mm` experts implementation (5.19.0's default), bf16 -
 layer-streamed (`stream.attach`) on any of the forms: the original's fused bf16 experts (sliced per
-expert), Intel's per-expert int4 g128 / our g64 (`stream.dequant_t`: `bf16(float(q - 8) x float(scale))`,
+expert), our per-expert int4 g64 (`stream.dequant_t`: `bf16(float(q - 8) x float(scale))`,
 qzeros checked to be 0x77777777), the tiny model's per-expert fp32. Both name forms are read
 (`model.language_model.*` and the tiny's `model.layers.*`); `mtp.*` and `model.visual.*` are not part of it.
 Three pieces Ornith did not need:
 
 - **the PLE table is never materialised** (102.4 GB): `ngram_embedding` is replaced by `PleLookup`, 16 rows
-  a token by numpy memmap from the shards, or from 21-QFN-v1b's int8 file (`--ple int8:<dir>`: per head
+  a token by numpy memmap from the shards, or from the int8 PLE file (`--ple int8:<dir>`: per head
   `ple.h<h>.q` I8 / `ple.h<h>.s`, a row is `bf16(float(q) x float(s))` - the engine-format reference).
   transformers' own hash makes the ids from the checkpoint's I64 buffers; a gather has no rounding.
 - **the QSA indexer caches each complete block's key** (fp32 mean of 4 raw keys -> bf16 -> `k_layernorm`
@@ -503,9 +503,9 @@ Three pieces Ornith did not need:
 - **the MTP head** (`qwen4exp_mtp.py`), which transformers drops: vLLM's wiring on transformers' own
   `Qwen4ExpTextDecoderLayer` - `fc_embedding(norm(embed))` added at unit weight to every stream of
   `fc_hidden` applied per stream to the ONE-RMS-over-10240 normed main pre-mixer hidden
-  (`MtpHead(norm="per_stream")`: decision 4's alternative), the head's own QSA layer and 512 experts, its own final mixer ->
+  (`MtpHead(norm="per_stream")`: the alternative norm), the head's own QSA layer and 512 experts, its own final mixer ->
   the shared `lm_head`; it returns the logits and its pre-mixer hidden (the next draft step's R). Steps
-  >= 2 reuse step 1's token list when `share_sel` (decision 5, ruled) - **vLLM's default is a fresh
+  >= 2 reuse step 1's token list when `share_sel` (decided) - **vLLM's default is a fresh
   selection per step** (its reuse is the opt-in `index_share_for_mtp_iteration`, absent from the
   checkpoint's config): see the facts sheet. `chain` drafts k steps from every row; `accept` is
   mtp_accept.py's teacher-forced acceptance; `trace_routes` the head's step-1 routes.
@@ -523,7 +523,7 @@ module docstring: `H.L*` / `mixer.L*` / `moe.L*` for the last A prompt rows and 
 combine's slot order -, `qsa.sel.L*` for rows >= 2051 and `qsa.gap.L*` for every row, `ple.ids`, the
 last L rows' logits, `tokens`, `nll`; long prompts are prefilled in chunks of 2048 through the cache,
 which is transformers' own chunked forward - `test_chunked_prefill_equals_hf`); `ppl`; `hfcheck <snapshot>
---layers N` (transformers' own per-query indexer against the cache, bitwise or exit 1); `trace` (Task 7,
+--layers N` (transformers' own per-query indexer against the cache, bitwise or exit 1); `trace` (
 below); `facts`. `--layers N` truncates the reference identically to the engine's development mode; a
 cached run needs N >= 4 (transformers' `DynamicCache` takes the length from an attention layer) and N >= 2
 for the PLE layer.
@@ -549,26 +549,26 @@ chunks of 512, at rows 2047..2060 of the indexer (prefill and decode); one test 
 chain (restated ops = the module, a whole GDN layer recomposed), PLE ids (EOS at 0 / 1 / 5 / twice, left
 padding, a decode boundary, the I64 constants = the formula), the sigmoid gate, the v-head map `h // 3`,
 router ties (16 experts top-4 with two identical router rows: `route.gap == 0` exactly where the pair
-straddles the cut - and torch did NOT always pick the lower id), `--layers N`, int4 g128 / g64 (the
+straddles the cut - and torch did NOT always pick the lower id), `--layers N`, int4 g64 (the
 dequant rule; the forward = transformers on the dequantised twin), the original's fused experts, the int8
-PLE file, the real checkpoints' names = `expected_names` (from `$B70_DATA/oracle-out/flash-next/meta/{orig,intel}` - their
+PLE file, the original's names = `expected_names` (from `$B70_DATA/oracle-out/flash-next/meta/orig` - its
 config + index - when present), the trace = the run's routes, the CLI (`run`'s layout, `hfcheck`, `facts`).
 `test_qwen4exp_mtp.py`: the head = an independent build from transformers' modules (with transformers' own
 per-query indexer) wired as `V/nvidia/mtp.py` reads, bitwise for step 1 over every row and step 2 from three
 rows, both norm forms; unit injection, fc_hidden per stream, skip_topk, the pre-mixer hand-off, the norm
 forms differ, acceptance and the head's trace routes. `qwen4exp_make_tiny.py` writes the variants (hidden
-128, any layer pattern, experts / top-k, forms tiny / bf16 / intel / ours, tied router rows, `mtp.*`, a
-smaller indexer budget, a dequantised twin, 21-QFN-v1b's int8 PLE file).
+128, any layer pattern, experts / top-k, forms tiny / bf16 / ours, tied router rows, `mtp.*`, a
+smaller indexer budget, a dequantised twin, the int8 PLE file).
 
 **The real runs (CPU, queue row 30)**: the maintainer's validation runs them in the stages `tests | tiny |
-intel | intel-layers N | ours | ppl | hfcheck | trace` (per prompt resumable,
+ours | layers N | ppl | hfcheck | trace` (per prompt resumable,
 `MemAvailable` floor 64 GB for real weights, exit 77 without the snapshot; `DRY_RUN=1` prints every command
 and the ESTIMATED times). Golden prompts: `tests/golden/prompts/q4exp_{short,4k,8k,32k,agentic}.ids`
 (`qwen4exp_prompts.py`, from the original's tokenizer; `q4exp_agentic.json` is an original coding session on
 this repo through the checkpoint's template). RAM / time per prompt are ESTIMATED until row 30 measures them
 (the table is in the script's DRY_RUN output: ~10 min for `q4exp_short` to ~1.5-2 h for `q4exp_32k`).
 
-#### The routing traces (spec 22 P0.6 / P0.8's input)
+#### The routing traces (the input of the offload curves)
 
 `qwen4exp_ref.py trace <snapshot> --source NAME:IDS ... [--opencode DIR] --out <dir> [--batch 8] [--chunk
 2048]`: one teacher-forced forward per source (no generation), layer-major across the batch (one pass reads
@@ -584,10 +584,10 @@ each layer's weights once for all sources; chunks through each source's own cach
 
 Metadata: model, checkpoint path and revision, transformers, source, T, layers, top-k, experts, chunk, and
 the format line. REAP's score for (layer, expert) is the mean over the rows that route to it of `p x onorm`
-(spec 22 P0.8); the hit-rate curves (P0.6) need only `ids`. `test_trace_equals_run`: the trace's routes are
+(the swap simulation); the hit-rate curves need only `ids`. `test_trace_equals_run`: the trace's routes are
 the sequential run's, and three sources batched equal each alone.
 
-#### The PLE hash fixture (spec 21-QFN-v1b)
+#### The PLE hash fixture
 
 `qwen4exp_ple_fixture.py <the original's config.json> tests/loader/qwen4exp_ple_fixture.h` writes the C++
 fixture `qwen4exp_ple_test` holds `loader/qwen4exp_ple_hash.h` to: for bases 20,000,000 and 1000,
@@ -780,7 +780,7 @@ one, and it is worth being explicit about where the chain currently ends.
    costs ~2⁻⁹ relative). Read a disagreement of that order as this, not as a
    bug; the golden test's gate is token equality for exactly this reason.
 
-   The controller ruling of **2026-08-25** removed one member of this family
+   The decision of **2026-08-25** removed one member of this family
    deliberately: RMSNorm weights are now stored fp32 `1 + w`, so the norm
    multiplier no longer carries a bf16 rounding the reference never had (docs
    13, "What the loader bakes in"). What is left is the GEMV accumulation
@@ -789,9 +789,9 @@ one, and it is worth being explicit about where the chain currently ends.
    pure-torch `modeling_qwen3_5.py` on CPU, `attn_implementation="eager"` (fp32
    softmax), deliberately without `fla`. That reference implementation - not
    our kernels - decides what the correct activations are.
-3. **The engine.** **Plan 3's golden test compares the engine against THESE
+3. **The engine.** **The golden test compares the engine against THESE
    files** - and as of **2026-08-25 it passes, 96/96 token ids exact** (re-read
-   under the 2026-08-26 ruling as 94 determined-exact + 2 tie-agreements)
+   under the 2026-08-26 decision as 94 determined-exact + 2 tie-agreements)
    (`docs/14-golden-gate.md`): `oracle-out/{prose,code,cjk}.golden.safetensors`
    the ones produced by the run recorded above. Per-layer `resid`/`mixer`/`mlp`,
    the GDN and conv states after the prompt, the logits rows and the 32 greedy
@@ -830,12 +830,12 @@ moves the engine and the oracle **together** and the golden test still passes.
 > reads 79/96. This is the point where "the engine is the more accurate of the
 > two" stops being a footnote and starts deciding a token.
 >
-> **Resolved by ruling, 2026-08-26**: such a row is UNDETERMINED, and the gate
+> **Resolved 2026-08-26**: such a row is UNDETERMINED, and the gate
 > asserts membership of the golden argmax set there instead of torch's
 > lowest-index tie-break, at unchanged strictness everywhere else. Both gates
 > are green under it - 187 of 187 determined rows element-exact across the two
 > checkpoints. The reference's resolution limit is now a property the gate
-> *knows about* rather than one it trips over. docs/14 has the ruling.
+> *knows about* rather than one it trips over. docs/14 has the decision.
 
 Read a future three-way disagreement like this:
 

@@ -1,6 +1,6 @@
 // P-C: oneDNN's `bf16_int4` W4A16 matmul -- the exact primitive vLLM's own
-// prefill GEMM path uses (`int4_gemm_w4a16 -> dnnl matmul -> gemmstone`,
-// Phase 1 §1.1). REFERENCE TARGET, not a candidate for adoption (addendum A0):
+// prefill GEMM path uses (`int4_gemm_w4a16 -> dnnl matmul -> gemmstone`).
+// REFERENCE TARGET, not a candidate for adoption:
 // its purpose is to set the rate an own in-kernel int4 GEMM would need to beat
 // the two-pass dequant+bf16-GEMM path.
 //
@@ -10,9 +10,9 @@
 // This probe calls oneDNN's plain C++ primitive API directly (no vllm-xpu-
 // kernels machinery: no GpuEngineManager/primitive cache, no torch) --
 // `dnnl::sycl_interop::make_engine/make_stream` over the probe's own in-order
-// sycl queue, the integration pattern Phase 1 §1.4 read out of vllm-xpu-kernels'
+// sycl queue, the integration pattern read out of vllm-xpu-kernels'
 // `onednn_runtime.h`. Built stand-alone by icpx (tools/probe/onednn/CMakeLists.txt). The
-// weight layout is the K-contiguous-per-N repack Phase 1 §1.3 / A23 already
+// weight layout is the K-contiguous-per-N repack already
 // priced (`out[n·K/8+r] = qweight[r·N+n]`, no XOR: oneDNN carries GPTQ v1's
 // zero=8 as a scalar zero-point ATTRIBUTE, not a bit-flip on the weight).
 #include <algorithm>
@@ -73,8 +73,8 @@ constexpr uint32_t kMs[] = {1024, 2048, 4096};
 
 // ---------------------------------------------------------------------------
 // Weight layout, host side. Layout 0 (our loader's native format, and the
-// starting shape both sycl-tla's mixed mainloop and oneDNN's W4A16 path share,
-// Phase 1 §1.3): `qweight [K/8][N]` u32, N-contiguous, unsigned nibbles.
+// starting shape both sycl-tla's mixed mainloop and oneDNN's W4A16 path share):
+// `qweight [K/8][N]` u32, N-contiguous, unsigned nibbles.
 // oneDNN's `int4_gemm_w4a16.h` wants K-contiguous PER N -- `ldb =
 // mat2.strides()[dim-1]*8` only produces `ldb == K` if the physical byte order
 // is already K-contiguous. That repack is EXACTLY A23's u32 transpose, minus
@@ -236,7 +236,7 @@ void* usm_upload(sycl::queue& q, const void* host, size_t bytes) {
 }
 
 // ---------------------------------------------------------------------------
-// Spec 32e (plan 32e Task 1, review finding 2): `--verify-rows` - the token's int4 linears through oneDNN at a
+// review finding 2: `--verify-rows` - the token's int4 linears through oneDNN at a
 // verify's 16 / 32 / 64 rows in the configuration timed on 2026-11-15 (29.12 / 35.02 / 42.51 ms a token): bf16
 // rows, u4 weights K-contiguous per column (tag ba, element k of column n in byte n K/2 + k/2, even k in the low
 // nibble), bf16 g64 scales and u8 g64 zero points of 8, f32 out, fpmath bf16. Three checks:
@@ -417,7 +417,7 @@ int run_verify_rows(sycl::queue& q, engine& eng, stream& strm) {
   return all_ok ? 0 : 1;
 }
 
-// Item 41: `--time-rows` - the same primitives as --verify-rows timed per shape at 16 / 32 / 64 rows the way
+// `--time-rows` - the same primitives as --verify-rows timed per shape at 16 / 32 / 64 rows the way
 // probe_small_m prod times ours: NB weight copies so one cycle passes 72 MB (3x L2), a list of 40 executions cycling
 // them, us an execution by wall clock, 3 warm-up lists, the median of `rounds` lists; then a token's int4 linears
 // (layers x us; qkv||z 48, out_proj + o_proj 64, q||k||v 16, gate||up 64, down 64).
@@ -522,7 +522,7 @@ int main(int argc, char** argv) {
       return run_time_rows(q, teng, tstrm, time_rounds);
     }
     if (verify_rows) {
-      std::printf("# spec 32e: oneDNN int4 matmul at a verify's 16 / 32 / 64 rows - fp64, row independence, kernels\n");
+      std::printf("# oneDNN int4 matmul at a verify's 16 / 32 / 64 rows - fp64, row independence, kernels\n");
       std::printf("# device: %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
       engine veng = sycl_interop::make_engine(q.get_device(), q.get_context());
       stream vstrm = sycl_interop::make_stream(veng, q);
@@ -591,7 +591,7 @@ int main(int argc, char** argv) {
           max_bf16_ulp = std::max(max_bf16_ulp, uint32_t(std::abs(ordered(have) - ordered(want))));
           ++compared;
           if (want != have) {
-            // A23's D2 class: both zero, sign bit differs (q=8, negative scale).
+            // the signed-zero class: both zero, sign bit differs (q=8, negative scale).
             if ((want & 0x7fffu) == 0 && (have & 0x7fffu) == 0) {
               ++signed_zero;
             } else {
@@ -606,7 +606,7 @@ int main(int argc, char** argv) {
           }
         }
       }
-      std::printf("compared %zu weights: %zu mismatched, %zu signed-zero (A23's D2 class, "
+      std::printf("compared %zu weights: %zu mismatched, %zu signed-zero (the signed-zero class, "
                   "%.3f%%)%s\n",
                   compared, mismatched, signed_zero, 100.0 * double(signed_zero) / double(compared),
                   mismatched ? (" first: " + first_mismatch).c_str() : "");

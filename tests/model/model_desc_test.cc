@@ -1,4 +1,4 @@
-// Spec 14 §3.1 / spec 15b: the model descriptor. Host-only (no device, no checkpoint).
+// the model descriptor. Host-only (no device, no checkpoint).
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -34,7 +34,7 @@ void check_layers(const ModelDesc& d) {
   // The MLP rows follow the intermediate size: gate||up is 2 x I wide, down reads I.
   CHECK_EQ(d.shape(LinearId::GateUp).N, 2 * d.intermediate);
   CHECK_EQ(d.shape(LinearId::Down).K, d.intermediate);
-  // Spec 15b: every other row follows the descriptor's shapes (Review Focus 2).
+  // every other row follows the descriptor's shapes.
   CHECK_EQ(d.gdn_conv_dim(), (2 * d.gdn_k_heads + d.gdn_v_heads) * 128u);
   CHECK_EQ(d.gdn_value_dim(), d.gdn_v_heads * 128u);
   CHECK_EQ(d.gdn_qkvz_n(), d.gdn_conv_dim() + d.gdn_value_dim());
@@ -49,7 +49,7 @@ void check_layers(const ModelDesc& d) {
   CHECK_EQ(d.shape(LinearId::AB).K, d.hidden);
   CHECK_EQ(d.linear(LinearId::AB).pad_n, d.gdn_ab_n());
   CHECK(d.shape(LinearId::AB).N >= d.gdn_ab_n());
-  // Spec 15 §13: a||b in the checkpoint's form. Bf16 is the table row itself (nothing about
+  // a||b in the checkpoint's form. Bf16 is the table row itself (nothing about
   // a bf16 a||b moved); the int4 row keeps its contract - K hidden, the same two parts, the
   // same padded N (ab_out / AB_STRIDE) - as an S 1 GEMV writing ab_out directly.
   CHECK(&d.ab(model::WeightKind::Bf16) == &d.linear(LinearId::AB));
@@ -105,8 +105,8 @@ void check_layers(const ModelDesc& d) {
   CHECK_EQ(layers[0].small_tensors[4].offset, uint32_t(sl.gdn_off_dtbias));
   CHECK_EQ(layers[0].small_tensors[5].offset, uint32_t(sl.gdn_off_gated_norm));
   CHECK_EQ(layers[3].small_tensors[0].elems, d.hidden);
-  // Every shape is kernel-legal: N%64, K%64, S | K/64; and the spec 5
-  // 1024-column slab / 1024-blocked Hadamard alignment holds (spec 14 §2).
+  // Every shape is kernel-legal: N%64, K%64, S | K/64; and the
+  // 1024-column slab / 1024-blocked Hadamard alignment holds.
   for (size_t i = 0; i < model::kLinearCount; ++i) {
     const auto& s = d.shape(static_cast<LinearId>(i));
     CHECK_EQ(s.N % 64, uint32_t(0));
@@ -117,7 +117,7 @@ void check_layers(const ModelDesc& d) {
   if (d.ffn == model::FfnKind::Dense) CHECK_EQ(d.intermediate % 1024, uint32_t(0));
 }
 
-// Qwen3.8's shapes (spec 15b R0: unchanged).
+// Qwen3.8's shapes (unchanged).
 void check_qwen38_shapes(const ModelDesc& d) {
   CHECK_EQ(d.hidden, uint32_t(5120));
   CHECK_EQ(d.fa_q_heads, uint32_t(24));
@@ -137,7 +137,7 @@ void check_qwen38_shapes(const ModelDesc& d) {
   CHECK(!d.tied_embeddings);
   CHECK_EQ(d.mtp_intermediate, uint32_t(17408));
   CHECK_EQ(d.mtp_checkpoint_bytes(), size_t(849398784));    // docs/03: 0.849 GB
-  CHECK(!d.mtp_head_moe());                                 // spec 15e: dense head
+  CHECK(!d.mtp_head_moe());                                 // dense head
   CHECK_EQ(d.mtp_checkpoint_tensors(), size_t(15));
   const loader::SmallLayout sl = d.small_layout();
   const loader::SmallLayout& q = loader::kQwen38Small;
@@ -177,7 +177,7 @@ int main() {
   CHECK_EQ(q.vocab_used, model::Qwen35::kVocabUsed);
   CHECK(!q.provisional_tuning);
 
-  // Spec 15b: Ornith 1.5 35B-A3B (spec 15 §1; its config.json and index).
+  // Ornith 1.5 35B-A3B (its config.json and index).
   const ModelDesc& o = model::ornith();
   CHECK(&model::desc_for_architecture("Qwen3_5MoeForConditionalGeneration") == &o);
   CHECK_EQ(o.name, std::string("ornith-1.5-35b-a3b"));
@@ -210,19 +210,19 @@ int main() {
         std::vector<std::string>({"mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj"}));
   CHECK(o.linear(LinearId::Down).parts ==
         std::vector<std::string>({"mlp.shared_expert.down_proj"}));
-  // Spec 15 §13: the int4 checkpoint's tokenizer.json defines ids 0..248076, Qwen3.8's count
+  // the int4 checkpoint's tokenizer.json defines ids 0..248076, Qwen3.8's count
   // (the base checkpoint's stopped at </think> = 248069, which 248070 was read from).
   CHECK_EQ(o.vocab_used, uint32_t(248077));
   CHECK(!o.tied_embeddings);
-  CHECK_EQ(o.mtp_intermediate, uint32_t(0));  // its MTP head is one MoE layer (15e)
-  // Spec 15e: the head's 785 bf16 tensors, 1,689,281,536 B - the sum over the published
+  CHECK_EQ(o.mtp_intermediate, uint32_t(0));  // its MTP head is one MoE layer
+  // the head's 785 bf16 tensors, 1,689,281,536 B - the sum over the published
   // checkpoint's shard 16 header (2026-10-05): fc, q/k/v/o, the five norms, q/k_norm,
   // the router, the shared gate and 257 SwiGLU experts of 512.
   CHECK(o.mtp_head_moe());
   CHECK_EQ(o.mtp_checkpoint_bytes(), size_t(1689281536));
   CHECK_EQ(o.mtp_checkpoint_tensors(), size_t(785));
   CHECK(o.provisional_tuning);
-  // Spec 15 §13: W summed from the int4 checkpoint's shard headers (model_desc.cc): the
+  // W summed from the int4 checkpoint's shard headers (model_desc.cc): the
   // mixer linears + shared experts 748,544,000, 8 routed experts x 40 layers 534,773,760,
   // routers + shared gates 42,106,880, small tensors 2,319,616, lm_head 1,017,118,720.
   CHECK_EQ(o.doc_w, double(748544000ull + 534773760ull + 42106880ull + 2319616ull + 1017118720ull));
@@ -237,12 +237,12 @@ int main() {
   CHECK_EQ(os.gdn_off_gated_norm, size_t(131328));
   CHECK_EQ(os.gdn_block_bytes, size_t(131584));
   CHECK_EQ(os.final_norm_bytes, size_t(8192));
-  // Its kernels carry shape suffixes (no binary is built for them until 15c).
+  // Its kernels carry shape suffixes (no binary is built for them until Ornith decode is built).
   CHECK_EQ(o.hidden_suffix(), std::string("_D2048"));
   CHECK_EQ(o.gdn_suffix(), std::string("_GK16V32"));
   CHECK_EQ(o.fa_suffix(), std::string("_Q16KV2"));
   CHECK_EQ(o.intermediate_suffix(), std::string("_I512"));
-  // Spec 15c: the device form of the MoE block (MoeDesc's derived numbers): 257
+  // the device form of the MoE block (MoeDesc's derived numbers): 257
   // weight blocks (the shared expert last), 9 slots per token, the router || shared
   // gate GEMV at 256 + 1 rows padded to 272.
   CHECK_EQ(o.moe.shared_block(), uint32_t(256));
@@ -254,7 +254,7 @@ int main() {
   CHECK_EQ(q.ffn_fold_s(), uint32_t(4));
   CHECK_EQ(o.ffn_fold_s(), uint32_t(0));
   // The loader's gate (loader::load calls it after picking the descriptor): from spec
-  // 15c Ornith loads (decode), and so do the dense models.
+  // Ornith loads (decode), and so do the dense models.
   model::require_loadable(o);
   model::require_loadable(q);
   // A MoE shape the kernels are not written for is refused by name (here: no shared
@@ -273,7 +273,7 @@ int main() {
     }
     CHECK(threw);
   }
-  // Prefill: the dense models pass, and from spec 15d Ornith does too (the grouped
+  // Prefill: the dense models pass, and Ornith does too (the grouped
   // experts); a MoE shape the prefill kernels are not written for is refused by name
   // (here: a hidden size that is not whole 1024-k rotation blocks).
   model::require_prefill(q);
@@ -298,7 +298,7 @@ int main() {
             w.find("Qwen3_5MoeForConditionalGeneration") != std::string::npos;
   }
   CHECK(threw);
-  // Spec 14's Agnes 3.0 Flash was dropped (2026-11-07): its architecture is refused by name.
+  // Agnes 3.0 Flash was dropped (2026-11-07): its architecture is refused by name.
   bool agnes_refused = false;
   try {
     model::desc_for_architecture("AgnesForConditionalGeneration");

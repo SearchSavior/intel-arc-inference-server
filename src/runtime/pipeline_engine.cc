@@ -76,7 +76,7 @@ PipelineEngine::PipelineEngine(l0::Context& d0, l0::Context& d1,
   const model::ModelDesc* desc = stages[0].desc;
   if (!desc || stages[1].desc != desc)
     throw std::invalid_argument("runtime::PipelineEngine: the two stage models are not one model");
-  // PERF-64: a MoE model's int8 KV cache is built for one card (an engine a card, --parallel replica included).
+  // a MoE model's int8 KV cache is built for one card (an engine a card, --parallel replica included).
   if (desc->is_moe() && kv == KvCache::Int8)
     throw std::runtime_error("--kv-cache int8 on " + desc->name + " runs on one card (or one copy a card with "
                              "--parallel replica); pipeline parallel keeps the bf16 cache - drop --kv-cache int8 or "
@@ -86,11 +86,11 @@ PipelineEngine::PipelineEngine(l0::Context& d0, l0::Context& d1,
       throw std::runtime_error("runtime::PipelineEngine: a stage model was loaded with max_len " +
                                std::to_string(m.max_len) + " but the engine was asked for " +
                                std::to_string(max_len));
-  // Spec 16d: the MTP head is device 1's, with lm_head
+  // the MTP head is device 1's, with lm_head
   // (runtime::place_stages); device 0 holds only a placeholder for lm_head.
   if (stages[0].mtp)
     throw std::invalid_argument("runtime::PipelineEngine: the MTP head belongs on device 1");
-  if (drafter) {   // spec 19d
+  if (drafter) {
     if (stages[1].mtp)
       throw std::invalid_argument("runtime::PipelineEngine: a tap drafter and the MTP head are two proposers - "
                                   "load the model without its head");
@@ -119,7 +119,7 @@ PipelineEngine::PipelineEngine(l0::Context& d0, l0::Context& d1,
     Stage& s = st(i);
     s.step.emplace(build_stage(s.ctx, s.model, s.buffers, s.range, binding));
   }
-  // Spec 16d: the head's buffers on device 1, device 0's verify slots, both devices' verify
+  // the head's buffers on device 1, device 0's verify slots, both devices' verify
   // lists at M = 1..kSlots and device 1's draft lists. Every list pair shares the one link:
   // only one pair runs at a time and the copy event is host-reset before each.
   if (st(1).model.mtp) {
@@ -134,7 +134,7 @@ PipelineEngine::PipelineEngine(l0::Context& d0, l0::Context& d1,
         Stage& s = st(i);
         s.verify.push_back(build_stage_verify(s.ctx, s.model, s.buffers, s.range, binding, M,
                                               s.mtp.get(), *s.spec()));
-        // Spec 28c: the deep list where the verify-attention table switches M at a depth.
+        // the deep list where the verify-attention table switches M at a depth.
         s.verify_deep.push_back(verify_deep_from(M) == kDpasNever
                                     ? nullptr
                                     : std::make_unique<CapturedStep>(build_stage_verify(
@@ -144,7 +144,7 @@ PipelineEngine::PipelineEngine(l0::Context& d0, l0::Context& d1,
     for (uint32_t i = 0; i < kMaxDraft; ++i)
       s1.draft.push_back(build_stage_draft(s1.ctx, s1.model, s1.buffers, s1.range, *s1.mtp, i));
   }
-  // Spec 19d: each device's verify slots for 8 slots and its tap verify lists at M = 1..max_k + 1.
+  // each device's verify slots for 8 slots and its tap verify lists at M = 1..max_k + 1.
   if (drafter_) {
     for (uint32_t i = 0; i < kPpDevices; ++i) {
       Stage& s = st(i);
@@ -159,7 +159,7 @@ PipelineEngine::PipelineEngine(l0::Context& d0, l0::Context& d1,
       for (uint32_t i = 0; i < kPpDevices; ++i) {
         Stage& s = st(i);
         s.verify.push_back(build_stage_verify_taps(s.ctx, s.model, s.buffers, s.range, binding, s.tv, M));
-        s.verify_deep.push_back(verify_deep_from(M) == kDpasNever   // spec 28c
+        s.verify_deep.push_back(verify_deep_from(M) == kDpasNever
                                     ? nullptr
                                     : std::make_unique<CapturedStep>(build_stage_verify_taps(
                                           s.ctx, s.model, s.buffers, s.range, binding, s.tv, M,
@@ -171,7 +171,7 @@ PipelineEngine::PipelineEngine(l0::Context& d0, l0::Context& d1,
 
 PipelineEngine::~PipelineEngine() {
   // Never free buffers under a running list (a failed step's survivor): bounded, and a
-  // destructor does not throw. The prefill half first (spec 16c): its lists use the stages'
+  // destructor does not throw. The prefill half first: its lists use the stages'
   // state.
   if (pf_) {
     try {
@@ -196,7 +196,7 @@ void PipelineEngine::reset() {
       throw std::runtime_error("runtime::PipelineEngine::reset: device " + std::to_string(d) +
                                "'s last step is still running after " +
                                std::to_string(opt_.timeout_ms) + " ms");
-  // Spec 16c: and a failed prefill's lists (released from any hand-off wait first).
+  // and a failed prefill's lists (released from any hand-off wait first).
   if (pf_) {
     if (!pf_->settle(opt_.prefill_timeout_ms))
       throw std::runtime_error("runtime::PipelineEngine::reset: a prefill list is still running after " +
@@ -209,9 +209,9 @@ void PipelineEngine::reset() {
   snap_head_kv_ = nullptr;
   st(0).persist.zero(st(0).imm);
   st(1).persist.zero(st(1).imm);
-  // Spec 16d: and the MTP state (Engine::reset's mtp_->zero), on both devices.
+  // and the MTP state (Engine::reset's mtp_->zero), on both devices.
   if (st(1).mtp) st(1).mtp->zero(st(1).imm);
-  for (uint32_t d = 0; d < kPpDevices; ++d)   // spec 19d: device 1 holds its own slots with a drafter
+  for (uint32_t d = 0; d < kPpDevices; ++d)   // device 1 holds its own slots with a drafter
     gs::zero<l0::Mem, StageSizes>(st(d), [&](l0::Mem& m) { st(d).imm.fill(m.ptr(), 0u, m.size()); });
   if (drafter_) drafter_->reset(st(1).imm);   // a cold drafter
   verify_k_ = kNoVerify;
@@ -278,7 +278,7 @@ void PipelineEngine::run_pair(l0::CmdList& list0, l0::CmdList& list1, const char
   }
   if (!settle(0))
     fail(std::string("device 0's ") + what + " did not finish within " + std::to_string(opt_.timeout_ms) + " ms");
-  // The token's way back (Review Focus 2): device 1's argmax advanced pos and wrote the id;
+  // The token's way back: device 1's argmax advanced pos and wrote the id;
   // device 0 reads both from its own block on the next step.
   std::memcpy(s0.ctl, s1.ctl, sizeof(Control));
 }
@@ -296,7 +296,7 @@ void PipelineEngine::ingest(const std::vector<uint32_t>& ids) {
     for (uint32_t d = 0; d < kPpDevices; ++d) st(d).ctl->n_active = 1;
     set_token(id);
     if (spec_on())
-      mtp_step1();   // spec 16d: Engine's rule - the head's KV stays filled (spec 19d: the drafter's ring)
+      mtp_step1();   // Engine's rule - the head's KV stays filled (the drafter's ring)
     else
       step_once();
   }
@@ -326,14 +326,14 @@ std::vector<uint32_t> PipelineEngine::generate(uint32_t n,
   return out;
 }
 
-// --- spec 7 snapshots, in the single-card layout --------------------------------------------
+// --- snapshots, in the single-card layout --------------------------------------------
 
 size_t PipelineEngine::state_bytes() const {
   size_t t = 0;
   for (uint32_t d = 0; d < kPpDevices; ++d)
     t += st(d).persist.gdn_state.size() + st(d).persist.conv_ring.size();
-  if (mtp()) t += size_t(st(0).model.desc->hidden) * 2;   // spec 16d: hh row 0, last
-  if (drafter_) t += drafter_->ring_bytes();               // spec 19d: the drafter's ring, last
+  if (mtp()) t += size_t(st(0).model.desc->hidden) * 2;   // hh row 0, last
+  if (drafter_) t += drafter_->ring_bytes();               // the drafter's ring, last
   return t;
 }
 
@@ -349,7 +349,7 @@ size_t PipelineEngine::slot_bytes() const {
 
 // The GDN state save_state reads on device `dev`: inside a mid-prompt hook the block end's
 // shadow, else the live slot - slot 0 is the stage's gdn_state, slot s > 0 the stage's
-// slice at (s - 1) whole-model slots into its verify slots (spec 16d; gdn_live is 0 unless
+// slice at (s - 1) whole-model slots into its verify slots (gdn_live is 0 unless
 // a commit moved it).
 const l0::Mem& PipelineEngine::live_gdn(uint32_t dev) const {
   if (snap_gdn_[dev]) return *snap_gdn_[dev];
@@ -357,7 +357,7 @@ const l0::Mem& PipelineEngine::live_gdn(uint32_t dev) const {
 }
 
 void PipelineEngine::save_state(void* host) const {
-  // Inside a mid-prompt block hook (spec 16c) the block end's shadows, else the live state;
+  // Inside a mid-prompt block hook the block end's shadows, else the live state;
   // the same bytes in the same order either way.
   const auto gdn = [&](uint32_t d) -> const void* {
     const uint32_t live = spec_on() && !snap_gdn_[d] ? st(d).ctl->gdn_live % gdn_slots() : 0;
@@ -376,10 +376,10 @@ void PipelineEngine::save_state(void* host) const {
     st(d).imm.copy(h, conv(d).ptr(), st(d).persist.conv_ring.size());
     h += st(d).persist.conv_ring.size();
   }
-  if (mtp())   // spec 16d: then the head's input hidden h_{pos-1} (Engine's MTP layout)
+  if (mtp())   // then the head's input hidden h_{pos-1} (Engine's MTP layout)
     st(1).imm.copy(h, snap_hh_ ? snap_hh_->ptr() : st(1).mtp->hh.ptr(),
                    size_t(st(1).model.desc->hidden) * 2);
-  // Spec 19d: then the drafter's ring (Engine's layout). Inside a mid-prompt hook it is the ring at the block end:
+  // then the drafter's ring (Engine's layout). Inside a mid-prompt hook it is the ring at the block end:
   // the prefill projects a chunk's rows once both devices have finished it, before that chunk's hook runs, and
   // nothing else writes the ring while later chunks run.
   if (drafter_) drafter_->save_ring(st(1).imm, h);
@@ -398,18 +398,18 @@ void PipelineEngine::load_state(const void* host, uint32_t pos) {
     st(d).imm.copy(st(d).persist.conv_ring.ptr(), h, st(d).persist.conv_ring.size());
     h += st(d).persist.conv_ring.size();
   }
-  if (mtp()) {   // spec 16d: the head's hidden row; the state went into slot 0 on both
+  if (mtp()) {   // the head's hidden row; the state went into slot 0 on both
     st(1).imm.copy(st(1).mtp->hh.ptr(), h, size_t(st(1).model.desc->hidden) * 2);
     for (uint32_t d = 0; d < kPpDevices; ++d) st(d).ctl->gdn_live = 0;
     verify_k_ = kNoVerify;
   }
-  if (drafter_) {   // spec 19d: the ring; the state went into slot 0 on both
+  if (drafter_) {   // the ring; the state went into slot 0 on both
     drafter_->load_ring(st(1).imm, h);
     for (uint32_t d = 0; d < kPpDevices; ++d) st(d).ctl->gdn_live = 0;
     verify_k_ = kNoVerify;
   }
-  // Review Focus 3: pos moves on both devices, together. cur_token is not restored (spec 7
-  // §3.3 step 4: ingest at least one id after a restore), as on one card.
+  // pos moves on both devices, together. cur_token is not restored
+  // (ingest at least one id after a restore), as on one card.
   for (uint32_t d = 0; d < kPpDevices; ++d) {
     st(d).ctl->pos = pos;
     st(d).ctl->n_active = 0;
@@ -427,7 +427,7 @@ struct KvRun {
 
 // Engine::kv_runs' order over two devices (runtime::pp_kv_runs, device-free and host-tested):
 // per tensor (K, V) every layer's rows - device 0's layers, then device 1's, which is the
-// model's FA order - then (spec 16d, MTP on) the head's layer, then at int8 every layer's
+// model's FA order - then (MTP on) the head's layer, then at int8 every layer's
 // scales the same way. Resolved here to device pointers.
 static std::vector<KvRun> resolve_kv_runs(const std::array<const PersistentBuffers*, kPpDevices>& p,
                                           const MtpBuffers* head, uint32_t begin, uint32_t end) {
@@ -504,7 +504,7 @@ std::vector<float> PipelineEngine::read_logits() const {
   return out;
 }
 
-// --- spec 16d: MTP across the split ---------------------------------------------------------
+// --- MTP across the split ---------------------------------------------------------
 
 bool PipelineEngine::mtp() const { return stages_[1] && stages_[1]->mtp != nullptr; }
 
@@ -547,7 +547,7 @@ const CapturedStep& PipelineEngine::draft_step(uint32_t i) const {
 
 uint32_t PipelineEngine::max_verify_k() const {
   const uint32_t pos = st(1).ctl->pos;
-  // Spec 19d: a drafter's verify needs no h_{pos-1}, so pos 0 drafts too (Engine's rule).
+  // a drafter's verify needs no h_{pos-1}, so pos 0 drafts too (Engine's rule).
   if (!spec_on() || (mtp() && pos == 0) || pos + 1 >= max_len_) return 0;
   return std::min<uint32_t>(max_draft(), max_len_ - pos - 1);
 }
@@ -650,7 +650,7 @@ void PipelineEngine::verify(uint32_t k) {
   }
   verify_pos_ = pos;
   verify_k_ = k;
-  // Spec 28c: both devices' deep lists (DPAS bound) once row 0's keys reach the table's threshold.
+  // both devices' deep lists (DPAS bound) once row 0's keys reach the table's threshold.
   const bool deep = verify_deep_from(k + 1) != kDpasNever && pos + 1 >= verify_deep_from(k + 1);
   run_pair(deep ? st(0).verify_deep[k]->list : st(0).verify[k].list,
            deep ? st(1).verify_deep[k]->list : st(1).verify[k].list, "verify");
@@ -682,7 +682,7 @@ void PipelineEngine::commit(uint32_t j, uint32_t next_token) {
     c->cur_token[0] = next_token;
   }
   verify_k_ = kNoVerify;
-  // Spec 19d: the committed rows' taps (rows 0..j: positions verify_pos_ .. + j) into the drafter's ring, on device
+  // the committed rows' taps (rows 0..j: positions verify_pos_ .. + j) into the drafter's ring, on device
   // 1, before anything rewrites the taps (Engine::commit's rule).
   if (drafter_) run_one(1, drafter_->projection(verify_pos_, j + 1), "drafter projection");
 }
@@ -710,7 +710,7 @@ void PipelineEngine::drafter_project(const void* staging, uint32_t pos, uint32_t
 }
 
 void PipelineEngine::mtp_step1() {
-  if (drafter_) {   // spec 19d: Engine's rule - verify(0) + commit(0) at every pos, the projection in commit
+  if (drafter_) {   // Engine's rule - verify(0) + commit(0) at every pos, the projection in commit
     verify(0);
     commit(0, st(1).ctl->out_token[0]);
     return;
@@ -748,7 +748,7 @@ void PipelineEngine::mtp_before_prefill() {
 
 MemoryComponents PipelineEngine::memory_use(uint32_t dev) const {
   static_assert(gs::buffers_problem<l0::Mem, PipelineEngine>().empty(), gs::buffers_problem<l0::Mem, PipelineEngine>());
-  // Spec 39 (here: Stage is private to the engine): its own allocations are StageSizes', one of each name.
+  // here: Stage is private to the engine: its own allocations are StageSizes', one of each name.
   static_assert(gs::buffers_problem<l0::Mem, Stage, StageSizes>().empty(),
                 gs::buffers_problem<l0::Mem, Stage, StageSizes>());
   const Stage& s = st(dev);
@@ -756,11 +756,11 @@ MemoryComponents PipelineEngine::memory_use(uint32_t dev) const {
   c.model = model_device_bytes(s.model);
   c.kv = s.persist.kv_k.size() + s.persist.kv_v.size();
   c.decode_state = s.persist.bytes() - c.kv + s.scratch.bytes() + link_->bytes(dev);
-  // Spec 16d: the MTP state (device 1's MtpBuffers, device 0's verify slots) is decode
+  // the MTP state (device 1's MtpBuffers, device 0's verify slots) is decode
   // state, as in Engine::memory_use.
   c.decode_state += (s.mtp ? s.mtp->bytes() : 0) + gs::buffer_bytes<l0::Mem, StageSizes>(s);
-  if (dev == kPpDevices - 1 && drafter_) c.drafter = drafter_->bytes();   // spec 19d
-  if (pf_) {   // spec 16c: the prefill half, once prepared
+  if (dev == kPpDevices - 1 && drafter_) c.drafter = drafter_->bytes();
+  if (pf_) {   // the prefill half, once prepared
     const MemoryComponents p = pf_->memory(dev);
     c.prefill_scratch += p.prefill_scratch;
     c.int8 += p.int8;

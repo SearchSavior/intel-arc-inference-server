@@ -107,7 +107,7 @@ cost of 3.17 plain decode steps to 1.57 (measured on a busy machine).
 3. At decode, dequantise inline in the accumulation loop, never in a separate pass or into a temporary buffer; that
    would double the traffic that is the entire budget. At prefill the opposite holds, and it was measured: fusing
    the dequant into the GEMM produced bitwise-identical output and was slower, because the separate dequant pass
-   already runs at 93% of the measured 590 GB/s (86% of the 638 GB/s peak, derived), and moving the same arithmetic
+   already runs at 93% of the measured 590 GB/s (86% of the 638 GB/s peak, computed), and moving the same arithmetic
    into the GEMM's main loop costs more than the traffic it removes ([05-perf-model.md](05-perf-model.md)).
 
 4. Weight-stationary, activation-broadcast. Weights are the traffic and activations are free, so structure every
@@ -138,7 +138,7 @@ int8 after a Hadamard rotation of the activations and weights, and is faster sti
 ### How prefill got here
 
 These are the investigations that decided the prefill design. The numbers are from that time; the current speeds
-are in the [README](../README.md#speed). The kernel-level side of the same
+are in the [README](../README.md#performance). The kernel-level side of the same
 work is in [12-kernels.md](12-kernels.md), "How the prefill kernels got here".
 
 **What vLLM runs.** Read from its source: on XPU the int4 linears go through `torch.ops._xpu_C.int4_gemm_w4a16` into
@@ -162,7 +162,7 @@ explicit and ours; a grouped order for M = 4096 (where A exceeds L2) is identifi
 **oneDNN's int4 matmul: not adopted.** Called directly with vLLM's exact attributes, it measured 98.28 TFLOP/s at
 gate‖up M = 2048 (87.8 to 145 across shapes, `down` best). That is below the 115.7 TFLOP/s break-even that an
 in-kernel int4 GEMM of ours would need to beat the two-pass dequant plus bf16 GEMM (99.64 TFLOP of chunk work over
-0.8613 s, derived). It is the real JIT generator, not a fallback, and the configuration matches vLLM's field by
+0.8613 s, computed). It is the real JIT generator, not a fallback, and the configuration matches vLLM's field by
 field. Its numerics also fail our identity gate: 33,198,358 of 83,886,080 weights differ (39.6%), every one a 1-ULP
 bf16 neighbour, and strict fp32 fpmath gives the same count. A later build of the exact revision vLLM pins (v3.13,
 with 37 commits touching the JIT GEMM generator since the packaged v3.11.4, 5 of them int4-specific) shows the same

@@ -5,13 +5,13 @@
 
 #include "model/dflash.h"
 
-// Spec 19b: the DFlash drafter's device bytes as one header-only formula, shared by the loader (which asserts its
+// the DFlash drafter's device bytes as one header-only formula, shared by the loader (which asserts its
 // allocations add up to it) and the planner (runtime/dflash/dflash_sizes.h: `--max-len auto` counts the drafter).
 //
-// **Formats** (spec 19 decision 2, plan 19b Task 1): `Bf16` - every linear as shipped, in gemv_bf16's tiled layout
-// (common::repack_bf16_tiled); `Int8` - every linear quantised at load per output row, spec 9's quantiser
+// **Formats**: `Bf16` - every linear as shipped, in gemv_bf16's tiled layout
+// (common::repack_bf16_tiled); `Int8` - every linear quantised at load per output row, quantiser
 // (loader::quantise_int8_tiled: s = max|w| / 127, q = rne(w / s)), in gemv_i8w's tiled layout plus fp32 row scales -
-// 19a's simulated int8 arm, which equalled bf16's acceptance. Neither touches the selector's two codebooks (gathered
+// DFlash's simulated int8 arm, which equalled bf16's acceptance. Neither touches the selector's two codebooks (gathered
 // rows, kept bf16) or the norms (fp32 widenings of the bf16 w, bit-exact).
 //
 // The linears (rows x cols = N x K), each one device weight:
@@ -28,7 +28,7 @@
 // v2: the codebooks, bf16 [vocab][sel_rank] each (Kolibri DSpark: the Markov head's markov_w1 / markov_w2, the same form).
 namespace loader {
 
-// Spec 19v2: Int4G64 - our int4 g64 symmetric RTN, quantised at load by loader/rtn.h, stored in gemv.cl's layout 1
+// Int4G64 - our int4 g64 symmetric RTN, quantised at load by loader/rtn.h, stored in gemv.cl's layout 1
 // (common/repack.h repack_int4_layout1; S 1: the GEMV writes the [M][N] rows the df_* kernels read).
 enum class DraftFormat { Bf16, Int8, Int4G64 };
 const char* draft_format_name(DraftFormat f);                 // "bf16" | "int8" | "int4"

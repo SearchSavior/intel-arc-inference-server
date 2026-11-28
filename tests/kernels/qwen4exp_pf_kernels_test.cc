@@ -1,4 +1,4 @@
-// Spec 21-QFN-v1d (F2 for the prefill): Qwen3.8-Flash-Next's prefill kernels on the card, at the real shapes, against
+// F2 for the prefill: Qwen3.8-Flash-Next's prefill kernels on the card, at the real shapes, against
 // tests/kernels/qwen4exp_pf_ref.h / qwen4exp_ref.h and against the dense prefill GEMMs the grouped ones are built
 // from. Needs a B70, no checkpoint (synthetic weights). Every binary is one runtime/qwen4exp/qwen4exp_prefill.cc
 // binds (kernels::qwen4exp names), plus pf_gemm_T0_SILU for the dense comparison. Written blind on the Mac (validation
@@ -7,23 +7,22 @@
 //   1. the slabs: pf_dequant_slab at qkv||z 2560 x 16384 (whole slabs), pf_int4_slab at out / o 6144 x 2560
 //      (the 512-column tail), q4_pf_bf16_slab at the HC down||inject 10240 x 336 (one 512-column slab, 176 zero
 //      columns) exact; the HC down through pf_gemm_T0 at pitch 512 within cosine 0.99999 of fp64;
-//   2. 21-QFN-v1c's HC at M = 2048: combine _E / _S1 / _Y / _X / _Y_NN and the up-mix at pitch 512 bitwise q4ref's;
+//   2. HC at M = 2048: combine _E / _S1 / _Y / _X / _Y_NN and the up-mix at pitch 512 bitwise q4ref's;
 //   3. the indexer over chunks (q4_qsa_prep _PF + q4_qsa_ring: q, the compressed keys, the tail ring == decode's) and
 //      score + select at M = 2048 over a sparse chunk - bitwise;
 //   4. the PLE over a chunk: q4_ple_gather _PF (the tables in device memory behind the pointer table) ids / rows,
 //      and gate / conv / ring == q4pf::ple_chunk bitwise, through chunks 5, 16, 17, 40;
 //   5. the router over the chunk (pf_ab_proj rows bitwise decode's gemv_bf16) and decode's q4_route on grid (1, C):
 //      ids exact (q4ref::route over the device's logits);
-//   6. the MoE block over C = 64 (Review Focus 3): sort / gather exact; the dequantised blocks exact (block 512 the
+//   6. the MoE block over C = 64: sort / gather exact; the dequantised blocks exact (block 512 the
 //      shared expert in both forms); GROUPED == DENSE, bitwise, per (token, slot): gate||up (every batch) against
 //      pf_gemm_T0_SILU, down against rne(pf_gemm_T0), for the busiest expert, expert 0 when routed and the shared
 //      expert; the combine exactly q4pf's; the chunk REVERSED leaves every (token, slot)'s h and y and every token's
 //      y bitwise; replay bitwise; and the sort at C = 2048 on the adversaries (all to 10 experts over 255 / 256 / 511,
 //      the 1200-tile bound);
-//   7. the attention (Review Focus 1): pf_flash_attn_Q24KV2 against fp64 causal on the dense rows of chunks (0,
-//      2048) and (2000, 2048) (its 51 dense rows); q4_pf_sparse_attn against sparse_attn_fp64 (cosine >= 0.99999,
-//      spec 6 K1) at chunk starts 2048 (rows 3..), 4096, 30000, 131072 and a 300-row tail; the EAGER build against
-//      sparse_row_eager (0.9999: the rounding points, not the sum order) and fp64 (0.999); replay
+//   7. the attention: pf_flash_attn_Q24KV2 against fp64 causal on the dense rows of chunks (0,
+//      2048) and (2000, 2048) (its 51 dense rows); q4_pf_sparse_attn against sparse_attn_fp64 (cosine >= 0.99999)
+//      at chunk starts 2048 (rows 3..), 4096, 30000, 131072 and a 300-row tail; replay
 //      bitwise; pf_attn_gate over the sparse O within 1 bf16 ulp of rne(rne(o) x sigmoid(gate)).
 // (gdn_chunk_q4 against decode's gdn_step + prep_gated_head_M1_SIG lives in tests/runtime/qwen4exp_prefill_test.cc's
 // `gdn` mode: it needs the runtime's gdn_chunk_q4.)
@@ -256,7 +255,7 @@ void hc(Dev& dv) {
   const std::vector<float> down = rf32(size_t(kC) * kq::kPfHcDownLd, -6.f, 6.f, 14);
   const std::vector<uint16_t> upw = rbf16(size_t(kq::kHcLow) * HCN, -0.15f, 0.15f, 15), xn = rbf16(size_t(kC) * HCN, -2.f, 2.f, 16);
   l0::Mem dd = dv.up(down), du = dv.up(upw), dxn = dv.up(xn), dx = dv.zeros(size_t(kC) * H * 2), dinj = dv.zeros(size_t(kC) * 16);
-  dv.go(kq::pf_hc_up_mix_variant(), "q4_hc_up_mix", H / kq::kPfHcUpCols, (C + kq::kPfHcUpRows - 1) / kq::kPfHcUpRows, 1,
+  dv.go(kq::pf_hc_up_mix_variant(kq::kPfC, false), "q4_hc_up_mix", H / kq::kPfHcUpCols, (C + kq::kPfHcUpRows - 1) / kq::kPfHcUpRows, 1,
         {PtrArg(dv.ctrl.ptr()), PtrArg(dd.ptr()), PtrArg(du.ptr()), PtrArg(dxn.ptr()), PtrArg(dx.ptr()), PtrArg(dinj.ptr())});
   const std::vector<uint16_t> xd = dv.rd<uint16_t>(dx, size_t(C) * H);
   const std::vector<float> id = dv.rd<float>(dinj, size_t(C) * 4);
@@ -442,7 +441,7 @@ struct MoeBufs {
   l0::Mem x, rt, hdr, tiles, row_tok, pair_row, xg, h, w, out, gu, dn, sgu, sdn;
 };
 
-Walked moe_walk(Dev& dv, MoeBufs& b, uint32_t C, bool shb) {
+Walked moe_walk(Dev& dv, MoeBufs& b, uint32_t C) {
   const uint32_t tmax = qp::tmax(C), B = kq::kExperts + 1;
   const uint32_t per_gu = uint32_t(kq::kPfBatchBytes / (size_t(H) * 2 * I * 2)), per_dn = uint32_t(kq::kPfBatchBytes / (size_t(I) * H * 2));
   const std::string v = kq::pf_moe_variant();
@@ -459,7 +458,7 @@ Walked moe_walk(Dev& dv, MoeBufs& b, uint32_t C, bool shb) {
   w.xg = dv.rd<uint16_t>(b.xg, size_t(w.hdr[qp::kHdrRows]) * H);
   for (uint32_t b0 = 0; b0 < B; b0 += per_gu) {
     const uint32_t b1 = std::min(B, b0 + per_gu);
-    dv.go(v, shb ? "q4_pf_dequant_gu_shb" : "q4_pf_dequant_gu", 2 * I / 16, H / 64, b1 - b0,
+    dv.go(v, "q4_pf_dequant_gu", 2 * I / 16, H / 64, b1 - b0,
           {PtrArg(b.gu.ptr()), PtrArg(b.sgu.ptr()), PtrArg(b.hdr.ptr()), PtrArg(b.w.ptr()), arg_val(b0), arg_val(b1)});
     dv.go(kq::pf_gemm_gu_variant(), "pf_moe_gemm", tmax, 2 * I / 256, 1,
           {PtrArg(b.tiles.ptr()), PtrArg(b.xg.ptr()), PtrArg(nullptr), PtrArg(b.w.ptr()), PtrArg(nullptr), PtrArg(b.h.ptr()),
@@ -468,7 +467,7 @@ Walked moe_walk(Dev& dv, MoeBufs& b, uint32_t C, bool shb) {
   w.h = dv.rd<uint16_t>(b.h, size_t(tmax) * kq::kPfTm * I);
   for (uint32_t b0 = 0; b0 < B; b0 += per_dn) {
     const uint32_t b1 = std::min(B, b0 + per_dn);
-    dv.go(v, shb ? "q4_pf_dequant_dn_shb" : "q4_pf_dequant_dn", H / 16, I / 64, b1 - b0,
+    dv.go(v, "q4_pf_dequant_dn", H / 16, I / 64, b1 - b0,
           {PtrArg(b.dn.ptr()), PtrArg(b.sdn.ptr()), PtrArg(b.hdr.ptr()), PtrArg(b.w.ptr()), arg_val(b0), arg_val(b1)});
     dv.go(kq::pf_gemm_dn_variant(), "pf_moe_gemm", tmax, H / 256, 1,
           {PtrArg(b.tiles.ptr()), PtrArg(b.h.ptr()), PtrArg(nullptr), PtrArg(b.w.ptr()), PtrArg(nullptr), PtrArg(b.xg.ptr()),
@@ -485,21 +484,14 @@ void moe_block(Dev& dv, const std::vector<uint16_t>& x, const std::vector<uint32
   const std::vector<uint32_t> gu = rblocks(qr::gate_up_block_words() * kq::kExperts, 90),
                               dn = rblocks(qr::down_block_words() * kq::kExperts, 91);
   const std::vector<uint32_t> sgu4 = rblocks(qr::gate_up_block_words(), 92), sdn4 = rblocks(qr::down_block_words(), 93);
-  const std::vector<uint16_t> sgr = rbf16(size_t(2 * I) * H, -0.03f, 0.03f, 94), sdr = rbf16(size_t(H) * I, -0.05f, 0.05f, 95);
-  std::vector<uint16_t> sgub(sgr.size()), sdnb(sdr.size());
-  common::repack_bf16_tiled(sgr.data(), H, 2 * I, sgub.data());
-  common::repack_bf16_tiled(sdr.data(), I, H, sdnb.data());
   const uint32_t T = qp::tmax(kC), R = T * kq::kPfTm;
-  for (int shb = 0; shb <= 1; ++shb) {
+  {
     MoeBufs b{dv.up(x), dv.up(routes), dv.zeros(qp::hdr_words() * 4), dv.zeros(size_t(T) * 8), dv.zeros(size_t(R) * 4),
               dv.zeros(size_t(kC) * kq::kTopK * 4), dv.zeros(size_t(R) * H * 2), dv.zeros(size_t(R) * I * 2),
-              dv.zeros(kq::kPfBatchBytes), dv.zeros(size_t(kC) * H * 2), dv.up(gu), dv.up(dn),
-              shb ? dv.up(sgub) : dv.up(sgu4), shb ? dv.up(sdnb) : dv.up(sdn4)};
-    const uint32_t* s4g = shb ? nullptr : sgu4.data();
-    const uint32_t* s4d = shb ? nullptr : sdn4.data();
-    const uint16_t* sbg = shb ? sgub.data() : nullptr;
-    const uint16_t* sbd = shb ? sdnb.data() : nullptr;
-    const Walked w = moe_walk(dv, b, C, shb);
+              dv.zeros(kq::kPfBatchBytes), dv.zeros(size_t(kC) * H * 2), dv.up(gu), dv.up(dn), dv.up(sgu4), dv.up(sdn4)};
+    const uint32_t* s4g = sgu4.data();
+    const uint32_t* s4d = sdn4.data();
+    const Walked w = moe_walk(dv, b, C);
     const qp::Sorted st = qp::sort(routes.data(), C);
     CHECK(w.hdr == st.hdr);
     CHECK(std::equal(st.tiles.begin(), st.tiles.end(), w.tiles.begin()));
@@ -513,7 +505,7 @@ void moe_block(Dev& dv, const std::vector<uint16_t>& x, const std::vector<uint32
     l0::Mem dx = dv.up(x), hd = dv.up(w.h);
     for (uint32_t e : {busiest, 0u, qp::kShared}) {
       if (e < kq::kExperts && load[e] == 0) continue;
-      const std::vector<uint16_t> bgu = qp::dequant_gu(gu.data(), s4g, sbg, e);
+      const std::vector<uint16_t> bgu = qp::dequant_gu(gu.data(), s4g, e);
       l0::Mem db = dv.up(bgu), xs = dv.zeros(size_t(kC) * I * 2);
       const runtime::prefill::GemmBatch gb{C, H, 2 * I, 1, H, 2 * I, 0, 0, 0, 0};
       runtime::prefill::gemm_l0_silu(dv.cx, dv.kc, gb, dx.as<uint16_t>(), db.as<uint16_t>(), xs.as<uint16_t>(), I);
@@ -526,7 +518,7 @@ void moe_block(Dev& dv, const std::vector<uint16_t>& x, const std::vector<uint32
           const uint32_t r = j < kq::kTopK ? st.pair_row[size_t(t) * kq::kTopK + j] : st.shared_row() + t;
           CHECK(std::equal(dense.begin() + size_t(t) * I, dense.begin() + size_t(t + 1) * I, w.h.begin() + size_t(r) * I));
         }
-      const std::vector<uint16_t> bdn = qp::dequant_dn(dn.data(), s4d, sbd, e);
+      const std::vector<uint16_t> bdn = qp::dequant_dn(dn.data(), s4d, e);
       l0::Mem ddn = dv.up(bdn), yd = dv.zeros(size_t(R) * H * 4);
       const uint32_t rows = st.rows_used();
       const runtime::prefill::GemmBatch gd{rows, I, H, 1, I, H, H, 0, 0, 0};
@@ -555,7 +547,7 @@ void moe_block(Dev& dv, const std::vector<uint16_t>& x, const std::vector<uint32
     }
     dv.imm.copy(b.x.ptr(), xr.data(), xr.size() * 2);
     dv.imm.copy(b.rt.ptr(), rtr.data(), rtr.size() * 4);
-    const Walked v = moe_walk(dv, b, C, shb);
+    const Walked v = moe_walk(dv, b, C);
     for (uint32_t t = 0; t < C; ++t) {
       const uint32_t u = C - 1 - t;
       CHECK(std::equal(w.out.begin() + size_t(t) * H, w.out.begin() + size_t(t + 1) * H, v.out.begin() + size_t(u) * H));
@@ -568,11 +560,11 @@ void moe_block(Dev& dv, const std::vector<uint16_t>& x, const std::vector<uint32
     // replay: the forward chunk again, bitwise
     dv.imm.copy(b.x.ptr(), x.data(), x.size() * 2);
     dv.imm.copy(b.rt.ptr(), routes.data(), routes.size() * 4);
-    const Walked again = moe_walk(dv, b, C, shb);
+    const Walked again = moe_walk(dv, b, C);
     CHECK(again.out == w.out && again.h == w.h && again.y == w.y);
-    std::printf("6. MoE block over %u rows (%s shared expert): sort / gather exact; grouped == dense bitwise (experts %u, 0, "
+    std::printf("6. MoE block over %u rows (int4 shared expert): sort / gather exact; grouped == dense bitwise (experts %u, 0, "
                 "the shared block 512); combine exact; reversed chunk and replay bitwise\n",
-                C, shb ? "Intel's bf16" : "ours int4", busiest);
+                C, busiest);
   }
 }
 
@@ -615,7 +607,7 @@ void attention(Dev& dv) {
   const std::vector<float> gate = rf32(size_t(kC) * kq::kQkvgN, -4.f, 4.f, 103);   // the qkv partials' gate columns
   l0::Mem dq = dv.up(qb), O = dv.zeros(size_t(QH) * kC * HD * 4), O2 = dv.zeros(size_t(QH) * kC * HD * 4),
           lists = dv.zeros(size_t(kC) * kListRow * 4), dgate = dv.up(gate), out = dv.zeros(size_t(kC) * QN * 2);
-  double worst_dense = 1.0, worst_sparse = 1.0, worst_eager = 1.0, worst_eager64 = 1.0;
+  double worst_dense = 1.0, worst_sparse = 1.0;
   int gate_ulps = 0;
   // dense rows: chunks (0, 2048) and (2000, 2048) (its 51 dense rows)
   for (const uint32_t pos : {0u, 2000u}) {
@@ -652,8 +644,8 @@ void attention(Dev& dv) {
     dv.imm.copy(lists.ptr(), lh.data(), lh.size() * 4);
     std::vector<double> o64(size_t(QH) * c.C * HD, 0.0);
     qp::sparse_attn_fp64(qf.data(), kf.data(), vf.data(), lh.data(), counts.data(), r0, c.C, o64.data());
-    for (int eager = 0; eager <= 1; ++eager) {
-      dv.go(kq::pf_sparse_attn_variant(eager), "q4_pf_sparse_attn", c.C - r0, KVH, 1,
+    {
+      dv.go(kq::pf_sparse_attn_variant(), "q4_pf_sparse_attn", c.C - r0, KVH, 1,
             {PtrArg(dq.ptr()), PtrArg(dk.ptr()), PtrArg(dvv.ptr()), PtrArg(lists.ptr()), PtrArg(O.ptr()), arg_val(r0),
              arg_val(kC)});
       const std::vector<float> o = dv.rd<float>(O, size_t(QH) * kC * HD);
@@ -661,20 +653,10 @@ void attention(Dev& dv) {
         for (uint32_t h = 0; h < QH; ++h) {
           std::vector<double> want(HD);
           for (uint32_t d = 0; d < HD; ++d) want[d] = o64[(size_t(h) * c.C + m) * HD + d];
-          const double cs = cosine(want.data(), o.data() + (size_t(h) * kC + m) * HD, HD);
-          if (!eager) {
-            worst_sparse = std::min(worst_sparse, cs);
-          } else {
-            worst_eager64 = std::min(worst_eager64, cs);
-            const std::vector<uint16_t> e = qp::sparse_row_eager(qf.data() + size_t(m) * QN, kf.data(), vf.data(),
-                                                                  lh.data() + size_t(m) * kListRow, counts[m], h);
-            std::vector<double> ed(HD);
-            for (uint32_t d = 0; d < HD; ++d) ed[d] = f32(e[d]);
-            worst_eager = std::min(worst_eager, cosine(ed.data(), o.data() + (size_t(h) * kC + m) * HD, HD));
-          }
+          worst_sparse = std::min(worst_sparse, cosine(want.data(), o.data() + (size_t(h) * kC + m) * HD, HD));
         }
-      if (!eager && c.pos == 4096) {   // replay bitwise; the gate over the sparse O
-        dv.go(kq::pf_sparse_attn_variant(false), "q4_pf_sparse_attn", c.C - r0, KVH, 1,
+      if (c.pos == 4096) {   // replay bitwise; the gate over the sparse O
+        dv.go(kq::pf_sparse_attn_variant(), "q4_pf_sparse_attn", c.C - r0, KVH, 1,
               {PtrArg(dq.ptr()), PtrArg(dk.ptr()), PtrArg(dvv.ptr()), PtrArg(lists.ptr()), PtrArg(O2.ptr()), arg_val(r0),
                arg_val(kC)});
         const std::vector<float> o2 = dv.rd<float>(O2, size_t(QH) * kC * HD);
@@ -693,18 +675,16 @@ void attention(Dev& dv) {
             }
       }
     }
-    std::printf("   chunk (%6u, %3u): %u dense row(s), sparse rows: flash worst %.7f, eager %.6f vs the eager chain / %.6f "
-                "vs fp64\n", c.pos, c.C, r0, worst_sparse, worst_eager, worst_eager64);
+    std::printf("   chunk (%6u, %3u): %u dense row(s), sparse rows: flash worst %.7f vs fp64\n", c.pos, c.C, r0,
+                worst_sparse);
   }
   CHECK(worst_dense >= 0.99999);
   CHECK(worst_sparse >= 0.99999);
-  CHECK(worst_eager >= 0.9999);
-  CHECK(worst_eager64 >= 0.999);
   CHECK(gate_ulps <= 1);
   std::printf("7. attention: dense flash at 24 / 2 (rows <= 2050) worst cosine %.7f; the sparse flash over row lists at "
-              "2048..133119 worst %.7f (bar 0.99999), eager %.6f vs its chain (0.9999) / %.6f vs fp64 (0.999); replay "
+              "2048..133119 worst %.7f (bar 0.99999); replay "
               "bitwise; pf_attn_gate within %d bf16 ulp of rne(rne(o) x sigmoid(gate))\n",
-              worst_dense, worst_sparse, worst_eager, worst_eager64, gate_ulps);
+              worst_dense, worst_sparse, gate_ulps);
 }
 
 }  // namespace

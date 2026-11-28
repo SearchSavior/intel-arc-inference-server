@@ -15,8 +15,8 @@ namespace runtime::prefill {
 //
 //   qkvz_partials  fp32 [C][16384]   the layer's qkv‖z GEMV output at **S = 1**.
 //                                    Rounded to bf16 INSIDE, at the single point
-//                                    gdn_step.cl:253 rounds (ruling A6/R4) -
-//                                    which is what spec §6.3's self-consistency
+//                                    gdn_step.cl:253 rounds -
+//                                    which is what self-consistency
 //                                    bar rests on.
 //   ab_out         fp32 [C][128]     decode's ab_out layout: a at [0,48),
 //                                    b at [48,96), zero-padded to 128. The bf16
@@ -26,20 +26,19 @@ namespace runtime::prefill {
 //   small          the layer's GDN block base: conv weights at 0, negA at
 //                  NEGA_OFF, dt_bias at DTBIAS_OFF, the gated norm at
 //                  loader::kGdnOffGatedNorm
-//   y              bf16 [C][6144]    the out_proj input. Ruling R3:
+//   y              bf16 [C][6144]    the out_proj input.
 //                                    `gdn_chunk` owns the WHOLE GDN mixer, so
 //                                    its tenth and last launch is
 //                                    `pf_gated_head` and `y` is post-gate.
 //
 // `layer` is not a parameter: the caller passes that layer's pointers, which is
-// how `capture.cc:492-493` binds them (ruling A6).
+// how `capture.cc:492-493` binds them.
 //
 // **Two parameters interfaces.md's declaration does not have, both mechanical
 // and both recorded rather than silent:**
-//   * `PrefillScratch& s` - the nine kernels' scratch. Ruling A18 names this
-//     deviation explicitly ("the same deviation 6b took for `gdn_chunk`") when
-//     granting it to `attn_chunk`. The tensor contract above is unchanged.
-//   * `KernelCache& kc` - plan 6b Task 2 put binary loading on `Context` as
+//   * `PrefillScratch& s` - the nine kernels' scratch. The same deviation
+//     is taken for `gdn_chunk` and `attn_chunk`. The tensor contract above is unchanged.
+//   * `KernelCache& kc` - binary loading was put on `Context` as
 //     `Context::kernel(variant, entry, wg)`; the cache lives beside `Context`
 //     instead (`kernels.h`).
 //
@@ -47,7 +46,7 @@ namespace runtime::prefill {
 // (0, s.chunk_cap()]; anything else throws.
 //
 // `backend` (phase 2): on a MoE model the l0 backend binds the one-launch intra-chunk kernel; l0-int8 keeps the
-// four launches. `one_card` (PERF-19): Qwen3.8's one-card walk and a pipeline stage (its rings are one card's,
+// four launches. `one_card`: Qwen3.8's one-card walk and a pipeline stage (its rings are one card's,
 // bitwise) bind it on both backends; the tp card keeps the four.
 void gdn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, uint32_t C,
                const void* qkvz_partials, const float* ab_out, float* gdn_state,
@@ -55,7 +54,7 @@ void gdn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, ui
                PrefillBackend backend = PrefillBackend::L0, bool partials_bf16 = false, bool one_card = false);
 
 // What one `gdn_chunk` call appends to the L0 list. Asserted through
-// `Context::launches()` rather than restated in prose; Task 14's launch
+// `Context::launches()` rather than restated in prose; launch
 // arithmetic reads it.
 inline constexpr size_t kGdnChunkLaunches = 10;
 
@@ -66,10 +65,10 @@ inline constexpr size_t kGdnChunkLaunches = 10;
 // The launches one gdn_chunk call appends for `d` on backend `b`.
 size_t gdn_chunk_launches(const model::ModelDesc& d, PrefillBackend b, bool one_card);
 
-// Phase 3 Task 2: on a MoE model the a||b runs as the dense GEMM (tiled_gemm on its B slab, made once by
+// on a MoE model the a||b runs as the dense GEMM (tiled_gemm on its B slab, made once by
 // make_route_slabs - still one launch) into rows at pitch pf_route_slab_pitch(128) = 256 in the MoE scratch's
-// GEMM region, and gdn_chunk's pf_gdn_gate reads that pitch (pf_gdn_conv _AB256). On both backends since open-work
-// 35 (l0-int8's GEMV form left Ornith's served tool-call row on a 0.05-ulp tie the f32 judge rejects). Qwen3.8 at
+// GEMM region, and gdn_chunk's pf_gdn_gate reads that pitch (pf_gdn_conv _AB256). On both backends since
+// the Ornith l0-int8 change (l0-int8's GEMV form left Ornith's served tool-call row on a 0.05-ulp tie the f32 judge rejects). Qwen3.8 at
 // its one-card heads (runtime::prefill_ab_on_gemm) the same, into ab_out at pitch 256 (judged, not bitwise: 47 ms of
 // GEMV at 4k); a tensor-parallel card: one pf_ab_proj launch into ab_out.
 bool ab_on_gemm(const model::ModelDesc& d);
@@ -97,7 +96,7 @@ bool qkvz_bf16(const model::ModelDesc& d, uint32_t C);
 const char* gdn_scan_entry_name();
 const char* gdn_scan_launched_entry();
 
-// The `pf_gdn_wy` entry that makes the scan's A2 (launch 8). Open-work 3n: the scan reads A2 as
+// The `pf_gdn_wy` entry that makes the scan's A2 (launch 8). The scan reads A2 as
 // packed hi / lo bf16 words (runtime/prefill/gdn_a2_pack.h), so a walk that binds
 // `gdn_scan_entry_name()` binds this A2 entry with it.
 const char* gdn_a2_entry_name();

@@ -1,7 +1,7 @@
 // Kernel-timestamp events on a replayed regular list: the device timer
 // calibration, one launch's duration, the same events reused across replays,
 // and two launches in one in-order list proving non-overlap. This is the
-// measurement layer plan 4's per-kernel profiler is built on, tested here on
+// measurement layer per-kernel profiler is built on, tested here on
 // the smallest possible list (noop) so a failure is the event machinery and
 // not the decode step.
 #include <cstdint>

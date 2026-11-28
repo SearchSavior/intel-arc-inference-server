@@ -1,4 +1,4 @@
-// head_cand.cl - PERF-123: the main model's head at a greedy verify step as a 2-bit candidate pass plus an exact
+// head_cand.cl - the main model's head at a greedy verify step as a 2-bit candidate pass plus an exact
 // rescore. After the 2-bit head (gemm_sm LAYOUT 3) and df_candidate's top C a row (`cand` [M][C], real ids only):
 //
 //   head_cand_gather  grid (M C K/16 / 256), WG 256 - the int8 head's columns of every row's candidates into a compact
@@ -25,7 +25,7 @@
 #ifndef GROUPS
 #define GROUPS 243         /* argmax.cl's stage-1 groups (248320 / 1024) */
 #endif
-// PERF-111: GEMV_KMAJOR 1 reads the full head (N columns) in the loader's k-major order, blocks of GEMV_KMAJOR_B
+// GEMV_KMAJOR 1 reads the full head (N columns) in the loader's k-major order, blocks of GEMV_KMAJOR_B
 // 16-k steps (loader::int8_tiled_index at a head width); the compact head stays n-major (NC is not a head width).
 #ifndef GEMV_KMAJOR
 #define GEMV_KMAJOR 0

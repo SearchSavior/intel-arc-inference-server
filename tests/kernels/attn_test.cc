@@ -51,7 +51,7 @@
 //     twice, and `exp`'s 3 ulp can push a boundary value one ulp at each of
 //     those roundings and no further.
 //
-//     **(a) read 1e-3 until spec 1.5's lever L5, and 1e-3 was never consistent
+//     **(a) read 1e-3 until the block cut, and 1e-3 was never consistent
 //     with (b).** One ulp on a gated element reaches 7.8e-3, so (a) at 1e-3
 //     could only ever pass while the device happened to reproduce the host bit
 //     for bit on every gated element. At `ATTN_BLOCK` 256 it did, at every
@@ -79,7 +79,7 @@
 //     still catches any absolute error over 2 ulp of the RMS.
 //
 // Eight depths pin the block edges and the early-out at `max_len = 4096`
-// (64 blocks of `attn_ref::kBlock` = 64 - spec 1.5's lever L5 quartered the
+// (64 blocks of `attn_ref::kBlock` = 64 - the block was quartered, the
 // block; every geometry below is stated against the CURRENT `kBlock`, and the
 // three cases marked (L5) were added because the retile moved the block edge
 // out from under the ones that were here):
@@ -107,7 +107,7 @@
 //   * `pos = 4095`- the cache full to `max_len`: all 64 blocks live, `nb = 64`
 //                   merge steps, and the last position of the last block.
 //
-// Two M = 2 cases are **run**, not merely compiled (spec 1 §9 asks only that the
+// Two M = 2 cases are **run**, not merely compiled (the plan asks only that the
 // M loop compile; the gdn_step precedent is to run it when it covers something
 // nothing else does). They cover per-`m` causal masking, which no M = 1 case
 // can reach because at M = 1 the causal bound is the same for every position in
@@ -664,7 +664,7 @@ int main() {
   Dev d;
   // pos = 0: one valid position in the entire cache; 63 of 64 blocks early-out.
   run_case(d, 0, 1, 1, 1000);
-  // pos = 63 / 127 / 129: the block edges lever L5 created by quartering kBlock
+  // pos = 63 / 127 / 129: the block edges created by quartering kBlock
   // to 64 - block 0 exactly full with block 1 still early-outing, block 1
   // exactly full (a two-step merge where 256-blocking merged nothing), and then
   // the odd geometry the retile creates: three live blocks where 256-blocking
@@ -681,7 +681,7 @@ int main() {
   run_case(d, 256, 1, 1, 4000);
   // pos = 4095: the cache full to max_len - 64 live blocks and a 64-step merge.
   run_case(d, 4095, 1, 1, 5000);
-  // M = 2 is compiled for spec 1 §9's M-loop rule and RUN here because it is
+  // M = 2 is compiled for M-loop rule and RUN here because it is
   // the only cover for per-m causal masking: inside one block at pos = 254
   // (positions 254 and 255 are both in block 3; 255 is masked at m = 0 and
   // valid at m = 1) and across the block edge at pos = 255 (block 4 wholly

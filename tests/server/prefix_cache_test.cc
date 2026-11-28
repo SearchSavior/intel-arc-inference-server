@@ -1,4 +1,4 @@
-// Spec 7 C4 (plan 7c Task 1): the prefix cache store and the restart plan, host only.
+// the prefix cache store and the restart plan, host only.
 // block = 4 positions, state 64 B, KV 8 B per position, over malloc. Every stored byte is
 // a function of the ids it covers (KV of position p: the ids' hash up to p; the state at
 // e: the hash up to e), so a plan's runs and state can be checked against the prompt: a
@@ -166,7 +166,7 @@ void test_plans() {
   CHECK(p.kind == PrefixCache::Plan::Restore && p.restart == 8 && p.kv.empty());
   c.release();
 
-  // Review Focus 1: a request shorter than the resident, a prefix of it (a retry of an
+  // a request shorter than the resident, a prefix of it (a retry of an
   // edited last message): never continue past the prompt; a snapshot <= len - 1.
   const Ids resident = cat(a, gen);
   for (uint32_t n : {7u, 9u, 11u, 13u}) {
@@ -203,7 +203,7 @@ void test_plans() {
   store(c, a, 9);                          // what the server stores: the snapshot at len - 1
   c.release();
   p = c.plan(a, cat(a, gen), true);
-  CHECK(p.kind == PrefixCache::Plan::Restore && p.restart == 9);   // Review Focus 5
+  CHECK(p.kind == PrefixCache::Plan::Restore && p.restart == 9);
   c.release();
   CHECK_EQ(m.bytes, c.bytes_used());
   std::printf("plans: cold, continue, restore at a prompt end / block end / request end,"
@@ -211,7 +211,7 @@ void test_plans() {
 }
 
 void test_budget() {
-  // Review Focus 2: a budget smaller than one session.
+  // a budget smaller than one session.
   MallocAlloc m;
   const size_t block_bytes = kB * kKv, snap_bytes = kState;
   PrefixCache c(3 * block_bytes + 2 * snap_bytes, kState, kKv, kB, m);
@@ -290,7 +290,7 @@ void test_collision() {
   std::printf("collision: a forced hash collision never matches different ids OK\n");
 }
 
-// Spec 12b: the engine's KV form is the root of every hash chain (an int8 engine's entries
+// the engine's KV form is the root of every hash chain (an int8 engine's entries
 // are another key than a bf16 engine's for the same ids), and with it the cache works as
 // before.
 void test_kv_form() {
@@ -386,7 +386,7 @@ void test_kv_bytes_fn() {
   std::printf("  kv_bytes(n): entries sized by the engine's own function (blocks %zu B, not %zu)\n", kv(8), 8 * kv(1));
 }
 
-// Plan 5d, ruling (A): under 4096-row chunks the blocks stay 2048 for hashing and
+// Under 4096-row chunks the blocks stay 2048 for hashing and
 // the KV ranges, and the engine's hook fires only at chunk ends that are block ends - every
 // second block (runtime/prefill_chunks.h). Here: block 4, the hook every 8 positions. A
 // block end without a state is a stored KV block and no snapshot; a hit there resumes from
@@ -446,10 +446,10 @@ void test_wide_chunks() {
     check_plan(pl, p);
     c.release();
   }
-  std::printf("wide chunks (plan 5d, ruling A): even / odd block / request-end restores\n");
+  std::printf("wide chunks (4096-row chunks): even / odd block / request-end restores\n");
 }
 
-// Open-work 18: Qwen3.8's mixed chunks - the hook calls Engine::prefill makes under runtime::prefill_chunk_rows
+// Qwen3.8's mixed chunks - the hook calls Engine::prefill makes under runtime::prefill_chunk_rows
 // with a tail (the rule itself, scaled by 512: block 4 = 2048, chunk 8 = 4096, tail 12 = 6144). A 64-id prompt
 // (32768) hooks every 8 up to 48, then at 52 (= (64 - 12) rounded down to a block), 56, 60 and the end; a next turn
 // that keeps a[0:d] restores at the last block end <= d over the tail - 60 (30720) for d = 63, where the hook every 8
@@ -480,10 +480,10 @@ void test_tail() {
     check_plan(pl, p);
     c.release();
   }
-  std::printf("mixed chunks (open-work 18): restarts a block apart over the tail, two before it\n");
+  std::printf("mixed chunks : restarts a block apart over the tail, two before it\n");
 }
 
-// Spec 31: keep() holds an evicted session's blocks and snapshot against eviction until unkeep(); release() leaves
+// keep() holds an evicted session's blocks and snapshot against eviction until unkeep(); release() leaves
 // them held; a session the store lacks gives no handle.
 void test_keep() {
   MallocAlloc m;

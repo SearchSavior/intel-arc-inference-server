@@ -3,7 +3,7 @@
 """The tiny stand-in for Qwen/Qwen3.8-Flash-Next that quantize_qwen4exp.sh's `selftest` quantises.
 
     make_tiny_vl.py <out> --tokenizer <dir with tokenizer.json, tokenizer_config.json, chat_template.jinja>
-                          --processor <dir with preprocessor_config.json (Intel's or the original's snapshot)>
+                          --processor <dir with preprocessor_config.json (our export's or the original's snapshot)>
 
 tools/oracle/qwen4exp_make_tiny.py's `bf16` form (the original's names: `model.language_model.*`, fused
 `mlp.experts.gate_up_proj` / `down_proj`, `mtp.*` with fused experts; hidden 128, layers lllq, 16 experts

@@ -6,17 +6,17 @@
 #include "runtime/prefill/kernels.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"   // kGdnChunkLaunches, kGdnChunk, gdn_scratch_sizes
 
-// Spec 21-QFN-v1d: gdn_chunk_q4 - the WY-chunked gated delta rule for ONE Qwen3.8-Flash-Next GDN layer over `C` new
+// gdn_chunk_q4 - the WY-chunked gated delta rule for ONE Qwen3.8-Flash-Next GDN layer over `C` new
 // positions: runtime::prefill::gdn_chunk's ten launches (src/runtime/prefill/gdn.cc), in its order and with its
 // binaries, over this family's own buffers - the last launch is pf_gated_head_SIG_OB (the sigmoid output gate,
 // `output_gate_type: sigmoid`) where gdn_chunk binds pf_gated_head's silu form by name.
 //
-// Why a sibling and not gdn_chunk itself (plan 21-QFN-v1d "Dependencies"): gdn_chunk takes a runtime::PrefillScratch sized by
+// Why a sibling and not gdn_chunk itself: gdn_chunk takes a runtime::PrefillScratch sized by
 // a model::ModelDesc (Qwen3.8's ~GB of scratch, its descriptor's GDN shape) and binds pf_gated_head by name.
 // gdn.cc is not edited. The GDN shape is Qwen3.8's (16 k / 48 v heads x 128, 10240 conv channels; the small block's
 // conv / negA / dt_bias at Qwen3.8's offsets: loader::make_small_layout(2560, 10240, 48) == kQwen38Small's GDN part),
 // so Qwen3.8's pf_gdn_conv / pf_gdn_intra / pf_gdn_scan_OB / pf_gdn_front_PL binaries apply as built; the scan entry is gdn.cc's
-// (gdn_scan_entry_name()). PERF-19: launches 5-8 are one (pf_gdn_intra, as a MoE model's gdn_chunk on l0) - six in all.
+// (gdn_scan_entry_name()). Launches 5-8 are one (pf_gdn_intra, as a MoE model's gdn_chunk on l0) - six in all.
 //
 // It reads and writes the SAME gdn_state and conv_ring decode's gdn_step uses, in decode's layouts, so decode
 // continues from pos + C with no translation; the gated head's output `y` is the out_proj input.
@@ -32,11 +32,11 @@ namespace runtime::qwen4exp {
 //   y         bf16 [C][6144]    the gated head's output (out_proj's A)
 //   the chain's scratch at gdn_scratch_sizes(C) (qwen4exp_sizes.h)
 struct GdnChunkBuffers {
-  uint32_t k_heads = 16, v_heads = 48;   // plan 21v2b Task 4: a tensor-parallel card's 8 / 24 (its 5120 conv channels)
+  uint32_t k_heads = 16, v_heads = 48;   // a tensor-parallel card's 8 / 24 (its 5120 conv channels)
   const void* qkvz = nullptr;
   bool qkvz_bf16 = false;
   const float* ab = nullptr;
-  uint32_t ab_pitch = 128;   // a||b's row pitch: 128 (the GEMV's), or 256 (phase 3 Task 8: the dense GEMM's rows)
+  uint32_t ab_pitch = 128;   // a||b's row pitch: 128 (the GEMV's), or 256 (the dense GEMM's rows)
   float* state = nullptr;
   uint16_t* ring = nullptr;
   const void* small = nullptr;

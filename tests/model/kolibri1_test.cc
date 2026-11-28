@@ -1,4 +1,4 @@
-// Spec 20c Task 2: model::Kolibri1Desc against the checkpoint's own facts (spec 20 §1).
+// model::Kolibri1Desc against the checkpoint's own facts.
 // Host only. argv[1] = tests/model/kolibri1/config.json (the
 // checkpoint's, = tools/oracle/third_party/kolibri1/config.json), argv[2] = tests/model/kolibri1/
 // synth5_bf16attn.json (make_synth.py's config at 5 layers, bf16 attention).
@@ -62,7 +62,7 @@ int main(int argc, char** argv) {
   CHECK(argc > 2);
   const Kolibri1Desc& d = model::kolibri1();
 
-  // --- the model (spec 20 §1) ---------------------------------------------------------------
+  // --- the model ---------------------------------------------------------------
   CHECK(d.model_type == "kolibri1" && d.architecture == "Kolibri1ForCausalLM");
   CHECK_EQ(d.layers, 50u);
   CHECK_EQ(d.hidden, 2560u);

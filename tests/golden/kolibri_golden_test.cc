@@ -1,5 +1,5 @@
-// kolibri_golden_test - spec 20 §5 KL2 (decode): Kolibri-1's engine against tools/oracle/kolibri_ref.py
-// (spec 20a) - each golden prompt x 32 greedy tokens - with the per-layer ROUTING DIAGNOSTIC.
+// kolibri_golden_test - KL2 (decode): Kolibri-1's engine against tools/oracle/kolibri_ref.py
+// - each golden prompt x 32 greedy tokens - with the per-layer ROUTING DIAGNOSTIC.
 //
 // **The golden files** (kolibri_ref.py `run`; tools/oracle/kolibri_ref.py synth|real):
 //   <oracle dir>/<prompt>.ids                 Kolibri's tokenisation, no BOS
@@ -25,7 +25,7 @@
 // differ, the near-tie count, the worst weight difference in fp32 ulps over the matching sets (the
 // weights are sigmoid of the fp32 logit: OpenCL's exp against torch's).
 //
-// **KL2 on prefill (spec 20d)**: with `prefill` (or `prefill:<chunk>`) the prompt goes through
+// **KL2 on prefill**: with `prefill` (or `prefill:<chunk>`) the prompt goes through
 // KolibriEngine::prefill instead of one replay per id; the gate is the same rule from row T - 1 on (the
 // prefill's head chooses the first token), the routing diagnostic reads the prefill's route rows of the
 // last chunk (all of the prompt's in one chunk; the last <chunk> rows otherwise), and the tap reads the
@@ -44,14 +44,12 @@
 //   tap      (decode only) per layer, the MEDIAN over the prompt rows of the residual's cosine to the judge's within
 //            kCosSlack (2) of the golden's cosine distance - the per-layer median, not one worst row (the minima
 //            printed beside).
-// The EAGER attention (B70_KOLIBRI_ATTN=eager; flash is Kolibri's default) is DIAGNOSTIC under the judge
-// (eager prints, never binds) - the verdicts printed, the test does not fail on them.
 //
 // argv: <checkpoint> <oracle dir> [int8] [pp2 | pp2:<split>] [prefill | prefill:<chunk>] [--judge=<dir>]
 //       [--tap-at=layer | attn] [--tap-dump=<dir>]
 // (debug: --tap-at=attn taps the residual after each layer's attention half instead of its output - the tap gate then
 // compares other points than the golden's resid.L{l} and is not meaningful; --tap-dump writes every tapped row)
-// (`pp2`: spec 20c Task 6 - the engine on two cards). Exit 77 (SKIP) when the checkpoint or the golden
+// (`pp2`: the engine on two cards). Exit 77 (SKIP) when the checkpoint or the golden
 // set is absent, or the model does not fit the asked placement.
 #include <algorithm>
 #include <cmath>
@@ -163,7 +161,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "kolibri_golden_test: --tap-at=%s (layer | attn)\n", tap_at.c_str());
     return 2;
   }
-  bool prefill = false;   // spec 20d: the prompt through KolibriEngine::prefill
+  bool prefill = false;   // The prompt through KolibriEngine::prefill
   uint32_t chunk = 0;
   for (int i = 3; i < argc; ++i) {
     const std::string a = argv[i];
@@ -213,10 +211,10 @@ int main(int argc, char** argv) {
   kolibri_rig::build(rig, snap, o);
   runtime::kolibri::KolibriEngine& eng = *rig.eng;
   const model::Kolibri1Desc& d = eng.model().desc;
-  std::printf("%s: %u layers, %s attention arm, lm_head %s, %s attention (B70_KOLIBRI_ATTN), %u device(s)%s, %zu "
+  std::printf("%s: %u layers, %s attention arm, lm_head %s, flash attention, %u device(s)%s, %zu "
               "launches a token, near-tie tolerance %.1e, the prompt by %s\n", snap.c_str(), d.layers,
               model::kol_attn_form_name(d.attn),
-              o.int8_head ? "int8" : "bf16", runtime::kolibri::kol_attn_name(eng.attention()), eng.devices(),
+              o.int8_head ? "int8" : "bf16", eng.devices(),
               eng.devices() == 2 ? (std::string(", split ") + std::to_string(eng.split())).c_str() : "",
               eng.launches(), double(tie_tol()), prefill ? "KolibriEngine::prefill" : "decode replays");
 
@@ -291,7 +289,7 @@ int main(int argc, char** argv) {
       }
     };
     eng.reset();
-    // Spec 20d, KL2 on prefill: the prompt in one KolibriEngine::prefill (chunks of `chunk`), the routing
+    // KL2 on prefill: the prompt in one KolibriEngine::prefill (chunks of `chunk`), the routing
     // diagnostic on the rows the last chunk's route buffer holds, then the 32 teacher-forced decode steps.
     if (prefill) {
       eng.prefill(ids, chunk);
@@ -397,12 +395,6 @@ int main(int argc, char** argv) {
       std::printf("  L%-3u %.6f (%.4f) / %.6f (%.4f)  x%.2f%s\n", l, e.median(), e.min(), w.median(), w.min(), r,
                   lok ? "" : prefill ? "  (above the slack)" : "  ** FAIL **");
     }
-  }
-  if (eng.attention() == runtime::kolibri::KolAttn::Eager) {   // ruling 2026-10-29 (the header)
-    std::printf("eager attention: DIAGNOSTIC - tokens %s, routing %s, tap %s; recorded, not gated\n",
-                tok_ok ? "kept" : "missed", route_ok ? "kept" : "above the bar", tap_ok ? "kept" : "above the slack");
-    std::puts("kolibri_golden_test OK");
-    return 0;
   }
   CHECK(tok_ok);
   CHECK(route_ok);

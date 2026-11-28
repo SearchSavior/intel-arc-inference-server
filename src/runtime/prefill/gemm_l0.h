@@ -13,13 +13,13 @@ namespace runtime::prefill {
 
 inline constexpr uint32_t kPfGemmTile = 256;
 inline uint32_t pad256(uint32_t v) { return (v + kPfGemmTile - 1) / kPfGemmTile * kPfGemmTile; }
-// Open-work 3a: the most rows a GEMM runs as pf_gemm_small (pf_small_tile).
+// The most rows a GEMM runs as pf_gemm_small (pf_small_tile).
 inline constexpr uint32_t kPfSmallMaxRows = 1024;
-// Open-work 3b: the most rows an int4 linear runs as pf_gemm_q4 (pf_q4_tile) - plain, and with
+// The most rows an int4 linear runs as pf_gemm_q4 (pf_q4_tile) - plain, and with
 // gate||up's SiLU epilogue.
 inline constexpr uint32_t kPfQ4MaxRows = 384, kPfQ4SiluMaxRows = 320;
 
-// Open-work 3a: the pf_gemm_small tile (src/kernels/prefill/pf_gemm_small.cl) an untransposed,
+// The pf_gemm_small tile (src/kernels/prefill/pf_gemm_small.cl) an untransposed,
 // unbatched GEMM of M rows binds - NA 8-row blocks x NB 16-column atoms a sub-group, SN sub-groups
 // a work-group - or null: pf_gemm's 256 x 256 tile. pf_gemm gives a 1024-column slab 4 to 16
 // work-groups up to 1024 rows, each walking a whole tile, so a short chunk paid a full chunk's
@@ -33,7 +33,7 @@ struct PfSmallTile {
 };
 const PfSmallTile* pf_small_tile(uint32_t M);
 
-// Open-work 3b: the pf_gemm_q4 tile (src/kernels/prefill/pf_gemm_q4.cl) an int4 linear of M rows
+// The pf_gemm_q4 tile (src/kernels/prefill/pf_gemm_q4.cl) an int4 linear of M rows
 // runs as - pf_gemm_small reading the int4 words and converting them in registers, one launch over
 // the weight's whole N, no bf16 slab - or null: the slab walk (pf_dequant_slab, then gemm_l0, per
 // 1024 columns). `silu`: gate||up's fused epilogue (paired atoms, NB even, or paired NB1
@@ -57,11 +57,11 @@ void gemm_q4(Context& cx, KernelCache& kc, const PfSmallTile& t, uint32_t layout
 // Launch pf_gemm (src/kernels/prefill/pf_gemm.cl) on cx's list for the LOGICAL problem `b`.
 // M is padded to 256 here; so is N when transB (the untransposed shapes, a 1024-column slab
 // and P·V's N = 256, are already multiples). The padded rows and columns are computed and
-// never read -- the CALLER guarantees they lie inside its buffers (spec 2.1 §3.1, §3.4).
+// never read -- the CALLER guarantees they lie inside its buffers.
 // Throws on any 2D block-IO rule the kernel header states: K % 32, 64-byte bases (per batch),
 // 16-byte pitches, leading dimensions that cover the matrix. An untransposed L = 1 problem whose
 // M has a pf_small_tile runs pf_gemm_small instead, over pad(M, 8 NA) rows only.
-// `raster` (open-work 18, untransposed only): pf_gemm_T0_R, the work-groups numbered N-fastest -
+// `raster` (untransposed only): pf_gemm_T0_R, the work-groups numbered N-fastest -
 // the same tiles, bit-identical; linear_l0's walk takes it for chunks wider than 2048 rows.
 // `bf16_c`: C holds bf16 (rne of each fp32 sum; `ldc` in bf16 elements) - pf_gemm_T0_B16, an untransposed
 // L = 1 problem of more than kPfSmallMaxRows rows only (Ornith's qkv||z, linear_l0's `bf16_out`).
@@ -78,7 +78,7 @@ void gemm_l0(Context& cx, KernelCache& kc, const GemmBatch& b, const uint16_t* A
 void gemm_l0_silu(Context& cx, KernelCache& kc, const GemmBatch& b, const uint16_t* A,
                   const uint16_t* B, uint16_t* X, uint32_t ldx, bool raster = false);
 
-// Phase 3 Task 2: a bf16 GEMV weight in gemv_bf16's tiled layout, N rows of K (the MoE router || shared gate, the
+// a bf16 GEMV weight in gemv_bf16's tiled layout, N rows of K (the MoE router || shared gate, the
 // GDN a||b), as a dense GEMM. route_slab launches pf_route_slab: the weight re-laid into `slab`, bf16 [K][P],
 // P = kernels::pf_route_slab_pitch(N), columns past N zero. tiled_slab is that slab per weight, made on the first
 // call (on cx's list, no host wait) and kept in the scratch for the session (runtime::route_slab_bytes counts it;

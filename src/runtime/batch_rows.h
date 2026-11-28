@@ -1,25 +1,25 @@
 #pragma once
-// Spec 13 §9 (plan 13a): the row table - a decode step's rows as (slot, position, GDN state index) - and the host
-// arithmetic around it: the rules a table must keep, the slots' KV bases, and the memory of a layout by spec 13
-// §9.1's method. Device-free and header-only. Plan 13a's probe (tools/probe/probe_batch_step) and, since plan 13c,
+// the row table - a decode step's rows as (slot, position, GDN state index) - and the host
+// arithmetic around it: the rules a table must keep, the slots' KV bases, and the memory of a layout.
+// Device-free and header-only. probe (tools/probe/probe_batch_step) and
 // runtime::Engine's sequence slots (Engine::verify_rows, runtime::build_rows) use it; the planner's own arithmetic
-// for the engine's sequences is runtime::plan_pool (memory_plan.h) - batch_memory below is section 9.1's method,
+// for the engine's sequences is runtime::plan_pool (memory_plan.h) - batch_memory below is the layout method,
 // which tests/runtime/pool_plan_test reconciles it with byte for byte.
 //
-// **The device layout.** BatchRowTable is 1 KB of shared memory (32 rows since plan 40a Task 3) the host writes before a replay; the kernels'
+// **The device layout.** BatchRowTable is 1 KB of shared memory (32 rows) the host writes before a replay; the kernels'
 // BATCH_ROWS builds (gdn_step.cl, attn.cl, attn_v2.cl, kv8.cl) read row m's words at m * kBatchRowWords with the
 // indices of src/kernels/CMakeLists.txt's BROW_DEFINES (kernels::batch_row, src/kernels/batch_kernels.h - the host
 // mirror, static_asserted against this struct there). The row count is the list's Control::n_active, as for every
 // kernel of the list.
 //
 //   pos      the row's position in its sequence (RoPE, the causal bound, the conv ring's slot)
-//   kv_base  the slot's first position in the KV allocation: the row's K / V row is kv_base + pos (plan 19v3b Task 0:
+//   kv_base  the slot's first position in the KV allocation: the row's K / V row is kv_base + pos (
 //            with the page table, that position's page in the table - the paged builds look the row up there)
 //   src      the GDN state index read at the slot's FIRST row (index 0 = PersistentBuffers::gdn_state, i >= 1 the
 //            pool's slot i - 1); later rows of the slot carry the state in registers
 //   dst      the GDN state index the state after THIS row is written to
 //   slot     the slot (its conv ring; rows of one slot are contiguous - a run)
-//   pend     plan 40a, the DEFERRED row build: the slot's Control::gdn_pend before the step (its committed rows the
+//   pend     the DEFERRED row build: the slot's Control::gdn_pend before the step (its committed rows the
 //            run replays first, and their parity); dst is then unused - no per-row state is written
 #include <algorithm>
 #include <cstddef>
@@ -39,7 +39,7 @@ namespace runtime {
 
 struct BatchRow {
   uint32_t pos = 0, kv_base = 0, src = 0, dst = 0, slot = 0;
-  uint32_t pend = 0;   // plan 40a: the slot's pending delta-net rows, count | parity << 8 (the deferred row build)
+  uint32_t pend = 0;   // the slot's pending delta-net rows, count | parity << 8 (the deferred row build)
   uint32_t pad[2] = {0, 0};
 };
 inline constexpr uint32_t kBatchRowWords = 8;
@@ -51,16 +51,16 @@ static_assert(sizeof(BatchRowTable) == 1024, "the table is 32 rows of 32 B");
 // A step's rows on the host (make_rows): at most the table's.
 using RowTable = std::inplace_vector<BatchRow, DecodeScratchDims::kWideRowsM>;
 
-// One slot of a layout: its positions and whether it carries the MTP head's state (spec 13 §9.2: the engine's MTP
+// One slot of a layout: its positions and whether it carries the MTP head's state (the engine's MTP
 // setting holds for every slot of a served layout; the planner's arithmetic below takes it per slot so the
-// alternatives §9.2 rules out can be priced too).
+// alternatives that were ruled out can be priced too).
 struct SlotSpec {
   uint32_t max_len = 0;
   bool mtp = true;
 };
 
 // The slots' KV ranges: slot s at the positions after slots 0..s-1 - with several slots each range whole KV pages
-// (plan 19v3b Task 0): the engine's regions of the pool's page table (spec 31), and batch_memory's layouts.
+//: the engine's regions of the pool's page table, and batch_memory's layouts.
 struct BatchLayout {
   std::vector<SlotSpec> slots;
   uint32_t kv_len(uint32_t slot) const {   // the positions slot `slot`'s range takes
@@ -85,17 +85,17 @@ struct BatchLayout {
 struct RowRun {
   uint32_t slot = 0, pos = 0, rows = 1, src = 0;
   std::inplace_vector<uint32_t, DecodeScratchDims::kM> dst;
-  uint32_t pend = 0;   // plan 40a: the slot's pending rows word (BatchRow::pend), the deferred row build
+  uint32_t pend = 0;   // the slot's pending rows word (BatchRow::pend), the deferred row build
 };
 using RowRuns = std::inplace_vector<RowRun, DecodeScratchDims::kWideRowsM>;   // a step's runs: one row each at least
 
 // The rules a table keeps - the kernels assume them and check none:
-//   1..kWideRowsM rows (plan 40a Task 3), a run at most kM; a slot < the layout's, a row's position < its slot's max_len,
+//   1..kWideRowsM rows, a run at most kM; a slot < the layout's, a row's position < its slot's max_len,
 //   kv_base the slot's;
 //   a slot's rows contiguous (one run per slot), at consecutive positions, with one src;
 //   every dst distinct, and no dst another run's src (every work-group walks the runs in order, so a later run would
 //   read a state an earlier run of the same step had overwritten; its OWN src it may write - the tile is read first).
-//   `deferred` (plan 40a, the DEFERRED row build): no row writes a dst - every dst is its run's src, unchecked.
+//   `deferred` (the DEFERRED row build): no row writes a dst - every dst is its run's src, unchecked.
 inline void check_rows(std::span<const BatchRow> rows, const BatchLayout& lay, bool deferred = false) {
   auto fail = [](const std::string& w) { throw std::invalid_argument("runtime::check_rows: " + w); };
   if (rows.empty() || rows.size() > DecodeScratchDims::kWideRowsM)
@@ -171,7 +171,7 @@ inline std::vector<uint32_t> run_lengths(std::span<const BatchRow> rows) {
   return n;
 }
 
-// --- the memory of a layout (spec 13 §9.1's method) --------------------------------------------------------------
+// --- the memory of a layout --------------------------------------------------------------
 //
 // The code's own formulas (buffer_sizes.h, memory_plan.h) per slot and shared:
 //   kv       per slot, K and V at the slot's max_len over the FA layers + the MTP head's layer when the slot has MTP
@@ -212,7 +212,7 @@ inline BatchMemory batch_memory(const model::ModelDesc& d, const std::vector<Slo
   return m;
 }
 
-// One long slot and `n - 1` short ones, every slot's MTP as given (spec 13 §9.1's layouts).
+// One long slot and `n - 1` short ones, every slot's MTP as given (layouts).
 inline std::vector<SlotSpec> main_and_short(uint32_t n, uint32_t main_len, uint32_t short_len, bool mtp) {
   std::vector<SlotSpec> v{{main_len, mtp}};
   for (uint32_t i = 1; i < n; ++i) v.push_back({short_len, mtp});
@@ -220,7 +220,7 @@ inline std::vector<SlotSpec> main_and_short(uint32_t n, uint32_t main_len, uint3
 }
 
 // The largest n <= max_n whose main_and_short layout fits `budget` bytes (the device less the reserve); 0 if none
-// (spec 13 §9.2: the number the refusal names).
+// (the number the refusal names).
 inline uint32_t largest_batch(const model::ModelDesc& d, uint32_t max_n, uint32_t main_len, uint32_t short_len,
                               bool mtp, KvCache kv, size_t weights, size_t mtp_head, size_t budget) {
   for (uint32_t n = max_n; n >= 1; --n)

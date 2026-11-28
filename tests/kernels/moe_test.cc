@@ -1,4 +1,4 @@
-// Spec 15c: src/kernels/moe.cl on the card, at Ornith's shape (256 experts, top-8,
+// src/kernels/moe.cl on the card, at Ornith's shape (256 experts, top-8,
 // hidden 2048, expert 512), against tests/kernels/moe_ref.h. Needs a B70; no checkpoint.
 //
 //   1. the router || shared-gate GEMV (gemv_bf16 at N 272, {16, 16}) and moe_route on
@@ -9,7 +9,7 @@
 //   3. moe_gate_up with a FORCED route row - ids {255, 0, 17, 128, 1, 200, 64, 3} and
 //      the shared expert as slot 8 - every slot's h against ITS expert's reference: each
 //      expert's weights are distinct, so a wrong id read or a wrong block stride shows as
-//      one slot wrong, named (spec 15c Review Focus 2);
+//      one slot wrong, named;
 //   4. moe_down on the device h: the weighted sum in fixed slot order, the shared
 //      expert by its gate, the residual fold, against the reference (<= 2 bf16 ulps);
 //   5. bitwise determinism: the gate_up + down pair replayed from the same inputs gives
@@ -103,7 +103,7 @@ const moe_ref::Shape kS = moe_ref::ornith_shape();
 
 // ids exactly the reference's - except at the top-k boundary when the reference's k-th
 // and (k+1)-th probabilities are within the host / device `exp` slack (a near-tie: R2's
-// tolerance case, spec 15 §5), where only the first top_k - 1 are compared.
+// tolerance case), where only the first top_k - 1 are compared.
 void check_route(const std::vector<uint32_t>& row, const moe_ref::Route& want, const char* what) {
   const float pk = want.p[kS.top_k - 1];
   const bool near_tie = pk != want.p9 && pk - want.p9 <= 1e-5f * want.p9;

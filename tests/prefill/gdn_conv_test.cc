@@ -1,4 +1,4 @@
-// pf_gdn_conv.cl's four entry points - `gdn_chunk` part A (plan 6b Task 6):
+// pf_gdn_conv.cl's four entry points - `gdn_chunk` part A:
 // the explicit ring seed/writeback, the batched conv1d + SiLU, the q/k l2norm
 // and the head scalars with the intra-chunk cumulative gate.
 //
@@ -30,7 +30,7 @@
 //   6. the chunk-boundary reset: `gc` restarts at every multiple of 64. A
 //      running cumsum across the whole call is the single most likely
 //      transcription error in this task, so it is asserted directly.
-//   7. **ruling A27's bar: `pf_gdn_conv` BITWISE IDENTICAL to
+//   7. **bar: `pf_gdn_conv` BITWISE IDENTICAL to
 //      `pf_gdn_conv_legacy`**, the kernel exactly as it stood before the
 //      position range was blocked. The rewrite moves no rounding point and
 //      re-associates no sum, so bit equality is the pre-registered outcome
@@ -74,7 +74,7 @@ constexpr uint32_t kConvGroups = R::kConvRows / 256;   // 40
 constexpr size_t kSmallFloats = R::kDtBiasOff + R::kHeads;
 
 // The fixture is the one pre-registered in
-// docs/prefill-l1-preregistration-2026-09-05.md §2.3 - a gate in the
+// docs/prefill-l1-preregistration-2026-09-05.md - a gate in the
 // long-memory regime the real checkpoint is in (negA in [-4,-1], dt_bias -4 =>
 // decay ~ 0.92..0.99), not a degenerate one where the state resets every
 // position and every path agrees trivially.
@@ -356,7 +356,7 @@ int main() {
     std::puts("case 6: gc restarts at every 64-boundary");
   }
 
-  // --- 7. ruling A27's bar: BITWISE IDENTITY to the pre-rewrite kernel ------
+  // --- 7. bar: BITWISE IDENTITY to the pre-rewrite kernel ------
   // `pf_gdn_conv` was re-partitioned over the position range (grid.y = position
   // blocks) and moves no rounding point, so the pre-registered bar is not a
   // band but bit equality against `pf_gdn_conv_legacy`, which is the kernel

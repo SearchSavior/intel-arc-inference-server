@@ -1,5 +1,5 @@
 // pf_gemm_small - pf_gemm (pf_gemm.cl, TRANSB 0, plain and SILU_EPI) for a chunk of few rows
-// (open-work 3a). pf_gemm gives every 256 x 256 output tile one work-group of 32 sub-groups
+// (the short-chunk path). pf_gemm gives every 256 x 256 output tile one work-group of 32 sub-groups
 // (8 m x 4 n, each 32 m x 64 n), so a 1024-column slab is 4 work-groups for any chunk up to 256
 // rows: 4 of the 32 Xe cores, each doing a whole 256-row tile's DPAS for the few rows the chunk
 // has. Here a sub-group owns NA row blocks of 8 (8 NA rows) x NB 16-column atoms, a work-group
@@ -10,7 +10,7 @@
 // **Bit-identical to pf_gemm.** Each accumulator (one 8-row block x one 16-column atom) starts
 // at zero and takes the same DPAS chain pf_gemm's does - per 32-k tile, the k16 half ks = 0
 // then 1, intel_sub_group_bf16_bf16_matrix_mad_k16 on the same A rows and B columns - and a
-// DPAS output row depends only on its own A row (spec 28's property R), so neither the row
+// DPAS output row depends only on its own A row (property R), so neither the row
 // block's neighbours nor the tile shape change a value. The epilogues are pf_gemm's, the SiLU
 // chain copied verbatim from pf_gemm.cl / pf_prep.cl (the numerics contract; edit together).
 // tests/prefill/pf_gemm_test.cc holds the equality at every built variant.

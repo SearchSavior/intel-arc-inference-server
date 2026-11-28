@@ -1,6 +1,6 @@
 #!/bin/bash
-# Spec 9 P0 (plan 9a): the int8 lm_head probe's production run, on the GPU machine, from the repo root.
-#   tools/probe/detach.sh $B70_DATA/logs/probe/spec9a.log tools/oracle/lm_head_probe.sh
+# the int8 lm_head probe's production run, on the GPU machine, from the repo root.
+#   tools/probe/detach.sh $B70_DATA/logs/probe/lm_head_probe.log tools/oracle/lm_head_probe.sh
 # Stages its inputs into $B70_DATA/oracle-out/qwen38/lm-head-probe/ (run_in_container.sh mounts it):
 #   - golden: the three prompts + the 32 greedy golden tokens of the W4A16 g64
 #     checkpoint ($B70_DATA/oracle-out/qwen38/golden/*.tokens);

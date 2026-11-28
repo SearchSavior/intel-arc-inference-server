@@ -1,5 +1,5 @@
 #pragma once
-// Spec 19e (spec 19 §3 C, plan 19e Task 2, Review Focus 2-3): the prompt-lookup proposer's
+// The prompt-lookup proposer's
 // matcher. Pure host code over a request's committed ids, no device; unit-tested by
 // tests/server/prompt_lookup_test.cc against a brute-force reference.
 //
@@ -13,7 +13,7 @@
 // the end of s it continues from its own drafts (an LZ77 overlapping copy), so a run of one
 // id, or a short period, drafts the run on. A draft never crosses a boundary() (below).
 //
-// **How (Review Focus 2: O(1) amortised per appended id, never a device stall).** Hash chains
+// **How (O(1) amortised per appended id, never a device stall).** Hash chains
 // as zlib keeps them, at six key lengths k in kLevels = 2, 4, 8, 16, 32, 64: for every k, a
 // bucket table over a 64-bit rolling hash of the last k ids gives the most recent position
 // whose last k ids hash there, and prev[k][p] the one before it in the same bucket.
@@ -80,7 +80,7 @@ class PromptLookup {
     bool truncated = false;    // a walk stopped at max_candidates or max_steps
   };
   // n in [kMinMatch, max_match]; throws std::invalid_argument otherwise.
-  // `source_before` (spec 19f, lookup inside DFlash): only ends e whose continuation's source
+  // `source_before` (lookup inside DFlash): only ends e whose continuation's source
   // s[e + 1] lies before it (e + 1 < source_before) are candidates - the answer is the
   // definition above over those ends. The skipped (more recent) ends do not spend
   // max_candidates / max_steps; they are at most size() - source_before chain steps a level.
@@ -113,7 +113,7 @@ class PromptLookup {
   uint32_t next_boundary_ = 0xFFFFFFFFu;
 };
 
-// Spec 19e: index a request (the server's matcher and each scheduler slot's). Without history (`keep` 0) the matcher is
+// index a request (the server's matcher and each scheduler slot's). Without history (`keep` 0) the matcher is
 // reused from the longest common prefix of what it holds (the previous request's prompt and kept ids) and this prompt -
 // an agentic turn re-sends the conversation, so the tail is all that is new. With history it is rebuilt: the earlier
 // requests' generated ids, each behind a boundary, then the prompt (the prompt's matches are the more recent on ties).

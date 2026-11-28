@@ -2,7 +2,7 @@
 // residual add + RMSNorm, SiLU·mul over gate‖up, and the GDN gated head norm.
 // Three entry points in one file; variants are `-D`.
 //
-// **Rounding discipline** (plan 3 Task 2; docs/12-kernels.md). The oracle is
+// **Rounding discipline** (docs/12-kernels.md). The oracle is
 // torch, and torch rounds per op: a linear's output is bf16, and every
 // elementwise op widens to fp32 internally and rounds its result back to bf16.
 // These kernels do the same, so the engine's residual stream stays comparable
@@ -20,8 +20,7 @@
 //
 //   1. **`1.0f / sqrt(x)`, never `rsqrt(x)`.** `rsqrt` is a ~2 ulp
 //      approximation with no cross-implementation guarantee; correctly rounded
-//      `sqrt` plus a correctly rounded divide is reproducible on the host
-//      (controller ruling 2026-08-25).
+//      `sqrt` plus a correctly rounded divide is reproducible on the host.
 //   2. **The square-accumulate is an explicit `fma`.** `sum += v*v` may or may
 //      not be contracted into a fused multiply-add by either compiler; writing
 //      the fusion explicitly on both sides removes the question.
@@ -45,7 +44,7 @@
 #define S_PREV 0          /* prep_res_norm's split-K slice count; 0 = no mixer */
 #endif
 
-// The two-stage split of prep_res_norm (spec 1.5 lever L1). `FOLD_G` is stage
+// The two-stage split of prep_res_norm. `FOLD_G` is stage
 // A's work-group count and therefore the number of fp32 partial sums-of-squares
 // it writes; `NORM_G` is how many of them stage B folds (it must equal the
 // FOLD_G of the stage-A launch that fed it) and `NORM_WGS` is stage B's own
@@ -63,7 +62,7 @@
 #define NORM_WGS 20
 #endif
 
-// Spec 8 (plan 8b), both off by default so every existing binary is unchanged:
+// both off by default so every existing binary is unchanged:
 //   X_STRIDE    prep_norm_finish's output row pitch (default K). The MTP head writes its
 //               two pre-fc norms into the two halves of one [M][10240] row (fc's input).
 //   ZERO_RESID  prep_res_fold treats the residual as zero: `resid = rne(Σ partials)`, the
@@ -75,7 +74,7 @@
 #ifndef ZERO_RESID
 #define ZERO_RESID 0
 #endif
-// PERF-84, off by default so every existing binary is unchanged:
+// off by default so every existing binary is unchanged:
 //   PRE_FC_PAIR  the MTP head's two pre-fc norms in one fold and one finish: grid (2 x G, M), group g < G the first
 //                source (`resid`, the embedding -> x[0:K]), g >= G the second (`resid2`, the hidden -> x[K:2K] with
 //                `norm_w2`), the second half's Σx² chunks at sumsq + G·M. Each half's arithmetic and reduction order
@@ -98,28 +97,28 @@
 
 // prep_silu_mul's shapes are the model's and never vary (M is its whole variant
 // space): gate‖up is 2 × 17408 columns interleaved in 16-column blocks, split-K
-// S = 8 (Task 4's measured production map, model::Qwen35's table).
+// S = 8 (measured production map, model::Qwen35's table).
 // SILU_S is a *copy* of GateUp.S and this file cannot see the table it copies.
 // runtime::Capture::check_sizes (src/runtime/capture.cc) asserts the pair at
 // capture time, so a retune in model/qwen35.cc throws there rather than making
 // this loop sum the wrong number of slices in silence.
 #ifndef SILU_S
-#define SILU_S 8          /* gate||up's split-K; spec 8's bf16 MTP gate||up is 1 */
+#define SILU_S 8          /* gate||up's split-K; bf16 MTP gate||up is 1 */
 #endif
-// Spec 14: the MLP intermediate is a per-model define. Unset (every Qwen3.8
+// the MLP intermediate is a per-model define. Unset (every Qwen3.8
 // binary's command line, unchanged) it is 17408, and the two #defines below are
 // token for token what they always were. Any other value is refused rather than
 // guessed.
 #if !defined(INTERMEDIATE) || INTERMEDIATE == 17408
 #define SILU_N 17408
 #define SILU_FUSED_N 34816
-#elif INTERMEDIATE == 8704   /* spec 17b: Qwen3.8's MLP half on one card under tensor parallel */
+#elif INTERMEDIATE == 8704   /* Qwen3.8's MLP half on one card under tensor parallel */
 #define SILU_N 8704
 #define SILU_FUSED_N 17408
 #else
 #error "INTERMEDIATE: only 17408 (Qwen3.8) and 8704 (Qwen3.8 per TP card) are built"
 #endif
-// Item 42: one output a lane - 68 work-groups cover 17408 (34 at the TP card's 8704). 4096 (5 work-groups, 16 outputs
+// One output a lane - 68 work-groups cover 17408 (34 at the TP card's 8704). 4096 (5 work-groups, 16 outputs
 // a lane) measured 11.8 us a launch on Qwen3.8 at M = 1; the per-element chain is unchanged, so every output keeps its
 // bits. runtime/capture.cc's kSiluChunk is the host's copy.
 #define SILU_CHUNK 256
@@ -128,7 +127,7 @@
 // column 10240, split-K S = 1; 48 v-heads of 128 (model::Qwen35).
 // GATED_S is a *copy* of QkvZ.S; runtime::Capture::check_sizes
 // (src/runtime/capture.cc) asserts the pair at capture time - see SILU_S above.
-// Spec 15c: another model's GDN heads come in as -DGDN_K_HEADS / -DGDN_V_HEADS (the
+// another model's GDN heads come in as -DGDN_K_HEADS / -DGDN_V_HEADS (the
 // binary is `_GK<k>V<v>`, kernels::gdn_suffix); unset, the four lines below are
 // Qwen3.8's, token for token. Ornith 16 / 32: 32 heads, qkv||z 12288, z at 8192.
 #define GATED_S 1
@@ -156,7 +155,7 @@
 // before it stays bit-comparable.
 inline float silu_f32(float x) { return x / (1.0f + exp(-x)); }
 
-// Spec 21-QFN-v1c: Qwen3.8-Flash-Next's gated norm multiplies by sigmoid(z) (`output_gate_type: sigmoid`, M:491-493)
+// Qwen3.8-Flash-Next's gated norm multiplies by sigmoid(z) (`output_gate_type: sigmoid`, M:491-493)
 // where Qwen3.5 / Ornith multiply by silu(z): -DGDN_GATE_SIGMOID=1 builds prep_gated_head_M<M>_SIG with the
 // sigmoid as 1 / (1 + exp_torch(-z)) (Sleef's expf u10 step for step, eager_attn_ref.h's - the host twin is
 // tests/kernels/qwen4exp_ref.h gated_head_sig, bitwise) and FP_CONTRACT off from here on in that binary only.
@@ -239,8 +238,8 @@ __kernel void prep_res_norm(__global const float* restrict partials,
 }
 
 // ---------------------------------------------------------------------------
-// prep_res_fold / prep_norm_finish - prep_res_norm in two launches (spec 1.5
-// lever L1). Same maths, one Σ apart, and 320 subgroups instead of 16.
+// prep_res_fold / prep_norm_finish - prep_res_norm in two launches.
+// Same maths, one Σ apart, and 320 subgroups instead of 16.
 //
 // **Why two kernels.** RMSNorm's mean is over the whole row, so a single kernel
 // cannot split the row across work-groups: the work-group IS the reduction

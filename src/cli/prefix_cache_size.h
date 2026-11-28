@@ -1,5 +1,5 @@
 #pragma once
-// b70-serve --prefix-cache-gb auto|N: how much SYSTEM RAM the prefix cache pins (spec 7).
+// b70-serve --prefix-cache-gb auto|N: how much SYSTEM RAM the prefix cache pins.
 //
 // The prefix cache is pinned host memory, not GPU memory: every prefill writes through to it
 // and a restore copies back from it, so the card's size never limits it - the machine's RAM

@@ -58,7 +58,7 @@ Context::~Context() {
 
 namespace {
 // The GPUs of `driver`, in enumeration order - the same filter the primary constructor
-// applies, for the spec 16b additions below.
+// applies, for the additions below.
 std::vector<ze_device_handle_t> gpus_of(ze_driver_handle_t driver) {
   uint32_t n_dev = 0;
   ZE_CHECK(zeDeviceGet(driver, &n_dev, nullptr));
@@ -106,7 +106,7 @@ bool Context::can_access_peer(const Context& other) const {
 }
 
 namespace {
-// Moved from Engine::memory_line() (spec 6), unchanged: every memory the device
+// Moved from Engine::memory_line(), unchanged: every memory the device
 // reports, summed - one HBM/GDDR region on the B70 (32.530 GB).
 size_t device_memory(ze_device_handle_t dev) {
   uint32_t n = 0;

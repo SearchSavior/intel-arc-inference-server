@@ -8,7 +8,7 @@ template, or wondering why a prompt's ids differ from what another implementatio
 (byte-pair encoding: text is split into bytes and frequent byte pairs are merged into vocabulary entries), a Jinja
 chat template (the model's own script for laying out roles, tools and thinking markers as text), and a
 detokeniser that streams partial UTF-8 safely. For each of them, owning every dependency and shipping something
-that works today pull in opposite directions. The choices below say which way each one went.
+that works pull in opposite directions. The choices below say which way each one went.
 
 ## What the checkpoint ships
 

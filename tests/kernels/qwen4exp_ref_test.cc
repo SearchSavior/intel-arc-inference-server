@@ -1,22 +1,22 @@
-// Spec 21-QFN-v1c Task 1: tests/kernels/qwen4exp_ref.h (the Qwen3.8-Flash-Next kernels' host twin) against
+// tests/kernels/qwen4exp_ref.h (the Qwen3.8-Flash-Next kernels' host twin) against
 // tools/oracle/qwen4exp_fixture.py's outputs (tests/kernels/qwen4exp_fixture.h: qwen4exp_ref.py's restated ops and
-// transformers 5.19.0's qwen4_exp modules) and against the semantics' properties (plan 21-QFN-v1c Review Focus 1-5).
+// transformers 5.19.0's qwen4_exp modules) and against the semantics' properties.
 // Host only. The fixture's inputs come from the hash both sides share (q4ref::fixture_val).
 //
 //   (a) HC: the grouped norm of a coarse H bitwise; every elementwise step bitwise from torch's own previous
 //       output (silu(down / 4), the inject, sigmoid(up), the mean of the 4 streams); the two linears through
 //       this file's sums within one bf16 ulp (counted: torch's GEMM order is its own); the combine bitwise; inj
-//       0 makes a block vanish and 2 doubles it; Review Focus 1 - three layers in the reference's order and in the
+//       0 makes a block vanish and 2 doubles it; three layers in the reference's order and in the
 //       fused kernel order (the pending combine folded by the NEXT combine_norm, the PLE layer's _NN, the final
 //       mixer's), H bitwise after every layer
 //   (b) PLE: the ids of 64 positions bitwise (the EOS rule, positions 0 / 1, the id 248319); the block over 10
 //       positions through the conv ring (rows p - 9, p - 6, p - 3, zero before 0) within 2 bf16 ulps of torch
 //       (counted: the norms and the gate's dot are fine-valued sums)
 //   (c) the indexer: q heads normed + roped bitwise at 0, 2047, 2050, 2051, 9000; compressed keys bitwise; the
-//       loader's RoPE table against transformers' bf16 cos / sin (counted); Review Focus 3 - the 8-slot tail
+//       loader's RoPE table against transformers' bf16 cos / sin (counted); the 8-slot tail
 //       ring at 1 and 4 rows a launch gives every block's key from its own raw keys, once
 //   (d) the scores bitwise; the selection = the ruled one (score desc, block asc) on every crafted row, torch's
-//       topk apart only inside exact ties; Review Focus 2's rows - 2049, 2050 (identity), 2051 (the first cut),
+//       topk apart only inside exact ties; rows - 2049, 2050 (identity), 2051 (the first cut),
 //       (p + 1) % 4 == 0, tails 0 and 3, the count 2048 + tail, the list ascending
 //   (e) the route: ids = the ruled order exactly (torch's topk differs only inside exact ties of p), weights
 //       within one bf16 ulp, the shared gate bitwise; the -1e30 row selects its ten
@@ -154,7 +154,7 @@ void test_hc() {
               "from torch's GEMM order; inj 0 vanishes, 2 doubles\n", dd.differ, dx.differ);
 }
 
-// Review Focus 1: three layers (layer 1 the PLE layer) in the reference's order and the fused order. The mixer
+// three layers (layer 1 the PLE layer) in the reference's order and the fused order. The mixer
 // and the MoE are stand-ins (y = rne(0.75 x) and rne(-0.5 x)); the PLE block a stand-in that adds rne(H / 8).
 void test_fused_order() {
   const HcWeights W = hc_weights();
@@ -331,7 +331,7 @@ void test_indexer() {
     for (uint32_t k = 0; k < 64; ++k) rope_diff += table[size_t(4 * fx::kKeyBlocks[i]) * 64 + k] != cs[k];
   }
   CHECK(rope_diff == 0);
-  // Review Focus 3: the 8-slot tail ring - rows in launches of 1 and of 4; a completing row forms its block's key
+  // the 8-slot tail ring - rows in launches of 1 and of 4; a completing row forms its block's key
   // from this launch's rows directly and the older rows from the ring (q4_qsa_prep's rule) - every key equals the
   // one formed from all raw keys.
   const uint32_t P = 41;
@@ -410,7 +410,7 @@ void test_select() {
       }
     }
   }
-  // Review Focus 2's rows on a strictly decreasing score row (no ties): 2049, 2050 identity; 2051 the first cut
+  // rows on a strictly decreasing score row (no ties): 2049, 2050 identity; 2051 the first cut
   // (513 complete blocks, p's own block a candidate - it loses: the lowest score); a row whose own block wins.
   std::vector<float> dec(700);
   for (uint32_t b = 0; b < dec.size(); ++b) dec[b] = 1000.0f - float(b);

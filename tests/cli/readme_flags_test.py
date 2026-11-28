@@ -3,7 +3,7 @@
 docs/18-development.md b70-decode's.
 
 Every flag a table names is the binary's (a b70-decode table's row that names `b70-serve` is b70-serve's), every flag
-either --help names is in a table, and a row of one flag whose default is one `literal` has the default --help gives.
+either --help names is in a table, and a row whose default cell holds one `literal` per flag has the defaults --help gives.
 Usage: readme_flags_test.py docs/17-running-models.md docs/18-development.md <b70-serve> <b70-decode>
 """
 import re
@@ -55,9 +55,11 @@ def main():
         for f in flags:
             if f not in helps[owner]:
                 bad.append(f"README names {f} for b70-{owner}, whose --help does not")
-        m = re.fullmatch(r"`([^`]+)`", cells[1])
-        if len(flags) == 1 and m and flags[0] in helps[owner] and helps[owner][flags[0]] != m.group(1):
-            bad.append(f"README's default of {flags[0]} is {m.group(1)}, b70-{owner} --help says {helps[owner][flags[0]]}")
+        literals = [l for l in re.findall(r"`([^`]+)`", cells[1]) if not l.startswith("-")]
+        if len(flags) == len(literals):
+            for f, lit in zip(flags, literals):
+                if f in helps[owner] and helps[owner][f] != lit:
+                    bad.append(f"README's default of {f} is {lit}, b70-{owner} --help says {helps[owner][f]}")
     for owner, h in helps.items():
         for f in h:
             if f not in named:

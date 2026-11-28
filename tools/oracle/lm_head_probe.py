@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""int8 per-row `lm_head` against the bf16 head, on the CPU (spec 9 P0, plan 9a).
+"""int8 per-row `lm_head` against the bf16 head, on the CPU.
 
     lm_head_probe.py dump <snapshot> --out H.safetensors --source NAME:CTX_IDS:CONT_IDS ...
         One teacher-forced forward of the main model (mtp_ref.build_main, the
@@ -7,7 +7,7 @@
         cont. Keeps the hidden AFTER the final norm (model.norm's output, the
         input to lm_head) on the decision rows len(ctx)-1 .. len(ctx)+len(cont)-1
         (every row that predicts a continuation token, plus the last one), bf16.
-        Review Focus 1 check, per source: the bf16 head applied here to the kept
+        Check, per source: the bf16 head applied here to the kept
         hidden against the model's own logits on the same rows, cosine.
         Rewrites OUT after every source, so a killed run keeps what it finished.
 

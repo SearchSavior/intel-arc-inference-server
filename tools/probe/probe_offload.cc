@@ -1,6 +1,6 @@
-// probe_offload - spec 22 P0 (plan 22a Task 2): everything the expert-offload tier depends on, measured on the GPU machine
+// probe_offload - everything the expert-offload tier depends on, measured on the GPU machine
 // before any engine work. One Level Zero binary on the repo's l0:: wrappers; device 1 is a view of device 0's
-// context (spec 16 decision 1: one context over both cards), so a host-USM range pinned once is read by both.
+// context (one context over both cards), so a host-USM range pinned once is read by both.
 //
 //   probe_offload <mode> [--dev 0|1|both] [options]      every result is one line `po <mode> dev=<d> key=value ...`
 //
@@ -10,11 +10,11 @@
 //                 `copy_ordinal=none` when absent); the first-byte latency of one 2.6 MB and of one 4-byte copy
 //                 (submit to fence). `--dev both`: one thread per card behind a start barrier, each and the aggregate.
 //   zc      P0.3  M = 1, a regular list of P launch pairs (gate||up then down, pair j routed to 10 distinct experts of
-//                 the card's 512-expert layer image, the pairs' experts disjoint); arms: A 21-QFN-v1c's binary over the VRAM
+//                 the card's 512-expert layer image, the pairs' experts disjoint); arms: A binary over the VRAM
 //                 image (control); B the table kernel (probe_offload_moe.cl) with an identity table over the same
 //                 VRAM; C every routed slot's entry a host-USM pointer (a byte copy of the image, pinned); D1-D3 1 / 2
 //                 / 3 of a pair's 10 slots on host; S the misses of D1-D3 / C staged by the copy queue into a VRAM
-//                 bounce buffer (an event), then B's kernel (decision 1's comparison, an upper bound: the host knows
+//                 bounce buffer (an event), then B's kernel (comparison, an upper bound: the host knows
 //                 the misses); K the realisable in-list staging (po_stage gathers host-entry slots into a bounce
 //                 buffer, then B's kernel over the launch table); the ceiling po_read_sum over the same bytes, host
 //                 and VRAM. A-vs-each as interleaved pairs after a ~0.5 s warm-up, median of --reps with the range;
@@ -32,8 +32,8 @@
 //                 2 GiB - the PLE's 16 + 16 shards and 48 per-layer mirrors of the experts not in VRAM (--resident-f,
 //                 0.80: 102 experts a layer, 266,342,400 B): where it fails, MemAvailable before / after, seconds per
 //                 GB; every piece tagged per 2 MiB page by the host and read back by po_page_check on each card.
-//                 Never above MemAvailable - 16 GiB (spec 7's rule).
-//   alias   P0.5  a model-sized allocation history on the card (18 layers' allocations at 21-QFN-v1b's sizes, the int8 head,
+//                 Never above MemAvailable - 16 GiB (rule).
+//   alias   P0.5  a model-sized allocation history on the card (18 layers' allocations at sizes, the int8 head,
 //                 the PLE pointer table; then freed), then one device arena of --arena-gb (22): po_page_tag writes a
 //                 salted tag at every 2 MiB page, po_page_check gathers them, the host compares; a second salt
 //                 confirms. A page holding another page's tag is an alias, printed with both addresses.
@@ -89,9 +89,9 @@ namespace {
 
 namespace qk = kernels::qwen4exp;
 
-constexpr size_t kPage = size_t(2) << 20;   // the alias check's page (spec 22 §1: xe mapped two 2 MiB pages)
+constexpr size_t kPage = size_t(2) << 20;   // the alias check's page (xe mapped two 2 MiB pages)
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
-constexpr size_t kMarginBytes = size_t(16) << 30;   // spec 7's rule: never above MemAvailable - 16 GiB
+constexpr size_t kMarginBytes = size_t(16) << 30;   // rule: never above MemAvailable - 16 GiB
 constexpr uint32_t kBf16Tenth = 0x3DCD0000u;         // fp32 bits of rne_bf16(0.1f): every routed weight
 constexpr const char* kTableVariant = "po_moe_M1_E512_T10_D2560_I640_SH4";
 constexpr const char* kHelperVariant = "po_kernels";
@@ -721,7 +721,7 @@ int zc_mode() {
       std::printf("po zc dev=%s card=%u P=%u arm=A d=0 basis=dev us=%.2f range=%.2f-%.2f runs=%zu routed_gbps=%.3f\n",
                   dv.label.c_str(), rigs[i]->card.index, P, tA[i], st.lo, st.hi, a_dev[i].size(), routed_bytes / tA[i] / 1e3);
     }
-    // the mixed-launch law (spec 22 §2: sum = serial, max = overlapped)
+    // the mixed-launch law (sum = serial, max = overlapped)
     for (size_t i = 0; i < rigs.size(); ++i) {
       const double a = tA[i], c = t_of[i][2];
       const double hslot = (c - a) / s.K;   // a slot moved to host adds this under the sum law
@@ -1222,7 +1222,7 @@ int pin_mode() {
     }
     return out;
   };
-  // Every 4 KiB page written (a lazily backed range is then populated - spec 7's probe_host_copy touches each page),
+  // Every 4 KiB page written (a lazily backed range is then populated - probe_host_copy touches each page),
   // then the tag at every 2 MiB page.
   const auto tag = [&](uint8_t* p, size_t bytes, uint32_t range) {
     for (size_t off = 0; off < bytes; off += 4096) p[off] = 0;
@@ -1278,7 +1278,7 @@ int pin_mode() {
     }
     std::printf("po pin dev=%s single_largest_gib=%.0f first_refused_gib=%.0f\n", dv.label.c_str(), good, bad);
   }
-  // 2. the whole model's host side: the PLE's 16 + 16 shards (bf16 scales: decision 7's default), then 48 per-layer
+  // 2. the whole model's host side: the PLE's 16 + 16 shards (bf16 scales: default), then 48 per-layer
   //    mirrors of the non-resident experts, every range in pieces of at most 2 GiB
   {
     struct Range {
@@ -1341,7 +1341,7 @@ int alias_mode() {
   const model::Qwen4ExpDesc& md = model::qwen4exp();
   Devices dv = open_devices(g_opt.dev);
   for (auto& c : dv.cards) {
-    {   // the allocation history: 18 layers at 21-QFN-v1b's per-tensor sizes, the int8 head, the PLE pointer table; freed
+    {   // the allocation history: 18 layers at per-tensor sizes, the int8 head, the PLE pointer table; freed
       std::vector<std::unique_ptr<l0::Mem>> hist;
       size_t total = 0;
       for (uint32_t l = 0; l < 18; ++l) {
@@ -1419,7 +1419,7 @@ int alias_mode() {
   return g_fail ? 1 : 0;
 }
 
-// --- peer (plan 21-QFN-v2a Task 5 Step 2) ---------------------------------------------------------------------------------
+// --- peer ---------------------------------------------------------------------------------
 // What a card can pull per expert-sized read from: its own VRAM, pinned host USM and the other card's VRAM over P2P -
 // by a kernel (po_read_sum, in place) and by the copy engine. Interleaved over the arms, median of --reps.
 struct PeerRead {   // one card's kernel reading `ptr`

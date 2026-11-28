@@ -1,4 +1,4 @@
-// ink_int8.cl - plan 41e: Inkling's int8 prompt linears (`--prefill-backend l0-int8`), PERF-58's h8 form at a 256-wide
+// ink_int8.cl - Inkling's int8 prompt linears (`--prefill-backend l0-int8`), h8 form at a 256-wide
 // rotation (hidden 2304 is nine 256 blocks, not whole 1024 ones). R_K = D_K blockdiag(H_256) / 16 over K, orthonormal,
 // D_K the signs of ink_sign below; x R_K . W R_K = x . W, so the GEMM (pf_int8.cl's pf_gemm_i8) multiplies int8
 // rotated rows by int8 rotated columns with the scales in its epilogue.

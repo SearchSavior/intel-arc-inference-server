@@ -31,7 +31,7 @@ DFlashDrafter::DFlashDrafter(l0::Context& ctx, loader::DFlashWeights w, uint32_t
          seqs > 1 ? seqs_rows(w_.format, bool(w_.candidate_head)) : kernels::dflash::kM),
       max_k_(checked_max_k(w_.desc, max_k)),
       project_(build_dflash_project(ctx, w_, b_)) {
-  // Spec 19d: the store's name for this drafter - its shapes, format and the two norms' weights as loaded.
+  // the store's name for this drafter - its shapes, format and the two norms' weights as loaded.
   std::vector<uint8_t> norms(w_.hidden_norm->size() + w_.final_norm->size());
   l0::CmdList imm = l0::CmdList::immediate(ctx);
   imm.copy(norms.data(), w_.hidden_norm->ptr(), w_.hidden_norm->size());
@@ -57,7 +57,7 @@ void DFlashDrafter::reset(l0::CmdList& imm) {
   if (b_.sessions.empty())
     b_.zero(imm);
   else
-    b_.zero_session(imm, cur_);   // plan 19v3b: the selected slot's session; the shared scratch is written before read
+    b_.zero_session(imm, cur_);   // the selected slot's session; the shared scratch is written before read
 }
 
 void DFlashDrafter::add_sessions(l0::Context& ctx, uint32_t n) {
@@ -72,7 +72,7 @@ void DFlashDrafter::add_sessions(l0::Context& ctx, uint32_t n) {
 l0::CmdList& DFlashDrafter::rows_projection(const std::vector<RowsCommit>& commits) {
   require(rows_project_ != nullptr, "rows_projection() without sessions");
   namespace kd = kernels::dflash;
-  // Plan 40a Task 4: the 8-row list while the commits fit it, else the kSeqsRows one (the table at that list's M).
+  // the 8-row list while the commits fit it, else the kSeqsRows one (the table at that list's M).
   uint32_t end = 0;
   for (const RowsCommit& c : commits) end = std::max(end, c.row0 + c.n);
   const uint32_t M = end <= kd::kM ? kd::kM : kd::kSeqsRows;
@@ -112,7 +112,7 @@ void DFlashDrafter::attach(Engine& e) {
   if (e.slots() > 1)
     seqs_draft_ = std::make_unique<CapturedStep>(
         build_dflash_draft_seqs(e.context(), w_, dflash_target(e.model()), b_, ctrls));
-  if (e.slots() > 1 && b_.draft_rows > kernels::dflash::kM)   // plan 40a Task 4: four blocks
+  if (e.slots() > 1 && b_.draft_rows > kernels::dflash::kM)   // four blocks
     seqs_draft_w_ = std::make_unique<CapturedStep>(build_dflash_draft_seqs(
         e.context(), w_, dflash_target(e.model()), b_, ctrls, {}, b_.draft_rows));
   engine_ = &e;
@@ -121,7 +121,7 @@ void DFlashDrafter::attach(Engine& e) {
 void DFlashDrafter::draft_rows(Engine& e, const std::vector<DraftRun>& runs) {
   require(engine_ == &e && seqs_draft_, "draft_rows() before attach() to an engine of several slots");
   namespace kd = kernels::dflash;
-  // Plan 40a Task 4: the runs packed into the 8-row list while they fit it, else each its own block of the
+  // the runs packed into the 8-row list while they fit it, else each its own block of the
   // kSeqsRows list (block i at rows kM i ..: every block's rows at the DPAS part's row block).
   uint32_t need = 0;
   for (const DraftRun& r : runs) need += r.k + 1;

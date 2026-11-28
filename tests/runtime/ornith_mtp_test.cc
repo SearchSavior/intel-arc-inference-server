@@ -1,20 +1,20 @@
-// Spec 15e's MTP gates on Ornith 1.5 35B-A3B, on the card (needs the Ornith int4
-// checkpoint; exit 77 - SKIP - without it, as 15c / 15d's tests do):
+// MTP gates on Ornith 1.5 35B-A3B, on the card (needs the Ornith int4
+// checkpoint; exit 77 - SKIP - without it, as Ornith's other tests do):
 //
 //   L   the lists: the head is the MoE head (its bf16 experts int4 g64 RTN at load, 771
 //       linears from the published head), its device bytes are loader::mtp_head_bytes; the
 //       verify lists are verify_launches() = 534 at M = 1..4, the drafts draft_launches() =
 //       22 (the head's FFN is the 4-launch MoE block);
-//   M2  (spec 15e Review Focus 3; spec 8 A6 on Ornith) from a prefilled state S0 and the
-//       true greedy drafts g[1..k], verify(k) for k = 1..3. Since spec 28b the verify rows'
+//   M2  (on Ornith) from a prefilled state S0 and the
+//       true greedy drafts g[1..k], verify(k) for k = 1..3. Now the verify rows'
 //       dense projections run gemm_sm (DPAS) and are no longer bitwise the M = 1 rows, so the
-//       bars are spec 28 N4 + N3 (as on Qwen3.8): every row r against the r-th plain step
+//       bars are (as on Qwen3.8): every row r against the r-th plain step
 //       from S0 (verify(0) + commit) - logits cosine >= 0.99999, GDN state slot cosine >=
 //       0.99999, its id equal or a golden near-tie of the plain row (tests/server/greedy_tie.h);
 //       the 40 layers' route rows against the plain step are RECORDED (identical rows counted:
 //       a router input that moved in the last bits may pick another expert at a near-tie); and
 //       N3 - every row of verify(k) BITWISE equal (logits, GDN slot, route rows) to the same
-//       row of verify(3) (M = 4): a row does not depend on M >= 2. (Before 28b: bitwise
+//       row of verify(3) (M = 4): a row does not depend on M >= 2. (Before gemm_sm: bitwise
 //       against the plain step - the MoE block at M rows routes each row as M = 1 does, which
 //       still holds, now under N3.)
 //   M3  greedy MTP is lossless (`--mtp K` == `--mtp 0`): K = 1, 2, 3 iterations (draft,
@@ -22,12 +22,12 @@
 //       WITHOUT the head (the plain decode list), 128 of them, on prose / code / cjk, after
 //       an l0-int8 prefill (which fills the head's KV through step_mtp_kv) - identical, or from
 //       the first divergence the f32 judge rejects no more of its ids than of the plain run's
-//       (spec 28 N6, the ruling 2026-11-03; tests/server/spec_judge.h), the golden
+//       (tests/server/spec_judge.h), the golden
 //       tie rule without a judge; M2's logits rows likewise by the f32 judge where one exists;
 //   H   the head's own MoE layer ran: after a draft, the MoE scratch's head slot (layer 40)
 //       holds a route row of 8 distinct expert ids < 256 whose weights sum to ~1.
 //
-// The acceptance rate and the verify cost at K = 1..3 (Review Focus 2) are printed, not
+// The acceptance rate and the verify cost at K = 1..3 are printed, not
 // gated - the test machine records them.
 //
 // usage: ornith_mtp_test <snapshot> <prompts dir> [lm_head form: bf16|int8]
@@ -126,7 +126,7 @@ Ref reference(Ctx& c, const Snap& s0, uint32_t T) {
       r.route.push_back(routes(c, 0));
     }
     c.e.commit(0, c.e.verify_ids()[0]);
-    if (keep) r.state.push_back(read(c, c.e.gdn_state_now(), c.gdn_bytes));   // PERF-51: the committed state
+    if (keep) r.state.push_back(read(c, c.e.gdn_state_now(), c.gdn_bytes));   // the committed state
     r.g.push_back(c.ctl->cur_token[0]);
   }
   return r;
@@ -155,7 +155,7 @@ bool m2(Ctx& c, const Snap& s0, const Ref& ref, const char* what, const std::vec
         const std::string& head_form) {
   bool ok = true;
   const uint32_t kK = runtime::Engine::kMaxDraft;
-  // spec 28 N4 by the f32 judge: the context prompt + g[0 .. kK + 1]
+  // by the f32 judge: the context prompt + g[0 .. kK + 1]
   const spec_judge::RowJudge rj = spec_judge::open_rows(
       golden::ForcedJudge{}, std::string("ornith_mtp_m2_") + head_form + "_" + what, prompt,
       std::vector<uint32_t>(ref.g.begin(), ref.g.begin() + kK + 2), uint32_t(V));
@@ -163,7 +163,7 @@ bool m2(Ctx& c, const Snap& s0, const Ref& ref, const char* what, const std::vec
   std::vector<std::vector<uint8_t>> lg4(kK + 1), st4(kK + 1), rt4(kK + 1);
   for (int pass = 0; pass < 2; ++pass)
     for (uint32_t k = pass == 0 ? kK : 1; pass == 0 ? k == kK : k <= kK; ++k) {
-      // Row r's state: its slot after verify(k); with the deferred build (PERF-51: no per-row state) the committed
+      // Row r's state: its slot after verify(k); with the deferred build (no per-row state) the committed
       // state after verify(k) + commit(r).
       std::vector<std::vector<uint8_t>> rs;
       if (c.e.gdn_deferred())
@@ -239,13 +239,13 @@ std::vector<uint32_t> iterate(Ctx& c, uint32_t k, size_t* drafted, size_t* accep
 int main(int argc, char** argv) {
   const std::string snap = argc > 1 ? argv[1] : "";
   const std::string pdir = argc > 2 ? argv[2] : "tests/golden/prompts";
-  loader::LmHeadForm lm_head = loader::LmHeadForm::Int8;   // b70-serve's default (spec 9)
+  loader::LmHeadForm lm_head = loader::LmHeadForm::Int8;   // b70-serve's default
   if (argc > 3) CHECK(loader::parse_lm_head_form(argv[3], lm_head));
   try {
     (void)loader::resolve_snapshot(snap);
   } catch (const std::exception& e) {
-    std::printf("SKIP: no Ornith int4 checkpoint at '%s' (%s). None is published; spec 15a "
-                "decides its source - see the validation queue.\n",
+    std::printf("SKIP: no Ornith int4 checkpoint at '%s' (%s). None is published; its source "
+                "is still to be decided - see the validation queue.\n",
                 snap.c_str(), e.what());
     return 77;
   }

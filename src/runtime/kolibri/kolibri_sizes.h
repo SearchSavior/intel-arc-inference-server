@@ -9,25 +9,17 @@
 #include "runtime/memory_plan.h"
 #include "runtime/pipeline_plan.h"   // PpBalance, PpChoice, kPpDevices, the landing layout
 
-// Spec 20c: Kolibri-1's runtime allocations as device-free arithmetic, the planner over them
-// (`--max-len auto`, spec 6 §10) and the split by bytes (`--pipeline-split auto`, spec 16b's
+// Kolibri-1's runtime allocations as device-free arithmetic, the planner over them
+// (`--max-len auto`) and the split by bytes (`--pipeline-split auto`,
 // runtime::pp_balance - not a second rule) - the
 // KolibriBuffers constructor allocates exactly what these return, per device, and the plan adds the
 // same numbers up before anything is allocated. Host only (tests/runtime/kolibri_plan_test.cc).
 namespace runtime::kolibri {
 
-inline constexpr uint32_t kM = 1;   // Kolibri builds M = 1 only (no MTP head, spec 20 §1)
+inline constexpr uint32_t kM = 1;   // Kolibri builds M = 1 only (no MTP head)
 
-// Which decode attention every capture binds - kol_attn.cl's flash form or kol_attn_eager.cl's
-// eager form (the reference's bf16 chain). `B70_KOLIBRI_ATTN=flash|eager`, read at each call;
-// unset or empty is the default; anything else throws.
-enum class KolAttn { Flash, Eager };
-inline constexpr KolAttn kDefaultKolAttn = KolAttn::Flash;   // until the test machine A/B
-KolAttn kolibri_attn();
-const char* kol_attn_name(KolAttn a);
-
-// Spec 20e's snapshot runs' tensors (the snapshot section below), each claimed by exactly one sizes member's
-// gpu_state::Snapshot annotation (spec 39) - how KolibriEngine finds a run's allocation.
+// snapshot runs' tensors (the snapshot section below), each claimed by exactly one sizes member's
+// gpu_state::Snapshot annotation - how KolibriEngine finds a run's allocation.
 enum class SnapTensor : uint32_t { FullK, FullV, RingK, RingV };
 using KolSnap = gs::Snapshot<SnapTensor>;
 
@@ -38,7 +30,7 @@ using KolSnap = gs::Snapshot<SnapTensor>;
 //   ring_k/v     bf16 [its sliding layers][kRing][kv_heads][head_dim] each - 8 MiB a layer (K and V),
 //                335.5 MB for the 40 sliding layers (derived)
 // An empty group (a device with no full / no sliding layer) still allocates one 64-byte line.
-// Spec 39: KolibriBuffers holds one allocation of each name (with ScratchSizes' and EagerSizes').
+// KolibriBuffers holds one allocation of each name (with ScratchSizes').
 struct PersistentSizes {
   [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("load_state writes pos and n_active")]] size_t control = 0;
   [[=gs::kv, =gs::zero_on_reset, =KolSnap{SnapTensor::FullK}]] size_t full_k = 0;
@@ -104,12 +96,6 @@ static_assert(gs::sizes_problem<ScratchSizes, SnapTensor>().empty(), gs::sizes_p
 // runs its attention in two launches over the same parts).
 ScratchSizes scratch_sizes(const model::Kolibri1Desc& d, uint32_t M = kM);
 size_t partials_floats(const model::Kolibri1Desc& d);
-// Eager's score row, fp32 [M][q_heads][max_len]; 0 under flash.
-size_t attn_scores_bytes(const model::Kolibri1Desc& d, uint32_t max_len, KolAttn a = kolibri_attn());
-// Spec 39: KolibriBuffers' eager score row (attn_scores_bytes; no allocation under flash).
-struct EagerSizes {
-  [[=gs::scratch]] size_t attn_scores = 0;
-};
 inline constexpr uint32_t kRouteWords = 32;   // = kernels::kolibri::route::kWords
 inline size_t route_at(uint32_t layer) { return size_t(layer) * kM * kRouteWords * 4; }
 // The residual tap (debug): bf16 [layers][M][hidden] on every device (its layers' rows written).
@@ -123,24 +109,23 @@ struct DebugTap {
   TapAt at = TapAt::LayerOut;
 };
 
-// The hand-off (spec 16b's buffers through the descriptor-free layout): the residual row and the
+// The hand-off (buffers through the descriptor-free layout): the residual row and the
 // 20 norm sums cross. Device 0: nothing; device 1: the landing allocation.
 PpLandingLayout landing_layout(const model::Kolibri1Desc& d);
 size_t link_bytes(const model::Kolibri1Desc& d, uint32_t dev);
 
 // The decode list's launches on one device (the hand-off's copies and barriers excluded), and their sum:
 //   device 0  embed_gather + prep_res_fold SP0, then its layers
-//   a layer   15 (flash) / 17 (eager): kol_norm_finish, q||k||v GEMV, kol_attn_prep, decode + reduce
-//             (eager: score, softmax, P·V, reduce), o_proj GEMV, prep_res_fold _Z (a, Σa²), kol_post_add
-//             (post_attn_norm), kol_norm_finish, router GEMV, kol_route, kol_moe_gate_up, kol_moe_down,
+//   a layer   15: kol_norm_finish, q||k||v GEMV, kol_attn_prep, decode + reduce, o_proj GEMV, prep_res_fold _Z (a, Σa²),
+//             kol_post_add (post_attn_norm), kol_norm_finish, router GEMV, kol_route, kol_moe_gate_up, kol_moe_down,
 //             prep_res_fold SP0 (Σmo²), kol_post_add (post_ffn_norm)
 //   last      kol_norm_finish (model.norm), lm_head, the two argmax stages
-// 756 / 856 at 50 layers on one card AND on two (the cut is 16b's: device 0 ends with layer s-1's
+// 756 at 50 layers on one card AND on two (the cut is the pipeline split's: device 0 ends with layer s-1's
 // kol_post_add, which already wrote resid and the sums layer s's norm reads).
-size_t device_launches(const model::Kolibri1Desc& d, const model::KolPlacement& p, uint32_t dev, KolAttn a);
-size_t decode_launches(const model::Kolibri1Desc& d, const model::KolPlacement& p, KolAttn a);
+size_t device_launches(const model::Kolibri1Desc& d, const model::KolPlacement& p, uint32_t dev);
+size_t decode_launches(const model::Kolibri1Desc& d, const model::KolPlacement& p);
 
-// --- spec 20d: the prefill chunk ------------------------------------------------------------------
+// --- the prefill chunk ------------------------------------------------------------------
 // One chunk of at most kPfC positions (= kernels::kolibri::kPfC, checked in kolibri_prefill.cc): every
 // allocation KolibriPrefillScratch makes on a device, as device-free arithmetic. None depends on max_len
 // (the flash attention keeps no score scratch), so the prefill scratch is one constant per device.
@@ -186,7 +171,7 @@ uint32_t pf_batches_dn(const model::Kolibri1Desc& d);
 //   xg        bf16 [tmax x TM][hidden]          the gathered A, then down's y
 //   h         bf16 [tmax x TM][moe_inter]       gate||up's SiLU h
 //   w         bf16 kPfBatchBytes                the expert weight batch
-// Spec 39: KolibriPrefillScratch holds one allocation of each name.
+// KolibriPrefillScratch holds one allocation of each name.
 struct PrefillSizes {
   [[=gs::scratch]] size_t ids = 0;
   [[=gs::scratch]] size_t resid = 0;
@@ -213,7 +198,7 @@ struct PrefillSizes {
 static_assert(gs::sizes_problem<PrefillSizes, SnapTensor>().empty(), gs::sizes_problem<PrefillSizes, SnapTensor>());
 PrefillSizes prefill_sizes(const model::Kolibri1Desc& d);
 inline size_t pf_route_at(uint32_t layer) { return size_t(layer) * kPfC * kRouteWords * 4; }
-// The two-card prefill hand-off: a second runtime::PipelineLink over spec 16b's layout at
+// The two-card prefill hand-off: a second runtime::PipelineLink over layout at
 // chunk size - kPfC rows of the residual and the [kNormG][kPfC] sums (10.5 MB + 160 KB).
 PpLandingLayout pf_landing_layout(const model::Kolibri1Desc& d);
 size_t pf_link_bytes(const model::Kolibri1Desc& d, uint32_t dev);
@@ -225,7 +210,7 @@ size_t pf_link_bytes(const model::Kolibri1Desc& d, uint32_t dev);
 //             kol_pf_flash_attn, o_proj 3 slabs x 2, pf_res_fold _Z + kol_post_add, kol_norm_finish,
 //             the router GEMV, kol_route, sort, gather, gate||up 4 batches x (dequant + grouped GEMM),
 //             down 2 x 2, the combine, pf_res_fold SP0 + kol_post_add
-// 2252 at 50 layers on one card AND on two (the cut is 16b's: device 0 ends with layer s-1's
+// 2252 at 50 layers on one card AND on two (the cut is the pipeline split's: device 0 ends with layer s-1's
 // kol_post_add, whose rows and sums cross; device 1 starts at layer s's norm - nothing recomputed).
 size_t prefill_device_launches(const model::Kolibri1Desc& d, const model::KolPlacement& p, uint32_t dev);
 size_t prefill_chunk_launches(const model::Kolibri1Desc& d, const model::KolPlacement& p);
@@ -233,13 +218,13 @@ inline constexpr size_t kPrefillHeadLaunches = 5;   // fold + norm over the last
 
 // --- Kolibri DSpark: the verify lists (speculative decoding, KolibriEngine::enable_spec) ------------
 // The decode list at M = K + 1 rows, 2..8, one captured list per M and device (runtime/kolibri/kolibri_capture.h
-// build_verify), over its OWN scratch at kVerifyRows rows - a plain run allocates and binds exactly 20c's - plus a second
+// build_verify), over its OWN scratch at kVerifyRows rows - a plain run allocates and binds exactly Kolibri's - plus a second
 // Control block (control_hi: the attention's rows 4..M-1 at pos + 4, kol_attn.cl being built to M 4) and, two cards, a
 // verify link sized for 8 rows. Every kernel computes row m as at M = 1, so a verify row is decode's row at that position
 // (the GEMVs' and the norms' per-row order; kol_attn.cl's per-row key bound and absolute 64-key blocks).
 inline constexpr uint32_t kVerifyRows = 8;     // M <= 8: Control::cur_token's 8 ids, DSpark's block
 inline constexpr uint32_t kAttnRowsMax = 4;    // kol_attn.cl's M bound (kernels::kolibri::kAttnMaxM)
-// Spec 39: KolibriVerifyBuffers holds one allocation of each name - the scratch (scratch_sizes(d, kVerifyRows), the
+// KolibriVerifyBuffers holds one allocation of each name - the scratch (scratch_sizes(d, kVerifyRows), the
 // base) and control_hi (runtime::Control, shared memory; the host writes it before each verify).
 struct VerifySizes : ScratchSizes {
   [[=gs::scratch]] size_t control_hi = 0;
@@ -272,20 +257,20 @@ struct SpecReserve {
 };
 size_t spec_device_bytes(const model::Kolibri1Desc& d, const model::KolPlacement& p, uint32_t dev, const SpecReserve& s);
 
-// --- the split by bytes (16b's rule) -------------------------------------------------------------
+// --- the split by bytes (the pipeline-parallel rule) -------------------------------------------------------------
 // layer_bytes[l] = kol_layer_bytes(d).total() + (is_sliding(l) ? ring_bytes_per_layer : max_len x 2 x kv_n x 2)
 std::vector<size_t> pp_layer_bytes(const model::Kolibri1Desc& d, uint32_t max_len);
 // dev0_fixed = embedding + RoPE + decode scratch + control + link (device 0); dev1_fixed = final norm +
 // lm_head + RoPE + decode scratch + control + link (device 1) - then runtime::pp_balance. `prefill`
-// (spec 20d): both devices' fixed bytes also hold the prefill scratch and the prefill link.
+//: both devices' fixed bytes also hold the prefill scratch and the prefill link.
 // `spec` (Kolibri DSpark): the verify lists' and the drafter's bytes (spec_device_bytes) on each device.
-PpBalance pp_split(const model::Kolibri1Desc& d, uint32_t max_len, bool int8_head, KolAttn a = kolibri_attn(),
-                   bool prefill = false, const SpecReserve& spec = {});
+PpBalance pp_split(const model::Kolibri1Desc& d, uint32_t max_len, bool int8_head, bool prefill = false,
+                   const SpecReserve& spec = {});
 
 // --- the planner -----------------------------------------------------------------------------------
 // One device's plan in memory_line()'s components: model = its weights + its RoPE table; kv = its
-// full KV + its rings; decode_state = control + scratch (+ eager's score row) (+ the tap) + its link;
-// prefill_scratch (spec 20d, `prefill`) = prefill_sizes + its prefill link.
+// full KV + its rings; decode_state = control + scratch (+ the tap) + its link;
+// prefill_scratch (`prefill`) = prefill_sizes + its prefill link.
 struct DevicePlan : MemoryComponents {
   uint32_t device = 0;
   size_t weights = 0, rope = 0, link = 0, full_kv = 0, rings = 0;
@@ -293,7 +278,7 @@ struct DevicePlan : MemoryComponents {
 // `spec` (Kolibri DSpark): decode_state += the verify scratch, control_hi and link; drafter = the drafter + its replica on
 // the last device.
 std::vector<DevicePlan> plan(const model::Kolibri1Desc& d, const model::KolPlacement& p, uint32_t max_len,
-                             bool int8_head, bool debug_tap = false, KolAttn a = kolibri_attn(), bool prefill = false,
+                             bool int8_head, bool debug_tap = false, bool prefill = false,
                              const SpecReserve& spec = {});
 // The largest multiple of kMaxLenQuantum, at most min(cap, trained 262144), whose plan + reserve fits
 // EVERY device; 0 when not even min(kMinAutoMaxLen, cap) does.
@@ -313,16 +298,16 @@ bool fits_one_card(const model::Kolibri1Desc& d, bool int8_head, size_t device_b
 std::string describe(const std::vector<DevicePlan>& p, const model::KolPlacement& pl, uint32_t max_len,
                      const std::array<size_t, kPpDevices>& device_bytes, size_t reserve);
 
-// --- spec 20e: prefix-cache snapshots (spec 7's PrefixCache on Kolibri) ----------------------------
+// --- prefix-cache snapshots (PrefixCache on Kolibri) ----------------------------
 // What a session leaves behind between replays, besides `pos`: the 10 full layers' growing KV (the
 // cache's BLOCKS, as every model's) and the 40 sliding layers' rings. A query at position p reads the
 // keys (p - window, p] - its own key it writes itself - so the ring rows of positions [p - 512, p) are
-// the whole recurrent "state" (spec 7's word): 40 x 512 x (K + V) x kv_n x 2 B = 41,943,040 B at the
+// the whole recurrent "state" (word): 40 x 512 x (K + V) x kv_n x 2 B = 41,943,040 B at the
 // real shapes (derived), the same at every pos. Positions before 0 (a snapshot at p < 512) are zero
 // rows on the host, written back as zeros: the window never reads them, and a cold run's ring holds
 // zeros there too (reset). The routes, the RoPE table and the scratch are per step or constant.
 //
-// The HOST layouts (spec 16b's rule: --parallel pp's is --parallel 1's byte for byte, so an entry moves between one
+// The HOST layouts (rule: --parallel pp's is --parallel 1's byte for byte, so an entry moves between one
 // card and two unchanged - every layer is addressed through the placement, never by device order):
 //   state  [K | V][sliding layer, in layer order][state_positions(d)][kv_n] bf16, positions ascending
 //   kv     [K | V][full layer, in layer order][end - begin][kv_n] bf16 (runtime::Engine's order)
@@ -331,9 +316,8 @@ std::string describe(const std::vector<DevicePlan>& p, const model::KolPlacement
 // host for them (the device slots are not read), load_state copies the host's zeros into their slots.
 inline uint32_t state_positions(const model::Kolibri1Desc& d) { return d.window - 1; }   // 512
 // (SnapTensor, the runs' tensors, is declared before PersistentSizes.)
-static_assert(gs::snapshot_problem<SnapTensor, PersistentSizes, ScratchSizes, EagerSizes, VerifySizes, PrefillSizes>()
-                  .empty(),
-              gs::snapshot_problem<SnapTensor, PersistentSizes, ScratchSizes, EagerSizes, VerifySizes, PrefillSizes>());
+static_assert(gs::snapshot_problem<SnapTensor, PersistentSizes, ScratchSizes, VerifySizes, PrefillSizes>().empty(),
+              gs::snapshot_problem<SnapTensor, PersistentSizes, ScratchSizes, VerifySizes, PrefillSizes>());
 struct SnapRun {
   uint32_t device = 0;
   SnapTensor tensor = SnapTensor::FullK;

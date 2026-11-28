@@ -1,12 +1,12 @@
 #pragma once
-// Spec 17b: a tensor-parallel card's memory plan (`--parallel tp`) - runtime::plan over the card's descriptor
+// a tensor-parallel card's memory plan (`--parallel tp`) - runtime::plan over the card's descriptor
 // (model::tp_card_desc: half the heads' KV and GDN state, the scratch at the card's shapes; the loaded weights are the
 // card's, loader::load_tp's report) plus the crossing's buffers (runtime/tp_protocol.h: the landing buffer, the two
 // counter arrays, the state words, the folded row) in decode_state. Host arithmetic only (tests/runtime/tp_plan_test.cc).
-// Spec 17d: with the MTP head (`mtp`) its buffers (MtpDims::tp_sizes - the head's KV layer at its own heads) and its
-// prefill rows. Spec 17c: with `path.prefill` the card's prefill too - the one-card scratch at the card's shapes
+// with the MTP head (`mtp`) its buffers (MtpDims::tp_sizes - the head's KV layer at its own heads) and its
+// prefill rows. With `path.prefill` the card's prefill too - the one-card scratch at the card's shapes
 // (plan()'s PrefillPath term) and TpEngine's prefill buffers beside it (tp_prefill_extra_bytes); without it a
-// decode-only engine, ruling R7's plan.
+// decode-only engine, plan.
 #include <array>
 #include <vector>
 #include <cstddef>
@@ -18,14 +18,14 @@
 
 namespace runtime {
 
-// Spec 17c: the chunks a TP prefill has in flight (the wavefront's pair), and where it cuts a prompt of `n` ids from
+// the chunks a TP prefill has in flight (the wavefront's pair), and where it cuts a prompt of `n` ids from
 // absolute position `pos`: {position, rows} per chunk, in order, every two a pair - a pair takes up to 2 x `chunk`
 // rows and splits them on the 64-grid (the first chunk min(chunk, half rounded up to 64), never shorter than the
 // second), so a 2048-id prompt is two 1024-row chunks whose crossings hide behind each other's compute. `chunk` a
 // positive multiple of 64. Host arithmetic (tp_plan_test).
-// Spec 17d: `block` non-zero (a block hook is set) - a pair never crosses a snapshot point (runtime/prefill_chunks.h's
-// prefill_snapshot_point, open-work 29) at the pair's stride: its rows (2 x chunk) rounded up to whole `block`s, 4096
-// at the default 2048-row cap (plan 5d's rule (A): the blocks between are stored as KV by the hook's store call), and
+// `block` non-zero (a block hook is set) - a pair never crosses a snapshot point (runtime/prefill_chunks.h's
+// prefill_snapshot_point) at the pair's stride: its rows (2 x chunk) rounded up to whole `block`s, 4096
+// at the default 2048-row cap (rule (A): the blocks between are stored as KV by the hook's store call), and
 // `block` over the prompt's last `tail` positions (prefill_tail), where a pair is two half-block chunks and the hook
 // fires at every block end. `n` is the call's whole rest of the prompt.
 inline constexpr uint32_t kTpPrefillChunks = 2;
@@ -35,7 +35,7 @@ std::vector<std::array<uint32_t, 2>> tp_prefill_chunks(uint32_t pos, size_t n, u
 // chunk's own half of the row-parallel output and its two landing slots.
 size_t tp_prefill_extra_bytes(const model::ModelDesc& card, uint32_t chunk_cap);
 inline constexpr uint32_t kTpPrefillLandSlots = 2;   // a chunk's landing slots (the units' parity)
-// Spec 39: TpEngine's prefill card's own allocations beside its PrefillScratch (TpPfCard, prefill/tp_prefill.cc), one
+// TpEngine's prefill card's own allocations beside its PrefillScratch (TpPfCard, prefill/tp_prefill.cc), one
 // of each name - in device memory: chunk B's residual rows, both chunks' own halves and landing slots (tp_prefill_extra_
 // bytes), the MTP head's hidden rows and slab (tp_prefill_mtp_bytes), a drafter's tap rows of the prompt's last window;
 // in host memory (outside the device plan): the pair's Controls and ids, the head's Controls. Every one is written for a
@@ -60,7 +60,7 @@ static_assert(gs::sizes_problem<TpPfHostSizes, EngineSnap>().empty(), gs::sizes_
 TpPfDeviceSizes tp_pf_device_sizes(const model::ModelDesc& card, uint32_t chunk_cap, bool mtp, uint32_t n_taps = 0,
                                    uint32_t window = 0);
 
-// Spec 39: TpEngine::Card's own allocations beside its PersistentBuffers / DecodeScratch / MtpBuffers (one of each
+// TpEngine::Card's own allocations beside its PersistentBuffers / DecodeScratch / MtpBuffers (one of each
 // name, runtime/tp_engine_card.h): the crossing - the landing buffer (the other card's tp_send writes it), the two call
 // counter arrays, the shared state words (a step's first failure), the folded row - the debug tap and a drafter's GDN
 // slots 1..7 at the card's shapes.
@@ -84,12 +84,12 @@ TpCardSizes tp_card_sizes(const model::ModelDesc& card, const tp::Layout& L, boo
 size_t tp_crossing_bytes(const model::ModelDesc& card, model::TpCrossing c);
 
 // One card's plan at max_len; `model_bytes` the card's loaded weights without the RoPE table.
-// Spec 19 v3c: `drafter` - a card's half of the DFlash drafter (runtime::dflash::drafter_plan at the half's shapes),
+// `drafter` - a card's half of the DFlash drafter (runtime::dflash::drafter_plan at the half's shapes),
 // with the engine's 7 more GDN slots and the prefill's tap staging at the card's shapes (runtime::plan's drafter term).
 MemoryPlan tp_card_plan(const model::ModelDesc& card, model::TpCrossing c, uint32_t max_len, size_t model_bytes,
                         KvCache kv = default_kv_cache(), const PrefillPath& path = PrefillPath{false},
                         bool mtp = false, const DrafterPlan& drafter = {});
-// Spec 17d: the prefill buffers a card adds with the MTP head beside tp_prefill_extra_bytes - its hidden rows
+// the prefill buffers a card adds with the MTP head beside tp_prefill_extra_bytes - its hidden rows
 // ([cap + 1][hidden]) and its bf16 slab ([2 x hidden][1024]: fc's K).
 size_t tp_prefill_mtp_bytes(const model::ModelDesc& card, uint32_t chunk_cap);
 

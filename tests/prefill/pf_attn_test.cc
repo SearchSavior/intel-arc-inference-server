@@ -1,14 +1,13 @@
-// `pf_gated_head` and `pf_attn_prep` (src/kernels/prefill/) -- plan 6b Task 5's
-// two kernels, at runtime `M` and S = 1.
+// `pf_gated_head` and `pf_attn_prep` (src/kernels/prefill/) -- two kernels, at runtime `M` and S = 1.
 //
-// What is NOT here, and why: plan 6b Task 5 also builds an L1 attention route
+// What is NOT here, and why: an earlier design also built an L1 attention route
 // (`attn_prep_l1` / `attn_l1` over decode's unmodified `attn_decode` /
-// `attn_reduce` recompiled at `M = 64`, ruling R5). Controller ruling **A14**
+// `attn_reduce` recompiled at `M = 64`). A later decision
 // (interfaces.md, 2026-09-05) pivots L3 to **composed** attention -- QK^T and
 // PV through the inherited sycl-tla GEMM with one bandwidth-bound softmax of
 // ours -- which retires that route before it is written, and its host half
-// needs `runtime::prefill::Context` (plan 6b Task 2) which does not exist yet.
-// The two kernels below are the half of Task 5 that survives the pivot
+// needs `runtime::prefill::Context` which does not exist yet.
+// The two kernels below are the half of that design that survives the pivot
 // unchanged: `pf_attn_prep` writes the KV cache and the normed, RoPE'd q that
 // EITHER attention consumes.
 //
@@ -190,7 +189,7 @@ std::vector<float> rope_table(uint32_t max_len) {
 
 void case_attn_prep(Dev& d, uint32_t pos, uint32_t M, bool identity) {
   const uint32_t QN = attn_ref::kQkvN, S = attn_ref::kQkvS;
-  // The prefill kernel folds ONE slice (ruling R1) and the decode binary and
+  // The prefill kernel folds ONE slice and the decode binary and
   // the reference fold two, so the rectangle is built at S = 2 with slice 1
   // exactly +0.0f: `Sigma_s` then reduces to slice 0 exactly. That is exact
   // only while nothing in slice 0 is -0.0f (`+0.0f + -0.0f == +0.0f` would flip

@@ -1,7 +1,6 @@
 #pragma once
-// Spec 16d: the split and the max_len of a two-card run - b70-decode --parallel pp
-// (cli/pipeline_decode.h, spec 16b / 16c, where this lived inline) and b70-serve --parallel pp (spec
-// 16d) - over the LOADED model's bytes (runtime::pp_weights) and each device's memory:
+// the split and the max_len of a two-card run - b70-decode --parallel pp
+// (cli/pipeline_decode.h, where this lived inline) and b70-serve --parallel pp - over the LOADED model's bytes (runtime::pp_weights) and each device's memory:
 //
 //   --max-len auto    the largest multiple of 256 both devices hold with the reserve each, at
 //                     the auto split (both auto: the split whose length is largest) or at
@@ -9,9 +8,9 @@
 //   --max-len N       the auto split at N (or --pipeline-split N), refused with the plan's
 //                     breakdown and the largest length that fits when a device cannot hold it.
 //
-// `x` (runtime::PpExtras): spec 16d's terms - the MTP head on device 1 (its weights, the
+// `x` (runtime::PpExtras): terms - the MTP head on device 1 (its weights, the
 // embedding replica, its buffers, its prefill rows) and the prefix cache's block shadows.
-// PpExtras{} is spec 16b / 16c's plan exactly (b70-decode without --spec mtp). Prints the lines
+// PpExtras{} is the plan without the head (b70-decode without --spec mtp). Prints the lines
 // b70-decode always printed ("max_len: ...", "split: ...", the plan).
 #include <algorithm>
 #include <array>
@@ -40,7 +39,7 @@ struct PpSettled {
   uint32_t split = 0, max_len = 0;
 };
 
-// What a loaded model adds to the plan (spec 16d): its MTP head and
+// What a loaded model adds to the plan: its MTP head and
 // whether a prefix cache's block hook will run (b70-serve with the cache on).
 inline runtime::PpExtras pp_extras(const loader::LoadedModel& full, bool hook) {
   runtime::PpExtras x;
@@ -49,7 +48,7 @@ inline runtime::PpExtras pp_extras(const loader::LoadedModel& full, bool hook) {
   return x;
 }
 
-// PERF-114: whether l0-int8 on the checkpoint at `path` runs on the int8 context (cli::int8_pass_kv) - a dense model.
+// whether l0-int8 on the checkpoint at `path` runs on the int8 context (cli::int8_pass_kv) - a dense model.
 // Read before any device from config.json's architectures[0]; a path or config that does not read counts as dense
 // (the load reports it by name), an architecture the Qwen family does not know (Flash-Next, Kolibri: their own flows
 // refuse l0-int8) as not.
@@ -100,14 +99,14 @@ inline uint32_t parallel_auto(const std::string& snapshot_dir, const MaxLenArg& 
   return p.total() + reserve <= card_bytes ? 1u : 2u;
 }
 
-// Spec 17d (applied after 17d's bars): --parallel auto's tensor-parallel choice for b70-serve -
+// applied after the tensor-parallel bars: --parallel auto's tensor-parallel choice for b70-serve -
 // Qwen3.8 (config.json's architectures[0]) on two visible B70s (the hardware gate holds two cards to peer access both
-// ways), when the context is auto and nothing asked is something TP does not run (`blocked`: DFlash, a draft
-// vocabulary, the l0-int8 prefill). An asked --max-len keeps auto's one-card / pp rule; --max-num-seqs above 1 never
-// comes here (replica or one card's slots: cli::resolve_max_num_seqs).
-// ON since the ruling of 2026-11-10 (D3, option b): the speed bar holds (1.46x / 1.47x) and the f32-judged
+// ways), when the context is auto and nothing asked is something TP does not run (`blocked`: the l0-int8 prefill;
+// --spec dflash serves tp beside its drafter). An asked --max-len keeps auto's one-card / pp rule; --max-num-seqs
+// above 1 never comes here (replica or one card's slots: cli::resolve_max_num_seqs).
+// ON since 2026-11-10: the speed bar holds (1.46x / 1.47x) and the f32-judged
 // twin count finds TP no worse than one card's own paths per divergence
-// (0.30 against 0.55 rejected) and on every path; D10 / D18 are rounding one card shows too.
+// (0.30 against 0.55 rejected) and on every path; the remaining divergences are roundings one card shows too.
 inline constexpr bool kTpAuto = true;
 inline bool tp_auto(const std::string& snapshot_dir, const MaxLenArg& max_len, uint32_t cards, bool blocked) {
   if (!kTpAuto || cards != 2 || !max_len.is_auto || blocked) return false;

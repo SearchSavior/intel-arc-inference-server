@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks for lm_head_probe.py (plan 9a Task 1 Step 1). Synthetic, no model: seconds.
+"""Checks for lm_head_probe.py. Synthetic, no model: seconds.
 
     test_lm_head_probe.py
 

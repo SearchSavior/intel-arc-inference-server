@@ -1,20 +1,20 @@
-// Spec 19d Task 1 (spec 19 decision 5), host only: the drafter's ring across a prefix-cache restore, through the
+// host only: the drafter's ring across a prefix-cache restore, through the
 // request path (server::PrefixSession) over a mock engine whose drafter ring fills exactly as runtime::Engine's
 // does (tests/server/mock.h DrafterMockEngine: a prefill call projects the window of its end, every decode step its
-// own position) and rides in save_state / load_state as the spec 19d engine's does.
+// own position) and rides in save_state / load_state as the engine's does.
 //
 //   K   the store's key carries the drafter: server::store_root(kv_form, 0) is kv_form (every key without a drafter
 //       is what it was), with a drafter it differs from kv_form and between two drafters and two KV forms; a
 //       PrefixSession's chain root is store_root(engine.kv_form(), engine.drafter_key()).
-//   R1  restore-and-continue (19c's deferred minor 8): turn 1 (prompt A, 6 ids generated, the request-end snapshot),
+//   R1  restore-and-continue (DFlash's deferred minor 8): turn 1 (prompt A, 6 ids generated, the request-end snapshot),
 //       a side request that overwrites the ring, then turn 2 = turn 1 + its ids + B - restored from turn 1's
 //       request-end snapshot - leaves the ring EQUAL to that of the uninterrupted session (turn 1 then turn 2 by
-//       Continue), after the tail and after 6 more ids. The mutant without the ring in the snapshot (19c's engine)
+//       Continue), after the tail and after 6 more ids. The mutant without the ring in the snapshot (DFlash's engine)
 //       is caught: its ring after the same restore differs.
 //   R2  a restore at a block end followed by a tail at least the window long: the ring equals a cold prefill's
 //       (the tail's own window covers every slot). The mid-call caveat, recorded: restored at a block end the call's
-//       last window did not cover, a SHORT tail leaves ring slots the cold run filled - counted, not gated (spec 19
-//       §12: lower acceptance there, never a different output).
+//       last window did not cover, a SHORT tail leaves ring slots the cold run filled - counted, not gated (lower
+//       acceptance there, never a different output).
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -156,7 +156,7 @@ void test_restore_and_continue() {
   CHECK(got.after_gen == ref.after_gen);
   const Rings mutant = restored(false, a, side, b);
   CHECK(mutant.gen == ref.gen);                 // the output never depends on the ring
-  CHECK(mutant.after_tail != ref.after_tail);   // ... but 19c's restore leaves another session's ring
+  CHECK(mutant.after_tail != ref.after_tail);   // ... but DFlash's restore leaves another session's ring
   std::printf("R1: restored from the request-end snapshot, the ring equals the uninterrupted session's after the "
               "tail and after 6 ids; the ring-less snapshot (19c) is caught OK\n");
 }

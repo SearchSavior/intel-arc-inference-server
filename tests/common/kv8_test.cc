@@ -1,6 +1,6 @@
-// kv8_test - spec 12b: the rotkv scheme's host arithmetic (src/common/kv8.h), no device.
+// kv8_test - the rotkv scheme's host arithmetic (src/common/kv8.h), no device.
 //
-//   1. the signs are the 12a probe's (hadamard(256, 0) in tools/oracle/kv_int8_probe.py);
+//   1. the signs are the rotation probe's (hadamard(256, 0) in tools/oracle/kv_int8_probe.py);
 //   2. f16f is exact on every finite binary16; f32_to_f16_rne is IEEE round-to-nearest-even
 //      with subnormals (against the compiler's _Float16 where it has one, and by the
 //      round trip on every finite binary16 always);
@@ -208,7 +208,7 @@ void check_quantise() {
 // The scheme end to end on one synthetic head, fp64 attention: bf16 K / V against rotkv
 // (q rotated, K and V rotated + int8, the output un-rotated) and against plain per-token
 // int8. K has outlier channels (x 20 on 4 of 256), as the real K does. rotkv must be the
-// closer of the two (the 12a ranking), and close: rel L2 < 2e-2 over 64 queries at depth 512.
+// closer of the two (the rotation probe ranking), and close: rel L2 < 2e-2 over 64 queries at depth 512.
 void check_attention() {
   constexpr uint32_t D = 256, T = 512, Q = 64;
   std::mt19937 rng(9);

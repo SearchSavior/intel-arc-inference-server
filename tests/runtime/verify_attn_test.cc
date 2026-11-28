@@ -1,4 +1,4 @@
-// verify_attn_test - spec 28c's capture rule (src/runtime/verify_attn.h), host only:
+// verify_attn_test - capture rule (src/runtime/verify_attn.h), host only:
 //   1. M = 1 -> V2 under every override, at every depth, both KV forms;
 //   2. heads other than Qwen3.8's 24 / 4 (Ornith 16 / 2) -> V2 under every override;
 //   3. the test / probe override (CaptureOptions::force_attn - no environment variable): Auto -> the rule, V2 -> V2,
@@ -9,8 +9,8 @@
 //   6. every (M, KV form) the rule can return Dpas for has its binary on src/kernels/CMakeLists.txt's B70_VERIFY_DPAS
 //      lines (the built names passed as arguments by tests/CMakeLists.txt), and an (M, KV form) without a row
 //      returns V2 (M = 9);
-//   7. spec 17d: a tensor-parallel card's 12 / 2 heads follow the same table at every row and override, and the
-//      MTP verify rows (M = 2..4, both forms) have their per-card binary built (the 17d block); spec 19 v3c: M = 5..8
+//   7. a tensor-parallel card's 12 / 2 heads follow the same table at every row and override, and the
+//      MTP verify rows (M = 2..4, both forms) have their per-card binary built (the tensor-parallel block); M = 5..8
 //      as well (the DFlash tap verify rows).
 #include <cstdio>
 #include <set>
@@ -66,12 +66,12 @@ int main(int argc, char** argv) {
       for (uint32_t keys : depths)
         CHECK(runtime::verify_attn_kind(r.m, keys, r.kv8, 12, 2, ov) == runtime::verify_attn_kind(r.m, keys, r.kv8, 24, 4, ov));
     CHECK(runtime::verify_attn_deep_from(r.m, r.kv8, 12, 2) == runtime::verify_attn_deep_from(r.m, r.kv8, 24, 4));
-    // spec 19 v3c: M = 5..8 too (a DFlash drafter's verify rows under TP); the wide list is one card's only
+    // M = 5..8 too (a DFlash drafter's verify rows under TP); the wide list is one card's only
     if (r.m <= 8) CHECK(built.count(kernels::attn_verify_dpas_variant(r.m, 32, r.kv8, 12, 2)) == 1);
     std::printf("row M=%u %s: dpas_from %s\n", r.m, r.kv8 ? "int8" : "bf16",
                 r.dpas_from == runtime::kDpasNever ? "never" : std::to_string(r.dpas_from).c_str());
   }
-  CHECK(rows == 17);   // bf16 and int8 at M = 2..8, bf16 at 16, 32 and 64 (spec 32)
+  CHECK(rows == 17);   // bf16 and int8 at M = 2..8, bf16 at 16, 32 and 64
   for (uint32_t M : {5u, 6u, 7u, 8u}) {
     CHECK(runtime::verify_attn_row(M, true)->dpas_from == 0);
     CHECK(runtime::verify_attn_depth_free(M, true));
@@ -79,7 +79,7 @@ int main(int argc, char** argv) {
     for (uint32_t keys : depths)
       CHECK(runtime::verify_attn_kind(M, keys, true, 24, 4) == VerifyAttn::Dpas);
   }
-  // PERF-120: a DPAS list's key blocks - 8 at M = 8 (every head form and KV form the rule binds there, paged too,
+  // a DPAS list's key blocks - 8 at M = 8 (every head form and KV form the rule binds there, paged too,
   // each with its reduce), 32 elsewhere
   for (uint32_t M : {2u, 3u, 4u, 5u, 6u, 7u, 16u, 32u, 64u}) CHECK(runtime::verify_attn_blocks(M) == 32);
   CHECK(runtime::verify_attn_blocks(8) == 8);
@@ -94,10 +94,10 @@ int main(int argc, char** argv) {
         CHECK(false);
       }
   CHECK(runtime::verify_attn_kind(9, 32768, false, 24, 4, VerifyAttnForce::Dpas) == VerifyAttn::V2);
-  CHECK(runtime::verify_attn_kind(16, 1, false, 24, 4) == VerifyAttn::Dpas);   // open-work 28: DPAS from the first key
-  CHECK(runtime::verify_attn_kind(64, 1, false, 24, 4) == VerifyAttn::Dpas);   // spec 32: the deep lists, the same
+  CHECK(runtime::verify_attn_kind(16, 1, false, 24, 4) == VerifyAttn::Dpas);   // DPAS from the first key
+  CHECK(runtime::verify_attn_kind(64, 1, false, 24, 4) == VerifyAttn::Dpas);   // the deep lists, the same
   CHECK(runtime::verify_attn_kind(16, 32768, true, 24, 4, VerifyAttnForce::Dpas) == VerifyAttn::V2);
-  // PERF-56: Ornith's 16 / 2 heads bind DPAS in its wide lists only (bf16 KV; row chunks of 8), from the first key;
+  // Ornith's 16 / 2 heads bind DPAS in its wide lists only (bf16 KV; row chunks of 8), from the first key;
   // its 2-4-row lists keep v2 (above). Where CMake built them (B70_VERIFY_M8), every width is on a line.
   for (uint32_t M : {16u, 32u, 64u}) {
     for (uint32_t keys : depths) {

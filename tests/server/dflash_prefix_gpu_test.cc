@@ -1,4 +1,4 @@
-// Spec 19d Task 1 on the card (spec 19 decision 5; 19c's deferred minor 8): the DFlash drafter's ring across a
+// on the card (DFlash's deferred minor 8): the DFlash drafter's ring across a
 // prefix-cache restore, through the request path b70-serve runs - server::PrefixSession over EngineAdapter
 // (--spec dflash, the int8 drafter beside the gate checkpoint's int8 head, bf16 KV), the server's greedy loop at a
 // fixed K = 7 (step_many, the last burst truncated). Turns: A = long32k[0:3000], B = the golden code prompt
@@ -10,14 +10,13 @@
 //        from turn 1's request-end snapshot (pos 3096) - against the uninterrupted session (turn 1 then turn 2 by
 //        Continue, no side request): after turn 2's tail the drafter's ring is BITWISE the uninterrupted one's, and
 //        the next 128 ids AND every iteration's accepted count are identical (the same state, ring and KV give the
-//        same drafts). Control (printed, not gated): the same restore with the ring zeroed after load_state (19c's
+//        same drafts). Control (printed, not gated): the same restore with the ring zeroed after load_state (DFlash's
 //        behaviour, a cold ring) - its ids still identical (lossless), its acceptance lower.
 //   R2   a restore at a block end followed by a tail at least the window long: turn 1 = long32k[0:5000] (block-end
 //        snapshots at 2048 and 4096), the side request, turn 2 = long32k[0:4096] + B[0:2500] restored at 4096 -
 //        its ring BITWISE a cold run's of the same prompt (the same chunks from 4096 on; the tail's window covers
 //        every slot), the next 64 ids and acceptances identical. The mid-call caveat, recorded: with a 300-id tail
-//        instead, the count of window rows that differ from a cold run's (positions turn 1's call never projected -
-//        spec 19 §12).
+//        instead, the count of window rows that differ from a cold run's (positions turn 1's call never projected).
 //
 // usage: dflash_prefix_gpu_test <target snapshot> <drafter>   (cwd = the source tree). SKIP 77 without either.
 #include <algorithm>
@@ -58,7 +57,7 @@ Ids repeat_to(const Ids& src, size_t n) {
   return out;
 }
 
-// 19c's restore, for the control arm: the ring zeroed right after the snapshot's state is loaded (a cold drafter).
+// DFlash's restore, for the control arm: the ring zeroed right after the snapshot's state is loaded (a cold drafter).
 struct ColdRingAdapter : EngineAdapter {
   using EngineAdapter::EngineAdapter;
   void load_state(const void* host, uint32_t p) override {

@@ -33,13 +33,13 @@ class CmdList {
   // the same commands in the same order as an unprofiled one.
   void launch(Kernel& k, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1,
               Event* signal = nullptr);
-  // Spec 16b (pipeline parallel), the cross-device hand-off on regular lists:
+  // (pipeline parallel), the cross-device hand-off on regular lists:
   // barrier_signal appends a barrier that signals `e` once every earlier command of this
   // list has completed; wait_event makes every later command of this list wait until `e`
   // is signalled. `e` is a l0::SyncEvent's handle (an event in a pool both devices see).
   void barrier_signal(ze_event_handle_t e);
   void wait_event(ze_event_handle_t e);
-  // PERF-124 step 4: resets `e` in list order (zeCommandListAppendEventReset) - an event the host signals and this
+  // resets `e` in list order (zeCommandListAppendEventReset) - an event the host signals and this
   // list waits on is reset by the list itself before the step that hands off to the host.
   void reset_event(ze_event_handle_t e);
   void close();

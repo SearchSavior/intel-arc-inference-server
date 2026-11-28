@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Checks for dump_taps.py (spec 19a Task 2). CPU, a tiny random Qwen3.5 checkpoint, seconds.
+"""Checks for dump_taps.py. CPU, a tiny random Qwen3.5 checkpoint, seconds.
 
     test_dump_taps.py [test_name ...]
 
 The checkpoint is written in Qwen3.8's layout (config.json with a text_config,
 `model.language_model.*` + `lm_head.weight` over two shards and an index, bf16) and run through
-the same layer-streamed path the real dump takes. Review Focus 1: a dumped tap for
+the same layer-streamed path the real dump takes. a dumped tap for
 target_layer_id i equals the reference model's output of decoder layer i (its forward hook and
 transformers' hidden_states[i + 1]) and is not layer i's input; dflash_ref.py's helper agrees.
 Also: greedy / top-k / logsumexp against the full logits (vocab_used masking, ties to the lower
@@ -116,7 +116,7 @@ def reference(model, ids):
 
 
 def test_tap_offset():
-    """Review Focus 1: tap i = OUTPUT of layer i = hidden_states[i + 1], not layer i's input."""
+    """tap i = OUTPUT of layer i = hidden_states[i + 1], not layer i's input."""
     _, model = tiny_checkpoint()
     m = streamed()                                  # also turns on fp32 matmul, for both models
     ids = seq(23, 1)

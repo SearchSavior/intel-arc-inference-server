@@ -1,4 +1,4 @@
-// Spec 15c: the MoE host reference (tests/kernels/moe_ref.h) against the spec's
+// the MoE host reference (tests/kernels/moe_ref.h) against the spec's
 // formula, on the host - the reference the device test (moe_test) holds the kernels to
 // must itself be the reference model's maths. Host only, no device.
 //
@@ -158,7 +158,7 @@ std::vector<uint32_t> tile_down(const moe_ref::Shape& s, const Experts& x) {
   return out;
 }
 
-// The spec's formula (spec 15 §4.1 / moe.cl's header), double precision between the
+// The formula (moe.cl's header), double precision between the
 // bf16 roundings torch makes; experts dequantised from their GPTQ tensors.
 std::vector<uint16_t> naive_block(const moe_ref::Shape& s, const std::vector<float>& logits,
                                   const std::vector<uint16_t>& x, const Experts& ex,

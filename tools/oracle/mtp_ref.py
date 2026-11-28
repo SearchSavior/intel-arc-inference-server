@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A CPU reference of the checkpoint's MTP head (spec 8 P0, plan 8a Task 1).
+"""A CPU reference of the checkpoint's MTP head.
 
 The wiring is vLLM's, read from the reference image (vllm 0.29.1rc1,
 `vllm/model_executor/models/qwen3_5_mtp.py`, which the registry maps
@@ -65,7 +65,7 @@ EMBED = "model.language_model.embed_tokens.weight"
 LM_HEAD = "lm_head.weight"
 
 # Wiring variants. "ref" is the reference; the others are controls that must
-# lose by a wide margin (plan 8a Review Focus 1, 2).
+# lose by a wide margin (2).
 WIRINGS = {
     "ref":        dict(hidden="post", order="embed_first", pos_shift=0),
     "prenorm":    dict(hidden="pre",  order="embed_first", pos_shift=0),
@@ -274,7 +274,7 @@ def wiring_inputs(pre, post, w):
 @torch.no_grad()
 def dump(snapshot: str, prompts_dir: str, cont_dir: str, out_dir: str, names, n_rows: int,
          stream: bool = False) -> None:
-    """Plan 8b M1's reference: per golden prompt, the head's depth-1 logits at the rows the
+    """reference: per golden prompt, the head's depth-1 logits at the rows the
     engine drafts from. With prompt length n and ids = prompt + cont[:n_rows + 1], row i
     (i < n_rows) is the head on (post-norm h[n-1+i], ids[n+i]) at position n-1+i, attending
     over depth-1 keys of every earlier row -- exactly what the engine's first draft sees
@@ -307,7 +307,7 @@ def dump(snapshot: str, prompts_dir: str, cont_dir: str, out_dir: str, names, n_
 def main() -> None:
     import argparse
     if len(sys.argv) > 1 and sys.argv[1] == "--dump":
-        ap = argparse.ArgumentParser(description="dump plan 8b M1's reference head logits")
+        ap = argparse.ArgumentParser(description="dump the reference MTP head logits")
         ap.add_argument("--dump", action="store_true")
         ap.add_argument("snapshot")
         ap.add_argument("--prompts", required=True, help="dir with <name>.ids")

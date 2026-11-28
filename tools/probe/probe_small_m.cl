@@ -1,4 +1,4 @@
-// probe_small_m.cl - spec 28 P0's stand-in small-M GEMMs (plan 28a): M = 1..16 activation
+// probe_small_m.cl - stand-in small-M GEMMs: M = 1..16 activation
 // rows against Qwen3.8's decode weights through DPAS, one dequant per weight tile.
 //
 // PROBE kernels: no runtime path binds `psm` / `psm_quant`, no production file is touched.
@@ -15,12 +15,12 @@
 //                or q (int8), exact; 2: int DPAS (k32) on int8 activations (psm_quant's per-row
 //                scale) - i8 x i4 for int4, i8 x i8 for the head
 //   ORIENT       0 (wB): weights on the B operand - a sub-group owns 16 output columns, one
-//                per lane, the rows are the A operand in blocks of 8 (spec 28 §2's sketch);
+//                per lane, the rows are the A operand in blocks of 8 (sketch);
 //                1 (wA): weights on the A operand, 8 output columns per DPAS row, the tokens
-//                on B, one per lane - M <= 16 in one DPAS column block (oneDNN's, §2.1)
+//                on B, one per lane - M <= 16 in one DPAS column block (oneDNN's)
 //   SPLITK       0 (grid): dimension 1 of the grid is the slice, as gemv; 1 (wg): NSGN
 //                column sub-groups x KSL K-slice sub-groups per work-group, slices
-//                interleaved by group, reduced through SLM in slice order (§2.1)
+//                interleaved by group, reduced through SLM in slice order
 //   NSGN, KSL    the work-group shape (grid: NSGN 4, KSL 1 - gemv's 64 work-items)
 //   DEQ          0: xor + arithmetic shift (gemv's GEMV_DEQ_SHIFT); 1: the magic-exponent
 //                form - the nibble OR'd into the mantissa of bf16 0x4300 (= 128 + q, exact)
@@ -29,12 +29,12 @@
 //                prefetch for layout 0, prefetch() for the tiled layouts)
 //   BLK2D        layout 0, wB: the weights by one 2D block read (gemv's GEMV_BLOCK2D)
 //   I4A_SWAP     wA i8 x i4: nibble order inside an A byte (0: low nibble = even k)
-//   V2           spec 32e (plan 32e Task 1): build `psm_v2` alone (no psm / psm_quant), M 16..64 - 1: the
+//   V2           build `psm_v2` alone (no psm / psm_quant), M 16..64 - 1: the
 //                row-chunk arm (RC rows a sub-group, 16 or 32), 2: the swap arm (one sub-group, every row);
 //                see the kernel
-//   A2D          spec 34 (plan 34a Task 1), V2 only: 1 - the A operands by 2D block reads of the rows (8 rows x
+//   A2D          V2 only: 1 - the A operands by 2D block reads of the rows (8 rows x
 //                16 k x 2 blocks, the DPAS reads them in place) instead of row loads and moves
-//   NODQ         plan 34a Task 1, V2 2 only: a timing-only ablation - the B operands dequantised for the first
+//   NODQ         V2 2 only: a timing-only ablation - the B operands dequantised for the first
 //                group and reused for every group (the weight loads kept); WRONG output, never checked bitwise
 //
 // Order of operations (property R: a row's output depends only on its own row, and the
@@ -80,7 +80,7 @@
 #ifndef A2D
 #define A2D 0
 #endif
-// PERF-111: the int8 head's tiles k-major ([K/16][N/16], loader::int8_tiled_index at a head width) - the build
+// the int8 head's tiles k-major ([K/16][N/16], loader::int8_tiled_index at a head width) - the build
 // gets GEMV_KMAJOR=1 where the loader writes the head so (tools/probe/CMakeLists.txt psm_variant).
 #ifndef GEMV_KMAJOR
 #define GEMV_KMAJOR 0
@@ -555,7 +555,7 @@ __kernel void psm(__global const uchar* restrict w,       // int4 words / tiles,
 
 #if V2
 // ---------------------------------------------------------------------------------------
-// Spec 32e (plan 32e Task 1): gemm_sm_wide's stand-ins for 17..64 rows. gemm_sm's per-row arithmetic unchanged
+// gemm_sm_wide's stand-ins for 17..64 rows. gemm_sm's per-row arithmetic unchanged
 // (src/kernels/gemm_sm.cl: bf16 DPAS, weights on B, int4 layout 0 / 1, the group's four k16 DPAS from a zero
 // accumulator in k order, acc += group x scale in fp32, the shape's grid S or the 2 x 8 in-work-group split-K reduced
 // through SLM in slice order) under another thread shape:

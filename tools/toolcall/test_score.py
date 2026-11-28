@@ -1,11 +1,11 @@
 """score.py's readers: Qwen XML,
-Kolibri-1's hermes JSON calls behind the reasoning the model opens (spec 20e, `--format hermes`) and
+Kolibri-1's hermes JSON calls behind the reasoning the model opens (`--format hermes`) and
 Inkling 2 Mini's <|content_invoke_tool_json|> blocks (`--format inkling`).
 
     python3 tools/toolcall/test_score.py     (pytest also collects it, where installed)
 
 The hermes cases read back every
-assistant turn with calls of tests/tokenizer/kolibri_template_*.txt (spec 20e Task 1).
+assistant turn with calls of tests/tokenizer/kolibri_template_*.txt.
 """
 import json
 import os
@@ -44,7 +44,7 @@ def test_truncated_is_incomplete():
     assert parse_first_call(t)[0] == "incomplete"
 
 
-# ---- Kolibri-1: hermes JSON (spec 20e) --------------------------------------------------------
+# ---- Kolibri-1: hermes JSON --------------------------------------------------------
 
 def test_hermes_first_call():
     t = '<tool_call>\n{"name": "grep", "arguments": {"pattern": "Schlüssel"}}\n</tool_call>'
@@ -156,7 +156,7 @@ def test_inkling_round_trips_the_36_conversations():
     assert n_calls == 30, n_calls
 
 
-# ---- validity against the scenario's files (open-work 3o) ----------------------------------
+# ---- validity against the scenario's files ----------------------------------
 
 TREE = load_tree()
 LL = "/work/src/runtime/prefill/linear_l0.cc"

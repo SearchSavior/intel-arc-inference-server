@@ -1,4 +1,4 @@
-// PERF-124 step 3: what handing a MoE layer's routed rows to the CPU and taking the result back costs, per layer.
+// what handing a MoE layer's routed rows to the CPU and taking the result back costs, per layer.
 // One regular command list of L layers, replayed; per layer the GPU copies the rows (M x 2560 bf16 + 128 B routing) to
 // pinned host memory, signals a host-visible event (list.barrier_signal), runs a stand-in for its own VRAM experts
 // (rt_spin, D us), waits on a second event the host signals (list.wait_event), and copies the M x 2560 bf16 result back.

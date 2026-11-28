@@ -3,7 +3,7 @@
 // b70-serve's own glue (cli/kolibri_spec.h attach_drafter, cli::kolibri::KolibriEngineAdapterT's step_many).
 //
 //   1. The drafter beside the engine: its bytes, its key, the snapshot's share (the target's state + the 20,971,520 B ring).
-//   2. Greedy is lossless (D2): per prompt, 256 ids by step_many at --spec-max 7 against 256 plain ids of a plain engine -
+//   2. Greedy is lossless: per prompt, 256 ids by step_many at --spec-max 7 against 256 plain ids of a plain engine -
 //      token for token. A divergence prints its position and the plain row's top-2 margin (the golden tie rule's input,
 //      docs/14-golden-gate.md: a near-tie is judged by hand) and FAILS.
 //   3. The drafter works: the accepted drafts per verify, printed per prompt (the model card's MT-Bench-like mean is 2.98 tokens

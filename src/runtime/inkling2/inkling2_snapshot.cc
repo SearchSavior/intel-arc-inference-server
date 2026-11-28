@@ -1,4 +1,4 @@
-// Plan 41f Task 4: the prefix cache's snapshots of runtime::inkling2::Engine (inkling2_engine.h says what is stored).
+// the prefix cache's snapshots of runtime::inkling2::Engine (inkling2_engine.h says what is stored).
 #include <algorithm>
 #include <cstring>
 #include <iterator>

@@ -1,4 +1,4 @@
-// Spec 19b Task 1 (device half): loader::load_drafter on the card beside the loaded target.
+// device half: loader::load_drafter on the card beside the loaded target.
 //
 //   dflash_load_checkpoint_test <target snapshot> <drafter repo or dir> [bf16|int8]
 //

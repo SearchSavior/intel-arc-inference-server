@@ -1,4 +1,4 @@
-// Frozen int8 decode arithmetic from 800783f2, for 3f bitwise comparisons.
+// Frozen int8 decode arithmetic from 800783f2, for bitwise comparisons.
 // Only the test/probe load override is conditional; the zero-kind reference uses
 // the original source statements, without including the production reader.
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable

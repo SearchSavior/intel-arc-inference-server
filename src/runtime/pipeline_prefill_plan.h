@@ -7,7 +7,7 @@
 #include "model/model_desc.h"
 #include "runtime/pipeline_plan.h"
 
-// Spec 16c (pipeline parallel PREFILL across two B70s): the chunk pipeline as device-free
+// pipeline parallel PREFILL across two B70s: the chunk pipeline as device-free
 // arithmetic and order - which chunks, what the host does in which order, where the hand-off
 // rows land - beside runtime/pipeline_plan.h, so tests/runtime/pipeline_prefill_plan_test.cc
 // and tests/runtime/pp_prefill_protocol_test.cc (the order run on host threads standing in
@@ -15,8 +15,8 @@
 // runtime/prefill/pipeline_prefill.cc; it runs exactly the steps below, through
 // pp_prefill_run.
 //
-// **The pipeline (spec 16 §3.3).** Chunk j runs layers [0, s) on device 0 - the embedding,
-// then layer s's fold (16b's cut) - and hands its folded residual rows and norm sums into
+// **The pipeline.** Chunk j runs layers [0, s) on device 0 - the embedding,
+// then layer s's fold (the pipeline-parallel cut) - and hands its folded residual rows and norm sums into
 // landing slot j % 2 on device 1; device 1 waits for them (a cross-device event device 0
 // signals after the rows), copies them in and runs layers [s, L) from layer s's
 // norm-finish. Device 0 starts chunk j + 1 as soon as it has finished chunk j: the two cards
@@ -25,7 +25,7 @@
 // **Every per-chunk resource is doubled, indexed by j % 2** (kPpPfDepth): the landing slot,
 // each device's prefill Control block (the walk's kernels read pos / n_active from it while
 // the host writes the next chunk's), device 0's ids buffer, the ready event, each device's
-// done event and its block-end shadow (spec 7, below). A chunk's resources are reused by
+// done event and its block-end shadow (below). A chunk's resources are reused by
 // chunk j + 2, so:
 //
 // **The back-pressure rule.** The host appends chunk j to either device only after it has
@@ -35,7 +35,7 @@
 // device 1 only when both slots are taken (chunk j - 1's rows waiting, chunk j - 2's still
 // being worked on) - the slower card is the pipeline's rate either way.
 //
-// **Spec 7 under the pipeline.** With a block hook, every chunk ends at a block end or at
+// **under the pipeline.** With a block hook, every chunk ends at a block end or at
 // the prompt end (prefill_chunk_rows). The hook of a mid-prompt block end (chunk j) runs
 // once both devices have finished chunk j - while chunk j + 1 may already be running on
 // them. So a hooked chunk copies each device's GDN state and conv ring into that device's
@@ -45,7 +45,7 @@
 // end exactly as one card does: the lists drain and the shadows are copied back.
 namespace runtime {
 
-// Spec 7's block (Engine::kBlock, asserted equal where both are visible).
+// block (Engine::kBlock, asserted equal where both are visible).
 inline constexpr uint32_t kPpPfBlock = 2048;
 // Chunk resources are indexed by chunk % kPpPfDepth (the doubling above).
 inline constexpr uint32_t kPpPfDepth = 2;
@@ -59,7 +59,7 @@ struct PpChunk {
   uint32_t end() const { return pos + rows; }
 };
 // Engine::prefill's chunks of `n` ids from `base` (runtime::prefill_chunk_rows - the same
-// function, `tail` its open-work 18 tail: Engine::prefill_tail()): throws std::invalid_argument
+// function, `tail` its tail: Engine::prefill_tail()): throws std::invalid_argument
 // for n == 0 or chunk == 0.
 std::vector<PpChunk> pp_prefill_chunks(uint32_t base, size_t n, uint32_t chunk, bool hooked,
                                        uint32_t block = kPpPfBlock, uint32_t tail = 0);
@@ -71,7 +71,7 @@ std::vector<PpChunk> pp_prefill_chunks(uint32_t base, size_t n, uint32_t chunk, 
 //   Run1 j   append device 1's chunk j (Control j % 2, the wait on ready j % 2, the hand-off
 //            in, the walk, the done event)
 //   Wait0 j / Wait1 j   wait (bounded) until that device has finished chunk j
-//   Hook j   spec 7's hook at chunk j's end, from the shadows
+//   Hook j   hook at chunk j's end, from the shadows
 //   Head     append the head on device 1 (final norm of the last row, lm_head, argmax)
 //   Drain    wait (bounded) until both lists are idle
 //
@@ -132,7 +132,7 @@ struct PpPfLinkLayout {
   size_t total = 0;         // kPpPfDepth slots
   size_t slot(uint32_t chunk) const { return size_t(chunk % kPpPfDepth) * slot_bytes; }
 };
-PpPfLinkLayout pp_prefill_link_layout(const model::ModelDesc& d, uint32_t chunk_cap);   // plan 5d: rows = the cap
+PpPfLinkLayout pp_prefill_link_layout(const model::ModelDesc& d, uint32_t chunk_cap);   // rows = the cap
 // The prefill pipeline's own device bytes beyond the prefill scratch, per device: device 0
 // its two Control blocks and the chunk timestamps; device 1 the landing slots, its two Control
 // blocks and the timestamps.

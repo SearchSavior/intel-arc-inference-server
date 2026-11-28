@@ -1,4 +1,4 @@
-// kol_attn.cl - spec 20c: Kolibri-1's decode attention, spec 10's v2 (src/kernels/attn_v2.cl)
+// kol_attn.cl - Kolibri-1's decode attention, v2 (src/kernels/attn_v2.cl)
 // carried to head_dim 128, here at GQA 12 without a gate, over a SLIDING window through
 // the ring (WINDOW 513, RING 4096) or a FULL (NoPE) layer's growing cache (WINDOW 0). attn_v2.cl is
 // untouched.
@@ -24,17 +24,16 @@
 //   * SLIDING: the blocks are ABSOLUTE 64-key blocks [base + 64 b, + 64) from base = lo_0 rounded
 //     down to 64 (at most 10 blocks for 513 + 3 keys, <= TGT); key p is ring row p & (RING - 1).
 //     RING is a multiple of 64, so a 64-aligned block - and every 16-key wave in it - is 16 / 64
-//     contiguous ring rows: no 2D read ever crosses the ring's end (plan 20c Review Focus 2).
+//     contiguous ring rows: no 2D read ever crosses the ring's end.
 //   * the reduce merges only blocks that saw a key of the row (bmx > -INF): a block wholly below
 //     lo_m holds {-INF, 0, 0}.
 //
-// Flash keeps the probabilities in fp32 (one rounding at the end); the reference rounds scores and
-// probabilities to bf16 (eager, kol_attn_eager.cl behind B70_KOLIBRI_ATTN=eager). Card only:
+// Flash keeps the probabilities in fp32 (one rounding at the end). Card only:
 // sub-group shuffles, reductions and 2D block reads.
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 
-// KV8 (PERF-102, `--kv-cache int8`; undefined on every other command line): a FULL layer's int8 cache (kv8_scheme.h at
+// KV8 (`--kv-cache int8`; undefined on every other command line): a FULL layer's int8 cache (kv8_scheme.h at
 // head_dim 128, written by ink_prep.cl's INK_KV8 build): kv_k / kv_v int8 [rows][KV_HEADS][128] and their fp16 scales
 // k_scale / v_scale [rows][KV_HEADS] after them in the argument list. attn_q is the ROTATED q. K and V are read exactly
 // (q8 x scale in fp32, kv8.cl's decode rule) into the same arithmetic as the bf16 build's values; the reduce un-rotates

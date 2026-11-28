@@ -5,7 +5,7 @@
 #include <thread>
 #include <vector>
 
-// PERF-124: one routed SwiGLU expert (gate||up: hidden -> 2 x inter, h = silu(gate) * up, down: inter -> hidden) computed
+// one routed SwiGLU expert (gate||up: hidden -> 2 x inter, h = silu(gate) * up, down: inter -> hidden) computed
 // on the CPU from int4 g64 symmetric weights in host RAM, for M = 1..8 activation rows. The weights are streamed once for
 // all M rows; the math is the card's (q4_moe.cl): w = (q - 8) * scale, a group's 64 products summed in fp32, times the
 // group's scale, added to the column's fp32 sum; gate / up are rounded to bf16, h = bf16(bf16(silu(gate)) * up) - the

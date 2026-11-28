@@ -1,4 +1,4 @@
-// Spec 20e: the server's Kolibri-1 dispatch over a mock engine (no device, no checkpoint) - the
+// the server's Kolibri-1 dispatch over a mock engine (no device, no checkpoint) - the
 // chat-format half of the wiring b70-serve uses for Kolibri (the engine half, KolibriEngine behind
 // cli::kolibri::KolibriEngineAdapterT, is kolibri_snapshot_test's). With
 // Options::chat_format = ChatFormat::for_model_type("kolibri1"):

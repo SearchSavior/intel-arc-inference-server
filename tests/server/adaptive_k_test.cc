@@ -1,4 +1,4 @@
-// Spec 8 §10: the --mtp auto policy (server::AdaptiveK) on synthetic acceptance sequences,
+// the --mtp auto policy (server::AdaptiveK) on synthetic acceptance sequences,
 // host only: the cost model, the cost table's parser, K up on high acceptance, down to
 // 0 / 1 on low, the K = 0 probe, hysteresis against flapping, determinism.
 #include <cstdio>
@@ -20,6 +20,9 @@ using server::AdaptiveKOptions;
 using server::DraftCalib;
 using server::LiveCost;
 using server::MtpCost;
+using server::RowCost;
+using server::StepK;
+using server::StepKOptions;
 
 // Drives a policy for `n` iterations; `accept(k)` says how many of k drafts were kept.
 // Records the K run, the policy's K after each observation, and ids / cost in the model.
@@ -78,8 +81,8 @@ void test_model() {
   CHECK_NEAR(bf.rate(0.8, 0), 1.0, 1e-12);
   CHECK_NEAR(bf.rate(0.8, 1), 1.8 / (1.04 + 0.19), 1e-12);
   CHECK_NEAR(bf.rate(0.97, 3), AdaptiveK::expected_ids(0.97, 3) / (1.13 + 0.55), 1e-12);
-  // The boundaries on spec 28b's measured verify rows (flat: 1.04 / 1.09 / 1.13): bf16 0 | 0.231 | 1 | 0.536 | 2 |
-  // 0.689 | 3 (spec 8 §10's, on the old rows, were 0 | 0.36 | 1 | 0.83 | 3 with K = 2 never the best).
+  // The boundaries on measured verify rows (flat: 1.04 / 1.09 / 1.13): bf16 0 | 0.231 | 1 | 0.536 | 2 |
+  // 0.689 | 3 (the earlier ones, on the old rows, were 0 | 0.36 | 1 | 0.83 | 3 with K = 2 never the best).
   CHECK_EQ(bf.best(0.20), 0U);
   CHECK_EQ(bf.best(0.24), 1U);
   CHECK_EQ(bf.best(0.44), 1U);   // prose
@@ -89,7 +92,7 @@ void test_model() {
   CHECK_EQ(bf.best(0.70), 3U);
   CHECK_EQ(bf.best(0.97), 3U);   // tool-call output
   o.cost = MtpCost::int8_head();
-  // int8 on spec 19 v3d's rows (1.04 / 1.07 / 1.10): 0 | 0.170 | 1 | 0.445 | 2 | 0.607 | 3 (on 28b's 1.04 / 1.09 /
+  // int8 on rows (1.04 / 1.07 / 1.10): 0 | 0.170 | 1 | 0.445 | 2 | 0.607 | 3 (with the earlier head: 1.04 / 1.09 /
   // 1.13: 0 | 0.171 | 1 | 0.477 | 2 | 0.620 | 3)
   const AdaptiveK i8(o);
   CHECK_EQ(i8.best(0.16), 0U);
@@ -163,7 +166,7 @@ void test_measured_cost() {
              probes);
 }
 
-// Plan 41f: Inkling's served policy (b70-serve's options) at its measured table - an untimed request's rejected
+// Inkling's served policy (b70-serve's options) at its measured table - an untimed request's rejected
 // probes spread out toward the cap at low acceptance, and high acceptance still takes K up.
 void test_inkling_policy() {
   AdaptiveKOptions o;
@@ -193,7 +196,7 @@ void test_inkling_policy() {
 
 // b70-serve's Inkling table and b70-decode's draft window read the same measured costs (written in both places).
 void test_inkling_tables_equal() {
-  // DSpark's and (plan 41k) the DFlash 2 drafter's
+  // DSpark's and the DFlash 2 drafter's
   for (const auto& [c, w] : {std::pair{MtpCost::inkling_dspark(), runtime::inkling2::kOneCardCost},
                              std::pair{MtpCost::inkling_dflash2(), runtime::inkling2::kOneCardDflashCost},
                              std::pair{MtpCost::inkling_dflash2_tp(), runtime::inkling2::kTpDflashCost}}) {
@@ -295,7 +298,7 @@ void test_down_on_low_acceptance() {
     if (ks[i] != 1) continue;
     CHECK(ks[i + 1] == 0 && ks[i + 2] == 0 && ks[i + 3] == 0 && ks[i + 4] == 0);
   }
-  // Prose-like output, alpha 0.44 (K = 1 is the best from 0.231 to 0.536 on spec 28b's flat bf16 rows, K = 2 within
+  // Prose-like output, alpha 0.44 (K = 1 is the best from 0.231 to 0.536 on flat bf16 rows, K = 2 within
   // 5 % of it): never K = 3 once settled, and ids per cost within 5 % of the best fixed K's.
   AdaptiveKOptions o;
   for (uint64_t seed = 1; seed <= 5; ++seed) {
@@ -327,7 +330,7 @@ void test_recovers() {
 }
 
 void test_hysteresis() {
-  // alpha at the K = 2 / 3 boundary (0.689 on spec 28b's bf16 rows; 0.83, K = 1 / 3, before): the default policy
+  // alpha at the K = 2 / 3 boundary (0.689 on bf16 rows; 0.83, K = 1 / 3, before): the default policy
   // must not flap.
   AdaptiveKOptions jumpy;
   jumpy.hysteresis = 0;
@@ -366,7 +369,7 @@ void test_default_calib_unchanged() {
 
 }  // namespace
 
-// Plan 40a Task 5: the scheduler's deal over the row-step costs (server::deal_by_cost, server::RowCost).
+// the scheduler's deal over the row-step costs (server::deal_by_cost, server::RowCost).
 void test_deal_by_cost() {
   const server::RowCost df{true}, mtp{false};
   const auto cost = [](const server::RowCost& c) { return [&c](const std::vector<uint32_t>& k) { return c.step(k); }; };
@@ -391,7 +394,7 @@ void test_deal_by_cost() {
   CHECK((server::deal_by_cost({0.8, 0.8, 0.8, 0.8}, {3, 3, 3, 3}, 32, cost(mtp)) == std::vector<uint32_t>{3, 3, 3, 3}));
   // nothing asked: plain rows
   CHECK((server::deal_by_cost({0.9, 0.9}, {0, 0}, 32, cost(df)) == std::vector<uint32_t>{0, 0}));
-  // PERF-120, Ornith's table: four at 0.8 asking K 3 still the 16-row list; at 0.5 the 8-row step (K 1 each) pays more
+  // Ornith's table: four at 0.8 asking K 3 still the 16-row list; at 0.5 the 8-row step (K 1 each) pays more
   const server::RowCost orn = server::RowCost::ornith();
   CHECK((server::deal_by_cost({0.8, 0.8, 0.8, 0.8}, {3, 3, 3, 3}, 32, cost(orn)) == std::vector<uint32_t>{3, 3, 3, 3}));
   CHECK(rows(server::deal_by_cost({0.5, 0.5, 0.5, 0.5}, {3, 3, 3, 3}, 32, cost(orn))) <= 8);
@@ -426,6 +429,15 @@ void test_live_cost() {
   const double plain = 48.0 / (2.4 * 1.8 / 1.7);
   CHECK_NEAR(live.at(1u << 20).verify[7], 2.4 * 1.8 / 1.7, 1e-9);
   CHECK_NEAR(live.at(1u << 20).draft[0], 2.0 / plain, 1e-9);   // an untimed K: the timed Ks' mean
+  // An MTP-shaped prior (the head drafts K ids one after another): an untimed K keeps the prior's shape, scaled to
+  // the timed K's - K 1 is not priced as K 3's draft.
+  MtpCost head;
+  head.verify = {1.0, 1.04, 1.07, 1.10};
+  head.draft = {0.1, 0.2, 0.3};
+  LiveCost lm({{4096, head.padded()}});
+  lm.seed(4096, {10, 10, 10, 10, 10, 10, 10, 10}, 6.0);   // the K 3 draft measured at 0.6 plain steps
+  CHECK_NEAR(lm.at(4096).draft[0], 0.2, 1e-12);
+  CHECK_NEAR(lm.at(4096).draft[2], 0.6, 1e-12);
   AdaptiveKOptions o;
   o.max_k = 7;
   o.cost = shallow;
@@ -441,6 +453,44 @@ void test_live_cost() {
   std::print("live costs: seeded, averaged, a stall dropped, the deep plain step estimated; AdaptiveK reads them\n");
 }
 
+// The several-requests deal's table (LiveCost::row_cost): the 8/16/32-row verifies the prior until timed, a
+// load-time wide seed, rounds averaged in, an untimed width on the prior; StepK reads the live table at its round's
+// position in place of its own cost.
+void test_live_cost_rows() {
+  MtpCost shallow;
+  shallow.verify = {1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7};
+  shallow.draft.assign(7, 0.2);
+  RowCost rp;   // the Qwen3.8 prior: v8 1.44 / v16 1.74 / v32 2.13, mtp_draft 0.13
+  rp.dflash = false;
+  rp.mtp_draft = 0.13;
+  rp.v8 = 1.44;
+  rp.v16 = 1.74;
+  rp.v32 = 2.13;
+  LiveCost live({{4096, shallow}}, rp);
+  CHECK_NEAR(live.row_cost(4096).v8, 1.44, 1e-12);   // the prior at zero observations
+  CHECK_NEAR(live.row_cost(4096).v32, 2.13, 1e-12);
+  live.seed(4096, {10, 11, 12, 13, 14, 15, 16, 18}, 3.0);   // plain 10 ms, 8 rows 1.8, draft 0.3
+  CHECK_NEAR(live.row_cost(4096).v8, 1.8, 1e-12);           // re-based to the measured 8-row
+  CHECK_NEAR(live.row_cost(4096).v16, 1.74 * 1.8 / 1.44, 1e-12);   // the prior scaled by the v8 correction
+  live.seed_wide(4096, 30.0, 50.0);   // 16 rows 3.0 plain, 32 rows 5.0
+  CHECK_NEAR(live.row_cost(4096).v16, 3.0, 1e-12);
+  CHECK_NEAR(live.row_cost(4096).v32, 5.0, 1e-12);
+  for (int i = 0; i < 400; ++i) live.verify(4096, 32, 40.0);   // averaged in: 4.0 plain steps
+  CHECK_NEAR(live.row_cost(4096).v32, 4.0, 1e-3);
+  CHECK_NEAR(live.row_cost(4096).mtp_draft, 0.3, 1e-9);   // the timed draft over the measured plain step
+  // StepK reads the live table at begin()'s position in place of its cost table.
+  server::DraftCalib calib;
+  StepKOptions so;
+  so.max_k = 3;
+  MtpCost dear = shallow;
+  dear.draft = {5.0, 5.0, 5.0};
+  so.cost = dear;   // the table says drafting is dear: plain
+  so.live = [&](uint32_t) { MtpCost cheap = shallow; cheap.draft = {0.01, 0.02, 0.03}; return cheap; };
+  StepK sk(so, calib);
+  CHECK_EQ(sk.begin(4096), 3u);   // the live table says draft all three whatever the table says
+  std::print("live row costs: prior, wide seed, averaged, StepK reads the live table\n");
+}
+
 int main() {
   test_deal_by_cost();
   test_model();
@@ -451,6 +501,7 @@ int main() {
   test_inkling_policy();
   test_inkling_tables_equal();
   test_live_cost();
+  test_live_cost_rows();
   test_measured_cost();
   test_up_on_high_acceptance();
   test_down_on_low_acceptance();

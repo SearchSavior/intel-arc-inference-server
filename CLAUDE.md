@@ -9,8 +9,10 @@ reference data root where a test or tool reads from it (docs/environment-variabl
 - Every changed line should trace to the task. Match the surrounding code's style, naming and comment density.
 - Mention unrelated dead code you notice; don't remove it.
 - No single-use abstractions, and no error handling for cases that cannot happen.
-- Text a user sees (help, errors, warnings, startup and log lines) never names internal specs, plans, items or
-  decision codes ("spec 19f", "plan 13c", "D5"): say what is true and what to do instead. Code comments may cite them.
+- No text in the repo names internal specs, plans, catalog items, tasks or decision codes ("spec 19f", "plan 13c",
+  "PERF-38", "Task 4", "D5"): not text a user sees (help, errors, warnings, startup and log lines), not code or build
+  comments, not docstrings, not commit messages. Say what is true instead: what the code does, why, and the measured
+  number that decided it.
 
 ## Deciding and testing
 

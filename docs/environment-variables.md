@@ -25,12 +25,11 @@ The page has four parts:
 | variable | read by | default | what it does |
 |---|---|---|---|
 | `B70_SPEC_LOOKUP_ROWS` | one card, MTP with prompt lookup | `64` | `16`, `32` or `64`: the widest verify list a long copied run may use. Any other value is refused |
-| `B70_MTP_ADAPTIVE` | `b70-serve` with the MTP head | on | `0` drafts a fixed K = `--spec-max` instead of choosing K from each request's acceptance. For A/B runs and for measuring the cost table |
-| `B70_MTP_STEP_K` | `b70-serve` with the MTP head | on | `0` goes back to choosing the number of MTP guesses once per request. By default the server decides at every step, from the head's own confidence, whether to guess again |
 | `B70_KV_CACHE` | both CLIs | `bf16` | the default of `--kv-cache` (`bf16` or `int8`); any other value is refused. The tests use it to run the same binaries over the int8 cache |
 | `B70_PREFILL_PROFILE` | the prompt pass | off | `1` times every phase of the prompt pass, and `b70-decode --bench --prefill-length` prints the table on stderr; `2` also names the kernel of every launch. It adds a host wait per phase, so never use it for a recorded speed |
 | `B70_PF_GDN_DUMP` | the prompt pass | unset | a directory: the inputs of three delta-net calls are written there for debugging. It waits on the host, so never use it in a timed run |
 | `B70_GIT_SHA` | `b70-decode --bench` | `unknown` | the commit printed in the bench row. A tree copied without `.git` cannot know it, so whoever runs the bench sets it |
+| `B70_REQUIRE_GPU_LOCK` | both CLIs | unset | set on a machine whose card jobs must hold a lock: opening a card then fails unless `B70_GPU_LOCK_HELD` is also set (the lock helper sets it for the command it runs) |
 
 ## Switches for experiments: single models
 
@@ -39,14 +38,8 @@ value not listed is refused.
 
 | variable | model | default | what it does |
 |---|---|---|---|
-| `B70_KOLIBRI_ATTN` | Kolibri-1 | `flash` | `eager` runs the attention the way the reference implementation does, as a chain of bf16 steps: 856 kernel launches a token instead of 756, and a score row of 4 B x 48 heads x context length. Decode and prefill alike |
 | `B70_Q4_RESIDENT` | Qwen3.8-Flash-Next (any load) | unset | a test placement of the routed experts: `all`, `none`, `random:<f>:<seed>` or `adversarial` (the profile's most-routed experts in host memory). Unset, the planner fills VRAM from the routing profile. Placement never changes the output (tested byte for byte) |
-| `B70_Q4_EXPERTS` | Qwen3.8-Flash-Next (any load) | `table` | `direct` binds the expert kernels without the address table, only when every expert is in VRAM. For A/B timing |
-| `B70_Q4_LOAD_HASH` | Qwen3.8-Flash-Next (any load) | unset | `1` prints one line of hashes of every loaded buffer (each card's weights read back, the host experts, the PLE table) after the load, for comparing two loader versions byte for byte. Adds about a minute |
-| `B70_Q4_ATTN` | Qwen3.8-Flash-Next | `flash` | `eager` is the reference's bf16 chain for its sparse attention layers: 767 launches a token at 48 layers instead of 779 in decode, and the eager sparse attention in prefill |
-| `B70_INK_GLUE` | Inkling 2 Mini (the prompt pass) | `f32` | `bf16` keeps the rows passed between the prompt pass's glue kernels (the cross-pass messages, the controllers' mixed rows, the expert GEMMs' outputs) in bf16 instead of fp32; the sums inside each kernel stay fp32 and the residual stream stays fp32. Faster, not bit-identical to `f32`. For A/B timing and quality checks |
-| `B70_Q4_HC` | Qwen3.8-Flash-Next (any load) | `bf16` | `int8` converts the hyper-connection mixers to int8 at load (one fp16 scale per 32 weights), so a decoded token reads about 0.6 GB less; not bit-identical to `bf16`. For A/B timing and quality checks |
-| `B70_Q4_MTP_NORM` | Qwen3.8-Flash-Next (`b70-serve` with MTP) | `single` | how the MTP head normalises its input: `single` is one RMS norm over the 4 streams together (what vLLM does), `per_stream` is one per stream |
+| `B70_Q4_LOAD_HASH` | Qwen3.8-Flash-Next, Qwen3.8, Ornith (any load) | unset | `1` prints one line of hashes of every loaded buffer (each card's weights read back; Flash-Next's host experts and PLE table) after the load, for comparing two loader versions byte for byte. Adds up to a minute |
 | `B70_CPU_EXPERTS_AVX2` | Qwen3.8-Flash-Next (host-RAM experts computed on the CPU) | unset | `1` uses the AVX2 kernel even on a CPU with AVX-512; the startup line then says `AVX2 (forced)`. The AVX-512 kernel has not yet been tested; if output looks wrong (garbage, wrong tokens), please report it and set `B70_CPU_EXPERTS_AVX2=1` to use the AVX2 kernel |
 | `B70_Q4_PROFILE` | Qwen3.8-Flash-Next (`b70-decode --bench`) | unset | `R`: after the bench, print each launch's mean device time over R profiled replays. For probes |
 

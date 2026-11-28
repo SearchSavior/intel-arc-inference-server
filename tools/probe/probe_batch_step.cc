@@ -1,5 +1,5 @@
-// probe_batch_step - spec 13a (plan 13a Task 2): a decode step whose rows belong to DIFFERENT sequences, on one card.
-// Built by default since plan 13c (tools/probe/CMakeLists.txt)
+// probe_batch_step - a decode step whose rows belong to DIFFERENT sequences, on one card.
+// Built by default since (tools/probe/CMakeLists.txt)
 //
 //   probe_batch_step <snapshot> [--kv bf16|int8] [--mtp on|off] [--slots L0,L1,..] [--deep 32768] [--shallow 4096]
 //                    [--calls 32] [--rounds 3] [--arms a,b,..] [--no-check] [--no-time] [--no-chunks]
@@ -8,13 +8,13 @@
 // **The allocation.** ONE engine (the int8 lm_head, the MTP head unless --mtp off) at max_len = the slots' summed
 // lengths, so a slot is a position range of the engine's KV cache (its KV base; the MTP head's KV layer alike), and:
 //   GDN states   index 0 = the engine's gdn_state = slot 0's; a pool of (slots - 1) sources (slot s's is index s) and
-//                8 destinations (index slots + m for row m - the probe's scratch: 13c gives each slot its own);
+//                8 destinations (index slots + m for row m - the probe's scratch: the engine gives each slot its own);
 //   conv rings   slot 0's = the engine's; a pool of slots - 1;
 //   hprev        bf16 [slots + 2 x 8][hidden]: rows 0..slots-1 each slot's h_{pos-1} (the MTP head's input at a run's
-//                first row), then the row list's saved hidden rows and the head's gathered input rows (spec 13c's
+//                first row), then the row list's saved hidden rows and the head's gathered input rows (the engine's
 //                build_rows: one embed_gather over this table, so one list per M);
-//   controls     the row list's own Control, head Control and gather Control (13c: nothing touches the engine's).
-// Default slots (spec 13 §9.1 / §9.2's layouts at the probe's depths): Qwen3.8 36864 + 3 x 8192. Each slot's sequence - tests/golden/prompts/long32k.ids from a per-slot
+//   controls     the row list's own Control, head Control and gather Control (nothing touches the engine's).
+// Default slots (layouts at the probe's depths): Qwen3.8 36864 + 3 x 8192. Each slot's sequence - tests/golden/prompts/long32k.ids from a per-slot
 // offset, repeated past its end - is prefilled into slot 0 by Engine::prefill (the served path, MTP head included) and
 // copied out (state, ring, KV rows and scales, the head's KV rows, h_{pos-1}); slot 0's is prefilled last and stays.
 // Slot 0 holds `deep` ids, the others `shallow`.
@@ -22,16 +22,16 @@
 // **The arms.** An arm is a table: per slot its rows (1 = a plain row, K + 1 = an MTP verify run) at the slot's depth
 // - "@<shallow>" every slot at the shallow depth (slot 0 rewound there: the attention reads `shallow` keys; its GDN
 // state is the deep one - a step's cost does not depend on the values), "@<deep>+<shallow>" slot 0 deep. Each arm's
-// list is runtime::build_rows at M = its rows (plus the head's KV fill with MTP) - one list per M since 13c.
+// list is runtime::build_rows at M = its rows (plus the head's KV fill with MTP) - one list per M.
 //
-// **The check** (unless --no-check; plan 13a Review Focus 2-3), every arm: the B-row step, then every slot's run alone
+// **The check** (unless --no-check), every arm: the B-row step, then every slot's run alone
 // (the same rows, the same src / dst, at M = its rows): logits rows BITWISE, the argmax ids, every row's dst GDN state,
 // the main KV rows written (every FA layer, K / V and the int8 scales) and the head's KV rows written - all equal; and
 // isolation: no src state and no KV row of a window [pos - 8, pos + 16) of any slot moves in the B-row step but the
 // rows' own. Then the PRODUCTION tie for slot 0 at the deep depth: Engine::verify(0) and verify(3) with MTP (the lists
 // that ship at M = 1 and 4), Engine::generate(1) without - logits bitwise the row list's for slot 0 alone (state 0 is
-// restored around them). "CHECK <arm>: PASS|FAIL ..." per arm, "check: PASS|FAIL" at the end. Since plan 13c two
-// rounding classes are printed, not failed (spec 13 section 11.3: the f32 judge grades them): a one-row run inside a
+// restored around them). "CHECK <arm>: PASS|FAIL ..." per arm, "check: PASS|FAIL" at the end. Two
+// rounding classes are printed, not failed (the f32 judge grades them): a one-row run inside a
 // step of several rows against its M = 1 list (gemm_sm against the GEMV), and the production M > 1 tie at a depth
 // where the production list binds the DPAS verify attention.
 //
@@ -39,14 +39,14 @@
 // PAIRS - baseline and arm back to back, the order alternating by round, `calls` replays each - after a warm-up of
 // every arm (8 replays), median of `rounds` of the ratio; a replay is what an engine pays: host writes of the tables
 // and ids, submit, fence wait. With MTP, the production M = 1 step (Engine::verify(0), pos rewound) is paired against
-// the row list's 1x1 of slot 0 at the same depth (a lone request must not pay for the row build, spec 13 §8).
+// the row list's 1x1 of slot 0 at the same depth (a lone request must not pay for the row build).
 //
 // **The chunk arms** (unless --no-chunks): Engine::prefill of ONE chunk of C ids at depth d into slot 0 (C in
 // --chunks, d in --chunk-depths), rotated rounds, median of `rounds` of the mean of --chunk-calls chunks; printed
 // beside the measured 1-row steps, and the worst inter-token gap of a decoding slot while a prompt prefills at that
 // chunk (one chunk + one step, DERIVED from the two measured numbers).
 //
-// Spec 13c: runtime::build_rows is b70_runtime's (the batched engine's), so this file always has its body.
+// runtime::build_rows is b70_runtime's (the batched engine's), so this file always has its body.
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -152,7 +152,7 @@ Arm make_arm(uint32_t B, const std::vector<uint32_t>& rows, bool deep, uint32_t 
   return a;
 }
 
-// The acceptance spec 13 §9 derives with (measured, spec 8: ids a verify of K drafts yields on average).
+// The acceptance used here (measured: ids a verify of K drafts yields on average).
 double ids_per_run(uint32_t rows) { return rows == 1 ? 1.0 : rows == 2 ? 1.92 : rows == 4 ? 3.455 : 0.0; }
 
 struct Probe {
@@ -303,7 +303,7 @@ struct Probe {
     return (r.pos == deep || r.pos == shallow) ? pend[r.slot] : seq[r.slot][r.pos % seq[r.slot].size()];
   }
   runtime::CapturedStep& list(const std::vector<runtime::BatchRow>& t) {
-    const std::string key = std::to_string(t.size());   // spec 13c: one list per M
+    const std::string key = std::to_string(t.size());   // one list per M
     auto it = lists.find(key);
     if (it != lists.end()) return it->second;
     runtime::BatchRowsBind bind;
@@ -371,7 +371,7 @@ struct Probe {
     return o;
   }
 
-  // Review Focus 2-3 on one arm. Returns the failures.
+  // on one arm. Returns the failures.
   int check(const Arm& a) {
     const std::vector<runtime::BatchRow> t = table(a);
     runtime::CapturedStep& l = list(t);
@@ -408,8 +408,8 @@ struct Probe {
       const std::vector<runtime::BatchRow> ta = table(a, int(a.slots[i]));
       replay(list(ta), ta);
       const std::vector<RowOut> alone = outputs(ta);
-      // A one-row run alone is the M = 1 list (the GEMV); inside a step of several rows its linears are spec 28b's
-      // gemm_sm - a different rounding, which spec 13 section 11.3 judges by the f32 judge (plan 13c's pool_test
+      // A one-row run alone is the M = 1 list (the GEMV); inside a step of several rows its linears are
+      // gemm_sm - a different rounding, which the f32 judge grades (pool_test
       // S4, r78.batch), not here: counted and printed, not failed. Runs of two or more rows stay bitwise.
       if (ta.size() == 1 && t.size() > 1) {
         const RowOut &x = batch[m0], &y = alone[0];
@@ -470,7 +470,7 @@ struct Probe {
       int b = 0;
       for (uint32_t r = 0; r <= k; ++r)
         b += std::memcmp(prod[r].logits.data(), rowsout[r].logits.data(), prod[r].logits.size() * 4) != 0;
-      // The production M > 1 verify list binds spec 28c's DPAS verify attention at depth (the rows: attention v2) -
+      // The production M > 1 verify list binds DPAS verify attention at depth (the rows: attention v2) -
       // printed, not failed; the M = 1 tie is bitwise.
       const bool dpas = k > 0 && b;
       std::printf("CHECK production M=%u (%s) vs rows 1x%u@%s: %s\n", k + 1,

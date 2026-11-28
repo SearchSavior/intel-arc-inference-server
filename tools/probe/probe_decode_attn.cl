@@ -1,12 +1,11 @@
-// probe_decode_attn.cl - spec 10 P1: decode attention at depth, the lever probe.
+// probe_decode_attn.cl - decode attention at depth, the lever probe.
 //
-// (Task 2).
 //
 // PROBE kernels. No runtime path binds them; src/kernels/attn.cl is untouched. The
 // control (arm 0) is attn.cl itself, compiled at the probe's M (tools/probe/CMakeLists.txt).
 //
 // The same maths, buffers and orders as attn.cl's attn_decode + attn_reduce (read its
-// header first), with the levers of spec 10 §2 as -D knobs:
+// header first), with the levers as -D knobs:
 //
 //   PPW       positions per work-group: 64, 256, 512, 1024, 2048 - or 0: derived ON THE
 //             DEVICE from pos, ppw = max(64, roundup64(ceil((pos + n_act) / tgt))), with
@@ -32,8 +31,8 @@
 //   QBLK      0/1 (DOT 1 only): the q operand of the score dot by two SLM sub-group block
 //             reads per row (lane l element i = dim l + 16 i, the same order) instead of
 //             16 scalar SLM reads.
-//   EXP2      0/1: exp2 with 1/16 * log2(e) folded into the score scale (spec 10 lever 4,
-//             spec 6c's approved form); mx and the merge are then in the log2 domain.
+//   EXP2      0/1: exp2 with 1/16 * log2(e) folded into the score scale (
+//             approved form); mx and the merge are then in the log2 domain.
 //             Not bitwise attn.cl.
 //   M         rows in flight (1..4).
 // (256-GRF mode is a compile option, not a define: the tag's G field, CMakeLists.txt.)

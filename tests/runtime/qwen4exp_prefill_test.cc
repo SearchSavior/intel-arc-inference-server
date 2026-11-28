@@ -1,13 +1,13 @@
-// Spec 21-QFN-v1d (F4 on prefill, Review Focus 1, 2, 4, 5): Qwen4ExpEngine::prefill on the card with a checkpoint - GPU only
+// F4 on prefill, 2, 4, 5: Qwen4ExpEngine::prefill on the card with a checkpoint - GPU only
 // (labels checkpoint;qwen4exp;prefill). The synthetic real-width checkpoints (tools/oracle/qwen4exp_ref.py
-// synth-ckpt: 4 layers - 3 GDN incl. the PLE layer, 1 QSA) carry it before Intel's; the golden gate itself is
+// synth-ckpt: 4 layers - 3 GDN incl. the PLE layer, 1 QSA) carry it before our export; the golden gate itself is
 // qwen4exp_golden_test's `prefill` mode.
 //
 //   qwen4exp_prefill_test <checkpoint> <ids> [all | split | pp | wide | gdn] [pp2[:split]] [int8] [kv8] [layers:N] [judge:<file>]
-//   (`kv8`, plan 21-QFN-v3a: the int8 KV cache - every mode's checks the same)
+//   (`kv8`: the int8 KV cache - every mode's checks the same)
 //
 // The prompt: <ids> cycled to kN = 4500 positions - three chunks at the default width: 0..2047 (all dense), 2048..4095
-// (rows 2048..2050 dense, the rest sparse: Review Focus 1's straddling chunk) and 4096..4499 (all sparse, a 404-row
+// (rows 2048..2050 dense, the rest sparse: straddling chunk) and 4096..4499 (all sparse, a 404-row
 // tail) - any legal ids do for these gates (tests/golden/prompts/q4exp_4k.ids).
 //
 //   mode `all` (default; one card, or two with pp2):
@@ -20,8 +20,8 @@
 //     3. chunking: chunks of 64 against the default chunk - every layer's state, logits, the first token BITWISE (the
 //        linears and the MoE are row-local, the flash tiles and the GDN's 64-row WY sub-chunks sit at absolute
 //        multiples of 64, the indexer's blocks and rings are keyed to absolute positions); chunks of 16 printed (the
-//        GDN's sub-chunks move: not asserted bitwise - plan 21-QFN-v1d's "chunk 16 bitwise" assumed no GDN, recorded);
-//     4. Review Focus 5, prefill against decode's M = 1 fill (ingest, one id per replay) of the same prompt, per
+//        GDN's sub-chunks move: not asserted bitwise - "chunk 16 bitwise" assumed no GDN, recorded);
+//     4. prefill against decode's M = 1 fill (ingest, one id per replay) of the same prompt, per
 //        layer: K and V cosine per position (QSA), the compressed keys per block, the GDN state and conv ring, the PLE
 //        conv ring - gated (PROPOSED): every row of the first QSA layer >= 0.999, all rows' median
 //        >= 0.9998, 1st percentile >= 0.99; the QSA tail rings' raw keys as cosine rows (a linear's output: the GEMM's
@@ -34,11 +34,11 @@
 //        cosine >= kScoreCos and every block prefill took instead lies within twice the row's largest score
 //        difference below decode's cut (both run one select rule over their own scores: rounding moves the cut's
 //        neighbours, nothing else can); other QSA layers by decode's 512th - 513th gap within kSelTol (PROPOSED);
-//     6. tokens: prefill + 32 greedy against ingest + 32 greedy, ruling A26's rule - every row whose decode-side top-2
+//     6. tokens: prefill + 32 greedy against ingest + 32 greedy, rule - every row whose decode-side top-2
 //        gap is at least one bf16 ulp of the top logit agrees; teacher-forced on decode's;
 //     7. the injected run chunked == whole, bitwise: a fixed valid selection (the last 512 complete blocks + the tail)
 //        fed by set_prefill_injector, one call against chunks of 64.
-//     **A truncated real checkpoint (`layers:N`; ruling 2026-11-08, A', until Flash-Next's f32 reference - B):**
+//     **A truncated real checkpoint (`layers:N`):**
 //     the model cut to N layers has near-flat logits and its sparse selections flip with rounding, so the same engine
 //     moves as far between chunks of 16 and 2048 (step 3, rounding only) as between prefill and decode. Step 4's state
 //     bars become that control's: each of the first QSA layer's worst, the median and p01 within 2x the control's
@@ -53,7 +53,7 @@
 //     checked against the capture; outside-window choices contribute to the rejected count and remain unforced.
 //     Both companions use the original f32 continuation as their fixed teacher-forced context. Legacy v1 dumps
 //     lack the complete count audit and cannot be used as a count judge; without a paired dump, A' remains.
-//   mode `split` (Review Focus 5): the kN ids in ONE prefill against TWO calls split at 64, 2048, 2051, 4097 - every
+//   mode `split`: the kN ids in ONE prefill against TWO calls split at 64, 2048, 2051, 4097 - every
 //     layer's state, the last logits, the first token. Gated: the multiples of 64 bitwise, the others within the
 //     split test's bars (logits cosine >= 0.9995, state rows: first QSA layer >= 0.999, median >= 0.9998, p01 >= 0.99)
 //     - each printed as bitwise or not.
@@ -62,7 +62,7 @@
 //     recorded + replayed, a split continuation (2051 + rest), chunks of 64; each card's prefill launches are
 //     prefill_device_launches'; P4 - device 0's half of a chunk dropped (drop_next_handoff): the prefill throws within
 //     its bound naming device 1, the next prefill is refused until reset(), which recovers bitwise.
-//   mode `wide` (PERF-36, one card): the 4096-row scratch (Q4LoadedModel::pf_rows = kPfCWide) - the walk's launches for
+//   mode `wide` (one card): the 4096-row scratch (Q4LoadedModel::pf_rows = kPfCWide) - the walk's launches for
 //     chunks 4096 + 404 and the plan's prefill term; the kN ids in chunks of 4096 (0..4095: the dense rows to 2050, the
 //     rest sparse, in one chunk) against chunks of 2048 on the same scratch and against the 2048-row scratch's default
 //     run: every layer's state, the logits, the first token and the last chunk's route rows BITWISE (the M = 4096 builds
@@ -70,14 +70,12 @@
 //     chunk ends sit at multiples of 64).
 //   mode `gdn` (no checkpoint; argv[1] / argv[2] ignored): gdn_chunk_q4 (the six launches, pf_gated_head_SIG_OB) against
 //     decode's gdn_step_M1 + prep_gated_head_M1_SIG over 2048 positions on the device - the self-consistency oracle
-//     of spec 6 §6.3 (gdn_chunk_test's case 2; the band printed, a 2.5e-1 max-relative tripwire) - and 2048 in one
+//     of (gdn_chunk_test's case 2; the band printed, a 2.5e-1 max-relative tripwire) - and 2048 in one
 //     call against 32 x 64: state, ring and y BITWISE.
 //   mode `gdn-pb` (no checkpoint): the qkv||z partials as bf16 (pf_gemm_T0_B16, the front / head _PB) against the
 //     fp32 partials at one card's and a tp card's heads - the GEMM's words rne of its sums, gdn_chunk_q4's state,
 //     ring and y BITWISE (2048 in one call, 1100 + 948).
 //
-// B70_Q4_ATTN=eager runs the eager attention in BOTH halves (prefill's q4_pf_sparse_attn EAGER and decode's
-// q4_qsa_attn_eager; one variable, one parser) - so mode `all`'s comparisons 4-6 are between matched variants.
 // Exit 77 (SKIP) when the checkpoint is absent, does not fit, or pp needs two GPUs.
 #include <algorithm>
 #include <array>
@@ -211,7 +209,7 @@ Snap snap(rq::Qwen4ExpEngine& e, bool last) {
   return s;
 }
 
-// Per-layer state comparison (Review Focus 5's bars): a QSA layer's K / V rows per position and its compressed keys
+// Per-layer state comparison (bars): a QSA layer's K / V rows per position and its compressed keys
 // per block; a GDN layer's state (per head) and conv ring (per slot); the PLE layer's conv ring (per slot) - each a
 // cosine "row". The tail and id rings are compared bitwise apart.
 struct StateCmp {
@@ -820,7 +818,7 @@ int run_all(rq::Qwen4ExpEngine& e, const Ids& prompt, bool control_rule, F32Judg
   ok = ok && sok && sets_ok;
   const double pf_dec_logits = cos_f32(a.logits.data(), dec.logits.data(), a.logits.size());
 
-  // ---- 6. tokens, ruling A26's rule ----------------------------------------------------------------------------------
+  // ---- 6. tokens, rule ----------------------------------------------------------------------------------
   if (judge) {
     judge->counts.decode_accepted = judge->tokens(e, "decode");
     e.reset();
@@ -1300,7 +1298,7 @@ int main(int argc, char** argv) {
   }
   std::string mode = "all";
   std::string judge_path;
-  std::string dump_path;   // dump-routes:<file> - plan 2026-11-12 Task 1's route dump (no gate runs)
+  std::string dump_path;   // dump-routes:<file> - route dump (no gate runs)
   qwen4exp_rig::Options o;
   o.max_len = kMaxLen;
   o.timeout_ms = 60000;
@@ -1324,7 +1322,7 @@ int main(int argc, char** argv) {
   std::string why;
   const std::string snap_dir = qwen4exp_rig::qwen4exp_snapshot(argv[1], &why);
   if (snap_dir.empty()) {
-    std::printf("SKIP: %s (the synthetic checkpoints: qwen4exp_oracle.sh synth-ckpt; Intel's: r31.ple_convert)\n", why.c_str());
+    std::printf("SKIP: %s (the synthetic checkpoint: qwen4exp_oracle.sh synth-ckpt; our export and its PLE file)\n", why.c_str());
     return 77;
   }
   const Ids src = qwen4exp_rig::read_ids(argv[2], 248320);
@@ -1349,9 +1347,9 @@ int main(int argc, char** argv) {
   }
   qwen4exp_rig::Rig rig;
   qwen4exp_rig::build(rig, snap_dir, o);
-  std::printf("%s: %u layers, %s dense, %s attention (B70_Q4_ATTN), %u device(s), max_len %u; prompt %u ids\n",
+  std::printf("%s: %u layers, %s dense, flash attention, %u device(s), max_len %u; prompt %u ids\n",
               snap_dir.c_str(), rig.eng->model().desc.layers, model::q4_form_name(rig.eng->model().desc.forms.dense),
-              rq::q4_attn_name(rig.eng->attention()), rig.eng->devices(), rig.eng->max_len(), kN);
+              rig.eng->devices(), rig.eng->max_len(), kN);
   if (!dump_path.empty()) {
     // every layer's route rows after a prefill of the first two chunks of the ids (kPfC each), for
     // probe_moe_prefill: "B70ROUTE", u32 version 1, layers, tokens, words (32), then [layers][tokens][32] u32

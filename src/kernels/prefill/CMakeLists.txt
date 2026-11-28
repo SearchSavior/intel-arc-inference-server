@@ -1,4 +1,4 @@
-# Prefill-only kernels (spec 2). None is bound by src/runtime/capture.cc and
+# Prefill-only kernels. None is bound by src/runtime/capture.cc and
 # none changes the decode list's 774 launches or 19 modules.
 #
 # **No `M` appears in any name or on any command line below**, and that is the
@@ -10,7 +10,7 @@
 # uses one directory up, for the same reason: a host that disagrees names a file
 # that does not exist and throws instead of striding a buffer two ways.
 #
-# `S_PREV` is 0 or 1 and nothing else (plan 6b ruling R1: the prefill path runs
+# `S_PREV` is 0 or 1 and nothing else (the prefill path runs
 # every linear unsplit). The decode variants of these same kernels fold 8 and 4
 # slices, which is what made their first M=2048 measurement 5x too expensive.
 set(PF_DEQUANT_CL ${CMAKE_CURRENT_SOURCE_DIR}/dequant.cl)
@@ -42,23 +42,23 @@ foreach(row IN LISTS PF_SHAPES)
   endforeach()
 endforeach()
 
-# --- The runtime-M small kernels (plan 6b Tasks 3-5) -------------------------
-# Spec 15b: as in ../CMakeLists.txt, every binary here is at Qwen3.8's shapes and
+# --- The runtime-M small kernels -------------------------
+# as in ../CMakeLists.txt, every binary here is at Qwen3.8's shapes and
 # keeps its name; another model's pf_embed_gather / pf_ab_proj (`_D<hidden>`),
 # pf_gated_head / pf_gdn_* (`_GK<k>V<v>`) and pf_attn_prep* / pf_attn /
 # pf_flash_attn (`_Q<q>KV<kv>`) are named by kernels/prefill/pf_kernels.h and
-# built from spec 15c on.
+# built for those models.
 set(PF_PREP_CL ${CMAKE_CURRENT_SOURCE_DIR}/pf_prep.cl)
 function(add_pf_res_fold K SP G)
   add_ocloc_kernel(pf_res_fold_K${K}_SP${SP}_G${G} SOURCE ${PF_PREP_CL}
                    DEFINES K=${K} S_PREV=${SP} FOLD_G=${G})
 endfunction()
 add_pf_res_fold(5120 0 20)   # layer 0's leading norm: nothing to fold
-add_pf_res_fold(5120 1 20)   # every other norm (ruling R1: S = 1)
+add_pf_res_fold(5120 1 20)   # every other norm (S = 1)
 add_ocloc_kernel(pf_norm_finish_K5120_G20_W20 SOURCE ${PF_PREP_CL}
                  DEFINES K=5120 NORM_G=20 NORM_WGS=20)
 # The residual fold + RMSNorm in one launch (pf_norm_fused.cl), bitwise the pair above - Ornith's
-# phase 2 Task 5 form at Qwen3.8's hidden size.
+# form at Qwen3.8's hidden size.
 foreach(SP 0 1)
   add_ocloc_kernel(pf_res_norm_K5120_SP${SP}_G20 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_norm_fused.cl
                    DEFINES K=5120 S_PREV=${SP} FOLD_G=20)
@@ -73,7 +73,7 @@ add_ocloc_kernel(pf_gated_head SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_gated_head.
 # (0 B) and kFaOffKNorm (1024 B) in floats, exactly as ATTN_DEFINES sets them.
 add_ocloc_kernel(pf_attn_prep SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_attn_prep.cl
                  DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256)
-# Ruling A9's bf16 `attn_q`, for the composed attention path (ruling A14). ONE
+# The bf16 `attn_q`, for the composed attention path. ONE
 # `-D` apart from the binary above, which is the point: everything before the
 # store is the same text, so pf_attn_test's bit-identity to `attn_prep_M1`
 # covers the norm, the tree, the rstd and the RoPE of BOTH.
@@ -86,12 +86,12 @@ add_ocloc_kernel(pf_attn_prep_q16 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_attn_pre
 add_ocloc_kernel(pf_attn SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_attn.cl)
 # a||b, zero-padded 96 -> 128, at the measured {16, 16} tiling
 # (kernels::gemv_bf16_tiling) so that M = 1 is bit-identical to the binary
-# capture.cc binds. `pf_gemv_int4_M` (plan 6b Task 4's temporary int4 GEMV) is
-# deliberately NOT built: plan 6c lands sycl-tla's real GEMM in its place.
+# capture.cc binds. `pf_gemv_int4_M` (temporary int4 GEMV) is
+# deliberately NOT built: the real GEMM takes its place.
 add_ocloc_kernel(pf_ab_proj SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_gemv_bf16.cl
                  DEFINES K=5120 N=128 COLS_PER_WG=16 KSPLIT=16)
 
-# --- gdn_chunk's kernels (plan 6b Tasks 6-8) --------------------------------
+# --- gdn_chunk's kernels --------------------------------
 # NEGA_OFF / DTBIAS_OFF are the layer's GDN small-block offsets **in floats**,
 # the same two src/kernels/CMakeLists.txt:158 passes to gdn_step and owned by
 # loader/small_layout.h. No `M` and no `C`: every one of these takes the chunk
@@ -126,12 +126,12 @@ add_ocloc_kernel(pf_gated_head_OB SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_gated_he
 # bitwise; gdn.cc binds it on the one-card l0 walk (l0-int8 keeps pf_gdn_wy_WB's four). Additive.
 add_ocloc_kernel(pf_gdn_intra SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_gdn_intra.cl DEFINES INTRA_WU2=1)
 
-# --- The execution-context probe (plan 6b Task 2) ---------------------------
+# --- The execution-context probe ---------------------------
 # Bound only by tests/prefill/context_test.cc; it proves the immediate list's
 # in-order execution and per-launch argument binding empirically.
 add_ocloc_kernel(pf_probe_chain SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_probe_chain.cl)
 
-# Spec 2.1 (plan 9a): the production DPAS GEMM, promoted from probe P-A. 256 GRF is
+# the production DPAS GEMM, promoted from probe P-A. 256 GRF is
 # mandatory (P2 measured a 33x loss without it) and is carried on the compile line, the
 # only place an AOT build honours it. T0: B is [K][N]; T1: B is [N][K] (the KV cache).
 set(PF_GEMM_CL ${CMAKE_CURRENT_SOURCE_DIR}/pf_gemm.cl)
@@ -146,7 +146,7 @@ endforeach()
 # is what makes "every other linear is untouched" a build fact.
 add_ocloc_kernel(pf_gemm_T0_SILU SOURCE ${PF_GEMM_CL} DEFINES TRANSB=0 SILU_EPI=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
-# Open-work 18: the slab GEMM of a chunk wider than 2048 rows with the work-groups numbered
+# the slab GEMM of a chunk wider than 2048 rows with the work-groups numbered
 # N-fastest (RASTER=1: the same tiles and DPAS chain, so bit-identical).
 # Additive: the binaries above keep their command lines.
 add_ocloc_kernel(pf_gemm_T0_R SOURCE ${PF_GEMM_CL} DEFINES TRANSB=0 RASTER=1
@@ -163,7 +163,7 @@ if(B70_ORNITH OR B70_Q4EXP)
                    OPTIONS -cl-intel-256-GRF-per-thread)
 endif()
 
-# Open-work 3a: pf_gemm for a short chunk (pf_gemm_small.cl), bit-identical to the two above:
+# pf_gemm for a short chunk (pf_gemm_small.cl), bit-identical to the two above:
 # NA 8-row blocks x NB 16-column atoms a sub-group, SN sub-groups a work-group - the two tiles
 # runtime::prefill::pf_small_tile binds (A2_B2_S4 to 896 rows, A4_B2_S4 to 1024;
 # tools/probe/probe_small_chunk.cc). 256 GRF where the accumulators alone fill 128 (NA x NB >= 8).
@@ -197,7 +197,7 @@ foreach(tile IN LISTS _pf_small_tiles)
                    DEFINES NA=${NA} NB=${NB} SN=${SN} SILU_EPI=1 ${_grf})
 endforeach()
 
-# Open-work 3b: pf_gemm_small reading the int4 weights directly (pf_gemm_q4.cl) - no bf16 slab,
+# pf_gemm_small reading the int4 weights directly (pf_gemm_q4.cl) - no bf16 slab,
 # bit-identical to the slab walk. The tiles runtime::prefill::pf_q4_tile binds: plain (both
 # layouts) A4_B1_S1 to 32 rows and A8_B1_S2 to 384; gate||up's SiLU form (layout 0) A1_B2_S4 to 8
 # rows and A4_B2_S1 to 192 (tools/probe/probe_fused_small.cc). 256 GRF where the accumulators and
@@ -253,7 +253,7 @@ foreach(tile IN LISTS _pf_q4_silu)
   add_pf_gemm_q4("${tile}" _L0_SILU)
 endforeach()
 
-# Open-work 3d probe controls: the two-pass gate/up form loses on the real engine despite
+# Probe controls: the two-pass gate/up form loses on the real engine despite
 # its isolated-linear gain. Keep these variants only for reproducing that comparison.
 if(B70_PF_Q4_SWEEP)
   foreach(SN 1 2 4)
@@ -271,7 +271,7 @@ if(B70_PF_Q4_SWEEP)
   endforeach()
 endif()
 
-# Open-work 3d: paired NB1 sub-groups exchange gate bf16 through SLM in one launch.
+# Paired NB1 sub-groups exchange gate bf16 through SLM in one launch.
 # S4 clears the fixed bitwise and >=5% gates at every row from 193 to 320; S2 remains a probe control.
 set(_pf_q4_slm_silu 4)
 if(B70_PF_Q4_SWEEP)
@@ -284,7 +284,7 @@ foreach(SN IN LISTS _pf_q4_slm_silu)
                    OPTIONS -cl-intel-256-GRF-per-thread)
 endforeach()
 
-# Spec 2.1 (plan 9a): the 1024-column slab dequant, one variant per production (K, N, layout)
+# the 1024-column slab dequant, one variant per production (K, N, layout)
 # -- the layouts the loader actually ships (qkv||z tiled, the rest GPTQ-native).
 set(PF_SLAB_CL ${CMAKE_CURRENT_SOURCE_DIR}/pf_dequant_slab.cl)
 set(PF_SLAB_ROWS "5120 16384 1" "6144 5120 0" "5120 34816 0" "17408 5120 0" "5120 14336 0")
@@ -295,13 +295,13 @@ foreach(row IN LISTS PF_SLAB_ROWS)
   list(GET f 2 L)
   add_ocloc_kernel(pf_dequant_slab_K${K}_N${N}_L${L} SOURCE ${PF_SLAB_CL}
                    DEFINES K=${K} N=${N} LAYOUT=${L})
-  # Open-work 18: the same values stored as 2D block messages (BLOCK_STORE=1), for the chunks
+  # the same values stored as 2D block messages (BLOCK_STORE=1), for the chunks
   # wider than 2048 rows that run pf_gemm_T0_R. Additive: the binary above keeps its command line.
   add_ocloc_kernel(pf_dequant_slab_K${K}_N${N}_L${L}_BS SOURCE ${PF_SLAB_CL}
                    DEFINES K=${K} N=${N} LAYOUT=${L} BLOCK_STORE=1)
 endforeach()
 
-# Spec 5 (plan 5a): the int8 prefill linears, one source, per-family defines.
+# the int8 prefill linears, one source, per-family defines.
 # The quantiser and requant run at the default 128 GRF (probe_w8a8 measured 256
 # halving their occupancy); the GEMM needs 256 for its 64 int32 accumulators.
 set(PF_INT8_CL ${CMAKE_CURRENT_SOURCE_DIR}/pf_int8.cl)
@@ -323,18 +323,21 @@ add_ocloc_kernel(pf_gemm_i8 SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8=1 I8_WIDE=1 
                  OPTIONS -cl-intel-256-GRF-per-thread)
 add_ocloc_kernel(pf_gemm_i8_SILU SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8=1 SILU_EPI=1 I8_WIDE=1 I8_RASTER=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
+# out_proj / o_proj / down folding their scaled sums into the bf16 residual in the store (RESID_EPI).
+add_ocloc_kernel(pf_gemm_i8_RES SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8=1 RESID_EPI=1 I8_WIDE=1 I8_RASTER=1
+                 OPTIONS -cl-intel-256-GRF-per-thread)
 
-# Spec 6 (plan 6b): the fused flash attention, plan 6a's winner pfa_KT64_R16_H6_Q0;
-# spec 6c: RPW 8 (6 sub-groups per work-group) and EXP2=1 (exp2 with the scale folded):
-# exp2 enabled on 2026-09-27 accepting its 7.6e-6 K3a miss on l0 (spec 6 §9).
+# the fused flash attention, winner pfa_KT64_R16_H6_Q0;
+# RPW 8 (6 sub-groups per work-group) and EXP2=1 (exp2 with the scale folded):
+# exp2 enabled on 2026-09-27 accepting its 7.6e-6 K3a miss on l0.
 add_ocloc_kernel(pf_flash_attn SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_flash_attn.cl
                  DEFINES KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 OPTIONS -cl-intel-256-GRF-per-thread)
 # The PAIR form (two sub-groups share 16 rows of a head, so each K / V operand feeds two row blocks; bitwise the line
 # above): 0.62-0.75x of it at 2k-128k keys (tools/probe/probe_pf_attn_long, HPW 2 the best of 1 / 2 / 3 / 6). attn_chunk
 # binds it for whole chunks; the split and paged forms stay on the line above.
 add_ocloc_kernel(pf_flash_attn_pair SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_flash_attn.cl
-                 DEFINES KT=64 RPW=16 HPW=2 QREG=0 EXP2=1 PAIR=1 OPTIONS -cl-intel-256-GRF-per-thread)
-# 3l (2): the split-K form for short chunks deep in the cache (SPLIT=1: spans of the key range into
+                 DEFINES KT=64 RPW=16 HPW=2 QREG=0 EXP2=1 PAIR=1 HEAVY_FIRST=1 OPTIONS -cl-intel-256-GRF-per-thread)
+# The split-K form for short chunks deep in the cache (SPLIT=1: spans of the key range into
 # pf_o's spare rows) and the merge that folds the spans into pf_o. Additive: pf_flash_attn's
 # command line and token stream are unchanged.
 add_ocloc_kernel(pf_flash_attn_split SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_flash_attn.cl
@@ -342,7 +345,7 @@ add_ocloc_kernel(pf_flash_attn_split SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_flash
 add_ocloc_kernel(pf_flash_merge SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_flash_attn.cl
                  DEFINES KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 FLASH_MERGE=1)
 
-# Spec 8 (plan 8b Task 3): the MTP head's KV fill during prefill. The two pre-fc norms
+# the MTP head's KV fill during prefill. The two pre-fc norms
 # write the two halves of one [C][10240] row (X_STRIDE), fc's output starts the head's
 # residual stream (ZERO_RESID), and the head's bf16 linears reach pf_gemm through an
 # untiling slab kernel (pf_bf16_slab) instead of pf_dequant_slab. All additive: no
@@ -356,7 +359,7 @@ if(B70_MTP)
     add_ocloc_kernel(pf_bf16_slab_K${K} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_bf16_slab.cl
                      DEFINES K=${K})
   endforeach()
-  # PERF-85: the head's pass in fewer launches, bitwise - the gather and both pre-fc norms in one (MTP_FRONT), the
+  # the head's pass in fewer launches, bitwise - the gather and both pre-fc norms in one (MTP_FRONT), the
   # input norm's fold + finish in one (ZERO_RESID), and attn_prep over the kv heads only (KV_ONLY).
   add_ocloc_kernel(pf_mtp_front_K5120_G20 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_norm_fused.cl
                    DEFINES K=5120 S_PREV=0 FOLD_G=20 MTP_FRONT=1)
@@ -366,7 +369,7 @@ if(B70_MTP)
                    DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 Q_BF16=1 KV_ONLY=1)
 endif()
 
-# Spec 12b (`--kv-cache int8`): the prefill path over the int8 KV cache, from the same
+# `--kv-cache int8`: the prefill path over the int8 KV cache, from the same
 # kv8.cl as the decode variants (KV8_CL, set in the parent directory): the writer
 # (pf_attn_prep_q16's chain, PF = 1, then rotate + quantise), the flash attention reading
 # int8 + scales (pf_flash_attn's tiling and exp2, 256 GRF), and the gate that un-rotates
@@ -383,9 +386,9 @@ if(B70_KV8)
   # The raw form's pair (KV8_PAIR, pf_flash_attn_pair's structure with each key atom's scales in its own sub-group;
   # bitwise the line above): attn_chunk_kv8 binds it for whole chunks over the widened rows.
   add_ocloc_kernel(pf_flash_attn_kv8_raw_pair SOURCE ${KV8_CL}
-                   DEFINES KV8_FLASH=1 KV8_RAW=1 KT=64 RPW=16 HPW=2 QREG=0 EXP2=1 KV8_PAIR=1
+                   DEFINES KV8_FLASH=1 KV8_RAW=1 KT=64 RPW=16 HPW=2 QREG=0 EXP2=1 KV8_PAIR=1 HEAVY_FIRST=1
                    OPTIONS -cl-intel-256-GRF-per-thread)
-  # 3l (2): the split forms over int8 (in place, and raw after kv8_widen); pf_flash_merge folds them.
+  # The split forms over int8 (in place, and raw after kv8_widen); pf_flash_merge folds them.
   add_ocloc_kernel(pf_flash_attn_kv8_split SOURCE ${KV8_CL}
                    DEFINES KV8_FLASH=1 KV8_SPLIT=1 KT=64 RPW=8 HPW=6 QREG=0 EXP2=1
                    OPTIONS -cl-intel-256-GRF-per-thread)
@@ -393,15 +396,15 @@ if(B70_KV8)
                    DEFINES KV8_FLASH=1 KV8_RAW=1 KV8_SPLIT=1 KT=64 RPW=8 HPW=6 QREG=0 EXP2=1
                    OPTIONS -cl-intel-256-GRF-per-thread)
   add_ocloc_kernel(pf_attn_gate_kv8 SOURCE ${KV8_CL} DEFINES KV8_GATE=1)
-  # PERF-114 (the int8 prompt pass, kv8.cl KV8_I8S): int8 attention scores in the prompt pass - the writer with int8 q and its
+  # the int8 prompt pass, kv8.cl KV8_I8S: int8 attention scores in the prompt pass - the writer with int8 q and its
   # fp32 scales, and the pair flash (with its kv8_widen, K kept int8) scoring by int8 DPAS. Additive only.
   add_ocloc_kernel(pf_attn_prep_kv8_I8S SOURCE ${KV8_CL} DEFINES ${KV8_PREP_DEFINES} PF=1 KV8_I8S=1)
   add_ocloc_kernel(pf_flash_attn_kv8_raw_pair_I8S SOURCE ${KV8_CL}
-                   DEFINES KV8_FLASH=1 KV8_RAW=1 KT=64 RPW=16 HPW=2 QREG=0 EXP2=1 KV8_PAIR=1 KV8_I8S=1
+                   DEFINES KV8_FLASH=1 KV8_RAW=1 KT=64 RPW=16 HPW=2 QREG=0 EXP2=1 KV8_PAIR=1 KV8_I8S=1 HEAVY_FIRST=1
                    OPTIONS -cl-intel-256-GRF-per-thread)
 endif()
 
-# Plan 19v3b Task 0 (src/kernels/CMakeLists.txt's block of that name): a slot's prefill over its paged KV - the writers
+# src/kernels/CMakeLists.txt's block of that name: a slot's prefill over its paged KV - the writers
 # and the flash forms Qwen3.8's slots run, each its unpaged twin's command line plus KV_PAGED (the name `_PG<page>`).
 # The merge and the gates read no KV. Additive only.
 if(B70_MTP AND B70_VERIFY_M8 AND B70_KV8)
@@ -424,7 +427,7 @@ if(B70_MTP AND B70_VERIFY_M8 AND B70_KV8)
   add_ocloc_kernel(pf_flash_attn_kv8_raw_split_PG${KV_PAGE} SOURCE ${KV8_CL}
                    DEFINES KV8_FLASH=1 KV8_RAW=1 KV8_SPLIT=1 KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 KV_PAGED=${KV_PAGE}
                    OPTIONS -cl-intel-256-GRF-per-thread)
-  # PERF-114: the int8-score writer and pair over a slot's paged KV (the pair reads the widened rows, its scales by page).
+  # the int8-score writer and pair over a slot's paged KV (the pair reads the widened rows, its scales by page).
   add_ocloc_kernel(pf_attn_prep_kv8_I8S_PG${KV_PAGE} SOURCE ${KV8_CL}
                    DEFINES ${KV8_PREP_DEFINES} PF=1 KV8_I8S=1 KV_PAGED=${KV_PAGE})
   add_ocloc_kernel(pf_flash_attn_kv8_raw_pair_I8S_PG${KV_PAGE} SOURCE ${KV8_CL}
@@ -432,10 +435,10 @@ if(B70_MTP AND B70_VERIFY_M8 AND B70_KV8)
                    KV_PAGED=${KV_PAGE} OPTIONS -cl-intel-256-GRF-per-thread)
 endif()
 
-# --- Spec 15d: Ornith 1.5 35B-A3B prefill (model::ornith()) -------------------------------
+# --- Ornith 1.5 35B-A3B prefill (model::ornith()) -------------------------------
 # Additive only: every binary above keeps its name and its command line (tools/kernel_cmdlines
 # diff), and the .cl edits that made the prefill head counts overridable (GDN_K_HEADS /
-# GDN_V_HEADS, FA_Q_HEADS / FA_KV_HEADS - the decode kernels' pair from spec 15c) leave the
+# GDN_V_HEADS, FA_Q_HEADS / FA_KV_HEADS - the decode kernels' pair) leave the
 # default token stream untouched: the defines below are the only way into the new branches.
 # What Ornith's chunk binds (runtime/prefill/step.cc, moe.cc):
 #   norms     pf_res_fold at K 2048: SP0 after layer 0's embedding and after every MoE
@@ -452,8 +455,8 @@ endif()
 #             (moe_M1_E256_T8_D2048_I512, grid (1, C)), pf_moe.cl (gather, dequant, combine),
 #             pf_moe_sort_mw.cl and the grouped GEMMs: gate||up bf16 and int8 (h8) with the SiLU
 #             epilogue, down bf16 (its K 512 is not whole 1024-k rotation blocks)
-# Not built for Ornith: the composed attention's identity prep (pf_attn_prep, fp32 q), the MTP head's (spec 15e). The
-# int8 KV cache's prefill is PERF-64's block below.
+# Not built for Ornith: the composed attention's identity prep (pf_attn_prep, fp32 q), the MTP head's. The
+# int8 KV cache's prefill is block below.
 if(B70_ORNITH)
   set(PF_ORNITH_GDN GDN_K_HEADS=16 GDN_V_HEADS=32)
   set(PF_ORNITH_FA FA_Q_HEADS=16 FA_KV_HEADS=2)
@@ -472,8 +475,8 @@ if(B70_ORNITH)
     list(GET f 2 L)
     add_ocloc_kernel(pf_dequant_slab_K${K}_N${N}_L${L} SOURCE ${PF_SLAB_CL}
                      DEFINES K=${K} N=${N} LAYOUT=${L})
-    # Open-work 18's block-store form, for the 4096-row chunk's N-fastest walk (linear_l0) when the linears are
-    # not kept unpacked (open-work 38). Additive: the binary above keeps its command line.
+    # block-store form, for the 4096-row chunk's N-fastest walk (linear_l0) when the linears are
+    # not kept unpacked. Additive: the binary above keeps its command line.
     add_ocloc_kernel(pf_dequant_slab_K${K}_N${N}_L${L}_BS SOURCE ${PF_SLAB_CL}
                      DEFINES K=${K} N=${N} LAYOUT=${L} BLOCK_STORE=1)
   endforeach()
@@ -501,12 +504,12 @@ if(B70_ORNITH)
                    DEFINES ${PF_ORNITH_GDN} HEAD_SG=1 HEAD_OBF16=1 QKVZ_BF16=1)
   add_ocloc_kernel(pf_gdn_front_GK16V32_PB SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_gdn_front.cl
                    DEFINES ${PF_ORNITH_GDN} FRONT_PRELOAD=1 QKVZ_BF16=1)
-  # Phase 2 Task 5: the residual fold + RMSNorm in one launch, bitwise the pair above.
+  # the residual fold + RMSNorm in one launch, bitwise the pair above.
   foreach(SP 0 1)
     add_ocloc_kernel(pf_res_norm_K2048_SP${SP}_G20 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_norm_fused.cl
                      DEFINES K=2048 S_PREV=${SP} FOLD_G=20)
   endforeach()
-  # Phase 3 Task 2 (both backends since open-work 35): the router and a||b by pf_gemm_T0 - their weights re-laid as zero-padded [K][P] slabs, and
+  # both backends since the router and a||b by pf_gemm_T0 - their weights re-laid as zero-padded [K][P] slabs, and
   # the two consumers at the GEMM's row pitch P (decode's moe_M1 binary and pf_gdn_conv_GK16V32 keep theirs).
   add_ocloc_kernel(pf_route_slab_K2048_N272_P512 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_route.cl
                    DEFINES K=2048 N=272 ROUTE_SLAB=512)
@@ -516,11 +519,11 @@ if(B70_ORNITH)
                    DEFINES ${MOE_DEFINES} M=1 EXPERTS=256 TOP_K=8 HIDDEN=2048 INTER=512 ROUTER_N=512 ROUTE_SG=1)
   add_ocloc_kernel(pf_gdn_conv_GK16V32_AB256 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_gdn_conv.cl
                    DEFINES NEGA_OFF=32768 DTBIAS_OFF=32800 ${PF_ORNITH_GDN} AB_STRIDE=256)
-  # Phase 2 Task 2: the GDN front's conv + SiLU and q / k l2norm in one launch, bitwise.
+  # the GDN front's conv + SiLU and q / k l2norm in one launch, bitwise.
   # FRONT_PRELOAD (research 2026-11-18): a lane's 32 partials read before the first is used, bitwise.
   add_ocloc_kernel(pf_gdn_front_GK16V32 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_gdn_front.cl
                    DEFINES ${PF_ORNITH_GDN} FRONT_PRELOAD=1)
-  # Phase 2 Task 3: the GDN intra-chunk stages in one launch (A, T, W / U, A2), judged.
+  # the GDN intra-chunk stages in one launch (A, T, W / U, A2), judged.
   # INTRA_WU2: the W / U stage with lanes = channels (VNNI block loads of v / k, block writes of u / w), bitwise.
   add_ocloc_kernel(pf_gdn_intra_GK16V32 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_gdn_intra.cl
                    DEFINES ${PF_ORNITH_GDN} INTRA_WU2=1)
@@ -541,7 +544,7 @@ if(B70_ORNITH)
   add_ocloc_kernel(pf_flash_attn_pairg_Q16KV2 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_flash_attn.cl
                    DEFINES KT=64 RPW=16 HPW=2 QREG=0 EXP2=1 PAIR=1 GATE_EPI=1 ${PF_ORNITH_FA}
                    OPTIONS -cl-intel-256-GRF-per-thread)
-  # 3l (2) at Ornith's heads: the short-chunk split (HPW 8 = the GQA group) and its merge, plain (attn_chunk's callers
+  # The short-chunk split at Ornith's heads: (HPW 8 = the GQA group) and its merge, plain (attn_chunk's callers
   # that gate apart) and with pf_attn_gate fused (GATE_EPI, the prefill walk's).
   add_ocloc_kernel(pf_flash_attn_split_Q16KV2 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_flash_attn.cl
                    DEFINES KT=64 RPW=8 HPW=8 QREG=0 EXP2=1 SPLIT=1 ${PF_ORNITH_FA}
@@ -555,7 +558,7 @@ if(B70_ORNITH)
                    DEFINES K=2048 N=272 COLS_PER_WG=16 KSPLIT=16)
   add_ocloc_kernel(pf_moe_E256_T8_D2048_I512 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_moe.cl
                    DEFINES EXPERTS=256 TOP_K=8 HIDDEN=2048 INTER=512 TM=32)
-  # Phase 3 Task 5: the combine + the next layer's leading norm (pf_res_norm at S_PREV 0) in one launch, bitwise.
+  # the combine + the next layer's leading norm (pf_res_norm at S_PREV 0) in one launch, bitwise.
   add_ocloc_kernel(pf_moe_combine_norm_E256_T8_D2048_I512_G20 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_moe.cl
                    DEFINES EXPERTS=256 TOP_K=8 HIDDEN=2048 INTER=512 TM=32 FOLD_G=20)
   set(PF_MOE_GEMM_CL ${CMAKE_CURRENT_SOURCE_DIR}/pf_moe_gemm.cl)
@@ -565,10 +568,10 @@ if(B70_ORNITH)
                    DEFINES K=2048 N=1024 TM=32 I8=1 SILU_EPI=1 OPTIONS -cl-intel-256-GRF-per-thread)
   add_ocloc_kernel(pf_moe_gemm_K512_N2048 SOURCE ${PF_MOE_GEMM_CL}
                    DEFINES K=512 N=2048 TM=32 OPTIONS -cl-intel-256-GRF-per-thread)
-  # Plan 2026-11-12 Task 2: the multi-work-group sort (blocks of TB = 64 tokens; no chunk cap of its own).
+  # The multi-work-group sort (blocks of TB = 64 tokens; no chunk cap of its own).
   add_ocloc_kernel(pf_moe_sort_mw_E256_T8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_moe_sort_mw.cl
                    DEFINES EXPERTS=256 TOP_K=8 TM=32 TB=64 MI=64)
-  # Plan 2026-11-12 Task 3: the grouped GEMMs read straight from the int4 blocks (kernels::pf_moe::kQ4WgN columns a
+  # The grouped GEMMs read straight from the int4 blocks (kernels::pf_moe::kQ4WgN columns a
   # work-group, kItemM rows a work item - the sort's MI).
   # E1 (research 2026-11-18): the spill-free register plan - no register double buffer, the weights 2 groups and A one
   # step ahead prefetched into L1, A read per k16 half; probe_moe_prefill q4.c, 0.746x / 0.745x at C 4096 / 2048, bitwise.
@@ -580,16 +583,16 @@ if(B70_ORNITH)
                    DEFINES K=2048 N=1024 EXPERTS=256 SILU_EPI=1 SH_X=1 ${PF_MOE_Q4_E1} OPTIONS -cl-intel-256-GRF-per-thread)
   add_ocloc_kernel(pf_moe_q4gemm_K512_N2048 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_moe_q4gemm.cl
                    DEFINES K=512 N=2048 EXPERTS=256 ${PF_MOE_Q4_E1} OPTIONS -cl-intel-256-GRF-per-thread)
-  # Plan 2026-11-12 Task 5: l0-int8's W4A8 gate||up (per-token-and-group int8 rows x the s4 blocks).
+  # l0-int8's W4A8 gate||up (per-token-and-group int8 rows x the s4 blocks).
   add_ocloc_kernel(pf_moe_w4a8_K2048_N1024 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_moe_w4a8.cl
                    DEFINES K=2048 N=1024 EXPERTS=256 OPTIONS -cl-intel-256-GRF-per-thread)
 endif()
 
-# ==== Spec 15e: Ornith's MTP head KV fill during prefill (runtime/prefill/step.cc) == (begin) ==
+# ==== Ornith's MTP head KV fill during prefill (runtime/prefill/step.cc) == (begin) ==
 # step_mtp_kv at Ornith's shapes - the head front only (its MoE FFN never runs in prefill):
 # the two pre-fc norms into one [C][4096] row (X_STRIDE), fc's output starting the head's
 # residual (ZERO_RESID), and the head's bf16 fc (K 4096) and q||k||v (K 2048) reaching
-# pf_gemm through pf_bf16_slab. attn_prep is 15d's pf_attn_prep_q16_Q16KV2 (it reads the
+# pf_gemm through pf_bf16_slab. attn_prep is Ornith's pf_attn_prep_q16_Q16KV2 (it reads the
 # qkv at pitch N whatever produced it). Additive: no existing command line moves.
 if(B70_ORNITH AND B70_MTP)
   add_ocloc_kernel(pf_res_fold_K2048_SP1_G20_Z SOURCE ${PF_PREP_CL}
@@ -597,20 +600,20 @@ if(B70_ORNITH AND B70_MTP)
   add_ocloc_kernel(pf_norm_finish_K2048_G20_W20_X4096 SOURCE ${PF_PREP_CL}
                    DEFINES K=2048 NORM_G=20 NORM_WGS=20 X_STRIDE=4096)
   foreach(K 4096 2048)
-    add_ocloc_kernel(pf_bf16_slab_K${K} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_bf16_slab.cl
+    b70_variant(ornith_mtp NAME pf_bf16_slab_K${K} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_bf16_slab.cl
                      DEFINES K=${K})
   endforeach()
-  # PERF-85 at Ornith's shapes (spec 8's block above has Qwen3.8's).
-  add_ocloc_kernel(pf_mtp_front_K2048_G20 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_norm_fused.cl
+  # at Ornith's shapes (block above has Qwen3.8's).
+  b70_variant(ornith_mtp NAME pf_mtp_front_K2048_G20 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_norm_fused.cl
                    DEFINES K=2048 S_PREV=0 FOLD_G=20 MTP_FRONT=1)
-  add_ocloc_kernel(pf_res_norm_K2048_SP1_G20_Z SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_norm_fused.cl
+  b70_variant(ornith_mtp NAME pf_res_norm_K2048_SP1_G20_Z SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_norm_fused.cl
                    DEFINES K=2048 S_PREV=1 FOLD_G=20 ZERO_RESID=1)
-  add_ocloc_kernel(pf_attn_prep_q16_Q16KV2_KVO SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_attn_prep.cl
+  b70_variant(ornith_mtp NAME pf_attn_prep_q16_Q16KV2_KVO SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_attn_prep.cl
                    DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 Q_BF16=1 ${PF_ORNITH_FA} KV_ONLY=1)
 endif()
-# ==== Spec 15e ================================================================ (end) ====
+# ==== Ornith's MTP head KV fill during prefill (runtime/prefill/step.cc) ==== (end) ====
 
-# Plan 31 Task 12 (src/kernels/CMakeLists.txt's block of that name): an Ornith slot's prefill over its paged KV - the
+# src/kernels/CMakeLists.txt's block of that name: an Ornith slot's prefill over its paged KV - the
 # writers (the head's too, KV_ONLY), the 8-row flash with pf_attn_gate fused into its epilogue (GATE_EPI: the pair
 # form's arithmetic and the gate's, bitwise the one-slot walk's pairg) and the short-chunk split; each its unpaged
 # twin's command line plus KV_PAGED (the gated 8-row form has no unpaged twin: the one-slot walk runs the pair). The
@@ -629,7 +632,7 @@ if(B70_ORNITH AND B70_MTP AND B70_VERIFY_M8 AND B70_KV8)
                    OPTIONS -cl-intel-256-GRF-per-thread)
 endif()
 
-# PERF-64: Ornith's prefill over the int8 KV cache - spec 12b's writer, raw flash (with its kv8_widen), pair, splits and
+# Ornith's prefill over the int8 KV cache - writer, raw flash (with its kv8_widen), pair, splits and
 # gate at 16 q / 2 kv heads (HPW 8 = the GQA group for the 8-row forms, as Ornith's bf16 flash), and their paged twins
 # for the sequence slots / the pool, the pair among them (the paged pair reads the widened rows, its scales by page).
 # Each the command line of its Qwen3.8 twin above plus ${PF_ORNITH_FA} (and HPW 8); the merge is pf_flash_merge_Q16KV2.
@@ -666,10 +669,10 @@ if(B70_ORNITH AND B70_KV8)
   endif()
 endif()
 
-# ==== Spec 17c: tensor parallel PREFILL over two cards (`--parallel tp --prefill`, Qwen3.8) ======== (begin) ====
+# ==== tensor parallel PREFILL over two cards (`--parallel tp --prefill`, Qwen3.8) ======== (begin) ====
 # Additive only: new names (every binary above keeps its name and command line) and one new source, pf_tp.cl (the
 # fold of the two cards' halves). What a card's chunk binds (runtime/prefill/step.cc step_tp_unit / step_tp_head) at
-# model::tp_card_desc's shapes - GDN 8 k / 24 v heads (NEGA_OFF / DTBIAS_OFF 20480 / 20504 floats, as 17b's
+# model::tp_card_desc's shapes - GDN 8 k / 24 v heads (NEGA_OFF / DTBIAS_OFF 20480 / 20504 floats, as the tensor-parallel
 # gdn_step_M1_GK8V24), FA 12 q / 2 kv heads (GQA 6: pf_flash_attn's HPW 6 as one card's), MLP 8704:
 #   linears  the slab dequant at the card's (K, N, layout): qkv||z 5120 x 8192 L1, q||k||v 5120 x 7168 L0, gate||up
 #            5120 x 17408 L0 (column-parallel), out_proj / o_proj 3072 x 5120 and down 8704 x 5120 L0 (row-parallel);
@@ -678,77 +681,69 @@ endif()
 #            12 / 2; with B70_KV8 the int8 cache's writer, widening flash and gate at 12 / 2
 #   fold     pf_tp_res_fold at K 5120, FOLD_G 20 (pf_res_fold's grid)
 # Reused: pf_embed_gather, pf_res_fold SP0 (layer 0), pf_norm_finish, pf_ab_proj (a||b zero-padded to 128 columns, 48
-# real), and the head's 17b binaries (gemv_i8w_M1_K5120_N124160, tp_argmax_M1_*). The l0-int8 backend adds
+# real), and the head's tensor-parallel binaries (gemv_i8w_M1_K5120_N124160, tp_argmax_M1_*). The l0-int8 backend adds
 # the 3072/8704 quantisers and zero-padded requant variants below.
 if(B70_TP)
   set(PF_TP_GDN GDN_K_HEADS=8 GDN_V_HEADS=24)
   set(PF_TP_FA FA_Q_HEADS=12 FA_KV_HEADS=2)
-  set(B70_TP_PREFILL_KERNELS kernel_pf_quant_had_K3072 kernel_pf_quant_had_K8704
-      kernel_pf_requant_rot_L0_PAD kernel_pf_requant_rot_L1_PAD)
+  foreach(n pf_quant_had_K3072 pf_quant_had_K8704 pf_requant_rot_L0_PAD)   # the int8 walk's, built above
+    b70_variant(tp NAME ${n})
+  endforeach()
   foreach(row "5120 8192 1" "5120 7168 0" "5120 17408 0" "3072 5120 0" "8704 5120 0")
     separate_arguments(f UNIX_COMMAND "${row}")
     list(GET f 0 K)
     list(GET f 1 N)
     list(GET f 2 L)
-    add_ocloc_kernel(pf_dequant_slab_K${K}_N${N}_L${L} SOURCE ${PF_SLAB_CL} DEFINES K=${K} N=${N} LAYOUT=${L})
-    # Open-work 18: the block-store form a sub-chunk wider than 2048 rows walks with (linear_l0).
-    add_ocloc_kernel(pf_dequant_slab_K${K}_N${N}_L${L}_BS SOURCE ${PF_SLAB_CL}
-                     DEFINES K=${K} N=${N} LAYOUT=${L} BLOCK_STORE=1)
-    list(APPEND B70_TP_PREFILL_KERNELS kernel_pf_dequant_slab_K${K}_N${N}_L${L}
-         kernel_pf_dequant_slab_K${K}_N${N}_L${L}_BS)
+    b70_variant(tp NAME pf_dequant_slab_K${K}_N${N}_L${L} SOURCE ${PF_SLAB_CL} DEFINES K=${K} N=${N} LAYOUT=${L})
+    # the block-store form a sub-chunk wider than 2048 rows walks with (linear_l0).
+    b70_variant(tp NAME pf_dequant_slab_K${K}_N${N}_L${L}_BS SOURCE ${PF_SLAB_CL}
+                DEFINES K=${K} N=${N} LAYOUT=${L} BLOCK_STORE=1)
   endforeach()
-  add_ocloc_kernel(pf_gdn_conv_GK8V24 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_gdn_conv.cl
-                   DEFINES NEGA_OFF=20480 DTBIAS_OFF=20504 ${PF_TP_GDN})
-  add_ocloc_kernel(pf_gdn_wy_GK8V24 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_gdn_wy.cl DEFINES ${PF_TP_GDN})
-  add_ocloc_kernel(pf_gdn_scan_GK8V24 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_gdn_scan.cl DEFINES ${PF_TP_GDN})
-  add_ocloc_kernel(pf_gated_head_GK8V24 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_gated_head.cl DEFINES ${PF_TP_GDN})
-  add_ocloc_kernel(pf_attn_prep_q16_Q12KV2 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_attn_prep.cl
-                   DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 Q_BF16=1 ${PF_TP_FA})
-  add_ocloc_kernel(pf_attn_Q12KV2 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_attn.cl DEFINES ${PF_TP_FA})
-  add_ocloc_kernel(pf_flash_attn_Q12KV2 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_flash_attn.cl
-                   DEFINES KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 ${PF_TP_FA} OPTIONS -cl-intel-256-GRF-per-thread)
-  # 3l (2): the short-chunk split and its merge at the card's heads.
-  add_ocloc_kernel(pf_flash_attn_split_Q12KV2 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_flash_attn.cl
-                   DEFINES KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 SPLIT=1 ${PF_TP_FA} OPTIONS -cl-intel-256-GRF-per-thread)
-  add_ocloc_kernel(pf_flash_merge_Q12KV2 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_flash_attn.cl
-                   DEFINES KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 FLASH_MERGE=1 ${PF_TP_FA})
-  add_ocloc_kernel(pf_tp_res_fold_K5120_G20 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_tp.cl DEFINES K=5120 FOLD_G=20)
-  list(APPEND B70_TP_PREFILL_KERNELS kernel_pf_gdn_conv_GK8V24 kernel_pf_gdn_wy_GK8V24 kernel_pf_gdn_scan_GK8V24
-       kernel_pf_gated_head_GK8V24 kernel_pf_attn_prep_q16_Q12KV2 kernel_pf_attn_Q12KV2 kernel_pf_flash_attn_Q12KV2
-       kernel_pf_flash_attn_split_Q12KV2 kernel_pf_flash_merge_Q12KV2 kernel_pf_tp_res_fold_K5120_G20)
+  b70_variant(tp NAME pf_gdn_conv_GK8V24 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_gdn_conv.cl
+              DEFINES NEGA_OFF=20480 DTBIAS_OFF=20504 ${PF_TP_GDN})
+  b70_variant(tp NAME pf_gdn_wy_GK8V24 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_gdn_wy.cl DEFINES ${PF_TP_GDN})
+  b70_variant(tp NAME pf_gdn_scan_GK8V24 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_gdn_scan.cl DEFINES ${PF_TP_GDN})
+  b70_variant(tp NAME pf_gated_head_GK8V24 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_gated_head.cl DEFINES ${PF_TP_GDN})
+  b70_variant(tp NAME pf_attn_prep_q16_Q12KV2 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_attn_prep.cl
+              DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 Q_BF16=1 ${PF_TP_FA})
+  b70_variant(tp NAME pf_attn_Q12KV2 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_attn.cl DEFINES ${PF_TP_FA})
+  b70_variant(tp NAME pf_flash_attn_Q12KV2 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_flash_attn.cl
+              DEFINES KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 ${PF_TP_FA} OPTIONS -cl-intel-256-GRF-per-thread)
+  # The short-chunk split and its merge at the card's heads.
+  b70_variant(tp NAME pf_flash_attn_split_Q12KV2 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_flash_attn.cl
+              DEFINES KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 SPLIT=1 ${PF_TP_FA} OPTIONS -cl-intel-256-GRF-per-thread)
+  b70_variant(tp NAME pf_flash_merge_Q12KV2 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_flash_attn.cl
+              DEFINES KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 FLASH_MERGE=1 ${PF_TP_FA})
+  b70_variant(tp NAME pf_tp_res_fold_K5120_G20 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_tp.cl DEFINES K=5120 FOLD_G=20)
   if(B70_KV8)
-    add_ocloc_kernel(pf_attn_prep_kv8_Q12KV2 SOURCE ${KV8_CL} DEFINES ${KV8_PREP_DEFINES} PF=1 ${PF_TP_FA})
-    add_ocloc_kernel(pf_flash_attn_kv8_raw_Q12KV2 SOURCE ${KV8_CL}
-                     DEFINES KV8_FLASH=1 KV8_RAW=1 KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 ${PF_TP_FA}
-                     OPTIONS -cl-intel-256-GRF-per-thread)
-    add_ocloc_kernel(pf_attn_gate_kv8_Q12KV2 SOURCE ${KV8_CL} DEFINES KV8_GATE=1 ${PF_TP_FA})
-    add_ocloc_kernel(pf_flash_attn_kv8_split_Q12KV2 SOURCE ${KV8_CL}
-                     DEFINES KV8_FLASH=1 KV8_SPLIT=1 KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 ${PF_TP_FA}
-                     OPTIONS -cl-intel-256-GRF-per-thread)
-    add_ocloc_kernel(pf_flash_attn_kv8_raw_split_Q12KV2 SOURCE ${KV8_CL}
-                     DEFINES KV8_FLASH=1 KV8_RAW=1 KV8_SPLIT=1 KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 ${PF_TP_FA}
-                     OPTIONS -cl-intel-256-GRF-per-thread)
-    # PERF-114: the int8 pass's int8 attention scores at the card's 12 / 2 heads (kv8.cl KV8_I8S, the pair form).
-    add_ocloc_kernel(pf_attn_prep_kv8_I8S_Q12KV2 SOURCE ${KV8_CL} DEFINES ${KV8_PREP_DEFINES} PF=1 KV8_I8S=1 ${PF_TP_FA})
-    add_ocloc_kernel(pf_flash_attn_kv8_raw_pair_I8S_Q12KV2 SOURCE ${KV8_CL}
-                     DEFINES KV8_FLASH=1 KV8_RAW=1 KT=64 RPW=16 HPW=2 QREG=0 EXP2=1 KV8_PAIR=1 KV8_I8S=1 ${PF_TP_FA}
-                     OPTIONS -cl-intel-256-GRF-per-thread)
-    # PERF-107: the int8 pass's split chunk at the card's heads reads its own rows as bf16 (kv8.cl KV8_OWN): the
+    b70_variant(tp NAME pf_attn_prep_kv8_Q12KV2 SOURCE ${KV8_CL} DEFINES ${KV8_PREP_DEFINES} PF=1 ${PF_TP_FA})
+    b70_variant(tp NAME pf_flash_attn_kv8_raw_Q12KV2 SOURCE ${KV8_CL}
+                DEFINES KV8_FLASH=1 KV8_RAW=1 KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 ${PF_TP_FA}
+                OPTIONS -cl-intel-256-GRF-per-thread)
+    b70_variant(tp NAME pf_attn_gate_kv8_Q12KV2 SOURCE ${KV8_CL} DEFINES KV8_GATE=1 ${PF_TP_FA})
+    b70_variant(tp NAME pf_flash_attn_kv8_split_Q12KV2 SOURCE ${KV8_CL}
+                DEFINES KV8_FLASH=1 KV8_SPLIT=1 KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 ${PF_TP_FA}
+                OPTIONS -cl-intel-256-GRF-per-thread)
+    b70_variant(tp NAME pf_flash_attn_kv8_raw_split_Q12KV2 SOURCE ${KV8_CL}
+                DEFINES KV8_FLASH=1 KV8_RAW=1 KV8_SPLIT=1 KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 ${PF_TP_FA}
+                OPTIONS -cl-intel-256-GRF-per-thread)
+    # the int8 pass's int8 attention scores at the card's 12 / 2 heads (kv8.cl KV8_I8S, the pair form).
+    b70_variant(tp NAME pf_attn_prep_kv8_I8S_Q12KV2 SOURCE ${KV8_CL}
+                DEFINES ${KV8_PREP_DEFINES} PF=1 KV8_I8S=1 ${PF_TP_FA})
+    b70_variant(tp NAME pf_flash_attn_kv8_raw_pair_I8S_Q12KV2 SOURCE ${KV8_CL}
+                DEFINES KV8_FLASH=1 KV8_RAW=1 KT=64 RPW=16 HPW=2 QREG=0 EXP2=1 KV8_PAIR=1 KV8_I8S=1 ${PF_TP_FA}
+                OPTIONS -cl-intel-256-GRF-per-thread)
+    # the int8 pass's split chunk at the card's heads reads its own rows as bf16 (kv8.cl KV8_OWN): the
     # writer's and the two split readers' twins (attn.h kv8_own_rows). Additive: the lines above keep their command
     # lines.
-    add_ocloc_kernel(pf_attn_prep_kv8_own_Q12KV2 SOURCE ${KV8_CL} DEFINES ${KV8_PREP_DEFINES} PF=1 KV8_OWN=1 ${PF_TP_FA})
-    add_ocloc_kernel(pf_flash_attn_kv8_split_own_Q12KV2 SOURCE ${KV8_CL}
-                     DEFINES KV8_FLASH=1 KV8_SPLIT=1 KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 KV8_OWN=1 ${PF_TP_FA}
-                     OPTIONS -cl-intel-256-GRF-per-thread)
-    add_ocloc_kernel(pf_flash_attn_kv8_raw_split_own_Q12KV2 SOURCE ${KV8_CL}
-                     DEFINES KV8_FLASH=1 KV8_RAW=1 KV8_SPLIT=1 KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 KV8_OWN=1 ${PF_TP_FA}
-                     OPTIONS -cl-intel-256-GRF-per-thread)
-    list(APPEND B70_TP_PREFILL_KERNELS kernel_pf_attn_prep_kv8_Q12KV2 kernel_pf_flash_attn_kv8_raw_Q12KV2
-         kernel_pf_attn_gate_kv8_Q12KV2 kernel_pf_flash_attn_kv8_split_Q12KV2 kernel_pf_flash_attn_kv8_raw_split_Q12KV2
-         kernel_pf_attn_prep_kv8_I8S_Q12KV2 kernel_pf_flash_attn_kv8_raw_pair_I8S_Q12KV2
-         kernel_pf_attn_prep_kv8_own_Q12KV2 kernel_pf_flash_attn_kv8_split_own_Q12KV2
-         kernel_pf_flash_attn_kv8_raw_split_own_Q12KV2)
+    b70_variant(tp NAME pf_attn_prep_kv8_own_Q12KV2 SOURCE ${KV8_CL}
+                DEFINES ${KV8_PREP_DEFINES} PF=1 KV8_OWN=1 ${PF_TP_FA})
+    b70_variant(tp NAME pf_flash_attn_kv8_split_own_Q12KV2 SOURCE ${KV8_CL}
+                DEFINES KV8_FLASH=1 KV8_SPLIT=1 KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 KV8_OWN=1 ${PF_TP_FA}
+                OPTIONS -cl-intel-256-GRF-per-thread)
+    b70_variant(tp NAME pf_flash_attn_kv8_raw_split_own_Q12KV2 SOURCE ${KV8_CL}
+                DEFINES KV8_FLASH=1 KV8_RAW=1 KV8_SPLIT=1 KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 KV8_OWN=1 ${PF_TP_FA}
+                OPTIONS -cl-intel-256-GRF-per-thread)
   endif()
-  set(B70_TP_PREFILL_KERNELS ${B70_TP_PREFILL_KERNELS} CACHE INTERNAL "spec 17c: the binaries a TP prefill chunk binds")
 endif()
-# ==== Spec 17c ============================================================= (end) ====
+# ==== tensor parallel PREFILL over two cards (`--parallel tp --prefill`, Qwen3.8) ==== (end) ====

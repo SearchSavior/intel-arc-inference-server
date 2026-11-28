@@ -12,21 +12,20 @@
 #include "loader/safetensors.h"
 #include "model/qwen4exp.h"
 
-// Spec 21-QFN-v1b Task 4: Qwen3.8-Flash-Next's PLE n-gram table on the host - the int8 file (tools/quantize/
-// qwen4exp/ple_int8.py, decision 7's proposal as built) read by mmap, checked against the descriptor, and
-// copied into 16 + 16 host-USM ranges the device reads zero-copy (spec 21-QFN-v1 §4.3: 21-QFN-v1c's q4_ple_gather
+// Qwen3.8-Flash-Next's PLE n-gram table on the host - the int8 file (tools/quantize/
+// qwen4exp/ple_int8.py, proposal as built) read by mmap, checked against the descriptor, and
+// copied into 16 + 16 host-USM ranges the device reads zero-copy (q4_ple_gather
 // dereferences them through the device pointer table `ptrs`, by an index it computes itself).
 //
 // **Why per head.** One 51.8 GB allocation would exceed the largest pinned allocation ever measured (48 GiB,
 // the prefix-cache probe of 2026-09-27); head h's rows [offset_h, offset_h + prime_h) are contiguous in
-// the hash's id space, so each head is one ~3.2 GB range (+ its scales), the "PLE table's shards" spec 22's
-// P0.5 measures - and the allocation, the pointer passing and the load-time checks below are the mechanism
-// spec 22's expert mirror reuses.
+// the hash's id space, so each head is one ~3.2 GB range (+ its scales), the "PLE table's shards" - and the allocation, the pointer passing and the load-time checks below are the mechanism
+// expert mirror reuses.
 //
 // The file (one safetensors set, an index json): per head h `ple.h<h>.q` I8 [prime_h][dim] and
 // `ple.h<h>.s` F32 or BF16 [prime_h] (one dtype for all heads), `ple.layer_multipliers` I64 [3],
 // `ple.ngram_heads_vocab_sizes` / `ple.ngram_heads_offsets` I64 [heads]. Row r of head h dequantises to
-// bf16(float(q) x float(s)) (spec 9's row rule; qwen4exp_ref.PleTable's int8 reader).
+// bf16(float(q) x float(s)) (row rule; qwen4exp_ref.PleTable's int8 reader).
 namespace loader {
 
 // The int8 file, mmapped (a SafetensorsSet over its directory). Throws naming the tensor when a head's
@@ -46,7 +45,7 @@ struct Q4PleHost {
   void read(uint32_t h, void* q_dst, void* s_dst, unsigned readers) const;
   // Row r of head h's q and s bytes, one pread each (the load's sampled comparison).
   void read_row(uint32_t h, uint64_t r, int8_t* q_dst, void* s_dst) const;
-  // Row r of head h as bf16(float(q) x float(s)) - the reference's dequant (the test's and 21-QFN-v1c's check).
+  // Row r of head h as bf16(float(q) x float(s)) - the reference's dequant (the test's and check).
   void dequant_row(uint32_t h, uint64_t r, uint16_t* out) const;
   std::array<uint64_t, 3> multipliers{};   // the file's I64 tensors
   std::vector<uint64_t> sizes, offsets;
@@ -71,7 +70,7 @@ void check_q4_ple(const model::Qwen4ExpDesc& d, const Q4PleHost& h);
 // margin. Throws naming both numbers; `mem_available` 0 = unknown (no /proc/meminfo): passes.
 inline constexpr size_t kQ4PleHostMargin = size_t(16) << 30;
 void check_q4_ple_host_fit(size_t table_bytes, size_t mem_available);
-// Everything pinned beside the cards (plan 21-QFN-v2a Task 8): the PLE table, the experts' host mirrors and an explicit
+// Everything pinned beside the cards: the PLE table, the experts' host mirrors and an explicit
 // prefix cache, together within MemAvailable less the same 16 GiB margin. q4_host_fits is the rule (`mem_available`
 // 0 = unknown: fits); check_q4_host_fit throws naming each part, the sum and MemAvailable.
 bool q4_host_fits(size_t pinned_bytes, size_t mem_available);
@@ -98,7 +97,7 @@ struct Q4PleTable {                        // 16 host-USM ranges (q) + 16 (scale
   Q4PleScale scale = Q4PleScale::F32;
   uint64_t tag_checksum = 0;               // host-side: the sum of the tags written and read back
   // The data's first u64 of every 2 MiB page of every range, range-major (q[0..15] then s[0..15]): what
-  // 21-QFN-v1c's q4_ple_check reads through `ptrs` on the device (the loader read them back on the host).
+  // q4_ple_check reads through `ptrs` on the device (the loader read them back on the host).
   std::vector<uint64_t> page_words;
   size_t rows_checked = 0;                 // sampled rows compared with the file after the copy
   size_t mem_before = 0, mem_after = 0;    // MemAvailable around the pinning (0: unknown)

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""Stages `rtn` and `tune` of tools/quantize_kolibri1.sh: AutoRound with spec 20 §3.1's settings.
+"""Stages `rtn` and `tune` of tools/quantize_kolibri1.sh: AutoRound with settings.
 
     autoround_run.py --shim <dir> --calib <calib_final.safetensors> --out <dir> --iters 0|200
                      --attn int4|bf16 [--device cpu|xpu|cuda] [--nsamples N] [--print-only]
@@ -10,7 +10,7 @@ The model is loaded by AutoRound from the shim (the bf16 snapshot + third_party/
 (`mlp.experts.{e}.{gate,up,down}_proj`, no fused 3-D expert tensors for its MoE unfusing to rewrite)
 and never sees the router as a linear at all (`mlp.gate` is a plain parameter holder).
 
-Settings (§3.1): scheme W4A16, group 64, symmetric (`sym=True`, AutoRound's default; the engine's
+Settings: scheme W4A16, group 64, symmetric (`sym=True`, AutoRound's default; the engine's
 `w = (q - 8) * scale`, qzeros 0x77777777), format `auto_round:auto_gptq` (what
 loader::QuantConfig::parse accepts), model dtype bf16 (every tensor left unquantised is written bf16).
 Kept in bf16: all of `self_attn` when --attn bf16, the router and

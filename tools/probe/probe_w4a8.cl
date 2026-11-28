@@ -2,7 +2,7 @@
 //
 // TWO entry points in one binary:
 //   pw4a8_quant  -- dynamic per-token symmetric int8 quantisation of the bf16
-//                   activations (design §3: xscale[m] = max|x[m][:]| / 127,
+//                   activations (xscale[m] = max|x[m][:]| / 127,
 //                   values rounded RNE). Timed on its own; it is part of the
 //                   price.
 //   pw4a8_gemm   -- the W4A8 GEMM: int4 symmetric g64 weights STRAIGHT from the
@@ -16,12 +16,12 @@
 // dpas reads.
 //
 // ---------------------------------------------------------------------------
-// THE ONE DEVIATION FROM DESIGN §3, STATED HERE AND IN THE RECORD.
+// THE ONE DEVIATION FROM THE PSEUDOCODE, STATED HERE AND IN THE RECORD.
 //
-// §3's pseudocode spells the instruction `intel_sub_group_i4_i8_matrix_mad_k32
+// The pseudocode spells the instruction `intel_sub_group_i4_i8_matrix_mad_k32
 // (w_s4, x_s8, acc)`, i.e. weights in the *A* operand slot. This kernel issues
 // `intel_sub_group_i8_i4_matrix_mad_k32(x_s8, w_s4, acc)` -- the same mixed
-// 4-bit x 8-bit k32 DPAS with the weights in the *B* slot. §3's prose
+// 4-bit x 8-bit k32 DPAS with the weights in the *B* slot. The prose
 // requirement ("the weights ... fed as the 4-bit operand") is met either way,
 // and the rate probe measured the two at 366.89 and 366.90 TIOP/s -- the same
 // number to 0.01% -- and named this one explicitly:
@@ -89,7 +89,7 @@
 inline float bf16f(ushort h) { return as_float(((uint)h) << 16); }
 
 // --- the activation quantiser ----------------------------------------------
-// One work-group per token row. Design §3: xscale[m] = max|x[m][:]| / 127, and
+// One work-group per token row. xscale[m] = max|x[m][:]| / 127, and
 // xq = RNE(x / xscale). The division is the literal expression and the build
 // carries -cl-fp32-correctly-rounded-divide-sqrt, so it is the correctly
 // rounded one. An all-zero row would divide by zero; it takes scale 0 and
@@ -130,7 +130,7 @@ __kernel void pw4a8_quant(__global const ushort* restrict x,
 
 // --- the W4A8 GEMM ----------------------------------------------------------
 //   C[m][n] fp32 = xs[m] * SUM_g  ws[g][n] * SUM_{k in g} xq[m][k] * w4(k, n)
-// written exactly as design §3 writes it: the inner sum is an int32 dpas
+// written exactly as the pseudocode writes it: the inner sum is an int32 dpas
 // accumulation over the group's two k32 halves, and the group's contribution is
 // folded into fp32 at the boundary with the product (ws[g][n] * xs[m]) as the
 // multiplier -- NOT with xs[m] factored out to the epilogue, which would be a
@@ -252,7 +252,7 @@ __kernel void pw4a8_gemm(__global const ushort* restrict xq16,
       }
     }
 
-    // --- the group boundary: the rescale design §3 warns is the cost
+    // --- the group boundary: the rescale, the cost the pseudocode warns of
 #define PW_RESCALE(a, b, r)                                                  \
   accf[a][b].s##r = fma((float)acci[a][b].s##r, wsc[b] * xsv[a][r], accf[a][b].s##r)
 #pragma unroll

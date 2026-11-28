@@ -1,22 +1,22 @@
-# Spec 20c: Kolibri-1's runtime, beside runtime::Engine (spec 20 §4: KolibriEngine and
+# Kolibri-1's runtime, beside runtime::Engine (KolibriEngine and
 # its capture; the qwen3_5 path is untouched).
 #
 # b70_kolibri_plan: the allocations' sizes, the planner and the split by bytes as device-free
 # arithmetic (kolibri_sizes.cc) - host only, so tests/runtime/kolibri_plan_test.cc runs on the Mac.
-# It reuses runtime::format_memory, the max_len grid and spec 16b's pp_balance / landing layout from
+# It reuses runtime::format_memory, the max_len grid and pp_balance / landing layout from
 # b70_plan, and the loader's byte formulas (header-only loader/kolibri1_layout.h).
 add_library(b70_kolibri_plan STATIC kolibri_sizes.cc)
 target_include_directories(b70_kolibri_plan PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(b70_kolibri_plan PUBLIC b70_kolibri_model b70_plan)
 
 # b70_kolibri_runtime: the buffers, the capture and the decode loop on one or two devices - Level Zero.
-# It links b70_runtime for spec 16b's pieces (runtime::PipelineLink, StageLink).
+# It links b70_runtime for pieces (runtime::PipelineLink, StageLink).
 add_library(b70_kolibri_runtime STATIC kolibri_buffers.cc kolibri_capture.cc kolibri_engine.cc)
 target_include_directories(b70_kolibri_runtime PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(b70_kolibri_runtime PUBLIC b70_l0 b70_kolibri_loader b70_kolibri_plan b70_runtime)
 b70_target_kernel_dir(b70_kolibri_runtime)
 
-# Spec 20d: Kolibri-1's prefill (the chunk walk, its scratch, and KolibriEngine::prefill's definitions) -
+# Kolibri-1's prefill (the chunk walk, its scratch, and KolibriEngine::prefill's definitions) -
 # its own archive beside b70_kolibri_runtime: a target that never prefills Kolibri links
 # what it always linked. It runs the prefill path's Level Zero half (runtime::prefill::Context,
 # KernelCache, gemm_l0).

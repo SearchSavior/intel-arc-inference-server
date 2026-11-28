@@ -1,6 +1,6 @@
 #pragma once
 // The golden gate's reusable half, extracted VERBATIM from
-// `tests/golden/golden_gate_test.cc` (plan 6b Task 12 Step 1) so that spec 2's
+// `tests/golden/golden_gate_test.cc` so that
 // `prefill_gate_test` grades a prefilled engine on exactly the machinery the
 // decode gate is graded on -- the same tie-aware decision rule, the same
 // masking, the same metrics, the same golden-file validation.
@@ -38,14 +38,14 @@ namespace golden {
 using model::Qwen35;
 
 // The cosine bar for every tensor comparison in this test - and it marks rows
-// `**LOW**`, it does not fail the run. Spec §11 is explicit that token equality
+// `**LOW**`, it does not fail the run. The design is explicit that token equality
 // is the gate and tensors are diagnostics, "because 64 layers of bf16 residual
 // drift make a hard tensor bound either useless or flaky", and the `code`
 // prompt is the standing demonstration: 36 of its 3904 tap comparisons sit
 // below this bar on 3 of 61 positions while all 32 token ids are exact
 // (docs/14-golden-gate.md).
 //
-// `gdn_state` was gating until the Task 8 review ruled it back to a diagnostic
+// `gdn_state` was gating until a review ruled it back to a diagnostic
 // (2026-08-25). Measured margin at the time of that ruling: worst 0.999537065
 // (`code`, L60), i.e. 5.4e-4 of headroom on a bound the spec never asked to be
 // hard. Anything that legitimately shifts numerics - or simply a longer prompt
@@ -69,7 +69,7 @@ class Golden {
     for (auto& e : loader::SafetensorsSet::parse_header(file_.data(), file_.size()))
       tensors_.emplace(e.first, e.second);
   }
-  // Spec 15c: whether the dump carries a tensor (an optional one, like a MoE model's
+  // Whether the dump carries a tensor (an optional one, like a MoE model's
   // router logits, is probed before it is read).
   bool has(const std::string& n) const { return tensors_.count(n) != 0; }
   const loader::TensorInfo& info(const std::string& n) const {
@@ -134,7 +134,7 @@ class Golden {
   const int32_t* i32(const std::string& n, size_t e) const {
     return static_cast<const int32_t*>(raw(n, "I32", e));
   }
-  // Spec 21-QFN-v1c: the qwen4_exp golden sets' ple.ids (I64 [T + gen][16]).
+  // The qwen4_exp golden sets' ple.ids (I64 [T + gen][16]).
   const int64_t* i64(const std::string& n, size_t e) const {
     return static_cast<const int64_t*>(raw(n, "I64", e));
   }

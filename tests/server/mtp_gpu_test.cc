@@ -1,37 +1,36 @@
-// Spec 8 M3 / M4 / M5 on the card (plan 8c Task 3), and the D1/D2 bench (Task 4): the
+// on the card, and the bench: the
 // real engine through EngineAdapter - exactly what b70-serve's loop calls - with no HTTP.
 //
 // Gate mode:   mtp_gpu_test <snapshot> <backend>            (cwd = the source tree)
 //   M3  greedy, 256 ids, K = 1, 2, 3 against the plain step() loop of the same engine,
-//       on the three golden prompts and the 36 A4 tool-call prompts. Spec 28 N6 (plan 28b;
-//       the ruling 2026-11-03): the verify rows run gemm_sm and are no longer
+//       on the three golden prompts and the 36 A4 tool-call prompts: the verify rows run gemm_sm and are no longer
 //       bitwise M = 1, so a run passes when it is identical, or - from its first divergence -
 //       the f32 judge rejects no more of its ids than of the plain run's
 //       (tests/server/spec_judge.h; the contexts are dumped under B70_DUMP_FORCED and judged
 //       under B70_FORCED_JUDGE, forced_judge.h). Without a judge for a context the golden tie
 //       rule decides (tests/server/greedy_tie.h). The tie census and each divergence's rank
-//       and gap stay printed (before 28b the rows were bitwise and the bar was identity).
+//       and gap stay printed (before gemm_sm the rows were bitwise and the bar was identity).
 //   RF1 on the card: a run truncated inside an accepted burst (truncate_to) and then
 //       continued equals the plain run.
 //   M5  the same greedy K = 3 run twice: ids and the final logits row bitwise.
 //   M4  a seeded sampled K = 3 run twice, from fresh adapters: ids bitwise.
 //
 // Bench mode:  mtp_gpu_test <snapshot> <backend> --bench K [--sampled] [--depth D]
-//   One arm of D1/D2: K = 0 loads NO head (today's server), K > 0 loads it. Prints one
+//   One arm of the bench: K = 0 loads NO head (today's server), K > 0 loads it. Prints one
 //   line per prompt: generated ids, generation ms (prefill excluded), tokens/s, acceptance.
 //   Golden prompts are placed at depth D (default 4096) behind a prefix of long32k.ids;
 //   the four P0 tool-call scenarios run at their own depth. A driver interleaves arms.
 //
 // Both modes accept --lm-head bf16|int8 (default bf16, the checkpoint's head).
 //
-// A3 mode (spec 28c, spec 10 A3's form):  mtp_gpu_test <snapshot> <backend> --a3 [--max-len 65536] [--vattn ..]
+// A3 mode (form):  mtp_gpu_test <snapshot> <backend> --a3 [--max-len 65536] [--vattn ..]
 //   tests/golden/prompts/long32k.ids prefilled, 256 greedy ids with K = 3 and with the plain loop; prints both streams
 //   ("A3 k3 ids:" / "A3 plain ids:") and their first difference with the plain row's margin there. A driver runs it
 //   with --vattn rule and --vattn v2 and compares the K = 3 streams (identical except near-ties).
 //
 // [--max-len L] (both modes; default 16384, the registrations' and every recorded row's
-// length): the engine's KV / RoPE capacity. Spec 8 §12 lifted A9's 16384-only MTP lists, so
-// mtp_gpu_{32k,128k}_test run the gate at 32768 / 131072 (validation queue row 6) and a bench at
+// length): the engine's KV / RoPE capacity. The 16384-only MTP lists are lifted, so
+// mtp_gpu_{32k,128k}_test run the gate at 32768 / 131072 and a bench at
 // --depth past long32k.ids repeats that file as its filler.
 #include <algorithm>
 #include <chrono>
@@ -63,7 +62,7 @@ using golden::read_ids;
 
 constexpr uint32_t kDefaultMaxLen = 16384;
 uint32_t kMaxLen = kDefaultMaxLen;   // --max-len
-// Spec 28c: --vattn v2|dpas|rule (test-only): the verify lists' attention forced (Engine::recapture_verify) or the
+// --vattn v2|dpas|rule (test-only): the verify lists' attention forced (Engine::recapture_verify) or the
 // capture's measured rule (the default).
 runtime::VerifyAttnForce kVattn = runtime::VerifyAttnForce::Auto;
 constexpr uint32_t kGen = 256;
@@ -165,7 +164,7 @@ int gate(const std::string& snap, runtime::PrefillBackend backend, loader::LmHea
   golden::load_end_of_turn(snap);
   Loaded L(snap, backend, true, head);
   if (kVattn != runtime::VerifyAttnForce::Auto) L.eng.recapture_verify(runtime::attn_forced(kVattn));
-  std::printf("verify attention: %s (spec 28c; --vattn), %u deep verify lists (%.0f ms to capture)\n",
+  std::printf("verify attention: %s (--vattn), %u deep verify lists (%.0f ms to capture)\n",
               runtime::verify_attn_force_name(kVattn), L.eng.verify_deep_lists(), L.eng.verify_deep_capture_ms());
   int launch_fail = 0;
   for (uint32_t i = 0; i < runtime::Engine::kMaxDraft; ++i)
@@ -183,7 +182,7 @@ int gate(const std::string& snap, runtime::PrefillBackend backend, loader::LmHea
   int divergences = 0;
   uint64_t tot_d[3] = {0, 0, 0}, tot_a[3] = {0, 0, 0}, tot_i[3] = {0, 0, 0};
   if (kMaxLen != kDefaultMaxLen) std::printf("max_len %u (--max-len)\n", kMaxLen);
-  std::printf("M3 (%s): greedy %u ids, --mtp K vs --mtp 0; bar: identical, else the f32 judge (spec 28 N6)\n",
+  std::printf("M3 (%s): greedy %u ids, --mtp K vs --mtp 0; bar: identical, else the f32 judge\n",
               runtime::prefill_backend_name(backend), kGen);
   std::printf("%-24s %6s | %-22s | %-22s | %-22s\n", "prompt", "ids", "K=1 same acc tok/it",
               "K=2 same acc tok/it", "K=3 same acc tok/it");
@@ -224,7 +223,7 @@ int gate(const std::string& snap, runtime::PrefillBackend backend, loader::LmHea
     std::printf("M3 pooled K=%d: acceptance %.4f (%llu/%llu), %.3f ids per iteration\n", k + 1,
                 double(tot_a[k]) / tot_d[k], (unsigned long long)tot_a[k],
                 (unsigned long long)tot_d[k], double(kGen * prompts.size()) / tot_i[k]);
-  std::printf("M3: %d failing runs (spec 28 N6: the f32 judge, else the tie rule); the tie census: %d near-ties, %d "
+  std::printf("M3: %d failing runs (the f32 judge, else the tie rule); the tie census: %d near-ties, %d "
               "beyond the 1-ulp rule; %d divergent runs judged by f32 - over %zu prompts x 3 K\n",
               divergences, ties, beyond, judged, prompts.size());
 
@@ -325,7 +324,7 @@ int a3(const std::string& snap, runtime::PrefillBackend backend, loader::LmHeadF
   };
   line("A3 k3 ids:", gs.ids);
   line("A3 plain ids:", gp.ids);
-  size_t d = SIZE_MAX;   // the first position the two streams differ (spec 28b removed first_diff)
+  size_t d = SIZE_MAX;   // the first position the two streams differ (first_diff is gone)
   for (size_t i = 0; i < std::min(gp.ids.size(), gs.ids.size()) && d == SIZE_MAX; ++i)
     if (gp.ids[i] != gs.ids[i]) d = i;
   if (d == SIZE_MAX) {
@@ -414,11 +413,11 @@ int main(int argc, char** argv) {
   for (int i = 3; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--bench" && i + 1 < argc) bench_k = std::atoi(argv[++i]);
-    else if (a == "--a3") a3_mode = true;   // spec 28c
+    else if (a == "--a3") a3_mode = true;
     else if (a == "--sampled") sampled = true;
     else if (a == "--depth" && i + 1 < argc) depth = uint32_t(std::atoi(argv[++i]));
     else if (a == "--lm-head" && i + 1 < argc) CHECK(loader::parse_lm_head_form(argv[++i], head));
-    else if (a == "--vattn" && i + 1 < argc) {   // spec 28c
+    else if (a == "--vattn" && i + 1 < argc) {
       const std::string v = argv[++i];
       CHECK(v == "v2" || v == "dpas" || v == "rule");
       kVattn = v == "v2" ? runtime::VerifyAttnForce::V2

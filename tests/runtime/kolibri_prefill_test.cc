@@ -1,6 +1,6 @@
-// Spec 20d (KL3 on prefill, Review Focus 4-5): KolibriEngine::prefill on the card with a checkpoint - GPU
+// KL3 on prefill: KolibriEngine::prefill on the card with a checkpoint - GPU
 // only (labels checkpoint;kolibri;prefill). The synthetic checkpoints (tools/oracle/kolibri_ref.py
-// synth: 5 real-width layers - 4 sliding, 1 full) carry it before spec 20b; the golden gate itself is
+// synth: 5 real-width layers - 4 sliding, 1 full) carry it before the real checkpoint; the golden gate itself is
 // kolibri_golden_test's `prefill` mode.
 //
 //   kolibri_prefill_test <checkpoint> <ids> [all | split | pp] [int8] [pp2[:split]]
@@ -17,7 +17,7 @@
 //     3. chunking: chunks of 16 against the default chunk - KV, rings, logits and the first token bitwise
 //        (every kernel is row-local or keyed to ABSOLUTE positions: the linears, the flash tiles, RoPE,
 //        the ring slots), the route rows of the positions both last chunks hold bitwise;
-//     4. Review Focus 4, prefill against decode's M = 1 fill (ingest, one id per replay) of the same
+//     4. prefill against decode's M = 1 fill (ingest, one id per replay) of the same
 //        prompt: per layer, per position the ring / cache still holds, K and V cosine - gated on each layer's
 //        MEDIAN (round 2: the per-layer median, not one worst row; 2026-11-03: the
 //        real checkpoint's shallow layers only, kShallowLayers / kShallowMedian below); layer 0's worst row, the
@@ -26,29 +26,26 @@
 //     5. routing, prefill against decode per position (the last chunk's rows): the expert sets equal except
 //        where decode's selection margin (the lowest selected sel minus the first not taken) is within
 //        kTieTol; matched weights within kWeightAbs - PRINTED, not gated;
-//     6. tokens: prefill + 32 greedy against ingest + 32 greedy, ruling A26's rule - every row whose
+//     6. tokens: prefill + 32 greedy against ingest + 32 greedy, rule - every row whose
 //        decode-side top-2 gap is at least one bf16 ulp of the top logit agrees; teacher-forced on decode's -
 //        PRINTED, not gated.
-//     5 and 6 compare two bf16 paths, each as far from f32 as the bf16 golden (the Ornith ruling of 2026-10-28):
+//     5 and 6 compare two bf16 paths, each as far from f32 as the bf16 golden (the Ornith decision of 2026-10-28):
 //     the prefill's routes and tokens are judged against the f32 reference by kolibri_golden_test's prefill
 //     mode (round 2) - on the synthetic checkpoints' chaotic 5 random layers the two
 //     paths' last-chunk sets part at 12 - 14 % of the rows beyond a near-tie (2026-10-31), the bf16 golden's and
 //     f32's at 28 - 51 %.
-//   mode `split` (prefill_split_kolibri_test, Review Focus 5): the kN ids in ONE prefill call against TWO
+//   mode `split` (prefill_split_kolibri_test): the kN ids in ONE prefill call against TWO
 //     calls split at 64, 1000, 2048, 4097 - KV, rings, the last logits and the first token. Gated: the
-//     multiples of 64 bitwise (plan 20d's bar; the flash tiles and the 8-row groups line up), the others
+//     multiples of 64 bitwise (bar; the flash tiles and the 8-row groups line up), the others
 //     within the split test's bars (logits cosine >= 0.9995, layers 0-1 every row >= 0.999, median >=
 //     0.9998, p01 >= 0.99) - each printed as bitwise or not. On two cards with pp2.
-//   mode `pp` (two GPUs; Review Focus 5's last clause): --pp 2 --pipeline-split <s> (pp2:<s>, default 3)
+//   mode `pp` (two GPUs; last clause): --pp 2 --pipeline-split <s> (pp2:<s>, default 3)
 //     against --pp 1 on the same checkpoint, BITWISE: one prefill (KV, rings, routes, logits, the first
 //     token, both Control blocks equal after the mirror), recorded + replayed, a split continuation
 //     (1000 + rest), chunks of 16; each card's prefill launches are prefill_device_launches'; P4 - device 0's
 //     half of a chunk dropped (drop_next_handoff): the prefill throws within its 5 s bound naming device 1,
 //     the next prefill is refused until reset(), which recovers bitwise.
 //
-// B70_KOLIBRI_ATTN=eager runs the reference-rounding attention in BOTH halves (prefill's kol_pf_attn EAGER
-// and decode's kol_attn_eager.cl; one variable, one parser) - so mode `all`'s comparisons 4-6 are between
-// matched variants (the `_eager` twins).
 // Exit 77 (SKIP) when the checkpoint is absent, does not fit the asked placement, or pp needs two GPUs.
 #include <algorithm>
 #include <chrono>
@@ -78,7 +75,7 @@ constexpr float kWeightAbs = 1.0f / 32;   // PROPOSED: |w_prefill - w_decode| on
 // checkpoints measured 0.99975 - 0.999995 (layer 4, eager, the worst; 2026-10-31), a quarter of this bar's distance;
 // a continuation fault (a wrong ring slot or offset, a lost row) moves every row after it and the median with them.
 constexpr double kLayerMedian = 0.999;
-// Ruling 2026-11-03, the real checkpoint (more than kShallowLayers layers): layers [0, kShallowLayers) gated
+// The real checkpoint (more than kShallowLayers layers): layers [0, kShallowLayers) gated
 // at median >= kShallowMedian, the deeper layers PRINTED with their numbers, not gated. Why (2026-11-01/02 on the
 // cards): a structural fault (a wrong ring slot, offset or lost row) shows from the first layer it touches, and layers
 // 0-5 - four sliding, the first full (NoPE) layer 4, the sliding layer after it - measured medians 0.999983 -
@@ -273,7 +270,7 @@ int run_all(rk::KolibriEngine& e, const Ids& prompt) {
   }
   const Snap dec = snap(e, n, false);
   const KvCmp kc = compare_kv(d, a, dec, n);
-  const bool deep = d.layers > kShallowLayers;   // the real checkpoint (the header, ruling 2026-11-03)
+  const bool deep = d.layers > kShallowLayers;   // the real checkpoint (the header)
   const uint32_t gated = deep ? kShallowLayers : d.layers;
   const double bar = deep ? kShallowMedian : kLayerMedian;
   const bool kv_ok = *std::min_element(kc.layer_median.begin(), kc.layer_median.begin() + gated) >= bar;
@@ -289,7 +286,7 @@ int run_all(rk::KolibriEngine& e, const Ids& prompt) {
               (unsigned long long)bad, double(worst_w), double(kWeightAbs));
   ok = ok && kv_ok;
 
-  // ---- 6. tokens, ruling A26's rule ------------------------------------------------------------------
+  // ---- 6. tokens, rule ------------------------------------------------------------------
   std::vector<uint32_t> dtok(kGen);
   std::vector<bool> determined(kGen);
   for (uint32_t j = 0; j < kGen; ++j) {   // decode side: the state after ingest(prompt) is still there
@@ -345,7 +342,7 @@ int run_split(rk::KolibriEngine& e, const Ids& ids) {
   return ok ? 0 : 1;
 }
 
-// One card against two, bitwise (Review Focus 5's last clause). Both engines on the same checkpoint.
+// One card against two, bitwise (last clause). Both engines on the same checkpoint.
 int run_pp(kolibri_rig::Rig& rig, const std::string& snapdir, kolibri_rig::Options o, const Ids& ids) {
   struct Run {
     Snap one, rep, cont, c16;
@@ -427,7 +424,7 @@ int main(int argc, char** argv) {
   const std::string snapdir = kolibri_rig::kolibri_snapshot(argc > 1 ? argv[1] : "");
   if (snapdir.empty()) {
     std::printf("SKIP: no Kolibri-1 checkpoint at '%s' (the synthetic sets: kolibri_oracle.sh synth; the real one: "
-                "spec 20b)\n", argc > 1 ? argv[1] : "");
+                "the Kolibri-1 W4A16 snapshot)\n", argc > 1 ? argv[1] : "");
     return 77;
   }
   const std::string mode = argc > 3 ? argv[3] : "all";
@@ -470,10 +467,10 @@ int main(int argc, char** argv) {
   }
   kolibri_rig::build(rig, snapdir, o);
   rk::KolibriEngine& e = *rig.eng;
-  std::printf("kolibri_prefill_test %s: %zu ids, %u layers (%s attention arm), lm_head %s, %s attention "
-              "(B70_KOLIBRI_ATTN, both halves), %u device(s)%s; %zu decode launches\n", mode.c_str(), ids.size(),
+  std::printf("kolibri_prefill_test %s: %zu ids, %u layers (%s attention arm), lm_head %s, flash attention "
+              "(both halves), %u device(s)%s; %zu decode launches\n", mode.c_str(), ids.size(),
               e.model().desc.layers, model::kol_attn_form_name(e.model().desc.attn), o.int8_head ? "int8" : "bf16",
-              rk::kol_attn_name(e.attention()), e.devices(),
+              e.devices(),
               e.devices() == 2 ? (std::string(", split ") + std::to_string(e.split())).c_str() : "", e.launches());
   const int rc = mode == "split" ? run_split(e, ids) : run_all(e, ids);
   std::printf("kolibri_prefill_test %s %s\n", mode.c_str(), rc == 0 ? "OK" : "FAILED");

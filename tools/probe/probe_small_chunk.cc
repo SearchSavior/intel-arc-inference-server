@@ -1,15 +1,15 @@
-// probe_small_chunk - open-work 3a: where a SHORT prefill chunk's linear time goes, and what a
+// probe_small_chunk - where a SHORT prefill chunk's linear time goes, and what a
 // short-chunk GEMM buys. Qwen3.8's five int4 linear shapes at M rows, each through
 //   l0     runtime/prefill/linear_l0.cc's walk (the default backend): per 1024-column slab
 //          pf_dequant_slab_K<K>_N<N>_L<l> + pf_gemm (256 x 256 tiles, rows padded to 256: gemm_l0's
-//          launch before open-work 3a)
+//          launch before pf_gemm_small)
 //   dq     the walk's dequants alone (every slab), g256 the walk's GEMMs alone (every slab)
 //   l0_now the walk through gemm_l0 as built (pf_small_tile picks the tile up to 1024 rows)
 //   aXbYsZ the walk with pf_gemm_small_A<X>_B<Y>_S<Z> for pf_gemm (pf_gemm_small.cl: X 8-row
 //          blocks x Y 16-column atoms a sub-group, Z sub-groups a work-group; rows padded to 8 X
 //          only) - each slab's GEMM right after its dequant, as the engine runs it (a GEMM-only
 //          arm over one resident slab reads B hot from cache and flatters the small tiles)
-//   sm     gemm_sm (spec 28b's small-M decode GEMM, bf16 DPAS straight from the int4 weights - no
+//   sm     gemm_sm (small-M decode GEMM, bf16 DPAS straight from the int4 weights - no
 //          slab) at M = 8 and 16 where the build has the variant; its output is the S-slice form
 //          a decode consumer folds and it rounds differently, so this arm is a time only
 // Weights and activations are random as in probe_chunk_rows (kernel TIMES do not depend on the
@@ -323,7 +323,7 @@ int main(int argc, char** argv) {
     }
     const char* mask = std::getenv("ZE_AFFINITY_MASK");
     l0::Context ctx(0);
-    std::printf("# probe_small_chunk (open-work 3a): Qwen3.8's prefill linears at short chunks\n");
+    std::printf("# probe_small_chunk: Qwen3.8's prefill linears at short chunks\n");
     std::printf("# ZE_AFFINITY_MASK=%s, device %s, %d rounds\n\n", mask ? mask : "(unset)",
                 ctx.name().c_str(), rounds);
     runtime::prefill::Context cx(ctx);

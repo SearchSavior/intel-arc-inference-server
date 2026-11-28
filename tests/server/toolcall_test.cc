@@ -1,4 +1,4 @@
-// Spec 7 C6: the Qwen XML tool-call parser, in one piece and streamed.
+// the Qwen XML tool-call parser, in one piece and streamed.
 //   toolcall_test <toolcall_expected.json> <tests/golden/toolcall dir>
 #include <cstdio>
 #include <fstream>
@@ -129,7 +129,7 @@ void case_golden(const std::string& expected_path, const std::string& set_dir) {
 }
 
 void case_value_with_tags() {
-  // Review Focus 1: a value holding "<", "</b>" and even "</parameter" text.
+  // a value holding "<", "</b>" and even "</parameter" text.
   const std::string text =
       "<tool_call>\n<function=edit>\n<parameter=filePath>\n/w/a.xml\n</parameter>\n"
       "<parameter=oldString>\na </b> <c>\n\n</parameter>\n"
@@ -143,7 +143,7 @@ void case_value_with_tags() {
 }
 
 void case_reasoning_mentions_tags() {
-  // Review Focus 2: reasoning is never parsed for calls.
+  // reasoning is never parsed for calls.
   const std::string text =
       "\nI should emit <tool_call> with <function=read> here.\n</think>\n\nReading.\n"
       "<tool_call>\n<function=read>\n<parameter=filePath>\n/w/x.cc\n</parameter>\n"
@@ -160,7 +160,7 @@ void case_reasoning_mentions_tags() {
 }
 
 void case_truncated() {
-  // Review Focus 3: a call cut by the end of generation is dropped - neither a call nor content - unless its
+  // a call cut by the end of generation is dropped - neither a call nor content - unless its
   // </function> closed; the text before it stays.
   const ParsedOutput a = parse_checked("Let me look.\n<tool_call>\n<function=re", false, kTools);
   CHECK(a.tool_calls.empty());
@@ -177,7 +177,7 @@ void case_truncated() {
 }
 
 void case_split_tags() {
-  // Review Focus 4: tags split across pieces; streamed forms are checked in parse_checked.
+  // tags split across pieces; streamed forms are checked in parse_checked.
   const std::string text =
       "ok\n<tool_call>\n<function=read>\n<parameter=filePath>\n/a\n</parameter>\n</function>\n</tool_call>\n"
       "<tool_call>\n<function=read>\n<parameter=filePath>\n/b\n</parameter>\n</function>\n</tool_call>";
@@ -193,7 +193,7 @@ void case_split_tags() {
 }
 
 void case_no_tools() {
-  // Review Focus 5: tools absent -> still parsed, values typed by guessing JSON.
+  // tools absent -> still parsed, values typed by guessing JSON.
   const std::string text =
       "<tool_call>\n<function=anything>\n<parameter=n>\n42\n</parameter>\n<parameter=s>\nhello world\n"
       "</parameter>\n<parameter=o>\n{\"a\": [1, 2]}\n</parameter>\n<parameter=q>\n\"quoted\"\n</parameter>\n"

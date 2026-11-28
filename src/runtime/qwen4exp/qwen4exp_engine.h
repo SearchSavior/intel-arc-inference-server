@@ -16,36 +16,36 @@
 #include "runtime/capture.h"
 #include "runtime/control.h"
 #include "runtime/memory_plan.h"
-#include "runtime/pipeline_engine.h"   // PipelineOptions, PipelineLink (spec 16b's, unchanged)
+#include "runtime/pipeline_engine.h"   // PipelineOptions, PipelineLink (unchanged)
 #include "runtime/qwen4exp/qwen4exp_buffers.h"
-#include "runtime/qwen4exp/qwen4exp_capture.h"   // ListSpec, MtpBinding (spec 21-QFN-v1e)
+#include "runtime/qwen4exp/qwen4exp_capture.h"   // ListSpec, MtpBinding
 
-// Spec 21-QFN-v1c: Qwen3.8-Flash-Next's decode loop - runtime::Engine's contract (KolibriEngine's arrangement) on one
-// card or, spec 16b's pieces, two: it owns the weights (each layer on its device: loader::load_qwen4exp's parts,
+// Qwen3.8-Flash-Next's decode loop - runtime::Engine's contract (KolibriEngine's arrangement) on one
+// card or, pieces, two: it owns the weights (each layer on its device: loader::load_qwen4exp's parts,
 // the PLE table in host USM), one Qwen4ExpBuffers and one captured list per device, and a token is a replay of
-// the lists. A prompt is fed one id per replay (`ingest`); 21-QFN-v1d adds the prefill, 21-QFN-v1e the snapshots and MTP.
+// the lists. A prompt is fed one id per replay (`ingest`); the prefill, the snapshots and MTP are added on top.
 //
-// **At construction:** the PLE hash constants (multipliers, head sizes, offsets - the descriptor's, which 21-QFN-v1b's
+// **At construction:** the PLE hash constants (multipliers, head sizes, offsets - the descriptor's, which the
 // loader held equal to the checkpoint's I64 tensors) are written to the PLE device, and the PLE table's host
 // ranges are read back BY THE DEVICE (q4_ple_check: the first u64 of every 2 MiB page through the pointer table)
 // against the page words the loader recorded - a mismatch throws naming the range and the page (an aliased or
-// unmapped host page: the xe hazard, spec 22 §1). With the expert tier's table (plan 21-QFN-v2a Task 8), each device
+// unmapped host page: the xe hazard). With the expert tier's table, each device
 // reads sampled words of every routed block through its table (q4_expert_check: every 2 MiB page of every VRAM arena
 // and host mirror) against the checkpoint's - a mismatch throws naming the device, layer, expert and block.
 //
-// **Two cards** (spec 16 §8's rules, KolibriEngine's): layers [0, s) on device 0 with the embedding, [s, L) plus
+// **Two cards** (rules, KolibriEngine's): layers [0, s) on device 0 with the embedding, [s, L) plus
 // the head on device 1. The host submits list 0 then list 1 and waits on device 1's fence (bounded); the lists
 // order themselves through the hand-off - the MATERIALISED 4-stream H crosses (20 KB). The token's way back:
 // device 1's argmax writes the id and advances pos; after the fence the host copies device 1's Control into
 // device 0's. set_token writes both. A lost hand-off host-signals the event (so the queue drains), throws naming
 // it, and marks the engine until reset().
 //
-// **The injected run** (spec 21-QFN-v1 F3's debug input): set_injected_selection(true) switches every replay to a
+// **The injected run** (debug input): set_injected_selection(true) switches every replay to a
 // second capture per device whose QSA layers read their lists from host-USM rows the caller writes before each
 // replay (injected_list), without q4_qsa_score / _select; its launch count is injected_launches().
 namespace runtime::qwen4exp {
 
-// Spec 21-QFN-v1d: prefill() and its accessors are DEFINED in b70_qwen4exp_prefill (runtime/qwen4exp/
+// prefill() and its accessors are DEFINED in b70_qwen4exp_prefill (runtime/qwen4exp/
 // qwen4exp_prefill_engine.cc), not in b70_qwen4exp_runtime - KolibriEngine's arrangement (runtime/kolibri/
 // kolibri_engine.h): a target that never prefills links what it always linked; one that does links
 // b70_qwen4exp_prefill. The prefill state is lazy (allocated by the first prefill or prepare_prefill), so a
@@ -57,9 +57,9 @@ class Qwen4ExpEngine {
   // `devices[i]` is the context of placement device i (device 1 a view of device 0's context); `model` was
   // loaded onto them at `max_len`. debug_tap: the per-layer H copy the partial-forward gate reads. Two devices:
   // throws when device 0 cannot access device 1's memory (zeDeviceCanAccessPeer).
-  // `cap` (spec 28d): the verify lists' capture override - tests and probes only (CaptureOptions::force_linear Gemv
-  // binds the pre-28d gemv / gemv_i8w at M >= 2; the default binds gemm_sm there, runtime::gemv_kind).
-  // cpu_experts (PERF-124, b70-decode / b70-serve --host-experts auto|gpu|cpu): Adaptive (auto) computes the host-memory
+  // `cap`: the verify lists' capture override - tests and probes only (CaptureOptions::force_linear Gemv
+  // binds the earlier gemv / gemv_i8w at M >= 2; the default binds gemm_sm there, runtime::gemv_kind).
+  // cpu_experts (b70-decode / b70-serve --host-experts auto|gpu|cpu): Adaptive (auto) computes the host-memory
   // experts on the CPU where the startup measurement says it is faster; All (cpu) on the CPU always; Off (gpu) reads them
   // over PCIe.
   Qwen4ExpEngine(std::vector<l0::Context*> devices, loader::Q4LoadedModel model, uint32_t max_len,
@@ -83,7 +83,7 @@ class Qwen4ExpEngine {
   uint32_t pending() const;
   uint32_t vocab() const { return model_.desc.vocab; }
 
-  // --- the injected run (spec 21-QFN-v1 F3, debug) -----------------------------------------------------------------
+  // --- the injected run (debug) -----------------------------------------------------------------
   // On: every following replay runs the injected capture (built on first use); off: the normal one.
   void set_injected_selection(bool on);
   bool injected() const { return injected_; }
@@ -103,7 +103,7 @@ class Qwen4ExpEngine {
   std::vector<float> read_debug_router();
   // u32 [layers][32]: every layer's route row of the last replay (kernels::qwen4exp::route).
   std::vector<uint32_t> read_routes();
-  // Plan 21-QFN-v3a Task 0: of the last plain step's routed experts, those read from host memory (step_misses over
+  // of the last plain step's routed experts, those read from host memory (step_misses over
   // every device's part) - a sample off the timed path.
   uint32_t read_step_misses();
   // QSA layer `layer`'s selection of the last replay: positions [0, count) then the count (count + 1 words).
@@ -125,7 +125,7 @@ class Qwen4ExpEngine {
   std::vector<uint16_t> read_idx_keys(uint32_t layer, uint32_t first_block, uint32_t count);
   // Every persistent byte of layer `layer` (QSA: K, V, the indexer keys and the tail ring; GDN: the state and
   // the conv ring) and, on the PLE layer, the PLE rings after them - the same bytes on one card and two (the
-  // F4 / Review Focus 6 comparisons).
+  // comparisons).
   std::vector<uint8_t> read_layer_state(uint32_t layer);
   Control control(uint32_t dev) const;
 
@@ -138,7 +138,6 @@ class Qwen4ExpEngine {
   size_t launches(uint32_t dev) const;
   uint32_t devices() const { return uint32_t(st_.size()); }
   uint32_t split() const { return model_.placement.split; }
-  Q4Attn attention() const { return attn_; }
   const loader::Q4LoadedModel& model() const { return model_; }
   const CapturedStep& step(uint32_t dev) const;
   // Probes only, one card: the decode list rebuilt with a timestamp event a launch, replayed `replays` times (each
@@ -153,17 +152,16 @@ class Qwen4ExpEngine {
   // table and held to the checkpoint's (q4_expert_check over loader::Q4DevicePart::check_*); 0 in the direct form.
   size_t expert_words_checked() const { return expert_words_checked_; }
 
-  // --- spec 21-QFN-v1d: prefill (defined in b70_qwen4exp_prefill) --------------------------------------------------------
+  // --- prefill (defined in b70_qwen4exp_prefill) --------------------------------------------------------
   // Runs `ids` from the current pos in chunks of `chunk` (0 = model().pf_rows: 2048 or 4096) through qwen4exp_prefill.h's
   // walk on every device, then decode's head on the last row: leaves pos += ids.size() on every device and the first
   // generated id pending in cur_token (Engine::prefill's contract). The state it writes (KV, compressed keys and tail
   // rings, GDN state and conv rings, the PLE rings) is decode's to a cosine bar (the GEMMs' sum orders, the chunked GDN,
-  // the flash walks), not bitwise (plan 21-QFN-v1d Review Focus 5). A prompt may be continued by another prefill. Two
-  // devices: each chunk runs layers [0, s) on device 0, crosses by spec 16b's hand-off at chunk size (a second
+  // the flash walks), not bitwise. A prompt may be continued by another prefill. Two
+  // devices: each chunk runs layers [0, s) on device 0, crosses by hand-off at chunk size (a second
   // PipelineLink a slot), then layers [s, L) on device 1, device 0 running chunk j + 1 while device 1 runs chunk j
   // (qwen4exp_prefill_engine.cc: the overlap; bitwise the sequential order's). A lost hand-off host-signals the event, throws naming it and marks
-  // the engine until reset(). B70_Q4_ATTN=eager runs the eager sparse attention in prefill too (one switch, read at
-  // construction). With injected() on, the sparse rows read the lists set_prefill_injector's callback writes before
+  // the engine until reset(). With injected() on, the sparse rows read the lists set_prefill_injector's callback writes before
   // each chunk (q4_qsa_score / _select not launched).
   void prefill(const std::vector<uint32_t>& ids, uint32_t chunk = 0);
   // Allocates every device's prefill scratch, Context and (two devices) the prefill link, and checks every binary the
@@ -183,33 +181,33 @@ class Qwen4ExpEngine {
   // fp32 [pf_rows][max_len / 4]: the last chunk's rows' block scores in the LAST QSA layer (read_last_qsa_scores' rule;
   // rows [0, C) written when the chunk had sparse rows).
   std::vector<float> read_prefill_last_qsa_scores();
-  // The injected run on prefill (spec 21-QFN-v1 F3's debug input): with injected() on, before each chunk the engine calls
+  // The injected run on prefill (debug input): with injected() on, before each chunk the engine calls
   // `f(qsa_index, pos, rows, lists)` for every QSA layer, `lists` the host-USM rows [rows][kListRow] the chunk's sparse
   // rows read (positions [0, count), count at kCountWord).
   using PrefillInjector = std::function<void(uint32_t qsa_index, uint32_t pos, uint32_t rows, uint32_t* lists)>;
   void set_prefill_injector(PrefillInjector f) { pf_inject_ = std::move(f); }
-  // Spec 7's block (runtime::Engine::kBlock); spec 21-QFN-v1e's prefix cache hooks into the chunk walk: with a hook set every
+  // block (runtime::Engine::kBlock); prefix cache hooks into the chunk walk: with a hook set every
   // chunk ends at a block end or at the prompt end (runtime::prefill_chunk_rows), and the hook is called on the host
   // after each chunk whose end is a multiple of kBlock (pos == end_pos, n_active 0 on every device; on two cards device
   // 0 may already run the next chunk - save_state / save_kv read the block end's state all the same) and once at the
-  // prompt end (the first generated id in cur_token). PERF-30: on two cards the chunks run in pairs, and only a pair's
+  // prompt end (the first generated id in cur_token). On two cards the chunks run in pairs, and only a pair's
   // end is hooked (a block end inside a pair is not: no moment holds its state), as under tp.
   static constexpr uint32_t kBlock = 2048;
   using BlockHook = std::function<void(uint32_t end_pos, bool is_block_end)>;
   void set_block_hook(BlockHook hook) { block_hook_ = std::move(hook); }
 
-  // --- spec 21-QFN-v1e: spec 7's prefix-cache snapshots ---------------------------------------------------------------
+  // --- prefix-cache snapshots ---------------------------------------------------------------
   // The state at pos (the GDN states and conv rows, the PLE history, the QSA layers' open-block raw keys; with the MTP
   // head its tail and R_{pos-1}) and the blocks (K / V rows and the complete blocks' compressed keys; the head's last):
   // runtime/qwen4exp/qwen4exp_sizes.h's state_runs / kv_runs give both HOST layouts, the same under --parallel 1 and --parallel pp
-  // (spec 16b's rule). state_bytes() is 115,651,592 B at the real 48 layers and kv_bytes(n) the blocks of n positions
+  // (rule). state_bytes() is 115,651,592 B at the real 48 layers and kv_bytes(n) the blocks of n positions
   // from a block start (24,792 B a position; derived). save_state copies the state at pos() (the zero runs' history:
   // zeros, the PLE ids as EOS; the rows a commit left replayed first); load_state writes it back and sets pos on every
   // device (n_active 0; the GDN state into gdn_state with no committed rows over it; the prefill that follows every
-  // restore, spec 7 §3.3 step 4, sets the pending id). save_kv / load_kv copy [begin, end), begin a multiple of 4 (the
+  // restore, sets the pending id). save_kv / load_kv copy [begin, end), begin a multiple of 4 (the
   // cache's is of kBlock); begin == end copies nothing. Every
   // call runs on the devices' immediate lists with no step in flight (a failed hand-off is reset by load_state,
-  // which overwrites everything a session reads). kv_cache() is the descriptor's KV form (plan 21-QFN-v3a: Int8 with
+  // which overwrites everything a session reads). kv_cache() is the descriptor's KV form (Int8 with
   // --kv-cache int8, its scales runs of their own), the prefix cache's kv_form 0 / 1.
   size_t state_bytes() const;
   size_t kv_bytes(uint32_t n_pos) const;
@@ -220,32 +218,32 @@ class Qwen4ExpEngine {
   void save_kv(uint32_t begin, uint32_t end, void* host);
   void load_kv(uint32_t begin, uint32_t end, const void* host);
 
-  // --- spec 21-QFN-v1e: the MTP head - spec 8's draft / verify / commit (runtime/engine.h's contracts) -----------------
+  // --- the MTP head - draft / verify / commit (runtime/engine.h's contracts) -----------------
   //
   // On iff the model was loaded with its head (loader::load_qwen4exp(..., mtp = true)); off, none of this allocates
   // or captures anything and every call below throws. On, every device's scratch holds kVerifyRows rows and its GDN
-  // layers their pending rows (PERF-51), the last device the head's buffers (runtime/qwen4exp/qwen4exp_sizes.h), and
+  // layers their pending rows, the last device the head's buffers (runtime/qwen4exp/qwen4exp_sizes.h), and
   // the engine captures a verify list per M = 1..4 and a GDN flush list on every device and kMaxDraft draft lists on
   // the last.
   //
   // One iteration at pos = n, pending id x_n in cur_token[0] (every device's):
   //   draft(k)       the head drafts d_1..d_k on the last device: step i at position n - 1 + i on (R, t) - step 0 on
   //                  (R_{n-1}, x_n), step i on (its own pre-mixer H, d_i); step 0 selects its QSA blocks, later steps
-  //                  attend step 0's list (decision 5). The ids go to
+  //                  attend step 0's list. The ids go to
   //                  every device's cur_token[1..k] and draft_ids(); draft i's logits (q_i) are the head's row i
   //                  (read_draft_logits_into). `pick(i)` (the sampled path) replaces the on-card argmax as d_{i+1}.
-  //                  `more(i, p)` (open-work 49, greedy): p the head's softmax probability at draft i's argmax (fp32,
+  //                  `more(i, p)` (greedy): p the head's softmax probability at draft i's argmax (fp32,
   //                  max-subtracted, draft_prob.cl); false stops drafting there, so draft_ids() may hold fewer than k.
   //   verify(k)      the main model at M = k + 1 rows (x_n, d_1..d_k at n..n+k) on every device: row r's argmax in
   //                  verify_ids()[r], its logits row r (read_logits_into(host, k + 1)), its GDN recurrence inputs into
-  //                  the pending rows (PERF-51; no per-row state), every row its own selection and top-10; then the
+  //                  the pending rows (no per-row state), every row its own selection and top-10; then the
   //                  head's KV pass over the rows (positions n - 1 .. n + k - 1 from (R_{n-1+r}, x_{n+r})).
   //   commit(j, t)   j accepted drafts (0 <= j <= k): pos = n + j + 1 on every device, rows 0..j left for the next
   //                  launch to replay into the GDN state (Control::gdn_pend), R_{n+j} the next draft's R, t the pending
-  //                  id. Rows past j are stale and never read (plan 21-QFN-v1e Review Focus 2).
+  //                  id. Rows past j are stale and never read.
   // verify(0) + commit(0, verify_ids()[0]) is one plain token; with the head on, ingest() and generate() run exactly
   // that (pos 0: the plain list, then its pre-mixer H into the head's R row), so the head's KV stays filled whatever
-  // mix of plain and speculative steps runs; prefill() runs the head's pass per chunk (Review Focus 4).
+  // mix of plain and speculative steps runs; prefill() runs the head's pass per chunk.
   // verify(k) needs 1 <= pos and pos + k + 1 <= max_len; max_verify_k() is the largest k allowed now.
   static constexpr uint32_t kMaxDraft = runtime::qwen4exp::kMaxDraft;   // 3: verify at M <= 4
   bool mtp() const { return mtp_ != nullptr; }
@@ -258,7 +256,7 @@ class Qwen4ExpEngine {
   const uint32_t* verify_ids() const;   // the last device's out_token[0..k]
   void commit(uint32_t j, uint32_t next_token)
     pre(next_token < model_.desc.vocab);
-  // Spec 19e's prompt lookup: draft i's id from outside (every device's cur_token[1 + i]) before verify(k).
+  // prompt lookup: draft i's id from outside (every device's cur_token[1 + i]) before verify(k).
   void set_draft_input(uint32_t i, uint32_t id);
   // The last verify's (or plain step's) logits rows [0, rows) - fp32 [rows][vocab] - and draft step i's head row.
   void read_logits_into(float* host, uint32_t rows);
@@ -266,12 +264,12 @@ class Qwen4ExpEngine {
   // Pinned host rows for the sampled path (EngineAdapter's): `floats` fp32, allocated once (grown on demand).
   float* host_rows(size_t floats);
   // u32 [layers][M][32]: the last verify's route rows (M = its k + 1), each layer's from the device holding it - the
-  // per-layer union of experts over the verify rows is spec 22 P0.6's "MTP verify" term.
+  // per-layer union of experts over the verify rows is the MTP verify's expert term.
   std::vector<uint32_t> read_verify_routes();
   uint32_t last_verify_rows() const { return last_verify_m_; }
   // QSA layer `layer`'s selection of the last verify's row r (positions, then the count) - M2's per-row compare.
   std::vector<uint32_t> read_verify_selection(uint32_t layer, uint32_t r);
-  // fp32 [48][128][128] of GDN layer `layer`'s committed state (PERF-51: the rows the last commit left replayed first).
+  // fp32 [48][128][128] of GDN layer `layer`'s committed state (the rows the last commit left replayed first).
   std::vector<float> read_gdn_state(uint32_t layer);
   // u32 [count + 1] of draft step 0's selection (positions, then the count) and step i's route row (the head's MoE).
   std::vector<uint32_t> read_draft_selection();
@@ -281,7 +279,6 @@ class Qwen4ExpEngine {
   std::vector<uint16_t> read_draft_H();
   // M1's test hook: replace R_{pos-1} (hh row 0) - the head then drafts on a reference's R (bf16 [10240]).
   void write_mtp_R(const std::vector<uint16_t>& R);
-  MtpNorm mtp_norm() const { return mtp_norm_; }
   size_t verify_list_launches(uint32_t M) const;   // every device's verify list at M
   size_t draft_list_launches(uint32_t i) const;
   // The head's KV / compressed keys of positions [first, first + count) (bf16 [count][2][256] - int8: the codes, two
@@ -291,7 +288,7 @@ class Qwen4ExpEngine {
 
  private:
   struct Stage;
-  // Spec 21-QFN-v1d: a device's pieces for the prefill half (b70_qwen4exp_prefill), which cannot see Stage.
+  // a device's pieces for the prefill half (b70_qwen4exp_prefill), which cannot see Stage.
   l0::Context& stage_ctx(uint32_t dev) const;
   Qwen4ExpBuffers& stage_buffers(uint32_t dev) const;
   Control* stage_control(uint32_t dev) const;
@@ -307,11 +304,11 @@ class Qwen4ExpEngine {
   // One step over every device's list `lists[dev]` (the hand-off, the bounds, the Control mirror) - step_once's
   // body; the plain step, the verify lists.
   void submit(const std::vector<CapturedStep*>& lists);
-  // Spec 21-QFN-v1e: a snapshot run's device bytes (the GDN state's live slot with the MTP head).
+  // a snapshot run's device bytes (the GDN state's live slot with the MTP head).
   uint8_t* snap_ptr(const SnapRun& r) const;
   void settle_all(const char* what);
-  // Spec 21-QFN-v1e: the MTP head's plain token (verify(0) + commit(0), or at pos 0 the plain list and R_0 into hh row 0),
-  // what ingest() and generate() run with the head on; PERF-51: the rows the last commit left replayed into gdn_state
+  // the MTP head's plain token (verify(0) + commit(0), or at pos 0 the plain list and R_0 into hh row 0),
+  // what ingest() and generate() run with the head on; the rows the last commit left replayed into gdn_state
   // on every device (the flush lists, at n_active 0; before anything that reads gdn_state directly: a snapshot, a
   // prefill); the check every MTP call starts with.
   void mtp_step1();
@@ -322,9 +319,8 @@ class Qwen4ExpEngine {
   loader::Q4LoadedModel model_;
   uint32_t max_len_;
   PipelineOptions opt_;
-  CaptureOptions cap_;   // spec 28d: the verify lists' override (tests only)
-  Q4Attn attn_;
-  // PERF-124 step 4: the host-RAM experts on the CPU (null: not asked for, or none in host RAM). Before st_:
+  CaptureOptions cap_;   // the verify lists' override (tests only)
+  // the host-RAM experts on the CPU (null: not asked for, or none in host RAM). Before st_:
   // the lists wait on its events and read its host buffers, so it is destroyed after them.
   std::unique_ptr<CpuExperts> cpu_;
   std::vector<std::unique_ptr<Stage>> st_;
@@ -338,26 +334,25 @@ class Qwen4ExpEngine {
   std::vector<bool> pending_;
   size_t ple_pages_checked_ = 0, expert_words_checked_ = 0;
   double last_tok_per_s_ = 0.0, last_gen_ms_ = 0.0, last_fence_ms_ = 0.0;
-  BlockHook block_hook_;           // spec 21-QFN-v1d: empty = no hook (uniform chunks)
-  PrefillInjector pf_inject_;      // spec 21-QFN-v1d: the injected run's lists on prefill
-  // Spec 21-QFN-v1e: the MTP head (null without it), its binding into the lists, the iteration's bookkeeping.
+  BlockHook block_hook_;           // empty = no hook (uniform chunks)
+  PrefillInjector pf_inject_;      // the injected run's lists on prefill
+  // the MTP head (null without it), its binding into the lists, the iteration's bookkeeping.
   std::unique_ptr<Qwen4ExpMtpBuffers> mtp_;
   MtpBinding mtp_bind_;
-  MtpNorm mtp_norm_ = MtpNorm::Single;
   static constexpr uint32_t kNoVerify = ~0u;
   uint32_t verify_k_ = kNoVerify, verify_pos_ = 0, last_verify_m_ = 0;
   std::vector<uint32_t> draft_ids_;
   [[=gs::Outside("pinned host memory: outside the device plan")]] std::unique_ptr<l0::Mem> host_rows_;
-  // Spec 21-QFN-v1d: set by prepare_prefill (b70_qwen4exp_prefill) - releases a prefill list waiting on a hand-off that will
+  // set by prepare_prefill (b70_qwen4exp_prefill) - releases a prefill list waiting on a hand-off that will
   // not come and waits (bounded) for every prefill list to go idle; reset() calls it.
   std::function<bool()> pf_settle_;
-  // Plan 21-QFN-v2b Task 7 Step 2: set by prepare_prefill - points the table rows at the experts copied into the idle
+  // set by prepare_prefill - points the table rows at the experts copied into the idle
   // prefill scratch once that copy has finished (Q4LendState::lend); submit() calls it before each step.
   std::function<void()> pf_lend_;
   // Inside a mid-prompt block hook on two cards: device 0's state runs at the block end (host; save_state reads them
   // there, and nothing settles the prefill lists - device 0 may run the next chunk). Null otherwise.
   const uint8_t* pf_shadow_ = nullptr;
-  // Spec 21-QFN-v1d: the prefill state, lazy; declared LAST so it (its Contexts, kernels, recordings and link) is destroyed
+  // the prefill state, lazy; declared LAST so it (its Contexts, kernels, recordings and link) is destroyed
   // before the buffers it points into. The deleter is set where the state is made (b70_qwen4exp_prefill), so this
   // header names no prefill symbol. pf_dev_bytes_: each device's prefill scratch + prefill link, for memory_use().
   std::vector<size_t> pf_dev_bytes_;

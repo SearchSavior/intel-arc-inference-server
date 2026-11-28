@@ -1,4 +1,4 @@
-// q4_moe.cl - spec 21-QFN-v1c: Qwen3.8-Flash-Next's MoE block at 512 experts / top-10 / 640 (spec 21-QFN-v1 §2.1, §4.4) - the
+// q4_moe.cl - Qwen3.8-Flash-Next's MoE block at 512 experts / top-10 / 640 - the
 // router's softmax route and the 11-slot block (10 routed + the shared expert). Two families, each compiled only
 // when its defines are given (kol_moe.cl's arrangement; moe.cl's semantics - Qwen3.5-MoE's softmax router - at
 // widths moe.cl refuses: TOP_K <= 8, EXPERTS <= 256):
@@ -11,23 +11,23 @@
 // 512 the shared expert's gate, 513..527 zero): l = rne(logit) (F.linear's bf16 output); p = softmax(l) in fp32 -
 // mx exact, ex = exp_torch(l - mx), the sum a pairwise tree over the 512 (stride 256 .. 1), p = ex / sum; the top 10
 // by RANK = #{j : p_j > p_e or (p_j == p_e and j < e)} - EXACT ties to the lower id (torch's topk does not
-// prefer the lower index: 21-QFN-v1a's finding; those rows are undetermined for the routing gate); renormalised in fp32
+// prefer the lower index: finding; those rows are undetermined for the routing gate); renormalised in fp32
 // (s10 = sum_{k < 10} p_k, rank order) and rounded: w_k = rne(p_k / s10); the shared gate sg = rne(sigmoid(l_512)).
 // The route row (u32 words per (layer, row); host mirror kernels::qwen4exp::route):
 //   [R_IDS + k]  the expert of rank k, k < 10 - RANK order: the combine's order (grouped_mm sums the 10 weighted
-//                rows in the router's topk slot order, 21-QFN-v1a: spec 21-QFN-v1 §12)
+//                rows in the router's topk slot order)
 //   [R_W + k]    w_k (fp32 bits of a bf16 value)    [R_SG] sg (fp32 bits, bf16 value)
 //   [R_P10] / [R_P11]   p of rank 9 and of rank 10 (the first not taken): the near-tie diagnostic
 // **The block** (integrations/moe.py grouped_mm_experts_forward + M:981-992; tests/kernels/qwen4exp_ref.h):
 //   slot k < 10: expert ids[k]'s layout-1 blocks; slot 10: the shared expert - int4 layout-1 blocks (ours, _SH4)
-//   or bf16 gemv_bf16 tiles (Intel's interim checkpoint, _SHB: {2560, 1280} gate||up interleave16, {640, 2560})
+//   or bf16 gemv_bf16 tiles (the MTP head's layer, _SHB: {2560, 1280} gate||up interleave16, {640, 2560})
 //   h[m][slot][i] = rne(f32(rne(silu(f32(rne(sum gate))))) x f32(rne(sum up)))
 //   y[m][n] = rne(f32(r_b) + f32(sh_b)):  r_b = rne(sum_k f32(rne(f32(rne(down_k)) x w_k))) in fp32, k ascending
 //            (rank order, no fma: FP_CONTRACT OFF); sh_b = rne(f32(rne(down_10)) x sg)       NOT folded into H
 //            (the next q4_hc_combine_norm folds it, x the block's inject weights)
 //
-// **The expert address** - the ONE place a routed expert's weights are found from its id (spec 15 decision 3):
-// Q4_EXPERT_GU / Q4_EXPERT_DN below. Spec 22 (the expert-offload tier) replaces exactly these two lines with its
+// **The expert address** - the ONE place a routed expert's weights are found from its id:
+// Q4_EXPERT_GU / Q4_EXPERT_DN below. (the expert-offload tier) replaces exactly these two lines with its
 // indirection table, without touching the list or anything else here. (The plan's src/kernels/qwen4exp/q4_expert.h:
 // no kernel source in this tree #includes - ocloc's include resolution is unproven blind - so the macro lives here.)
 //
@@ -83,7 +83,7 @@ inline float silu_t(float x) { return x / (1.0f + exp_torch(-x)); }
 #if ROUTE_K < 1 || ROUTE_K > 15 || ROUTE_E != 2 * ROUTE_WG || ROUTE_LN < ROUTE_E + 1
 #error "q4_route: 1 <= TOP_K <= 15 (the route row's ids), two experts a lane, the row holds the shared gate"
 #endif
-// ROUTE_SG 1 (the prefill's q4_route_..._P768 binary only, PERF-27 - Ornith's moe.cl ROUTE_SG at 512 experts / top 10;
+// ROUTE_SG 1 (the prefill's q4_route_..._P768 binary only - Ornith's moe.cl ROUTE_SG at 512 experts / top 10;
 // tests/kernels/qwen4exp_pf_glue_test.cc compares its every word with decode's binary, the form below): ONE SUB-GROUP
 // a token, lane l holding experts 16 j + l (j < 32) - no SLM, no barrier, no candidate set. The max is exact in any
 // order; the sum tree's strides 256 .. 16 are the register pairs j, j + stride / 16 and 8 .. 1 are shuffles - the
@@ -302,8 +302,8 @@ __kernel void q4_route(__global const float* restrict logits, __global uint* res
 #error "q4_moe: DN_KS must be a power of two dividing INTER / 64"
 #endif
 
-// ---- the expert address: spec 22 replaces exactly these two lines (its indirection table) -----------------------
-// Q4_EXPERT_TABLE (the _TBL binaries, plan 21-QFN-v2a Task 8): `base` is the layer's table row - u64 addresses, gate||up
+// ---- the expert address: the two lines an indirection table replaces -----------------------
+// Q4_EXPERT_TABLE (the _TBL binaries): `base` is the layer's table row - u64 addresses, gate||up
 // blocks at row[0..511], down blocks at row[512..1023] (the down launch binds row + 512) - each in VRAM or in pinned
 // host memory; every existing binary leaves it unset.
 #if Q4_EXPERT_TABLE
@@ -315,7 +315,7 @@ __kernel void q4_route(__global const float* restrict logits, __global uint* res
 #endif
 // --------------------------------------------------------------------------------------------------------------
 
-// CPU_ROUTE (PERF-124 step 4, _TBL at M 1 only; runtime/qwen4exp/qwen4exp_cpu_experts.h): the host-RAM experts the
+// CPU_ROUTE (_TBL at M 1 only; runtime/qwen4exp/qwen4exp_cpu_experts.h): the host-RAM experts the
 // CPU computes. An expert is in host RAM when its gate||up table address lies in the layer's mirror [mlo, mlo + msz);
 // in slot order (the union's first-occurrence order at M 1) the first dec[n] of the n such experts go to the CPU, the
 // host thread deciding the same from the same table and route. gate||up skips those slots; the list waits for the
@@ -453,7 +453,7 @@ __kernel void q4_moe_gate_up(__global const uint* restrict route, __global const
   }
 }
 
-// MOE_TP_PART (plan 21-QFN-v2b, a tensor-parallel card's half of every expert, DN_KS 1): y is fp32 [SLOTS][M][HIDDEN],
+// MOE_TP_PART (a tensor-parallel card's half of every expert, DN_KS 1): y is fp32 [SLOTS][M][HIDDEN],
 // each slot's dot over the card's K half (card 0 groups 0..4, card 1 groups 5..9: one card's two DN_KS 2 partials,
 // bit for bit); the all-reduce adds them slot by slot (card 0's first: one card's reduction) and q4_moe_finish
 // applies this kernel's epilogue. Every existing binary leaves it unset.

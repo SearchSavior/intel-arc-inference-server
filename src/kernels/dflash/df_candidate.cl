@@ -1,12 +1,12 @@
-// Spec 19v2 C3: full-vocabulary top64. Each lane sorts at most 16 inputs; subgroup reductions merge their heads.
+// full-vocabulary top64. Each lane sorts at most 16 inputs; subgroup reductions merge their heads.
 // The final candidate list contains real ids only. NaN never wins; ties choose the lower id.
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL FP_CONTRACT OFF
-#include "head_gate.h"   /* GATE 2 (PERF-123): the main head's candidates at verify, greedy steps only */
+#include "head_gate.h"   /* GATE 2: the main head's candidates at verify, greedy steps only */
 #define WG 256
 #define SG 16
 #ifndef C
-#define C 64   /* the candidates a row (spec 19 v3d Task 7: 80 for the 2-bit head) */
+#define C 64   /* the candidates a row (80 for the 2-bit head) */
 #endif
 #define CH 4096
 #define CHUNKS ((N + CH - 1) / CH)
@@ -103,7 +103,7 @@ __kernel void df_candidate_stage2(__global const float* restrict part, __global 
   }
 }
 
-// Spec 19 v3d Task 7: stage 1 by a radix select instead of 64 serial picks - the same 64 (value, id) pairs of the
+// stage 1 by a radix select instead of 64 serial picks - the same 64 (value, id) pairs of the
 // chunk (the best by `better`: larger value, then the lower id; NaN never), written in id order rather than rank
 // order. Stage 2 re-sorts them (its insert is order-free), so `cand` is bitwise stage 1's. A value's key is its
 // float bits made orderable; eight 4-bit passes over the WG's 4096 keys find the 64th best key T (a histogram of
@@ -195,7 +195,7 @@ __kernel void df_candidate_select1(__global const float* restrict logits, __glob
   }
 }
 
-// Plan 41k: stage 2 by the same radix select, for a consumer that does not read the candidates' order (df_rerank: it
+// stage 2 by the same radix select, for a consumer that does not read the candidates' order (df_rerank: it
 // scores each and takes its top 16 by value, then the lower id). The same C ids as df_candidate_stage2 - the best of
 // the chunks' lists by `better` - written in no particular order, NO_IDX past the live ones. Each live entry's key is
 // (its value's orderable bits, the complement of its id), unique, so the C best are the keys >= the C-th: eight 4-bit

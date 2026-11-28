@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""MTP draft acceptance by depth, greedy and sampled (spec 8 P0, plan 8a Task 2).
+"""MTP draft acceptance by depth, greedy and sampled.
 
     mtp_accept.py <snapshot> --out results.json
         [--source NAME:CTX_IDS:CONT_IDS ...]     id files (whitespace-separated)
-        [--opencode DIR]                         a recorded server log (spec 7 plan 7a):
+        [--opencode DIR]                         a recorded server log:
                                                  DIR/NNNNNN.json with prompt_ids, out_ids,
                                                  request; the longest turns up to --max-out
                                                  output tokens are taken
@@ -14,7 +14,7 @@
                                                  pool per-source results (also .partial files)
                                                  without the model; no container needed
 
-Rerun on the recorded opencode log (spec 7 plan 7a) in one command, on the GPU machine:
+Rerun on the recorded opencode log in one command, on the GPU machine:
     tools/oracle/run_in_container.sh 'python3 tools/oracle/mtp_accept.py "$SNAP" \
         --opencode /ws/tests/golden/opencode/session1 --out $B70_DATA/oracle-out/qwen38/mtp-accept/accept_opencode.json'
 
@@ -25,7 +25,7 @@ wiring). The head (mtp_ref.MtpHead) then runs a depth-3 chain for every row t:
 step 1 on (h_t, x[t+1]) at position t, attending over the step-1 KV of rows
 0..t (what prefill and earlier commits leave in the head's cache); step i+1 on
 (the head's own step-i hidden, the step-(i+1) token) at position t+i, attending
-over the same rows plus its own earlier chained keys (Review Focus 5).
+over the same rows plus its own earlier chained keys.
 
 Greedy, row t (continuation rows only, t >= len(ctx)-1): with g[i] = argmax of
 the main logits at i, depth 1 accepts when argmax q1[t] == g[t+1]. Depth d > 1

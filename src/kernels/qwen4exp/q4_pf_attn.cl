@@ -1,7 +1,7 @@
-// q4_pf_attn.cl - spec 21-QFN-v1d: Qwen3.8-Flash-Next's prefill QSA attention for the rows past the dense range - every row
+// q4_pf_attn.cl - Qwen3.8-Flash-Next's prefill QSA attention for the rows past the dense range - every row
 // at a position p >= 2051 of a chunk attends its OWN selection (q4_qsa_select's list: the top 512 blocks expanded and
 // the open block's tail, ascending, 2048..2051 positions), so the dense flash (prefill/pf_flash_attn.cl, which the
-// walk binds for the rows p <= 2050) does not apply. Spec 6's flash idioms (DPAS bf16 x bf16 -> fp32, the score
+// walk binds for the rows p <= 2050) does not apply. flash idioms (DPAS bf16 x bf16 -> fp32, the score
 // tile with the row in the component and the key in the lane - the A operand of P.V with no data movement - the fp32
 // online softmax) carried to a GATHERED key set. One binary per form (kernels::qwen4exp::pf_sparse_attn_variant):
 //
@@ -20,25 +20,20 @@
 // pairs of one key column), S = Q K^T per atom, scaled by 1/16, masked. P.V: the B operand of an atom's 16 keys x 16
 // dims is gathered lane by lane (lane = dim, the key pair's two positions broadcast from their lanes), each a
 // coalesced 32-byte row segment.
-// **The softmax** (default, EAGER 0): spec 6's online form at fp32 - m_new = max(m, the tile's max), corr =
+// **The softmax**: online form at fp32 - m_new = max(m, the tile's max), corr =
 // exp(m - m_safe), p = exp(s - m_safe) rounded to bf16 as the P.V operand, l = l corr + sum p, O = O corr + P V;
 // O / l at the end - natural `exp` (EXP2 0: q4_qsa_attn's decode form, never native_exp). m_safe is 0 while a row
 // has seen no key (a row's first tile always holds one: count >= 2048).
-// **EAGER 1** (B70_Q4_ATTN=eager - one switch for decode and prefill): the reference's ROUNDING POINTS, not its sum
-// orders: s = rne(rne(q . k) x 1/16) (the bf16 matmul's output and the bf16 multiply), pass 1
-// the row's max and sum, pass 2 p = rne(exp(s - m) / l) (the softmax's bf16 output), O = sum p v rounded once
-// (written as its bf16 value: pf_attn_gate's own rounding of O is then exact).
-//
-// **KV8** (plan 21-QFN-v3a, `--kv-cache int8`; the `_KV8` binaries, unset in every other): Q is the ROTATED q
+// **KV8** (`--kv-cache int8`; the `_KV8` binaries, unset in every other): Q is the ROTATED q
 // (kv8.cl's attn_prep_kv8, PF = 1), Kc / Vc the rotated int8 cache with fp16 scales Ks / Vs [max_len][KV_HEADS] (two
 // more arguments, last), O still in the rotated basis (pf_attn_gate_kv8 un-rotates it). A key's 16 codes of a dim atom
 // are one 16-byte load, each code exactly its bf16 (kv8.cl's kv8_bf4), so S = Q K^T is the integer dot; the score is
 // times the key's scale (lane = key), then 1/16. V's codes likewise (the lane's dim of the atom's keys); the key's V
 // scale goes into P before its bf16 rounding (pa = rne(p x sv)), the row sum stays sum p - kv8.cl's flash rule. The
-// work-group holds all 12 q heads of its kv head, so each gathered row is read and widened once. EAGER 0 only.
+// work-group holds all 12 q heads of its kv head, so each gathered row is read and widened once.
 //
 // tests/kernels/qwen4exp_pf_ref.h sparse_attn_fp64 is the default form's walk in fp64 (the cosine >= 0.99999 bar of
-// spec 6 K1, qwen4exp_pf_kernels_test on the card); sparse_row_eager the eager chain. Card only: DPAS and sub-group
+// qwen4exp_pf_kernels_test on the card); sparse_row_eager the eager chain. Card only: DPAS and sub-group
 // broadcasts / reductions.
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
@@ -49,10 +44,7 @@
 #if !defined(LIST_ROW) || !defined(COUNT_W)
 #error "q4_pf_sparse_attn: LIST_ROW and COUNT_W must be defined (kernels::qwen4exp)"
 #endif
-#ifndef EAGER
-#error "q4_pf_sparse_attn: EAGER (0: flash, 1: the reference's rounding points) must be defined"
-#endif
-// Plan 21v2b Task 4: a tensor-parallel card's heads (12 q / 1 kv) come in as -DQ4_Q_HEADS / -DQ4_KV_HEADS; unset, one
+// a tensor-parallel card's heads (12 q / 1 kv) come in as -DQ4_Q_HEADS / -DQ4_KV_HEADS; unset, one
 // card's.
 #ifdef Q4_Q_HEADS
 #define Q_HEADS Q4_Q_HEADS
@@ -73,9 +65,6 @@
 #define KV8 0
 #endif
 #if KV8
-#if EAGER
-#error "q4_pf_sparse_attn: KV8 is the flash form only (EAGER 0)"
-#endif
 #include "kv8_scheme.h"
 #define KV_T char
 #define KV8_SCALE_ARGS , __global const ushort* restrict Ks, __global const ushort* restrict Vs
@@ -95,11 +84,7 @@ inline uint8 kv8_atom(__global const char* p) {
 #define KV8_SCALE_ARGS
 #endif
 inline float score_of(float dot) {
-#if EAGER
-  return bf16f(rne_bf16(bf16f(rne_bf16(dot)) * SSCALE));
-#else
   return dot * SSCALE;
-#endif
 }
 inline float8 m_safe(float8 m) { return select(m, (float8)(0.0f), isequal(m, (float8)(-INFINITY))); }
 
@@ -207,7 +192,6 @@ __kernel void q4_pf_sparse_attn(__global const ushort* restrict Q, __global cons
     }                                                                                        \
   }
 
-#if !EAGER
   for (uint t0 = 0; t0 < count; t0 += KT) {
     SCORES(t0)
     ROWMAX()
@@ -232,31 +216,6 @@ __kernel void q4_pf_sparse_attn(__global const ushort* restrict Q, __global cons
     for (uint dd = 0; dd < NDA; ++dd) o[dd] *= corr;
     PV()
   }
-#else
-  // Pass 1: the row's max and sum of exp(s - max) over its list (fp32, online).
-  for (uint t0 = 0; t0 < count; t0 += KT) {
-    SCORES(t0)
-    ROWMAX()
-    const float8 corr = exp(mrow - msafe);
-    float8 psum = (float8)(0.0f);
-#pragma unroll
-    for (uint b = 0; b < NKA; ++b) psum += exp(sacc[b] - msafe);
-    ROWSUM(psum, rsum)
-    lsum = lsum * corr + rsum;
-    mrow = mnew;
-  }
-  // Pass 2: p = rne(exp(s - m) / l), the softmax's bf16 output; O = sum p v in fp32.
-  for (uint t0 = 0; t0 < count; t0 += KT) {
-    SCORES(t0)
-    short8 pa[NKA];
-#pragma unroll
-    for (uint b = 0; b < NKA; ++b) {
-      const float8 p = exp(sacc[b] - mrow) / lsum;
-      TO_BF16(pa[b], p)
-    }
-    PV()
-  }
-#endif
 #undef Q_ATOM
 #undef SCORES
 #undef ROWMAX
@@ -270,20 +229,12 @@ __kernel void q4_pf_sparse_attn(__global const ushort* restrict Q, __global cons
   // The epilogue: O[h][m][16 dd + lane], h = hb + r for the sub-group's live heads.
 #pragma unroll
   for (uint dd = 0; dd < NDA; ++dd) {
-#if EAGER
-    const float8 w = o[dd];                      // already normalised; rounded once below
-#else
     // An empty list (count 0 - q4_qsa_select never writes one: count >= 2048) ran no tile: O 0, not 0 / 0.
     const float8 w = count != 0u ? o[dd] / lsum : (float8)(0.0f);
-#endif
     float wv[8];
     vstore8(w, 0, wv);
     for (uint r = 0; r < nh; ++r) {
-#if EAGER
-      const float v = bf16f(rne_bf16(wv[r]));
-#else
       const float v = wv[r];
-#endif
       O[((size_t)(hb + r) * rows + m) * HD + 16u * dd + l] = v;
     }
   }

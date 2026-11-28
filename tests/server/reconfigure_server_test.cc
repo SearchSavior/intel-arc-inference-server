@@ -157,7 +157,7 @@ void switch_spec() {
               "flags, unknown keys and another proposer refused with their reasons\n");
 }
 
-// Plan 41f: Inkling 2 Mini's in-place switch as b70-serve sets it (serve_inkling): its drafter is the started proposer
+// Inkling 2 Mini's in-place switch as b70-serve sets it (serve_inkling): its drafter is the started proposer
 // under the name auto (on) / off, K 1..7; --host-experts refused with its reason (every expert is on the card).
 void switch_spec_inkling() {
   MockTok tok;

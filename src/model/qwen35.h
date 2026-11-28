@@ -6,7 +6,7 @@
 
 // The qwen3_5 model as data: what linears exist, how each fused device weight
 // is assembled from checkpoint tensors, each one's compiled GEMV shape, and
-// every per-layer tensor that is not a GEMV weight. This is the table plan 3's
+// every per-layer tensor that is not a GEMV weight. This is the table the
 // capture code walks and the loader executes. It knows nothing of Level Zero,
 // kernels, I/O or the device; its one shared header is
 // `loader/small_layout.h` (included by `qwen35.cc`, not here), a code-free set
@@ -31,7 +31,7 @@ constexpr size_t kLinearCount = static_cast<size_t>(LinearId::kCount);
 // How a fused device weight is assembled from checkpoint tensors.
 enum class Fuse { Single, Concat, Interleave16 };
 
-// Int8 exists for ONE row: `lm_head` quantised at load (spec 9 §3, int8 rows with an
+// Int8 exists for ONE row: `lm_head` quantised at load (int8 rows with an
 // fp32 scale per row, gemv_i8w). No checkpoint ships it and no per-layer row uses it.
 enum class WeightKind { Int4, Bf16, Int8 };
 
@@ -79,8 +79,7 @@ struct LayerDesc {
   std::vector<SmallTensor> small_tensors;  // norms, conv1d, A_log, dt_bias, ...
 };
 
-// What every supported Qwen3.5-family checkpoint shares (spec 14 §3.1, spec
-// 15b): the head dims, the vocabulary, the rotary embedding, the per-layer
+// What every supported Qwen3.5-family checkpoint shares: the head dims, the vocabulary, the rotary embedding, the per-layer
 // linear order and the small tensors' names. Qwen3.8 and Ornith both read
 // these values from their config.json (`head_dim` 256, `linear_key_head_dim` /
 // `linear_value_head_dim` 128, `vocab_size` 248320, `partial_rotary_factor` 0.25,
@@ -96,7 +95,7 @@ struct Qwen35 {
   static constexpr uint32_t kRotaryDim = 64;
   static constexpr double kRopeTheta = 1e7;
   // The loader's RoPE table, fp32 cos/sin [max_len][2][kRotaryDim / 2]: 256 B per
-  // position, the one loaded allocation that scales with max_len (spec 6 §10's plan
+  // position, the one loaded allocation that scales with max_len (plan
   // adds it to the weights; loader.cc's rope_table() builds it).
   static constexpr size_t rope_table_bytes(uint32_t max_len) {
     return size_t(max_len) * 2 * (kRotaryDim / 2) * sizeof(float);

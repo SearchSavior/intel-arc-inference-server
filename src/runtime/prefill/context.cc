@@ -13,8 +13,7 @@
 #include "common/copy_chunks.h"
 #include "l0/event.h"
 
-// The prefill Context: the Level Zero immediate list every prefill launch goes on (spec 2.1
-// §3.5).
+// The prefill Context: the Level Zero immediate list every prefill launch goes on.
 namespace runtime::prefill {
 namespace {
 void zc(ze_result_t r, const char* what) {
@@ -109,7 +108,7 @@ struct Context::Impl {
   ze_command_list_handle_t list;
   size_t launches = 0;
   std::unique_ptr<LaunchProfiler> profiler;
-  // Spec 16c: timestamp()'s clock, read on first use (0 = not yet).
+  // timestamp()'s clock, read on first use (0 = not yet).
   mutable double ts_hz = 0;
   mutable uint64_t ts_mask = 0;
 };

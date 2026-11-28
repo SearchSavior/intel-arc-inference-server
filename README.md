@@ -7,8 +7,8 @@ coding-agent sessions (opencode and similar).
 ## Key features
 
 - **Fast speculative decoding, on by default:** each model's MTP head, or a DFlash 2 drafter - **282 t/s** writing
-  prose with Inkling 2 Mini on one card, **395 t/s** on two; **167 t/s** writing code with Qwen3.8-27B on one card.
-- **Fast prompts:** up to **11,223 t/s** prefill on one card (Ornith 1.5), **7,194 t/s** on two (Inkling 2 Mini).
+  prose with Inkling 2 Mini on one card, **395 t/s** on two; **168 t/s** writing code with Qwen3.8-27B on one card.
+- **Fast prompts:** up to **11,223 t/s** prefill on one card (Ornith 1.5), **7,332 t/s** on two (Inkling 2 Mini).
 - **Long context on modest hardware:** Qwen3.8-27B's full 262,144 tokens on **a single 32 GB card**; Inkling 2 Mini's
   full **1M tokens** on two.
 - **Several requests at once:** up to 4 per card sharing one KV cache - **626 t/s** in total with 8 requests on two
@@ -24,12 +24,12 @@ One session, greedy, served, tokens a second. All setups, more context lengths a
 
 | model | setup | prefill | code | prose | tool calls |
 |---|---|---:|---:|---:|---:|
-| Inkling 2 Mini | one card, DFlash 2 | 4,932 (4k, int8) | **232** | **282** | **179** |
-| Inkling 2 Mini | two cards, DFlash 2 (`tp`; prefill `pp`) | 7,194 (16k, int8) | **275** | **395** | **244** |
-| Qwen3.8-27B | one card, DFlash 2 | 2,800 (4k, int8) | **167** | 67 | 118 |
-| Qwen3.8-27B | two cards `tp`, DFlash 2 | 3,467 (4k, int8) | 182 | **89** | **153** |
+| Inkling 2 Mini | one card, DFlash 2 | 5,212 (4k, int8) | **232** | **282** | **179** |
+| Inkling 2 Mini | two cards, DFlash 2 (`tp`; prefill `pp`) | 7,332 (16k, int8) | **275** | **395** | **244** |
+| Qwen3.8-27B | one card, DFlash 2 | 3,032 (4k, int8) | **168** | 68 | 120 |
+| Qwen3.8-27B | two cards `tp`, DFlash 2 | 3,467 (4k, int8) | 181 | **87** | **130** |
 | Ornith 1.5 35B-A3B | one card, MTP | **11,223** (4k) | **320** | **341** | **287** |
-| Qwen3.8-Flash-Next | two cards, MTP (`tp`; prefill `pp`) | 3,415 (32k) | 99 | 64 | 84-126 |
+| Qwen3.8-Flash-Next | two cards, MTP (`tp`; prefill `pp`) | 3,415 (32k) | 109 | 76 | 98-121 |
 
 Prefill is the model reading your prompt; code, prose and tool calls are it writing its answer.
 
@@ -56,7 +56,7 @@ The host needs Linux with the `xe` kernel driver (the container uses the host's 
 from kernel 7.4). The image brings the rest:
 
 ```sh
-docker pull urakozz/intel-arc-inference-server:1.2.1
+docker pull urakozz/intel-arc-inference-server:1.2.2
 
 # the engine never downloads; fetch the model into the Hugging Face cache once
 # Qwen3.8-Flash-Next, about 133 GB: skips 96 GB of the bf16 n-gram table, which only other engines read
@@ -82,8 +82,8 @@ from Intel's graphics PPA `ppa:kobuk-team/intel-graphics` or the distro) and the
 1.34.0 or newer); glibc 2.43 or newer. See the tarball's own README.md for details.
 
 ```sh
-tar -xzf intel-inference-server-1.2.1-linux-x86_64.tar.gz
-./intel-inference-server-1.2.1/bin/b70-serve urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ \
+tar -xzf intel-inference-server-1.2.2-linux-x86_64.tar.gz
+./intel-inference-server-1.2.2/bin/b70-serve urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ \
     --prefix-split-last --kv-cache int8
 ```
 
@@ -103,7 +103,7 @@ ctest --test-dir build
 # an OpenAI-compatible server on port 8000 (built from source: ./build/src/cli/b70-serve in place of $B70);
 # GET /health answers 503 while the model loads, 200 once it serves
 B70="docker run --rm --device /dev/dri --group-add $(getent group render | cut -d: -f3) \
-    -v $HOME/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 urakozz/intel-arc-inference-server:1.2.1"
+    -v $HOME/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 urakozz/intel-arc-inference-server:1.2.2"
 
 # Qwen3.8-Flash-Next on two cards: every layer split over both, the experts in host RAM computed on the CPU (the
 # defaults: the fastest session), MTP on
@@ -112,16 +112,15 @@ $B70 urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ \
 # context: 65,536 by default; --max-len 131072 or 262144 for longer, with fewer experts kept in VRAM
 
 # Qwen3.8-27B
-# Fastest: the DFlash drafter + the int8 prompt pass (opt-in)
+# Fastest: the DFlash drafter (the default once downloaded) + the int8 prompt pass (opt-in)
 $B70 urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ \
     --prefix-split-last \
-    --spec dflash \
-    --draft-model urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound \
     --prefill-backend l0-int8
 
-# Full context (262,144) on one 32 GB card: the MTP head (the default) + the int8 KV cache
+# Full context (262,144) on one 32 GB card: the MTP head + the int8 KV cache
 $B70 urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ \
     --prefix-split-last \
+    --spec mtp \
     --kv-cache int8
 
 # Ornith 1.5 35B-A3B: its own MTP head, the default prompt pass

@@ -1,5 +1,5 @@
 // pf_dequant_slab vs pf_dequant_tile, BITWISE, every slab of every production int4 shape at
-// the layout the loader ships it in (spec 2.1 §2 bar 1).
+// the layout the loader ships it in.
 #include <cstdint>
 #include <cstdio>
 #include <cstring>

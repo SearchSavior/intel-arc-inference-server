@@ -1,5 +1,5 @@
 // pf_gemm_q4 - pf_gemm_small (pf_gemm_small.cl) reading the int4 weights directly: no bf16 slab
-// (open-work 3b). After 3a a short chunk's five Qwen3.8 linears cost ~220 ms, ~100 of it
+// (the short-chunk int4 path). After pf_gemm_small a short chunk's five Qwen3.8 linears cost ~220 ms, ~100 of it
 // pf_dequant_slab writing every weight as bf16 whatever the row count. Here each sub-group loads
 // its columns' int4 words and group scales and converts them in registers, one launch for the
 // linear's whole N; nothing else of pf_gemm_small changes.

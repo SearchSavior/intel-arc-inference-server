@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""Checks for dflash_ref.py (spec 19a Task 1). CPU, tiny random weights, seconds.
+"""Checks for dflash_ref.py. CPU, tiny random weights, seconds.
 
     test_dflash_ref.py [test_name ...]     (pytest also collects it, where installed)
 

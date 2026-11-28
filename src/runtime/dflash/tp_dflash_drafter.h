@@ -15,7 +15,7 @@
 #include "runtime/tap_drafter.h"
 #include "runtime/tp_engine.h"
 
-// Spec 19 v3c: the DFlash drafter split over the two cards of `--parallel tp` (spec 19 v3 §6.2), behind
+// the DFlash drafter split over the two cards of `--parallel tp`, behind
 // runtime::TpTapDrafter - runtime::TpEngine's side of it is there. Each card holds its half (loader::load_drafter's
 // tp_rank: its 16 q / 4 kv heads of every layer's attention and their ring, its half of every MLP, its vocabulary half
 // of the candidate head; fc, the norms, the convolutions and the selector whole) and three lists over it:

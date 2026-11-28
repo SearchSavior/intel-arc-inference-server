@@ -13,7 +13,7 @@
 #include "runtime/engine.h"
 #include "runtime/tap_drafter.h"
 
-// Spec 19c: the DFlash drafter in the decode loop (spec 19 §5 "Per iteration") - 19b's weights, buffers and two
+// the DFlash drafter in the decode loop - DFlash's weights, buffers and two
 // captured lists behind runtime::TapDrafter, so runtime::Engine verifies its drafts, writes its taps and fills its
 // ring (runtime/tap_drafter.h has the Engine's side).
 //
@@ -31,12 +31,12 @@ class DFlashDrafter final : public TapDrafter {
  public:
   // `head_rows`: the rows of the target head the draft list reads (vocab_size). `max_len`: the engine's (the RoPE rows). `max_k`: the deepest
   // block the engine verifies, 1 .. desc.max_k() (7 for DFlash 2's block of 8; `--spec-max`).
-  // `seqs` (plan 40a Task 4): the engine's sequence slots - beside several, the scratch holds the batched pass's rows.
+  // `seqs`: the engine's sequence slots - beside several, the scratch holds the batched pass's rows.
   DFlashDrafter(l0::Context& ctx, loader::DFlashWeights w, uint32_t head_rows, uint32_t max_len, uint32_t max_k,
                 uint32_t seqs = 1);
 
   // Captures the draft list against the engine's target model (embedding and head) and its Control block.
-  // `e` must have been built with this drafter. Once. Plan 19v3b: one draft list per engine slot, each over its slot's Control and session.
+  // `e` must have been built with this drafter. Once. One draft list per engine slot, each over its slot's Control and session.
   void attach(Engine& e);
   bool attached() const { return draft_ != nullptr; }
 
@@ -49,7 +49,7 @@ class DFlashDrafter final : public TapDrafter {
   bool samples() const override { return w_.desc.v2(); }
   bool project_wide(prefill::Context& cx, prefill::KernelCache& kc, PrefillScratch& s, const void* taps, uint32_t pos,
                     uint32_t n) override;
-  // Spec 19d: the same beside any target (runtime::PipelineEngine's device 1) - runtime/tap_drafter.h.
+  // the same beside any target (runtime::PipelineEngine's device 1) - runtime/tap_drafter.h.
   void attach_target(l0::Context& ctx, const loader::LoadedModel& target, const l0::Mem& control, uint32_t max_len) override;
   const DFlashDraftOut& draft_with(const std::function<void(l0::CmdList&)>& replay, uint32_t k, float temperature,
                                    uint64_t seed) override;
@@ -57,7 +57,7 @@ class DFlashDrafter final : public TapDrafter {
   void select(uint32_t slot) override;
   uint32_t sessions() const { return uint32_t(b_.sessions.size()) + 1; }
 
-  // Plan 19v3b, the batched draft and the row steps (runtime/tap_drafter.h): the lists over DFlashBuffers' tables.
+  // the batched draft and the row steps (runtime/tap_drafter.h): the lists over DFlashBuffers' tables.
   void draft_rows(Engine& e, const std::vector<DraftRun>& runs) override;
   // beside several slots, the scratch's rows (the wide lists: rows projection at add_sessions, the draft at attach)
   uint32_t draft_rows_max() const override { return b_.sessions.empty() ? kernels::dflash::kM : b_.draft_rows; }
@@ -86,7 +86,7 @@ class DFlashDrafter final : public TapDrafter {
   l0::CmdList& projection(uint32_t pos, uint32_t n) override;
   void reset(l0::CmdList& imm) override;
   size_t bytes() const override { return w_.bytes + b_.bytes(); }
-  // Spec 19d: the ring in a snapshot - ring_k's bytes then ring_v's, as the device holds them (every layer, every
+  // the ring in a snapshot - ring_k's bytes then ring_v's, as the device holds them (every layer, every
   // slot): 41,943,040 B for Qwen3.8's drafter. The key: FNV-1a over the descriptor's shapes, the format and the
   // hidden / final norm weights' bytes (read once at construction).
   size_t ring_bytes() const override { return b_.ring_k.size() + b_.ring_v.size(); }   // every session's size
@@ -102,13 +102,13 @@ class DFlashDrafter final : public TapDrafter {
   CapturedStep project_;
   std::unique_ptr<CapturedStep> draft_;
   Engine* engine_ = nullptr;
-  // Plan 19v3b: the selected session, the further sessions' projection lists and the further slots' draft lists.
+  // the selected session, the further sessions' projection lists and the further slots' draft lists.
   uint32_t cur_ = 0;
   std::vector<CapturedStep> projects_;
   std::vector<CapturedStep> drafts_;
   std::unique_ptr<CapturedStep> seqs_draft_;   // the batched draft list (several slots)
   std::unique_ptr<CapturedStep> rows_project_;   // the rows projection (several slots)
-  // Plan 40a Task 4: the batched draft at four blocks and the rows projection at kSeqsRows rows (seqs_rows' forms).
+  // the batched draft at four blocks and the rows projection at kSeqsRows rows (seqs_rows' forms).
   std::unique_ptr<CapturedStep> seqs_draft_w_, rows_project_w_;
   DFlashBuffers::Session ses() const { return const_cast<DFlashBuffers&>(b_).session(cur_); }
 };

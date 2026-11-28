@@ -1,4 +1,4 @@
-// Spec 16c (plan 16c Review Focus 2, spec 16 §4 P4): the two-card prefill's back-pressure
+// the two-card prefill's back-pressure
 // and failures, on the cards.
 //
 //   back-pressure  device 1 slowed artificially (PipelineOptions::prefill_hold_ms: each of
@@ -13,7 +13,7 @@
 //                  prefill throws naming the chunk and the event, within the bound plus slack.
 //                  The next prefill throws "reset() first"; after reset() the prefill is
 //                  bitwise the clean run's again.
-// The other P4 refusals (a missing card, no peer access) are 16b's.
+// The other P4 refusals (a missing card, no peer access) are the pipeline-parallel.
 //
 // argv: [1] the checkpoint. Exits 77 (SKIP) with fewer than two GPUs or without peer access.
 #include <chrono>

@@ -1,28 +1,28 @@
-// Spec 20d Task 1: the Kolibri-1 prefill references (tests/kernels/kolibri_pf_ref.h) against independent
-// formulas, against 20c's decode references (kolibri_ref.h) and against kolibri_ref.py's own outputs
+// the Kolibri-1 prefill references (tests/kernels/kolibri_pf_ref.h) against independent
+// formulas, against Kolibri's decode references (kolibri_ref.h) and against kolibri_ref.py's own outputs
 // (tests/kernels/kolibri_fixture.h) - host only, so the Mac runs it.
 //
-//   (a) the sort (Review Focus 2): random routes from kolibri_ref::route at C 1 / 37 / 300 / 2048, routes
+//   (a) the sort: random routes from kolibri_ref::route at C 1 / 37 / 300 / 2048, routes
 //       with exact selection TIES at the cut (coarse logits and biases), and the adversaries - every token
 //       to the same 6 experts (0, 127, 255, 256, 382, 383: the 256-lane boundaries; one lane's serial
 //       worst case), a chunk that reaches tmax(C) EXACTLY (372 experts with 33 rows, 12 with 1: the most
 //       padding; 820 tiles at C = 2048), an expert with exactly 32 rows (one tile, no padding) and one with
 //       0 - every (token, slot) once, in a tile of its expert, ascending token, padding NONE, the shared
-//       block 384 last with the tokens in order, the header; and the whole result equal to spec 15d's
+//       block 384 last with the tokens in order, the header; and the whole result equal to
 //       pf_moe_ref::sort at Kolibri's shape (one layout, two homes);
 //   (b) row independence: the chunk REVERSED, and the rows permuted inside every tile, leave every token's
 //       combine output bitwise unchanged (a row's y is a function of its own A row and its expert only);
-//   (c) the combine == 20c's decode chain (kolibri_ref::combine) bit for bit on every token and column, and
+//   (c) the combine == Kolibri's decode chain (kolibri_ref::combine) bit for bit on every token and column, and
 //       == torch's (the fixture's kCombine row: route row 0, y_j fine) bit for bit;
 //   (d) the windowed flash walk in fp64 == the direct softmax over the visible keys (kolibri_ref::attention)
-//       on Review Focus 1's chunks - c0 = 0, 1000, 1001 (a row group whose first tile is WHOLLY masked for
+//       on chunks - c0 = 0, 1000, 1001 (a row group whose first tile is WHOLLY masked for
 //       its last row), 4396 (= 4096 + 300: the window wrapped in the ring) with rows 0, 1, 7, 23, 511, 512,
 //       513 and C - 1 of C = 2048 - the keys read through a ring the previous chunks and this chunk wrote
 //       in position order (a chunk of 2048 never overwrites a key a row of it still needs), and a full
 //       layer's linear cache; the tiles start at absolute multiples of 64;
 //       eager_window against the fixture's eager rows (positions 5, 512, 513, 700 sliding, 700 full):
 //       scores, probabilities AND outputs bitwise torch's (P·V as one ascending fp32 chain over the row's
-//       keys reproduces torch's bf16 matmul on these rows; 20c's blocked decode order is 1 ulp off);
+//       keys reproduces torch's bf16 matmul on these rows; Kolibri's blocked decode order is 1 ulp off);
 //   (e) the bf16 slab (the o_proj tail: 2560 = 1024 + 1024 + 512, its 512 padding columns zero) and the
 //       dequants' block 384 (the shared expert's own int4 block, dequantised as a routed one).
 #include <algorithm>
@@ -140,7 +140,7 @@ void check_sorted(const kp::Sorted& st, const uint32_t* route, uint32_t C) {
   for (uint32_t tile = st.hdr[kp::kHdrTiles]; tile < T; ++tile) CHECK_EQ(st.tiles[2 * tile], kp::kNone);
   for (uint32_t t = 0; t < C; ++t) CHECK_EQ(st.row_tok[st.shared_row() + t], t);
   for (uint32_t r = st.shared_row() + C; r < st.rows_used(); ++r) CHECK_EQ(st.row_tok[r], kp::kNone);
-  // one layout, two homes: spec 15d's sort at Kolibri's shape
+  // one layout, two homes: sort at Kolibri's shape
   const pf_moe_ref::Sorted o = pf_moe_ref::sort(route, C, moe_ref::Shape{E, K, kr::kHidden, kr::kInter, kr::kRouterN});
   CHECK(o.hdr.size() <= st.hdr.size());
   CHECK(std::equal(o.hdr.begin(), o.hdr.end(), st.hdr.begin()));

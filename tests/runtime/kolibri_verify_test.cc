@@ -5,9 +5,9 @@
 //   1. The reference: prefill the prompt, then N plain greedy ids and each step's logits row.
 //   2. The same prompt through enable_spec's lists: verify at K = 1..7 in turn (M = 2..8, the attention's second half at
 //      M > 4), row r's argmax == the plain run's id at that position and its logits row against the plain row - cosine >=
-//      0.99999 (spec 28 N4's bar; expected bitwise: every kernel computes row m as at M = 1 - the count is printed), then
+//      0.99999 (bar; expected bitwise: every kernel computes row m as at M = 1 - the count is printed), then
 //      commit(j, t) by greedy acceptance; the ids, the partial commits included, equal the plain run's token for token
-//      (greedy lossless, D2), and the plain steps through the M = 1 verify list (generate with the lists on) too.
+//      (greedy lossless), and the plain steps through the M = 1 verify list (generate with the lists on) too.
 //   3. The verify list's launches: verify_device_launches' at every M captured.
 // SKIP 77 without the checkpoint, or two cards for pp2.
 #include <algorithm>

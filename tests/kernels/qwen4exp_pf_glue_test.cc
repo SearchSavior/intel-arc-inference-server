@@ -1,4 +1,4 @@
-// PERF-27: Qwen3.8-Flash-Next's MoE prompt-pass glue (Ornith's, merged 41f2a51a) against the forms it replaced, on the
+// Qwen3.8-Flash-Next's MoE prompt-pass glue (Ornith's, merged 41f2a51a) against the forms it replaced, on the
 // card with synthetic data (no checkpoint):
 //   1. route    the prefill's q4_route (_P768, ROUTE_SG: one sub-group a token) against decode's binary (the 256-lane
 //               form) on the same logits - every word of every route row (ids, order, weights, the shared gate, the
@@ -11,7 +11,7 @@
 //               1280 and a tp card's 2560 x 640, direct and _TBL (ids divisible by 5 in pinned host memory)
 //   3. combine  q4_pf_moe_combine (16-byte pieces) and q4_pf_moe_combine_f32 (a tp card's) against the one-column
 //               builds (_C1): every output word
-//   4. plan     PERF-25: the direct expert GEMMs (part 2's _SHX gate||up, one card's bf16 down 640 x 2560 and a tp
+//   4. plan     the direct expert GEMMs (part 2's _SHX gate||up, one card's bf16 down 640 x 2560 and a tp
 //               card's fp32 down 320 x 2560; the _TBL ones keep the old plan) on the spill-free register plan against
 //               their _DB twins (the register double buffer they replaced) on the same inputs: every output word
 // The builds' spill sizes are printed (spill 0 required of the new route, gather and combines and of the four direct

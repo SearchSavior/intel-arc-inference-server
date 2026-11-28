@@ -1,4 +1,4 @@
-// Spec 20e (plan 20e Task 3, host side): Kolibri-1 behind b70-serve without a device.
+// host side: Kolibri-1 behind b70-serve without a device.
 // cli::kolibri::KolibriEngineAdapterT - the adapter b70-serve builds over runtime::kolibri::KolibriEngine -
 // runs here over FakeKolibri, an engine with KolibriEngine's interface whose rings and full-layer KV are host
 // buffers in KolibriBuffers' real layout (runtime::kolibri::persistent_sizes per device of a placement: one
@@ -14,18 +14,18 @@
 //   1. the snapshot layout on Kolibri's real shapes: 41,943,040 B of state at every pos and 20,480 B of KV a
 //      position; the zero runs of a snapshot below 512; the ring's wrap; every run inside its device
 //      allocation and disjoint; the host order the same under --pp 1 and --pp 2 at splits 3 and 25 (spec
-//      16b's rule); bad ranges refused;
+//      the pipeline-parallel rule); bad ranges refused;
 //   2. save / load on host buffers: the state's ring rows (and the zero rows below position 0) restored bit
 //      for bit, everything else untouched; KV ranges likewise; adjacent saves compose;
-//   3. Review Focus 4 through spec 7's request path (server::PrefixSession over the adapter, the real block
+//   3. the request path (server::PrefixSession over the adapter, the real block
 //      2048 and the 512-position window): restores at block ends 2048 and 4096, at request ends 2049 and
 //      5000 and at 300 (< 512: zero rows) - every cached turn's ids equal a cold run's; the store's root is
 //      Kolibri's key;
-//   4. 16b's rule: a state and KV saved under --pp 2 (split 3) restore under --pp 1 and continue as the
+//   4. the pipeline-parallel rule: a state and KV saved under --pp 2 (split 3) restore under --pp 1 and continue as the
 //      two-card session does, and the reverse;
 //   5. the server (HTTP, Kolibri's chat format): a greedy chat's ids equal the decode run on the response's
 //      prompt_token_ids (b70-decode --prefill's flow) - the validation stage r28.serve does the same on the card;
-//      the same request again restores from the cache (PERF-92: the whole prompt, nothing prefilled); a seeded
+//      the same request again restores from the cache (the whole prompt, nothing prefilled); a seeded
 //      sampled request is reproducible, draws its FIRST id from the prefill's row too (from the cache: the
 //      restored row, no device read), and only words the row allows; a greedy argmax on a head row
 //      the tokenizer does not define (127998 / 127999) is replaced by the masked row's argmax (Review
@@ -349,7 +349,7 @@ void case_layout() {
       CHECK_EQ(runs.size(), size_t(80) * (split ? 2 : 1));
       check_disjoint_inside(d, p, len, runs);
       if (first.empty()) first = host_order(d, len, runs);
-      else CHECK(host_order(d, len, runs) == first);   // 16b's rule: one host layout
+      else CHECK(host_order(d, len, runs) == first);   // the pipeline-parallel rule: one host layout
     }
   }
   for (const KolPlacement& p : places) {
@@ -445,7 +445,7 @@ void case_round_trip() {
               "nothing else touched, on one card and two\n");
 }
 
-// ---- 3. Review Focus 4 through spec 7's request path ---------------------------------------------------------
+// ---- 3. the request path ---------------------------------------------------------
 Ids turn(server::PrefixSession& s, Adapter& ad, const Ids& prompt, uint32_t n, server::PrefixSession::Report* rep = nullptr) {
   const auto r = s.begin(prompt);
   if (rep) *rep = r;
@@ -516,7 +516,7 @@ void case_prefix() {
   CHECK_EQ(alloc.live, size_t(0));
 }
 
-// ---- 4. 16b's rule: one host layout for one card and two --------------------------------------------------
+// ---- 4. the pipeline-parallel rule: one host layout for one card and two --------------------------------------------------
 void case_pp() {
   const model::Kolibri1Desc d = small_desc();
   Ids prompt;
@@ -618,12 +618,12 @@ void case_server() {
   FakeKolibri decode(small_desc(), KolPlacement::one(small_desc()), 8192, f.eng.words);
   decode.prefill(prompt);
   CHECK(decode.generate(24) == served);
-  // The same request again: restored from the prompt-end snapshot (rings + KV + PERF-92's head image), the same ids.
+  // The same request again: restored from the prompt-end snapshot (rings + KV + head image), the same ids.
   const json r2 = f.chat(greedy);
   CHECK(r2.at("prompt_token_ids").get<Ids>() == prompt);
   CHECK(r2.at("choices").at(0).at("token_ids").get<Ids>() == served);
   const uint32_t cached = r2.at("usage").at("prompt_tokens_details").at("cached_tokens").get<uint32_t>();
-  CHECK_EQ(cached, uint32_t(prompt.size()));   // PERF-92: the whole prompt, nothing prefilled
+  CHECK_EQ(cached, uint32_t(prompt.size()));   // the whole prompt, nothing prefilled
   CHECK(f.eng.state_loads > 0);
   std::printf("server: greedy chat of %zu prompt ids -> 24 ids == the decode run; again: restored at %u, same ids\n",
               prompt.size(), cached);
@@ -644,7 +644,7 @@ void case_server() {
   }
   CHECK(a == b);
   CHECK_EQ(reads, a.size() + 1);
-  {   // PERF-92: again from the cache - the same ids, the first drawn from the restored row (n rows read for n ids)
+  {   // again from the cache - the same ids, the first drawn from the restored row (n rows read for n ids)
     ServeFixture g(/*cache=*/true);
     CHECK(g.chat(sampled).at("choices").at(0).at("token_ids").get<Ids>() == a);
     const size_t before = g.eng.logits_reads;
@@ -658,7 +658,7 @@ void case_server() {
   std::printf("server: a seeded request with Kolibri's default sampling reproducible (%zu ids, %zu rows read), "
               "every id a vocabulary word\n", a.size(), reads);
 
-  // Review Focus 3: the device argmax lands on a row without a token - greedy takes the masked argmax.
+  // the device argmax lands on a row without a token - greedy takes the masked argmax.
   {
     ServeFixture g(/*cache=*/false);
     g.eng.poison = true;

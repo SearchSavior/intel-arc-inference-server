@@ -1,7 +1,7 @@
 #pragma once
-// CPU twin of spec 19b's DFlash drafter kernels (src/kernels/dflash/df_*.cl) - the same op chains in the same orders,
+// CPU twin of DFlash drafter kernels (src/kernels/dflash/df_*.cl) - the same op chains in the same orders,
 // every function with a twin in a kernel; edit the two together. The semantics are tools/oracle/dflash_ref.py's (the
-// D1 reference); tests/kernels/dflash_ref_test.cc holds this twin to that reference's own outputs
+// reference gate); tests/kernels/dflash_ref_test.cc holds this twin to that reference's own outputs
 // (tests/loader/dflash_ref_fixture.safetensors, tools/oracle/dflash_fixture.py) in fp32 mode, and the kernels to
 // this twin (tests/kernels/dflash_kernels_test.cc on the card).
 //
@@ -22,7 +22,7 @@
 //                   rank summed in TOPK x QS lane slices then the QS partials ascending; argmax (ties: lower c) or
 //                   Gumbel-argmax: x = S / T - log(-log1p(-u)), u = murmur3(seed, p + j + 2^30, cand id) in fp32
 //   gemv_*()        the reused GEMVs' arithmetic: gemv_i8w (Σ q·x ascending, then · s), gemv_bf16 (Σ w·x
-//                   ascending; KSPLIT slices merged by the fixed pairwise tree), gemv_int4 (spec 26b's int4 g64 arm:
+//                   ascending; KSPLIT slices merged by the fixed pairwise tree), gemv_int4 (int4 g64 arm:
 //                   gemv.cl at S 1 - per 64-k group eight 8-k dots summed in order, the group's sum x its f16 scale,
 //                   groups ascending)
 //
@@ -63,7 +63,7 @@ inline float rf(float f) { return bf(rne(f)); }
 constexpr uint32_t kNoIdx = 0x7FFFFFFFu;
 constexpr uint32_t kDraftNoiseSalt = 1u << 30;
 
-// attn_exp - df_attn.cl's df_exp, the attention's softmax exp (spec 19f): Cephes' expf (n = rint(x · log2 e), a
+// attn_exp - df_attn.cl's df_exp, the attention's softmax exp: Cephes' expf (n = rint(x · log2 e), a
 // two-constant Cody-Waite reduction, a degree-5 polynomial, the 2^n scale by the exponent field) from + - · only, so
 // the kernel and this twin are bitwise. The device's `exp` is not libm's: on the card 2026-10-27 it differed from
 // glibc's expf in ~45 % of the softmax arguments by 1-2 fp32 ulps, and an attention output that cancels toward 0
@@ -179,7 +179,7 @@ struct AttnDims {
 // df_attn_part + df_attn_reduce for one layer. q [M][NH][HD], kb / vb [M][NKV][HD] (fp32), ring_k / ring_v
 // [RING][NKV][HD] (floats - the device's bf16 rows widened), anchor position p, K drafts (rows 0..K valid; rows past K
 // are zero). Output out [M][NH·HD] fp32 (the kernel rounds it to bf16).
-// Spec 19 v3d Task 6: df_attn_dpas.cl's order for a block's partial (dpas_ks > 0: its KS). q and p as three bf16
+// df_attn_dpas.cl's order for a block's partial (dpas_ks > 0: its KS). q and p as three bf16
 // terms (hi, mid, lo); a DPAS step sums its 16 products exactly (in double here) and adds them to the fp32 accumulator
 // once, the terms in the order hi, mid, lo; a dot product walks the dim atoms ascending, P V the slice's key atoms;
 // l is each lane's (key mod 16) sum over the slice's atoms, the lanes then summed in order, and the KS slices' l and
@@ -421,7 +421,7 @@ inline void edge_scores(const uint16_t* pred, const uint16_t* succ, uint32_t ran
 }
 
 // --- the reused GEMVs' arithmetic (x bf16 [M][K] row-major, weights in the device forms) -----------------------------
-// The loader's int8 order: k-major at an output head's width (PERF-111), n-major for the drafter's linears.
+// The loader's int8 order: k-major at an output head's width, n-major for the drafter's linears.
 inline size_t i8_index(uint32_t K, uint32_t N, uint32_t k, uint32_t n) {
   return loader::int8_tiled_index(K, N, k, n);
 }
@@ -557,7 +557,7 @@ struct Dims {
   float eps = 1e-6f, in_scale = 1.0f, out_mult = 1.0f, softcap = 0.0f, scale = 0.0f;
   double theta = 1e6;
   bool causal = false;
-  uint32_t attn_ks = 0;   // spec 19 v3d: 0 the scalar attention part; > 0 df_attn_dpas.cl's order at that KS (Engine)
+  uint32_t attn_ks = 0;   // 0 the scalar attention part; > 0 df_attn_dpas.cl's order at that KS (Engine)
   uint32_t qn() const { return NH * HD; }
   uint32_t kvn() const { return NKV * HD; }
   uint32_t qkvn() const { return qn() + 2 * kvn(); }
@@ -575,7 +575,7 @@ struct Lin {
   std::vector<int8_t> i8;
   std::vector<float> scales;
   std::vector<float> f32;   // row-major [N][K] (Reference)
-  std::vector<uint32_t> q4; // spec 26b: int4 g64 qweight [K/8][N] + f16 scales [K/64][N] (gemv_int4)
+  std::vector<uint32_t> q4; // int4 g64 qweight [K/8][N] + f16 scales [K/64][N] (gemv_int4)
   std::vector<uint16_t> s4;
   // y [M][N] = W x for M rows; xb the bf16 rows (Engine), xf the fp32 rows (Reference).
   void apply(const uint16_t* xb, const float* xf, uint32_t M, float* y, uint32_t split_override = 0) const {

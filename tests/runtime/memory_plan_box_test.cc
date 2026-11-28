@@ -1,14 +1,14 @@
-// Spec 6 §10 (max_len auto) on the card: the memory plan equals what the engine
+// (max_len auto) on the card: the memory plan equals what the engine
 // actually allocates, component by component and buffer by buffer, at two max_lens -
 // an explicit one (the loader's default 16384) and `auto` (the largest the plan fits
 // beside the weights with the default reserve, reached the way the CLIs reach it:
 // load at 4096, plan, loader::set_max_len). Device + checkpoint.
 //
 //   memory_plan_box_test <snapshot-or-repo> [mtp] [--lm-head int8|bf16] [--prefill-backend l0|l0-int8]
-//   (plan 5d: the prefill chunk cap is the engine's default; --chunk-cap 4096 moves it, tests/chunk_cap_arg.h)
+//   (the prefill chunk cap is the engine's default; --chunk-cap 4096 moves it, tests/chunk_cap_arg.h)
 //                        [max_len|auto ...]
 //
-// `mtp` loads the MTP head (spec 8) and plans its buffers. `--lm-head` picks the head
+// `mtp` loads the MTP head and plans its buffers. `--lm-head` picks the head
 // form (default int8, b70-serve's). The lengths default to
 // "16384 auto". The default l0 backend and the flash attention are planned and run.
 // One prefill beyond the fused-linear range runs
@@ -37,7 +37,7 @@ namespace {
 
 struct Opts {
   bool mtp = false;
-  loader::LmHeadForm lm_head = loader::LmHeadForm::Int8;   // the serving default (spec 9)
+  loader::LmHeadForm lm_head = loader::LmHeadForm::Int8;   // the serving default
   runtime::PrefillBackend backend = runtime::PrefillBackend::L0;   // the engine's default (drop-sycl-tla)
 };
 
@@ -49,8 +49,8 @@ void check_engine(l0::Context& ctx, const std::string& arg, const Opts& o,
   const bool is_auto = len_arg == "auto";
   const size_t reserve = size_t(runtime::kDefaultReserveGb * 1e9);
   const runtime::PrefillPath path{
-      true, o.backend,   // l0 (the engine's default) or, plan 5d, --prefill-backend l0-int8
-      runtime::default_prefill_chunk_cap()};   // plan 5d: the engine's default cap (--chunk-cap)
+      true, o.backend,   // l0 (the engine's default) or, --prefill-backend l0-int8
+      runtime::default_prefill_chunk_cap()};   // the engine's default cap (--chunk-cap)
   loader::LoadedModel m = loader::load(ctx, snap, is_auto ? runtime::kMinAutoMaxLen
                                                           : uint32_t(std::stoul(len_arg)),
                                        mtp, o.lm_head);
@@ -72,7 +72,7 @@ void check_engine(l0::Context& ctx, const std::string& arg, const Opts& o,
   eng.set_prefill_backend(o.backend);
   eng.prepare_prefill();
   std::printf("before the first prefill: %s\n", eng.memory_line().c_str());
-  // 3g: fully fused short chunks skip the slab. Exercise its lazy fallback before
+  // Fully fused short chunks skip the slab. Exercise its lazy fallback before
   // comparing allocation with the planner's allowance for arbitrary chunk lengths.
   std::vector<uint32_t> ids(385);
   for (uint32_t i = 0; i < ids.size(); ++i) ids[i] = 1000 + i;
@@ -101,7 +101,7 @@ void check_engine(l0::Context& ctx, const std::string& arg, const Opts& o,
   CHECK_EQ(b.conv_ring.size(), ps.conv_ring);
   CHECK_EQ(b.kv_k.size(), ps.kv_k);
   CHECK_EQ(b.kv_v.size(), ps.kv_v);
-  // Spec 32e: the rows the engine sized its decode scratch for (64 where the deep verify lists can be built).
+  // the rows the engine sized its decode scratch for (64 where the deep verify lists can be built).
   const runtime::DecodeScratchSizes ds =
       runtime::DecodeScratchDims::sizes(L, d, runtime::DecodeScratchDims::rows(d, mtp, eng.kv_cache(), 1));
   CHECK_EQ(b.resid.size(), ds.resid);
@@ -148,7 +148,7 @@ void check_engine(l0::Context& ctx, const std::string& arg, const Opts& o,
 }  // namespace
 
 int main(int argc, char** argv) {
-  b70test::take_chunk_cap_arg(argc, argv);   // plan 5d: --chunk-cap 4096 (the test seam)
+  b70test::take_chunk_cap_arg(argc, argv);   // --chunk-cap 4096 (the test seam)
   const std::string arg = argc > 1 ? argv[1] : "urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ";
   Opts o;
   std::vector<std::string> lens;

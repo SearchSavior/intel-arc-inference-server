@@ -1,4 +1,4 @@
-// Spec 16c P1 / P2 (plan 16c Review Focus 1-4): prefill across two B70s is BITWISE the
+// prefill across two B70s is BITWISE the
 // single-card prefill on device 0. PP changes where layers run, not what they compute: the
 // same chunks (runtime::prefill_chunk_rows), the same kernels in the same order on the same
 // data, plus the hand-off's copies. Every comparison is a byte comparison - a difference is
@@ -13,7 +13,7 @@
 //              `1 chunk`   2 ids;
 //              `split`     prefill_split under the pipeline: 4103 ids in two calls split at
 //                          2500, chunk 1000 (a continuation off the 64-row GDN grid);
-//              `hooks`     5000 ids with spec 7's block hook: at 2048 and 4096 (plan 5d: at cap 4096 at 4096 only; mid-prompt,
+//              `hooks`     5000 ids with block hook: at 2048 and 4096 (at cap 4096 at 4096 only; mid-prompt,
 //                          read from the shadows while the next chunk runs) and at 5000, the
 //                          snapshot (save_state + save_kv) each hook takes;
 //              `hook throws` the same with a hook that throws at 2048: pos 2048 and the
@@ -181,8 +181,8 @@ struct Case {
 const Case kCases[] = {{"3 chunks", 4103, 2048, 0}, {"16 chunks", 32768, 2048, 0},
                        {"1 chunk", 2, 2048, 0},     {"split", 4103, 1000, 2500}};
 constexpr uint32_t kHookN = 5000, kRestoreAt = 3000, kRestoreN = 4103;
-// Plan 5d: the hooked prefill runs at the session's chunk cap, so the hook's stride (runtime/prefill_chunks.h) is
-// the cap: at 2048 hooks at 2048, 4096 and 5000; at 4096 (--chunk-cap 4096, ruling A) at 4096 and 5000. The
+// the hooked prefill runs at the session's chunk cap, so the hook's stride (runtime/prefill_chunks.h) is
+// the cap: at 2048 hooks at 2048, 4096 and 5000; at 4096 (--chunk-cap 4096) at 4096 and 5000. The
 // throwing hook throws at the first stride end. Set in main.
 uint32_t g_stride = 2048;
 size_t hook_count() { return (kHookN - 1) / g_stride + 1; }
@@ -194,7 +194,7 @@ struct Config {
 }  // namespace
 
 int main(int argc, char** argv) {
-  g_stride = b70test::take_chunk_cap_arg(argc, argv);   // plan 5d: --chunk-cap 4096 (the test seam)
+  g_stride = b70test::take_chunk_cap_arg(argc, argv);   // --chunk-cap 4096 (the test seam)
   const std::string checkpoint = argc > 1 ? argv[1] : "urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ";
   runtime::PrefillBackend backend = runtime::PrefillBackend::L0Int8;
   if (argc > 2) CHECK(runtime::parse_prefill_backend(argv[2], backend));
@@ -303,7 +303,7 @@ int main(int argc, char** argv) {
       check_same(ref[k], record(e), what + ", " + c.name);
     }
 
-    // Spec 7: the hooks, their snapshots - mid-prompt ones from the shadows - bitwise.
+    // the hooks, their snapshots - mid-prompt ones from the shadows - bitwise.
     std::vector<Snap> hooks;
     e.reset();
     e.set_block_hook([&](uint32_t end, bool block) {

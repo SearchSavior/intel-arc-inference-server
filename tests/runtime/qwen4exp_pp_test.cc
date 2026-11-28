@@ -1,13 +1,13 @@
-// Spec 21-QFN-v1c Task 4: Qwen3.8-Flash-Next across two cards on spec 16b's pieces (GPU only; label checkpoint;qwen4exp;pp).
-//   qwen4exp_pp_test <synthetic checkpoint> <Intel's checkpoint> <ids> [prompt length]
+// Qwen3.8-Flash-Next across two cards on pieces (GPU only; label checkpoint;qwen4exp;pp).
+//   qwen4exp_pp_test <synthetic checkpoint> <our export> <ids> [prompt length]
 //
 //   (a) the synthetic checkpoint (4 layers): --pp 1 against --pp 2 --pipeline-split 2: the prompt + 32 greedy tokens - the tokens and, after every phase, the logits, every route row,
 //       every QSA layer's selection and diagnostic, every layer's persistent bytes (KV, the compressed keys and tail
-//       rings, the GDN state and conv rings, the PLE rings) and the PLE ids BITWISE equal (plan 21-QFN-v1c Review Focus 6:
+//       rings, the GDN state and conv rings, the PLE rings) and the PLE ids BITWISE equal (
 //       the cut is invisible - the materialised H crosses); both Control blocks equal after every phase; and
 //       --pipeline-split 1 (the cut AT the PLE layer: device 1's PLE prologue folds nothing) likewise
-//   (b) Intel's checkpoint at the planner's N for two cards (runtime::qwen4exp::layers_that_fit; 38 asked for
-//       59.0 GB and its split 20 did not fit device 0), split s against s + 1 (both fit): the same, bitwise (SKIPs alone without it)
+//   (b) our export at the planner's N for two cards (runtime::qwen4exp::layers_that_fit), split s against s + 1
+//       (both fit): the same, bitwise (SKIPs alone without it)
 //   (c) P4: drop_next_handoff() - the step throws within the bounds (never hangs), every later step throws until
 //       reset(), and after reset() the run is again bitwise (a)'s
 //   (d) the hand-off layout: pp_landing_layout(20480, 0) - the norm-sum region empty
@@ -90,7 +90,7 @@ int main(int argc, char** argv) {
     std::printf("(d) the landing layout: H %zu B, no norm sums (%zu B)\n", l.resid_bytes, l.total);
   }
   if (argc < 4) {
-    std::fprintf(stderr, "usage: %s <synthetic checkpoint> <Intel's checkpoint> <ids> [prompt length]\n", argv[0]);
+    std::fprintf(stderr, "usage: %s <synthetic checkpoint> <our export> <ids> [prompt length]\n", argv[0]);
     return 2;
   }
   if (l0::Context::gpu_count() < 2) {
@@ -121,8 +121,7 @@ int main(int argc, char** argv) {
     o.devices = 2;
     o.split = split;
     qwen4exp_rig::build(rig, synth, o);
-    CHECK_EQ(rig.eng->launches(), rq::decode_launches(rig.eng->model().desc, rig.eng->model().placement,
-                                                       rig.eng->attention()));
+    CHECK_EQ(rig.eng->launches(), rq::decode_launches(rig.eng->model().desc, rig.eng->model().placement));
     const Run two = run(*rig.eng, ids);
     same(one, two, "--pp 2 split " + std::to_string(split));
     std::printf("(a) --pp 2 --pipeline-split %u: %zu launches, bitwise --pp 1\n", split, rig.eng->launches());
@@ -152,14 +151,14 @@ int main(int argc, char** argv) {
     }
   }
 
-  // (b) Intel's checkpoint at the planner's N for two cards, split s against s + 1
-  const std::string intel = qwen4exp_rig::qwen4exp_snapshot(argv[2], &why);
-  if (intel.empty()) {
+  // (b) our export at the planner's N for two cards, split s against s + 1
+  const std::string real = qwen4exp_rig::qwen4exp_snapshot(argv[2], &why);
+  if (real.empty()) {
     std::printf("(b) SKIP: %s\n", why.c_str());
   } else {
     // The loader's own check (require_fits: these cards, the default reserve, the int8 head, max_len): the largest
     // N layers_that_fit allows, down to the first whose planned split and a neighbour both fit - (b) compares two.
-    const model::Qwen4ExpDesc full = loader::qwen4exp_checkpoint_desc(intel);
+    const model::Qwen4ExpDesc full = loader::qwen4exp_checkpoint_desc(real);
     const std::array<size_t, runtime::kPpDevices> caps = {rig.c0->memory_bytes(), rig.c1->memory_bytes()};
     const size_t reserve = size_t(runtime::kDefaultReserveGb * 1e9);
     const auto fit = [&](const model::Qwen4ExpDesc& t, uint32_t s) {
@@ -176,18 +175,18 @@ int main(int argc, char** argv) {
       }
     }
     if (!lo) {
-      std::fprintf(stderr, "(b) no --layers N of Intel's checkpoint has two neighbouring splits that fit these cards\n");
+      std::fprintf(stderr, "(b) no --layers N of the export has two neighbouring splits that fit these cards\n");
       return 1;
     }
     o.layers = n;
     o.int8_head = true;
-    const std::string tag = "Intel's --layers " + std::to_string(n) + " of " + std::to_string(full.layers);
+    const std::string tag = "--layers " + std::to_string(n) + " of " + std::to_string(full.layers);
     std::printf("(b) %s (the planner's N for two cards at max_len %u), splits %u and %u\n", tag.c_str(), o.max_len,
                 lo, lo + 1);
     std::vector<Run> runs;
     for (uint32_t split : {lo, lo + 1}) {
       o.split = split;
-      qwen4exp_rig::build(rig, intel, o);
+      qwen4exp_rig::build(rig, real, o);
       runs.push_back(run(*rig.eng, ids));
       std::printf("(b) %s split %u: %zu launches\n", tag.c_str(), split, rig.eng->launches());
     }

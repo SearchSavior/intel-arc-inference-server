@@ -1,18 +1,18 @@
-// attn_v2_test - spec 10 A1 for decode attention v2 (src/kernels/attn_v2.cl), plan 10b
-// Task 1, against v1 (attn.cl's attn_decode + attn_reduce, M = 1).
+// attn_v2_test - for decode attention v2 (src/kernels/attn_v2.cl)
+// against v1 (attn.cl's attn_decode + attn_reduce, M = 1).
 //
 //   attn_v2_test [<dump dir>]
 //
 // Part S (synthetic, always): random bf16 KV of exactly 4096 rows and random q / gate.
 //   For every pos in a list that covers depth 0 -> 1, tiny pos, the 64-block edges, the
-//   stride's first step (2048 -> 2049 keys, Review Focus 1) and the end of the cache
-//   (pos + M = 4096, Review Focus 2):
+//   stride's first step (2048 -> 2049 keys) and the end of the cache
+//   (pos + M = 4096):
 //     S1  v2 M = 1 against v1 M = 1: per (q head) cosine >= 0.99999, finite, max abs
 //         recorded; two runs bitwise identical;
 //     S2  v2 at M = 2..4 from pos (when pos + M <= 4096): row m BITWISE equal to v2 M = 1
-//         at pos + m with q / gate row m (spec 8's M2 property: the stride is a function
+//         at pos + m with q / gate row m (M2 property: the stride is a function
 //         of the row's own key count, never of n_active).
-// Part D (real, when <dump dir> is given and holds plan 10a's capture): FA layer 15's KV
+// Part D (real, when <dump dir> is given and holds capture): FA layer 15's KV
 //   and the q / gate / production attn_out of 4 plain steps from each depth in
 //   {4096, 32768, 65536, 130816}; KV allocated at 131072 rows.
 //     D0  v1 M = 1 at d + m (q row m) equals production's dumped attn_out row m bitwise
@@ -234,7 +234,7 @@ int main(int argc, char** argv) {
   const std::string dir = argc > 1 ? argv[1] : "";
   std::vector<uint32_t> depths = {4096, 32768, 65536, 130816};
   if (dir.empty() || !std::ifstream(dir + "/kv_k.bin").good()) {
-    std::printf("Part D: SKIPPED (no dump dir; plan 10a's capture, $B70_DATA/scratch/spec10a-dump)\n");
+    std::printf("Part D: SKIPPED (no dump dir; expected at $B70_DATA/scratch/spec10a-dump)\n");
   } else {
     constexpr uint32_t L = 131072;
     Rig r(ctx, L);
@@ -247,7 +247,7 @@ int main(int argc, char** argv) {
     CHECK(read_file(dir + "/kv_v.bin", kv));
     r.upload(r.vv.ptr(), kv.data(), elems * 2);
     r.upload(static_cast<uint16_t*>(r.vv.ptr()) + elems, zero.data(), zero.size() * 2);
-    std::printf("Part D: plan 10a's capture (%s), FA layer 15, max_len %u\n", dir.c_str(), L);
+    std::printf("Part D: capture (%s), FA layer 15, max_len %u\n", dir.c_str(), L);
     for (uint32_t d : depths) {
       std::vector<float> qh(size_t(4) * kRow), gh(size_t(4) * kRow);
       std::vector<uint16_t> prod(size_t(4) * kRow);

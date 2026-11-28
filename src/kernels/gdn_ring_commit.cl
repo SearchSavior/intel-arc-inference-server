@@ -1,4 +1,4 @@
-// gdn_ring_commit.cl - spec 32 §5.4: after a 32- or 64-row verify, its accepted rows 16.. into the GDN conv ring.
+// gdn_ring_commit.cl - after a 32- or 64-row verify, its accepted rows 16.. into the GDN conv ring.
 //
 //   gdn_ring_commit(ctrl, conv_ring, conv_x)          grid (CONV_ROWS / 256, 3, 48 GDN layers), WG 256
 //
@@ -14,7 +14,7 @@
 #error "gdn_ring_commit: CTRL_RC must be defined (Control::ring_commit)"
 #endif
 #ifndef CONV_ROWS
-#define CONV_ROWS 10240   /* Qwen3.8's GDN conv channels (gdn_step.cl); PERF-56: Ornith's 8192 by define */
+#define CONV_ROWS 10240   /* Qwen3.8's GDN conv channels (gdn_step.cl); Ornith's 8192 by define */
 #endif
 #define RING 32           /* runtime::PersistentDims::kConvRing */
 #define XROWS 48          /* kernels::kGdnConvXRows */

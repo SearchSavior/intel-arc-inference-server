@@ -1,5 +1,5 @@
 // probe_gemv_loads.cl - the load-path variants of the production int4 GEMV
-// (spec 1.7 §3, P1). One tag = one `-D` set = one binary = one row of the
+// One tag = one `-D` set = one binary = one row of the
 // battery's table, exactly as `probe_attn.cl` works.
 //
 // **`src/kernels/gemv.cl` is not touched by any of this.** The `PGL_*` knobs

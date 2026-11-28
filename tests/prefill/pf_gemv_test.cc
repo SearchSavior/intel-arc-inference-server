@@ -1,5 +1,5 @@
 // `pf_ab_proj` (src/kernels/prefill/pf_gemv_bf16.cl) -- the GDN a||b projection
-// at runtime `M` -- plan 6b Task 4.
+// at runtime `M` -.
 //
 // Four bars:
 //
@@ -20,7 +20,7 @@
 //      give an exactly-zero output row 40 -- the dead-lane activation load
 //      reads row `m0` rather than out of bounds, and this is what catches it
 //      reaching the wrong row.
-//   5. **ab_gemm** (phase 3 Task 2; Ornith builds only, B70_PF_AB_GEMM): Ornith's a||b
+//   5. **ab_gemm** (Ornith builds only, B70_PF_AB_GEMM): Ornith's a||b
 //      (K 2048, N 128) by runtime::prefill::route_slab + tiled_gemm, what the l0 walk binds - at C 2048
 //      and 37 the slab exactly the weight with zero columns past 128, every output of a row
 //      < C within 1e-5 x sum|w x| of the host's double sum of the same bf16 operands, and

@@ -1,4 +1,4 @@
-// df_prep.cl - spec 19b: the DFlash drafter's between-GEMV kernels (spec 19 §2, §5 "Kernels"). Every op chain has a
+// df_prep.cl - the DFlash drafter's between-GEMV kernels. Every op chain has a
 // host twin in tests/kernels/dflash_ref.h (same order, FP_CONTRACT off); the semantics are tools/oracle/dflash_ref.py's.
 //
 // The block is M rows (the drafter's block, 8 for Qwen3.8's): row 0 the anchor, rows 1..K mask rows. Rows past K are
@@ -14,14 +14,14 @@
 //   df_add         grid (ceil(H / 256), M): resid += src (DFlash v1: no convolution)
 //   df_silu_mul    grid (ceil(I / 256), M): a = bf16(g / (1 + exp(-g)) · u), gate || up concatenated
 //   df_qkv_prep    grid (NH + 2 NKV, M), WG HD: q heads (q_norm, RoPE at pos + r), the block's k heads (k_norm,
-//                  RoPE) and v heads - fp32, the block's own K / V never touch the ring (Review Focus 2)
+//                  RoPE) and v heads - fp32, the block's own K / V never touch the ring
 //   df_ctx_store   grid (L · 2 NKV, M), WG HD: the context projection's last step - per layer k (k_norm, RoPE at
-//                  proj_pos + r) and v of rows r < proj_n into ring slot (proj_pos + r) % RING, bf16 (spec 19 §5:
-//                  the commit list projects the committed rows, 19c)
+//                  proj_pos + r) and v of rows r < proj_n into ring slot (proj_pos + r) % RING, bf16 (
+//                  the commit list projects the committed rows)
 //
 // The conv (dflash_ref.grouped_conv, vLLM qwen3_dflash2.py:144): kernel_projection's row r is [side][tap][group]
 // (KPN = 2 · CTAPS · G floats); side 0 is the prepare, side 1 the finish; base is [side][tap][H]. Tap t reaches row
-// r - t only when r >= t - one row of look-back for the published drafters (Review Focus 3 of plan 19a).
+// r - t only when r >= t - one row of look-back for the published drafters.
 #pragma OPENCL FP_CONTRACT OFF
 
 #ifndef H
@@ -36,7 +36,7 @@
 #ifndef EPS
 #define EPS 1e-06f
 #endif
-// SEQS (plan 19v3b, the batched draft): the M rows are blocks of several slots, read from the row table `seqs` -
+// SEQS (the batched draft): the M rows are blocks of several slots, read from the row table `seqs` -
 // uint [M + 8 SEQS]: per row its block (SEQ_NONE: unused), then per block row0, rows, pos, K, anchor, temperature,
 // seed lo, seed hi. Block-aware here: df_embed (each block's anchor row), the convolutions (a tap reaches back only
 // inside its block) and df_qkv_prep (RoPE at the block's pos + the row's index in it). Every other kernel is row-wise.
@@ -68,7 +68,7 @@ inline ushort f2bf(float f) {
 #define CTX_ROWS M
 #endif
 
-// FOLD (the int4 drafter's split-K consumers, spec 19v2): the producers leave S partial slices and each consumer sums
+// FOLD (the int4 drafter's split-K consumers): the producers leave S partial slices and each consumer sums
 // them as it reads; without FOLD a read is the plain element.
 #ifdef FOLD
 // Producers write [S][M][N]; folding is ascending and stays inside the consumer's launch.
@@ -332,7 +332,7 @@ __kernel void df_ink_context(__global const uint* restrict dctl,
 // ring_k / ring_v [L][RING][NKV][HD] bf16.
 __attribute__((reqd_work_group_size(HD, 1, 1)))
 #ifdef SEQS
-// The rows projection (plan 19v3b): row r of the row table's slot z - committed while r - row0 < rows - into slot z's
+// The rows projection: row r of the row table's slot z - committed while r - row0 < rows - into slot z's
 // ring (ring_k<z> / ring_v<z>) at its position pos + (r - row0).
 __kernel void df_ctx_store(__global const uint* restrict seqs, __global const float* restrict kv,
                            __global const float* restrict qk_norm, __global const float* restrict rope,

@@ -57,7 +57,7 @@ Sizes sizes(const D& d, const L& layout, uint32_t max_len, bool draft, uint32_t 
   const bool taps = draft || stage.taps;   // this card writes the drafter's taps
 
   Sizes out;
-  const bool dflash = d.draft.form == model::DFlashForm::Vllm;   // plan 41k: the DFlash 2 drafter, not DSpark
+  const bool dflash = d.draft.form == model::DFlashForm::Vllm;   // the DFlash 2 drafter, not DSpark
   if (prefill_rows) out.prefill = prefill_sizes(max_len, prefill_rows, draft, taps, tp, dflash);
   out.weights = {layout.bytes[L::kModel], share.layer_bytes, draft ? layout.bytes[L::kDraft] : 0};
   if (stage.head()) out.weights.candidate_head = kCandidateHeadBytes;
@@ -118,7 +118,7 @@ Sizes sizes(const D& d, const L& layout, uint32_t max_len, bool draft, uint32_t 
               m * D::hidden * sizeof(float)};
   }
   if (draft && dflash) {
-    // Plan 41k: five rings of the last 2048 positions and no per-position cache (every layer slides); the block's
+    // five rings of the last 2048 positions and no per-position cache (every layer slides); the block's
     // scratch in df_prep's form (dflash_capture.cc's): block_hidden holds resid and h (fp32), x and xa (bf16) and the
     // conv coefficients; block_projections the linears' fp32 outputs, q and the block's own k / v; context_mix the commit's
     // fc rows (fp32), their hidden_norm (bf16) and a layer's k / v; markov the selector's hidden projection, candidates,

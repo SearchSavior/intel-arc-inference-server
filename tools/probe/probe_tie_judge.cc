@@ -1,4 +1,4 @@
-// Spec 7 C3 (plan 7c Task 4): the tie-aware rule at a replay divergence. For each case,
+// the tie-aware rule at a replay divergence. For each case,
 // reproduce the COLD run (the --prefix-cache-gb 0 server's path: reset, prefill the prompt,
 // then one decode replay per generated id) up to the first differing generated token, and
 // judge the cached run's id against that row: determined and equal, a bf16 near-tie (the

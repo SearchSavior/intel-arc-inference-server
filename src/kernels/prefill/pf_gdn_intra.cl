@@ -1,4 +1,4 @@
-// pf_gdn_intra.cl - phase 2 Task 3:
+// pf_gdn_intra.cl:
 // `gdn_chunk`'s intra-chunk WY stages in ONE launch - A, T = (I + A)^-1, W / U and A2 - one
 // work-group per (v-head, 64-position sub-chunk), every sub-chunk in parallel. It replaces
 // pf_gdn_A, pf_gdn_solve, pf_gdn_wu and pf_gdn_A2_hilo (pf_gdn_wy.cl) and writes the scan's

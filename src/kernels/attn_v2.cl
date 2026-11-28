@@ -1,10 +1,10 @@
-// attn_v2.cl - decode attention at depth, v2 (spec 10 §2; plan 10b). The pair
+// attn_v2.cl - decode attention at depth, v2. The pair
 // `attn_decode_v2` + `attn_reduce_v2` replaced attn.cl's `attn_decode` +
 // `attn_reduce` (v1, now a test-only reference: zero-config cleanup, 2026-11-06).
 // `attn_prep` (attn.cl) is shared and unchanged: v2 reads the same attn_q / attn_gate
 // and the same KV caches, and writes the same attn_out.
 //
-// It is plan 10a's winner `P0_L2_D1_Q1_E1` (tools/probe/probe_decode_attn.cl), shipped in its exp form `P0_L2_D1_Q1` (see
+// It is winner `P0_L2_D1_Q1_E1` (tools/probe/probe_decode_attn.cl), shipped in its exp form `P0_L2_D1_Q1` (see
 // below), with two changes the probe did not have:
 //
 //  1. **The stride is per ROW and a function of that row's key count alone.** Row m of
@@ -14,14 +14,14 @@
 //     stride per launch from pos + n_active, so an M = 4 verify row m and the M = 1
 //     step at pos + m could block the same keys differently (a last-ulp reassociation).
 //     Here row m of any launch sees exactly the blocks, waves and orders of the M = 1
-//     step at pos + m, so spec 8's verify rows are bitwise the plain steps (tested by
+//     step at pos + m, so verify rows are bitwise the plain steps (tested by
 //     tests/kernels/attn_v2_test.cc). ppw is a step function of L that moves every
 //     2048 keys, so the rows of one launch (L spans <= 3) have at most two strides:
 //     rows [0, msplit) at s0 and [msplit, n_active) at s1. A work-group runs the two
 //     row groups one after the other (the second only when s1 != s0, i.e. for at most
 //     three positions in 2048), each over its own positions.
 //     No Control word and no cached value: the stride is recomputed from `pos` every
-//     step, so a restored snapshot (spec 7) or a rewound pos needs nothing.
+//     step, so a restored snapshot or a rewound pos needs nothing.
 //  2. **The grid is (4 kv heads, TGT) and the partial table [24][TGT][M][258]**, not
 //     MAXLEN / 64 blocks: no row needs more than TGT work-groups, so v2 has no
 //     max_len-dependent code (one binary per M serves every max_len) and no idle grid.
@@ -38,7 +38,7 @@
 // runs across the two row groups); lane s computes position s's weight and the weights
 // are broadcast in ascending s for the sum and the V fma (attn.cl's orders).
 // Scores use attn.cl's `exp` and 1/16 scale. The exp2 form with log2(e) folded into the
-// scale (spec 10 lever 4) failed the golden gate (cjk row 9 flips, spec 10 §8) and was
+// scale failed the golden gate (cjk row 9 flips) and was
 // removed in the zero-config cleanup (2026-11-06); the command lines keep an inert -DEXP2=0.
 //
 // Masking: row m's bound is pos + m. A position past it scores -INF, weight exactly 0,
@@ -65,7 +65,7 @@
 #error "attn_v2: TGT must be defined (src/kernels/CMakeLists.txt; runtime::DecodeScratch::kAttnV2Blocks)"
 #endif
 
-// Spec 15c: another model's heads come in as -DFA_Q_HEADS / -DFA_KV_HEADS (the binary
+// another model's heads come in as -DFA_Q_HEADS / -DFA_KV_HEADS (the binary
 // is `_Q<q>KV<kv>`, kernels::fa_suffix); unset, the five lines below are Qwen3.8's,
 // token for token. Ornith 16 / 2: GQA 8, so NPR = 8 x M (q, row) pairs per wave and
 // 8 KB x M of SLM for qpack.
@@ -97,22 +97,22 @@
 #define SSCALE 0.0625f
 #define EXPF(x) exp(x)
 
-// M = 5..8: spec 19a's verify probe (B70_VERIFY_M8). qpack is 6 KB x M (48 KB at 8, under
+// M = 5..8: verify probe (B70_VERIFY_M8). qpack is 6 KB x M (48 KB at 8, under
 // the 128 KB a work-group may hold) and mx / sm / acc hold 6 x M floats per lane; the rows
 // of one launch still span at most two strides (ppw moves every 2048 keys).
-// M = 16 (open-work 28): built only for its attn_reduce_v2 - the 16-row verify list's attention is attn_verify_dpas.
-// M = 32 / 64 (spec 32): REDUCE_ONLY - attn_reduce_v2 alone for the deep verify lists.
+// M = 16: built only for its attn_reduce_v2 - the 16-row verify list's attention is attn_verify_dpas.
+// M = 32 / 64: REDUCE_ONLY - attn_reduce_v2 alone for the deep verify lists.
 #if M < 1 || (M > 8 && M != 16 && !(defined(REDUCE_ONLY) && (M == 32 || M == 64)))
 #error "attn_v2: M is 1..8 (16 for the wide verify list's reduce; 32 / 64 REDUCE_ONLY)"
 #endif
 
-// BATCH_ROWS (spec 13 §9, plan 13a; undefined on every existing command line): rows of DIFFERENT sequences. Both
+// BATCH_ROWS (undefined on every existing command line): rows of DIFFERENT sequences. Both
 // kernels take the row table `rows` (runtime::BatchRowTable, words BROW_*) as a last argument and row m's position
 // and KV base come from it instead of Control::pos + m; attn_decode_v2's K / V arguments are the whole layer
 // (`kv_k_all` / `kv_v_all`), a group reading its slot's keys at kv_base. The groups become the maximal runs of rows
 // of ONE slot at ONE stride (a slot's rows are consecutive positions, so at most two strides a slot, as above): a
 // work-group walks them one after the other, each over its own slot's keys and with its own wave loads - rows of
-// different slots share no K / V wave (spec 13 §9.1: their attention costs add). Row m still sees exactly the
+// different slots share no K / V wave (their attention costs add). Row m still sees exactly the
 // blocks, waves and orders of the M = 1 step at its position over its slot's keys, so it is bitwise that step.
 #ifdef BATCH_ROWS
 #if !defined(BROW_WORDS) || !defined(BROW_POS) || !defined(BROW_KVB) || !defined(BROW_SLOT)
@@ -120,7 +120,7 @@
 #endif
 #endif
 
-// KV_PAGED (plan 19v3b Task 0: the KV page in positions, runtime::kKvPage; undefined on every other command line):
+// KV_PAGED (the KV page in positions, runtime::kKvPage; undefined on every other command line):
 // attn_decode_v2's kv_k / kv_v are the layer's whole cache and its last argument `pages` maps the KV pages - position
 // p of the walk (with BATCH_ROWS: kv_base + p, the slot's first position in the table's positions) is cache row
 // pages[p / KV_PAGED] x KV_PAGED + p % KV_PAGED. A wave's 16 positions are 16-aligned, so they never cross a page:
@@ -166,7 +166,7 @@ inline void load_v(__global const ushort* restrict kv_v, uint p0, uint j, uint s
   for (uint s = 0; s < WAVE_P; ++s) vreg[s] = p0 + s <= last ? vb[s] : (ushort)0;
 }
 
-#ifndef REDUCE_ONLY   // spec 32: the 32- / 64-row lists build the reduce alone (their attention is attn_verify_dpas)
+#ifndef REDUCE_ONLY   // the 32- / 64-row lists build the reduce alone (their attention is attn_verify_dpas)
 __attribute__((reqd_work_group_size(WG, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void attn_decode_v2(__global const uint* restrict ctrl,

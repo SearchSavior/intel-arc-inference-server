@@ -4,7 +4,7 @@ Reference material for an LLM inference engine written from scratch for the Inte
 and OpenCL C. The project [README](../README.md) has the short version and the current speed numbers; this is where
 the reasoning and the evidence live.
 
-The numbered files are guides. They explain how the engine works today and why, and give the measurements that
+The numbered files are guides. They explain how the engine works and why, and give the measurements that
 decided each design.
 
 ## Where to start

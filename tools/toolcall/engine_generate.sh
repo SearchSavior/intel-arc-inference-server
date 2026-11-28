@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Engine greedy runs for the tool-call set (spec 5 T0, gate A4), on the GPU machine.
+# Engine greedy runs for the tool-call set (gate A4), on the GPU machine.
 #   tools/toolcall/engine_generate.sh <snapshot> <set dir> <out dir> <backend>
 # For every scenario in <set dir>/manifest.json: check the .ids file's SHA-256
 # against the manifest (the bf16 and engine runs must see byte-identical ids),
@@ -15,7 +15,7 @@
 # Env: B70_DECODE (default build/src/cli/b70-decode), PYTHON (default python3),
 #      ORACLE_IMAGE (the int8 lm_head: outputs are <name>.<backend>-i8head.*),
 #      N_NEW (the greedy ids per scenario, default 384 - the reference run's --new-tokens),
-#      MAX_LEN (default 16384), PREFILL_CHUNK (plan 5d:
+#      MAX_LEN (default 16384), PREFILL_CHUNK (
 #      passed as b70-decode's existing --prefill-chunk, e.g. 4096; unset = the engine's default).
 set -euo pipefail
 [ $# -eq 4 ] || { echo "usage: $0 <snapshot> <set dir> <out dir> <backend>" >&2; exit 2; }

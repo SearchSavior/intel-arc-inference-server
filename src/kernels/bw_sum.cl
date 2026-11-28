@@ -14,7 +14,7 @@ __kernel void bw_sum(__global const uint4* restrict in, ulong n_vec,
 }
 
 #if BW_SWEEP || BW_LSC
-// The read-form sweep (PERF-111): BW_SWEEP=1 builds module bw_sum_sweep, BW_LSC=1 builds bw_sum_lsc (the
+// The read-form sweep: BW_SWEEP=1 builds module bw_sum_sweep, BW_LSC=1 builds bw_sum_lsc (the
 // cache-control loads, kept apart so a driver without those builtins only loses its own rows). The default
 // build is the kernel above alone.
 //

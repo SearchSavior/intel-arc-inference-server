@@ -1,5 +1,5 @@
 #pragma once
-// Spec 19b: tiny synthetic DFlash / DFlash 2 drafter checkpoints written by the C++ tests themselves - every tensor
+// tiny synthetic DFlash / DFlash 2 drafter checkpoints written by the C++ tests themselves - every tensor
 // named as z-lab/Qwen3.8-27B-DFlash2 names it (one model.safetensors, no index, as every published drafter ships),
 // random bf16 weights, a config.json in the published form. The widths are tiny (hidden 64, 2 layers, 4 / 2 heads x
 // 16, inter 96, vocab 512, block 8, taps {1, 3} of a 4-layer target of hidden 64) so the host tests run in

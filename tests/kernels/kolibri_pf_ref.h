@@ -1,8 +1,8 @@
 #pragma once
-// CPU references for spec 20d's Kolibri-1 prefill kernels (src/kernels/kolibri/kol_pf_moe.cl,
+// CPU references for Kolibri-1 prefill kernels (src/kernels/kolibri/kol_pf_moe.cl,
 // kol_pf_attn.cl, prefill/slab_bf16.cl) - each function with a twin on the device; edit the two together.
-// Built on 20c's tests/kernels/kolibri_ref.h (the decode chains: route, combine, eager attention,
-// ring_row), spec 15d's pf_moe_ref.h (the grouped layout, dequant_block) and slab_ref.h (the
+// Built on Kolibri's tests/kernels/kolibri_ref.h (the decode chains: route, combine, eager attention,
+// ring_row), pf_moe_ref.h (the grouped layout, dequant_block) and slab_ref.h (the
 // layout-0 and bf16 slabs), which it includes and does not change - so "prefill combines by decode's rule" is a
 // comparison between two functions of this directory (kolibri_pf_ref_test.cc), not a claim.
 //
@@ -218,7 +218,7 @@ inline void flash_window(const float* q, const uint16_t* kc, const uint16_t* vc,
 }
 
 // The reference's rounding points for one (row t, head h): the visible keys lo..p in key order (the
-// cached decode pass's row, kolibri_ref::attention_eager's - spec 20 §11's noted deviation for prompt
+// cached decode pass's row, kolibri_ref::attention_eager's - noted deviation for prompt
 // rows past 512), scores and probabilities exactly kolibri_ref.h's, o = rne(Σ p v) as ONE ascending fp32
 // chain (fma).
 struct EagerRow {

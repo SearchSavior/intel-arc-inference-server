@@ -1,4 +1,4 @@
-// verify_dpas_ablate.cl (3l; plan 33a Task 0): src/kernels/attn_verify_dpas.cl as on main 5bf86b58 (the PAIR / PVX
+// verify_dpas_ablate.cl: src/kernels/attn_verify_dpas.cl as on main 5bf86b58 (the PAIR / PVX
 // split of 2026-11-10 included; the EAGER build, KV_PAGED and the tensor-parallel heads dropped) with one part of the
 // work removed per define - TIMING ONLY, outputs are meaningless (with no define it is bitwise the production kernel
 // at the same levers: tests/kernels/attn_verify_bitwise_test.cc --cand). Every removal is a function of the loop
@@ -15,11 +15,11 @@
 //                 index-formed scores - the duplicated half of S at the 16-row line
 //   ABL_SHALF  1: (not PAIR, DS 2, bf16) sub-group ds of a row block computes key atom ds of S only and takes
 //                 index-formed scores for the other - option B's halved score chain a sub-group, without its exchange
-// The bound arm of spec 33 §7: ABL_SDUP + ABL_VONE at 16 rows (what the PAIR split at KS 1 removes, none of its cost);
+// The bound arm: ABL_SDUP + ABL_VONE at 16 rows (what the PAIR split at KS 1 removes, none of its cost);
 // ABL_VONE at 8 rows.
 //
 // One probe-only lift: PAIR is allowed at KS 1 (production #errors), with the exchange `sx` sized for the pair
-// sub-groups only and the slice-merge buffer dropped - plan 33a's compile check of plan 33b's line
+// sub-groups only and the slice-merge buffer dropped - compile check of line
 // (M=16 KS=1 DSPLIT=128 PAIR=1 PVX=8). It is compiled by tools/probe/verify_attn_depth.sh compile, not by CMake,
 // and its outputs are not checked.
 #ifndef ABL_K

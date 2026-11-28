@@ -1,4 +1,4 @@
-// probe_df2_linears - plan 41k: the DFlash 2 drafter's linears at one shape, several builds timed against each other
+// probe_df2_linears - the DFlash 2 drafter's linears at one shape, several builds timed against each other
 // (the int8 gemm_sm_i8w's work-group / K split / read-ahead, the packed int4 gemm_sm against gemv), on one card.
 //
 //   probe_df2_linears <int8|int4|int2> K N M S <variant>:<work-items>:<grid x>:<grid y> ...

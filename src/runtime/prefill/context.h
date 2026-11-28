@@ -19,7 +19,7 @@ class Event;
 namespace runtime::prefill {
 
 // `Context` is host-side: the Level Zero immediate list, `launch`, `wait` and the launch
-// counter (spec 2.1 §3.5). Including l0/context.h and l0/kernel.h here costs no link
+// counter. Including l0/context.h and l0/kernel.h here costs no link
 // dependency: the only members they touch (Context::handle(), Context::device(),
 // Kernel::handle()) are inline.
 struct KernelArg {
@@ -79,14 +79,14 @@ class Context {
   ze_device_handle_t ze_device() const;
   ze_command_list_handle_t l0_list() const;
 
-  // Spec 16c (the two-card prefill pipeline, runtime/prefill/pipeline_prefill.cc): appended
+  // the two-card prefill pipeline, runtime/prefill/pipeline_prefill.cc: appended
   // on the immediate list in order with the launches.
   //   copy       zeCommandListAppendMemoryCopy (the hand-off's rows, a block-end shadow)
   //   signal     a barrier that signals `e` once everything appended before it has completed
   //   wait_event everything appended after it waits until `e` is signalled
   //   timestamp  the device's global timestamp, written to `dst` when the list reaches it
   void copy(void* dst, const void* src, size_t bytes);
-  // Spec 19c: a 2D copy (zeCommandListAppendMemoryCopyRegion, depth 0) - `rows` rows of `width` bytes from
+  // a 2D copy (zeCommandListAppendMemoryCopyRegion, depth 0) - `rows` rows of `width` bytes from
   // `src` at `src_pitch` to `dst` at `dst_pitch`: a drafter's taps, the chunk's residual rows into the
   // [row][tap][hidden] staging. Same rules as copy().
   void copy_2d(void* dst, size_t dst_pitch, const void* src, size_t src_pitch, size_t width, size_t rows);

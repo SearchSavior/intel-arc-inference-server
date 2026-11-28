@@ -126,7 +126,7 @@ void stop(pid_t pid) {
 
 void wait_ready(uint16_t port) {
   httplib::Client client("127.0.0.1", port);
-  // Spec 25e: B70_SERVE_WAIT_S (seconds, default 300) - a two-card model takes longer to load,
+  // B70_SERVE_WAIT_S (seconds, default 300) - a two-card model takes longer to load,
   // and a busy machine stretches Qwen3.8's (a 61.6 s load with builds beside it, 2026-11-06, missed the old 120 s).
   uint32_t seconds = 300;
   if (const char* wait = std::getenv("B70_SERVE_WAIT_S")) seconds = static_cast<uint32_t>(std::strtoul(wait, nullptr, 10));
@@ -154,7 +154,7 @@ std::vector<uint32_t> run_decode(const std::string& decode, const std::string& s
     ::close(output[1]);
     fail("posix_spawn_file_actions setup failed");
   }
-  // Both CLIs run the int8 lm_head (spec 9; the zero-config cleanup made it b70-decode's too).
+  // Both CLIs run the int8 lm_head (the zero-config cleanup made it b70-decode's too).
   const pid_t pid = spawn({decode, snapshot, "--ids", ids_path, "--n", "32", "--prefill"}, &actions);
   posix_spawn_file_actions_destroy(&actions);
   ::close(output[1]);
@@ -220,7 +220,7 @@ int main(int argc, char** argv) {
     const std::string prompts = argv[3];
     const std::string snapshot = argv[4];
     const uint16_t port = free_port();
-    // Spec 16d: B70_SERVE_ARGS (whitespace-separated) are appended to b70-serve's command line -
+    // B70_SERVE_ARGS (whitespace-separated) are appended to b70-serve's command line -
     // validation stage r27.golden runs `--parallel pp` (two cards) against b70-decode on ONE card. Unset: `--parallel 1`
     // (below).
     // `--spec off`: the server's default is the model's MTP head (--spec auto), whose verify rows are not bitwise
@@ -236,7 +236,7 @@ int main(int argc, char** argv) {
       // (folded) crossing is not bitwise one card - cjk's ids part from b70-decode's at id 10.
       serve_args.insert(serve_args.end(), {"--parallel", "1"});
     }
-    // Spec 25e: B70_SERVE_DECODE_AFTER=1 (chat mode): collect every chat response first, stop b70-serve, THEN run b70-decode on
+    // B70_SERVE_DECODE_AFTER=1 (chat mode): collect every chat response first, stop b70-serve, THEN run b70-decode on
     // each saved prompt - a model filling both cards cannot be resident twice. Unset: as before.
     const char* after = std::getenv("B70_SERVE_DECODE_AFTER");
     const bool decode_after = chat && after != nullptr && std::string(after) == "1";
@@ -258,7 +258,7 @@ int main(int argc, char** argv) {
       std::printf("%s: chat of %zu prompt ids (first %u), %zu/%u generated ids identical to b70-decode\n", name.c_str(),
                   prompt_ids.size(), prompt_ids.empty() ? 0u : prompt_ids[0], compared, kGenerated);
     };
-    // Plan 13b (validation stage r77.b2): B70_SERVE_CLIENTS=N (chat mode) sends every prompt from N clients at once (one
+    // validation stage r77.b2: B70_SERVE_CLIENTS=N (chat mode) sends every prompt from N clients at once (one
     // thread and connection each) - under --parallel replica the two cards serve them together - and every reply is
     // held to b70-decode's ids. Unset: one client, as before.
     size_t clients = 1;

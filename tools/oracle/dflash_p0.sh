@@ -1,5 +1,5 @@
 #!/bin/bash
-# Spec 19a Tasks 2-3 on the Mac: tap dumps from the Qwen3.8 bf16 CPU reference and teacher-forced
+# On the Mac: tap dumps from the Qwen3.8 bf16 CPU reference and teacher-forced
 # DFlash acceptance. The bf16 base checkpoint (Qwen/Qwen3.8-27B) layer-streamed in a Linux
 # container capped at 28 GB (tools/oracle/dump_taps.py), then the drafter arms over the dumps
 # (tools/oracle/dflash_accept.py). Run from the repo (or worktree) root on the Mac:
@@ -11,7 +11,7 @@
 # Detach it (it outlives the terminal): nohup tools/oracle/dflash_p0.sh > /dev/null 2>&1 &
 # then `tail -f $B70_DATA/oracle-out/qwen38/dflash-p0/p0.log`. Every output is in OUT (git-ignored).
 #
-# It refuses to start a model step while the spec 12a repeat (kv8_qwen38_repeat.sh, also 28 GB)
+# It refuses to start a model step while the int8-KV repeat (kv8_qwen38_repeat.sh, also 28 GB)
 # runs: Docker has 62.8 GB on this Mac (IGNORE_REPEAT=1 overrides).
 #
 # Steps (each resumable: dumps and accept results already written are skipped):
@@ -41,7 +41,7 @@ exec > >(tee -a "$LOG") 2>&1
 echo "=== $(date '+%F %T') DFlash P0: steps [$STEPS], arms $ARMS, out $OUT${DRY_RUN:+ (dry run)}"
 
 if [ -z "$DRY_RUN" ] && [ -z "${IGNORE_REPEAT:-}" ] && pgrep -f kv8_qwen38_repeat > /dev/null; then
-  echo "the spec 12a repeat (kv8_qwen38_repeat.sh) is running: not starting a 28 GB job beside it"
+  echo "the int8 KV repeat (kv8_qwen38_repeat.sh) is running: not starting a 28 GB job beside it"
   exit 3
 fi
 

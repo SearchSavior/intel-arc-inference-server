@@ -13,7 +13,7 @@
 // adds is what genuinely differs, which is the split-K width:
 //
 //   * `silu_mul_s1` -- `prep_ref::silu_mul` folds `kSiluS` = 8 slices, because
-//     that is decode's `gate||up`. Ruling R1 makes the prefill path fold ONE,
+//     that is decode's `gate||up`. The prefill path folds ONE,
 //     and the fold is inside the chain (before the linear's bf16 rounding), so
 //     it cannot be expressed by passing a different `M`.
 //   * `embed_gather` -- decode's has no CPU reference at all (its test drives

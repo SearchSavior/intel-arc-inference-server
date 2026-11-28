@@ -3,7 +3,7 @@
 //   1. A tiny DSpark checkpoint (tests/loader/dflash_fixture.h's v1 tensors + the Markov head + the confidence head, a
 //      speculators config.json): the DSpark form; the names both ways (a missing markov_w1, an unknown tensor, a confidence
 //      head without enable_confidence_head - each refused by name); the codebooks are the Markov head's own rows
-//      (pred = markov_w1, succ = markov_w2); every linear's bf16 device form is fixture 19b's; the bytes formula counts the
+//      (pred = markov_w1, succ = markov_w2); every linear's bf16 device form is fixture DFlash's; the bytes formula counts the
 //      two Markov tables.
 //   2. Held to a target by its parts (DFlashTargetShape): fc's K = taps x the target's hidden, the taps inside the target.
 //   3. The real drafter's bytes at bf16 (the planner's number, printed): 5 layers at 2560 / 6144 + fc 12800 x 2560 + the two

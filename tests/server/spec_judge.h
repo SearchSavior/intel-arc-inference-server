@@ -1,5 +1,5 @@
 #pragma once
-// spec_judge.h - spec 28 N4 / N6 under the ruling of 2026-11-03 (option B): since spec 28b the verify rows
+// spec_judge.h - under the 2026-11-03 decision: the verify rows
 // run gemm_sm and are not bitwise the M = 1 rows, so speculative output is graded by the f32 JUDGE - it passes when it
 // is no further from f32 than plain decode on the same context. The judges are tests/golden/forced_judge.h's: the
 // test writes each context it would judge (B70_DUMP_FORCED=<dir>), the f32 reference is run on exactly that context
@@ -39,9 +39,9 @@
 // A judge must be the one for the test's head form (the tag carries it: the int8 head's references are the
 // --lm-head int8 runs, f32_refs.sh's -i8head suffix).
 //
-// REVIEWED ROWS (spec 28 sec 10): a few chaotic turn-boundary rows of the Qwen3.8 speculative
+// REVIEWED ROWS: a few chaotic turn-boundary rows of the Qwen3.8 speculative
 // tests fail every rule above although nothing is wrong (rounding amplified over 64 layers at a turn boundary; the
-// evidence is in spec 28 sec 10). Each is an explicit entry in kReviewedRows, keyed by the judge's context key, the
+// evidence is on record). Each is an explicit entry in kReviewedRows, keyed by the judge's context key, the
 // row and the two ids (the f32 top, the speculative pick). A miss that fails the rules and matches an entry EXACTLY
 // passes as REVIEWED and is printed loudly with its numbers; any other miss - another row, other ids, another
 // context - is graded as before. The bars do not change.
@@ -120,7 +120,7 @@ inline constexpr ReviewedRow kReviewedRows[] = {
     // the same row at K = 7 once a tp card's qkv||z splits K in the work-group (main has it at K = 1 / 3); 2026-11-24
     {"tp_dflash_long_k7_44f7f924c8179828", 0, 198, 271, 22.96, "2026-11-24", kTpVerifyNarrowReason},
     // tp_prefill_kv8_test long: TP's plain decode after its int8-KV prefill takes the same flip at output 62; measured
-    // 2026-11-15 (open-work 30 (2)) outside one card's distance band - unexplained, accepted
+    // 2026-11-15 ((2)) outside one card's distance band - unexplained, accepted
     {"tp_prefill_kv8_long_fa12c9167b2eaa28", 62, 198, 271, 24.80, "2026-11-14", kTpPrefillNarrowReason},
 };
 // The process's reviewed rows (kReviewedRows; spec_judge_test adds its own), how often each matched, and the test

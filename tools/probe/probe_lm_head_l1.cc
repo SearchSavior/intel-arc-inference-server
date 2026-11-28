@@ -1,4 +1,4 @@
-// Spec 9 L1/L2 on the card (plan 9b Task 3 Step 1): the engine's int8-head logits against
+// on the card: the engine's int8-head logits against
 // its bf16-head logits on the SAME hidden state, at M = 1 decode.
 //
 //   probe_lm_head_l1 <snapshot> <prompts dir> <golden dir> [<toolcall set> <toolcall out>]
@@ -6,21 +6,21 @@
 // The engine runs with the checkpoint's bf16 head, teacher-forced: each golden prompt
 // followed by its 32 golden tokens (the golden file's `tokens`) and, with the last two
 // arguments, each A4 tool-call scenario (tests/golden/toolcall/<name>.ids) followed by
-// the bf16 oracle's own output (<toolcall out>/<name>.bf16.ids) - plan 9a's sources, all
+// the bf16 oracle's own output (<toolcall out>/<name>.bf16.ids) - sources, all
 // 36 scenarios here. The context minus its last id is prefilled; every later id is one
-// decode replay, and each replay is a decision row (plan 9a's rows: the last context id
+// decode replay, and each replay is a decision row (rows: the last context id
 // through the last continuation id). After each replay gemv_i8w runs on that step's own
 // post-final-norm hidden `x` with the int8 head quantised on the host exactly as the
 // loader does (loader::quantise_int8_tiled over the checkpoint's lm_head.weight), and
 // its logits are compared with the bf16 head's from the same step.
 //
-// Reported, over ids < vocab_used (spec 9 §4 as amended in §8):
+// Reported, over ids < vocab_used:
 //   cosine min/mean; argmax mismatches and how many are bf16 near-ties (the int8 pick
 //   within one bf16 ulp of the bf16 top-1); top-20 set equality, raw and under the
 //   amendment's rule (a difference counts only if the bf16 rank-20/21 gap is >= 0.05);
 //   KL(p_bf16 || p_int8) unfiltered at T 1.0 and 0.6 (mean, p99, max; bars 1e-4 / 1e-3);
 //   and the dropped mass under generation_config's filter (top-k 20, top-p 0.95).
-// PERF-111's hybrid head question: the bf16 argmax's rank in the int8 head's order (the smallest top-K of int8
+// hybrid head question: the bf16 argmax's rank in the int8 head's order (the smallest top-K of int8
 // candidates that always holds it: max rank + 1, and how many rows each K in 1..64 misses), and the largest bf16
 // top-1 / int8-pick gap on a mismatching row (in bf16 ulps of the top-1).
 //   --long <ids file> <rows>: also one long replay - the file's ids prefilled up to its last <rows>, each of those

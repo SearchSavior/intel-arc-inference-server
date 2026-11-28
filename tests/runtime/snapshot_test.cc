@@ -1,5 +1,5 @@
-// Spec 7 C1 (plan 7b): Engine::save_state / load_state / save_kv / load_kv restore a
-// session bitwise, and (Task 2) the block hook fires at every block end and at the
+// Engine::save_state / load_state / save_kv / load_kv restore a
+// session bitwise, and the block hook fires at every block end and at the
 // prompt end, with block-aligned chunks.
 //   A: snapshot at 4395 (4096 + 299), overwrite with a 3000-id other prompt (a different
 //      pos % 16, stale KV above), restore, prefill id 4395, 64 greedy ids == straight run;
@@ -15,12 +15,12 @@
 //   F: the hook saves the state and the new KV range at every call; restoring the 4096
 //      snapshot + KV [0,4096) and prefilling [4096,5000) gives the hooked run's first
 //      id and 64 greedy ids, bitwise.
-//   G (open-work 18, --chunk-cap 4096 only): a hooked 14000-id prefill runs 4096-row chunks
+//   G (--chunk-cap 4096 only): a hooked 14000-id prefill runs 4096-row chunks
 //      to 6144 = (14000 - 6144) rounded down to a block, then 2048-row ones: calls (4096,
 //      6144, 8192, 10240, 12288, 14000). Its first id and 64 greedy ids are bitwise those of
 //      2048-row chunks (the cap 2048 server's) and of 4096-row chunks all through. D-F hold
 //      at cap 4096 unchanged: up to 6144 + 2047 ids a hooked prompt is all tail.
-// Spec 12b: every case runs in the engine's KV form (B70_KV_CACHE=int8: snapshot_kv8_test).
+// every case runs in the engine's KV form (B70_KV_CACHE=int8: snapshot_kv8_test).
 // The host layout is save_kv's - per tensor (K, V) every layer's rows, then at int8 every
 // layer's fp16 scales - so the runs below are KvLayout's, not 2 x fa_layers equal runs.
 #include <cstdio>
@@ -118,10 +118,10 @@ int main(int argc, char** argv) {
   const auto other = repeat_to(golden::read_ids("tests/golden/prompts/code.ids"), 3000);
   // The sizes are written out per model, not derived from the descriptor (that would check the
   // formula against itself). State: GDN layers x 48 v-heads x 128 x 128 x 4 B, plus the conv ring
-  // GDN layers x 32 x 10240 x 2 B - Qwen3.8 48 layers: 150,994,944 + 31,457,280 (the ring 32 deep: open-work 28).
+  // GDN layers x 32 x 10240 x 2 B - Qwen3.8 48 layers: 150,994,944 + 31,457,280 (the ring 32 deep).
   CHECK_EQ(e.state_bytes(), size_t(182452224));
   // 2048 positions x K and V x FA layers (16 on Qwen3.8) x 4 kv heads x (256 x 2 B)
-  // = 134,217,728 at bf16; x (256 + 2) B at int8 (spec 12b: the rows and their
+  // = 134,217,728 at bf16; x (256 + 2) B at int8 (the rows and their
   // fp16 scales).
   const size_t fa = 16;
   CHECK_EQ(e.kv_bytes(2048), e.kv_cache() == runtime::KvCache::Int8
@@ -134,7 +134,7 @@ int main(int argc, char** argv) {
   check_restore(ctx, e, ids, 4096, other);
   std::puts("case B OK");
   // A': restore BELOW the current pos, stale KV of another prompt above the restore
-  // point (plan 7b review focus 1): 6000 other ids, restore at 4395 and at 4096.
+  // point (restore over stale KV): 6000 other ids, restore at 4395 and at 4096.
   const auto longer = repeat_to(golden::read_ids("tests/golden/prompts/code.ids"), 6000);
   check_restore(ctx, e, ids, 4395, longer);
   check_restore(ctx, e, ids, 4096, longer);
@@ -155,7 +155,7 @@ int main(int argc, char** argv) {
     e.save_kv(4096, 4395, h2.ptr());
     CHECK(same(h1, h2, n));
     // Nothing outside [4096, 4395) was written: a whole-cache readback is zero there -
-    // rows, and at int8 (spec 12b) the scales too.
+    // rows, and at int8 the scales too.
     const auto& b = e.buffers();
     const runtime::KvLayout& L = b.kv_lay;
     std::vector<uint8_t> full(b.kv_k.size());

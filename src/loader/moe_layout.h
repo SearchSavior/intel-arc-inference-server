@@ -3,10 +3,10 @@
 #include <cstdint>
 #include <string>
 
-#include "loader/int4_layout.h"   // kInt4TileU32, int4_layout1_bytes (spec 23b: one home)
+#include "loader/int4_layout.h"   // kInt4TileU32, int4_layout1_bytes (one home)
 #include "model/model_desc.h"
 
-// Spec 15c: a mixture-of-experts layer on the card, as device-free arithmetic and
+// a mixture-of-experts layer on the card, as device-free arithmetic and
 // names - the ONE home of both, header-only so runtime/memory_plan.h (b70_plan, no
 // loader library) and the loader (loader/moe.cc allocates exactly these) share it.
 //
@@ -16,7 +16,7 @@
 //            (common::repack_bf16_tiled): rows 0..E-1 the router `mlp.gate.weight`
 //            [E][hidden], row E the shared expert's gate `mlp.shared_expert_gate.weight`
 //            [1][hidden], zero rows to router_n (Ornith 256 + 1 -> 272). One GEMV gives
-//            the 256 router logits and the shared gate's logit (spec 15 §4.1).
+//            the 256 router logits and the shared gate's logit.
 //   gate_up  int4 g64, `blocks` = E + 1 contiguous layout-1 blocks (common/repack.h:
 //            per (n-tile of 16, k-group of 64) one 136-u32 tile, scales inline), block b
 //            at byte b x gate_up_block: K = hidden, N = 2 x expert_intermediate, gate and
@@ -29,8 +29,8 @@
 // Ornith: router 1,114,112 B; gate_up 257 x 1,114,112 = 286,326,784 B; down 257 x
 // 557,056 = 143,163,392 B; 430,604,288 B per layer, 17.224 GB over 40 layers (derived).
 //
-// **The checkpoint naming this loader reads (the assumption 15a confirms).** No int4
-// Ornith exists yet (spec 15 decision 1). The proposed source is our
+// **The checkpoint naming this loader reads (the assumption Ornith's golden set confirms).** No int4
+// Ornith exists yet. The proposed source is our
 // AutoRound W4A16 g64 sym export with GPTQ packing. AutoRound quantises nn.Linear
 // modules, so it UNFUSES transformers 5's 3D `mlp.experts.gate_up_proj [E][2I][H]` /
 // `mlp.experts.down_proj [E][H][I]` into one Qwen3_5MoeMLP per expert before
@@ -45,7 +45,7 @@
 // `down_proj` -> w2). vLLM also accepts a per-expert FUSED `experts.E.gate_up_proj`
 // (gate the first half of its output columns); so does this loader. The 3D bf16
 // tensors of the published checkpoint are NOT read: a bf16 checkpoint has no
-// quantization_config and is refused before this (RTN at load, decision 1's option B,
+// quantization_config and is refused before this (RTN at load, option B,
 // is not built). The router (a Qwen3_5MoeTopKRouter parameter, not an nn.Linear) and
 // the [1][hidden] shared gate stay bf16 in an AutoRound export; an int4 one is refused
 // by name. The shared expert's three linears are the descriptor's GateUp / Down rows'
@@ -67,7 +67,7 @@ struct MoeLayerBytes {
   size_t gate_up() const { return gate_up_block * blocks; }
   size_t down() const { return down_block * blocks; }
   size_t total() const { return router + gate_up() + down(); }
-  // The bytes ONE token reads in this layer (derived, spec 15 §2): the router GEMV,
+  // The bytes ONE token reads in this layer (derived): the router GEMV,
   // top_k routed experts and the shared expert - the read-per-token figure the loader
   // reports for a MoE model (a decode step never touches the other experts).
   size_t per_token(uint32_t top_k) const {
@@ -92,7 +92,7 @@ inline size_t moe_bytes(const model::ModelDesc& d) {
   return d.is_moe() ? size_t(d.layers) * moe_layer_bytes(d).total() : 0;
 }
 
-// Spec 15e: the MTP head's device bytes as loader::load_mtp allocates them (it asserts
+// the MTP head's device bytes as loader::load_mtp allocates them (it asserts
 // its allocations against this, and the memory planner's tests read it): fc, q||k||v
 // and o in bf16 tiles; the five fp32 (1 + w) norms; the FA block (q_norm || k_norm); and
 // the FFN - a dense head's bf16 gate||up and down at mtp_intermediate, or a MoE head's

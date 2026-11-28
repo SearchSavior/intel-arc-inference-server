@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qwen3.8's standard-bf16 references of the forced contexts, top-k only (spec 28, the rule of 2026-11-04:
+"""Qwen3.8's standard-bf16 references of the forced contexts, top-k only (the rule of 2026-11-04:
 tests/server/spec_judge.h's "bf16-unstable" rows), on the CPU.
 
     qwen_bf16_top.py plan --ctx DIR [--ctx DIR ...] --judge DIR [--judge DIR ...] --out DIR --plan FILE [--bar ULP]

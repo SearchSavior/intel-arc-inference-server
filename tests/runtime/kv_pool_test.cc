@@ -1,10 +1,10 @@
-// Spec 31 §5.4 (plan 31 Task 3): runtime::KvPool on the host - the slots' KV page allocator. No device.
+// runtime::KvPool on the host - the slots' KV page allocator. No device.
 //
 // Pinned: take and release in every order lose no page and double none; a page sits in one table only (its count
-// is 1; Task 8's shared pages raise it on purpose); a take past the free pages fails and changes nothing; a take past
+// is 1; shared pages raise it on purpose); a take past the free pages fails and changes nothing; a take past
 // the per-request cap, a release past the sequence's pages and an empty pool are contract violations (the process
 // ends: contract_death.h); 10,000 random takes and releases keep free + sum(owned) == total; a release names the
-// rows to zero - every row below the sequence's written bound on the pages it frees, none above (PERF-90's written
+// rows to zero - every row below the sequence's written bound on the pages it frees, none above (written
 // range, per page).
 #include <algorithm>
 #include <cstdint>
@@ -188,7 +188,7 @@ void check_release_zeros() {
   std::printf("release: the rows below the written bound on the freed pages, none above\n");
 }
 
-// Spec 31 §9: shared pages. A share raises the count, a release lowers it; the page goes back (zeroed whole) only with
+// shared pages. A share raises the count, a release lowers it; the page goes back (zeroed whole) only with
 // its last holder. A write into a shared page gets a private one; with no free page it is refused unchanged.
 void check_share() {
   KvPool pool(8, 3, 8);

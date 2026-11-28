@@ -11,8 +11,8 @@
 //      the M = 2..8 int8 writer (attn_prep_M<M>_KV8), v2's int8 pair at M rows, the multi-row GDN step and the
 //      commit; a difference prints the K and the first differing byte of the save_kv() image.
 //   A  (recorded) the production rule, v2 with gemm_sm, DPAS with gemv, DPAS with gemm_sm at K = 3..7: the first
-//      difference against the plain stream and the plain row's margin there - the two approximations spec 28 / 28c
-//      rule on (judged by the f32 judge in dflash_gpu_kv8_test, not here).
+//      difference against the plain stream and the plain row's margin there - the two approximations the 2026-11-03 decision
+//      covers (judged by the f32 judge in dflash_gpu_kv8_test, not here).
 // Prompts: tests/golden/toolcall/t1_define-rotation.ids (960 ids, 256 generated) and tests/golden/prompts/long32k.ids
 // cut to 32000 (64 generated).
 //

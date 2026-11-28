@@ -1,4 +1,4 @@
-// attn_verify_ref_test - spec 28c's host reference (tests/kernels/attn_verify_ref.h), host only:
+// attn_verify_ref_test - host reference (tests/kernels/attn_verify_ref.h), host only:
 //   1. blocks(): v2's per-row stride ppw(L) and block count nb at the stride's steps, the blocks
 //      tiling [0, L) contiguously with at most TGT of them;
 //   2. bf16 KV: the fp64 reference against attn_ref.h's v1 chain (decode + reduce, the fp32 kernel

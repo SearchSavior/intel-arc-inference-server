@@ -6,7 +6,7 @@
 #include "common/bf16.h"
 #include "common/kv8.h"
 
-// Spec 15e: round-to-nearest int4 g64 SYMMETRIC quantisation of one bf16 linear on the
+// round-to-nearest int4 g64 SYMMETRIC quantisation of one bf16 linear on the
 // host, into the GPTQ v1 form the loader reads from a checkpoint (loader::LinearSrc's
 // int4 path): qweight [K/8][N] u32 - word (r, n) holds k = 8r..8r+7 of column n, k = 8r
 // in the lowest nibble - and f16 scales [K/64][N], zero point 8 (qzeros 0x77777777), so
@@ -16,7 +16,7 @@
 // published checkpoint is all bf16, and an AutoRound export of the main model leaves
 // `mtp.*` as it found it), while the MoE kernels (src/kernels/moe.cl) read int4 g64
 // layout-1 blocks. The head only DRAFTS - the verify list decides every token - so its
-// quantisation moves acceptance, never output (spec 8 M3). AutoRound is not run at load.
+// quantisation moves acceptance, never output. AutoRound is not run at load.
 //
 // The quantiser is GPTQ's symmetric one (maxq 15, zero (maxq + 1) / 2 = 8), per output
 // column n and group of 64 k:

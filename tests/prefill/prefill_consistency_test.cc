@@ -1,11 +1,11 @@
-// prefill_consistency_test - spec 2 §6.3: **prefill against decode-ingest, on
+// prefill_consistency_test - **prefill against decode-ingest, on
 // the same engine, over the same prompt.**
 //
 // This is the bar the spec calls the one most at risk, and the risk is stated
 // rather than hidden: the chunked gated delta rule is algebraically equal to
 // decode's recurrent one and **differently rounded** (L1-core measured the
 // state band at max rel 3.506e-02, mean 1.197e-03), the composed attention is a
-// different chain from `attn_decode`/`attn_reduce` entirely, and ruling A9
+// different chain from `attn_decode`/`attn_reduce` entirely, and it
 // carries `q` in bf16 where decode carries it in fp32. Sixty-four identical
 // greedy tokens across all of that is a real bar and not a formality.
 //
@@ -15,13 +15,13 @@
 //   2. `reset(); prefill(ids, chunk);` - snapshot again, `generate(64)`
 //      -> ids_prefill;
 //   3. **GATE**: ids_prefill == ids_decode on every row the reference
-//      DETERMINES, plus set-membership on the rows it does not - ruling A26.
+//      DETERMINES, plus set-membership on the rows it does not.
 //      On a mismatch the first differing position, both ids, and the logit-row
 //      cosine at that row are printed - which is why the two walks are run
 //      INTERLEAVED one `generate(1)` at a time, so that row is available on
 //      both sides.
 //
-// **Ruling A26 (2026-09-05), and why it is not a loosened bar.** As written
+// **The 2026-09-05 bar, and why it is not a loosened bar.** As written
 // this gate asserted 64 element-exact ids from two differently-rounded
 // implementations. It was red in 5 of 18 cases, and at every one of the four
 // distinct divergence rows **decode's own top-2 fp32-logit gap is 0.02-0.32
@@ -29,7 +29,7 @@
 // are ones the CPU oracle itself declares undetermined, and a greedy walk
 // resolves such a row by whichever path's last bit lands higher
 // (docs/prefill-consistency-finding-2026-09-05.md). That is precisely the
-// objection the controller settled for the GOLDEN gate on 2026-08-26, so A26
+// objection the controller settled for the GOLDEN gate on 2026-08-26, so this gate
 // imports that gate's two mechanisms from `tests/golden/golden_common.h`:
 //
 //   (a) a row whose **decode-side** top-2 gap is under one bf16 ulp of the top
@@ -51,18 +51,18 @@
 // oracle's logits ARE bf16 widened to fp32; decode's are genuine fp32, so the
 // same idea has to be spelled as a one-ulp band. `golden_gate_test` and
 // `prefill_gate_test` are NOT touched.
-//   4. **DIAGNOSTICS, printed always, gating nothing** (spec §6.3: "tokens
+//   4. **DIAGNOSTICS, printed always, gating nothing** ("tokens
 //      gate, tensors diagnose"): `gdn_state` (per GDN layer and overall),
 //      `conv_ring`, the chunk's `kv_k`/`kv_v` rows [0, T), and the last hidden.
 //      Printed as a table so the band is greppable, and printed for every chunk
 //      width so a chunk-width dependence is visible.
-//   5. Every case at chunk = the engine's chunk cap (plan 5d: --chunk-cap, tests/chunk_cap_arg.h; one chunk; these prompts are
+//   5. Every case at chunk = the engine's chunk cap (--chunk-cap, tests/chunk_cap_arg.h; one chunk; these prompts are
 //      38-61 ids) AND at chunk = 16 (three or four chunks), so the multi-chunk
 //      carry is exercised on a prompt that has a golden set.
 //
 // argv: [1] prompt dir, [2] snapshot,
-//       [3] prefill backend, l0 or l0-int8 (default: l0) -- spec 2.1
-//       §2 bar 3 is this gate run on each backend (plan 9e Task 1).
+//       [3] prefill backend, l0 or l0-int8 (default: l0) -
+//       this gate is run on each backend.
 //
 // If it fails after the arithmetic has been checked against `gdn_chunk_test`'s
 // bands: STOP and write the priced record - first divergence position, the
@@ -102,12 +102,12 @@ using golden::read_ids;
 
 constexpr uint32_t kMaxLen = 16384;
 constexpr uint32_t kGen = 64;
-const uint32_t kHid = model::qwen38().hidden;  // 5120 (spec 15b)
+const uint32_t kHid = model::qwen38().hidden;  // 5120
 const size_t kGdnElems =
     size_t(model::qwen38().gdn_v_heads) * Qwen35::kGdnHeadDim * Qwen35::kGdnHeadDim;
 const char* const kPrompts[] = {"prose", "code", "cjk"};
 // One chunk (the prompts are 38-61 ids), then a width that makes three or four
-// chunks of them. The middle width is the one spec §6.2's multi-chunk gate
+// chunks of them. The middle width is the one multi-chunk gate
 // uses, kept here so the diagnostic table spans the same ladder.
 const uint32_t kChunks[] = {0 /* = kC */, 1024, 16};
 
@@ -168,7 +168,7 @@ Band band_bf16(const uint16_t* a, const uint16_t* b, size_t n) {
   return band_f32(fa.data(), fb.data(), n);
 }
 
-// --- ruling A26: the golden gate's tie rule, restated for an fp32 reference --
+// --- the golden gate's tie rule, restated for an fp32 reference --
 // `golden_common.h`'s `golden_decision` collects every eligible id whose logit
 // is bit-equal to the maximum, because the oracle's logits are bf16 widened to
 // fp32 and two candidates there can literally be the same word. Decode's logits
@@ -179,7 +179,7 @@ Band band_bf16(const uint16_t* a, const uint16_t* b, size_t n) {
 // argmax; the engine's own rule (an exact tie goes to the lower index,
 // src/kernels/argmax.cl) decides `top`.
 //
-// **The GATE is the narrower of the two readings.** A26 and the finding's
+// **The GATE is the narrower of the two readings.** The bar and the finding's
 // option 1 both say "prefill's id must be one of the TWO", so `graded_member`
 // is `{top, second}` and nothing wider. `set` - every eligible id inside the
 // band, which is the shape `golden_decision` has - is carried and printed as a
@@ -245,10 +245,10 @@ struct Row {
 }  // namespace
 
 int main(int argc, char** argv) {
-  b70test::take_chunk_cap_arg(argc, argv);   // plan 5d: --chunk-cap 4096 (the test seam)
+  b70test::take_chunk_cap_arg(argc, argv);   // --chunk-cap 4096 (the test seam)
   const std::string pdir = argc > 1 ? argv[1] : "tests/golden/prompts";
   const std::string snap = argc > 2 ? argv[2] : "urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ";
-  // argv[3]: the prefill backend (spec 2.1) -- l0 or l0-int8; default l0.
+  // argv[3]: the prefill backend -- l0 or l0-int8; default l0.
   runtime::PrefillBackend backend = runtime::prefill::default_prefill_backend();
   if (argc > 3) CHECK(runtime::parse_prefill_backend(argv[3], backend));
 
@@ -257,7 +257,7 @@ int main(int argc, char** argv) {
   runtime::Engine eng(ctx, std::move(model), kMaxLen);
   eng.set_prefill_backend(backend);
   std::printf("prefill backend: %s\n", runtime::prefill_backend_name(backend));
-  // The scan selector's DISPATCH PROOF (parity-program design §11). A gate run
+  // The scan selector's DISPATCH PROOF. A gate run
   // under a scan selector (gone since the zero-config cleanup) was not evidence unless it said which kernel it
   // launched: the 2026-09-21 "green" split record was executing `pf_gdn_scan`.
   std::printf("gdn scan entry: %s\n", runtime::prefill::gdn_scan_entry_name());
@@ -318,7 +318,7 @@ int main(int argc, char** argv) {
                          got.conv_ring.size() / 2);
       // Only the rows this prompt actually wrote: [0, T) of each FA layer. Beyond T both
       // sides are the zeros reset() left, so including them would divide a band by
-      // 16384/T of exact agreement. Read through the engine's KvLayout (spec 12b): at
+      // 16384/T of exact agreement. Read through the engine's KvLayout: at
       // int8 a row is 256 int8 + an fp16 scale stored after every layer's rows, so the
       // band is over q * scale - the dequantised value, still in the rotated basis (the
       // rotation is the same on both sides, so it moves nothing the band compares).
@@ -372,11 +372,11 @@ int main(int argc, char** argv) {
       std::printf("  NAMED, EXPECTED CONTRIBUTORS (interfaces.md A22 / A25 / A9): gdn_chunk's\n"
                   "  chunked-vs-recurrent algebra, plus A25's ascending-k contraction inside\n"
                   "  pf_gdn_scan, together measured by gdn_chunk_test at gdn_state max rel\n"
-                  "  3.506e-02 / mean 1.197e-03; and ruling A9's bf16 q, which cannot move\n"
+                  "  3.506e-02 / mean 1.197e-03; and the bf16 q, which cannot move\n"
                   "  kv_k (k is bf16 on both paths) but does move the logits through the\n"
                   "  scores.\n");
 
-      // ---- 3. the GATE, ruling A26: determined rows exact, tie rows by
+      // ---- 3. the GATE: determined rows exact, tie rows by
       //         set-membership, teacher-forced after the first divergence ----
       std::vector<uint32_t> ids_prefill;
       runtime::Control* ctrl = eng.buffers().control.as<runtime::Control>();
@@ -439,7 +439,7 @@ int main(int argc, char** argv) {
           // equally correct paths; one where they are far apart is an error.
           // The number that separates those two readings is the top-2 GAP, on
           // each side, in units of the row's own scale -- so it is printed here
-          // and carried into the summary. Decode's is the one A26 rules on.
+          // and carried into the summary. Decode's is the one the bar rules on.
           auto gap = [&](const std::vector<float>& row, const char* who) {
             float b0 = -INFINITY, b1 = -INFINITY;
             uint32_t i0 = 0, i1 = 0;
@@ -492,7 +492,7 @@ int main(int argc, char** argv) {
     }
   }
 
-  std::printf("\n================ prefill self-consistency (ruling A26) ================\n");
+  std::printf("\n================ prefill self-consistency ================\n");
   std::printf("  the gate is the token columns alone; every band below is a diagnostic.\n"
               "  prompt  chunk  ids  det-exact  tie-agree  tie-member  undet  lead  first"
               "  logit-cos    decode gap   gdn max rel  gdn mean rel  ring max rel  kv_k max rel\n");

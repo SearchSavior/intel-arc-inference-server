@@ -1,4 +1,4 @@
-// tap_mean: a DFlash 2 drafter's tap row (plan 21-QFN-v3e Task 1) - after the combine that materialises layer l's
+// tap_mean: a DFlash 2 drafter's tap row - after the combine that materialises layer l's
 // output H, the mean of H's HC hyper-connection streams goes to tap row l: an fp32 sum, then one rounding to bf16
 // (the drafter's authors' capture: hidden_states.unflatten(-1, (HC, H)).mean(-2) on bf16, one rounding).
 //
@@ -7,7 +7,7 @@
 //
 // One work-item a hidden column of one row, grid (H, rows) - the row count is a launch argument, so one binary
 // serves the decode, verify and prefill lists. The mean's division by HC is exact in fp32 (HC a power of two), so
-// the fp32 sum then one bf16 rounding is the kernel's arithmetic. Not wired into any list yet (Task 2).
+// the fp32 sum then one bf16 rounding is the kernel's arithmetic. Not wired into any list yet.
 #include "bf16.h"
 
 #ifndef HC

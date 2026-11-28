@@ -1,6 +1,5 @@
-// Spec 21-QFN-v1c Task 2: the binaries a Qwen3.8-Flash-Next decode list binds (kernels::qwen4exp::decode_variants - the
-// names runtime/qwen4exp/qwen4exp_capture.cc forms) for every dense arm (ours int4 / Intel's bf16), head form,
-// attention form, PLE scale form and card count, against the ones src/kernels/CMakeLists.txt's spec 21-QFN-v1c block
+// the binaries a Qwen3.8-Flash-Next decode list binds (kernels::qwen4exp::decode_variants - the
+// names runtime/qwen4exp/qwen4exp_capture.cc forms) for every head form, attention form, PLE scale form and card count, against the ones src/kernels/CMakeLists.txt's block
 // builds (passed as arguments: tests/CMakeLists.txt's B70_Q4EXP_DECODE_KERNELS, `kernel_<name>`; the reused
 // binaries other blocks build - Qwen3.8's gdn_step_M1 / argmax, Kolibri's shared shapes - are in the list
 // too). Host only: a name the capture would ask for that no CMake line builds fails here on the Mac, not at capture
@@ -34,17 +33,10 @@ int main(int argc, char** argv) {
   CHECK(d.vocab == kq::kVocab && d.vocab_used == kq::kVocabUsed && d.qkvz_n() == kq::kQkvzN);
   CHECK(d.linear(model::Q4LinearId::GdnQkvz).shape.S == 1 && d.qkvg_s == 2 && d.gdn_out_s == 8 && d.o_s == 8);
   std::set<std::string> bound;
-  model::Qwen4ExpDesc intel = d;
-  intel.forms = {model::Q4Form::Bf16, model::Q4Form::Bf16, model::Q4Form::Bf16, 128};
-  model::Qwen4ExpDesc ours8 = d, intel8 = intel;   // PERF-66: the int8 hyper-connection mixers (B70_Q4_HC=int8)
-  ours8.hc_int8 = intel8.hc_int8 = true;
-  const model::Qwen4ExpDesc* forms[] = {&d, &intel, &ours8, &intel8};
-  for (const model::Qwen4ExpDesc* f : forms)
-    for (bool int8 : {false, true})
-      for (bool eager : {false, true})
-        for (bool two : {false, true})
-          for (bool ple_bf16 : {false, true})
-            for (const std::string& v : kq::decode_variants(*f, int8, eager, two, ple_bf16)) bound.insert(v);
+  for (bool int8 : {false, true})
+    for (bool two : {false, true})
+      for (bool ple_bf16 : {false, true})
+        for (const std::string& v : kq::decode_variants(d, int8, two, ple_bf16)) bound.insert(v);
   for (const std::string& v : bound)
     if (!built.count(v)) {
       std::fprintf(stderr, "the Qwen3.8-Flash-Next decode list binds %s, which no CMake line builds\n", v.c_str());
@@ -58,11 +50,12 @@ int main(int argc, char** argv) {
   // The names carry their shapes (a host / device disagreement names a binary that does not exist).
   CHECK(kq::hc_combine_norm_variant(1, kq::HcSrc::Slices, 4, true) == "q4_hc_combine_norm_M1_S4");
   CHECK(kq::hc_combine_norm_variant(1, kq::HcSrc::Y, 0, false) == "q4_hc_combine_norm_M1_Y_NN");
-  CHECK(kq::qsa_attn_variant(1, false) == "q4_qsa_attn_M1_T32" && kq::qsa_attn_variant(1, true) == "q4_qsa_attn_eager_M1");
+  CHECK(kq::qsa_attn_variant(1) == "q4_qsa_attn_M1_T32");
   CHECK(kq::route_variant(1) == "q4_route_M1_E512_T10_N528_L256");
-  CHECK(kq::hc_down_variant(true) == "gemv_bf16_M1_K10240_N336_C16_S16");
-  CHECK(kq::hc_down_variant(false, true) == "q4_hc_down_i8_M1_N320_KS32");
-  CHECK(kq::hc_up_mix_variant(1, true, true) == "q4_hc_up_mix_M1_I_Q8_B");
+  CHECK(kq::hc_down_variant(true) == "q4_hc_down_i8_M1_N336_KS32");
+  CHECK(kq::hc_down_variant(false) == "q4_hc_down_i8_M1_N320_KS32");
+  CHECK(kq::hc_up_mix_variant(1, true) == "q4_hc_up_mix_M1_I_Q8_B");
+  CHECK(kq::hc_up_mix_variant(1, true, false) == "q4_hc_up_mix_M1_I_B");   // the kernels test's bf16 comparison
   CHECK(kq::attn_prep_q4_variant(1, 1) == "attn_prep_M1_Q24KV2_S1");
   std::printf("qwen4exp_variant_names_test OK: %zu bound names, %zu binaries\n", bound.size(), built.size());
   return 0;

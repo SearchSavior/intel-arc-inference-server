@@ -1,5 +1,5 @@
-// Item 3e: the production flash against its frozen int8 control, every output byte.
-// 3h step 0 (--chunk-time): short chunks deep in a session, the int8 in-place flash versus
+// The production flash against its frozen int8 control, every output byte.
+// --chunk-time: short chunks deep in a session, the int8 in-place flash versus
 // the widening pair (kv8_widen over pos + C rows, then the raw flash) and the frozen control.
 #include <algorithm>
 #include <chrono>
@@ -45,7 +45,7 @@ void compare(pf_harness::Dev& d, l0::Kernel& fast, l0::Kernel& control,
   const auto part = pf_harness::random_f32(size_t(C) * 14336, pos + 1, 0.0f, 1.5f);
   auto dk = pf_harness::upload(d.ctx, d.imm, k);
   auto dv = pf_harness::upload(d.ctx, d.imm, v);
-  // 3j: --raw widens into ONE buffer laid out as the engine's PrefillScratch::kv8_raw_buffer - K's rows, then V's
+  // --raw widens into ONE buffer laid out as the engine's PrefillScratch::kv8_raw_buffer - K's rows, then V's
   // at k + max_len x 4 x 256 (attn_chunk_kv8) - at a max_len past the rows used, so the V offset is this test's to
   // catch: K and V exact, the gap between them and the tail untouched, and the flash below reads both from there.
   std::unique_ptr<l0::Mem> draw;
@@ -140,7 +140,7 @@ void compare(pf_harness::Dev& d, l0::Kernel& fast, l0::Kernel& control,
   }
 }
 
-// 3h step 0: one FA layer's attention for a C-row chunk at `pos`, as each path issues it,
+// One FA layer's attention for a C-row chunk at `pos`, as each path issues it,
 // sixteen times in one list (Qwen3.8's FA layers). Arms interleave in rotating order after
 // a warm-up; the medians and the paired ratios against the widening pair are printed.
 void chunk_time(pf_harness::Dev& d, l0::Kernel& inplace, l0::Kernel& raw, l0::Kernel& widen,

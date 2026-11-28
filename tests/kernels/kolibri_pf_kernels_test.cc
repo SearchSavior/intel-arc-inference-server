@@ -1,8 +1,8 @@
-// Spec 20d (K1 for the prefill): Kolibri-1's prefill kernels on the card, at the real shapes, against
+// K1 for the prefill: Kolibri-1's prefill kernels on the card, at the real shapes, against
 // tests/kernels/kolibri_pf_ref.h / kolibri_ref.h and against the dense prefill GEMMs the grouped ones are
 // built from. Needs a B70, no checkpoint (synthetic weights). Every binary is one
 // runtime/kolibri/kolibri_prefill.cc binds (kernels::kolibri names), plus pf_gemm_T0_SILU for the dense
-// comparison. Written blind on the Mac (validation queue row 26).
+// comparison. Written blind on the Mac.
 //
 //   1. the slabs: pf_int4_slab_dequant at q||k||v 2560 x 7168 (the int4 arm) and kol_pf_bf16_slab at o_proj
 //      6144 x 2560 (1024 + 1024 + 512) exact; the bf16 o_proj through pf_gemm_T0 rows within cosine
@@ -18,16 +18,14 @@
 //      shared expert's int4 block); GROUPED == DENSE, bitwise, per (token, slot): gate||up (every batch)
 //      against pf_gemm_T0_SILU over the chunk, down against rne(pf_gemm_T0) over the sorted h, for the
 //      busiest expert, expert 0 when routed and the shared expert; the combine exactly kolibri_pf_ref's;
-//      Review Focus 2: the chunk REVERSED leaves every (token, slot)'s h and y and every token's mo
-//      bitwise unchanged; replay bitwise; Review Focus 3: the shared expert alone (every routed weight 0):
+//      the chunk REVERSED leaves every (token, slot)'s h and y and every token's mo
+//      bitwise unchanged; replay bitwise; the shared expert alone (every routed weight 0):
 //      mo = the shared expert's down row, bitwise;
 //      and the sort at C = 2048 on the adversaries (all to 6 experts; the tile bound reached, 820 tiles);
-//   6. the flash attention (Review Focus 1), against flash_row (fp64; cosine >= 0.99999, spec 6 K1):
+//   6. the flash attention, against flash_row (fp64; cosine >= 0.99999):
 //      full at (pos, C) = (0, 2048), (2048, 2048), (30000, 2048), (60000, 2048); sliding at c0 = 0, 1000,
-//      4396 (wrapped), a tail chunk (1001, 300) and single rows (5000, 1), rows 0, 1, 7, 23, 511, 512, 513
-//      and C - 1; the EAGER build against eager_window (0.9999; the rounding points, not the sum order:
-//      the rounding-point rule) and fp64 (0.999); a chunk split at a multiple of 64 bitwise (rows of (1000, 2048) ==
-//      rows of (1064, 1984)), and replay bitwise.
+//      4396 (wrapped), a tail chunk (1001, 300) and single rows (5000, 1), rows 0, 1, 7, 23, 511, 512, 513;
+//      a chunk split at a multiple of 64 bitwise (rows of (1000, 2048) == rows of (1064, 1984)), and replay bitwise.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -432,7 +430,7 @@ void moe_block(Dev& dv, const std::vector<uint16_t>& x, const std::vector<uint32
   std::vector<uint16_t> mo_ref(size_t(C) * H);
   kp::combine(routes.data(), st, w.y.data(), mo_ref.data(), C);
   CHECK(w.mo == mo_ref);
-  // Review Focus 2: the chunk reversed
+  // the chunk reversed
   std::vector<uint16_t> xr(x.size(), 0);
   std::vector<uint32_t> rtr(routes.size(), 0);
   for (uint32_t t = 0; t < C; ++t) {
@@ -457,7 +455,7 @@ void moe_block(Dev& dv, const std::vector<uint16_t>& x, const std::vector<uint32
   dv.imm.copy(b.rt.ptr(), routes.data(), routes.size() * 4);
   const Walked again = moe_walk(dv, b, C);
   CHECK(again.mo == w.mo && again.h == w.h && again.y == w.y);
-  // Review Focus 3: the shared expert alone - every routed weight 0, so mo = rne(0 + shared row) = that row
+  // the shared expert alone - every routed weight 0, so mo = rne(0 + shared row) = that row
   std::vector<uint32_t> zw = routes;
   for (uint32_t t = 0; t < C; ++t)
     for (uint32_t j = 0; j < kk::kTopK; ++j) zw[size_t(t) * 32 + 8 + j] = 0u;
@@ -518,7 +516,7 @@ void flash(Dev& dv) {
   std::vector<float> q = rf32(size_t(kC) * QN, -1.f, 1.f, 54);
   for (float& v : q) v = rf(v);   // kol_attn_prep's q are bf16 values
   l0::Mem dq = dv.up(q), out = dv.zeros(size_t(kC) * QN * 2), out2 = dv.zeros(size_t(kC) * QN * 2);
-  double worst_flash = 1.0, worst_eager = 1.0, worst_eager64 = 1.0;
+  double worst_flash = 1.0;
   for (const Case& c : cases) {
     const uint16_t* hk = c.sliding ? kring.data() : kf.data();
     const uint16_t* hv = c.sliding ? vring.data() : vf.data();
@@ -528,47 +526,36 @@ void flash(Dev& dv) {
     for (uint32_t r : {1u, 7u, 23u, 511u, 512u, 513u})
       if (r < c.C) rows.push_back(r);
     const uint32_t hstep = c.sliding ? 1 : 3;
-    for (int eager = 0; eager <= 1; ++eager) {
-      dv.go(kk::pf_flash_variant(c.sliding, eager), "kol_pf_flash_attn", (c.C + 7) / 8, KVH, QH / KVH / kk::kPfHpw,
+    {
+      dv.go(kk::pf_flash_variant(c.sliding), "kol_pf_flash_attn", (c.C + 7) / 8, KVH, QH / KVH / kk::kPfHpw,
             {PtrArg(dq.ptr()), PtrArg(K), PtrArg(V), PtrArg(out.ptr()), arg_val(c.pos), arg_val(c.C)});
       const std::vector<uint16_t> o = dv.rd<uint16_t>(out, size_t(c.C) * QN);
       for (uint32_t r : rows)
         for (uint32_t h = 0; h < QH; h += hstep) {
           const uint16_t* got = o.data() + (size_t(r) * QH + h) * HD;
           const std::vector<double> want = kp::flash_row(q.data(), hk, hv, c.pos, c.C, r, c.sliding, h);
-          if (!eager) {
-            worst_flash = std::min(worst_flash, cosine16(want.data(), got, HD));
-          } else {
-            worst_eager64 = std::min(worst_eager64, cosine16(want.data(), got, HD));
-            const kp::EagerRow e = kp::eager_row(q.data() + (size_t(r) * QH + h) * HD, hk, hv, c.pos + r, c.sliding, h);
-            std::vector<double> ed(HD);
-            for (uint32_t d = 0; d < HD; ++d) ed[d] = f32(e.o[d]);
-            worst_eager = std::min(worst_eager, cosine16(ed.data(), got, HD));
-          }
+          worst_flash = std::min(worst_flash, cosine16(want.data(), got, HD));
         }
       if (c.pos == 1000 && c.sliding) {
         // replay bitwise; a chunk split at a multiple of 64: rows 64.. of (1000, 2048) == rows of (1064, 1984)
-        dv.go(kk::pf_flash_variant(c.sliding, eager), "kol_pf_flash_attn", (c.C + 7) / 8, KVH, QH / KVH / kk::kPfHpw,
+        dv.go(kk::pf_flash_variant(c.sliding), "kol_pf_flash_attn", (c.C + 7) / 8, KVH, QH / KVH / kk::kPfHpw,
               {PtrArg(dq.ptr()), PtrArg(K), PtrArg(V), PtrArg(out2.ptr()), arg_val(c.pos), arg_val(c.C)});
         CHECK(dv.rd<uint16_t>(out2, size_t(c.C) * QN) == o);
         std::vector<float> q2(q.begin() + size_t(64) * QN, q.end());
         q2.resize(q.size(), 0.0f);
         l0::Mem dq2 = dv.up(q2);
-        dv.go(kk::pf_flash_variant(c.sliding, eager), "kol_pf_flash_attn", (c.C - 64 + 7) / 8, KVH, QH / KVH / kk::kPfHpw,
+        dv.go(kk::pf_flash_variant(c.sliding), "kol_pf_flash_attn", (c.C - 64 + 7) / 8, KVH, QH / KVH / kk::kPfHpw,
               {PtrArg(dq2.ptr()), PtrArg(K), PtrArg(V), PtrArg(out2.ptr()), arg_val(c.pos + 64), arg_val(c.C - 64)});
         const std::vector<uint16_t> o2 = dv.rd<uint16_t>(out2, size_t(c.C - 64) * QN);
         CHECK(std::equal(o2.begin(), o2.end(), o.begin() + size_t(64) * QN));
       }
     }
-    std::printf("   (%s, pos %5u, C %4u): flash worst %.7f, eager worst %.7f vs eager_window / %.6f vs fp64\n",
-                c.sliding ? "sliding" : "full", c.pos, c.C, worst_flash, worst_eager, worst_eager64);
+    std::printf("   (%s, pos %5u, C %4u): flash worst %.7f vs fp64\n",
+                c.sliding ? "sliding" : "full", c.pos, c.C, worst_flash);
   }
   CHECK(worst_flash >= 0.99999);
-  CHECK(worst_eager >= 0.9999);
-  CHECK(worst_eager64 >= 0.999);
   std::printf("6. flash attention at GQA 12: sliding over the ring (window 513) and full to depth 62048: default %.7f "
-              "(bar 0.99999), eager %.6f vs eager_window (0.9999) / %.6f vs fp64 (0.999); a split at 64 and replay "
-              "bitwise\n", worst_flash, worst_eager, worst_eager64);
+              "(bar 0.99999); a split at 64 and replay bitwise\n", worst_flash);
 }
 
 }  // namespace

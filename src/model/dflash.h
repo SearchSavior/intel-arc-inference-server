@@ -7,11 +7,11 @@
 #include "common/json.h"
 #include "model/model_desc.h"
 
-// Spec 19b: a DFlash / DFlash 2 drafter (spec 19 §2) as data - the checkpoint's config.json held to the semantics
+// a DFlash / DFlash 2 drafter as data - the checkpoint's config.json held to the semantics
 // tools/oracle/dflash_ref.py ports from vLLM (`config_from_dict`, `resolve_layer_attention`), and the drafter held
 // to the target it drafts for. Host only (no device, no file I/O beyond what the caller parsed).
 //
-// One descriptor covers both versions, switched by the checkpoint's config (Review Focus 5): DFlash 2
+// One descriptor covers both versions, switched by the checkpoint's config: DFlash 2
 // (`DFlash2DraftModel`, or a dflash_config naming `selector_rank` / `conv_kernel_size`) adds the two grouped
 // convolutions per layer and the candidate selector; DFlash (v1, `DFlashDraftModel`) has neither and drafts each
 // mask row from its own logits.
@@ -24,8 +24,8 @@
 // group that does not divide the hidden size, a block below 2 rows.
 namespace model {
 
-// Whose semantics a drafter follows. Vllm: spec 19's (DFlash / DFlash 2 from vLLM's qwen3_dflash*.py - every field
-// below). (1 was spec 23f's Muse form, dropped with Muse-Glimmer on 2026-10-27; 2 another dropped model's form.)
+// Whose semantics a drafter follows. Vllm: (DFlash / DFlash 2 from vLLM's qwen3_dflash*.py - every field
+// below). (1 was Muse form, dropped with Muse-Glimmer on 2026-10-27; 2 another dropped model's form.)
 //
 // Kolibri DSpark: DSpark (`DSparkDraftModel`, a vllm-project/speculators 0.8 checkpoint - intuit/Kolibri-1-dspark beside
 // Kolibri-1; vLLM's qwen3_dspark.py + spec_decode/dspark/speculator.py, its config through transformers_utils/configs/
@@ -95,7 +95,7 @@ struct DFlashTargetShape {
 
 // config.json -> the descriptor (refusals above). `architectures[0]` must be DFlashDraftModel or DFlash2DraftModel
 // - or DSparkDraftModel.
-// Kolibri DSpark: DSparkDraftModel (the speculators form above), refused by name besides 19b's rules: no
+// Kolibri DSpark: DSparkDraftModel (the speculators form above), refused by name besides DFlash's rules: no
 // transformer_layer_config, sample_from_anchor not true (absent is refused too: speculators' default is true, vLLM's
 // update_dspark reads false), a markov_head_type other than vanilla, markov_rank 0, a quantization_config (bf16 first),
 // sliding_window_non_causal true, tie_word_embeddings, aux_hidden_state_layer_ids holding 0, and a target_hidden_size that
@@ -105,7 +105,7 @@ DFlashDesc dflash_desc_from_config(const common::json::Value& config_json);
 bool is_dflash_architecture(const std::string& architecture);
 inline constexpr const char* kDSparkArchitecture = "DSparkDraftModel";
 
-// The drafter held to its target (spec 19 §2, plan 19b Task 1): it shares the target's embedding and lm_head, so
+// The drafter held to its target: it shares the target's embedding and lm_head, so
 // its hidden size must be the target's and its vocab_size the target's head rows (`target_vocab_rows`); every tap
 // layer must exist (target_layer_ids[i] < target.layers - the residual after the last layer is the pre-final-norm
 // hidden, a legal tap); a declared num_target_layers must equal target.layers; the mask id must be a row of the shared
@@ -117,21 +117,21 @@ void check_dflash_target(const DFlashDesc& d, const DFlashTargetShape& target);
 // each refusal naming the key: the DSpark form, hidden 2560, 20 / 4 heads x 128, intermediate 6144, every layer sliding
 // at 2048 (|q - k| <= 2047) and causal, block 8, 5 taps, Markov rank 256, rms_norm_eps 1e-6, vocabulary 128000.
 void check_dspark(const DFlashDesc& d);
-// PERF-53 (plan 21-QFN-v3b): Qwen3.8-Flash-Next's drafter (incoai/Qwen3.8-Flash-Next-DFlash2) is the one its kernels
+// Qwen3.8-Flash-Next's drafter (incoai/Qwen3.8-Flash-Next-DFlash2) is the one its kernels
 // are built for (kernels::dflash::kFlashNext) - before the device, each refusal naming the key: DFlash 2 (vLLM form),
 // hidden 2560, 32 / 8 heads x 128, intermediate 7680, every layer sliding at 2048 and non-causal, block 8, the taps
 // 5 / 15 / 25 / 35 / 45 (each the mean of the target's four hyper-connection streams after that layer: the authors' capture),
 // convolutions 16 x 2 taps, selector rank 256 / top 16, rms_norm_eps 1e-6, vocabulary 248320, mask 248077.
 void check_flash_next_dflash(const DFlashDesc& d);
 inline const std::vector<uint32_t> kFlashNextDflashTaps = {5, 15, 25, 35, 45};
-// Plan 41k: Inkling 2 Mini's DFlash 2 drafter (incoai/Inkling-2-Mini-DFlash2) is the one its kernels are built for
+// Inkling 2 Mini's DFlash 2 drafter (incoai/Inkling-2-Mini-DFlash2) is the one its kernels are built for
 // (kernels::dflash::kInkling) - before the device, each refusal naming the key in plain words: DFlash 2, hidden 2304
 // (the target's), 32 / 8 heads x 128, intermediate 6912, every layer sliding at most 2048 and non-causal, block 8,
 // target_layer_ids exactly 5, 23, 41, 48 against Inkling's 48 layer visits (the engine's four tap slots),
 // selector_softcap_mode after_correction, convolutions 16 x 2 taps, selector rank 256 / top 16, rms_norm_eps 1e-6,
 // vocabulary 201024 (the target's embedding rows), the mask id a live token (below 200058).
 void check_inkling_dflash2(const DFlashDesc& d);
-// Spec 19 v3c: one `--parallel tp` card's half of a drafter (runtime::dflash::TpDFlashDrafter) - half the q and kv heads
+// one `--parallel tp` card's half of a drafter (runtime::dflash::TpDFlashDrafter) - half the q and kv heads
 // and half the MLP; every other field the whole drafter's (its hidden, layers, taps, window, convolutions, selector,
 // vocabulary). Throws unless the heads and the MLP halve into whole 16-row tiles.
 DFlashDesc dflash_tp_card_desc(const DFlashDesc& d);

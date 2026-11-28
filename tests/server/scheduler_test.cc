@@ -1,4 +1,4 @@
-// Spec 13 B4 (plan 13b Task 1, Review Focus 1-5): the batching scheduler against a mock
+// the batching scheduler against a mock
 // batched engine (tests/server/mock.h, MockBatchEngine), host only. Every request's ids
 // must equal the same request served alone; the cases cover streaming order, per-row
 // stops, disconnects, per-request seeds, the bounded queue, the prefix plan taken at the
@@ -130,7 +130,7 @@ void same_as_alone(const char* what, const Spec& spec, const Out& got, uint32_t 
   CHECK_EQ(got.fin.completion_tokens, static_cast<uint32_t>(got.ids.size()));
 }
 
-// B1 at the scheduler, streaming order, Review Focus 4 (per-request seeds).
+// B1 at the scheduler, streaming order, (per-request seeds).
 void test_batch_independence() {
   const std::vector<Spec> specs = {
       {P(1, 10), 30, {}},
@@ -170,7 +170,7 @@ void test_batch_independence() {
   std::printf("batch independence and seeds: 4 rows in one step, each equal to its run alone\n");
 }
 
-// Review Focus 2: EOS, max_tokens and a stop string each end only their own row; every
+// EOS, max_tokens and a stop string each end only their own row; every
 // finished slot's final state is snapshotted before the slot is reused.
 void test_per_row_stops() {
   MockBatchEngine eng(3);
@@ -225,7 +225,7 @@ void test_per_row_stops() {
               "final state snapshotted before reuse\n");
 }
 
-// Review Focus 1: a disconnect frees the slot at the next tick; the others keep going.
+// a disconnect frees the slot at the next tick; the others keep going.
 void test_disconnect() {
   MockBatchEngine eng(2);
   configure(eng);
@@ -292,7 +292,7 @@ void test_disconnect() {
               "threaded cancel ends after %u ids\n", e_fin.completion_tokens);
 }
 
-// Review Focus 5: the bounded queue, and the prefix plan taken at the slot grant.
+// the bounded queue, and the prefix plan taken at the slot grant.
 void test_queue_and_plan_at_grant() {
   {
     MockBatchEngine eng(2);
@@ -353,7 +353,7 @@ void test_queue_and_plan_at_grant() {
   }
 }
 
-// Spec 13 §8: batched admission holds a burst, then prefills it in one call. Spec 31: the same with the slots' lengths
+// batched admission holds a burst, then prefills it in one call. The same with the slots' lengths
 // as one page pool (`pool`).
 void test_batched_admission(bool pool = false) {
   double now = 0;
@@ -399,11 +399,11 @@ void test_batched_admission(bool pool = false) {
   std::printf("batched admission%s: a 3-request burst held 5 ms then one prefill call\n", pool ? " (a page pool)" : "");
 }
 
-// Review Focus 3 / B4 fairness: a running request's worst inter-token gap (mock ticks: a
+// Fairness: a running request's worst inter-token gap (mock ticks: a
 // decode step costs 1, prefill 32 ids per tick) while a 32k prompt prefills.
 double worst_gap(Admission a, uint32_t chunk, uint32_t* ttft_ticks, bool pool = false) {
   MockBatchEngine eng(4, 40000);
-  if (pool) eng.pool = 4 * eng.maxlen / eng.blk;   // spec 31: the four slots' positions as one pool
+  if (pool) eng.pool = 4 * eng.maxlen / eng.blk;   // the four slots' positions as one pool
   SchedulerOptions o = opts(chunk, a);
   o.burst_hold_s = 0;
   Scheduler s(eng, o);
@@ -436,7 +436,7 @@ void test_fairness() {
   CHECK(g512 <= 512.0 / 32 + 1 + 1e-9);
   CHECK(g2048 <= 2048.0 / 32 + 1 + 1e-9);
   CHECK(gb >= 32768.0 / 32);
-  // Spec 31: a page pool changes nothing here.
+  // a page pool changes nothing here.
   uint32_t t;
   CHECK_EQ(worst_gap(Admission::Interleave, 512, &t, true), g512);
   CHECK_EQ(t, ttft[0]);
@@ -501,7 +501,7 @@ void test_eos_rules_and_errors() {
 }
 
 
-// ---- Plan 13b Task 2: the scheduler catches up with the server ---------------------------
+// ---- the scheduler catches up with the server ---------------------------
 
 // Per-slot lengths: a request goes to a free slot it fits, its max_tokens clamped to that
 // slot's room; a prompt no slot fits is refused at submit.
@@ -537,7 +537,7 @@ void test_slot_lengths() {
   std::printf("slot lengths: a 100-id prompt skips the 64-position slot; max_tokens clamped to the slot's room\n");
 }
 
-// --prefix-split-last (Review Focus 3): the prompt is prefilled to len - 1, the prompt-end
+// --prefix-split-last: the prompt is prefilled to len - 1, the prompt-end
 // snapshot taken there, the last id replayed; a later request whose prompt diverges at the
 // last id restores at len - 1 on another slot.
 void test_split_last() {
@@ -606,7 +606,7 @@ std::vector<uint32_t> repetitive(uint32_t key, uint32_t n) {
   return p;
 }
 
-// Prompt lookup per request (Review Focus 4): the ids equal the plain run's; each slot's
+// Prompt lookup per request: the ids equal the plain run's; each slot's
 // drafts come from its own request's ids only; a request's K sequence and acceptance are the
 // same alone and in company.
 void test_lookup_per_request() {
@@ -674,7 +674,7 @@ void test_lookup_per_request() {
               "alone (%u / %u drafts kept)\n", outs[0].fin.spec_accepted, outs[0].fin.spec_drafted);
 }
 
-// Review Focus 2: a failure on one card (SlotsFailed) ends that slot's request only.
+// a failure on one card (SlotsFailed) ends that slot's request only.
 void test_slot_failure() {
   {
     MockBatchEngine eng(2);
@@ -712,7 +712,7 @@ void test_slot_failure() {
 // The engine's prefill cut and the overlapped prefill: a replica engine's chunks end where
 // its card's one call would cut, and each prefill call runs beside the other card's step.
 void test_prefill_cut_and_overlap() {
-  // Review (plan 13b): a card's prefill must not slow the other card's decode. Each chunk keeps its card busy for
+  // Review: a card's prefill must not slow the other card's decode. Each chunk keeps its card busy for
   // 5 polls (6 ticks); A, decoding, still gets one id EVERY tick while B's 30 ids prefill in 8 / 8 / 8 / 6.
   MockBatchEngine eng(2, 4096);
   configure(eng);
@@ -752,7 +752,7 @@ void test_prefill_cut_and_overlap() {
               b_prefill_ticks);
 }
 
-// Review (plan 13b): two prompts arriving together prefill at the same time, one on each card.
+// Review: two prompts arriving together prefill at the same time, one on each card.
 void test_parallel_prefill() {
   MockBatchEngine eng(2, 4096);
   configure(eng);
@@ -782,7 +782,7 @@ void test_parallel_prefill() {
   std::printf("parallel prefill: two prompts prefilled side by side, 3 chunks each\n");
 }
 
-// Review (plan 13b): a callback that throws ends its own request with Error and nothing else - mid-step beside the
+// Review: a callback that throws ends its own request with Error and nothing else - mid-step beside the
 // other slot's prefill in flight, and beside another row of the same step; on_done throwing changes nothing either.
 void test_callback_throws() {
   {
@@ -851,7 +851,7 @@ void test_callback_throws() {
 
 }  // namespace
 
-// Spec 12b: PrefixSlots keys its cache by the batched engine's KV form, as PrefixSession
+// PrefixSlots keys its cache by the batched engine's KV form, as PrefixSession
 // does for EngineIface, so a bf16 entry is never restored into an int8 engine.
 void test_kv_form() {
   struct Int8Engine : MockBatchEngine {
@@ -868,11 +868,11 @@ void test_kv_form() {
   std::printf("kv form: PrefixSlots keys by the engine's KV form OK\n");
 }
 
-// PERF-91: with an engine that peeks (pending_id), each request's first id goes out after the prompt's last chunk,
+// with an engine that peeks (pending_id), each request's first id goes out after the prompt's last chunk,
 // before the first step - plain and speculative - and every request ends exactly as without the peek: the same ids,
 // reasons and engine calls, also when the first id ends it (EOS, max_tokens 1, a stop string at once). The chunk that
 // ends the prompt carries the request's sampling: a sampled request's first id is drawn there.
-// Spec 31 (`pool`): the same with the slots' lengths as one page pool.
+// `pool`: the same with the slots' lengths as one page pool.
 void test_first_id_peek(bool pool = false) {
   const std::vector<Spec> specs = {
       {P(1, 10), 12, {}},
@@ -933,7 +933,7 @@ void test_first_id_peek(bool pool = false) {
               "speculative; a sampled first id drawn at the prompt's end\n", pool ? " (a page pool)" : "");
 }
 
-// Plan 31 Task 13: the per-step draft choice without lookup inside MTP (SchedulerOptions::step_k alone) - greedy rows
+// the per-step draft choice without lookup inside MTP (SchedulerOptions::step_k alone) - greedy rows
 // of a speculative engine run StepK, batched and alone, and every request gives the ids it gives alone.
 void test_step_k_without_lookup() {
   const std::vector<Spec> specs = {{P(1, 10), 30, {}}, {P(2, 6), 20, {}}};
@@ -950,7 +950,7 @@ void test_step_k_without_lookup() {
   std::printf("the per-step draft choice without lookup inside MTP: each request as alone\n");
 }
 
-// ---- Spec 31 (plan 31 Task 6): admission by free KV pages, idle sessions evicted to the prefix cache ------------
+// ---- admission by free KV pages, idle sessions evicted to the prefix cache ------------
 
 // The fixed slots' lengths as one pool: a request may grow past any one slot's length; a prompt past the cap is
 // refused at submit as before.
@@ -1143,7 +1143,7 @@ void test_pool_shared_first_id() {
               "card for their pages and its next turn restored %u positions\n", ol2.fin.cached_tokens);
 }
 
-// Spec 31 §9 (plan 31 Task 8): requests with the same start share read-only pages. B starts as A's prompt does: its
+// requests with the same start share read-only pages. B starts as A's prompt does: its
 // restore maps A's live pages instead of copying the blocks in, and B's ids are those of B alone. A's next turn
 // rewrites its history inside the shared pages - its writes go to pages of its own (the mock refuses a write into a
 // shared page) - and B continues unchanged; a third conversation takes A's slot while B still reads the pages; when
@@ -1201,7 +1201,7 @@ void test_pool_shared_pages() {
 // Every sequence running and no page free: the growing request ends with "length" where its pages end; the other
 // finishes unchanged, plain and with the first id peeked. A prompt that fits the cap but not the free pages waits, and is served when pages return.
 void test_pool_full() {
-  // With the first id peeked too (PERF-91): the reservation covers the first step, so no request ends for want of a
+  // With the first id peeked too: the reservation covers the first step, so no request ends for want of a
   // page right after its first id went out.
   for (const bool peek : {false, true}) {
     MockBatchEngine eng(2, 4096);

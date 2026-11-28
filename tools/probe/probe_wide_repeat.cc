@@ -1,4 +1,4 @@
-// Open-work 28: is the one-card 16-row verify list deterministic? One engine (MTP head, int8 head, bf16 KV), a prompt
+// is the one-card 16-row verify list deterministic? One engine (MTP head, int8 head, bf16 KV), a prompt
 // prefilled, its state saved; then `runs` times: the state restored, the pending id and 15 drafts (the prompt's own
 // ids after a copy point, so the rows are a plausible copy), verify(15) - and every run's verify ids, the hh rows the
 // list wrote (the rows' post-final-norm hidden) and the head's K rows of the 16 positions compared bitwise with the

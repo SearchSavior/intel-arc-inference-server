@@ -86,14 +86,14 @@
 // a correctness one. What *is* a correctness argument is the slot disjointness:
 // a work-group writes slots `(pos+m) % 16` for `m < n_active` and reads slots
 // `(pos−1) % 16`, `(pos−2) % 16`, `(pos−3) % 16`; with ring depth 16 >= M + 3
-// those sets cannot intersect (plan 1 §9.4), so **no work-group ever reads a
+// those sets cannot intersect, so **no work-group ever reads a
 // slot any work-group is writing this step** and the missing cross-work-group
 // barrier is not needed. Within a work-group each work-item reads its own
 // channel's history before the loop that writes it, and the newer window slots
 // come from its own registers, not from the ring.
 //
 // ---------------------------------------------------------------------------
-// Rounding discipline (plan 3 Task 2's preamble, op by op)
+// Rounding discipline (preamble, op by op)
 // ---------------------------------------------------------------------------
 //   * `raw_b = rne_bf16(qkvz_partials[…])` - the qkv linear's bf16 output (S = 1,
 //     so the split-K sum is a single term; it is still rounded, because that
@@ -154,7 +154,7 @@
 
 // The model's dimensions (model::ModelDesc). Unset GDN_K_HEADS / GDN_V_HEADS (every
 // Qwen3.8 and Agnes command line, unchanged) they are Qwen3.8's, spelled token for
-// token as they always were. Spec 15c: another model's heads come in as
+// token as they always were. Another model's heads come in as
 // -DGDN_K_HEADS / -DGDN_V_HEADS and the widths follow from them (Ornith 16 / 32:
 // conv rows 8192, qkv||z 12288, b at column 32, 2 v-heads per k-head) - the binary is
 // named `_GK<k>V<v>` (kernels::gdn_suffix).
@@ -168,7 +168,7 @@
 #define K_OFF 2048
 #define V_OFF 4096
 #ifndef RING
-#define RING 32           /* conv ring depth (runtime::DecodeBuffers::kConvRing; open-work 28: 32 for the 16-row verify) */
+#define RING 32           /* conv ring depth (runtime::DecodeBuffers::kConvRing; 32 for the 16-row verify) */
 #endif
 #define AB_STRIDE 128     /* ab_out row: a at [0,48), b at [48,96), zero-padded to 128 */
 #define B_OFF 48
@@ -203,11 +203,11 @@
 #define Q_SCALE 0.08838834764831845f   /* 1/sqrt(128), applied to q in fp32 */
 
 #if M + 3 > RING
-#error "gdn_step: the conv ring must be at least M + 3 deep (plan 1 §9.4)"
+#error "gdn_step: the conv ring must be at least M + 3 deep"
 #endif
 
 // ---------------------------------------------------------------------------
-// SPEC_SLOTS (spec 8 §3.4, plan 8b): the MTP verify step's per-row state
+// SPEC_SLOTS: the MTP verify step's per-row state
 // ---------------------------------------------------------------------------
 // Undefined, this file is byte for byte the kernel above: the state is read from
 // `state` and written back once, after the last row. Defined, the kernel takes an
@@ -231,7 +231,7 @@
 #ifndef SPEC_SLOT_STRIDE
 #error "gdn_step SPEC_SLOTS: SPEC_SLOT_STRIDE (floats per slot) must be defined"
 #endif
-// N_SLOTS: 4 for spec 8's lists (every existing command line leaves it unset); spec 19a's
+// N_SLOTS: 4 for lists (every existing command line leaves it unset); the
 // verify probe at M = 5..8 builds `gdn_step_slots_M<M>_N8` with -DN_SLOTS=8
 // (kernels::gdn_step_slots_variant's `slots`).
 #ifndef N_SLOTS
@@ -246,7 +246,7 @@ inline __global float* slot_base(__global float* s0, __global float* spec, uint 
 #endif
 
 // ---------------------------------------------------------------------------
-// BATCH_ROWS (spec 13 §9, plan 13a): rows of different sequences
+// BATCH_ROWS: rows of different sequences
 // ---------------------------------------------------------------------------
 // Undefined, this file is byte for byte the kernels above (no existing command line defines it). Defined, the
 // kernel takes three more arguments - `state_pool`, `ring_pool` and the row table `rows` (runtime::BatchRowTable,
@@ -313,11 +313,11 @@ inline bool run_start(__global const uint* rows, uint m) {
 #if !defined(CTRL_PEND) || !defined(PEND_PAR)
 #error "gdn_step DEFERRED: CTRL_PEND and PEND_PAR (bytes a parity) must be defined"
 #endif
-#define PR 64                                      /* rows a step can leave: the verify lists' up to 64 (spec 32) */
+#define PR 64                                      /* rows a step can leave: the verify lists' up to 64 */
 #if M > PR
 #error "gdn_step DEFERRED: at most PR rows a step"
 #endif
-// ROW0 (spec 32 §5.4; undefined on every other command line): a link of the 32- / 64-row lists' chain of 16-row
+// ROW0 (undefined on every other command line): a link of the 32- / 64-row lists' chain of 16-row
 // launches. The build is M 16; launch ROW0 runs the list's rows ROW0 .. ROW0 + 15 (the host binds the partials, a||b
 // and gdn_o at that row) at position pos + ROW0, and takes two more arguments: `state_x`, the scratch state, and
 // `conv_x`, the conv scratch [48 rows][CONV_ROWS] of rows 16.. (the 32-deep ring keeps rows 0..15 only, so a rejected
@@ -339,7 +339,7 @@ inline bool run_start(__global const uint* rows, uint m) {
 #define PEND_S_OFF (PR * (KHEADS + HEADS) * DIM / 2)   /* floats: then {decay, beta} [PR][HEADS] */
 inline __global ushort* pend_at(__global uchar* p, uint par) { return (__global ushort*)(p + (size_t)par * PEND_PAR); }
 #endif
-// BATCH_ROWS with DEFERRED (plan 40a Task 2): a row step whose sequences keep their state by replay. Each run - a
+// BATCH_ROWS with DEFERRED: a row step whose sequences keep their state by replay. Each run - a
 // sequence's rows - is the one-sequence DEFERRED build's step on that sequence: at its first row the tile is read from
 // its ONE state (index `src`), the sequence's committed rows are replayed from its own pending rows (`pend` + slot x
 // PEND_SEQ, the layer's slice there; count and parity from the row's word BROW_PEND, the sequence's Control::gdn_pend
@@ -350,13 +350,13 @@ inline __global ushort* pend_at(__global uchar* p, uint par) { return (__global 
 // builds are: a work-item reads and writes only its own cells of a state, a run's pending rows (parity par) are
 // written by no work-group of this launch, and two runs never share a sequence (check_rows).
 //
-// WIDE_ROWS (plan 40a Task 3; with BATCH_ROWS and DEFERRED at M 8 or 16): the row lists of 16 and 32 rows. Their SLM
+// WIDE_ROWS (with BATCH_ROWS and DEFERRED at M 8 or 16): the row lists of 16 and 32 rows. Their SLM
 // at 32 rows (the rows' q / k / v and norms) passes a work-group's 64 KB, so the build stays at M rows a work-group and
 // the list's runs (each at most 8 rows) go in chunks of whole runs: grid dimension 2 is the chunk, chunk z the z-th of
 // the runs packed greedily in row order into at most M rows (a chunk closes before the run that would pass M). Every
 // work-group finds its chunk from the table itself (n_active <= WIDE_ROWS rows) and runs it as the M build runs its
 // rows - the partials, a||b, gdn_o and the table at the chunk's first row - so a run's arithmetic is the deferred row
-// build's at any width. Task 3's lever: M 8 - a work-group a run of up to 8 rows (34 KB of SLM, three work-groups an Xe
+// build's at any width. lever: M 8 - a work-group a run of up to 8 rows (34 KB of SLM, three work-groups an Xe
 // core) instead of two runs at M 16 (49 KB, two), which doubled the 32-row step's waves; the host launches a chunk a
 // sequence (a chunk holds at least one run).
 #ifdef WIDE_ROWS
@@ -366,7 +366,7 @@ inline __global ushort* pend_at(__global uchar* p, uint par) { return (__global 
 #endif
 
 // ---------------------------------------------------------------------------
-// NORMS_BATCHED (spec 19 v3d Task 3): the SPEC_SLOTS builds at M >= 2, and (verify-cost-m8) every DEFERRED build
+// NORMS_BATCHED: the SPEC_SLOTS builds at M >= 2, and (verify-cost-m8) every DEFERRED build
 // ---------------------------------------------------------------------------
 // The rows' l2norms do not depend on the state, so these builds take every row's two trees before the recurrence:
 // the same terms, the same pairwise tree and the same rounding as a row's own (each row keeps its own SLM row), with
@@ -457,7 +457,7 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
   __local float o_red[SG][CHUNK_V];        // o  band partials
 #endif
 #ifdef DEFERRED
-  // Spec 32e: the replayed rows' kf, REP_ROWS at a time (a replay of up to PR = 64 rows reloads it every REP_ROWS rows;
+  // the replayed rows' kf, REP_ROWS at a time (a replay of up to PR = 64 rows reloads it every REP_ROWS rows;
   // the rows run in the same order, so nothing but the SLM size changes - [PR] rows took the 16-row and first-link
   // builds from 4.9 to 9.8 ms a token, measured).
 #define REP_ROWS 16

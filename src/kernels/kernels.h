@@ -19,7 +19,7 @@ std::string resolve_kernel_dir(const std::string& compiled, const std::string& e
 const std::string& kernel_dir();
 // Absolute path of a compiled device binary by variant name.
 std::string path(const std::string& variant);
-// PERF-108: gemv.cl's in-work-group K split (GEMV_KSL) of a shape, at every M. A tensor parallel card's qkv||z (Qwen3.8
+// gemv.cl's in-work-group K split (GEMV_KSL) of a shape, at every M. A tensor parallel card's qkv||z (Qwen3.8
 // 5120 x 8192 L1, Qwen3.8-Flash-Next 2560 x 8192 L0, both S 1 - gdn_step and the gated head read one slice) launches
 // N / 16 = 512 sub-groups, a quarter of what the card holds, and read at 394 GB/s; four K-slice sub-groups a column tile
 // make 2,048 on the same grid. The name carries _KS<n> and the work-group is 64 x n (gemv_wg_size), so a binary built
@@ -40,7 +40,7 @@ inline std::string gemv_variant(unsigned M, unsigned K, unsigned N, unsigned S, 
 // the kernel's `COLS_PER_WG` and `KSPLIT` (src/kernels/gemv_bf16.cl); together
 // they fix the compiled variant's name, the work-group size
 // (`cols * ksplit` lanes) and the grid (`N / cols` work-groups). `{64, 1}` is
-// what every bf16 GEMV was compiled at until spec 1.5's lever L2.
+// what every bf16 GEMV was compiled at until the retiling.
 //
 // **The choice is a function of `N` and lives here** so that the two callers
 // that must agree - the runtime (src/runtime/capture.cc) and the table check
@@ -92,14 +92,14 @@ inline constexpr GemvBf16Tiling gemv_bf16_tiling(unsigned N) {
 // binaries that existed before this knob did. `_S` is `gemv.cl`'s letter for a
 // split-K width and means the same thing here, one level down (in a work-group
 // rather than across them).
-// `_RG` (item 40): the ROWG build - groups of M rows on grid dimension 0, the column work-groups on dimension 1.
+// `_RG`: the ROWG build - groups of M rows on grid dimension 0, the column work-groups on dimension 1.
 inline std::string gemv_bf16_variant(unsigned M, unsigned K, unsigned N, GemvBf16Tiling t, bool rowg = false) {
   return "gemv_bf16_M" + std::to_string(M) + "_K" + std::to_string(K) + "_N" + std::to_string(N) +
          (t.cols == kGemvBf16Cols ? "" : "_C" + std::to_string(t.cols)) +
          (t.ksplit == 1 ? "" : "_S" + std::to_string(t.ksplit)) + (rowg ? "_RG" : "");
 }
 
-// Spec 9 §3: the int8 `lm_head` GEMV (src/kernels/gemv_i8w.cl). One tiling, gemv_bf16's
+// the int8 `lm_head` GEMV (src/kernels/gemv_i8w.cl). One tiling, gemv_bf16's
 // lm_head one: 64 columns (four 16-lane subgroups) per work-group, no K split, grid
 // N / 64. Its binaries exist for the lm_head shape only, at M = 1 (decode, prefill's
 // step_head, the MTP draft) and M = 2..4 (the MTP verify lists).
@@ -108,37 +108,37 @@ inline std::string gemv_i8w_variant(unsigned M, unsigned K, unsigned N) {
   return "gemv_i8w_M" + std::to_string(M) + "_K" + std::to_string(K) + "_N" + std::to_string(N);
 }
 
-// ---- Spec 28b: the small-M GEMM (src/kernels/gemm_sm.cl) ------------------------------------
+// ---- the small-M GEMM (src/kernels/gemm_sm.cl) ------------------------------------
 //
 // Which kernel a linear at M rows binds is `runtime::gemv_kind(M)` (runtime/gemv_kind.h): `Gemv`
 // at M = 1 - today's gemv / gemv_i8w binaries, untouched -, `SmallM` at M >= 2. `SmallM` binds
 // gemm_sm / gemm_sm_i8w when the shape has a row in `kSmallMTuning` and gemv / gemv_i8w otherwise
-// (the models 28b does not tune keep their M-row GEMVs; Kolibri has no M >= 2 list). Spec 28d: the
+// (the models the small-M tuning does not cover keep their M-row GEMVs; Kolibri has no M >= 2 list). the
 // DFlash drafter's int8 linears (block of 8) and its draft heads (7 rows), and Qwen3.8-Flash-Next's own capture
 // (its verify lists' M = 2..4) bind gemm_sm too.
 // LinearKind and the rule kernels::gemv_kind(M) are in kernels/linear_kind.h (no kernel-directory dependency).
 
-// One row per weight shape: THE source of truth for its gemm_sm variant at every M (spec 28 §2:
+// One row per weight shape: THE source of truth for its gemm_sm variant at every M (
 // property R needs the same row block, group order, S and work-group shape at every M >= 2 - the
 // table has no M column, so it cannot vary by M). `layout` 0 / 1 int4 (gemv's S and layout, the
 // key), 2 int8 (gemv_i8w's: S 1). The knobs are gemm_sm.cl's:
 //   wg      the in-work-group split-K (2 column x 8 K-slice sub-groups, SLM reduction). It writes
 //           ONE slice (gemm_sm_out_s): where gemv's S is already 1 no consumer changes; gate||up's
 //           consumer (prep_silu_mul, SILU_S baked) is bound at its _S1 build instead (capture.cc mlp(),
-//           kernels::gemm_sm_silu_variant) - spec 28 §2's "another S with the consumer variant it needs",
-//           taken because 28b measured it >= 5 % faster at M = 8. No other consumer may change S.
-//   magic   the magic-exponent dequant (bit-identical output to the shift form; speed only). Layout 3 (plan 41k):
+//           kernels::gemm_sm_silu_variant) - "another S with the consumer variant it needs",
+//           taken because a measurement showed it >= 5 % faster at M = 8. No other consumer may change S.
+//   magic   the magic-exponent dequant (bit-identical output to the shift form; speed only). Layout 3:
 //           the codes as 1 + c / 4 and the offset after the DPAS - another rounding, f32-judged.
 //   grf256  the variant's ocloc line carries -cl-intel-256-GRF-per-thread.
 //   blk2d   layout 0: the 2D block weight read, copied from gemv's production cell of the shape.
-// The choices are plan 28b's lever measurement (spec 28, "28b as built"); src/kernels/CMakeLists.txt builds exactly these rows
+// The choices are measured ("as built"); src/kernels/CMakeLists.txt builds exactly these rows
 // (gemm_sm_names_test holds the two together).
 // The M a row is built at (`mset`): the CMake block builds exactly these (gemm_sm_built_m).
 enum : unsigned char { kSmAll = 0, kSmVerify4 = 1, kSmDraft8 = 2, kSmDraft7 = 3, kSmVerify8 = 4, kSmDraft8W = 5,
                        kSmDraft7W = 6 };
-// Spec 32e: an int4 row's gemm_sm_wide shape past 16 rows (src/kernels/gemm_sm_wide.cl; plan 34a Task 1 measured both):
+// an int4 row's gemm_sm_wide shape past 16 rows (src/kernels/gemm_sm_wide.cl; both were measured):
 // kWideRc32 - row chunks of 32 a sub-group, a weight prefetch one group ahead, 256 GRF; kWideSwap - one sub-group for
-// every row, the prefetch two groups ahead, 128 GRF. Item 41 (64 rows): kWideRc32U - kWideRc32 with the K walk unrolled
+// every row, the prefetch two groups ahead, 128 GRF. The 64-row list: kWideRc32U - kWideRc32 with the K walk unrolled
 // by 2 and the scale row by a block read; kWideRc32H - that at 128 GRF with half the A operands held at a time (eight
 // threads a vector engine; it loses on the N = 5120 shapes, whose 2,560 sub-groups then run as 1.25 waves).
 enum : unsigned char { kWideNone = 0, kWideRc32 = 1, kWideSwap = 2, kWideRc32U = 3, kWideRc32H = 4 };
@@ -146,16 +146,16 @@ struct SmallMTuning {
   unsigned K, N, S, layout;
   bool wg, magic, grf256, blk2d;
   // kSmAll: M 2..8 and 16; kSmVerify4: 2..4; kSmDraft8: 8 (the DFlash drafter's block); kSmDraft7: 7 (its draft head);
-  // kSmVerify8: 2..8 (spec 19 v3c: a TP card's verify rows with a DFlash drafter). kSmAll also 32 and 64 (spec 32).
-  // kSmDraft8W / kSmDraft7W (plan 40a Task 4): the drafter's 8 / 7 and its batched pass of four blocks, 32 / 31.
+  // kSmVerify8: 2..8 (a TP card's verify rows with a DFlash drafter). kSmAll also 32 and 64.
+  // kSmDraft8W / kSmDraft7W: the drafter's 8 / 7 and its batched pass of four blocks, 32 / 31.
   unsigned char mset = kSmAll;
-  // Spec 32: from this M on the variant carries 256 GRF (0: never; grf256 already means every M). GRF changes who
+  // from this M on the variant carries 256 GRF (0: never; grf256 already means every M). GRF changes who
   // holds a value, not the value, so it is the one knob that may vary with M (property R).
   unsigned g256_from = 0;
-  // Spec 32e: the gemm_sm_wide shape at 32 and at 64 rows (kWideNone: gemm_sm, which spills there). Same arguments,
+  // the gemm_sm_wide shape at 32 and at 64 rows (kWideNone: gemm_sm, which spills there). Same arguments,
   // output, grid and per-row arithmetic as gemm_sm, so every row is bitwise gemm_sm's at 16 rows (property R).
   unsigned char wide_32 = kWideNone, wide_64 = kWideNone;
-  // Plan 41k: wg's K-slice sub-groups a work-group (gemm_sm.cl WG_KSL; 8 the default, any other in the name: _wg<n>).
+  // wg's K-slice sub-groups a work-group (gemm_sm.cl WG_KSL; 8 the default, any other in the name: _wg<n>).
   unsigned char wg_ksl = 8;
 };
 inline constexpr SmallMTuning kSmallMTuning[] = {
@@ -167,12 +167,12 @@ inline constexpr SmallMTuning kSmallMTuning[] = {
     {2304, 64, 1, 2, false, false, false, false, kSmVerify8},
     {2304, 200064, 1, 2, false, false, false, false, kSmVerify8},
     {3072, 2304, 1, 2, true, false, false, false, kSmVerify8},     // o_proj: 36 column groups took 62 us at 2 rows
-    {2304, 200064, 1, 3, false, true, false, false, kSmVerify8},   // PERF-123: the head's 2-bit candidate pass
-                                                                   // (magic: plan 41k's 1 + c / 4 dequant)
+    {2304, 200064, 1, 3, false, true, false, false, kSmVerify8},   // the head's 2-bit candidate pass
+                                                                   // (magic: 1 + c / 4 dequant)
     {2304, 100032, 1, 3, false, true, false, false, kSmDraft7},    // its half rows on a `--parallel tp` card (draft)
     {2304, 512, 1, 2, false, false, false, false, kSmVerify8},     // and the exact rescore (the full head's knobs)
     {1536, 2304, 1, 2, true, false, false, false, kSmVerify8},     // o_proj on a `--parallel tp` card (its 12 heads)
-    // Plan 41k L1: Inkling's DFlash 2 drafter's int8 linears - the block's q||k||v, o, gate||up, down, the conv
+    // Inkling's DFlash 2 drafter's int8 linears - the block's q||k||v, o, gate||up, down, the conv
     // kernel projections and the selector's at 8 rows (kSmDraft8), the context's fc and k||v at 2..8 (kSmVerify8); the
     // in-work-group K split at the probe's best slice count a shape (probe_df2_linears, 8 rows: down 58.0 -> 30.8 us,
     // o 34.3 -> 18.5, the conv / selector projections 19.9 -> 4.1 / 3.2; the K sum in other order, f32-judged)
@@ -184,7 +184,7 @@ inline constexpr SmallMTuning kSmallMTuning[] = {
     {2304, 256, 1, 2, true, false, false, false, kSmDraft8, 0, kWideNone, kWideNone, 12},
     {9216, 2304, 1, 2, true, false, false, false, kSmVerify8, 0, kWideNone, kWideNone, 16},
     {2304, 2048, 1, 2, true, false, false, false, kSmVerify8, 0, kWideNone, kWideNone, 12},
-    // Plan 41k: the packed int4 g64 drafter (layout 1) at the same sites, each at kernels::dflash::int4_slices' S (the
+    // the packed int4 g64 drafter (layout 1) at the same sites, each at kernels::dflash::int4_slices' S (the
     // split prep / selector folds); magic dequant (bit-identical to the shift form)
     {2304, 6144, 4, 1, false, true, false, false, kSmDraft8},
     {4096, 2304, 4, 1, false, true, false, false, kSmDraft8},
@@ -195,21 +195,19 @@ inline constexpr SmallMTuning kSmallMTuning[] = {
     {9216, 2304, 8, 1, false, true, false, false, kSmVerify8},
     {2304, 2048, 4, 1, false, true, false, false, kSmVerify8},
     // Qwen3.8
-    // (g256_from 32, spec 32: at 32 rows gemm_sm spills at 128 GRF - qkv||z 1285 us against 99 at 256; the int4
-    // rows take gemm_sm_wide at 32 and 64 rows instead, spec 32e: the per-shape best of plan 34a Task 1's arms, a
-    // token's int4 linears 29.85 ms at 32 rows and 44.13 ms at 64; item 41's arms at 64 rows)
+    // (g256_from 32: at 32 rows gemm_sm spills at 128 GRF - qkv||z 1285 us against 99 at 256; the int4
+    // rows take gemm_sm_wide at 32 and 64 rows instead: the per-shape best of arms, a
+    // token's int4 linears 29.85 ms at 32 rows and 44.13 ms at 64; the arms at 64 rows)
     {5120, 16384, 1, 1, false, true, false, false, kSmAll, 0, kWideRc32, kWideRc32H},  // qkv||z      48 layers
     {6144, 5120, 4, 0, false, true, false, true, kSmAll, 0, kWideSwap, kWideRc32U},    // out_proj, o_proj
     {5120, 14336, 2, 0, false, true, false, true, kSmAll, 0, kWideRc32, kWideRc32H},   // q||k||v
     {5120, 34816, 8, 0, true, true, false, true, kSmAll, 0, kWideRc32, kWideRc32H},    // gate||up (2x8 work-group: one
-                                                                                   // slice, SiLU at S 1; the 2D read:
-                                                                                   // spec 19 v3d Task 4)
+                                                                                   // slice, SiLU at S 1; the 2D read)
     {17408, 5120, 4, 0, false, true, false, true, kSmAll, 0, kWideRc32, kWideRc32U},   // down
     {5120, 248320, 1, 2, true, false, false, false, kSmAll, 32},  // the int8 lm_head (gemm_sm_i8w at 32 and 64 too)
-    // Ornith 1.5 35B-A3B's dense projections (spec 15; the 28b addition, 2026-11-01) at its verify
-    // lists' M = 2..4 and (plan 31 Task 12) its sequence slots' row lists' 5..8 - gemv's PROVISIONAL S / layout, magic
-    // dequant, no lever swept; the routed experts (moe.cl) and the bf16 router stay as they are (spec 28m). PERF-56:
-    // also at the wide lookup verify lists' 16 / 32 / 64 rows - at 32 / 64 the int4 rows take gemm_sm_wide with the
+    // Ornith 1.5 35B-A3B's dense projections (added with the small-M tuning, 2026-11-01) at its verify
+    // lists' M = 2..4 and its sequence slots' row lists' 5..8 - gemv's PROVISIONAL S / layout, magic
+    // dequant, no lever swept; the routed experts (moe.cl) and the bf16 router stay as they are. Also at the wide lookup verify lists' 16 / 32 / 64 rows - at 32 / 64 the int4 rows take gemm_sm_wide with the
     // arms of Qwen3.8's row of the same form, the head 256 GRF from 32 rows (PROVISIONAL, not swept at Ornith's shapes)
     {2048, 12288, 1, 1, false, true, false, false, kSmAll, 0, kWideRc32, kWideRc32H},   // qkv||z
     {4096, 2048, 4, 0, false, true, false, false, kSmAll, 0, kWideSwap, kWideRc32U},    // out_proj, o_proj
@@ -217,11 +215,11 @@ inline constexpr SmallMTuning kSmallMTuning[] = {
     {2048, 128, 1, 1, false, true, false, false, kSmAll, 0, kWideRc32, kWideRc32H},     // a||b (the int4
                                                                                                 // checkpoint's)
     {2048, 248320, 1, 2, false, false, false, false, kSmAll, 32},                       // the int8 lm_head
-    {2048, 248320, 1, 3, false, false, false, false, kSmVerify8},   // PERF-123: the head's 2-bit candidate pass
+    {2048, 248320, 1, 3, false, false, false, false, kSmVerify8},   // the head's 2-bit candidate pass
     {2048, 512, 1, 2, false, false, false, false, kSmVerify8},      // and the exact rescore (the full head's knobs)
-    // Spec 28d: z-lab/Qwen3.8-27B-DFlash2's int8 linears at its block's M = 8 (the draft and projection lists,
+    // z-lab/Qwen3.8-27B-DFlash2's int8 linears at its block's M = 8 (the draft and projection lists,
     // runtime/dflash/dflash_capture.cc) (the full head is Qwen3.8's row above, built at 7). All in-work-group split-K: the int8 form has no grid split-K, and without it a column's
-    // K walk is one sub-group's (K up to 25600) - 28b's int8-head measurement chose wg too.
+    // K walk is one sub-group's (K up to 25600) - the int8-head measurement chose wg too.
     {5120, 6144, 1, 2, true, false, false, false, kSmDraft8},        // q||k||v
     {4096, 5120, 1, 2, true, false, false, false, kSmDraft8},        // o_proj
     {5120, 34816, 1, 2, true, false, false, false, kSmDraft8},       // gate||up
@@ -230,7 +228,7 @@ inline constexpr SmallMTuning kSmallMTuning[] = {
     {5120, 2048, 1, 2, true, false, false, false, kSmDraft8},        // the context's k||v (the projection list)
     {5120, 1280, 1, 2, true, false, false, false, kSmDraft8},        // the conv kernel projections (DFlash 2)
     {5120, 256, 1, 2, true, false, false, false, kSmDraft8},         // the selector's projection (DFlash 2)
-    // Spec 19v2: the RTN int4 g64 drafter, layout 1 and one output slice. Only the block's M 8; other lists keep
+    // the RTN int4 g64 drafter, layout 1 and one output slice. Only the block's M 8; other lists keep
     // their existing rows. Groups stay ascending as in gemv; magic dequant is exact. Device cost gates still apply.
     {5120, 6144, 1, 1, false, true, false, false, kSmDraft8},
     {4096, 5120, 1, 1, false, true, false, false, kSmDraft8},
@@ -240,7 +238,7 @@ inline constexpr SmallMTuning kSmallMTuning[] = {
     {5120, 2048, 1, 1, false, true, false, false, kSmDraft8},
     {5120, 1280, 1, 1, false, true, false, false, kSmDraft8},
     {5120, 256, 1, 1, false, true, false, false, kSmDraft8},
-    // Spec 19v2: grid split-K; the DF consumers fold the partials without another launch. Plan 40a Task 4: also at
+    // grid split-K; the DF consumers fold the partials without another launch. Also at
     // the batched pass's 32 rows (four blocks), by gemm_sm_wide's row-chunk shape - every row gemm_sm's (property R).
     {5120, 6144, 4, 1, false, true, false, false, kSmDraft8W, 0, kWideRc32},
     {4096, 5120, 4, 1, false, true, false, false, kSmDraft8W, 0, kWideRc32},
@@ -250,34 +248,34 @@ inline constexpr SmallMTuning kSmallMTuning[] = {
     {5120, 2048, 8, 1, false, true, false, false, kSmDraft8W, 0, kWideRc32},
     {5120, 1280, 16, 1, false, true, false, false, kSmDraft8W, 0, kWideRc32},
     {5120, 256, 16, 1, false, true, false, false, kSmDraft8W, 0, kWideRc32},
-    // Spec 19v2 C3: full int4 candidate head, followed by exact int8-row reranking.
+    // full int4 candidate head, followed by exact int8-row reranking.
     {5120, 248320, 1, 1, false, true, false, false, kSmDraft7},
-    // spec 19 v3d Task 7: the 2-bit candidate head (PERF-123: gated at the verify lists' 2..8); plan 40a Task 4: and
+    // the 2-bit candidate head (gated at the verify lists' 2..8); and
     // the batched pass's 31 head rows, 256 GRF
-    {5120, 248320, 1, 3, false, true, false, false, kSmDraft7W, 31},   // magic: plan 41k
-    {5120, 512, 1, 2, true, false, false, false, kSmVerify8},      // PERF-123: the exact rescore of the main head's
+    {5120, 248320, 1, 3, false, true, false, false, kSmDraft7W, 31},   // magic
+    {5120, 512, 1, 2, true, false, false, false, kSmVerify8},      // the exact rescore of the main head's
                                                                    // candidates (gated builds; the full head's knobs)
-    // Spec 28d: Qwen3.8-Flash-Next's dense int4 projections (GPTQ layout 0, model::qwen4exp's S) and its int8 head at
+    // Qwen3.8-Flash-Next's dense int4 projections (GPTQ layout 0, model::qwen4exp's S) and its int8 head at
     // its verify lists' M = 2..4 (runtime/qwen4exp/qwen4exp_capture.cc) - magic dequant (bit-identical to the shift
-    // form), no lever swept; the head the in-work-group form (28b's int8-head choice). Its bf16 linears (a||b, the
+    // form), no lever swept; the head the in-work-group form (the int8-head choice). Its bf16 linears (a||b, the
     // indexer, the router, the HC and the MTP head's) stay gemv_bf16.
     {2560, 16384, 1, 0, false, true, false, false, kSmVerify4},      // GDN qkv||z
     {2560, 13312, 2, 0, false, true, false, false, kSmVerify4},      // QSA q||gate||k||v
-    {6144, 2560, 8, 0, false, true, false, false, kSmVerify4},       // GDN out_proj, QSA o_proj (PERF-109: S8)
+    {6144, 2560, 8, 0, false, true, false, false, kSmVerify4},       // GDN out_proj, QSA o_proj (S8)
     {2560, 248320, 1, 2, true, false, false, false, kSmVerify4},     // the int8 lm_head
-    // Spec 17d: a tensor-parallel card's shapes (model::tp_card_desc, the folded crossing) at its verify lists'
+    // a tensor-parallel card's shapes (model::tp_card_desc, the folded crossing) at its verify lists'
     // M = 2..4 - each the one-card row's knobs for the per-card cell (gemv's S / layout, magic dequant, the 2D read
     // where the one-card cell has it); gate||up at gemv's grid S 8 (its SiLU the S 8 build), the int8 head's
-    // vocabulary half in the in-work-group form, as the one-card head's. Spec 19 v3c: built at M = 2..8 (kSmVerify8) -
+    // vocabulary half in the in-work-group form, as the one-card head's. Built at M = 2..8 (kSmVerify8) -
     // a DFlash drafter's verify rows; M = 2..4 are the same binaries as before.
-    {5120, 8192, 1, 1, true, true, false, false, kSmVerify8},        // qkv||z, a card's heads (PERF-108: the 2x8
+    {5120, 8192, 1, 1, true, true, false, false, kSmVerify8},        // qkv||z, a card's heads (the 2x8
                                                                      // work-group, 4,096 sub-groups for gemv's 512)
     {5120, 7168, 2, 0, false, true, false, true, kSmVerify8},        // q||k||v
     {5120, 17408, 8, 0, false, true, false, false, kSmVerify8},      // gate||up, the card's half
     {3072, 5120, 4, 0, false, true, false, true, kSmVerify8},        // out_proj, o_proj: the card's K rows
     {8704, 5120, 4, 0, false, true, false, true, kSmVerify8},        // down
     {5120, 124160, 1, 2, true, false, false, false, kSmVerify8},     // the int8 head's vocabulary half
-    // Spec 19 v3c: the DFlash drafter's half on a TP card (kernels::dflash::kQwen38Tp) at its block's M = 8 - each the
+    // the DFlash drafter's half on a TP card (kernels::dflash::kQwen38Tp) at its block's M = 8 - each the
     // one-card drafter row's knobs at the half shape (int8: the in-work-group form; int4 g64 layout 1: the grid
     // split-K the split prep folds); the candidate heads' vocabulary half at its 7 draft rows.
     {5120, 3072, 1, 2, true, false, false, false, kSmDraft8},        // q||k||v (16 q / 4 kv heads)
@@ -322,7 +320,7 @@ static_assert(small_m_table_ok(), "kSmallMTuning: a row breaks gemm_sm.cl's #err
 // gemm_sm_M<M>_K<K>_N<N>_S<S>_L<L>[_wg][_mg][_g256][_b2d] (int4; S the OUTPUT's slices, the binary's S define) /
 // gemm_sm_i8w_M<M>_K<K>_N<N>[_wg[<ksl>]] (int8): every knob is in the name, so a table row CMake does not build is a
 // missing file at capture.
-// Spec 32e: gemm_sm_wide_M<M>_K<K>_N<N>_S<S>_L<L>[_wg][_mg][_b2d]_rc32_pf1_g256 | _sw_pf2 | _rc32_u2_sb_pf1_g256 |
+// gemm_sm_wide_M<M>_K<K>_N<N>_S<S>_L<L>[_wg][_mg][_b2d]_rc32_pf1_g256 | _sw_pf2 | _rc32_u2_sb_pf1_g256 |
 // _rc32_ah_u2_sb_pf1 where a row binds the wide form at M.
 inline constexpr unsigned char gemm_sm_wide_arm(unsigned M, const SmallMTuning& t) {
   return M == 64 ? t.wide_64 : M == 32 ? t.wide_32 : (unsigned char)kWideNone;
@@ -342,10 +340,9 @@ inline std::string gemm_sm_variant(unsigned M, const SmallMTuning& t) {
   if (t.layout == 2) return "gemm_sm_i8w" + mk + knobs;
   return "gemm_sm" + mk + "_S" + std::to_string(gemm_sm_out_s(t)) + "_L" + std::to_string(t.layout) + knobs;
 }
-// The M each row is built at (src/kernels/CMakeLists.txt's spec 28b block; gemm_sm_names_test holds the two
+// The M each row is built at (src/kernels/CMakeLists.txt's block; gemm_sm_names_test holds the two
 // together): 2..8 and 16 for Qwen3.8's linears and head; Ornith's at 2..8 (its verify lists, its slots' row lists),
 // Flash-Next's at its verify lists' 2..4; the DFlash drafter's linears at its block's 8 and its draft heads at 7
-// (spec 28d).
 inline std::vector<unsigned> gemm_sm_built_m(const SmallMTuning& t) {
   switch (t.mset) {
     case kSmVerify4: return {2, 3, 4};
@@ -354,10 +351,10 @@ inline std::vector<unsigned> gemm_sm_built_m(const SmallMTuning& t) {
     case kSmDraft7: return {7};
     case kSmDraft8W: return {8, 32};
     case kSmDraft7W: return {7, 31};
-    default: return {2, 3, 4, 5, 6, 7, 8, 16, 32, 64};   // 32 / 64: spec 32's deep verify lists
+    default: return {2, 3, 4, 5, 6, 7, 8, 16, 32, 64};   // 32 / 64: deep verify lists
   }
 }
-// PERF-123: a build with head_gate.h's extra argument - gate 1 the full head, 2 the candidate pass's kernels.
+// a build with head_gate.h's extra argument - gate 1 the full head, 2 the candidate pass's kernels.
 inline std::string gated_variant(const std::string& v, unsigned gate) { return v + "_gate" + std::to_string(gate); }
 inline std::string head_cand_variant(unsigned K) { return "head_cand_K" + std::to_string(K) + "_C64_NC512"; }
 inline constexpr unsigned kHeadCandC = 64, kHeadCandNc = 512;   // head_cand.cl's C and NC: 8 rows x 64
@@ -390,7 +387,7 @@ inline std::string prep_res_norm_variant(unsigned M, unsigned K, unsigned S_PREV
   return "prep_res_norm_M" + std::to_string(M) + "_K" + std::to_string(K) + "_SP" +
          std::to_string(S_PREV);
 }
-// **The two-stage split of `prep_res_norm`** - spec 1.5 lever L1. The runtime
+// **The two-stage split of `prep_res_norm`**. The runtime
 // binds this pair at every one of the 129 sites; `prep_res_norm_variant` above
 // still names the single-work-group kernel, which stays compiled and stays run
 // by tests/kernels/prep_test.cc as the pair's reference.
@@ -413,7 +410,7 @@ inline std::string prep_norm_finish_variant(unsigned M, unsigned K, unsigned G, 
   return "prep_norm_finish_M" + std::to_string(M) + "_K" + std::to_string(K) + "_G" +
          std::to_string(G) + "_W" + std::to_string(W);
 }
-// Spec 14: the MLP intermediate size is baked into prep_silu_mul (prep.cl's
+// the MLP intermediate size is baked into prep_silu_mul (prep.cl's
 // SILU_N). Qwen3.8's 17408 keeps the historical name and command line; any other
 // width is a separate binary named `_I<intermediate>` (model::ModelDesc::
 // intermediate_suffix() - the same rule), built with -DINTERMEDIATE=<I>.
@@ -423,7 +420,7 @@ inline std::string intermediate_suffix(unsigned I) {
 inline std::string prep_silu_mul_variant(unsigned M, unsigned I) {
   return "prep_silu_mul_M" + std::to_string(M) + intermediate_suffix(I);
 }
-// Spec 15b: the kernels below that bake a MODEL shape their other parameters do
+// the kernels below that bake a MODEL shape their other parameters do
 // not name take it as trailing arguments - hidden for embed_gather, the GDN heads
 // for prep_gated_head / gdn_step*, the FA heads for the attention kernels - and
 // append kernels/shape_suffix.h's suffix: empty at Qwen3.8's shapes, so no
@@ -459,7 +456,7 @@ inline std::string gdn_step_variant(unsigned M, unsigned gdn_k = kRefGdnKHeads,
 // `runtime::DecodeBuffers::kAttnBlock`, and it sizes `attn_part` and sets the
 // grid; the device's is `-DATTN_BLOCK` in src/kernels/CMakeLists.txt. Putting
 // it in the name turns a disagreement into "no such binary" at capture instead
-// of a buffer strided one way and written another. Spec 1.5's lever L5 moved
+// of a buffer strided one way and written another. The block cut from 256 to 64 moved
 // it from 256 to 64 and is why it is a parameter at all.
 inline std::string attn_prep_variant(unsigned M, unsigned q = kRefFaQHeads,
                                      unsigned kv = kRefFaKvHeads) {
@@ -476,7 +473,7 @@ inline std::string attn_reduce_variant(unsigned M, unsigned MAXLEN, unsigned BLO
          std::to_string(BLOCK) + fa_suffix(q, kv);
 }
 
-// Spec 10 (plan 10b): decode attention v2 (src/kernels/attn_v2.cl) - `attn_decode_v2`
+// decode attention v2 (src/kernels/attn_v2.cl) - `attn_decode_v2`
 // and `attn_reduce_v2` in ONE binary per M. No MAXLEN: the grid is (4, T) and
 // `attn_part` is strided [24][T][M][258] whatever max_len is. `T` (work-groups per kv
 // head, the stride target) is in the name for the reason `B` is above: the host's copy
@@ -486,7 +483,7 @@ inline std::string attn_v2_variant(unsigned M, unsigned T, unsigned q = kRefFaQH
   return "attn_v2_M" + std::to_string(M) + "_T" + std::to_string(T) + fa_suffix(q, kv);
 }
 
-// Spec 8 (plan 8b): the MTP lists' variants (src/kernels/CMakeLists.txt, B70_MTP).
+// the MTP lists' variants (src/kernels/CMakeLists.txt, B70_MTP).
 // `_Z`: prep_res_fold with ZERO_RESID (the residual starts at the fold's partials);
 // `_X<stride>`: prep_norm_finish writing rows at that pitch; `_S1`: the kernel's baked
 // split-K of its producer is 1 (the MTP head's bf16 linears write [M][N] directly).
@@ -497,7 +494,7 @@ inline std::string prep_norm_finish_strided_variant(unsigned M, unsigned K, unsi
                                                     unsigned W, unsigned X) {
   return prep_norm_finish_variant(M, K, G, W) + "_X" + std::to_string(X);
 }
-// PERF-84: `_P2` (PRE_FC_PAIR) - the head's two pre-fc norms, one fold over both sources (grid 2G) and one finish
+// `_P2` (PRE_FC_PAIR) - the head's two pre-fc norms, one fold over both sources (grid 2G) and one finish
 // writing both halves of the [M][2K] row (grid 2W).
 inline std::string prep_res_fold_pair_variant(unsigned M, unsigned K, unsigned G) {
   return prep_res_fold_variant(M, K, 0, G) + "_P2";
@@ -510,7 +507,7 @@ inline std::string prep_norm_finish_pair_variant(unsigned M, unsigned K, unsigne
 inline std::string prep_silu_mul_s1_variant(unsigned M, unsigned I) {
   return prep_silu_mul_variant(M, I) + "_S1";
 }
-// Spec 28b: the SiLU a decode list binds after gate||up, by the slices gate||up wrote - gemv's S (SILU_S baked,
+// the SiLU a decode list binds after gate||up, by the slices gate||up wrote - gemv's S (SILU_S baked,
 // the plain build) or 1 (gemm_sm's 2x8 work-group, the _S1 build; built at M 2..8 for I 17408).
 inline std::string gemm_sm_silu_variant(unsigned M, unsigned I, unsigned gate_up_s, unsigned gemv_s) {
   return gate_up_s == gemv_s ? prep_silu_mul_variant(M, I) : prep_silu_mul_s1_variant(M, I);
@@ -520,7 +517,7 @@ inline std::string attn_prep_s1_variant(unsigned M, unsigned q = kRefFaQHeads,
   return attn_prep_variant(M, q, kv) + "_S1";
 }
 
-// Spec 12b (`--kv-cache int8`, src/kernels/kv8.cl): the int8 KV cache's writer and
+// `--kv-cache int8`, src/kernels/kv8.cl: the int8 KV cache's writer and
 // decode reader, each the `_KV8` twin of the bf16 binary it replaces - same grid, two
 // more arguments (the K and V scales). Additive: no existing binary's name or command
 // line moves, and a bf16 engine binds none of these.
@@ -536,7 +533,7 @@ inline std::string attn_v2_kv8_variant(unsigned M, unsigned T, unsigned q = kRef
                                        unsigned kv = kRefFaKvHeads) {
   return attn_v2_variant(M, T, q, kv) + "_KV8";
 }
-// Spec 28c (src/kernels/attn_verify_dpas.cl): the verify attention on DPAS - entry
+// src/kernels/attn_verify_dpas.cl: the verify attention on DPAS - entry
 // `attn_verify_dpas` (`attn_verify_dpas_kv8` in the `_KV8` binary) - writing v2's partials, so
 // the reduce stays attn_v2_variant(M, T)'s (or attn_v2_kv8_variant's) attn_reduce_v2[_kv8].
 // Built at Qwen3.8's heads only (fa_suffix is empty there); M = 2..8 bf16 and int8.
@@ -546,21 +543,21 @@ inline std::string attn_verify_dpas_variant(unsigned M, unsigned T, bool kv8, un
          (kv8 ? "_KV8" : "");
 }
 // The rows of one work-group's chunk where a list's DPAS attention runs in row chunks (attn_verify_dpas.cl, RCHUNK):
-// 16 at groups of 6 heads (Qwen3.8's deep lists), 8 at Ornith's groups of 8 (PERF-56: every wide list, 16 rows too).
+// 16 at groups of 6 heads (Qwen3.8's deep lists), 8 at Ornith's groups of 8 (every wide list, 16 rows too).
 inline constexpr unsigned attn_verify_chunk_rows(unsigned q, unsigned kv) { return q == 16 && kv == 2 ? 8 : 16; }
 // SPEC_SLOT_STRIDE (one slot of MtpBuffers::gdn_spec, gdn_layers x 48 x 128 x 128
 // floats) is baked, so a model with another GDN layer count is another binary:
 // Qwen3.8's 48 keeps the historical name, any other count is `_G<gdn_layers>`; the
-// v-head count (in the stride too) and the k-heads follow as the GDN suffix (spec 15b).
+// v-head count (in the stride too) and the k-heads follow as the GDN suffix.
 // `slots` is the kernel's N_SLOTS (the ring of states row m writes into, (live + m) %
-// slots): spec 8's 4 keeps every historical name; spec 19a's verify probe at M = 5..8
+// slots): 4 keeps every historical name; verify probe at M = 5..8
 // binds the 8-slot build, `_N8` (runtime::MtpBuffers::slots).
 // verify-cost-m8: gdn_step.cl's DEFERRED build at M rows (M = 1..8), Qwen3.8's 48 GDN layers and heads only - the
 // pending rows' parity stride is baked: kGdnPendParityBytes = 48 layers x kGdnPendLayerBytes.
-// PERF-51: Ornith's (30 layers, 16 / 32 heads, M = 1..4) too, `_G30_GK16V32` - one layer's rows at its heads
+// Ornith's (30 layers, 16 / 32 heads, M = 1..4) too, `_G30_GK16V32` - one layer's rows at its heads
 // (gdn_pend_layer_bytes), its parity stride baked as Ornith's PEND_PAR.
 inline constexpr size_t gdn_pend_layer_bytes(unsigned gdn_k, unsigned gdn_v) {
-  return size_t{64} * (gdn_k + gdn_v) * 128 * 2 + size_t{64} * gdn_v * 2 * 4;   // PR = 64 rows (spec 32)
+  return size_t{64} * (gdn_k + gdn_v) * 128 * 2 + size_t{64} * gdn_v * 2 * 4;   // PR = 64 rows
 }
 inline constexpr size_t gdn_pend_parity_bytes(unsigned gdn_layers, unsigned gdn_k, unsigned gdn_v) {
   return gdn_layers * gdn_pend_layer_bytes(gdn_k, gdn_v);
@@ -578,9 +575,9 @@ inline std::string gdn_step_defer_variant(unsigned M, unsigned gdn_layers = 48, 
   return "gdn_step_defer_M" + std::to_string(M) + (gdn_layers == 48 ? std::string() : "_G" + std::to_string(gdn_layers)) +
          gdn_suffix(gdn_k, gdn_v);
 }
-// Spec 32: a link of the 32- / 64-row lists' chain (gdn_step.cl, ROW0) and its scratch: the conv rows 16.. of a list,
+// a link of the 32- / 64-row lists' chain (gdn_step.cl, ROW0) and its scratch: the conv rows 16.. of a list,
 // [48 GDN layers][48 rows][10240] bf16; the ring copy (gdn_ring_commit.cl) moves the committed ones into the ring.
-// PERF-56: Ornith's links are its 16-row DEFERRED build's name with `_R<row0>`, its conv scratch at its 8192 channels
+// Ornith's links are its 16-row DEFERRED build's name with `_R<row0>`, its conv scratch at its 8192 channels
 // and its ring copy `gdn_ring_commit_C8192` (CONV_ROWS); Qwen3.8's names are unchanged.
 inline std::string gdn_step_chain_variant(unsigned row0, unsigned gdn_layers = 48, unsigned gdn_k = kRefGdnKHeads,
                                           unsigned gdn_v = kRefGdnVHeads) {
@@ -613,14 +610,14 @@ inline constexpr unsigned kNActive = 1;     // Control::n_active
 inline constexpr unsigned kCurToken = 2;    // Control::cur_token[8]
 inline constexpr unsigned kOutToken = 10;   // Control::out_token[8]
 inline constexpr unsigned kDebugFlag = 18;  // Control::debug_flag
-inline constexpr unsigned kGdnLive = 19;    // Control::gdn_live (spec 8, SPEC_SLOTS only)
+inline constexpr unsigned kGdnLive = 19;    // Control::gdn_live (SPEC_SLOTS only)
 inline constexpr unsigned kGdnPend = 30;    // Control::gdn_pend (gdn_step.cl's DEFERRED build, CTRL_PEND)
-inline constexpr unsigned kDraftStat = 28;  // Control::draft_stat[2] (open-work 13, draft_prob.cl's CTRL_DSTAT)
-inline constexpr unsigned kWideCur = 32;    // Control::wide_cur[16] (open-work 28: the 16-row builds' CTRL_CUR)
+inline constexpr unsigned kDraftStat = 28;  // Control::draft_stat[2] (draft_prob.cl's CTRL_DSTAT)
+inline constexpr unsigned kWideCur = 32;    // Control::wide_cur[16] (the 16-row builds' CTRL_CUR)
 inline constexpr unsigned kWideOut = 48;    // Control::wide_out[16] (their CTRL_OUT)
-inline constexpr unsigned kDeepCur = 64;    // Control::deep_cur[64] (spec 32: the 32- / 64-row builds' CTRL_CUR)
+inline constexpr unsigned kDeepCur = 64;    // Control::deep_cur[64] (the 32- / 64-row builds' CTRL_CUR)
 inline constexpr unsigned kDeepOut = 128;   // Control::deep_out[64] (their CTRL_OUT)
-inline constexpr unsigned kRingCommit = 31; // Control::ring_commit (spec 32: gdn_ring_commit.cl's CTRL_RC)
+inline constexpr unsigned kRingCommit = 31; // Control::ring_commit (gdn_ring_commit.cl's CTRL_RC)
 }  // namespace ctrl_index
 
 // The token-boundary kernels (src/kernels/embed_gather.cl, argmax.cl). `M` is
@@ -631,24 +628,24 @@ inline std::string embed_gather_variant(unsigned M, unsigned hidden = kRefHidden
   return "embed_gather_M" + std::to_string(M) + hidden_suffix(hidden);
 }
 // VOCAB_USED (the ids the tokenizer defines) is baked: Qwen3.8's 248077 keeps the
-// historical name, any other count is `_V<vocab_used>` (spec 14).
+// historical name, any other count is `_V<vocab_used>`.
 inline std::string argmax_stage1_variant(unsigned M, unsigned vocab_used) {
   return "argmax_stage1_M" + std::to_string(M) +
          (vocab_used == 248077 ? std::string() : "_V" + std::to_string(vocab_used));
 }
 // Stage 2 is a single work-group that loops m < ctrl.n_active internally: no
 // variants at all, so the binary is named after the entry point.
-// Open-work 28: the 16-row list's stage 2 writes Control::wide_out and wide_cur[0] (CTRL_OUT 48, CTRL_CUR 32).
+// the 16-row list's stage 2 writes Control::wide_out and wide_cur[0] (CTRL_OUT 48, CTRL_CUR 32).
 inline std::string argmax_stage2_variant(unsigned M = 1) {
-  return M > 16 ? "argmax_stage2_W" + std::to_string(M) : M > 8 ? "argmax_stage2_W16" : "argmax_stage2";   // W32 / W64: spec 32
+  return M > 16 ? "argmax_stage2_W" + std::to_string(M) : M > 8 ? "argmax_stage2_W16" : "argmax_stage2";   // W32 / W64
 }
-// Open-work 13: the draft's probability over a logits row of `rows` entries, `used` of them real ids
+// the draft's probability over a logits row of `rows` entries, `used` of them real ids
 // (src/kernels/draft_prob.cl: draft_prob_stage1 / _stage2 in one binary, WG 256, 1024 logits per stage-1 group).
 inline std::string draft_prob_variant(unsigned rows, unsigned used) {
   return "draft_prob_N" + std::to_string(rows) + "_U" + std::to_string(used);
 }
 
-// Spec 15c: the mixture-of-experts block's three kernels (src/kernels/moe.cl) -
+// the mixture-of-experts block's three kernels (src/kernels/moe.cl) -
 // moe_route, moe_gate_up, moe_down - in ONE binary per (M, shape), as prep.cl's entry
 // points share theirs: `moe_M<M>_E<experts>_T<top_k>_D<hidden>_I<expert intermediate>`.
 // Before them the decode list runs gemv_bf16 over the router || shared-gate rows at

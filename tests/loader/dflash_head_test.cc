@@ -1,4 +1,4 @@
-// Spec 19v2 C3: candidate head quantisation preserves the loaded int8 head's effective weights on its int4 grid.
+// candidate head quantisation preserves the loaded int8 head's effective weights on its int4 grid.
 #include <cmath>
 #include <cstdio>
 #include <vector>

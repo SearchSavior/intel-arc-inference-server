@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""passkey.py - the spec 6 K3 passkey-retrieval prompt.
+"""passkey.py - the passkey-retrieval prompt.
 
     passkey.py <snapshot> <placement 0..1> <out.ids> [n_target]
 

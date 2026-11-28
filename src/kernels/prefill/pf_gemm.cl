@@ -1,4 +1,4 @@
-// pf_gemm - the prefill GEMM on the Level Zero list (spec 2.1 §3.1). It is probe P-A's
+// pf_gemm - the prefill GEMM on the Level Zero list. It is probe P-A's
 // pf_gemm_bf16 (tools/probe/pf_gemm_bf16.cl, measured 156.53 TFLOP/s and bitwise equal to
 // sycl-tla, docs/08-decode-vs-prefill.md ("How prefill got here")) with the tile,
 // the 32-dpas k-tile body, the 2D block loads, the 2-deep prefetch and the split barrier
@@ -15,7 +15,7 @@
 //   C: fp32, (m, n) at C + l·strideC + m·ldc + n
 //
 // Requirements (runtime::prefill::gemm_l0 asserts every one before launching):
-//   M % 256 == 0 and N % 256 == 0 -- the CALLER pads (spec §3.1: the padding is computed
+//   M % 256 == 0 and N % 256 == 0 -- the CALLER pads (the padding is computed
 //   and never read); K % 32 == 0; every base (after the batch offset) 64-byte aligned;
 //   lda·2, ldb·2, ldc·4 multiples of 16 bytes; lda >= K; ldb >= N (T0) or >= K (T1);
 //   ldc >= N. The `width` of every 2D block descriptor below is the LOGICAL matrix width
@@ -33,7 +33,7 @@
 // spec's originally-assumed 16-dword-wide read, `..._16r16x1c`, undeclared on this driver;
 // only the 8-dword row is exposed, so each n-atom's fragment is two 8-dword loads instead
 // of one 16-dword load -- same coverage, same k order.) Same dpas instructions, same k
-// order, so the two variants are expected to be bitwise equal (spec §8 risk 1 if not).
+// order, so the two variants are expected to be bitwise equal.
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #pragma OPENCL EXTENSION cl_intel_split_work_group_barrier : enable
@@ -99,6 +99,11 @@
 // same for the same reason). Measured +9.3 ms on `slab_gemm` against -7.3 on
 // `slab_dequant` and -1.7 on `norm`: a wash, five runs an arm. Recorded here so
 // the next reader does not re-derive the idea and re-measure it.
+// **The residual add in this store was measured and dropped as well** (2026-11-28): out_proj / o_proj /
+// down folding rne(f32(resid) + f32(rne(acc))) into the bf16 residual in place - 2 16-bit 32 x 32 reads and C_BF16's 8
+// packed stores a sub-group, bitwise - took pf_res_norm 67 -> 48 ms at 4k but this GEMM +25-35 ms (a 2D prefetch of
+// the residual 8 k-tiles ahead, or both reads before the first store, did not recover it); the slab walk's
+// 64-work-group launches end on the reads. pf_gemm_i8 (pf_int8.cl RESID_EPI) carries it.
 #define SG 16
 #define WG_M 256
 #define WG_N 256
@@ -219,7 +224,7 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
     // only the 8-dword-wide row is exposed); each n-atom's 16-dword fragment is instead
     // two 8-dword transposed loads, one per k half-tile ks -- exactly the split the dpas
     // loop below already reads by (same k order, same lane, so still bitwise-equality
-    // candidate; spec §8 risk 1). bfrag[b][8ks + j] holds, for lane n = n0+64sn+16b+lane,
+    // candidate). bfrag[b][8ks + j] holds, for lane n = n0+64sn+16b+lane,
     // the pair (B[k0+16ks+2j][n], B[k0+16ks+2j+1][n]), even k low.
     uint bfrag[4][16];
 #pragma unroll

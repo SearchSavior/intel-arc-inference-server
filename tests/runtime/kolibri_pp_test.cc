@@ -1,10 +1,10 @@
-// Spec 20c Task 6: Kolibri-1 across two cards on spec 16b's pieces (GPU only; label checkpoint;kolibri;pp).
+// Kolibri-1 across two cards on pieces (GPU only; label checkpoint;kolibri;pp).
 //   kolibri_pp_test <synthetic checkpoint> <real checkpoint> <ids>
 //
 //   (a) the synthetic checkpoint: --pp 1 against --pp 2 --pipeline-split 3: the prompt + 32 greedy tokens - the tokens, logits, route rows, every full layer's KV and
-//       every ring BITWISE equal (plan 20c Review Focus 5: the cut is invisible; a stale hand-off buffer -
-//       spec 16 §2's silent receive - shows here); both Control blocks equal after every phase
-//   (b) the real checkpoint (spec 20b), --pipeline-split 25 against 20: the same, bitwise
+//       every ring BITWISE equal (the cut is invisible; a stale hand-off buffer -
+//       silent receive - shows here); both Control blocks equal after every phase
+//   (b) the real checkpoint, --pipeline-split 25 against 20: the same, bitwise
 //   (c) P4: drop_next_handoff() - the step throws within the bounds (never hangs), every later step
 //       throws until reset(), and after reset() the run is again bitwise (a)'s
 //   (d) replay determinism on two cards: two runs bitwise
@@ -126,7 +126,7 @@ int main(int argc, char** argv) {
   }
   // (b) the real checkpoint: split 25 against 20
   if (real.empty()) {
-    std::printf("(b) SKIP: no real Kolibri-1 checkpoint at '%s' (spec 20b)\n", argc > 2 ? argv[2] : "");
+    std::printf("(b) SKIP: no real Kolibri-1 checkpoint at '%s'\n", argc > 2 ? argv[2] : "");
   } else {
     std::printf("(b) real: --pipeline-split 25 against 20\n");
     const Snapshot a = with(rig, real, ids, 2, 25);

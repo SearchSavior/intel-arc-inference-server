@@ -1,6 +1,6 @@
 #pragma once
-// attn_verify_ref.h - spec 28c's host reference for the verify step's attention at M rows
-// (plan 28c Task 1): what `attn_verify_dpas` + `attn_reduce_v2` (or `_kv8`) must compute, in fp64,
+// attn_verify_ref.h - host reference for the verify step's attention at M rows
+//: what `attn_verify_dpas` + `attn_reduce_v2` (or `_kv8`) must compute, in fp64,
 // from the inputs today's v2 pair reads:
 //
 //   q     fp32 [M][24][256]   attn_q as attn_prep leaves it (bf16 KV), or rotated as attn_prep_kv8
@@ -22,7 +22,7 @@
 // cache's basis (rotated under int8: the reduce un-rotates). `merge` folds blocks in ascending order
 // with attn_reduce_v2's formulas (in fp64), giving the cache-basis output back.
 //
-// Grades: this is the N1 bar's reference (spec 28c §4: cosine >= 0.99999 per (q head, row)); the
+// Grades: this is the N1 bar's reference (cosine >= 0.99999 per (q head, row)); the
 // kernels' `exp` and summation orders are not the host's, so they are held to it by cosine.
 #include <algorithm>
 #include <cmath>

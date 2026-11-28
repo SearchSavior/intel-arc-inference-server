@@ -1,4 +1,4 @@
-# The tokenizer component (spec 3 §3.1): one Rust crate built by cargo into a
+# The tokenizer component: one Rust crate built by cargo into a
 # static archive. Same optionality shape as cmake/prefill.cmake - AUTO turns
 # it on when cargo is usable, OFF leaves the decode build byte-identical.
 set(B70_TOKENIZER "AUTO" CACHE STRING "Rust tokenizer component: AUTO, ON or OFF")
@@ -43,6 +43,6 @@ if(B70_TOKENIZER_ENABLED)
   set_target_properties(b70_tok_rs PROPERTIES IMPORTED_LOCATION "${B70_TOK_RS_LIB}")
   add_dependencies(b70_tok_rs b70_tok_rs_build)
   # What a Rust staticlib needs from the C runtime on Linux (rustc --print
-  # native-static-libs says the same; verified in Task 3 Step 3).
+  # native-static-libs says the same; verified).
   target_link_libraries(b70_tok_rs INTERFACE pthread dl m)
 endif()

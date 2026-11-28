@@ -1,4 +1,4 @@
-// pf_int8 kernels vs CPU mirrors of their arithmetic, BIT-EXACT (spec 5 bar A1).
+// pf_int8 kernels vs CPU mirrors of their arithmetic, BIT-EXACT.
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -292,6 +292,54 @@ void silu_case(pf_harness::Dev& d, uint32_t K, uint32_t N, uint32_t M) {
   CHECK(bad == 0);
 }
 
+// pf_gemm_i8_RES folds each scaled sum into a bf16 residual in place - rne(f32(r) + f32(rne(0.0f + out)))
+// - at the logical M (the grid covers pad256(M)), into columns [1024, 1024 + N) of a 2048-wide residual: those
+// columns of rows < M folded, every other word untouched.
+void resid_case(pf_harness::Dev& d, uint32_t K, uint32_t N, uint32_t M) {
+  constexpr uint32_t kW = 2048, kOff = 1024;
+  const uint32_t Mp = (M + 255) / 256 * 256;
+  const GemmOperands o = random_operands(K, N, Mp, 47 + K + N + M);
+  std::mt19937 rng(53 + M);
+  std::vector<uint16_t> r0(size_t(Mp) * kW);
+  for (uint16_t& v : r0) v = uint16_t(0x3F80u | (rng() & 0x007Fu)) ^ uint16_t((rng() & 1u) << 15);
+  l0::Mem dx = pf_harness::upload(d.ctx, d.imm, o.x);
+  l0::Mem dw = pf_harness::upload(d.ctx, d.imm, o.w8);
+  l0::Mem dxs = pf_harness::upload(d.ctx, d.imm, o.xs);
+  l0::Mem dws = pf_harness::upload(d.ctx, d.imm, o.ws);
+  l0::Mem dr = pf_harness::upload(d.ctx, d.imm, r0);
+  l0::Module mod(d.ctx, kernels::path(kernels::pf_gemm_i8_variant(false, true)));
+  l0::Kernel k = mod.kernel("pf_gemm_i8");
+  k.group_size(512);
+  k.arg_ptr(0, dx.ptr());
+  k.arg_ptr(1, dxs.ptr());
+  k.arg_ptr(2, dw.ptr());
+  k.arg_ptr(3, dws.ptr());
+  k.arg_ptr(4, static_cast<uint16_t*>(dr.ptr()) + kOff);
+  k.arg(5, M);
+  k.arg(6, K);
+  k.arg(7, N);
+  k.arg(8, K / 2);
+  k.arg(9, N);
+  k.arg(10, kW);
+  d.run(k, Mp / 256, N / kernels::kPfGemmI8WgN);
+  std::vector<uint16_t> got(r0.size());
+  pf_harness::download(d.imm, got, dr);
+  const std::vector<int32_t> acc = acc_ref(o.x, o.w8, Mp, K, N);
+  size_t bad = 0;
+  for (uint32_t m = 0; m < Mp; ++m)
+    for (uint32_t n = 0; n < kW; ++n) {
+      const size_t i = size_t(m) * kW + n;
+      uint16_t want = r0[i];
+      if (m < M && n >= kOff && n < kOff + N) {
+        const float out = float(acc[size_t(m) * N + n - kOff]) * (o.ws[n - kOff] * o.xs[m]);
+        want = rne_bf16(bf16f(r0[i]) + bf16f(rne_bf16(0.0f + out)));
+      }
+      bad += want != got[i];
+    }
+  std::printf("pf_gemm_i8_RES K=%u N=%u M=%u: %zu mismatches\n", K, N, M, bad);
+  CHECK(bad == 0);
+}
+
 // The whole h8 path on one layout-0 weight: pf_quant_had, pf_colmax_rot (host
 // finish), pf_requant_rot, pf_gemm_i8. Rows [real, M) of x are padding.
 std::vector<float> h8_run(pf_harness::Dev& d, const common::Int4Gptq& w,
@@ -421,6 +469,8 @@ int main() {
   gemm_case(d, 5120, 1024, 256);
   gemm_case(d, 17408, 1024, 512);
   silu_case(d, 5120, 1024, 256);
+  resid_case(d, 6144, 1024, 512);
+  resid_case(d, 17408, 1024, 300);
   cross_case(d, 5120, 1024, 256, 200);
   std::printf("pf_int8_test: PASS\n");
   return 0;

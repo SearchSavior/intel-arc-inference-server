@@ -61,7 +61,7 @@ int main() {
     x[r * D::hidden] = common::f32_to_bf16(float(r % 13 + 1));
     x[r * D::hidden + 65] = common::f32_to_bf16(float(r % 7 + 1) / 16.f);
   }
-  std::vector<float> y(rows * D::hidden);
+  std::vector<uint16_t> y(rows * D::hidden);   // the GEMMs' bf16 rows (gate||up's 2 x inter = hidden wide)
   auto input = upload(x), hidden = upload(h), output = upload(y);
   const auto items = upload(std::array<uint32_t, 8>{0, 0, 32, 0, 0, 32, 32, 0});
   const auto gemm = [&](const std::string& name, const void* a, const l0::Mem& w, void* out) {
@@ -94,8 +94,9 @@ int main() {
     for (uint32_t r = 0; r < rows; ++r) {
       for (uint32_t i = 0; i < D::inter; ++i) {
         const uint32_t n = i / 16 * 32 + i % 16;
-        const float g = dot(gu, n, x.data() + r * D::hidden);
-        const float u = dot(gu, n + 16, x.data() + r * D::hidden);
+        // The SwiGLU reads the gate||up GEMM's sums rounded to bf16.
+        const float g = common::bf16_to_f32(common::f32_to_bf16(dot(gu, n, x.data() + r * D::hidden)));
+        const float u = common::bf16_to_f32(common::f32_to_bf16(dot(gu, n + 16, x.data() + r * D::hidden)));
         const float capped_g = std::tanh(g / D::gate_cap) * D::gate_cap;
         const float capped_u = std::tanh(u / D::up_cap) * D::up_cap;
         const auto expected = common::f32_to_bf16(capped_g * (1.f / (1.f + std::exp(-g))) * capped_u);
@@ -106,8 +107,7 @@ int main() {
         CHECK_EQ(actual, expected);
       }
       for (uint32_t i = 0; i < D::hidden; ++i)
-        CHECK_EQ(std::bit_cast<uint32_t>(y[r * D::hidden + i]),
-                 std::bit_cast<uint32_t>(dot(dn, i, h.data() + r * D::inter)));
+        CHECK_EQ(y[r * D::hidden + i], common::f32_to_bf16(dot(dn, i, h.data() + r * D::inter)));
     }
   }
 

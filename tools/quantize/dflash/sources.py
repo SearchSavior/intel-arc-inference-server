@@ -12,7 +12,7 @@ continuation cut at `--max-cont` ids and at the first EOS (stopped). The probe t
 that continuation and dumps the quantised target's taps at the drafter's tap layers over its last 2048 prompt
 positions and the continuation.
 
-Held out, refused here: the whole `opencode-session-2` recording (spec 19 v2's held-out acceptance source) and
+Held out, refused here: the whole `opencode-session-2` recording (held-out acceptance source) and
 anything that is not a request recording - A4 / golden come from $B70_DATA/oracle-out/qwen38/dflash-p0 dumps and never pass through
 this script. `--done` skips every source whose dump is already complete in TAPS_DIR (a resumed `taps` stage).
 """

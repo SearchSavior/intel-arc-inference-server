@@ -6,7 +6,7 @@
 #include "runtime/gpu_state.h"
 
 // The byte size of every runtime allocation that a model and a max_len decide, as
-// device-free arithmetic (the max_len auto amendment of spec 6, §10). There is ONE
+// device-free arithmetic (the max_len auto amendment). There is ONE
 // source for each size: the buffer constructors in buffers.cc and int8.cc allocate
 // exactly what these functions return, and runtime/memory_plan.h adds them up before
 // anything is allocated. A planner that kept its own copy of the formulas would agree
@@ -20,7 +20,7 @@
 namespace runtime {
 namespace gs = gpu_state;
 
-// Spec 39: the allocations runtime::Engine's snapshot (save_state / save_kv, the prefix cache's) reads. Each is claimed
+// the allocations runtime::Engine's snapshot (save_state / save_kv, the prefix cache's) reads. Each is claimed
 // by exactly one sizes member's gpu_state::Snapshot annotation below; the live GDN state is whichever slot gdn_live
 // names - PersistentBuffers::gdn_state, a state of MtpBuffers::gdn_spec, SlotBuffers::states or the drafter's slots.
 enum class EngineSnap : uint32_t {
@@ -28,16 +28,16 @@ enum class EngineSnap : uint32_t {
 };
 using EngSnap = gs::Snapshot<EngineSnap>;
 
-// --- the KV cache's form (spec 12b) --------------------------------------------------
+// --- the KV cache's form --------------------------------------------------
 
 // `--kv-cache bf16|int8`. bf16 is today's cache, bit for bit. int8 is the
-// `rotkv` scheme (spec 12 §8; src/common/kv8.h, src/kernels/kv8.cl): every K and V row
+// `rotkv` scheme (src/common/kv8.h, src/kernels/kv8.cl): every K and V row
 // rotated by the same 256-point Hadamard and stored as int8 with one fp16 scale per
 // (position, kv head). `B70_KV_CACHE=bf16|int8` sets the default (read at each call,
 // so a test can set it between engines; unset or empty is bf16; anything else throws), which is how the gate tests run the same binaries
 // over the int8 cache; the CLIs pass their flag explicitly.
 enum class KvCache { Bf16, Int8 };
-inline constexpr KvCache kDefaultKvCache = KvCache::Bf16;   // until spec 12's gates pass
+inline constexpr KvCache kDefaultKvCache = KvCache::Bf16;   // until gates pass
 KvCache default_kv_cache();
 KvCache parse_kv_cache(const char* v);   // "bf16" | "int8"; throws std::runtime_error
 const char* kv_cache_name(KvCache kv);
@@ -79,7 +79,7 @@ struct KvLayout {
   size_t bytes() const { return size_t(layers) * (layer_rows() + layer_scales()); }
   // Layer `layer`'s pointers inside the K and V allocations at `k_base` / `v_base`.
   KvLayer layer(void* k_base, void* v_base, uint32_t layer) const;
-  // Spec 13c: a layer's pointers moved to position `base` - the rows by base rows, the scales by base scale rows - so
+  // a layer's pointers moved to position `base` - the rows by base rows, the scales by base scale rows - so
   // a kernel that indexes positions from the pointers it is given reads and writes [base, base + n) (a sequence
   // slot's KV range). base 0 is `l` itself.
   KvLayer at_base(KvLayer l, uint32_t base) const;
@@ -88,7 +88,7 @@ KvLayout kv_layout(uint32_t max_len, const model::ModelDesc& desc, uint32_t laye
 
 // --- PersistentBuffers ---------------------------------------------------------------
 
-// Spec 39: PersistentBuffers holds one allocation of each name; the annotations are its plan group, reset and snapshot.
+// PersistentBuffers holds one allocation of each name; the annotations are its plan group, reset and snapshot.
 struct PersistentSizes {
   [[=gs::state, =gs::zero_on_reset,
     =gs::NotSnapshotted("load_state writes gdn_live, gdn_pend, pos and n_active; the prefill after it the pending id")]]
@@ -102,11 +102,11 @@ struct PersistentSizes {
 static_assert(gs::sizes_problem<PersistentSizes, EngineSnap>().empty(), gs::sizes_problem<PersistentSizes, EngineSnap>());
 
 struct PersistentDims {
-  static constexpr uint32_t kConvRing = 32;   // ring depth >= M + 3 (spec §9.4; open-work 28: the 16-row verify)
-  // kv_k / kv_v are kv_layout(max_len, desc, fa_layers, kv).bytes() each (spec 12b).
+  static constexpr uint32_t kConvRing = 32;   // ring depth >= M + 3 (the 16-row verify)
+  // kv_k / kv_v are kv_layout(max_len, desc, fa_layers, kv).bytes() each.
   static PersistentSizes sizes(uint32_t max_len, const model::ModelDesc& desc,
                                KvCache kv = default_kv_cache());
-  // Spec 16b (pipeline parallel): one stage's persistent state - the same formulas over
+  // pipeline parallel: one stage's persistent state - the same formulas over
   // `gdn_layers` GDN and `fa_layers` FA layers instead of the model's. At the descriptor's
   // own counts it equals sizes() (tests/runtime/pipeline_plan_test.cc pins that).
   static PersistentSizes stage_sizes(uint32_t max_len, const model::ModelDesc& desc, KvCache kv,
@@ -115,7 +115,7 @@ struct PersistentDims {
 
 // --- DecodeScratch -------------------------------------------------------------------
 
-// Spec 39: DecodeScratch holds one allocation of each name.
+// DecodeScratch holds one allocation of each name.
 struct DecodeScratchSizes {
   [[=gs::scratch]] size_t resid = 0;
   [[=gs::scratch]] size_t x = 0;
@@ -129,26 +129,26 @@ struct DecodeScratchSizes {
   [[=gs::scratch]] size_t attn_out = 0;
   [[=gs::scratch]] size_t logits = 0;
   [[=gs::scratch]] size_t argmax_part = 0;
-  [[=gs::scratch]] size_t moe = 0;   // spec 15c: MoeScratchLayout::total, 0 on a dense model (no allocation)
+  [[=gs::scratch]] size_t moe = 0;   // MoeScratchLayout::total, 0 on a dense model (no allocation)
   size_t total() const { return gs::bytes(*this); }
 };
 static_assert(gs::sizes_problem<DecodeScratchSizes, EngineSnap>().empty(),
               gs::sizes_problem<DecodeScratchSizes, EngineSnap>());
 
-// Spec 15c: a mixture-of-experts model's decode scratch - ONE allocation
+// a mixture-of-experts model's decode scratch - ONE allocation
 // (DecodeScratch::moe), five regions, sized here and nowhere else:
 //
 //   logits  fp32 [layer slots][kM][router_n]   the router || shared-gate GEMV's output
 //   route   u32  [layer slots][kM][kMoeRouteWords]   moe_route's rows (ids, weights, gate)
 //   h       bf16 [kM][top_k + 1][expert_intermediate]   SiLU(gate) x up of every slot
-//   dn      bf16 [kWideRowsM][top_k + 1][hidden]   PERF-120: the row lists' union read - each slot's down output
+//   dn      bf16 [kWideRowsM][top_k + 1][hidden]   the row lists' union read - each slot's down output
 //                                                 (moe.cl MOE_UNION, moe_down_union -> moe_finish)
 //   plan    u32 [kernels::moe_union_plan_words(kWideRowsM, top_k)]   its plan (moe_union_plan: each expert's rows)
 //
 // The first two are PER LAYER - a layer's MoE block writes its own slice - so after a
 // step every layer's routing is still on the card for R2's router gate to read back
 // (tests/golden/ornith_decode_test.cc) without a debug list; ~0.4 MB on Ornith. The
-// layer slots are layers + 1: the MTP head's MoE layer (spec 15e) gets the last one,
+// layer slots are layers + 1: the MTP head's MoE layer gets the last one,
 // so no kernel or buffer assumes a layer index below `layers`.
 inline constexpr uint32_t kMoeRouteWords = 32;   // = kernels::moe_route::kWords (capture.cc)
 struct MoeScratchLayout {
@@ -163,16 +163,16 @@ MoeScratchLayout moe_scratch_layout(const model::ModelDesc& desc);   // all zero
 
 struct DecodeScratchDims {
   static constexpr uint32_t kM = 8;
-  // Open-work 28: the one-card wide verify list's rows (long prompt-lookup runs) - the row dimension the decode
+  // the one-card wide verify list's rows (long prompt-lookup runs) - the row dimension the decode
   // scratch and one sequence's hh rows are sized for. Every other list (rows, TP, taps, drafts) stays at kM.
   static constexpr uint32_t kWideM = 16;
-  // Spec 32: the one-card deep verify lists' rows (32 and 64): what one sequence's hh rows are sized for, and the
+  // the one-card deep verify lists' rows (32 and 64): what one sequence's hh rows are sized for, and the
   // decode scratch on an engine that can build those lists (rows()); every other engine's scratch keeps kWideM.
   static constexpr uint32_t kDeepM = 64;
-  // Plan 40a Task 3: the row lists across sequences reach 32 rows (16 and 32 beside today's 2..8) on Qwen3.8 with a
+  // the row lists across sequences reach 32 rows (16 and 32 beside today's 2..8) on Qwen3.8 with a
   // proposer - the decode scratch of such an engine (rows()), its row tables, the rows' hh and tap rows.
   static constexpr uint32_t kWideRowsM = 32;
-  // KV positions per `attn_decode` work-group - spec 1.5's lever L5 took it
+  // KV positions per `attn_decode` work-group - cut
   // from 256 to 64. Since the zero-config cleanup (2026-11-06) decode attention v1
   // (attn.cl's attn_decode / attn_reduce) is no engine's: it survives only as the
   // test-only reference attn_v2_test grades v2 against (and attn_test grades it), at
@@ -214,13 +214,13 @@ struct DecodeScratchDims {
   // again - 50.7 → 101.4 MB, per-step scratch 77.6 → 128.3 MB - to buy that
   // 0.070 ms. docs/12 "Decode attention" → Measured carries the arithmetic.
   static constexpr uint32_t kAttnBlock = 64;
-  // Spec 10 (plan 10b): decode attention v2's work-groups per kv head, TGT in
+  // decode attention v2's work-groups per kv head, TGT in
   // src/kernels/attn_v2.cl and `_T32` in its variant name. v2 walks a row of L keys in
   // blocks of max(64, roundup64(ceil(L / 32))) positions, so no row has more than 32
   // partials: v2 needs [24][32][M][258] floats whatever max_len is, which is how
   // `attn_part` is sized.
   static constexpr uint32_t kAttnV2Blocks = 32;
-  // **prep_res_norm's two-stage grid** (spec 1.5 lever L1). Stage A
+  // **prep_res_norm's two-stage grid**. Stage A
   // (`prep_res_fold`) runs this many work-groups over the hidden row and writes
   // one fp32 sum-of-squares each; stage B (`prep_norm_finish`) folds exactly
   // these, in ascending index order, into the rms. It is the ONE home for the
@@ -234,9 +234,9 @@ struct DecodeScratchDims {
   // docs/15, "What the measurement says that nothing else did" measured as the one that pays.
   static constexpr uint32_t kNormGroups = 20;
 
-  // Spec 32e: the decode scratch's rows - kDeepM where the deep verify lists can be built (one sequence, the MTP head
-  // bf16 KV, Qwen3.8's attention and delta-net shapes - PERF-56: or Ornith's; the engine
-  // also needs the int8 head), kWideM elsewhere. Plan 40a Task 3: kWideRowsM for several Qwen3.8 sequences with a
+  // the decode scratch's rows - kDeepM where the deep verify lists can be built (one sequence, the MTP head
+  // bf16 KV, Qwen3.8's attention and delta-net shapes - or Ornith's; the engine
+  // also needs the int8 head), kWideM elsewhere. kWideRowsM for several Qwen3.8 sequences with a
   // proposer (`mtp`: the MTP head or a drafter), whose row lists reach 32 rows.
   static uint32_t rows(const model::ModelDesc& desc, bool mtp, KvCache kv, uint32_t seqs);
   static DecodeScratchSizes sizes(uint32_t max_len, const model::ModelDesc& desc, uint32_t rows = kWideM);
@@ -248,7 +248,7 @@ struct DecodeScratchDims {
 // at the size its accessor allocates on first use. Which lazy ones a session builds is
 // a property of the backend and the attention path, not of this struct: see
 // `prefill_lazy_bytes` in runtime/memory_plan.h.
-// Spec 39: the lazy ones (the base) and the eager ones, PrefillScratch's allocations of these names. Every one is
+// the lazy ones (the base) and the eager ones, PrefillScratch's allocations of these names. Every one is
 // scratch: no prefill kernel reads what it has not written in that chunk.
 struct PrefillLazySizes {
   [[=gs::scratch]] size_t slab = 0;
@@ -279,7 +279,7 @@ struct PrefillScratchSizes : PrefillLazySizes {
   [[=gs::scratch]] size_t pf_attn = 0;
   [[=gs::scratch]] size_t pf_o = 0;
   [[=gs::scratch]] size_t pf_rowsum = 0;
-  [[=gs::scratch]] size_t moe = 0;   // spec 15d: MoePrefillLayout::total, eager on a MoE model, 0 when dense
+  [[=gs::scratch]] size_t moe = 0;   // MoePrefillLayout::total, eager on a MoE model, 0 when dense
   size_t eager() const { return gs::bytes(*this); }   // this struct's own members, not the lazy base's
 };
 static_assert(gs::sizes_problem<PrefillLazySizes, EngineSnap>().empty(),
@@ -287,7 +287,7 @@ static_assert(gs::sizes_problem<PrefillLazySizes, EngineSnap>().empty(),
 static_assert(gs::sizes_problem<PrefillScratchSizes, EngineSnap>().empty(),
               gs::sizes_problem<PrefillScratchSizes, EngineSnap>());
 
-// Spec 15d: a mixture-of-experts model's PREFILL scratch - one allocation
+// a mixture-of-experts model's PREFILL scratch - one allocation
 // (PrefillScratch::moe), regions at these offsets, sized here and nowhere else
 // (src/kernels/prefill/pf_moe.cl, pf_moe_sort_mw.cl, pf_moe_q4gemm.cl and pf_moe_w4a8.cl say what each holds):
 //
@@ -305,7 +305,7 @@ static_assert(gs::sizes_problem<PrefillScratchSizes, EngineSnap>().empty(),
 //                                           in its first half), then - gate||up having consumed
 //                                           them - the down GEMM's rne'd output y
 //   cnt, items, xsg_tok, xsg               the sort's block counts and work items, W4A8's group scales
-//   (no weight batch since plan 2026-11-12: the GEMMs read the int4 blocks in place)
+//   (no weight batch: the GEMMs read the int4 blocks in place)
 //
 // rows = TM x tmax(kC), tmax(C) = floor((C x top_k + experts x (TM - 1)) / TM) + ceil(C / TM):
 // every expert's rows padded to whole TM-row tiles, the shared expert's C rows last
@@ -318,7 +318,7 @@ struct MoePrefillLayout {
          items_off = 0,          // its work items, u32 [ibound][4] (the fused GEMMs' grid)
          xsg_tok_off = 0,        // W4A8 (l0-int8): the chunk's per-token 64-k group scales, fp32 [C][hidden / 64]
          xsg_off = 0,            // and the sorted rows', fp32 [rows][hidden / 64]
-         // Phase 3 Task 2 (l0): the router || shared gate's and the a||b's dense GEMM output, INSIDE xg (no bytes
+         // l0: the router || shared gate's and the a||b's dense GEMM output, INSIDE xg (no bytes
          // of its own): fp32 [pad256(kC)][gemm_pitch]. The router's rows are consumed by moe_route before the
          // gather writes xg, the a||b's by pf_gdn_gate before the layer's MoE block.
          gemm_out_off = 0;
@@ -327,19 +327,19 @@ struct MoePrefillLayout {
   size_t total = 0;
   size_t route_at(uint32_t layer) const { return route_off + size_t(layer) * route_layer; }
 };
-// At the session's chunk cap (plan 2026-11-12 Task 6: 2048 or 4096); all zero when dense.
+// At the session's chunk cap (2048 or 4096); all zero when dense.
 MoePrefillLayout moe_prefill_layout(const model::ModelDesc& desc, uint32_t chunk_cap = 2048);
 // tmax(C): the tile table's fixed length for a C-row chunk - the grouped GEMMs' grid.
 uint32_t moe_prefill_tiles(const model::ModelDesc& desc, uint32_t C);
-// The prompt pass's GDN a||b on the dense GEMM (prefill::ab_on_gemm): a MoE model (phase 3 Task 2), and Qwen3.8 at
+// The prompt pass's GDN a||b on the dense GEMM (prefill::ab_on_gemm): a MoE model, and Qwen3.8 at
 // its one-card GDN heads (16 / 48; a tensor-parallel card's 8 / 24 keep the GEMV).
 bool prefill_ab_on_gemm(const model::ModelDesc& desc);
-// Phase 3 Task 2: the persistent pf_gemm B slabs of layers [first, last) - a MoE model's every layer's
+// the persistent pf_gemm B slabs of layers [first, last) - a MoE model's every layer's
 // router || shared gate, bf16 [hidden][pf_route_slab_pitch(router_n)], and every GDN layer's a||b, bf16
 // [hidden][pf_route_slab_pitch(128)] (PrefillScratch::gemm_slab; Ornith 40 x 2 MiB + 30 x 1 MiB, Qwen3.8 48 x
 // 2.5 MiB). 0 when prefill_ab_on_gemm is false.
 size_t route_slab_bytes(const model::ModelDesc& desc, uint32_t first, uint32_t last);
-// Open-work 38: a MoE model's mixer linears (qkv||z and out_proj, q||k||v and o_proj) unpacked to bf16 once
+// a MoE model's mixer linears (qkv||z and out_proj, q||k||v and o_proj) unpacked to bf16 once
 // (prefill::make_dense_slabs, PrefillScratch::gemm_slab), K x N each - Ornith 2.56 GB. 0 when dense.
 size_t dense_slab_bytes(const model::ModelDesc& desc);
 // The work items' bound at C (pf_moe_sort_mw.cl, MI = kernels::pf_moe::kItemM rows an item): the fused grouped
@@ -347,13 +347,13 @@ size_t dense_slab_bytes(const model::ModelDesc& desc);
 uint32_t moe_prefill_items(const model::ModelDesc& desc, uint32_t C);
 
 struct PrefillScratchDims {
-  // Plan 5d: the chunk's row count is a SESSION value, the chunk cap - kCDefault (ruling
-  // A13's 2048) or kCMax (4096) - and every per-chunk buffer is sized by it. There is no
+  // the chunk's row count is a SESSION value, the chunk cap - kCDefault (2048
+  // by default) or kCMax (4096) - and every per-chunk buffer is sized by it. There is no
   // single kC any more: a site that bounds a chunk asks the scratch it writes
   // (PrefillScratch::chunk_cap(), Int8State::chunk_cap()). A MoE model takes either since plan
   // 2026-11-12 (the multi-work-group sort has no chunk bound of its own).
-  static constexpr uint32_t kCDefault = 2048;        // ruling A13 (was 4096)
-  static constexpr uint32_t kCMax = 4096;            // plan 5d
+  static constexpr uint32_t kCDefault = 2048;        // (was 4096)
+  static constexpr uint32_t kCMax = 4096;
   static constexpr uint32_t kGdnChunk = 64;          // the FLA intra-chunk size
   static constexpr uint32_t kNormGroups = DecodeScratchDims::kNormGroups;
   static_assert(kCDefault % kGdnChunk == 0 && kCMax % kGdnChunk == 0,
@@ -363,8 +363,8 @@ struct PrefillScratchDims {
   static PrefillScratchSizes sizes(uint32_t max_len, const model::ModelDesc& desc, uint32_t chunk_cap);
 };
 
-// Plan 5d: the chunk caps a model may run. Throws std::invalid_argument unless `chunk_cap`
-// is kCDefault or kCMax (a MoE model takes either since plan 2026-11-12 Task 6).
+// the chunk caps a model may run. Throws std::invalid_argument unless `chunk_cap`
+// is kCDefault or kCMax (a MoE model takes either).
 void check_prefill_chunk_cap(const model::ModelDesc& desc, uint32_t chunk_cap);
 // The cap a `--prefill-chunk C` width needs: 0 for C = 0 (nothing asked), kCDefault for
 // C <= 2048, kCMax for C <= 4096; above 4096, or a cap the model refuses, throws
@@ -381,9 +381,9 @@ namespace testing {
 void set_default_prefill_chunk_cap(uint32_t cap);
 }  // namespace testing
 
-// --- MtpBuffers (spec 8) -------------------------------------------------------------
+// --- MtpBuffers -------------------------------------------------------------
 
-// Spec 39: MtpBuffers holds one allocation of each name. (Spec 32's deferred GDN rows and deep chain scratch were a
+// MtpBuffers holds one allocation of each name. (deferred GDN rows and deep chain scratch were a
 // `deep` term here with no MtpBuffers member: they are Engine's, EngineSizes below.)
 struct MtpSizes {
   [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("draft() writes the head's pos, n_active and token")]]
@@ -403,40 +403,40 @@ static_assert(gs::sizes_problem<MtpSizes, EngineSnap>().empty(), gs::sizes_probl
 struct MtpDims {
   static constexpr uint32_t kSlots = 4;   // M <= 4: K <= 3 drafts + the pending token
   static constexpr uint32_t kMaxK = kSlots - 1;
-  // Spec 32: kernels::kGdnPendParityBytes and kGdnConvXLayerBytes (kernels/kernels.h; engine.cc holds them equal).
+  // kernels::kGdnPendParityBytes and kGdnConvXLayerBytes (kernels/kernels.h; engine.cc holds them equal).
   static constexpr size_t kGdnPendParity = size_t{48} * (64 * (16 + 48) * 128 * 2 + 64 * 48 * 2 * 4);
   static constexpr size_t kGdnConvXLayer = size_t{48} * 10240 * 2;
-  // PERF-51: kernels::gdn_pend_parity_bytes at Ornith's 30 GDN layers, 16 / 32 heads (engine.cc holds them equal).
+  // kernels::gdn_pend_parity_bytes at Ornith's 30 GDN layers, 16 / 32 heads (engine.cc holds them equal).
   static constexpr size_t kGdnPendParityOrnith = size_t{30} * (64 * (16 + 32) * 128 * 2 + 64 * 32 * 2 * 4);
-  // PERF-56: kernels::gdn_conv_x_layer_bytes at Ornith's 8192 conv channels (engine.cc holds them equal).
+  // kernels::gdn_conv_x_layer_bytes at Ornith's 8192 conv channels (engine.cc holds them equal).
   static constexpr size_t kGdnConvXLayerOrnith = size_t{48} * 8192 * 2;
-  // Spec 19a (plan 19a Task 4): the most GDN state slots a buffer may carry - a verify
+  // the most GDN state slots a buffer may carry - a verify
   // list at M rows needs M slots, and DecodeScratchDims::kM = 8 bounds M.
   static constexpr uint32_t kMaxSlots = 8;
-  // `kv`: the head's KV follows the main cache's form (spec 12b), one layer.
-  // `slots` (spec 19a): the GDN state slots, kSlots for every engine; only
+  // `kv`: the head's KV follows the main cache's form, one layer.
+  // `slots`: the GDN state slots, kSlots for every engine; only
   // tools/probe/probe_mtp_steps' M = 5..8 lists ask for more (gdn_spec grows by one
   // gdn_state per slot). Must be in [kSlots, kMaxSlots].
-  // `seqs` (spec 13c): the engine's sequence slots (SlotDims below; 1 = today's engine, every
+  // `seqs`: the engine's sequence slots (SlotDims below; 1 = today's engine, every
   // size unchanged). Each further sequence adds its kSlots GDN states to gdn_spec (after the
   // first sequence's kSlots - 1: sequence q's state k is GDN index q x kSlots + k, index 0 being
   // PersistentBuffers::gdn_state and index i > 0 gdn_spec's state i - 1 - the row lists' GDN
   // index) and its hh rows (hh_rows).
   static MtpSizes sizes(uint32_t max_len, const model::ModelDesc& desc, KvCache kv = default_kv_cache(), uint32_t slots = kSlots, uint32_t seqs = 1);
-  // Spec 17d: a tensor-parallel card's - the GDN state slots at the card's shapes (`card`, model::tp_card_desc), the
+  // a tensor-parallel card's - the GDN state slots at the card's shapes (`card`, model::tp_card_desc), the
   // head's KV layer at the head's own (`head`: the one-card descriptor - the MTP head is whole on each card). One sequence, kSlots.
   static MtpSizes tp_sizes(uint32_t max_len, const model::ModelDesc& card, const model::ModelDesc& head, KvCache kv);
-  // Spec 13c: MtpBuffers::hh's rows. One sequence: kM + 1 (row 0 = h_{pos-1}, rows 1..M the
+  // MtpBuffers::hh's rows. One sequence: kM + 1 (row 0 = h_{pos-1}, rows 1..M the
   // verify rows' hidden). `seqs` > 1: each sequence's kM + 1 rows (sequence q's from row
-  // q x (kM + 1)), then the row lists' saved hidden rows (kWideRowsM since plan 40a Task 3: the rows'
+  // q x (kM + 1)), then the row lists' saved hidden rows (kWideRowsM since the rows'
   // post-final-norm `x`), the head's input rows (kWideRowsM, gathered from the two regions before by
   // embed_gather) and the row draft list's chain rows (kM: runtime::build_draft_rows' dh).
   static uint32_t hh_rows(uint32_t seqs);
 };
 
-// --- spec 13c: the sequence slots of one card ----------------------------------------------
+// --- the sequence slots of one card ----------------------------------------------
 //
-// An engine with `seqs` > 1 sequence slots (spec 13 §11.2: the memory an asked --max-len leaves
+// An engine with `seqs` > 1 sequence slots (the memory an asked --max-len leaves
 // becomes 32768-position slots) holds ONE KV allocation at the slots' summed positions (slot q is
 // a position range of it, from its KV base), and per slot beyond the first a GDN state group, a
 // conv ring and control blocks. What PersistentBuffers / MtpBuffers do not already hold,
@@ -448,9 +448,9 @@ struct MtpDims {
 //   controls  shared memory: slots 1..seqs-1's Control (and with MTP their head's), the row
 //             lists' Control, head Control and gather Control, the row draft list's head Control,
 //             and their three row tables
-//   pages     the page table (plan 19v3b Task 0, below): one u32 a KV page of every slot, device memory
+//   pages     the page table (below): one u32 a KV page of every slot, device memory
 //
-// The slots' KV in pages (plan 19v3b Task 0; spec 31's pool): every slot's full-attention KV - the main cache's layers
+// The slots' KV in pages (pool): every slot's full-attention KV - the main cache's layers
 // and the MTP head's - is pages of kKvPage positions. Slot q's region of the table is kv_pages(cap) entries from its
 // base (a multiple of kKvPage), and the table maps them to the pool's pages: position p of slot q is row
 // table[base_q / kKvPage + p / kKvPage] x kKvPage + p % kKvPage of every FA layer (KvLayout's rows and scales). The
@@ -458,7 +458,7 @@ struct MtpDims {
 // slot has no table.
 inline constexpr uint32_t kKvPage = 2048;
 inline constexpr uint32_t kv_pages(uint32_t len) { return uint32_t((uint64_t(len) + kKvPage - 1) / kKvPage); }
-// Spec 39: SlotBuffers holds one allocation of each name.
+// SlotBuffers holds one allocation of each name.
 struct SlotSizes {
   [[=gs::state, =gs::zero_on_reset, =EngSnap{EngineSnap::SlotStates}]] size_t states = 0;
   [[=gs::state, =gs::zero_on_reset, =EngSnap{EngineSnap::SlotRings}]] size_t rings = 0;
@@ -471,9 +471,9 @@ struct SlotSizes {
 };
 static_assert(gs::sizes_problem<SlotSizes, EngineSnap>().empty(), gs::sizes_problem<SlotSizes, EngineSnap>());
 struct SlotDims {
-  static constexpr uint32_t kMaxSeqs = 4;         // the sequences of one card (spec 13 §11.2)
+  static constexpr uint32_t kMaxSeqs = 4;         // the sequences of one card
   // All zero at seqs = 1. Throws std::invalid_argument outside [1, kMaxSeqs]. `kv_pages`: the page table's entries -
-  // every sequence's table as long as the per-request cap, runtime::pool_table_pages (spec 31). Without MTP a further slot holds one GDN state (plan 40a Task 2:
+  // every sequence's table as long as the per-request cap, runtime::pool_table_pages. Without MTP a further slot holds one GDN state (
   // beside a drafter too - its committed rows stay pending, EngineSizes::gdn_pend).
   static SlotSizes sizes(const model::ModelDesc& desc, uint32_t seqs, bool mtp, uint32_t kv_pages = 0);
   // Byte offsets inside SlotBuffers::controls (a Control is 128 B, a row table 256 B).
@@ -487,7 +487,7 @@ struct SlotDims {
   static size_t head_table_at(uint32_t seqs);         // the head's rows (MTP)
   static size_t draft_table_at(uint32_t seqs);        // the row draft list's head rows (MTP)
 };
-// --- spec 19c: a tap drafter's verify state (DFlash) --------------------------------------
+// --- a tap drafter's verify state (DFlash) --------------------------------------
 //
 // With a drafter (runtime/tap_drafter.h) the Engine's verify lists run up to M = 8 rows (K <= 7 drafts + the
 // pending id), so the GDN state needs 8 slots: slot 0 is PersistentBuffers::gdn_state, gdn_spec_bytes() the
@@ -500,18 +500,18 @@ struct TapVerifyDims {
   static size_t prefill_taps_bytes(const model::ModelDesc& desc, uint32_t n_taps, uint32_t chunk_cap);
 };
 
-// --- Engine's own allocations (spec 39) -----------------------------------------------
+// --- Engine's own allocations -----------------------------------------------
 //
 // runtime::Engine's buffers outside the groups above (EngineBuffers, buffers.h), sized here so the planner and the
 // engine read one formula (an allocation is made exactly when its size is not 0):
 //   tap       debug_resid's residual copy, bf16 [layers][1][hidden] (capture.cc's kCapM = 1)
-//   df_slots  a drafter's GDN states of one sequence: 7 (TapVerifyDims::gdn_spec_bytes); none with several (plan 40a)
-//   gdn_pend  a sequence with a proposer (the MTP head or a drafter; plan 31 / 40a: each of several, sequence s at s x
+//   df_slots  a drafter's GDN states of one sequence: 7 (TapVerifyDims::gdn_spec_bytes); none with several
+//   gdn_pend  a sequence with a proposer (the MTP head or a drafter; each of several, sequence s at s x
 //             gdn_pend / sequences) on a shape gdn_step's DEFERRED build exists for
 //             (kernels::gdn_defer_built: Qwen3.8's, Ornith's): the pending GDN rows, two parities of
-//             kernels::gdn_pend_parity_bytes (verify-cost-m8, PERF-51)
-//   gdn_x, conv_x  spec 32: the deep verify lists' chain scratch - one sequence with the MTP head on Qwen3.8's GDN
-//             shapes (PERF-56: or Ornith's) over the bf16 cache (DecodeScratchDims::rows'
+//             kernels::gdn_pend_parity_bytes (verify-cost-m8)
+//   gdn_x, conv_x  the deep verify lists' chain scratch - one sequence with the MTP head on Qwen3.8's GDN
+//             shapes (or Ornith's) over the bf16 cache (DecodeScratchDims::rows'
 //             kDeepM); a GDN state and the conv rows 16.. (kernels::gdn_conv_x_layer_bytes at the model's conv
 //             channels a layer). The engine makes them on its first capture of those lists (the int8 head's:
 //             Engine::capture_wide); the plan counts them where they can be.
@@ -523,7 +523,7 @@ struct EngineSizes {
   size_t gdn_pend = 0;
   [[=gs::scratch]] size_t gdn_x = 0;
   [[=gs::scratch]] size_t conv_x = 0;
-  // PERF-123: the word the verify lists' gated head kernels read (head_gate.h), shared, written by Engine::verify
+  // the word the verify lists' gated head kernels read (head_gate.h), shared, written by Engine::verify
   // before every replay - Qwen3.8 with a proposer, 64 B (one cache line), whatever the slots.
   [[=gs::scratch]] size_t head_gate = 0;
   size_t total() const { return gs::bytes(*this); }
@@ -544,10 +544,10 @@ struct EngineDims {
 // non-empty, strictly ascending and every entry < desc.layers. Host only (tests/runtime/dflash_engine_host_test).
 std::vector<std::vector<uint32_t>> tap_sites(const model::ModelDesc& desc, const std::vector<uint32_t>& layers);
 
-// Spec 8 (plan 8b Task 3): `Engine::prefill`'s MTP hidden rows, bf16 [chunk_cap + 1][hidden],
+// `Engine::prefill`'s MTP hidden rows, bf16 [chunk_cap + 1][hidden],
 // allocated on the first prefill of an engine that carries the head.
 size_t mtp_prefill_hidden_bytes(const model::ModelDesc& desc, uint32_t chunk_cap);
-// Spec 39: Engine's own prefill allocations (EnginePrefillBuffers, buffers.h), made on the first prefill that needs
+// Engine's own prefill allocations (EnginePrefillBuffers, buffers.h), made on the first prefill that needs
 // each: the MTP head's hidden rows (mtp_prefill_hidden_bytes; row 0 carries the last chunk's row into the next - a
 // restore's prefill starts again from the head's hh row 0) and a drafter's tap staging (TapVerifyDims::
 // prefill_taps_bytes; written for the chunk's rows before they are projected).
@@ -559,7 +559,7 @@ static_assert(gs::sizes_problem<EnginePrefillSizes, EngineSnap>().empty(),
               gs::sizes_problem<EnginePrefillSizes, EngineSnap>());
 EnginePrefillSizes engine_prefill_sizes(const model::ModelDesc& desc, uint32_t chunk_cap, bool mtp, uint32_t n_taps);
 
-// --- prefill::Int8State (spec 5, the h8 path) ----------------------------------------
+// --- prefill::Int8State (the h8 path) ----------------------------------------
 
 // The three scratch buffers Int8State's constructor allocates for its `max_k` (the
 // MLP intermediate: down's K), and - separately, because they are built per weight
@@ -570,9 +570,9 @@ EnginePrefillSizes engine_prefill_sizes(const model::ModelDesc& desc, uint32_t c
 // K x 4 + K / 8 bytes for each of the 3-4 distinct K, ~0.1 MB) are NOT in bytes() and
 // so are not here either; they are inside the reserve (memory_plan.h).
 //
-// Open-work 16: on a MoE model `l0-int8` runs the four mixer linears (qkv||z, out_proj, q||k||v, o_proj) on the
+// on a MoE model `l0-int8` runs the four mixer linears (qkv||z, out_proj, q||k||v, o_proj) on the
 // bf16 l0 walk (its MLP is the experts: W4A8 for the routed ones, the shared expert bf16, prefill::moe_chunk). True
-// for those four there. A dense model runs every prompt linear on h8 (PERF-113, 2026-11-21; open-work 17's
+// for those four there. A dense model runs every prompt linear on h8 (2026-11-21; the
 // MLP-only form is gone): never true.
 bool l0_int8_bf16_linear(const model::ModelDesc& desc, model::LinearId id);
 struct Int8ScratchSizes {
@@ -581,12 +581,12 @@ struct Int8ScratchSizes {
 };
 Int8ScratchSizes int8_scratch_sizes(uint32_t max_k, uint32_t chunk_cap);   // xq / xs: chunk_cap rows
 size_t int8_scale_bytes(const model::ModelDesc& desc);
-// Spec 16c: the same for layers [first, last) only - one pipeline stage's linears, which is
+// the same for layers [first, last) only - one pipeline stage's linears, which is
 // what that device's Int8State holds (int8_scale_bytes(desc) is the whole range).
 size_t int8_scale_bytes(const model::ModelDesc& desc, uint32_t first, uint32_t last);
 // The `max_k` Engine::prepare_prefill builds Int8State with: the widest int4 K the h8
-// walk runs - the MLP intermediate (down's K) on a dense model, as since spec 14; on a
-// MoE model the hidden size, the routed experts' W4A8 quantiser's K (open-work 16: no
+// walk runs - the MLP intermediate (down's K) on a dense model; on a
+// MoE model the hidden size, the routed experts' W4A8 quantiser's K (no
 // dense linear runs h8 there).
 uint32_t prefill_int8_max_k(const model::ModelDesc& desc);
 inline uint32_t int8_padded_k(uint32_t K) { return (K + 1023) / 1024 * 1024; }

@@ -1,5 +1,5 @@
 #pragma once
-// CPU references for src/kernels/kv8.cl (spec 12b, the int8 KV cache, rotkv).
+// CPU references for src/kernels/kv8.cl (the int8 KV cache, rotkv).
 //
 //   prep    attn_prep_kv8: tests/kernels/attn_ref.h's attn_prep chain (bit for bit - the
 //           kernel transcribes it), then src/common/kv8.h on its outputs: q rotated (fp32,

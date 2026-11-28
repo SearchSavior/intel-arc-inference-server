@@ -1,4 +1,4 @@
-// pf_moe_sort_mw.cl - plan 2026-11-12 (Ornith MoE prefill) Task 2: the prefill MoE sort as a multi-work-group
+// pf_moe_sort_mw.cl - Ornith MoE prefill: the prefill MoE sort as a multi-work-group
 // histogram + scan + scatter. It writes the SAME buffers as the one-work-group pf_moe_sort (pf_moe.cl's until
 // 2026-11-15) and q4_pf_moe.cl's q4_pf_sort, byte for byte (the header, the tile table padded to tmax, row_tok, pair_row - their layout is restated in
 // pf_moe.cl), from the same route rows, without the one-work-group serial walk (1.5 ms a layer and chunk at C = 2048)

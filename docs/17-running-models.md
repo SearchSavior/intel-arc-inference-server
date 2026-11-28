@@ -5,7 +5,7 @@ and how fast it runs. Read it if you want to serve a model; read [04-architectur
 to know how the engine works.
 
 Qwen3.8-27B comes first, because everything is tuned for it. Ornith 1.5, Qwen3.8-Flash-Next and Kolibri-1 follow.
-Every `b70-serve` flag is listed in the [README](../README.md#flags), `b70-decode`'s in [18-development.md](18-development.md), and environment variables in
+Every `b70-serve` flag is listed below, `b70-decode`'s in [18-development.md](18-development.md), and environment variables in
 [environment-variables.md](environment-variables.md).
 
 ## How to read the numbers
@@ -18,7 +18,7 @@ Every `b70-serve` flag is listed in the [README](../README.md#flags), `b70-decod
 - Context lengths are what the memory planner gives per card with the MTP head loaded, at the default 1.5 GB reserve
   on the 32.53 GB card.
 
-The headline numbers are the same as in the [README](../README.md#speed).
+The headline numbers are the same as in the [README](../README.md#performance).
 
 ## b70-serve flags
 
@@ -28,14 +28,15 @@ The headline numbers are the same as in the [README](../README.md#speed).
 |---|---|---|
 | `<snapshot-or-repo>` | required | a Hugging Face repo id in the local cache, or a snapshot directory; never downloads |
 | `--max-num-seqs N` | `1` | how many requests run at once. They share the card's KV cache, and any one may use all of it; two cards run a model copy each, with its own cache. Up to 4 per card |
-| `--max-len auto\|L` | `auto` | context length (the most one request may use with `--max-num-seqs`). `auto`: the largest that fits, up to the model's 262,144 |
+| `--max-len auto\|L` | `auto` | context length (the most one request may use with `--max-num-seqs`). `auto`: the largest that fits, up to the model's trained context |
 | `--parallel auto\|1\|tp\|replica\|pp` | `auto` | `tp`: every layer split over both cards (one request; needs peer-to-peer between them). `replica`: a model copy per card. `pp`: the layers split between the cards, for models that do not fit one card. `1`: one card |
-| `--spec auto\|off\|mtp\|dflash` | `auto` | speculative decoding: a proposer guesses tokens, the model checks them all in one pass; the output never changes. `auto` is the model's MTP head (no extra memory). `dflash` (with `--draft-model`) uses a draft model instead: faster, but its weights take ~1.2 GB of the context's memory; it also copies repeats of earlier text |
+| `--pipeline-split auto\|N` | `auto` | `pp`: device 0 runs layers [0, N) (`auto`: the split whose heavier card holds the fewest bytes). An override for experiments; under `--parallel auto` it means `pp` |
+| `--spec auto\|off\|mtp\|dflash` | `auto` | speculative decoding: a proposer guesses tokens, the model checks them all in one pass; the output never changes. `auto` is the model's MTP head (no extra memory); for Qwen3.8-27B and Inkling 2 Mini it is their DFlash 2 drafter when it is downloaded (taken from the Hugging Face cache; Qwen3.8-27B keeps MTP above 4 requests a card - the startup line says which). `dflash` (with `--draft-model`) names the draft model: faster, but its weights take ~1.2 GB of the context's memory; it also copies repeats of earlier text |
 | `--spec-max K` | the most | the proposer's cap on guesses per step |
-| `--draft-model PATH` | none; required with `--spec dflash` | the draft model: `urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound` (our packed int4 drafter, 1.21 GB of the context's memory) |
+| `--draft-model PATH` | none; required with `--spec dflash` (`--spec auto` finds it) | the draft model: `urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound` (our packed int4 drafter, 1.21 GB of the context's memory) |
 | `--kv-cache bf16\|int8` | `bf16` | how the context is stored; `int8` halves it (more context, more requests) |
 | `--prefill-backend l0\|l0-int8` | `l0` | the prompt pass: bf16, or int8 on the matrix engines (faster; Qwen3.8 and Ornith). On Qwen3.8 `int8` means every prompt linear, the context (it implies `--kv-cache int8`) and the attention scores in int8: 40-47 % faster prompts; measured against the bf16 pass, the most likely next token differs at 3 of 585 positions and 0 of 12 long exact-copy tool calls changed. On Ornith: its experts in int8 |
-| `--prefix-cache-gb auto\|N` | `auto` | the prefix cache in pinned system RAM, locked against swap when `ulimit -l` is unlimited; `auto` = up to 32 GiB from what is free, `0` = off |
+| `--prefix-cache-gb auto\|N` | `auto` | the prefix cache in pinned system RAM, locked against swap when `ulimit -l` covers it; `auto` = the smallest of 32 GiB, half the RAM and what is free minus 8 GiB, off below 4 GiB; `0` = off |
 | `--prefix-split-last` | off | for chat clients that drop the reasoning (opencode): the next turn is a prefix cache hit exactly where it diverges. On for agentic sessions, off for benchmarks |
 | `--host H`, `--port P` | `0.0.0.0`, `8000` | where it listens |
 | `--log-requests DIR` | off | one JSON file per request: timings, body, ids, text |
@@ -97,7 +98,7 @@ without `--`, the values as on the command line:
 
 | Key | Switches |
 |---|---|
-| `spec` | the proposer the server started with (`mtp`, `dflash`, `lookup`; `auto` when it started with `auto`) and `off`. The MTP head or the draft model stays loaded while off; switching to another proposer needs a restart. |
+| `spec` | the proposer the server started with (`mtp`, `dflash`; `auto` when it started with `auto`) and `off`. The MTP head or the draft model stays loaded while off; switching to another proposer needs a restart. |
 | `spec-max` | the proposer's drafts per iteration, from 1 up to the value it started with |
 | `host-experts` | `auto`, `gpu`, `cpu` (Qwen3.8-Flash-Next with experts in host memory, started with `auto` or `cpu`) |
 
@@ -134,7 +135,7 @@ Q=urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ
 | default, bf16 KV cache (sized for 4096-row prompt chunks, the faster prompt pass) | 146,944 | 138 / 57 / 100 t/s, prefill 1,908 t/s at 3,931 tokens, MTP on |
 | full context: int8 KV cache | 262,144 | not measured |
 | faster prefill (opt-in): int8 prompt pass (brings the int8 cache) | 262,144 | prefill 2,800 t/s at 3,931 tokens (bf16 1,908), MTP on |
-| four requests at once: `--max-num-seqs 4` | one pool of 118,784 (bf16 cache) or about 219k (int8 cache, derived) shared by the four; any one may use all of it | 74 / 111 / 134 t/s total at 1 / 2 / 4 requests (int8 cache) |
+| four requests at once: `--max-num-seqs 4` | one pool of 118,784 (bf16 cache) or about 219k (int8 cache, computed) shared by the four; any one may use all of it | 74 / 111 / 134 t/s total at 1 / 2 / 4 requests (int8 cache) |
 
 ```sh
 ./build/src/cli/b70-serve $Q --parallel 1 --prefix-split-last                                 # default
@@ -154,9 +155,9 @@ It turns `--kv-cache int8` on; an explicit `--kv-cache bf16` beside it is refuse
 
 | recipe | mode | context | speed |
 |---|---|---:|---|
-| one session, fastest (the default) | `tp`: every layer split over both cards; needs peer access | 262,144 (bf16 cache) | 123 / 74 / 115 t/s; prefill 2,931 t/s, 3,217 with `--prefill-backend l0-int8` (measured with the earlier MLP-only int8 pass; today's form - every linear, the int8 context and int8 scores - is not timed on two cards yet) |
+| one session, fastest (the default) | `tp`: every layer split over both cards; needs peer access | 262,144 (bf16 cache) | 123 / 74 / 115 t/s; prefill 2,931 t/s, 3,217 with `--prefill-backend l0-int8` (measured with the earlier MLP-only int8 pass; the current form - every linear, the int8 context and int8 scores - is not timed on two cards yet) |
 | two sessions at full context: `--max-num-seqs 2` | `replica`: a model copy per card, one request each | 146,944 (bf16) or 262,144 (int8) each | 164 / 108 / 144 t/s total |
-| most requests at once: `--max-num-seqs 8` | `replica`, 4 requests per card | a pool per card: 118,784 (bf16) or about 219k (int8, derived) shared by its four | 342 / 300 / 233 t/s total at 8 requests, 282 / 189 / 206 at 4 |
+| most requests at once: `--max-num-seqs 8` | `replica`, 4 requests per card | a pool per card: 118,784 (bf16) or about 219k (int8, computed) shared by its four | 342 / 300 / 233 t/s total at 8 requests, 282 / 189 / 206 at 4 |
 
 ```sh
 ./build/src/cli/b70-serve $Q --prefix-split-last                                    # one session, tp
@@ -185,8 +186,7 @@ How several requests share a card with `--max-num-seqs N`:
   verify.
 - Greedy output under `replica` can differ from run to run with MTP: the head's per-step draft choice learns its
   calibration on each card from the requests that card served, and which card serves a request depends on timing.
-  Each request is still exactly what that card's engine gives it; with `B70_MTP_STEP_K=0` the output is the one-card
-  server's.
+  Each request is still exactly what that card's engine gives it.
 - `tp` serves one request at a time.
 
 ### Two cards, pipeline parallel
@@ -213,11 +213,12 @@ At startup it prints the split (`split: auto -> N`), the plan for each card and 
 ### The DFlash draft model
 
 DFlash is a small separate draft model. Each step it drafts a block of up to 7 tokens from Qwen3.8's own hidden states
-(the outputs of layers 5, 19, 33, 47 and 61), and the main model then checks them. It runs only when asked for,
-because its weights take memory the context would otherwise use.
+(the outputs of layers 5, 19, 33, 47 and 61), and the main model then checks them. Its weights take memory the
+context would otherwise use; `--spec mtp` keeps the MTP head for the longest context.
 
-`--spec dflash` needs an explicit `--draft-model`. Without one, `b70-serve` and `b70-decode` refuse and name the two
-choices:
+`b70-serve --spec auto` (the default) takes it when it is in the Hugging Face cache (the int4 export first), in every
+mode, up to 4 requests a card. `--spec dflash` needs an explicit `--draft-model`; without one, `b70-serve` and
+`b70-decode` refuse and name the recommended drafter:
 
 | `--draft-model` | size | notes |
 |---|---:|---|
@@ -253,8 +254,7 @@ D=urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound
 | one card, one request | 164 / 65 / 111 |
 | two cards `replica`, two requests (total) | 317 / 127 / 191 |
 
-DFlash is fastest on one card. Under `--parallel tp` it works, but one session is no faster than on one card, and the
-server prints a note at startup recommending one card, `replica`, or MTP on two cards.
+Under `--parallel tp` one session runs faster than on one card (both rows in docs/benchmarks.md).
 
 Context with the drafter loaded:
 
@@ -321,7 +321,7 @@ picks the proposer:
 
 | `--spec` | what proposes | where |
 |---|---|---|
-| `auto` (the default) | the model's own MTP head where it has one (Qwen3.8, Ornith, Flash-Next); nothing elsewhere | every run mode |
+| `auto` (the default) | the model's own MTP head where it has one (Qwen3.8, Ornith, Flash-Next); Inkling 2 Mini's drafter; off for Kolibri-1 | every run mode |
 | `mtp` | the MTP head, up to 3 tokens a step | every run mode |
 | `dflash` | DFlash, a small draft model, up to 7 tokens a step (Qwen3.8; Kolibri-1 with its DSpark drafter) | one card, `replica`, `tp`, `pp`; needs `--draft-model` |
 | `off` | nothing | |
@@ -337,8 +337,9 @@ that followed that text last time are checked instead of the proposer's guesses:
 
 - up to 3 tokens inside MTP, up to 7 inside DFlash (where the repeat must lie outside the drafter's own 2,048-token
   window);
-- it runs inside both proposers on one card with one request at a time, and inside MTP on each card of
-  `--parallel replica` with one request per card; elsewhere the proposer drafts as usual.
+- it runs inside MTP on one card (with several requests too) and on each card of `--parallel replica`; inside DFlash on one
+  card with one request at a time, under `--parallel tp`, and on each card of `--parallel replica` with one request per
+  card; elsewhere the proposer drafts as usual.
 
 On one card inside MTP, a long copied run is checked in lists of 16, 32 or 64 rows, chosen as the copy goes. Pure
 copying runs at 636-650 t/s, against 356-364 with 16 rows only. Prompts that edit or copy code run 1.173x the 16-row
@@ -367,7 +368,7 @@ bitwise.
 - Inkling 2 Mini is served on one card, as `replica`, as `pp` (two cards, for a longer context and a faster long
   prompt) and as `tp` (two cards, one faster session), from the release's own expert codes, with its own drafter.
 - Kolibri-1 is supported by the code but not tuned, and has no speed rows.
-- Muse-Glimmer and Agnes 3.0 Flash are no longer supported. A `config.json` naming `AgnesForConditionalGeneration` is
+- Muse-Glimmer and Agnes 3.0 Flash are not supported. A `config.json` naming `AgnesForConditionalGeneration` is
   refused by name.
 
 A passing test on the GPU machine shows a configuration runs and is correct; it is not a speed row. The full
@@ -375,18 +376,18 @@ validation (golden sets, serving, prefix cache, speculative decoding) runs on `m
 
 | | Qwen3.8-27B | Ornith 1.5 35B-A3B | Kolibri-1 | Qwen3.8-Flash-Next |
 |---|---|---|---|---|
-| checkpoint | published (ours, int4 g64) | published (ours) | published (ours, int4 g64) | ours (int4 g64, not published) or Intel's interim W4A16 |
+| checkpoint | published (ours, int4 g64) | published (ours) | published (ours, int4 g64) | ours (int4 g64, not published) |
 | `b70-serve` | yes | yes | yes, two cards by default | the whole model on two cards (`--parallel auto` = tp), experts partly in pinned host memory |
 | `--parallel tp` | yes | refused | refused | its default for the whole model: decode with MTP 1.0-1.25x pp's; prefill 0.69-0.81x pp's (32k / 128k-token prompt) |
 | `replica`, `--max-num-seqs` | yes | yes: up to 4 requests a card sharing a KV page pool, `replica` up to 8 | refused | refused |
 | `--parallel pp` (two cards) | yes | yes | its default | yes, when asked: faster prefill |
 | `b70-decode` | yes | yes | decode and prefill, two cards by default | decode and prefill, the whole model or `--layers N` |
 | MTP head (`--spec mtp`; `--spec auto` = adaptive MTP) | yes | yes (an MoE head) | none (`auto` = off) | `b70-serve`: adaptive MTP by default, `--spec-max` 1 to 3; `b70-decode` decodes plain |
-| `--spec dflash` | yes: one card (with prompt lookup inside), up to 4 requests per card, `replica`, `tp` or `pp`, bf16 or int8 KV | no | `b70-serve`: the DSpark drafter (below); `b70-decode` refuses | refused |
-| `--kv-cache int8` | yes | not built | refused | yes, `pp` and `tp`: decode and prefill within 2 % of bf16, 12.84 KiB a position |
+| `--spec dflash` | yes: one card (with prompt lookup inside), up to 4 requests per card, `replica`, `tp` or `pp`, bf16 or int8 KV; `b70-serve --spec auto` takes it when the drafter is downloaded | no | `b70-serve`: the DSpark drafter (below); `b70-decode` refuses | refused |
+| `--kv-cache int8` | yes | one card and `replica`; `pp` and `l0-int8` refuse it | refused | yes, `pp` and `tp`: decode and prefill within 2 % of bf16, 12.84 KiB a position |
 | prefill backends | `l0` (default), `l0-int8` | `l0` (default; use it); `l0-int8` opt-in and slower | `l0` only | `l0` only |
 | KV cache per position (bf16) | 64 KiB | 20 KiB | 20 KiB (+ 335.5 MB of sliding-window rings) | 24.21 KiB (12 QSA layers: K + V 2 KiB + 18 B of indexer keys each) |
-| `--max-len auto`, one card, int8 head | 146,944 with MTP (the default; the context is sized for 4096-row prompt chunks); about 190k with `--spec off` (derived) | 262,144, with or without MTP (27.3 GB planned of 32.5, bf16 KV) | 262,144 on two cards (split at layer 25) | not served whole on one card; see below |
+| `--max-len auto`, one card, int8 head | 146,944 with MTP (the default; the context is sized for 4096-row prompt chunks); about 190k with `--spec off` (computed) | 262,144, with or without MTP (27.3 GB planned of 32.5, bf16 KV) | 262,144 on two cards (split at layer 25) | not served whole on one card; see below |
 | with `--kv-cache int8` | 262,144, with or without MTP | - | - | - |
 
 ## Ornith 1.5 35B-A3B
@@ -500,9 +501,6 @@ hf download urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ \
   --exclude "model-0000[4-9]-*" --exclude "model-0001?-*" --exclude "model-0002[0-3]-*"
 ```
 
-Intel's interim `Intel/Qwen3.8-Flash-Next-W4A16-AutoRound` (int4 g128 experts, bf16 dense layers) loads
-through the exact g64 expansion ([13-loader.md](13-loader.md)) and runs truncated (`--layers N`).
-
 ### Preparing a snapshot
 
 Two files have to sit beside the weights before the engine will load Flash-Next.
@@ -516,18 +514,8 @@ Two files have to sit beside the weights before the engine will load Flash-Next.
    ```
 
 2. The original model's tokenizer: `Qwen/Qwen3.8-Flash-Next`'s `tokenizer.json`, whose pre-tokenizer split adds
-   `\p{M}`. It is read from the snapshot directory. Our own export already ships it. Intel's checkpoint ships
-   Qwen3.8's file instead, which `b70-serve` refuses, so build a directory that holds every file of Intel's snapshot
-   except `tokenizer.json`, and take that from the original:
-
-   ```sh
-   I_SNAP=<Intel's snapshot directory>
-   F=~/models/qwen3.8-flash-next
-   mkdir -p $F
-   for f in $I_SNAP/*; do [ "$(basename $f)" = tokenizer.json ] || ln -s "$f" $F/; done
-   hf download Qwen/Qwen3.8-Flash-Next tokenizer.json --local-dir $F
-   ln -s $I_SNAP-ple-int8 $F-ple-int8                      # the PLE file beside the new directory
-   ```
+   `\p{M}`. It is read from the snapshot directory, and our export ships it. `b70-serve` refuses a snapshot whose
+   `tokenizer.json` is Qwen3.8's (no `\p{M}`).
 
 The stop ids come from the snapshot's `generation_config.json` (`<|im_end|>` and `<|endoftext|>`).
 
@@ -560,7 +548,7 @@ whole (no `--layers`):
   `<snapshot>-expert-profile.safetensors`. The engine looks inside first, and the startup line names the file it
   read. Without one, experts are kept by id. Ours counts 42 routing traces of the export itself:
   the 36 tool-call conversations, an agentic transcript and 7.5 % prose (repository docs, a novel, the golden prose
-  prompts). It gives a derived 81 % of expert reads served from VRAM on two cards at 32,768.
+  prompts). It gives a computed 81 % of expert reads served from VRAM on two cards at 32,768.
 - `--max-len auto` takes the longest of 65,536, 131,072 and 262,144 whose projected decode speed stays within 1 % of
   65,536's, and never less than 65,536.
 - The placement is static; experts are not swapped while serving.
@@ -577,13 +565,12 @@ kernel can move the server's host memory to swap, and the experts read from it t
 ### Truncated runs: `--layers`
 
 `--layers N` loads the first N layers, then the final mixer and the head. It is a development mode. `--layers auto`
-takes the planner's N: 18-19 of Intel's layers on one card, 38-39 on two, depending on `--max-len`
+takes the planner's N for the cards and `--max-len`.
 
 The prefill scratch is about 1.5 GB per card (the 512 MiB expert weight batch and score rows that grow with
-`--max-len`). It is planned into `--layers auto` and `--max-len auto` when a run prefills; with it, Intel's forms fit
-18 layers on one card and 37 on two at 32,768.
+`--max-len`). It is planned into `--layers auto` and `--max-len auto` when a run prefills.
 
-Launch counts (derived): 779 per decode token at 48 layers, 75 at `--layers 4`. Prefill runs the prompt in chunks of
+Launch counts (computed): 779 per decode token at 48 layers, 75 at `--layers 4`. Prefill runs the prompt in chunks of
 up to 2048 (`--prefill-chunk C`) on the `l0` backend: flash attention for positions that see at most 2051 others,
 then the indexer's own block selection and a sparse flash attention past them. That is 358, 361 or 360 launches per
 chunk at `--layers 4` (all dense, straddling position 2050, all sparse) and about 3,950 at 48 layers.
@@ -602,15 +589,15 @@ the PLE history and the QSA open block's raw keys, plus 21 KB with the head. Eac
 MTP in `b70-serve`:
 
 - `--spec auto` (the default) and `--spec mtp --spec-max K` (K from 1 to 3) draft with the MTP head and verify K + 1
-  rows in one list (790-795 launches at 48 layers, 86-91 at `--layers 4`, derived).
-- The head uses vLLM's form, with `pre_fc_norm_hidden` as one RMSNorm over the 4 streams
-  (`B70_Q4_MTP_NORM=per_stream` selects the other form). Draft steps after the first reuse step 0's sparse-attention
+  rows in one list (790-795 launches at 48 layers, 86-91 at `--layers 4`, computed).
+- The head uses vLLM's form, with `pre_fc_norm_hidden` as one RMSNorm over the 4 streams. Draft steps after the first
+  reuse step 0's sparse-attention
   selection. Its bf16 experts are quantised to int4 g64 at load.
 - On two cards it runs on the second and reads the first card's embedding over peer access.
 - Each request picks its drafts one at a time. Every draft step ends with the head's probability for its token, and a
   greedy request keeps drafting, up to 3, only while that probability makes the next draft pay over the model's cost
   table (under `tp` each card's half of the vocabulary is summed on the host). Sampled requests pick their number of
-  drafts, 0 to 3, from their own acceptance. `B70_MTP_ADAPTIVE=0` keeps K at `--spec-max`, for A/B runs.
+  drafts, 0 to 3, from their own acceptance.
 - In a verify of several rows each distinct expert is read once and applied to every row that chose it.
 
 ### `pp` or `tp`
@@ -626,8 +613,8 @@ Two cards split the model one of two ways:
 
 Decode with MTP is as fast or faster under `tp` (code 1.25x `pp`'s, prose 1.01x, tool calls 1.01x). Prefill is slower: 0.69x `pp`'s for a
 32k-token prompt and 0.81x for 128k. Both cards still run their own hyper-connections and part of the indexer's block
-scoring (the scoring itself is split across the cards). `tp` needs `--lm-head int8` in `b70-decode` (`b70-serve`
-always uses it) and `--layers N` rather than `--layers auto`, and has no `--pipeline-split`
+scoring (the scoring itself is split across the cards). `tp` needs `--layers N` rather than `--layers auto`, and has no
+`--pipeline-split` (the lm_head is int8 in both binaries)
 
 ```sh
 # every command below needs the PLE int8 file beside the snapshot (<snapshot>-ple-int8/)
@@ -636,20 +623,19 @@ O=<our export>   # the whole model; experts that do not fit VRAM in pinned host 
 ./build/src/cli/b70-serve $O --parallel pp        # faster prefill, slower decode
 ./build/src/cli/b70-serve $O --parallel pp --kv-cache int8 --max-len 131072   # twice the context in the same memory
 ./build/src/cli/b70-decode $O --parallel pp --bench --depth 4096 --tg 256
-./build/src/cli/b70-decode $O --parallel tp --lm-head int8 --bench --prefill-length 4096 --tg 32
+./build/src/cli/b70-decode $O --parallel tp --bench --prefill-length 4096 --tg 32
 
-I=Intel/Qwen3.8-Flash-Next-W4A16-AutoRound
-./build/src/cli/b70-decode $I --layers 18 --ids tests/golden/prompts/q4exp_short.ids --n 32
-./build/src/cli/b70-decode $I --layers 38 --parallel pp --bench --depth 4096 --tg 256
-./build/src/cli/b70-decode $I --layers auto --max-len auto --ids tests/golden/prompts/q4exp_short.ids --n 8
+# truncated (development mode)
+./build/src/cli/b70-decode $O --layers 18 --ids tests/golden/prompts/q4exp_short.ids --n 32
+./build/src/cli/b70-decode $O --layers 38 --parallel pp --bench --depth 4096 --tg 256
+./build/src/cli/b70-decode $O --layers auto --max-len auto --ids tests/golden/prompts/q4exp_short.ids --n 8
 # the prompt prefilled in chunks (l0 only), then decode; and the prefill bench row
-./build/src/cli/b70-decode $I --layers 18 --ids tests/golden/prompts/q4exp_4k.ids --n 32 --prefill
-./build/src/cli/b70-decode $I --layers 37 --parallel pp --bench --prefill-length 32768 --tg 16 --max-len 33024
+./build/src/cli/b70-decode $O --layers 18 --ids tests/golden/prompts/q4exp_4k.ids --n 32 --prefill
+./build/src/cli/b70-decode $O --layers 37 --parallel pp --bench --prefill-length 32768 --tg 16 --max-len 33024
 
-# served truncated from the prepared directory (the original's tokenizer.json), MTP K = 2, one card / two
-F=~/models/qwen3.8-flash-next
-./build/src/cli/b70-serve $F --layers 18 --spec mtp --spec-max 2
-ZE_AFFINITY_MASK=0,1 ./build/src/cli/b70-serve $F --layers 37 --parallel pp --spec mtp --spec-max 2
+# served truncated, MTP K = 2, one card / two
+./build/src/cli/b70-serve $O --layers 18 --spec mtp --spec-max 2
+ZE_AFFINITY_MASK=0,1 ./build/src/cli/b70-serve $O --layers 37 --parallel pp --spec mtp --spec-max 2
 ```
 
 ### Prefill on two cards
@@ -684,12 +670,8 @@ Variables for tests and timing only:
 
 | variable | values | what it does |
 |---|---|---|
-| `B70_Q4_ATTN` | `flash` \| `eager` | `eager` binds the reference's attention chain: in decode one launch in place of flash's two in each QSA layer, and the eager sparse attention in prefill |
-| `B70_Q4_MTP_NORM` | `single` \| `per_stream` | the MTP head's `pre_fc_norm_hidden` form |
 | `B70_Q4_TIE_TOL`, `B70_Q4_SEL_TOL` | a float | the golden test's routing and selection near-tie tolerances (1e-3 proposed) |
-| `B70_MTP_ADAPTIVE` | `0` | a fixed K (above) |
 | `B70_Q4_RESIDENT` | `all` \| `none` \| `random:<f>:<seed>` \| `adversarial` | a test placement of the routed experts, at any layer count |
-| `B70_Q4_EXPERTS` | `table` (default) \| `direct` | `direct`: the kernels without the address table, only when every expert is resident |
 
 ## Inkling 2 Mini
 
@@ -798,7 +780,7 @@ Decode, prefill and serving are built; there is no speed row. At int4 the model 
 runs on two cards by default (`--parallel auto`). `--parallel 1` is refused unless the model fits one card: a
 synthetic checkpoint, or `--layers N` (the first N layers only; 30 layers are about 26 GB).
 
-Expected figures (derived): 756 launches per token (856 with `B70_KOLIBRI_ATTN=eager`) and about 2.39 GB read per
+Expected figures (computed): 756 launches per token and about 2.39 GB read per
 token with int4 attention and the int8 head, a bandwidth ceiling near 250 t/s on two cards.
 
 Prefill (`--prefill`, `--prefill-length N`) runs chunks of up to 2048 positions on the `l0` backend: 2252 launches per
@@ -815,7 +797,6 @@ K=urakozz/Kolibri-1-W4A16-g64-AutoRound-GPTQ
 ./build/src/cli/b70-decode $K --ids k.ids --n 32 --pipeline-split 25
 ./build/src/cli/b70-decode $K --bench --depth 4096 --tg 256 --max-len 40960
 ./build/src/cli/b70-decode $K --parallel 1 --layers 30 --ids k.ids --n 8          # one card, 30 layers
-B70_KOLIBRI_ATTN=eager ./build/src/cli/b70-decode $K --bench --depth 4096 --tg 256
 ./build/src/cli/b70-decode $K --ids k.ids --n 32 --prefill                        # prefilled
 ./build/src/cli/b70-decode $K --bench --prefill-length 32768 --tg 16 --max-len 40960   # the prefill bench row
 ./build/src/cli/b70-decode $K --ids k.ids --n 32 --prefill --prefill-chunk 1000
@@ -860,7 +841,7 @@ Limits, for `b70-decode` and `b70-serve` alike:
 - `--kv-cache int8` is refused (bf16 only). No `--profile`. Context is capped at the trained 262,144.
 - The bench prompt is the first 42 ids of `de_prose.txt` through Kolibri's tokenizer.
 
-Variables: `B70_KOLIBRI_ATTN` (`flash` | `eager`, decode and prefill alike) and `B70_KOL_TIE_TOL` (the golden test).
+Variables: `B70_KOL_TIE_TOL` (the golden test).
 
 ### Kolibri-1 with the DSpark draft model
 
@@ -874,7 +855,7 @@ It plays the role DFlash plays for Qwen3.8, with three differences:
 
 - each block row predicts the next position (the first draft comes from the anchor's own row);
 - the block's attention is causal;
-- a small Markov head (rank 256) corrects each row's candidates using the previously chosen id.
+- a small Markov head (rank 256) corrects each row's candidates using the id chosen just before.
 
 The drafter's `config.json` selects all of this; there is no extra flag.
 
@@ -893,8 +874,8 @@ log's `dspark:` line gives the accepted drafts and the tokens per verify. The mo
 verify on chat and about 4 on maths, on vLLM.
 
 Limits: `b70-serve` only (`b70-decode` decodes Kolibri plainly); `--spec mtp` is
-refused; `B70_KOLIBRI_ATTN=eager` is refused with `--spec`, because the verify lists are flash only; the drafter runs
-in bf16. The speed is unmeasured: the cost table that picks the number of drafts is derived from the bytes a step
+refused; the drafter runs
+in bf16. The speed is unmeasured: the cost table that picks the number of drafts is computed from the bytes a step
 reads, and each verified row reads its own six experts per layer, so deep blocks cost more than on a dense model.
 
 #### What to check on the first card run
@@ -905,7 +886,7 @@ sampled request). The code marks what to check with `TODO(card)`:
 
 1. The load copies Kolibri's 655 MB embedding from card 0 to card 1 for the drafter (`cli/kolibri_spec.h`). If the
    first run stalls at load, look there first, and upload the copy from the host instead.
-2. The cost table that picks the number of drafts (`MtpCost::kolibri_dspark`) is derived from bytes; measure the
+2. The cost table that picks the number of drafts (`MtpCost::kolibri_dspark`) is computed from bytes; measure the
    verify at M = 1 to 8 and the draft pass.
 3. `kol_attn_decode` spills a few registers at M = 3 and 4 (ocloc warns); time the two halves of a deep verify's
    attention.

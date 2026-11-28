@@ -1,5 +1,5 @@
-// Spec 19 v3c: DFlash under tensor parallel over two B70s - runtime::TpEngine with the drafter split over both cards
-// (runtime::dflash::TpDFlashDrafter, plan 19v3c Tasks 3-7), the gate checkpoint with its int8 head and bf16 KV.
+// DFlash under tensor parallel over two B70s - runtime::TpEngine with the drafter split over both cards
+// (runtime::dflash::TpDFlashDrafter), the gate checkpoint with its int8 head and bf16 KV.
 //
 //   plain   --parallel tp without a proposer: per case, prefill and 64 greedy ids one replay at a time, each deciding
 //           row kept - the reference the bars judge against.
@@ -18,8 +18,8 @@
 //             T4  a draft list with card 1's dropped throws within its bounds; reset() recovers (the prose case's ids
 //                 again).
 //
-// argv: [1] the checkpoint, [2] the drafter, [3] the mode: "gate" (the above) or "cost <depth>" - plan 19v3c Task 1 /
-// Task 6's table at a depth: verify(k) + commit at M = k + 1 for k = 0..7 in units of the K = 0 iteration, the round's
+// argv: [1] the checkpoint, [2] the drafter, [3] the mode: "gate" (the above) or "cost <depth>" -
+// table at a depth: verify(k) + commit at M = k + 1 for k = 0..7 in units of the K = 0 iteration, the round's
 // parts (draft_tap, verify, commit) at K = 7, and the crossings' share of a verify at M = 1 and 8 (per-launch events:
 // tp_send + tp_res_fold over the list's sum, each card) - interleaved rounds after a warm-up, medians. Exits 77 (SKIP)
 // with fewer than two GPUs or without peer access both ways.

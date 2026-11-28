@@ -1,4 +1,4 @@
-// flash_split_test - 3l (2): the split-K prefill attention for short chunks deep in the cache
+// flash_split_test - the split-K prefill attention for short chunks deep in the cache
 // (pf_flash_attn_split / pf_flash_attn_kv8{,_raw}_split + pf_flash_merge) against today's
 // kernels (pf_flash_attn, kv8_widen + pf_flash_attn_kv8 raw) and an fp64 host reference.
 //

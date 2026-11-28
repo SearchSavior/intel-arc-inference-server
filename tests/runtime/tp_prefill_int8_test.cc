@@ -3,7 +3,7 @@
 // row has the same context. Each differing id must pass the f32 judge or its
 // documented near-miss bar (docs/14-golden-gate.md, spec_judge.h). B70_KV_CACHE=int8 (tp_prefill_int8_kv8_test, the
 // form l0-int8 runs in): a prompt's last kTail ids go as a second prefill, a follow-up turn's tail - two short chunks
-// deep in the cache (128 + 32 rows: the widened and the in-place split reads, PERF-107's own rows).
+// deep in the cache (128 + 32 rows: the widened and the in-place split reads, own rows).
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>

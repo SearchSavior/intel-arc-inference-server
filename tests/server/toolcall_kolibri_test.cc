@@ -1,18 +1,18 @@
-// Spec 20e: Kolibri-1's reasoning and hermes JSON tool-call parser (server/toolcall_kolibri.h).
+// Kolibri-1's reasoning and hermes JSON tool-call parser (server/toolcall_kolibri.h).
 //   toolcall_kolibri_test <tests/tokenizer>
-// Every parse is checked whole, byte at a time and in random 1-7 byte pieces (spec 7a's streaming
+// Every parse is checked whole, byte at a time and in random 1-7 byte pieces (streaming
 // rule: the deltas of any split concatenate to the whole-text parse). Cases:
 //   - the round trip: every assistant turn of the HF renders of kolibri_template_cases.json (reasoning
 //     before and after the last query, content, one and two calls, German arguments, <think> inside
 //     content) parses back to the message the template rendered;
-//   - Review Focus 1: reasoning opened by the model (with thinking on the prompt ends in
+//   - reasoning opened by the model (with thinking on the prompt ends in
 //     "<|im_start|>assistant\n"), thinking off (the output is the answer), whitespace before <think>,
 //     reasoning cut by the end of generation, a lone </think>, <think> later in the text;
-//   - Review Focus 2: a call that is not valid JSON (a missing brace) or not a call (no name, a name
+//   - a call that is not valid JSON (a missing brace) or not a call (no name, a name
 //     with whitespace, array arguments) becomes content verbatim with its tags; a call cut by
 //     max_tokens is dropped (neither a call nor content); "arguments" as a JSON string holding an
 //     object; two calls separated by "\n"; content around calls; schema typing; whitespace-only content dropped;
-//   - Review Focus 5: German argument strings keep their bytes (also from \u escapes), and the
+//   - German argument strings keep their bytes (also from \u escapes), and the
 //     server's arguments text (nlohmann's dump) writes them as UTF-8, not re-escaped;
 //   - raw newlines / tabs / control bytes inside string arguments (multi-line file contents, patches; HF
 //     Kolibri-1 discussions #8 / #9) are repaired into the call, also inside a string-held arguments
@@ -219,7 +219,7 @@ void case_round_trip(const std::string& dir) {
               turns, with_reasoning, calls);
 }
 
-// --- Review Focus 1: reasoning opened by the model -------------------------------------------------
+// --- reasoning opened by the model -------------------------------------------------
 void case_reasoning() {
   const json none = json::array();
   // Thinking on: the output opens <think>; the newline after it and the whitespace before </think>
@@ -248,7 +248,7 @@ void case_reasoning() {
   std::printf("reasoning: opened by the model, thinking off, whitespace before <think>, cut, lone tags\n");
 }
 
-// --- Review Focus 2: calls that are not valid JSON, or cut -----------------------------------------
+// --- calls that are not valid JSON, or cut -----------------------------------------
 void case_calls() {
   const json none = json::array();
   // The template's own form: content, "\n", the call.
@@ -344,7 +344,7 @@ void case_raw_controls() {
   std::printf("raw controls: newlines / tabs / \\x01 inside string arguments repaired (both layers), nothing else\n");
 }
 
-// --- Review Focus 5: German bytes -------------------------------------------------------------------
+// --- German bytes -------------------------------------------------------------------
 void case_german() {
   const std::string pattern = "Größe „Straße“ – Donaudampfschifffahrtsgesellschaftskapitän ẞ";
   const json args = {{"pattern", pattern}, {"path", "/w/maß"}};

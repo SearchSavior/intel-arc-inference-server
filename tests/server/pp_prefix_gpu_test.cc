@@ -1,4 +1,4 @@
-// Spec 16d (plan 16d Review Focus 2 and 5, spec 16 P2: spec 7's C1 / C2 with --pp 2): the
+// C1 / C2 with --pp 2: the
 // prefix cache's request path - server::PrefixSession over b70-serve's adapters, no HTTP - on
 // two cards is BITWISE the same path on one card. Where prefix_gpu_test judges cached against
 // cold under the tie-aware rule (the chunks differ), here both sides take the SAME path - the
@@ -12,7 +12,7 @@
 //
 // Sequences (prefix_gpu_test's, L = long32k.ids, C = code.ids repeated): a continue, b prompt
 // end, c mid-block, d block boundary, e side request (every KV block from the host), f the same
-// prompt, h the same prompt at once (PERF-92: without the split f and h restore the whole prompt
+// prompt, h the same prompt at once (without the split f and h restore the whole prompt
 // on both sides, nothing prefilled - the first id from the saved head image). Each turn decodes 32 ids; with MTP (argv [3] K > 0, the head loaded on both) every
 // turn decodes through step_many(greedy, K) (the server's loop), and the comparison is the ids
 // and the session (the speculative bursts do not leave a per-step logits row).

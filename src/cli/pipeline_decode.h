@@ -1,6 +1,6 @@
 #pragma once
-// Spec 16b: `b70-decode --parallel pp` - the model's layers over two B70s (runtime::PipelineEngine);
-// spec 16c: and the prompt's prefill through the two-card chunk pipeline. b70_decode.cc validates every flag first (cli/pipeline_args.h)
+// `b70-decode --parallel pp` - the model's layers over two B70s (runtime::PipelineEngine);
+// and the prompt's prefill through the two-card chunk pipeline. b70_decode.cc validates every flag first (cli/pipeline_args.h)
 // and hands over here before it opens a device; the flow is b70-decode's own, per device:
 //
 //   1. both devices in one Level Zero context (GPUs 0 and 1 of what the driver shows), and
@@ -11,11 +11,11 @@
 //      split that balances bytes and the length both devices fit;
 //   4. layers [s, L), the final norm and lm_head moved to device 1 (runtime::place_stages),
 //      the RoPE table re-tabled on both if auto changed the length;
-//   5. the prompt: with --prefill / --bench --prefill-length the two-card prefill (spec 16c;
+//   5. the prompt: with --prefill / --bench --prefill-length the two-card prefill (
 //      each device's prefill scratch planned in step 3), else one decode replay per id; then
 //      generate (--ids) or time --tg ids (--bench).
 //
-// Spec 16d: steps 3 and 4 are cli/pipeline_settle.h's (shared with b70-serve --parallel pp), and
+// steps 3 and 4 are cli/pipeline_settle.h's (shared with b70-serve --parallel pp), and
 // --spec mtp (--ids, greedy) loads the head, plans it on device 1 (PpExtras) and runs
 // b70-decode's own speculative loop over the pipeline (`run_mtp`).
 #include <algorithm>
@@ -54,14 +54,14 @@ struct PipelineDecodeArgs {
   runtime::KvCache kv = runtime::KvCache::Bf16;
   PipelineArgs pipe;
   std::function<void(uint32_t)> check_len;   // b70-decode's prompt + n <= max_len bound
-  // Spec 16c: --prefill (the prompt through the chunk pipeline) or --bench --prefill-length N
+  // --prefill (the prompt through the chunk pipeline) or --bench --prefill-length N
   // (the timed prefill of `depth` synthetic ids, the pp row); `pf` is what both run on and
-  // what the plan counts, `chunk` --prefill-chunk (0: the session's chunk cap; plan 5d: above
+  // what the plan counts, `chunk` --prefill-chunk (0: the session's chunk cap; above
   // 2048 the cap is 4096, planned).
   bool prefill = false, bench_prefill = false;
   uint32_t chunk = 0;
   runtime::PrefillPath pf = runtime::pp_no_prefill();
-  // Spec 16d: --spec mtp (--ids only): the head is loaded and placed on device 1, and
+  // --spec mtp (--ids only): the head is loaded and placed on device 1, and
   // run_mtp (b70-decode's greedy speculative loop) generates instead of the plain loop.
   bool mtp = false;
   std::function<int(runtime::PipelineEngine&)> run_mtp;
@@ -87,7 +87,7 @@ int run_pipeline_decode(const PipelineDecodeArgs& a) {
   const model::ModelDesc& d = *full.desc;
   const runtime::PpWeights w = runtime::pp_weights(full);
   const std::array<size_t, runtime::kPpDevices> dev{d0.memory_bytes(), d1.memory_bytes()};
-  // Plan 5d: the chunk cap --prefill-chunk needs (Ornith above 2048 refused by name), planned
+  // the chunk cap --prefill-chunk needs (Ornith above 2048 refused by name), planned
   // on both devices.
   runtime::PrefillPath pf = a.pf;
   if (pf.prefill) pf.chunk_cap = planned_chunk_cap(runtime::prefill_chunk_cap_for(a.chunk, d), d);
@@ -113,19 +113,19 @@ int run_pipeline_decode(const PipelineDecodeArgs& a) {
              eng.stage(1).last, eng.step(1).kernel_count, eng.step(1).modules.size(),
              eng.max_len(), "v2",
              runtime::kv_cache_name(eng.kv_cache()));
-  if (eng.mtp())   // spec 16d: the head on device 1, the verify lists on both
+  if (eng.mtp())   // the head on device 1, the verify lists on both
     std::print(stderr,
                "mtp: the head on device 1; verify lists M = 1..{:d} ({:d} + {:d} launches at every M),"
                " {:d} draft lists of {:d} launches on device 1\n",
                runtime::MtpBuffers::kSlots, eng.verify_step(0, 1).kernel_count,
                eng.verify_step(1, 1).kernel_count, runtime::PipelineEngine::kMaxDraft,
                eng.draft_step(0).kernel_count);
-  // Spec 16c: the prefill set up before the window (each device's scratch and context, the
+  // the prefill set up before the window (each device's scratch and context, the
   // l0-int8 column scales), so the memory lines below hold it, as one card's do.
   const bool prefill = a.prefill || a.bench_prefill;
   if (prefill) {
     eng.set_prefill_backend(a.pf.backend);
-    eng.set_prefill_chunk_cap(pf.chunk_cap);   // plan 5d: the cap the plan counted
+    eng.set_prefill_chunk_cap(pf.chunk_cap);   // the cap the plan counted
     std::print(stderr, "prefill backend: {}, both devices (the chunk pipeline)\n",
                runtime::prefill_backend_name(eng.prefill_backend()));
     notice_int8_prefill(eng.prefill_backend(), *eng.model(0).desc);
@@ -150,7 +150,7 @@ int run_pipeline_decode(const PipelineDecodeArgs& a) {
                a.ids.size(), ingest_ms,
                ingest_ms > 0.0 ? double(a.ids.size()) * 1000.0 / ingest_ms : 0.0, st.chunks,
                chunk, eng.pos());
-    // Plan 16c Review Focus 5: each card's busy time (its chunks' walks, device timestamps)
+    // each card's busy time (its chunks' walks, device timestamps)
     // against the wall - the pipeline's rate is the slower card's.
     for (uint32_t i = 0; i < runtime::kPpDevices; ++i)
       std::print(stderr,
@@ -170,7 +170,7 @@ int run_pipeline_decode(const PipelineDecodeArgs& a) {
                eng.last_tok_per_s(), n ? eng.last_gen_ms() / n : 0.0,
                eng.last_gen_ms() > 0.0 ? 100.0 * eng.last_fence_ms() / eng.last_gen_ms() : 0.0);
   };
-  if (!a.bench && a.mtp && a.run_mtp) return a.run_mtp(eng);   // spec 16d
+  if (!a.bench && a.mtp && a.run_mtp) return a.run_mtp(eng);
   if (!a.bench) {
     eng.generate(a.n, [](uint32_t id) {
       std::print("{:d}\n", id);
@@ -185,13 +185,13 @@ int run_pipeline_decode(const PipelineDecodeArgs& a) {
   const char* sha = std::getenv("B70_GIT_SHA");
   if (sha == nullptr || *sha == '\0') sha = "unknown";
   // The single-card row's columns; the tag names the configuration, so the rows of an
-  // interleaved one-card / --parallel pp pair sort apart (spec 16b S1).
+  // interleaved one-card / --parallel pp pair sort apart.
   const std::string tags = std::string(a.lm_head == loader::LmHeadForm::Int8 ? " int8-head" : "") +
                            (a.kv == runtime::KvCache::Int8 ? " int8-kv" : "") + " pipeline2-copy-s" +
                            std::to_string(eng.split());
   std::print("| b70-decode {}{} | {:d} | {:d} | {:.2f} | {:.2f} |\n", sha, tags.c_str(), a.depth, a.tg,
              eng.last_tok_per_s(), ms_per_token);
-  // Spec 16c: the pp row, one card's columns (the validation summary reads a field
+  // the pp row, one card's columns (the validation summary reads a field
   // ending in " pp"), the configuration in the tag.
   if (a.bench_prefill)
     std::print("| b70-decode {}{} {} pp | {:d} | {:d} | {:.1f} | {:.2f} |\n", sha, tags.c_str(),

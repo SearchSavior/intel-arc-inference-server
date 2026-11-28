@@ -1,4 +1,4 @@
-// Plan 41e: the int8 prompt pass's linears (ink_int8.cl + pf_gemm_i8) against the fp32 product of the same int8
+// the int8 prompt pass's linears (ink_int8.cl + pf_gemm_i8) against the fp32 product of the same int8
 // weights and bf16 rows: every row's cosine >= 0.9995 at both Ks, rows past the chunk not stored; wr's N 384 stored
 // as 512 zero-padded columns (the GEMM's 256-column work-groups), columns past N not stored.
 #include <bit>

@@ -1,4 +1,4 @@
-// Item 3e: frozen pre-optimization flash kernel from ba99cb9f, test-only.
+// Frozen pre-optimization flash kernel from ba99cb9f, test-only.
 // Compare every output bit when changing operand loads in src/kernels/kv8.cl.
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable

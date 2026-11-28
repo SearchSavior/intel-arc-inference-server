@@ -1,27 +1,27 @@
 #pragma once
-// Spec 21-QFN-v1e Task 4: b70-serve's Qwen3.8-Flash-Next path (model_type qwen4_exp) - what the dispatch reads and refuses
+// b70-serve's Qwen3.8-Flash-Next path (model_type qwen4_exp) - what the dispatch reads and refuses
 // before the device; the body (settle, load, engine, adapter, options, listen) is b70_serve.cc's serve_qwen4exp, beside
 // serve_kolibri, over these. The request path is the Qwen family's (cli/qwen4exp_chat.h: ChatFormat Qwen, XML tool
-// calls, reasoning on "<think>\n", EOS from generation_config.json, decision 11's greedy-unless-asked); the engine is
-// runtime::qwen4exp::Qwen4ExpEngine behind spec 16d's cli::pp::PipelineEngineAdapterT (src/cli/pipeline_serve_adapter.h:
+// calls, reasoning on "<think>\n", EOS from generation_config.json, greedy-unless-asked); the engine is
+// runtime::qwen4exp::Qwen4ExpEngine behind cli::pp::PipelineEngineAdapterT (src/cli/pipeline_serve_adapter.h:
 // EngineAdapter's logic over the engine's host calls - no third copy of the speculative loop), on one card or two.
 //
 //   --layers N|auto        b70-decode's development mode; without it the whole model is served with the expert tier
 //                          (cli/qwen4exp_decode.h settle: the experts that do not fit the cards in pinned host memory)
 //   the PLE int8 file      <snapshot>-ple-int8/, beside the checkpoint (no flag)
-//   the tokenizer          the snapshot's tokenizer.json, held to the original's (Qwen/Qwen3.8-Flash-Next): 21-QFN-v1a found the
-//                          original's split regex adds \p{M}, and Intel's checkpoint ships Qwen3.8's file - a snapshot
-//                          tokenizer.json without \p{M} in its pre-tokenizer is refused (check_tokenizer)
+//   the tokenizer          the snapshot's tokenizer.json, held to the original's (Qwen/Qwen3.8-Flash-Next): the
+//                          original's split regex adds \p{M} (Qwen3.8's file has none) - a snapshot tokenizer.json
+//                          without \p{M} in its pre-tokenizer is refused (check_tokenizer)
 //   --parallel auto|1|pp, --pipeline-split auto|N, --max-len N|auto   as b70-decode
-//   the lm_head            int8 (spec 9), as every served model
-//   --spec mtp|lookup      the MTP head (spec 21-QFN-v1e: draft / verify / commit through the adapter, a fixed K = --spec-max
+//   the lm_head            int8, as every served model
+//   --spec mtp|lookup      the MTP head (draft / verify / commit through the adapter, a fixed K = --spec-max
 //                          (1..3, default 3); lookup's drafts through the same verify lists); the planner carries the
 //                          head's weights and buffers; --spec auto is off for this model
-//   --kv-cache int8        plan 21-QFN-v3a: the QSA layers' KV (and the head's) rotated int8 with fp16 scales
+//   --kv-cache int8        the QSA layers' KV (and the head's) rotated int8 with fp16 scales
 //   the prefix cache       the existing flags (--prefix-cache-gb, --prefix-split-last): kv_form 0 (bf16) / 1 (int8); the
 //                          snapshots are runtime/qwen4exp/qwen4exp_sizes.h's (GDN, PLE and indexer state; KV and
 //                          compressed-key blocks; with the head its tail, R, KV and keys)
-// Refused before the device, each by name (the adaptive K waits for spec 22's full-model cost numbers: cli::resolve_spec
+// Refused before the device, each by name (the adaptive K waits for full-model cost numbers: cli::resolve_spec
 // gives this family a fixed K),
 // --prefill-backend l0-int8 (b70-decode's message), --pipeline-split on one card.
 #include <cstdint>
@@ -57,7 +57,7 @@ inline void check_serve(const ServeArgs& s) {
   check_args(a);
 }
 
-// True when a JSON value (recursively) holds a string containing \p{M} - the original's split regex (21-QFN-v1a's finding 3).
+// True when a JSON value (recursively) holds a string containing \p{M} - the original's split regex (finding 3).
 inline bool holds_mark_class(const nlohmann::json& v) {
   if (v.is_string()) return v.get<std::string>().find("\\p{M}") != std::string::npos;
   if (v.is_object() || v.is_array())
@@ -67,7 +67,7 @@ inline bool holds_mark_class(const nlohmann::json& v) {
 }
 
 // The served tokenizer.json must be Qwen3.8-Flash-Next's own (its pre-tokenizer's split regex keeps combining marks
-// with their letters, \p{M}); Qwen3.8's file (Intel's checkpoint ships it) encodes Devanagari, Thai and Arabic text
+// with their letters, \p{M}); Qwen3.8's file encodes Devanagari, Thai and Arabic text
 // differently (tests/tokenizer/qwen4exp_tokenizer.json, cases_qwen38_differs). Throws naming the fix.
 inline void check_tokenizer(const std::string& path) {
   std::ifstream f(path);
@@ -76,10 +76,9 @@ inline void check_tokenizer(const std::string& path) {
   if (!j.is_object() || !j.contains("pre_tokenizer"))
     throw std::runtime_error("'" + path + "' is not a tokenizer.json with a pre_tokenizer");
   if (!holds_mark_class(j.at("pre_tokenizer")))
-    throw std::runtime_error("'" + path + "' splits without \\p{M}: it is Qwen3.8's tokenizer.json (Intel's "
-                             "Qwen3.8-Flash-Next-W4A16-AutoRound ships it), not Qwen3.8-Flash-Next's - the original's "
-                             "split regex keeps combining marks with their letters. Serve a snapshot "
-                             "that ships Qwen/Qwen3.8-Flash-Next's tokenizer.json");
+    throw std::runtime_error("'" + path + "' splits without \\p{M}: it is Qwen3.8's tokenizer.json, not "
+                             "Qwen3.8-Flash-Next's - the original's split regex keeps combining marks with their "
+                             "letters. Serve a snapshot that ships Qwen/Qwen3.8-Flash-Next's tokenizer.json");
 }
 
 }  // namespace cli::qwen4exp

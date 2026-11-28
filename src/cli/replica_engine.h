@@ -1,9 +1,9 @@
 #pragma once
-// Spec 13 §10 / §11 (plan 13b Task 3): b70-serve --parallel replica - two of today's single-sequence engines, one
+// b70-serve --parallel replica - two of today's single-sequence engines, one
 // per card, behind server::BatchEngineIface: a two-slot batched engine with no new kernels. Slot i IS card i's
 // engine (a server::EngineIface: EngineAdapter over a runtime::Engine on the GPU machine, a mock in the host test).
 //
-// Threads (Review Focus 2): every call on a card's engine runs on that card's own worker thread, so the engines
+// Threads: every call on a card's engine runs on that card's own worker thread, so the engines
 // never share a thread and each sees exactly the call sequence the serial server would make. A call over several
 // slots (step_batch, step_spec) is posted to every card's worker and joined; a call that failed on some cards throws
 // server::SlotsFailed naming those rows only, with the others' results. A prefill (overlaps_prefill() is true) is
@@ -19,11 +19,11 @@
 // per-row generator (Row::rng) is not used.
 //
 // Replica x slots: a card whose --max-len leaves spare memory serves several requests - its
-// Card is then a server::BatchEngineIface (cli::SlotsEngine over the card's runtime::Engine with plan 13c's slots, a
+// Card is then a server::BatchEngineIface (cli::SlotsEngine over the card's runtime::Engine with slots, a
 // mock in the host test) instead of one EngineIface. The scheduler's slots are the cards' slots in card order (card
 // 0's first; card_of says which card): a call over rows of one card is ONE call of that card's batched engine on that
 // card's thread (its own rows, its own slot numbers, in the scheduler's order), so each card sees exactly the calls
-// 13c's one-card server makes for the same slot schedule (R1 per card), and a card that throws fails its rows only
+// the one-card server makes for the same slot schedule (R1 per card), and a card that throws fails its rows only
 // (its own SlotsFailed is mapped to those rows). The scheduler keeps one chunk in flight per card and leaves a busy
 // card alone (BatchEngineIface::card_of); each card's step has its own row budget (card_row_budget). A card with one
 // slot is today's EngineIface path, call for call.
@@ -109,7 +109,7 @@ class ReplicaEngine : public server::BatchEngineIface {
     server::EngineIface* engine = nullptr;
     uint32_t chunk_cap = 2048;   // the card's runtime::Engine::prefill_chunk_cap()
     server::BatchEngineIface* slots = nullptr;
-    uint32_t tail = 0;           // the card's runtime::Engine::prefill_tail() (open-work 18)
+    uint32_t tail = 0;           // the card's runtime::Engine::prefill_tail()
   };
   // `hooked`: the prefix cache is on (the serial server then hooks its engine, which cuts every chunk at a stride
   // end); `wide_stride`: the model's prefill passes it to runtime::prefill_chunk_rows (Qwen3.8: yes).
@@ -149,7 +149,7 @@ class ReplicaEngine : public server::BatchEngineIface {
             f.block = b.block();
             f.kv_form = b.kv_form();
             f.drafter_key = b.drafter_key();
-            f.mtp_lookup = b.mtp_lookup();   // plan 31 Task 13: a card's slots run lookup inside MTP too
+            f.mtp_lookup = b.mtp_lookup();   // a card's slots run lookup inside MTP too
             f.wide_k = b.lookup_wide_k(l);
             f.chooses = b.chooses_drafts();
           }
@@ -172,7 +172,7 @@ class ReplicaEngine : public server::BatchEngineIface {
     for (auto& f : inflight_)
       if (f.valid()) f.wait();   // a prefill still on a card finishes before the threads go
     for (auto& f : steps_)
-      if (f.valid()) f.wait();   // and a step (plan 41f)
+      if (f.valid()) f.wait();   // and a step
     workers_.clear();   // joins every card's thread
   }
 
@@ -201,7 +201,7 @@ class ReplicaEngine : public server::BatchEngineIface {
 
   // A card with slots cuts as cli::SlotsEngine::prefill_cut does (the same rule over its Card::chunk_cap - the card
   // engine's prefill_chunk_cap() - and runtime::Engine::kBlock), without a call on the card.
-  // The scheduler passes the prompt's whole rest, so the card's tail applies (open-work 18); the cards' loops below
+  // The scheduler passes the prompt's whole rest, so the card's tail applies; the cards' loops below
   // re-cut one such chunk, whose cut is made (tail 0 leaves it whole).
   uint32_t prefill_cut(uint32_t slot, uint32_t pos, uint32_t remaining) override {
     return cut(slot, pos, remaining, cards_.at(slot_card_.at(slot)).tail);
@@ -284,7 +284,7 @@ class ReplicaEngine : public server::BatchEngineIface {
     done.get();
   }
 
-  // PERF-91: the slot's card peeks on its thread (a single-sequence card draws a sampled first id there, as the
+  // the slot's card peeks on its thread (a single-sequence card draws a sampled first id there, as the
   // serial server's pending_id does; a card with slots drew it in its prefill).
   std::optional<uint32_t> pending_id(uint32_t slot, const server::Sampling& sampling) override {
     std::optional<uint32_t> id;
@@ -316,11 +316,11 @@ class ReplicaEngine : public server::BatchEngineIface {
   }
 
   // MTP (the head on each card), DFlash (each card's drafter), prompt lookup (a row with a proposer) or lookup inside
-  // MTP (open-work 27: a row with mtp_lookup, the card's step_drafts_or_confirmed).
+  // MTP (a row with mtp_lookup, the card's step_drafts_or_confirmed).
   uint32_t spec_k() override { return facts_[0].mtp_k; }
   uint32_t verify_k() override { return facts_[0].verify_k; }
-  // Open-work 27: lookup inside MTP on every card (plan 31 Task 13: a card with slots too), each
-  // card's own wide verify depth (open-work 28), the per-step draft choice on every card (open-work 13).
+  // lookup inside MTP on every card (a card with slots too), each
+  // card's own wide verify depth, the per-step draft choice on every card.
   bool mtp_lookup() override {
     for (const Facts& f : facts_)
       if (!f.mtp_lookup) return false;
@@ -328,7 +328,7 @@ class ReplicaEngine : public server::BatchEngineIface {
   }
   uint32_t lookup_wide_k(uint32_t slot) override { return facts_.at(slot).wide_k; }
   uint32_t lookup_deep_k(uint32_t slot) override { return facts_.at(slot).deep_k; }
-  // Plan 41f: lookup inside every card's drafter needs it on all of them, at one window.
+  // lookup inside every card's drafter needs it on all of them, at one window.
   uint32_t dflash_window() override {
     for (const Facts& f : facts_)
       if (f.dflash_window == 0 || f.dflash_window != facts_[0].dflash_window) return 0;
@@ -376,7 +376,7 @@ class ReplicaEngine : public server::BatchEngineIface {
     join(done, errors, &runs);
     return runs;
   }
-  // Plan 41f: per-card stepping - a card's step_spec on its own (a helper thread posts it to the card's worker and
+  // per-card stepping - a card's step_spec on its own (a helper thread posts it to the card's worker and
   // joins it there), so the scheduler starts each card's next step when that card is free.
   bool steps_per_card() override { return true; }
   void step_spec_begin(const std::vector<SpecRow>& rows) override {
@@ -402,7 +402,7 @@ class ReplicaEngine : public server::BatchEngineIface {
     });
   }
 
-  // Spec 7, per card; the host layouts are the cards' own (equal: checked above, state_bytes / kv_bytes below).
+  // per card; the host layouts are the cards' own (equal: checked above, state_bytes / kv_bytes below).
   uint32_t block() override { return facts_[0].block; }
   size_t state_bytes() override {
     size_t b0 = 0;
@@ -422,7 +422,7 @@ class ReplicaEngine : public server::BatchEngineIface {
   uint64_t kv_form() override { return facts_[0].kv_form; }
   uint64_t drafter_key() override { return facts_[0].drafter_key; }
 
-  // Plan 31 Task 9: a KV page pool per card with slots (cli::SlotsEngine over a pool engine); the scheduler sees their
+  // a KV page pool per card with slots (cli::SlotsEngine over a pool engine); the scheduler sees their
   // sum and each card's own, and a slot's pages are its card's. Pages never cross cards: share_page within one.
   uint32_t kv_pool_pages() override {
     uint32_t n = 0;
@@ -490,10 +490,10 @@ class ReplicaEngine : public server::BatchEngineIface {
   struct Facts {
     uint32_t max_len = 0, mtp_k = 0, verify_k = 0, block = 0;
     uint64_t kv_form = 0, drafter_key = 0;
-    bool mtp_lookup = false, chooses = false;   // open-work 27 / 13: single-sequence cards only
-    uint32_t wide_k = 0;                        // open-work 28
-    uint32_t dflash_window = 0;                 // plan 41f: the card's tap drafter's window (single-sequence cards)
-    uint32_t deep_k = 0;                        // plan 41f: its deepest lookup verify (spec 32)
+    bool mtp_lookup = false, chooses = false;   // single-sequence cards only
+    uint32_t wide_k = 0;
+    uint32_t dflash_window = 0;                 // the card's tap drafter's window (single-sequence cards)
+    uint32_t deep_k = 0;                        // its deepest lookup verify
   };
   // A posted call and the rows (of the multi-slot call) it serves.
   struct Post {
@@ -599,7 +599,7 @@ class ReplicaEngine : public server::BatchEngineIface {
   std::vector<Facts> facts_;
   std::vector<uint32_t> slot_card_, slot_local_;      // per slot: its card, its number on the card
   std::vector<std::future<void>> inflight_;
-  std::vector<std::future<std::vector<std::vector<uint32_t>>>> steps_;   // plan 41f: each card's step in flight          // per slot: the prefill started, not yet joined
+  std::vector<std::future<std::vector<std::vector<uint32_t>>>> steps_;   // each card's step in flight          // per slot: the prefill started, not yet joined
   std::vector<std::unique_ptr<CardWorker>> workers_;   // one thread per card
 };
 

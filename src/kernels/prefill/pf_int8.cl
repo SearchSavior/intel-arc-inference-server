@@ -1,4 +1,4 @@
-// pf_int8 - spec 5's int8 prefill linears: the h8 path of
+// pf_int8 - int8 prefill linears: the h8 path of
 // a W4A8 probe, promoted from
 // tools/probe/probe_w8a8.cl with the arithmetic unchanged. One source, built
 // per family by a define:
@@ -283,6 +283,15 @@ __kernel void pf_colmax_rot(__global const uint* restrict qw, __global const hal
 #ifndef SILU_EPI
 #define SILU_EPI 0
 #endif
+// RESID_EPI 1: pf_gemm.cl's residual fold - `C` carries the bf16 residual at pitch `ldc` elements, each
+// scaled sum folded in place as pf_res_norm's S_PREV 1 fold would (rne(f32(resid) + f32(rne(0.0f + out)))), and
+// `M` is the logical row count so the rows past it stay untouched. I8_WIDE only (pf_gemm's atom pairs).
+#ifndef RESID_EPI
+#define RESID_EPI 0
+#endif
+#ifndef RES_AHEAD
+#define RES_AHEAD 4
+#endif
 // pw8_gemm (tools/probe/probe_w8a8.cl), the gsweep tile: WG 256 x 128, 32
 // sub-groups 8 (m) x 4 (n), per sub-group 32 m x 32 n, B int8 VNNI-4, int32
 // accumulation over the whole K. Mainloop and plain epilogue copied verbatim
@@ -392,6 +401,15 @@ __kernel void pf_gemm_i8(__global const ushort* restrict xq16, __global const fl
 #endif
     }
 
+#if RESID_EPI
+    // pf_gemm.cl's residual prefetch, RES_AHEAD 64-k chunks before the end.
+    if (ch + RES_AHEAD == NCH || (NCH < RES_AHEAD && ch == 0)) {
+      #pragma unroll
+      for (int p = 0; p < NB / 2; ++p)
+        intel_sub_group_2d_block_prefetch_16b_32r16x2c((__global void*)C, (int)(N * 2u), (int)M, (int)(ldc * 2u),
+                                                       (int2)((int)(nb + 32u * (uint)p), (int)mb));
+    }
+#endif
     #pragma unroll
     for (int ks = 0; ks < 2; ++ks) {
       short8 af[NA];
@@ -441,6 +459,42 @@ __kernel void pf_gemm_i8(__global const ushort* restrict xq16, __global const fl
     }
   }
 #undef PF_SILU_ROW_I8
+#elif RESID_EPI
+#if !I8_WIDE
+#error "pf_gemm_i8: the residual fold is the wide tile's (atom pairs of 32 columns)"
+#endif
+  // pf_gemm.cl's RESID_EPI epilogue on the scaled sums: one 16-bit 32 x 32 residual read and 4 packed 32-bit
+  // stores a pair of atoms.
+  __global ushort* restrict R = (__global ushort*)C;
+  const int r_w = (int)(N * 2u), r_h = (int)M, r_p = (int)(ldc * 2u);
+  const uint lane = get_sub_group_local_id();
+#define PF_RES_ROW_I8(r)                                                                                  \
+  do {                                                                                                    \
+    const float xsr = xs[mb + 8u * (uint)a + r];                                                          \
+    const float lo = (float)acc[a][2 * p].s##r * (w0 * xsr), hi = (float)acc[a][2 * p + 1].s##r * (w1 * xsr); \
+    const uint v = (uint)rne_bf16(bf16f(rv[8 * a + r]) + bf16f(rne_bf16(0.0f + lo))) |                     \
+                   ((uint)rne_bf16(bf16f(rv[32 + 8 * a + r]) + bf16f(rne_bf16(0.0f + hi))) << 16);        \
+    const uint y0 = intel_sub_group_shuffle(v, (2u * lane) & 15u);                                        \
+    const uint y1 = intel_sub_group_shuffle(v, (2u * lane + 1u) & 15u);                                   \
+    cv[r] = lane < 8u ? (y0 & 0xFFFFu) | (y1 << 16) : (y0 >> 16) | (y1 & 0xFFFF0000u);                    \
+  } while (0)
+#pragma unroll
+  for (int p = 0; p < NB / 2; ++p) {
+    const uint nc = nb + 32u * (uint)p;
+    const float w0 = as_float(intel_sub_group_block_read((__global const uint*)(ws + nc)));
+    const float w1 = as_float(intel_sub_group_block_read((__global const uint*)(ws + nc + 16u)));
+    ushort rv[64];
+    intel_sub_group_2d_block_read_16b_32r16x2c((__global void*)R, r_w, r_h, r_p, (int2)((int)nc, (int)mb), rv);
+#pragma unroll
+    for (int a = 0; a < NA; ++a) {
+      uint cv[8];
+      PF_RES_ROW_I8(0); PF_RES_ROW_I8(1); PF_RES_ROW_I8(2); PF_RES_ROW_I8(3);
+      PF_RES_ROW_I8(4); PF_RES_ROW_I8(5); PF_RES_ROW_I8(6); PF_RES_ROW_I8(7);
+      intel_sub_group_2d_block_write_32b_8r16x1c((__global void*)R, r_w, r_h, r_p,
+                                                 (int2)((int)(nc >> 1), (int)(mb + 8u * (uint)a)), cv);
+    }
+  }
+#undef PF_RES_ROW_I8
 #else
   // pw8_gemm's epilogue, unchanged.
   // epilogue: out = (float)acc * (ws[n] * xs[m]); the column is the lane

@@ -365,7 +365,7 @@ int main() {
   // pos = 15, M = 2: the write wraps (slots 15 and 0) while the window reads
   // slots 12, 13, 14 - the disjointness argument at the one place it could bite.
   run_case(d, 15, 2, 2, 6000);
-  // M = 2 is compiled for spec 1 §9's M-loop rule; running it costs nothing and
+  // M = 2 is compiled for M-loop rule; running it costs nothing and
   // is the ONLY cover for the conv window's intra-step path - at m = 1 exactly
   // one of the three older taps (position 5, token 0's raw value) comes from
   // this step rather than the ring; positions 3 and 4 are still ring slots.

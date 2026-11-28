@@ -1,4 +1,4 @@
-// draft_cost_shapes.h - spec 19a (plan 19a Task 4): the GEMVs one DFlash2 block costs on
+// draft_cost_shapes.h - the GEMVs one DFlash2 block costs on
 // Qwen3.8, as tools/probe/probe_draft_cost times them and as src/kernels/CMakeLists.txt's
 // B70_VERIFY_M8 block builds them (tests/kernels/verify_m8_names_test.cc checks the two
 // against each other).
@@ -13,7 +13,7 @@
 //
 // Fused as the engine fuses Qwen3.8's own linears: q||k||v (6144) and gate||up (34816). The
 // commit list's context projection re-reads each layer's k||v (5120 -> 2048) for the j + 1
-// committed rows (at most 8) and `fc` once (spec 19 §5, "Commit list"); both are here.
+// committed rows (at most 8) and `fc` once; both are here.
 #pragma once
 
 namespace draft_cost {

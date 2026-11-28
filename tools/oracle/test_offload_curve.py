@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""Checks for offload_curve.py (spec 22 P0.6 / P0.7, plan 22a Tasks 3-4). CPU, seconds (the tiny-model test:
+"""Checks for offload_curve.py. CPU, seconds (the tiny-model test:
 a minute).
 
     test_offload_curve.py [test_name ...]          in agnes-ref-img; PYTHONPATH=<the 5.19.0 site> for the tiny test
 
-Synthetic traces built here with known answers (21-QFN-v1a's TRACE_FORMAT, written with safetensors):
+Synthetic traces built here with known answers (TRACE_FORMAT, written with safetensors):
 - h(f) analytic: layer l routes only experts [0, 10 + l), every one equally often -> the uniform fill holds [0, n)
   (ties to the lower id), h = mean_l min(n, 10 + l) / (10 + l);
 - a hold-out split whose halves see disjoint experts scores h = 0 held out and 1 in sample;
@@ -224,7 +224,7 @@ def test_counts_and_profile_roundtrip():
 
 
 def test_cli_synthetic():
-    """Every Task 3 subcommand through the CLI on synthetic traces, JSON beside the text."""
+    """Every subcommand through the CLI on synthetic traces, JSON beside the text."""
     d = os.path.join(TMP, "cli")
     L, k, E, T = 3, 4, 64, 300
     rng = np.random.default_rng(7)
@@ -281,9 +281,9 @@ def test_tiny_model_traces():
     print(f"  tiny 16 x top-4, {T} rows over 2 sources: every subcommand ran; counts = T x L x k; profile round-trips")
 
 
-# --- P0.7 (Task 4 Step 4): the projection ------------------------------------------------------------------------------
+# --- P0.7: the projection ------------------------------------------------------------------------------
 def test_project_spec_table():
-    """P = 12 GB/s, BW = 590 GB/s, D = 3.712 GB, R = 1.253 GB and spec 22 §2's h reproduce its serial and overlapped
+    """P = 12 GB/s, BW = 590 GB/s, D = 3.712 GB, R = 1.253 GB and h reproduce its serial and overlapped
     t/s columns to 0.1; mix at alpha 0 / 1 is overlapped / serial."""
     table = {1.00: (118.8, 118.8), 0.99: (106.0, 119.1), 0.95: (73.9, 86.9), 0.90: (53.6, 59.8), 0.80: (34.6, 36.8),
              0.50: (16.8, 17.1)}
@@ -293,7 +293,7 @@ def test_project_spec_table():
         assert round(ts, 1) == ser and round(to, 1) == ovl, (h, ts, to)
         assert OC.decode_ms(3.712e9, 1.253e9, 590, 12, h, "mix", 1.0) == OC.decode_ms(3.712e9, 1.253e9, 590, 12, h, "serial")
         assert OC.decode_ms(3.712e9, 1.253e9, 590, 12, h, "mix", 0.0) == OC.decode_ms(3.712e9, 1.253e9, 590, 12, h, "overlapped")
-    print("  spec 22 §2's table reproduced to 0.1 t/s (serial and overlapped, h 1.00 .. 0.50)")
+    print("  the offload model's table reproduced to 0.1 t/s (serial and overlapped, h 1.00 .. 0.50)")
 
 
 def _project_inputs(d, h):
@@ -328,7 +328,7 @@ def _project_inputs(d, h):
 
 
 def test_tp_spec_table():
-    """Spec 21-QFN-v2 §5's table (BW 457.8, P 12): (b) tp at D 2.38 / R 0.627 a card + 0.34 ms, and (a) pp at the D the
+    """table (BW 457.8, P 12): (b) tp at D 2.38 / R 0.627 a card + 0.34 ms, and (a) pp at the D the
     table was built with (3.46 GB: non-routed 3.04 + the 0.42 fixed; the text's 3.76 gives ~4 t/s less), to 1 t/s;
     tp_card_bytes halves all but the hyper-connections."""
     table = {1.00: (97, 145), 0.97: (75, 118), 0.95: (65, 106), 0.90: (49, 83), 0.85: (39, 69)}
@@ -337,7 +337,7 @@ def test_tp_spec_table():
         assert abs(1e3 / OC.tp_ms(2.38e9, 0.627e9, 457.8, 12.0, h) - tp) <= 1.0, (h, tp)
     Dc, Rc = OC.tp_card_bytes(3.47e9, 1.254e9)
     assert abs(Dc - 2.38e9) < 1e6 and Rc == 0.627e9, (Dc, Rc)
-    print("  spec 21-QFN-v2 §5's (a) and (b) columns reproduced to 1 t/s (h 1.00 .. 0.85)")
+    print("  the tp model's (a) and (b) columns reproduced to 1 t/s (h 1.00 .. 0.85)")
 
 
 def test_swap_policies():

@@ -1,5 +1,5 @@
 #pragma once
-// Spec 39: an engine's GPU state described once, on its sizes struct, and walked by static reflection (C++26 P2996 +
+// an engine's GPU state described once, on its sizes struct, and walked by static reflection (C++26 P2996 +
 // P3394 annotations, -freflection) wherever it was listed by hand - the plan's byte groups, reset's zeroing, the
 // snapshot runs' buffers, memory_use.
 //

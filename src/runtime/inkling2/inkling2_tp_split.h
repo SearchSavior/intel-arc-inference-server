@@ -9,7 +9,7 @@
 
 namespace runtime::inkling2 {
 
-// `--parallel tp` (plan 41j): card `rank`'s weights. The one-card layout with each visit's q / gate / k / v / relative
+// `--parallel tp`: card `rank`'s weights. The one-card layout with each visit's q / gate / k / v / relative
 // projections cut by rows (the card's 12 q and 4 kv heads), o_proj by columns (those heads' inputs: K 1,536 of each
 // row's 3,072, the row's scale whole) and every expert by its width (576 of 1,152 intermediate columns: the gate /
 // up block's n-tiles [72 rank, + 72), the down block's k-groups [9 rank, + 9) under every n-tile, the outer scale

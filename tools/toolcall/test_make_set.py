@@ -1,5 +1,5 @@
 """make_set.py --from: the re-tokenised set's template variables and key order; --lang de:
-Kolibri-1's German set (spec 20e, KL4) - the German table, key-sorted renders, thinking off.
+Kolibri-1's German set - the German table, key-sorted renders, thinking off.
 
     python3 tools/toolcall/test_make_set.py     (pytest also collects it, where installed)
 

@@ -60,7 +60,7 @@ int main() {
   CHECK_EQ(r.sampling.top_k, 40U);
   CHECK_NEAR(r.sampling.top_p, 0.95, 1e-6);
 
-  // Spec 23e: a text-bearing part of another type (input_text) is still a text part; only media parts are refused.
+  // a text-bearing part of another type (input_text) is still a text part; only media parts are refused.
   {
     nlohmann::json parts = chat_request();
     parts["messages"][0]["content"] = nlohmann::json::array({{{"type", "input_text"}, {"text", "hi"}}, {{"text", "x"}}});
@@ -101,7 +101,7 @@ int main() {
   CHECK_EQ(frame_json.at("choices").at(0).at("delta").at("content"), std::string("piece"));
 
 
-  // Spec 7 §3.5: a chat body from a parsed output.
+  // a chat body from a parsed output.
   server::ParsedOutput parsed;
   parsed.reasoning = "think";
   parsed.tool_calls.push_back({"call_x", "read", {{"filePath", "/a"}, {"limit", 3}}});
@@ -439,7 +439,7 @@ int main() {
     CHECK_EQ(refusal(qwen, {{"enable_thinking", 5}}, "anything"), std::string("(accepted)"));
     CHECK_EQ(server::request_template_kwargs(kol, nlohmann::json::object(), "low").dump(),
              std::string(R"({"reasoning_effort":"low"})"));
-    // Spec 41f: Inkling 2's effort - one of the seven names or a number in [0, 0.99], top-level or a kwarg (the kwarg
+    // Inkling 2's effort - one of the seven names or a number in [0, 0.99], top-level or a kwarg (the kwarg
     // wins); enable_thinking false is effort none where nothing names one.
     const server::ChatFormat ink = server::ChatFormat::for_model_type("inkling2_loop");
     CHECK(ink.kind == server::ChatFormat::Kind::Inkling && ink.template_kwargs() && !ink.string_content());

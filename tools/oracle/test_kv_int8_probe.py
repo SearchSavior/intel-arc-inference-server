@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Checks for kv_int8_probe.py (spec 12a, Task 1 Step 1). CPU, seconds; no weights.
+"""Checks for kv_int8_probe.py. CPU, seconds; no weights.
 
     python3 tools/oracle/test_kv_int8_probe.py
 
 1. per-token int8 round trip: every element within half a step (s / 2) of the input,
    s = amax / 127 per (head, position); zero rows survive; fp16 scales likewise;
 2. the Hadamard rotation (256, random signs) is orthogonal and preserves q.k in fp64
-   to 1e-6 (Review Focus 2);
+   to 1e-6;
 3. KIVI-style K: per channel over groups of 64 positions, the last partial group left
-   in bf16 untouched (Review Focus 3), and the decode tail start floor((p+1)/64)*64;
+   in bf16 untouched, and the decode tail start floor((p+1)/64)*64;
 4. the replay's fp64 attention with the identity "scheme" equals a plain softmax
    attention, and its KIVI selection equals building the per-query K by hand;
 5. the end-to-end attention: its `bf16` variant is BITWISE transformers'

@@ -4,20 +4,20 @@
 
 #include "kernels/dflash_dims.h"
 
-// Spec 19b: the DFlash lists' two host-visible blocks (shared memory), beside runtime::Control - which the draft list
+// the DFlash lists' two host-visible blocks (shared memory), beside runtime::Control - which the draft list
 // reads for the anchor (pos, cur_token[0]) and writes the drafts into (cur_token[1..K], what the verify list reads) and
 // which nothing here changes.
 //
 //   DFlashCtl        what varies per draft or per projection and is not Control's: K (the drafts this replay makes,
-//                    1..7 - one list captured for every K: rows past K are masked, plan 19b Task 3), the walk's
-//                    temperature and 64-bit seed (spec 19 §2: Gumbel-argmax at the request's temperature), and the
-//                    projection's first position and row count (19c's commit list: the committed rows j + 1).
+//                    1..7 - one list captured for every K: rows past K are masked), the walk's
+//                    temperature and 64-bit seed (Gumbel-argmax at the request's temperature), and the
+//                    projection's first position and row count (DFlash's commit list: the committed rows j + 1).
 //                    The host writes it before a replay under the drain rule (docs/04: a host write to a block the
 //                    list reads is preceded by a drain).
 //   DFlashDraftOut   the draft list's readback: per draft row j < K the chosen id and its index among the row's 16
-//                    candidates, the candidates (real ids - Review Focus 3), their head logits (unary) and the
+//                    candidates, the candidates (real ids), their head logits (unary) and the
 //                    selector's realized scores (the draft distribution q for sampled acceptance is their softmax at
-//                    the temperature, 19c). Written by df_select (src/kernels/dflash/df_select.cl's OUT_* words).
+//                    the temperature). Written by df_select (src/kernels/dflash/df_select.cl's OUT_* words).
 namespace runtime::dflash {
 
 struct DFlashCtl {

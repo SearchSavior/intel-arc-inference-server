@@ -1,6 +1,6 @@
-// Spec 21-QFN-v1c Task 2 Step 4 (F2) and Task 5 Step 1: Qwen3.8-Flash-Next's decode kernels on the card, at the real
+// (F2) and Qwen3.8-Flash-Next's decode kernels on the card, at the real
 // shapes, against tests/kernels/qwen4exp_ref.h. Needs a B70, no checkpoint (synthetic weights); exits 77 (SKIP)
-// without a GPU. Every binary of the CMake block's spec 21-QFN-v1c section (kernels::qwen4exp names) - BITWISE unless said:
+// without a GPU. Every binary of the CMake block's section (kernels::qwen4exp names) - BITWISE unless said:
 //
 //   1. q4_hc_combine_norm _E, _S8, _S1, _Y, _X, _Y_NN (H and xn; _NN leaves xn untouched); q4_hc_up_mix _I and
 //      plain (x and the inject weights)
@@ -12,50 +12,49 @@
 //      through the pointer table; q4_ple_block over 12 positions through the 16-slot conv ring
 //   3. q4_qsa_prep at 0..3, 2044..2051, 8996..8999 (blocks 0, 511, 512, 2249: q, the 8-slot tail, the compressed
 //      keys; loader::q4_rope_table); q4_qsa_score at 600 blocks and at 65536 (max_len 262144: the grid spans
-//      every block, the early-out past n); q4_qsa_select - Review Focus 2's rows: n 512 at tails 0..3 (p 2047 ..
+//      every block, the early-out past n); q4_qsa_select - rows: n 512 at tails 0..3 (p 2047 ..
 //      2050: 2049, 2050 identity), n 513 at tails 0..3 (p 2051 the first cut with (p + 1) % 4 == 0 - p's own
 //      block a candidate, losing and winning - up to 2054, tail 3), exact ties across the 512 / 513 cut (the
 //      lower block), the cut inside zeros, the fixture's four crafted rows, n 600, n 65536 once: the list
 //      ascending, the count 2048 + tail, the diagnostic
 //   4. q4_route: random rows, the fixture's four (a tie for the 10th, all -1e30 but ten), a crafted tie - the
 //      whole route row; q4_moe _SH4 and _SHB over 512 real expert blocks (1.34 GB of random int4): every slot,
-//      each routed slot alone and the shared slot alone (the others' weights zero, Review Focus 4), a replay
-//   5. q4_qsa_attn_eager over q4ref::qsa_select's lists at p 1, 2050 (identity), 2051 (the first cut), 2400, 9000
-//   6. prep_gated_head_M1_SIG: random and the fixture's (torch's) case
+//      each routed slot alone and the shared slot alone (the others' weights zero), a replay
+//   5. prep_gated_head_M1_SIG: random and the fixture's (torch's) case
 //   7. flash (q4_qsa_attn + q4_qsa_reduce) against q4ref::qsa_attn_fp64 x rne(sigmoid(gate)) at cosine >= 0.99999
-//      (spec 6 K1's bar) at p 1, 2050, 2051, 9000, 131072 (caches [max_len][2][256] bf16); and at p 100, 1000,
+//      (bar) at p 1, 2050, 2051, 9000, 131072 (caches [max_len][2][256] bf16); and at p 100, 1000,
 //      2050 (identity lists) against attn_v2_M1_T32_Q24KV2's dense result within the same bar - the gate
 //      +30 on both sides (sigmoid 1: attn_v2 multiplies by the fp32 sigmoid, q4_qsa_reduce by its bf16 rounding,
 //      so with the gate saturated both outputs are rne(o))
-//   8. PERF-66, the int8 hyper-connection form (judged against bf16, bitwise against its host twins):
+//   8. the int8 hyper-connection form (judged against bf16, bitwise against its host twins):
 //      loader::quantise_int8_g32_tiled against an independent host quantiser (bytes and fp16 scales bitwise; zero
 //      groups and groups with subnormal scales included); q4_hc_down_i8 (N 336 / 320, M 1..4, its _A where built),
 //      q4_hc_up_mix _I_Q8_B / _Q8_B and the prefill's _R4C64_Q8 (37 rows) against qwen4exp_ref.h's hc_down_i8 /
 //      hc_up_mix_q8, q4_hc_slab_i8 against rne(q x s); then the int8 mixer against the bf16 one (gemv_bf16 +
 //      q4_hc_up_mix) on the same random weights: max / mean relative error and cosine of down's output and of x;
-//      PERF-106's decode up-mix (the lists' forms: _B, one work-group a row; bf16 and int8, both shapes) at M 1..4
+//      decode up-mix (the lists' forms: _B, one work-group a row; bf16 and int8, both shapes) at M 1..4
 //      against the twins per row, n_active M and M - 1
 //   9. q4_qsa _I4H (the engine's indexer): the prep's packed query heads and compressed keys, the score (one row at
 //      600 / 65536 blocks, the prefill form's 10 rows) bitwise against q4ref::qsa_*_i4; the selection agreement with
 //      the bf16 form's on synthetic inputs (three regimes, 2.4k / 4k / 32k / 128k positions, 8 rows) printed
 //
 // Opt-in modes (each runs alone):
-//   --bench-attn       decision 10's evidence: the sparse kernel (q4_qsa_attn + q4_qsa_reduce over the identity
+//   --bench-attn       evidence: the sparse kernel (q4_qsa_attn + q4_qsa_reduce over the identity
 //                      list) against attn_v2 (attn_decode_v2 + attn_reduce_v2) at depths 512 / 1024 / 2048 -
 //                      lists of 100 launch pairs, 3 warm-up replays each, then 3 rounds of 20 replays with A and B
 //                      interleaved replay by replay; the median round, printed in us per launch pair
 //   --bench-qsa-i4     the indexer's timing: score + select, bf16 / _I4H, decode at 4k / 32k / 128k positions and
 //                      the prefill form at 32k / 128k (bench_qsa_i4)
-//   --bench-hc8        PERF-66's and PERF-106's timing at M = 1..4 (those built), each pair A / B: the down||inject
+//   --bench-hc8        and timing at M = 1..4 (those built), each pair A / B: the down||inject
 //                      GEMV (gemv_bf16 vs the lists' q4_hc_down_i8, that vs its _A); then the int8 pair, the down and
 //                      the up-mix _I after it (a list entry = both launches): the lists' (raw sums, _Q8_B a work-group
 //                      a row) vs lead 4's (_A, at M >= 2 the up-mix _R<M>C16_Q8_B_A) - lists of 96 launches
 //                      over 48 distinct weight copies in turn (as decode's 96 gated residuals: the weights come from
 //                      memory, not the cache), 3 warm-up replays, 3 rounds of 20 replays A / B interleaved; the median
 //                      round in us a launch. A tensor-parallel card replicates the mixers: its shapes are these
-//   --ple-rate [GB]    plan Task 5 Step 1: 16 + 16 host-USM ranges per 21-QFN-v1b's rule (head sizes the real primes
+//   --ple-rate [GB]    16 + 16 host-USM ranges per rule (head sizes the real primes
 //                      q4_ple_primes(20000000, 16, 0) scaled so int8 rows + bf16 scales total GB; default 16, 51.8
-//                      the real table), refused by 21-QFN-v1b's host-fit rule (exit 77); q4_ple_gather_M1_BF16 alone in
+//                      the real table), refused by host-fit rule (exit 77); q4_ple_gather_M1_BF16 alone in
 //                      a replayed regular list at M = 1, 10^4 replays with a random token written into Control's
 //                      cur_token (and pos advanced) between replays, the readback of ids and e checked after
 //                      every replay; device 0, then device 1 (l0::Context(c0, 1), the same host ranges), then both
@@ -311,7 +310,7 @@ void hc_tests(Dev& d) {
   }
   for (bool inject : {true, false}) {
     const uint32_t rows = inject ? qk::kHcDownN : qk::kHcLow;
-    const std::string name = qk::hc_up_mix_variant(1, inject);
+    const std::string name = qk::hc_up_mix_variant(1, inject, false);
     l0::Module m(d.ctx, kernels::path(name));
     const std::vector<float> down = random_f32(rows, -6.f, 6.f, 10 + inject);
     const std::vector<uint16_t> up = random_bf16(size_t(qk::kHcLow) * HCN, -0.15f, 0.15f, 12);
@@ -329,7 +328,7 @@ void hc_tests(Dev& d) {
   }
 }
 
-// ---- 8. PERF-66: the int8 hyper-connection form --------------------------------------------------------------------
+// ---- 8. The int8 hyper-connection form --------------------------------------------------------------------
 bool built(const std::string& v) { return std::ifstream(kernels::path(v)).good(); }
 
 // An independent fp16 rounding for the host check: the nearest positive half by bisection over the bit patterns
@@ -507,7 +506,7 @@ void hc8_tests(Dev& d) {
       launch(d, mb, "gemv_bf16", t.cols * t.ksplit, {N / t.cols, 1, 1}, {dw, xnb, d16});
       l0::Module u8(d.ctx, kernels::path(qk::hc_up_mix_variant(1, inject, true)));
       launch(d, u8, "q4_hc_up_mix", qk::kUpMixWg, {D / 16, 1, 1}, {ctl.m, d8, ub8, xnb, x8, i8});
-      l0::Module u16(d.ctx, kernels::path(qk::hc_up_mix_variant(1, inject)));
+      l0::Module u16(d.ctx, kernels::path(qk::hc_up_mix_variant(1, inject, false)));
       launch(d, u16, "q4_hc_up_mix", qk::kUpMixWg, {D / 16, 1, 1}, {ctl.m, d16, ub, xnb, x16, i16});
     }
     const std::vector<uint16_t> g8 = d.read<uint16_t>(x8, D), g16 = d.read<uint16_t>(x16, D);
@@ -551,7 +550,7 @@ void hc8_tests(Dev& d) {
       report(name + " x (37 rows)", dx);
       report(name + " inj", di);
     }
-    const std::string sname = qk::pf_hc_slab_variant(true);
+    const std::string sname = qk::pf_hc_slab_variant();
     if (built(sname)) {
       const uint32_t N = qk::kHcDownN, NS = 512;
       const std::vector<uint16_t> rows = random_bf16(size_t(N) * HCN, -0.05f, 0.05f, 870);
@@ -569,7 +568,7 @@ void hc8_tests(Dev& d) {
       report(sname + " (n0 0, ns 512: 176 zero columns)", ds);
     }
   }
-  // (e) PERF-106: the decode up-mix the lists bind (qk::hc_up_mix_variant: a work-group a row, grid (160, M)) at
+  // (e) the decode up-mix the lists bind (qk::hc_up_mix_variant: a work-group a row, grid (160, M)) at
   // M = 1..4, bf16 and int8, both shapes: each active row bitwise its host twin; with n_active = M - 1 the last row's
   // x and inject weights left untouched
   {
@@ -1229,30 +1228,6 @@ std::vector<uint32_t> list_row(const qr::Selection& sel) {
   return row;
 }
 
-void eager_tests(Dev& d) {
-  const std::string name = qk::qsa_attn_variant(1, true);
-  l0::Module m(d.ctx, kernels::path(name));
-  const Caches c(9001, 800);
-  const std::vector<float> q = random_f32(QN, -2.f, 2.f, 802), gate = random_f32(QN, -4.f, 4.f, 803);
-  l0::Mem kb = d.upload(c.k), vb = d.upload(c.v), qb = d.upload(q), gb = d.upload(gate), ob = d.zeros(size_t(QN) * 2);
-  const std::vector<float> scores = random_f32(2250, 0.f, 4.f, 804);
-  Ctl ctl(d.ctx);
-  for (uint32_t p : {1u, 2050u, 2051u, 2400u, 9000u}) {
-    const qr::Selection sel = qr::qsa_select(scores.data(), p);
-    l0::Mem lb = d.upload(list_row(sel));
-    ctl.at(p);
-    launch(d, m, "q4_qsa_attn_eager", qk::kEagerWg, {QH, 1, 1}, {ctl.m, qb, gb, kb, vb, lb, ob});
-    std::vector<uint16_t> want(QN);
-    for (uint32_t h = 0; h < QH; ++h) {
-      const qr::EagerHead e = qr::qsa_attn_eager(q.data(), gate.data(), c.k.data(), c.v.data(), sel.list.data(), sel.count(), h);
-      std::copy(e.out.begin(), e.out.end(), want.begin() + size_t(h) * HD);
-    }
-    Diff dd;
-    dd.all(d.read<uint16_t>(ob, QN), want);
-    report(name + " at p " + std::to_string(p) + " (" + std::to_string(sel.count()) + " listed)", dd);
-  }
-}
-
 void gated_tests(Dev& d) {
   const std::string name = qk::gated_head_sig_variant(1);
   l0::Module m(d.ctx, kernels::path(name));
@@ -1300,7 +1275,7 @@ struct Flash {
   l0::Module m, v2;
   l0::Mem part, part2, ob;
   explicit Flash(Dev& d)
-      : m(d.ctx, kernels::path(qk::qsa_attn_variant(1, false))),
+      : m(d.ctx, kernels::path(qk::qsa_attn_variant(1))),
         v2(d.ctx, kernels::path(qk::attn_v2_q4_variant(1))),
         part(d.zeros(size_t(QH) * qk::kAttnTgt * qk::kAttnPart * 4)),
         part2(d.zeros(size_t(QH) * qk::kAttnTgt * qk::kAttnPart * 4)),
@@ -1320,7 +1295,7 @@ struct Flash {
 
 void flash_tests(Dev& d) {
   Flash fl(d);
-  const std::string name = qk::qsa_attn_variant(1, false);
+  const std::string name = qk::qsa_attn_variant(1);
   const Caches c(131073, 1000);   // max_len 131073: [max_len][2][256] bf16 K and V
   const std::vector<float> q = random_f32(QN, -2.f, 2.f, 1002), gate = random_f32(QN, -4.f, 4.f, 1003);
   const std::vector<float> sat(QN, 30.0f);   // sigmoid(30) = 1 in fp32 and in bf16
@@ -1429,7 +1404,7 @@ int bench_attn(Dev& d) {
     }
     std::printf("bench-attn: depth %u (%u keys): %s %.2f us, %s %.2f us per launch pair (rounds %.2f / %.2f / %.2f vs "
                 "%.2f / %.2f / %.2f)\n",
-                p, p + 1, qk::qsa_attn_variant(1, false).c_str(), median(ta), qk::attn_v2_q4_variant(1).c_str(), median(tv),
+                p, p + 1, qk::qsa_attn_variant(1).c_str(), median(ta), qk::attn_v2_q4_variant(1).c_str(), median(tv),
                 ta[0], ta[1], ta[2], tv[0], tv[1], tv[2]);
   }
   return 0;
@@ -1682,7 +1657,7 @@ struct PleRig {
 int ple_rate(double gb) {
   const model::Qwen4ExpDesc& md = model::qwen4exp();
   const uint32_t REPLAYS = 10000;
-  const size_t row_b = qk::kPleDim + 2;   // int8 row + bf16 scale (decision 7's default form)
+  const size_t row_b = qk::kPleDim + 2;   // int8 row + bf16 scale (default form)
   PleTable t;
   {
     const std::vector<uint64_t> primes = loader::q4_ple_primes(md.ple_base, qk::kPleHeads, 0);
@@ -1808,7 +1783,6 @@ int main(int argc, char** argv) {
   qsa_tests(d);
   qsa_i4_tests(d);
   moe_tests(d);
-  eager_tests(d);
   gated_tests(d);
   flash_tests(d);
   if (failures) {

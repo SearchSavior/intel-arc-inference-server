@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prompt-lookup speculative acceptance, offline (spec 19e Task 1, plan 19e Review Focus 3-5).
+"""Prompt-lookup speculative acceptance, offline.
 
     lookup_accept.py [--log DIR]... [--a4 DIR --a4-expected JSON --tokenizer tokenizer.json]
                      [--ids-json FILE]... [--seed-session N] [--max-match 64]
@@ -20,7 +20,7 @@ recorded ids, what a prompt-lookup proposer would have had accepted. Inputs:
   differ where a text has two tokenisations.
 - `--ids-json FILE`: [{"name", "prompt_ids", "out_ids"}, ...] (any other source).
 
-**The protocol is the engine's** (runtime::Engine, spec 8 §3.3): at an iteration the pending
+**The protocol is the engine's** (runtime::Engine): at an iteration the pending
 id x_n is known (the previous verify's sample), the matcher holds prompt + output up to and
 including x_n, and the drafts are its continuation d_1..d_K. A verify of M = K + 1 rows keeps
 the longest prefix of drafts equal to the recorded ids, j, and emits x_n, d_1..d_j (j + 1
@@ -34,13 +34,13 @@ longest earlier match of the context's suffix, capped at --max-match (64), the m
 occurrence on ties, a draft only when the match is >= n; the continuation copies forward
 from the match (overlapping a repeat: a run of one id drafts that id again).
 
-**The cost model** (spec 8 §10): plain step = 1. Verify M = 1..4 is the int8-head table
-1.00 / 1.18 / 1.56 / 1.79 (derived, spec 8 §10); M = 5..8 is ESTIMATED as its linear
-extension (+0.305 per row: 2.10 / 2.40 / 2.71 / 3.01, spec 19 §3 A's ~2.6-3.1 at M = 8).
+**The cost model**: plain step = 1. Verify M = 1..4 is the int8-head table
+1.00 / 1.18 / 1.56 / 1.79 (derived); M = 5..8 is ESTIMATED as its linear
+extension (+0.305 per row: 2.10 / 2.40 / 2.71 / 3.01; an earlier estimate was ~2.6-3.1 at M = 8).
 MTP drafts cost 0.13 / 0.26 / 0.38 at K = 1 / 2 / 3 (int8 head). `--mtp auto` is projected
 analytically from `--mtp-accept` read as per-depth acceptance a_1, a_2, a_3 (P(draft d kept
-| d - 1 kept); spec 8 A11's 0.92 / 0.87 / 0.82 by default): E(K) = 1 + a_1 + a_1 a_2 + ...,
-the rate max_K E(K) / (verify(K + 1) + draft(K)). The combination (Review Focus 5: one
+| d - 1 kept); 0.92 / 0.87 / 0.82 by default): E(K) = 1 + a_1 + a_1 a_2 + ...,
+the rate max_K E(K) / (verify(K + 1) + draft(K)). The combination (one
 proposer per iteration) verifies the lookup's drafts when its match is >= n and otherwise an
 MTP iteration at --mtp auto's best K, whose kept count is drawn from the same per-depth
 Bernoulli model (seeded; mean over --mc-seeds) - so it assumes MTP accepts at its average
@@ -56,7 +56,7 @@ import random
 import sys
 
 LEVELS = (2, 4, 8, 16, 32, 64)   # the C++ matcher's key lengths (prompt_lookup.h)
-VERIFY_INT8 = [1.00, 1.18, 1.56, 1.79]   # spec 8 §10, int8 head, derived
+VERIFY_INT8 = [1.00, 1.18, 1.56, 1.79]   # int8 head, derived
 VERIFY_SLOPE = (VERIFY_INT8[3] - VERIFY_INT8[1]) / 2   # 0.305 per row, the M = 2..4 slope
 VERIFY_EST = VERIFY_INT8 + [round(VERIFY_INT8[3] + VERIFY_SLOPE * r, 3) for r in range(1, 5)]
 MTP_DRAFT_INT8 = [0.13, 0.26, 0.38]
@@ -441,7 +441,7 @@ def report(seqs, label, args, out):
     for n in ns:
         r = res["grid"][f"{n},3"]
         print(f"| {n} | {r['verify_share']:.3f} | {r['accept_rate']:.3f} |")
-    print("\n`--spec lookup` with spec 8 §10's policy (AdaptiveK, draft cost 0), K <= max:\n")
+    print("\n`--spec lookup` with MTP's policy (AdaptiveK, draft cost 0), K <= max:\n")
     print("| n | K <= 3 | K <= 7* |")
     print("|---|---|---|")
     for n in ns:

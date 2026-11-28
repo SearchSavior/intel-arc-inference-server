@@ -7,8 +7,8 @@
 #include "common/json.h"
 #include "model/qwen35.h"   // GemvShape, WeightKind, Fuse - the shared vocabulary, nothing else
 
-// Spec 21-QFN-v1b: Qwen3.8-Flash-Next (`Qwen4ExpForConditionalGeneration`, config.json model_type `qwen4_exp`)
-// as data - a fourth model BESIDE qwen3_5 and Kolibri-1 (spec 21-QFN-v1 §6: its own table, loader,
+// Qwen3.8-Flash-Next (`Qwen4ExpForConditionalGeneration`, config.json model_type `qwen4_exp`)
+// as data - a fourth model BESIDE qwen3_5 and Kolibri-1 (its own table, loader,
 // kernels and engine; their files untouched). Every number of `qwen4exp()` is the checkpoint's
 // (config.json text_config, the index and every shard header):
 //
@@ -35,7 +35,7 @@
 //          generation EOS {248046, 248044}; the PLE's EOS 248044; trained context 262144
 //
 // A plain struct so a test can build a small one (8 experts, tests/loader/qwen4exp_repack_test.cc); every
-// width the loader, the planner and (21-QFN-v1c) the kernels use is DERIVED here. A synthetic checkpoint
+// width the loader, the planner and the kernels use is DERIVED here. A synthetic checkpoint
 // (tools/quantize/qwen4exp/make_synth.py) or `--layers N` holds the first N layers of the real pattern
 // (N >= 2: the PLE layer is layer 1).
 namespace model {
@@ -44,14 +44,13 @@ namespace model {
 // Bf16), all-or-nothing per group (loader::q4_forms).
 enum class Q4Form { Int4, Bf16 };
 const char* q4_form_name(Q4Form f);
-// The checkpoint's forms: (a) the dense projections (GDN in_proj_qkv / in_proj_z / out_proj, QSA
+// A descriptor's forms: (a) the dense projections (GDN in_proj_qkv / in_proj_z / out_proj, QSA
 // q / k / v / o_proj), (b) the shared experts, (c) the MTP head's routed experts. The main model's routed
-// experts are always int4 - g64 (ours) or g128 (Intel's, expanded exactly to g64 at load).
-//   ours   (21q)   {Int4, Int4, decision 6}, expert_group 64
-//   Intel's export {Bf16, Bf16, Bf16},       expert_group 128
+// experts are always int4 g64.
+//   the model (ours)      {Int4, Int4, per-expert .weight} - loader::q4_forms refuses any other dense / shared form
+//   the MTP head's layer  {Bf16, Bf16, -}           - loader::q4_mtp_desc
 struct Q4Forms {
   Q4Form dense = Q4Form::Int4, shared = Q4Form::Int4, mtp_experts = Q4Form::Int4;
-  uint32_t expert_group = 64;   // 64 (ours) | 128 (Intel's, expanded at load)
 };
 
 // The family's GEMV rows that are not routed experts (the routed experts are the loader's blocks).
@@ -63,7 +62,7 @@ struct Q4Forms {
 //   QsaO     o_proj                                                         6144 x 2560
 //   Router   mlp.gate (512 rows) || shared_expert_gate (row 512), zero to 528, bf16 always
 //   PleKv    ple.key_proj || ple.value_proj, bf16 always                    2560 x 12800
-//   LmHead   lm_head, bf16 (the loader builds spec 9's int8 head from it)   2560 x 248320
+//   LmHead   lm_head, bf16 (the loader builds int8 head from it)   2560 x 248320
 enum class Q4LinearId { GdnQkvz, GdnAb, GdnOut, QsaQkvg, QsaIdx, QsaO, Router, PleKv, LmHead, kCount };
 struct Q4Linear {
   Q4LinearId id;
@@ -75,15 +74,15 @@ struct Q4Linear {
 
 struct Qwen4ExpDesc;
 
-// Plan 21-QFN-v2b: where the tensor-parallel form keeps the two parts read once a token, not a layer - the embedding (one
+// where the tensor-parallel form keeps the two parts read once a token, not a layer - the embedding (one
 // row) and the MTP head (a draft step). Both: whole on each card (Qwen3.8's TP). Split: the embedding on card 0 (card
 // 1 gathers its row from card 0's table over peer access, as pp's head already reads device 0's), the head on card 1
 // (it drafts there; both cards hold the same residual) - ~1.3 GB more experts resident a card.
 enum class Q4TpEnds { Split, Both };
 const char* q4_tp_ends_name(Q4TpEnds e);
 
-// Layers [0, split) on device 0, [split, layers) on device 1 (spec 16b's cut). One device: devices == 1
-// and split == layers (Kolibri's KolPlacement, the same rules). Plan 21-QFN-v2b's tensor-parallel form (`tp`): two
+// Layers [0, split) on device 0, [split, layers) on device 1 (cut). One device: devices == 1
+// and split == layers (Kolibri's KolPlacement, the same rules). tensor-parallel form (`tp`): two
 // devices, each holding its half of EVERY layer (q4_tp_card's shapes; split == layers), the final mixer and its
 // vocabulary half of lm_head on both, the embedding and the head as `ends` places them.
 struct Q4Placement {
@@ -104,7 +103,7 @@ struct Q4Placement {
 // layers).
 void validate(const Q4Placement& p, const Qwen4ExpDesc& d);
 
-// Plan 21-QFN-v2b: card `rank`'s descriptor under tp (Qwen3.8's model::tp_card_desc rule): half the QSA q / kv heads (12 /
+// card `rank`'s descriptor under tp (Qwen3.8's model::tp_card_desc rule): half the QSA q / kv heads (12 /
 // 1), half the GDN k / v heads (8 / 24), half of every expert's and the shared expert's width (320), half the
 // vocabulary (124160 rows; vocab_used the rank's real ids), half out_proj's and o_proj's split-K (4: its slices are
 // one card's slices 4r .. 4r + 3). Every width derived from these is the card's (qkv||z 8192,
@@ -132,15 +131,11 @@ struct Qwen4ExpDesc {
   std::vector<uint32_t> eos;                            // {248046, 248044} (generation_config.json)
   float rms_eps = 0;
   Q4Forms forms;
-  // Not the checkpoint's: the hyper-connection mixers' device form, chosen at load (B70_Q4_HC, loader::q4_hc_int8;
-  // spec 21-QFN-v2 §7 lever 5, PERF-66). Both checkpoints ship them bf16; true = int8 with one fp16 scale per 32 k
-  // (loader::Q4HcOffsets).
-  bool hc_int8 = false;
-  // Not the checkpoint's: the QSA layers' KV form, chosen at load (`--kv-cache int8`, plan 21-QFN-v3a): false = bf16
+  // Not the checkpoint's: the QSA layers' KV form, chosen at load (`--kv-cache int8`): false = bf16
   // rows; true = kv8_scheme.h's rotated int8 codes with one fp16 scale a position and kv head (the MTP head's too).
   bool kv8 = false;
-  // int4 split-K (gemv.cl S, layout 0), PROVISIONAL until 21-QFN-v1c's sweep - copied from Qwen3.8's measured map
-  // at the nearest shapes (q||k||v S2); out_proj / o_proj S8 (PERF-109: a tp card's half at S4 launches 640 sub-groups
+  // int4 split-K (gemv.cl S, layout 0), PROVISIONAL until sweep - copied from Qwen3.8's measured map
+  // at the nearest shapes (q||k||v S2); out_proj / o_proj S8 (a tp card's half at S4 launches 640 sub-groups
   // instead of 320, and a tp slice stays one card's). qkv||z is S 1, fixed: gdn_step and prep_gated_head read S 1
   // (prep.cl:118-123).
   uint32_t gdn_out_s = 0, qkvg_s = 0, o_s = 0;

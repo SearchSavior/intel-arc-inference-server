@@ -1,4 +1,4 @@
-// Spec 7 P0: pinned host memory on the test machine - the largest l0 Host allocation the
+// pinned host memory on the test machine - the largest l0 Host allocation the
 // driver gives, and device<->host copy bandwidth on an immediate list for the
 // shapes the prefix cache moves: one KV block (128 MiB), one state snapshot
 // (gdn_state 144 MiB + conv_ring 15 MiB, two copies), and a KV position range as
@@ -7,7 +7,7 @@
 // Host RAM is shared with CPU oracle runs: allocations above MemAvailable - 16 GiB
 // are not attempted; the cap is printed. Median of 5 after 2 warm-ups.
 //   probe_host_copy --peer BYTES[,BYTES...]
-// Plan 41g Task 1 (both cards): one card-0 -> card-1 copy of each size, on card 0's compute list and on its copy
+// both cards: one card-0 -> card-1 copy of each size, on card 0's compute list and on its copy
 // engine, then card 1's own copy of it into a second buffer (the landing into its scratch), median of 5.
 #include <algorithm>
 #include <cstdint>

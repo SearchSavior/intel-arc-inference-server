@@ -3,14 +3,11 @@
 #include <vector>
 
 #include "kernels/dflash_dims.h"
+#include "kernels/dflash_variants.h"
 #include "kernels/kernels.h"
 
-// Spec 19b: the DFlash drafter's device binaries by name - the host half of the "Spec 19b" block in
-// src/kernels/CMakeLists.txt, in its own header so kernels.h (shared with every branch in flight) is not edited.
-// Every drafter-only binary is prefixed `df_` and carries in its name the shapes its code bakes, so a host / device
-// disagreement names a binary that does not exist and throws at capture. The linears are the reused gemm_sm_i8w
-// (spec 28d; gemv_i8w under the test override) / gemv_bf16 (kernels.h's names: K, N and M carry every shape).
-//
+// The drafter's own binaries come from the generated DFlash kernel table. Its shared linears keep the names
+// from kernels.h.
 // The shapes built are z-lab/Qwen3.8-27B-DFlash2's beside Qwen3.8 (hidden 5120, 32 / 8 heads x 128, intermediate
 // 17408, the 2048 window over a 2048-slot ring, conv group 16 x 2 taps, selector rank 256, top 16, block 8; the
 // target's 248320-row head of which 248077 are tokens). runtime/dflash/dflash_capture.cc checks the drafter's
@@ -20,7 +17,7 @@ namespace kernels::dflash {
 // kM, kR, kTopK, kQs, kWg, kAttnPb, kAttnWg, kTopkChunk and the control block's indices: kernels/dflash_dims.h.
 
 // `M` the lists' rows (the block), `pb` df_attn's ring offsets a work-group, `win` df_attn's WIN define (its window
-// rule is |q - k| <= WIN - 1), `ntaps` the target taps fc concatenates (its K is ntaps H; plan 41k: Inkling has four).
+// rule is |q - k| <= WIN - 1), `ntaps` the target taps fc concatenates (its K is ntaps H; Inkling has four).
 struct Shape {
   unsigned H = 5120, I = 17408, NH = 32, NKV = 8, HD = 128, ring = 2048, win = 2048, group = 16, ctaps = 2;
   unsigned rank = 256, vocab = 248320, used = 248077;
@@ -29,81 +26,66 @@ struct Shape {
   constexpr unsigned R() const { return M - 1; }
 };
 inline constexpr Shape kQwen38{};
-// Spec 19 v3c: one TP card's half of that drafter (runtime::dflash::TpDFlashDrafter) - 16 q / 4 kv heads, the MLP's
+// one TP card's half of that drafter (runtime::dflash::TpDFlashDrafter) - 16 q / 4 kv heads, the MLP's
 // 8704; everything on the hidden size, the ring's slots and the selector is the whole drafter's.
 inline constexpr Shape kQwen38Tp{5120, 8704, 16, 4};
 inline constexpr unsigned kTpVocabHalf = 124160;   // a card's rows of the 248320-row head (card 1's real: 123917)
 
-inline std::string s_(unsigned v) { return std::to_string(v); }
-inline std::string prep_variant(const Shape& s = kQwen38, bool split = false, unsigned M = kM) {
-  return "df_prep_M" + s_(M) + "_H" + s_(s.H) + "_I" + s_(s.I) + "_Q" + s_(s.NH) + "KV" + s_(s.NKV) + "_D" +
-         s_(s.HD) + "_G" + s_(s.group) + "T" + s_(s.ctaps) + "_R" + s_(s.ring) + "_V" + s_(s.vocab) +
-         (split ? (s.H == 2304 ? "_F8Q4R4U4C12H12K4" : "_F8Q4R4U8C16H16K8") : "");
+inline std::string name(std::string_view role, std::array<unsigned, 4> key = {}) {
+  return std::string(variant(kVariants, role, key));
+}
+inline std::string prep_variant(const Shape& s = kQwen38, bool split = false) {
+  return name("prep", {s.H, s.NH, s.M, split});
 }
 inline std::string attn_variant(const Shape& s = kQwen38, unsigned heads = 0, unsigned rows = 0) {
-  return "df_attn_M" + s_(s.M) + "_Q" + s_(s.NH) + "KV" + s_(s.NKV) + "_D" + s_(s.HD) + "_R" + s_(s.ring) + "_W" +
-         s_(s.win) + "_P" + s_(s.pb) + (heads ? "_H" + s_(heads) : "") +
-         (rows ? "_B" + s_(rows) : "");
+  return name("attn", {s.M, s.NH, heads, rows});
 }
-// Spec 19 v3d Task 6: df_attn_part on DPAS (df_attn_dpas.cl), one sub-group a q head; its reduce is attn_variant(s, 1, 4)'s.
+// df_attn_part on DPAS (df_attn_dpas.cl), one sub-group a q head; its reduce is attn_variant(s, 1, 4)'s.
 // ks > 1: the occupancy form, a head's block keys split ks ways (df_attn_dpas.cl's KS).
-// Plan 19v3b: the one-card KS 4 part is the 256-GRF build (_g256: the same arithmetic, bitwise, faster).
-// Plan 41k: the one-card KS 2 part is the 256-GRF build with K / V by 2D block reads (_k2_g256_blk, df_attn_dpas.cl
+// the one-card KS 4 part is the 256-GRF build (_g256: the same arithmetic, bitwise, faster).
+// the one-card KS 2 part is the 256-GRF build with K / V by 2D block reads (_k2_g256_blk, df_attn_dpas.cl
 // BLK2D: bitwise the per-lane loads).
 inline std::string attn_dpas_variant(const Shape& s = kQwen38, unsigned ks = 1) {
-  const bool one_card = s.NH == kQwen38.NH && s.NKV == kQwen38.NKV;
-  const bool g256 = (ks == 4 || ks == 2) && one_card, blk = ks == 2 && one_card;
-  return "df_attn_M" + s_(s.M) + "_Q" + s_(s.NH) + "KV" + s_(s.NKV) + "_D" + s_(s.HD) + "_R" + s_(s.ring) + "_W" +
-         s_(s.win) + "_P" + s_(s.pb) + "_dpas" + (ks > 1 ? "_k" + s_(ks) : "") + (g256 ? "_g256" : "") +
-         (blk ? "_blk" : "");
+  return name("attn_dpas", {s.NH, ks});
 }
-// Plan 19v3b: the batched draft's row-table part (df_attn_dpas.cl SEQS, KS 1, 256 GRF) and its reduce.
-inline std::string attn_seqs_part_variant(const Shape& s = kQwen38) {
-  return "df_attn_M" + s_(s.M) + "_Q" + s_(s.NH) + "KV" + s_(s.NKV) + "_D" + s_(s.HD) + "_R" + s_(s.ring) + "_W" +
-         s_(s.win) + "_P" + s_(s.pb) + "_dpas_g256_SEQS";
-}
-inline std::string attn_seqs_reduce_variant(const Shape& s = kQwen38) { return attn_variant(s, 1, 4) + "_SEQS"; }
+// the batched draft's row-table part (df_attn_dpas.cl SEQS, KS 1, 256 GRF) and its reduce.
+inline std::string attn_seqs_part_variant(const Shape& s = kQwen38) { return name("attn_seqs_part", {s.M}); }
+inline std::string attn_seqs_reduce_variant(const Shape& s = kQwen38) { return name("attn_seqs_reduce", {s.M}); }
 // The context projection at prefill width (df_proj_wide.cl; runtime::dflash::DFlashDrafter::project_wide).
-inline std::string proj_wide_variant(const Shape& s = kQwen38) {
-  return "df_proj_wide_H" + s_(s.H) + "_KV" + s_(s.NKV) + "_D" + s_(s.HD) + "_R" + s_(s.ring);
-}
+inline std::string proj_wide_variant(const Shape& s = kQwen38) { return name("proj_wide", {s.H, s.NKV}); }
 // N: the head's rows; used: indices below it are candidates.
-inline std::string topk_variant(unsigned N, unsigned used) {
-  return "df_topk_R" + s_(kR) + "_N" + s_(N) + "_U" + s_(used);
-}
+inline std::string topk_variant(unsigned N, unsigned used) { return name("topk", {N, used}); }
 inline std::string candidate_topk_variant(unsigned c = 64) {
-  return "df_candidate_R7_N248320_U248077_K" + std::to_string(c);
+  return name("candidate", {kQwen38.vocab, kQwen38.used, c});
 }
-inline std::string rerank_variant(unsigned c = 64) { return "df_rerank_R7_K5120_U248077_C" + std::to_string(c) + "_Q4"; }
-// Spec 19 v3c: a TP card's vocabulary half - its top C of `used` real rows, the rerank's ids offset by the half's first.
+inline std::string rerank_variant(unsigned c = 64) { return name("rerank", {kQwen38.H, kQwen38.used, c, 0}); }
+// a TP card's vocabulary half - its top C of `used` real rows, the rerank's ids offset by the half's first.
 inline std::string candidate_half_variant(unsigned used, unsigned c) {
-  return "df_candidate_R7_N" + s_(kTpVocabHalf) + "_U" + s_(used) + "_K" + s_(c);
+  return name("candidate", {kTpVocabHalf, used, c});
 }
 inline std::string rerank_half_variant(unsigned used, unsigned base, unsigned c) {
-  return "df_rerank_R7_K5120_U" + s_(used) + "_C" + s_(c) + "_Q4_B" + s_(base);
+  return name("rerank", {kQwen38.H, used, c, base});
 }
 // tp.cl's send and sum at the drafter's 8 rows over a crossing of `s` slices (1: gemm_sm_i8w; 4: the int4 split-K).
-inline std::string tp_sum_variant(unsigned s, unsigned rank) {
-  return "tp_cross_M8_K5120_G20_S" + s_(s) + "_F_R" + s_(rank) + "_sum";
-}
-// cap (plan 41k): the selector's softcap after the correction (df_select.cl SEL_CAP), 0 = none.
+inline std::string tp_sum_variant(unsigned s, unsigned rank) { return name("tp_sum", {s, rank}); }
+// cap: the selector's softcap after the correction (df_select.cl SEL_CAP), 0 = none.
 inline std::string select_variant(bool v2, const Shape& s = kQwen38, bool split = false, unsigned M = kM,
                                   unsigned cap = 0) {
-  return v2 ? "df_select_M" + s_(M) + "_K" + s_(kTopK) + "_Q" + s_(kQs) + "_RK" + s_(s.rank) + "_V" + s_(s.vocab) +
-                   (split ? "_H" + s_(int4_slices(s.H, s.rank)) : "") + (cap ? "_CAP" + s_(cap) : "")
-            : "df_select_v1_M" + s_(kM) + "_K" + s_(kTopK);
+  return v2 ? name("select", {s.vocab, split, cap, M}) : name("select_v1");
 }
-// Plan 40a Task 4: the batched draft's block-aware binaries at `M` rows (kM or kSeqsRows; `split` the int4 drafter's
+inline std::string prep_seqs_variant(unsigned M, bool split) { return name("prep_seqs", {M, split}); }
+inline std::string select_seqs_variant(unsigned M, bool split) { return name("select_seqs", {M, split}); }
+// the batched draft's block-aware binaries at `M` rows (kM or kSeqsRows; `split` the int4 drafter's
 // FOLD forms) - the prep, the DPAS part and its reduce, the selector walk.
 inline std::vector<std::string> seqs_variants(unsigned M, bool split) {
   Shape w = kQwen38;
   w.M = M;
-  return {prep_variant(kQwen38, split, M) + "_SEQS", attn_seqs_part_variant(w), attn_seqs_reduce_variant(w),
-          select_variant(true, kQwen38, split, M) + "_SEQS"};
+  return {prep_seqs_variant(M, split), attn_seqs_part_variant(w), attn_seqs_reduce_variant(w),
+          select_seqs_variant(M, split)};
 }
 
 // The drafter's linears at the block's M rows, in their form (`int8`: gemm_sm_i8w at kSmallMTuning's row of the shape
-// since spec 28d - gemv_i8w under `k` Gemv, the test / probe override runtime::CaptureOptions::force_linear; else
+// - gemv_i8w under `k` Gemv, the test / probe override runtime::CaptureOptions::force_linear; else
 // gemv_bf16 at the tiling kernels::gemv_bf16_tiling gives N). The target's int8 head at the 7 draft rows: the same.
 inline std::string linear_variant(unsigned fmt, unsigned M, unsigned K, unsigned N, LinearKind k = LinearKind::SmallM) {
   if (fmt == 2) return int4_linear_variant(k, M, K, N, int4_slices(K, N), 1);
@@ -132,7 +114,7 @@ inline std::vector<std::string> draft_variants(bool v2, unsigned fmt, bool int8_
     v.push_back(linear_variant(fmt, kM, s.H, 2 * s.ctaps * (s.H / s.group), k));   // the conv kernel projections
     v.push_back(linear_variant(fmt, kM, s.H, s.rank, k));                          // the selector's projection
   }
-  if (candidate_head) {   // spec 19 v3d: the 2-bit head (gemm_sm's layout 3) with 80 candidates by default
+  if (candidate_head) {   // the 2-bit head (gemm_sm's layout 3) with 80 candidates by default
     if (candidate_bits == 2)
       v.push_back(gemm_sm_variant(kR, *small_m_tuning(s.H, s.vocab, 1, 3)));
     else
@@ -150,7 +132,7 @@ inline std::vector<std::string> draft_variants(bool v2, unsigned fmt, bool int8_
   return draft_variants(v2, fmt, int8_head, k, k);
 }
 
-// Spec 19 v3c: every binary a TP card's draft, tail and projection lists bind (runtime::dflash::TpDFlashDrafter) - the
+// every binary a TP card's draft, tail and projection lists bind (runtime::dflash::TpDFlashDrafter) - the
 // candidate head's path only (the production head), `fmt` 1 int8 or 2 int4 g64; `rank` the card.
 inline std::vector<std::string> tp_draft_variants(unsigned fmt, unsigned rank, unsigned candidate_bits = 2,
                                                   unsigned candidates = 80, unsigned attn_ks = 4) {
@@ -184,7 +166,7 @@ inline std::vector<std::string> tp_draft_variants(unsigned fmt, unsigned rank, u
 // TODO(card): the Markov bias over the top 16 (vLLM's dspark_draft_topk form) against the full-vocabulary walk (vLLM's
 // default) - acceptance only, never the output; measure the gap on the first run before a wider top-k.
 inline constexpr Shape kDSpark{2560, 6144, 20, 4, 128, 2048, 2048, 16, 2, 256, 128000, 127998, kM, kAttnPb};
-inline std::string dspark_attn_variant() { return attn_variant(kDSpark) + "_C"; }
+inline std::string dspark_attn_variant() { return name("dspark_attn"); }
 inline std::string dspark_topk_variant() { return topk_variant(kDSpark.vocab, kDSpark.used); }
 // Every binary the DSpark draft and projection lists bind for the target's head form (bf16 drafter linears).
 // tests/kernels/dspark_names_test.cc holds the union to the CMake Kolibri DSpark block.
@@ -202,16 +184,16 @@ inline std::vector<std::string> dspark_draft_variants(bool int8_head) {
   return v;
 }
 
-// ==== PERF-53 (plan 21-QFN-v3b): Qwen3.8-Flash-Next's DFlash 2 drafter (incoai/Qwen3.8-Flash-Next-DFlash2) ====
+// ==== Qwen3.8-Flash-Next's DFlash 2 drafter (incoai/Qwen3.8-Flash-Next-DFlash2) ====
 // kFlashNext: hidden 2560, 32 / 8 heads x 128 (Qwen3.8's drafter's attention: df_attn's binaries are shared), FF 7680,
 // the 2048 window over a 2048-slot ring, conv group 16 x 2 taps, selector rank 256, top 16, block 8; the target's
 // 248320-row head of which 248077 are tokens. New binaries only where the hidden or the MLP is baked (df_prep,
 // df_proj_wide) and the linears at its K / N; df_attn, df_topk and df_select are Qwen3.8's (the same defines). The
-// drafter's linears are bf16 in this first form (the packed int4 export is plan 21-QFN-v3b Task 1); the target's head
+// drafter's linears are bf16 in this first form (the packed int4 export is a later form); the target's head
 // at the 7 draft rows int8 (ours, quantised at load) or bf16. A check verifies at most 3 drafts (the 4-row lists).
 inline constexpr Shape kFlashNext{2560, 7680, 32, 8, 128, 2048, 2048, 16, 2, 256, 248320, 248077, kM, kAttnPb};
 // Every binary its draft and projection lists bind (one card; the attention in its production form: the H1 / B4 reduce
-// and the KS 4 DPAS part). tests/kernels/flash_next_dflash_names_test.cc holds the union to the CMake PERF-53 block.
+// and the KS 4 DPAS part). tests/kernels/flash_next_dflash_names_test.cc holds the union to the CMake block.
 inline std::vector<std::string> flash_next_draft_variants(bool int8_head) {
   const Shape& s = kFlashNext;
   std::vector<std::string> v = {prep_variant(s), proj_wide_variant(s), attn_variant(s, 1, 4), attn_dpas_variant(s, 4),
@@ -230,7 +212,7 @@ inline std::vector<std::string> flash_next_draft_variants(bool int8_head) {
   return v;
 }
 
-// ==== Plan 41k: Inkling 2 Mini's DFlash 2 drafter (incoai/Inkling-2-Mini-DFlash2) ====
+// ==== Inkling 2 Mini's DFlash 2 drafter (incoai/Inkling-2-Mini-DFlash2) ====
 // kInkling: hidden 2304 (the target's), 32 / 8 heads x 128 (Qwen3.8's drafter's attention: df_attn's binaries are shared),
 // FF 6912, the 2048 window over a 2048-slot ring, conv group 16 x 2 taps, selector rank 256 / top 16 with the softcap 30
 // after the correction (df_select's SEL_CAP), block 8, four taps (fc K 9216), the codebooks' 201024 rows; the candidates
@@ -244,7 +226,7 @@ inline std::string inkling_select_variant(bool split = false) {
 }
 // One card and pp: the exact int8 rescore of the 2-bit head's 64 candidates a row (kernels::inkling2::kHeadCandidates),
 // the head's k-major tiles.
-inline std::string inkling_rerank_variant() { return "df_rerank_R7_K2304_U200058_C64_Q4"; }
+inline std::string inkling_rerank_variant() { return name("rerank", {kInkling.H, kInkling.used, 64, 0}); }
 // `--parallel tp`: one card's candidates on a card's half of the head's rows (card 1's live ones end at 200058) - the
 // 2-bit pass's 64 a row and their exact rescore on the half's k-major tiles, ids the half's (ink_df_topk_merge joins
 // the two cards' lists).
@@ -253,10 +235,10 @@ inline unsigned inkling_tp_used(unsigned rank) {
   return rank ? kInkling.used - half : half;
 }
 inline std::string inkling_tp_candidate_variant(unsigned rank) {
-  return "df_candidate_R7_N" + s_(kInklingHeadRows / 2) + "_U" + s_(inkling_tp_used(rank)) + "_K64";
+  return name("candidate", {kInklingHeadRows / 2, inkling_tp_used(rank), 64});
 }
 inline std::string inkling_tp_rerank_variant(unsigned rank) {
-  return "df_rerank_R7_K2304_U" + s_(inkling_tp_used(rank)) + "_C64_Q4";
+  return name("rerank", {kInkling.H, inkling_tp_used(rank), 64, 0});
 }
 // The drafter's linears at the block's 8 rows (int8 at load, one scale a row; L1) - q || k || v and gate ||
 // up concatenated (loader::Inkling2Checkpoint) - and the context projection's at its 1..8 committed rows: fc over the

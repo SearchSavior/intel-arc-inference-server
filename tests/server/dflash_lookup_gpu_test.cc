@@ -1,20 +1,19 @@
-// Spec 19f on the card, through EngineAdapter - what b70-serve --spec dflash's loop calls, no HTTP: the engine
+// on the card, through EngineAdapter - what b70-serve --spec dflash's loop calls, no HTTP: the engine
 // with the DFlash drafter (int8, beside the gate checkpoint's int8 head, bf16 KV), server::LookupInDFlash over a
 // server::PromptLookup exactly as Server::generate drives them, AdaptiveK over MtpCost::dflash for the DFlash
 // iterations.
 //
-//   D2   greedy, 256 ids, against the plain step() loop of the same engine on the three golden prompts, the 36 A4
+//   Greedy: 256 ids, against the plain step() loop of the same engine on the three golden prompts, the 36 A4
 //        tool-call prompts and the edit / copy set's 8k / 32k prompts (tests/golden/edit-copy: far copies, where lookup
-//        enters). The bar is dflash_gpu_test's: since spec 28b (the M >= 2 lists on gemm_sm) identity, or - from the
-//        first divergence - the f32 judge rejects no more of its ids than of the plain run's (spec 28 N6, the
-//        ruling 2026-11-03; tests/server/spec_judge.h), the golden tie rule without a judge; the tie
+//        enters). The bar is dflash_gpu_test's: since (the M >= 2 lists on gemm_sm) identity, or - from the
+//        first divergence - the f32 judge rejects no more of its ids than of the plain run's (tests/server/spec_judge.h), the golden tie rule without a judge; the tie
 //        census printed. Per prompt: lookup iterations / ids in lookup, DFlash iterations, ids an
 //        iteration; per edit / copy prompt also plain --spec dflash's ids an iteration and the host-timed ms an id of
 //        plain / dflash / dflash-lookup (busy-machine timing, informational: r70.speed is the measurement).
 //   RF4  the drafter stays warm: after a dflash-lookup run that used lookup (reemit-8k, 256 ids) the drafter's ring
 //        (save_ring) is BITWISE the ring plain --spec dflash leaves at the same position when the two emitted the
-//        same ids - every committed row projected, from the lookup verifies too. Since spec 28b both come from M >= 2
-//        verify rows (gemm_sm; a row does not depend on M, spec 28 N3), while the plain step() loop's rows are M = 1
+//        same ids - every committed row projected, from the lookup verifies too. Now both come from M >= 2
+//        verify rows (gemm_sm; a row does not depend on M), while the plain step() loop's rows are M = 1
 //        and are no longer bitwise them: that comparison is printed (cosine), not gated. A truncate_to inside a
 //        lookup burst, then continued: the same ring; the ids against the plain run under N6.
 //   S    a seeded sampled dflash-lookup run (T 0.7, top-k 20, top-p 0.95) twice from fresh adapters: ids bitwise (the
@@ -221,7 +220,7 @@ int main(int argc, char** argv) {
   bool ok = true;
   server::Sampling greedy;
 
-  // --- D2 -------------------------------------------------------------------------------------------------
+  // --- greedy ----------------------------------------------------------------------------------
   uint64_t fails = 0, far_lookup_iters = 0, tot_iters = 0, tot_lookup_ids = 0, tot_ids = 0, ties = 0, beyond = 0,
            judged = 0;
   const golden::ForcedJudge fj;
@@ -234,7 +233,7 @@ int main(int argc, char** argv) {
                                                              uint32_t(model::Qwen35::kVocabUsed),
                                                              spec_judge::engine_plain_row(
                                                                  e, p.ids, uint32_t(model::Qwen35::kVocab)));
-    std::printf("D2 %-28s %s, %llu iterations (%llu lookup, %llu ids in lookup), %.2f ids an iteration",
+    std::printf("greedy %-28s %s, %llu iterations (%llu lookup, %llu ids in lookup), %.2f ids an iteration",
                 p.name.c_str(), sv.line().c_str(),
                 (unsigned long long)g.iters, (unsigned long long)g.lookup_iters, (unsigned long long)g.lookup_ids,
                 double(kGen) / double(std::max<uint64_t>(1, g.iters)));
@@ -254,14 +253,14 @@ int main(int argc, char** argv) {
     tot_lookup_ids += g.lookup_ids;
     tot_ids += kGen;
   }
-  std::printf("D2: %llu failing runs (spec 28 N6); tie census %llu near-ties, %llu beyond the 1-ulp rule, %llu judged "
+  std::printf("greedy: %llu failing runs (the f32 judge, else the tie rule); tie census %llu near-ties, %llu beyond the 1-ulp rule, %llu judged "
               "by f32; %.2f ids an iteration, %.1f %% of the ids from lookup; lookup iterations on the "
               "edit / copy prompts %llu (busy-machine timing above, informational)\n",
               (unsigned long long)fails, (unsigned long long)ties, (unsigned long long)beyond,
               (unsigned long long)judged, double(tot_ids) / double(tot_iters), 100.0 * tot_lookup_ids / tot_ids,
               (unsigned long long)far_lookup_iters);
   ok &= fails == 0;
-  ok &= far_lookup_iters > 0;   // the far copies entered lookup (else D2 proved nothing new)
+  ok &= far_lookup_iters > 0;   // the far copies entered lookup (else the greedy check proved nothing new)
 
   // --- RF4: the warm ring -------------------------------------------------------------------------------------
   {

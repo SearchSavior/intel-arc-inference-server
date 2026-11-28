@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Spec 15a: the CPU reference of Ornith 1.5 35B-A3B FROM ITS INT4 CHECKPOINT (R1, R2, M1).
+"""the CPU reference of Ornith 1.5 35B-A3B FROM ITS INT4 CHECKPOINT (R1, R2, M1).
 
 The engine runs `urakozz/Ornith-1.5-35B-A3B-W4A16-AutoRound-GPTQ` (int4 g64 sym, GPTQ packing,
-per-expert `mlp.experts.E.{gate,up,down}_proj`, a||b int4 too - spec 15 §13). A reference made
+per-expert `mlp.experts.E.{gate,up,down}_proj`, a||b int4 too). A reference made
 from the SAME int4 weights - dequantised by the repo's one rule (dequant.py, stream.py's
 bit-identical C++ dequant_t: bf16_rne(float(q - 8) x float(scale))) - is one the engine can match
 token for token. The model is transformers' own Qwen3_5MoeForCausalLM
@@ -10,7 +10,7 @@ token for token. The model is transformers' own Qwen3_5MoeForCausalLM
 checkpoint's text config and LAYER-STREAMED (stream.py): embed / final norm / lm_head resident,
 each decoder layer's weights made by a forward pre-hook and dropped after.
 
-    ornith_ref.py facts <snapshot>             the checkpoint facts spec 15 §13 rests on (headers only)
+    ornith_ref.py facts <snapshot>             the checkpoint facts the reference rests on (headers only)
     ornith_ref.py run <snapshot> --prompt <ids> --out <golden.safetensors> [--gen 32]
                      [--mtp-out <dir>] [--mtp-rows 32] [--mtp-experts rtn|bf16]
                      [--experts grouped_mm|eager]
@@ -20,7 +20,7 @@ expert of a layer as two 3D parameters (gate_up_proj [E][2I][H], down_proj [E][H
 bf16 per layer). Here both are ONE pair of buffers shared by all layers, and a forward pre-hook
 on `mlp.experts` - which runs after the router, so it receives top_k_index - dequantises into
 them exactly the experts this forward routes to (gate = rows [0, I), up = rows [I, 2I): the
-fused layout AutoRound unfused, spec 15 §10). Neither experts implementation reads an expert no
+fused layout AutoRound unfused). Neither experts implementation reads an expert no
 token routes to (`grouped_mm` multiplies only the groups its offsets name; `eager` loops over
 the hit experts), so the result is the fully materialised model's, and a decode step dequantises
 9 experts per layer instead of 257 (test_ornith_ref.py checks the streamed, lazily filled model
@@ -34,7 +34,7 @@ prompt's rows, then one per generated step, aligned with `logits`):
     route.ids.L{i}           i32  [T + gen, 8]     the reference's top-8, in its topk order
     route.w.L{i}             bf16 [T + gen, 8]     their renormalised weights
     route.gap.L{i}           f32  [T + gen]        p(8th) - p(9th) of the fp32 softmax (0 = a tie)
-The log prints the gap distribution (R2's near-tie tolerance, 15a Task 3).
+The log prints the gap distribution (R2's near-tie tolerance).
 
 `--mtp-out DIR`: the MoE MTP head's M1 reference for mtp_head_test (mtp_head_ornith_test):
 DIR/m1/<name>.mtp.safetensors (`logits` f32 [R][V], `pos`, `next`: the head's depth-1 logits on
@@ -88,7 +88,7 @@ _int8 = _load("int8_sim")   # the quantisation-aware f32 judges (run --lm-head i
 
 
 def sim_int8_prefill(model, tc, lazy):
-    """spec 5's l0-int8 prefill on the prompt forward (the judge of
+    """l0-int8 prefill on the prompt forward (the judge of
     prefill_gate_ornith_l0-int8*): every linear the engine's h8 path takes - GDN in_proj_qkv and
     in_proj_z (the engine's fused qkv||z), out_proj; FA q / k / v (its fused qkv), o_proj; the
     routed experts' gate||up and the shared expert's gate / up (one int8 gate||up array, block 256
@@ -161,7 +161,7 @@ def text_config_from_dict(d: dict, experts: str = "grouped_mm", dtype=torch.bflo
     if tc.tie_word_embeddings:
         die("tie_word_embeddings is true; Ornith ships a separate lm_head")
     tc._attn_implementation = "eager"          # fp32 softmax, the contract (doc 03)
-    tc._experts_implementation = experts       # recorded in the output (spec 15 §10)
+    tc._experts_implementation = experts       # recorded in the output
     tc.dtype = dtype      # bf16, the reference; float32 only for `run --dtype f32` (a control)
     return tc
 
@@ -257,7 +257,7 @@ class LazyExperts:
     def _linear(self, base: str) -> torch.Tensor:
         qk, sk = base + ".qweight", base + ".scales"
         if qk not in self.where:
-            die(f"{qk} is not in the checkpoint (per-expert GPTQ naming, spec 15 §10)")
+            die(f"{qk} is not in the checkpoint (per-expert GPTQ naming)")
         out = _stream.dequant_t(self.where[qk].get_tensor(qk), self.where[sk].get_tensor(sk), 64,
                                 check=base not in self.checked)
         self.checked.add(base)
@@ -448,19 +448,19 @@ def gap_summary(t: dict[str, torch.Tensor], n_layers: int) -> str:
 # the MoE MTP head
 
 def mtp_head(snapshot: str, tc, model, experts: str):
-    """mtp_ref.MtpHead's wiring with Ornith's MoE layer (spec 15 §12): fc, the two pre-fc norms,
+    """mtp_ref.MtpHead's wiring with Ornith's MoE layer: fc, the two pre-fc norms,
     one full-attention Qwen3_5MoeDecoderLayer, mtp.norm; embed and lm_head shared."""
     mtp_ref = _load("mtp_ref")
     m = mqm()
     keys, get = _stream.checkpoint_reader(snapshot)
     names = [k for k in keys if k.startswith("mtp.")]
     E, I = tc.num_experts, tc.moe_intermediate_size
-    if len(names) != 14 + 3 * (E + 1):          # Ornith: 785 (spec 15 §12)
+    if len(names) != 14 + 3 * (E + 1):          # Ornith: 785
         die(f"{len(names)} mtp.* tensors, expected {14 + 3 * (E + 1)}")
     L = "mtp.layers.0."
     sd: dict[str, torch.Tensor] = {}
     # The model's dtype: bf16, or float32 under `run --dtype f32` (the same bf16 values widened exactly - the M1 f32
-    # judge, ruling 2026-10-29).
+    # judge).
     gate_up = torch.empty(E, 2 * I, tc.hidden_size, dtype=tc.dtype)
     down = torch.empty(E, tc.hidden_size, I, dtype=tc.dtype)
     conv = rtn_dequant if experts == "rtn" else (lambda w: w)
@@ -589,14 +589,14 @@ def cmd_run(a) -> None:
         print("GEMMs: fp32 matmuls of the bf16 values, rounded once (--gemm f32)")
     if (a.lm_head == "int8" or a.sim_int8_prefill) and a.dtype != "f32":
         die("--lm-head int8 / --sim-int8-prefill are quantisation-aware f32 judges: use them with --dtype f32")
-    if a.lm_head == "int8":   # spec 9's int8 head as loader/lm_head_int8.cc quantises it (int8_sim.py)
+    if a.lm_head == "int8":   # int8 head as loader/lm_head_int8.cc quantises it (int8_sim.py)
         with torch.no_grad():
             model.lm_head.weight = torch.nn.Parameter(_int8.int8_head_weight(model.lm_head.weight),
                                                       requires_grad=False)
         print("lm_head: int8 per row (loader/lm_head_int8.cc quantise_row_int8), de-quantised to f32")
     sim = sim_int8_prefill(model, tc, lazy) if a.sim_int8_prefill else None
     if sim is not None:
-        print("prompt forward: spec 5's l0-int8 linears simulated (int8_sim.py fq_x / fq_w)")
+        print("prompt forward: the l0-int8 linears simulated (int8_sim.py fq_x / fq_w)")
     impl = getattr(model.config, "_experts_implementation", None)
     print(f"config: {tc.num_hidden_layers} layers, {tc.num_experts} experts top-{tc.num_experts_per_tok}, "
           f"hidden {tc.hidden_size}, attn {tc._attn_implementation}, experts {impl}; "
@@ -656,7 +656,7 @@ def cmd_run(a) -> None:
             print(f"  first decode step {time.time() - t2:.1f}s", flush=True)
     print(f"greedy {a.gen}: {time.time() - t2:.1f}s -> {tokens}")
     if a.lean:
-        # Ruling 2026-10-29's long-prompt judges: logits [1 + gen][V] (row 0 = the prompt's last, row j + 1
+        # The long-prompt judges: logits [1 + gen][V] (row 0 = the prompt's last, row j + 1
         # the forward that consumed tokens[j]), the tokens, and with --dump-kv the end state - every GDN layer's
         # recurrent state and every FA layer's cached K / V rows (kv.k.L<i> / kv.v.L<i> [T][kv heads x head dim],
         # post-norm and post-RoPE, the engine's cache rows).
@@ -728,7 +728,7 @@ def cmd_run(a) -> None:
 
 
 def cmd_facts(a) -> None:
-    """What spec 15 §13 read from the index and headers, re-checked on the downloaded snapshot
+    """What was read from the index and headers, re-checked on the downloaded snapshot
     (headers and small files only): run it first; a mismatch stops the reference before it
     spends an hour."""
     import struct
@@ -770,7 +770,7 @@ def cmd_facts(a) -> None:
     print(f"  tokenizer.json ids {n_tok} (descriptor vocab_used 248077), chat_template sha256 "
           f"{tmpl[:8]} (vendored 182e77dd), eos {gen.get('eos_token_id')}")
     if not all(checks.values()) or n_tok != 248077 or not tmpl.startswith("182e77dd"):
-        die("the checkpoint is not the one spec 15 §13 read")
+        die("the checkpoint is not the one the facts were read from")
     print("facts OK")
 
 
@@ -793,13 +793,13 @@ def main() -> None:
     r.add_argument("--gemm", default="bf16", choices=["bf16", "f32"], help="f32: the bf16 run's GEMMs as fp32 matmuls "
                    "of the bf16 values, rounded once (f32_gemms) - a bf16 twin on a CPU without bf16 units")
     r.add_argument("--lean", action="store_true", help="logits of the prompt's last row and the generated rows, the "
-                   "tokens - nothing per layer (a long prompt's judge, ruling 2026-10-29)")
+                   "tokens - nothing per layer (a long prompt's judge, decision 2026-10-29)")
     r.add_argument("--dump-kv", action="store_true", help="with --lean: the GDN states and the FA layers' K / V rows")
     # The generated steps consume these ids instead of the argmax (`tokens` then records them):
     # the control's rows line up with another golden file's rows, decision row for decision row.
     r.add_argument("--force", help="file of whitespace-separated ids to teacher-force (>= --gen)")
     # Quantisation-aware f32 judges (tools/oracle/int8_sim.py), --dtype f32 only:
-    # the logits through the engine's per-row int8 head; the prompt forward through spec 5's int8 linears.
+    # the logits through the engine's per-row int8 head; the prompt forward through int8 linears.
     r.add_argument("--lm-head", choices=["bf16", "int8"], default="bf16")
     r.add_argument("--sim-int8-prefill", action="store_true")
     r.add_argument("--mtp-out")

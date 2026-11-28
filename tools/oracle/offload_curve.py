@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""Spec 22 P0.6 (plan 22a Task 3): the expert-offload tier's hit-rate curves from spec 21-QFN-v1a's routing traces, and
-the routing profile plan 22b's loader reads (decision 8).
+"""The expert-offload tier's hit-rate curves from routing traces, and
+the routing profile loader reads.
 
     offload_curve.py counts  --traces DIR [--json FILE]
     offload_curve.py curve   --traces DIR [--split hash|none] [--f 0.30:1.00:0.01] [--budget FILE] [--json FILE]
@@ -14,12 +14,12 @@ the routing profile plan 22b's loader reads (decision 8).
 Every command takes --shape flash-next (the default): the model the traces are of (SHAPES: experts, top-k, the decoder
 layers the traces' L axis holds, an expert's record bytes). A shape that names its layers is checked against the traces.
 
-The traces are `<DIR>/<name>.routes.safetensors` (21-QFN-v1a's TRACE_FORMAT, qwen4exp_ref.py trace): ids i32 [T][L][k]
+The traces are `<DIR>/<name>.routes.safetensors` (TRACE_FORMAT, qwen4exp_ref.py trace): ids i32 [T][L][k]
 ascending, p f32, onorm f32, mtp_ids / mtp_p / mtp_onorm [T][k] (row T-1 of the head -1 / 0); metadata layers,
 experts, top_k, source. A source's class is A4 (`t<N>_<task>-<file>`, the 36 tool-call scenarios), agentic
 (q4exp_agentic), code, prose, or opencode (anything else: the recorded sessions).
 
-**Hold-out (Review Focus 4).** Sources split into two halves by sha256(name) - the A4 scenarios by the parity of
+**Hold-out.** Sources split into two halves by sha256(name) - the A4 scenarios by the parity of
 their rank in sha256 order, so 18 / 18 - and the other half scores: held out = the mean of (built on half 0,
 scored on half 1) and (1 on 0); in sample = the mean of each half scored on its own profile. Both are printed;
 `--split none` builds on everything and scores everything (in sample only).
@@ -266,7 +266,7 @@ def device_h(traces, E: int, lo: int, hi: int, f: float, split: str = "hash") ->
 
 
 def read_budget(path: str) -> list:
-    """Task 1's `budget-json` lines (qwen4exp_plan_test --budget-json FILE)."""
+    """`budget-json` lines (qwen4exp_plan_test --budget-json FILE)."""
     out = []
     with open(path) as fh:
         for ln in fh:
@@ -302,7 +302,7 @@ def interp(rows, f: float, key: str) -> float:
 # --- swap -------------------------------------------------------------------------------------------------------------
 def swap_sim(trace, res0: np.ndarray, S: int, B: float, W: int, copy_ms: float, step_ms: float,
              expert_bytes: int = EXPERT_BYTES, stats: dict | None = None):
-    """Adaptive swaps over one trace's rows as decode steps (spec 22 §4's protocol). Every S steps (when no round is
+    """Adaptive swaps over one trace's rows as decode steps (protocol). Every S steps (when no round is
     in flight) up to floor(B / expert_bytes) experts move: over all layers, the most-routed non-resident experts of
     the last W steps replace the least-routed residents of the same layer (only where the incoming count is higher).
     A victim points at the host at once (a miss from that step); the incoming expert serves from the step after
@@ -352,7 +352,7 @@ def swap_sim(trace, res0: np.ndarray, S: int, B: float, W: int, copy_ms: float, 
     return hits, T * L * k
 
 
-# --- swap policies (spec 21-QFN-v2 §6) --------------------------------------------------------------------------------------
+# --- swap policies --------------------------------------------------------------------------------------
 def _land(pending: list, t: int, res: np.ndarray) -> list:
     """Admit the copies whose event has fired by step t (pending: [(ready step, layer, expert)])."""
     keep = []
@@ -553,19 +553,19 @@ def read_profile(path: str) -> dict:
 
 
 # --- P0.7: the projection and the stopping rule ------------------------------------------------------------------------------
-STOP_PP_TPS = 30.0                # spec 21-QFN-v2 §11: STOP when (a) pp + tier < 30 t/s and (b) tp + tier < 50 t/s
+STOP_PP_TPS = 30.0                # STOP when (a) pp + tier < 30 t/s and (b) tp + tier < 50 t/s
 STOP_TP_TPS = 50.0
-HC_BYTES = 1.29e9                 # spec 21-QFN-v2 §3: the hyper-connections a token, bf16, replicated on both cards under tp
-TP_ALLREDUCE_MS = 0.34            # spec 21-QFN-v2 §5 (b): two all-reduces a layer over P2P, ~98 a token x 3.5 us
-ROOFLINE_GBPS = 590.0             # the B70's roofline (spec 22 §2)
-ROOFLINE_SHARE = 0.776            # the share Qwen3.8 reaches (spec 21-QFN-v1 §3, docs/05)
-KV_ROW_BYTES = 24576              # spec 21-QFN-v1 §3: a selected position's KV over the 12 QSA layers
-INDEXER_BYTES = 768               # spec 21-QFN-v1 §3: the indexer scan a position
-QSA_SELECTED = 2051               # spec 21-QFN-v1 §2.3: at most 2051 positions attended
+HC_BYTES = 1.29e9                 # the hyper-connections a token, bf16, replicated on both cards under tp
+TP_ALLREDUCE_MS = 0.34            # b: two all-reduces a layer over P2P, ~98 a token x 3.5 us
+ROOFLINE_GBPS = 590.0             # the B70's roofline
+ROOFLINE_SHARE = 0.776            # the share Qwen3.8 reaches (docs/05)
+KV_ROW_BYTES = 24576              # a selected position's KV over the 12 QSA layers
+INDEXER_BYTES = 768               # the indexer scan a position
+QSA_SELECTED = 2051               # at most 2051 positions attended
 
 
 def decode_ms(D: float, R: float, BW: float, P: float, h: float, law: str = "serial", alpha: float = 1.0) -> float:
-    """Spec 22 §2 (bytes, GB/s -> ms a token): serial (D + hR)/BW + (1-h)R/P; overlapped D/BW + max(hR/BW, (1-h)R/P);
+    """(bytes, GB/s -> ms a token): serial (D + hR)/BW + (1-h)R/P; overlapped D/BW + max(hR/BW, (1-h)R/P);
     `mix` = overlapped + alpha (serial - overlapped) - P0.3's measured law as an interpolation."""
     ser = ((D + h * R) / BW + (1 - h) * R / P) / 1e6
     ovl = (D / BW + max(h * R / BW, (1 - h) * R / P)) / 1e6
@@ -577,7 +577,7 @@ def decode_ms(D: float, R: float, BW: float, P: float, h: float, law: str = "ser
 
 
 def tp_card_bytes(D: float, R: float) -> tuple:
-    """Spec 21-QFN-v2 §5 (b): a card's bytes a token under tp with the expert split - the hyper-connections replicated, the
+    """(b): a card's bytes a token under tp with the expert split - the hyper-connections replicated, the
     rest of D and every routed expert halved."""
     return HC_BYTES + (D - HC_BYTES) / 2, R / 2
 
@@ -663,7 +663,7 @@ def cmd_project(a) -> None:
         aj = json.load(open(a.accept))
         acc = aj["pooled"].get("reuse") or next(iter(aj["pooled"].values()))
     BW = a.bw if a.bw else ROOFLINE_GBPS * ROOFLINE_SHARE
-    bw_src = "row 32's measured rate" if a.bw else f"the {ROOFLINE_GBPS:g} GB/s roofline at {ROOFLINE_SHARE:.1%} (spec 21-QFN-v1 §3)"
+    bw_src = "row 32's measured rate" if a.bw else f"the {ROOFLINE_GBPS:g} GB/s roofline at {ROOFLINE_SHARE:.1%}"
     if p0["law"]:
         alphas = [p0["alpha"][c] for c in sorted(p0["alpha"])]
         alpha = float(np.mean(alphas))
@@ -734,13 +734,13 @@ def cmd_project(a) -> None:
             r.update(tp_ms=tt, tp_tps=1e3 / tt, tp_h=th)
             tp_txt = f"{1e3 / tt:.1f} ({th:.3f})"
         out["rows"].append(r)
-        form = "ours (int4 dense)" if b["dense"] == "int4" else "Intel's (bf16 dense, informational)"
+        form = "ours (int4 dense)"
         print(f"| {form} | {b['devices']} | {b['max_len']} | {' / '.join(f'{x:.3f}' for x in fs)} | "
               f"{' / '.join(f'{x:.3f}' for x in hs)} | {pol} | {t:.2f} | {1e3 / t:.1f} | {tp_txt} |")
         if b["devices"] == 2 and b["max_len"] == 32768 and b["dense"] == "int4":
             stop_row = r
         # MTP: a verify at M = K + 1 reads the non-routed bytes once, M rows' attention and the union of the M rows'
-        # experts; K draft steps read the resident head (decision 6's proposal).
+        # experts; K draft steps read the resident head (proposal).
         if b["devices"] == 2 and b["dense"] == "int4" and mtpj:
             for K in (1, 2, 3):
                 u = next((x for x in mtpj["K"] if x["K"] == K), None)
@@ -802,7 +802,7 @@ def cmd_project(a) -> None:
 def project_args(sub) -> None:
     p = sub.add_parser("project")
     p.add_argument("--shape", default="flash-next", choices=sorted(SHAPES))
-    p.add_argument("--budget", help="Task 1's budget-json lines (qwen4exp_plan_test --budget-json)")
+    p.add_argument("--budget", help="the budget-json lines (qwen4exp_plan_test --budget-json)")
     p.add_argument("--p0", help="probe_offload's po lines (copy, zc): the law and P per card")
     p.add_argument("--curve", required=True, help="offload_curve.py curve --json")
     p.add_argument("--swap", help="offload_curve.py swap --json (its best gain, when positive)")
@@ -926,7 +926,7 @@ def cmd_swap(a) -> None:
                 rows.append({"S": S, "B_mb": Bmb, "W": W, "h": hs, "gain": hs - static,
                              "moved_per_step": st.get("moved", 0) / max(1, steps)})
                 print(f"| {S} | {Bmb:g} | {W} | {hs:.4f} | {hs - static:+.4f} |")
-    # The policies of spec 21-QFN-v2 §6 from the same held-out start, by h and the link bytes a token (misses + copies).
+    # The policies from the same held-out start, by h and the link bytes a token (misses + copies).
     eb = EXPERT_BYTES
     steps = sum(t.T for t in tr)
     pols = [{"policy": "static", "h": static, "copied": 0, "link_mb_per_token": (static_t - static_h) * eb / steps / 1e6}]
@@ -977,7 +977,7 @@ def cmd_mtp(a) -> None:
     head = mtp_head(tr, mtp_counts_of(tr, E), a.f)
     out["head"] = head
     print(f"mtp head: {head['distinct']} of {head['of']} experts routed over {head['routes']} slots; h if cached at f "
-          f"{a.f}: {head['h_cached']:.4f} (decision 6: resident costs one layer's 1.34 GB at int4)")
+          f"{a.f}: {head['h_cached']:.4f} (resident costs one layer's 1.34 GB at int4)")
     _dump(a, out)
 
 
@@ -1032,7 +1032,7 @@ def main(argv=None) -> None:
     common(p)
     p.add_argument("--split", default="hash", choices=["hash", "none"])
     p.add_argument("--f", default="0.30:1.00:0.01")
-    p.add_argument("--budget", help="Task 1's budget-json lines: h at each budget's f")
+    p.add_argument("--budget", help="the budget-json lines: h at each budget's f")
     p = sub.add_parser("swap")
     common(p)
     p.add_argument("--f", type=float, required=True)

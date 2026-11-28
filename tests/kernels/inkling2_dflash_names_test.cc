@@ -1,6 +1,6 @@
-// Plan 41k Task 1 (host): every binary Inkling 2 Mini's DFlash 2 drafter lists bind (kernels::dflash::
+// host: every binary Inkling 2 Mini's DFlash 2 drafter lists bind (kernels::dflash::
 // inkling_dflash2_variants, the packed int4 and int8 linears at its shapes) is a compiled file in the build's kernel directory - the
-// CMake plan 41k block plus the df_attn binaries spec 19b's block builds for Qwen3.8's drafter (the same 32 / 8 x 128
+// CMake block plus the df_attn binaries block builds for Qwen3.8's drafter (the same 32 / 8 x 128
 // attention over a 2048 ring). And the names carry what their code bakes: df_prep and df_proj_wide at hidden 2304 /
 // FF 6912, the fc at K 9216 (four taps x 2304), df_select's cap, df_rerank over the head's 200064 rows. Qwen3.8's and
 // Flash-Next's names do not move with the tap count. No device.

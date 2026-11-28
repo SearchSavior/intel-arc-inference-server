@@ -1,4 +1,4 @@
-// ornith_prefill_test - spec 15d's prefill gates on the card that are not the golden gate
+// ornith_prefill_test - the prefill gates on the card that are not the golden gate
 // itself (R3 on prefill is prefill_gate_test on oracle-out/ornith/golden):
 //
 //   1. the walk: Engine::prefill appends step_chunk_launches(desc, backend, C) per chunk
@@ -14,10 +14,10 @@
 //      where decode's 8th and 9th probabilities are within kConsistTieRel (the two paths'
 //      hidden states differ by GEMM rounding, so the boundary expert may flip there);
 //      matched experts' weights within kConsistWeightAbs;
-//   5. prefill vs decode tokens (spec 2 §6.3, ruling A26's rule): prefill + 32 greedy
+//   5. prefill vs decode tokens: prefill + 32 greedy
 //      tokens against ingest + 32 greedy tokens - every row whose decode-side top-2 gap is
 //      at least one bf16 ulp must agree, then both are teacher-forced on decode's token;
-//   6. R2 on the prefill path (spec 15 §5): with 15a's golden dumps (router_logits.L*),
+//   6. R2 on the prefill path: with the oracle's golden dumps (router_logits.L*),
 //      every layer's prefill top-8 set equals the reference's from the oracle's router
 //      logits (moe_ref's formula), near-ties (kR2TieRel) excepted, weights within
 //      kR2WeightRel - ornith_decode_test's R2, on the rows a prefill routed.
@@ -34,7 +34,7 @@
 //
 // argv: <snapshot> <prompt ids dir> <backend l0|l0-int8> [oracle dir] [lm_head form] [--judge=<dir>].
 // Exit 77 (SKIP) when the Ornith int4 checkpoint (urakozz/Ornith-1.5-35B-A3B-W4A16-AutoRound-
-// GPTQ, spec 15 §13) is not on this machine; R2 is skipped with a message without 15a's dumps.
+// GPTQ) is not on this machine; R2 is skipped with a message without the oracle's dumps.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -66,7 +66,7 @@ namespace {
 using model::Qwen35;
 constexpr uint32_t kMaxLen = 16384;
 constexpr uint32_t kGen = 32;
-// PROPOSED (spec 15d, written blind): set from the first card run's printed distribution.
+// PROPOSED (written blind): set from the first card run's printed distribution.
 constexpr float kConsistTieRel = 5e-2f;    // decode's (p8 - p9) / p8 below this: a near-tie
 constexpr float kConsistWeightAbs = 1.0f / 32;   // |w_prefill - w_decode| (bf16 weights < 1)
 constexpr float kR2TieRel = 1e-3f;         // ornith_decode_test's R2, unchanged
@@ -112,7 +112,7 @@ State capture(runtime::Engine& e, l0::CmdList& imm, uint32_t n) {
 // slice); the tests here prefill prompts of at most kC ids in one call, or read after a
 // chunked prefill only the rows of its last chunk.
 uint32_t one_chunk(uint32_t n) {
-  CHECK(n <= runtime::PrefillScratchDims::kCDefault);   // a MoE model's cap (plan 5d)
+  CHECK(n <= runtime::PrefillScratchDims::kCDefault);   // a MoE model's cap
   return n;
 }
 
@@ -166,7 +166,7 @@ bool decode_tie(const std::vector<float>& lg) {
 
 int main(int argc, char** argv) {
   std::string judge_dir;   // --judge=<dir>, anywhere after the positional arguments
-  std::string dump_routes, dump_ids;   // --dump-routes=<file> --dump-ids=<ids>: plan 2026-11-12 Task 1's dump
+  std::string dump_routes, dump_ids;   // --dump-routes=<file> --dump-ids=<ids>: the route-row dump
   for (int i = 1; i < argc;) {
     const std::string a = argv[i];
     std::string* to = a.rfind("--judge=", 0) == 0          ? &judge_dir
@@ -215,7 +215,7 @@ int main(int argc, char** argv) {
   std::printf("ornith_prefill_test: backend %s, %s%s\n", runtime::prefill_backend_name(backend),
               eng.memory_line().c_str(),
               diagnostic ? "\n  DIAGNOSTIC: l0-int8 on a MoE model - sections 4-6 printed, not gated (2026-10-31)" : "");
-  // Plan 2026-11-12 Task 1: every layer's route rows after a real prefill of the first two chunks of --dump-ids
+  // The route-row dump: every layer's route rows after a real prefill of the first two chunks of --dump-ids
   // (chunks of 2048, the second continuing the first), for probe_moe_prefill: "B70ROUTE", u32 version 1, layers,
   // tokens, words (32), then [layers][tokens][32] u32. No gate runs in this mode.
   if (!dump_routes.empty()) {

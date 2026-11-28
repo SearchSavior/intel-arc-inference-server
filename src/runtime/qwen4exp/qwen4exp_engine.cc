@@ -27,8 +27,8 @@ double ms_since(Clock::time_point t0) { return std::chrono::duration<double, std
 
 struct Qwen4ExpEngine::Stage {
   Stage(l0::Context& c, const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, uint32_t max_len,
-        Q4Attn a, bool mtp)
-      : ctx(c), buffers(c, d, p, dev, max_len, a, mtp), queue(c), fence(queue), imm(l0::CmdList::immediate(c)),
+        bool mtp)
+      : ctx(c), buffers(c, d, p, dev, max_len, mtp), queue(c), fence(queue), imm(l0::CmdList::immediate(c)),
         ctl(buffers.control.as<Control>()) {}
   l0::Context& ctx;
   Qwen4ExpBuffers buffers;
@@ -37,10 +37,10 @@ struct Qwen4ExpEngine::Stage {
   mutable l0::CmdList imm;
   Control* ctl;
   std::optional<CapturedStep> step, inj_step;
-  // PERF-124 step 4: the decode and verify lists with the CPU's hand-offs (CpuExperts::on(M) picks them per step).
+  // the decode and verify lists with the CPU's hand-offs (CpuExperts::on(M) picks them per step).
   std::optional<CapturedStep> step_cpu;
   std::vector<CapturedStep> verify_cpu;
-  // Spec 21-QFN-v1e, with the MTP head: the verify lists at M = 1..4 and (the last device) the draft steps; PERF-51 the
+  // with the MTP head: the verify lists at M = 1..4 and (the last device) the draft steps; the
   // GDN flush list (the committed rows into the state).
   std::vector<CapturedStep> verify, drafts;
   std::optional<CapturedStep> flush;
@@ -56,7 +56,7 @@ Qwen4ExpEngine::Stage& Qwen4ExpEngine::st(uint32_t dev) const {
 Qwen4ExpEngine::Qwen4ExpEngine(std::vector<l0::Context*> devices, loader::Q4LoadedModel model, uint32_t max_len,
                                bool debug_tap, const PipelineOptions& opt, const CaptureOptions& cap,
                                CpuExperts::Mode cpu_experts)
-    : model_(std::move(model)), max_len_(max_len), opt_(opt), cap_(cap), attn_(q4_attn()) {
+    : model_(std::move(model)), max_len_(max_len), opt_(opt), cap_(cap) {
   const model::Qwen4ExpDesc& d = model_.desc;
   const model::Q4Placement& p = model_.placement;
   model::validate(p, d);
@@ -79,15 +79,14 @@ Qwen4ExpEngine::Qwen4ExpEngine(std::vector<l0::Context*> devices, loader::Q4Load
     if (opt.timeout_ms == 0)
       throw std::invalid_argument("runtime::qwen4exp::Qwen4ExpEngine: a hand-off needs a non-zero bound");
   }
-  // Spec 21-QFN-v1e: the MTP head (the loader's, on the last device) - read the switches before anything is allocated.
+  // the MTP head (the loader's, on the last device) - read the switches before anything is allocated.
   const bool mtp = model_.mtp;
   if (mtp) {
     if (!model_.parts.back().mtp || !model_.parts.back().mtp_fc || !model_.parts.back().mtp_mixer)
       throw std::runtime_error("runtime::qwen4exp::Qwen4ExpEngine: the model says mtp but the last device holds no head");
-    mtp_norm_ = runtime::qwen4exp::mtp_norm();
   }
   for (uint32_t i = 0; i < p.devices; ++i) {
-    st_.push_back(std::make_unique<Stage>(*devices[i], d, p, i, max_len, attn_, mtp));
+    st_.push_back(std::make_unique<Stage>(*devices[i], d, p, i, max_len, mtp));
     taps_.push_back(debug_tap ? std::make_unique<l0::Mem>(*devices[i], l0::MemKind::Device, tap_bytes(d)) : nullptr);
     inj_rows_.push_back(nullptr);
   }
@@ -121,7 +120,6 @@ Qwen4ExpEngine::Qwen4ExpEngine(std::vector<l0::Context*> devices, loader::Q4Load
     mtp_ = std::make_unique<Qwen4ExpMtpBuffers>(st(last).ctx, d, max_len);
     mtp_bind_.bufs = mtp_.get();
     mtp_bind_.embed = model_.parts[0].embed->ptr();   // device 0's table: the head reads it over peer access
-    mtp_bind_.single = mtp_norm_ == MtpNorm::Single;
     for (uint32_t i = 0; i < p.devices; ++i)
       for (uint32_t M = 1; M <= kVerifyRows; ++M) {
         ListSpec ls;
@@ -146,7 +144,7 @@ Qwen4ExpEngine::Qwen4ExpEngine(std::vector<l0::Context*> devices, loader::Q4Load
       ListSpec ls;
       ls.kind = ListKind::Draft;
       ls.draft = s;
-      ls.select = s == 0;   // decision 5: steps 1.. reuse step 0's selection
+      ls.select = s == 0;   // steps 1.. reuse step 0's selection
       st(last).drafts.push_back(build(st(last).ctx, model_, model_.parts[last], st(last).buffers, nullptr, nullptr,
                                       nullptr, ls, &mtp_bind_));
     }
@@ -233,7 +231,6 @@ void Qwen4ExpEngine::ple_init() {
 // B70_Q4_EXPERT_CHECK=off skips it (tests only: the two-card O1 must not have the check's flagged kernel make device
 // 1's mirrors resident before its lists run, or it could not catch a _TBL launch without the flag).
 void Qwen4ExpEngine::expert_check() {
-  if (!model_.expert_table) return;
   if (const char* v = std::getenv("B70_Q4_EXPERT_CHECK"); v && std::string(v) == "off") return;
   const auto t0 = std::chrono::steady_clock::now();
   const model::Qwen4ExpDesc& d = model_.desc;
@@ -295,7 +292,7 @@ Control* Qwen4ExpEngine::stage_control(uint32_t dev) const { return st(dev).ctl;
 l0::CmdList& Qwen4ExpEngine::stage_imm(uint32_t dev) const { return st(dev).imm; }
 
 void Qwen4ExpEngine::reset() {
-  // Spec 21-QFN-v1d: a prefill list waiting on a hand-off that will not come is released first (pf_settle_ is set by
+  // a prefill list waiting on a hand-off that will not come is released first (pf_settle_ is set by
   // prepare_prefill; b70_qwen4exp_prefill's) - the buffers below are not touched under a running list.
   if (pf_settle_ && !pf_settle_())
     throw std::runtime_error("runtime::qwen4exp::Qwen4ExpEngine::reset: a prefill list is still running after " +
@@ -307,7 +304,7 @@ void Qwen4ExpEngine::reset() {
   for (uint32_t i = 0; i < st_.size(); ++i) st(i).buffers.zero(st(i).imm);
   if (cpu_) cpu_->reset();
   if (link_) link_->zero(st(1).imm);
-  if (mtp_) mtp_->zero(st(uint32_t(st_.size()) - 1).imm);   // spec 21-QFN-v1e: the head's Control, KV, keys, tail, R rows
+  if (mtp_) mtp_->zero(st(uint32_t(st_.size()) - 1).imm);   // the head's Control, KV, keys, tail, R rows
   verify_k_ = kNoVerify;
   draft_ids_.clear();
   broken_ = false;
@@ -446,7 +443,7 @@ uint32_t* Qwen4ExpEngine::injected_list(uint32_t qsa_index) {
   return reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(inj_rows_[dev]->ptr()) + list_at(qsa_index));
 }
 size_t Qwen4ExpEngine::injected_launches() const {
-  return decode_launches(model_.desc, model_.placement, attn_, true);
+  return decode_launches(model_.desc, model_.placement, true);
 }
 
 size_t Qwen4ExpEngine::launches(uint32_t dev) const { return active(dev).kernel_count; }
@@ -601,7 +598,7 @@ std::vector<uint16_t> Qwen4ExpEngine::read_idx_keys(uint32_t layer, uint32_t fir
 std::vector<uint8_t> Qwen4ExpEngine::read_layer_state(uint32_t layer) {
   const model::Qwen4ExpDesc& d = model_.desc;
   if (layer >= d.layers) throw std::out_of_range("read_layer_state: layer " + std::to_string(layer));
-  flush_gdn();   // PERF-51: the committed GDN state
+  flush_gdn();   // the committed GDN state
   Stage& s = st(model_.placement.device_of(layer));
   const Qwen4ExpBuffers& b = s.buffers;
   std::vector<uint8_t> out;
@@ -624,7 +621,7 @@ std::vector<uint8_t> Qwen4ExpEngine::read_layer_state(uint32_t layer) {
 }
 
 MemoryComponents Qwen4ExpEngine::memory_use(uint32_t dev) const {
-  // Spec 39: every allocation of the engine is in a paired buffers struct or says why not.
+  // every allocation of the engine is in a paired buffers struct or says why not.
   static_assert(gs::buffers_problem<l0::Mem, Qwen4ExpEngine>().empty(), gs::buffers_problem<l0::Mem, Qwen4ExpEngine>());
   const loader::Q4DevicePart& P = model_.parts.at(dev);
   const Qwen4ExpBuffers& b = st(dev).buffers;
@@ -633,15 +630,15 @@ MemoryComponents Qwen4ExpEngine::memory_use(uint32_t dev) const {
   c.kv = b.bytes(gs::Group::Kv);
   c.decode_state = b.bytes(gs::Group::State) + b.bytes(gs::Group::Scratch) + (taps_[dev] ? taps_[dev]->size() : 0) +
                    (link_ ? link_->bytes(dev) : 0);
-  if (mtp_ && dev + 1 == st_.size()) {   // spec 21-QFN-v1e: the head's KV and keys in kv, the rest in decode state (plan())
+  if (mtp_ && dev + 1 == st_.size()) {   // the head's KV and keys in kv, the rest in decode state (plan())
     c.kv += mtp_->bytes(gs::Group::Kv);
     c.decode_state += mtp_->bytes(gs::Group::State) + mtp_->bytes(gs::Group::Scratch);
   }
-  c.prefill_scratch = dev < pf_dev_bytes_.size() ? pf_dev_bytes_[dev] : 0;   // spec 21-QFN-v1d: after prepare_prefill
+  c.prefill_scratch = dev < pf_dev_bytes_.size() ? pf_dev_bytes_[dev] : 0;   // after prepare_prefill
   return c;
 }
 
-// --- spec 21-QFN-v1e: prefix-cache snapshots ------------------------------------------------------------------------------
+// --- prefix-cache snapshots ------------------------------------------------------------------------------
 void Qwen4ExpEngine::settle_all(const char* what) {
   if (pf_settle_ && !pf_shadow_ && !pf_settle_())
     throw std::runtime_error(std::string("runtime::qwen4exp::Qwen4ExpEngine::") + what + ": a prefill list is still "
@@ -654,7 +651,7 @@ void Qwen4ExpEngine::settle_all(const char* what) {
 }
 
 uint8_t* Qwen4ExpEngine::snap_ptr(const SnapRun& r) const {
-  // GdnState is gdn_state, always (PERF-51: the rows a commit left are replayed into it first - save_state flushes);
+  // GdnState is gdn_state, always (the rows a commit left are replayed into it first - save_state flushes);
   // MtpHidden is hh (row 0: R_{pos-1}).
   const l0::Mem* m = snap_mem(st(r.device).buffers, r.device + 1 == st_.size() ? mtp_.get() : nullptr, r.tensor);
   contract_assert(m != nullptr);                       // the head's runs: with it, on the last device
@@ -690,7 +687,7 @@ void Qwen4ExpEngine::save_state(void* host) {
 void Qwen4ExpEngine::load_state(const void* host, uint32_t p) {
   if (broken_) reset();   // a failed hand-off: the restore below rewrites what the session reads
   settle_all("load_state");
-  // The GDN state goes into gdn_state with no committed rows over it (PERF-51).
+  // The GDN state goes into gdn_state with no committed rows over it.
   for (auto& s : st_) s->ctl->gdn_pend = 0;
   verify_k_ = kNoVerify;
   const auto* h = static_cast<const uint8_t*>(host);
@@ -728,7 +725,7 @@ std::string Qwen4ExpEngine::memory_line() const {
     const std::string label = st_.size() > 1 ? "memory, device " + std::to_string(i) : std::string("memory");
     s += (i ? "\n" : "") + format_memory(label.c_str(), memory_use(i), st(i).ctx.memory_bytes());
   }
-  // The expert tier (plan 21-QFN-v2a Task 8): the routed experts in VRAM per device and the pinned host bytes.
+  // The expert tier: the routed experts in VRAM per device and the pinned host bytes.
   const loader::Q4LoadedModel& m = model();
   if (!m.tier.all()) {
     s += "\nexperts:";
@@ -743,7 +740,7 @@ std::string Qwen4ExpEngine::memory_line() const {
   return s;
 }
 
-// --- spec 21-QFN-v1e: the MTP head - spec 8's draft / verify / commit -----------------------------------------------------
+// --- the MTP head - draft / verify / commit -----------------------------------------------------
 void Qwen4ExpEngine::require_mtp(const char* what) const {
   if (!mtp_)
     throw std::runtime_error(std::string("runtime::qwen4exp::Qwen4ExpEngine::") + what +
@@ -791,7 +788,7 @@ void Qwen4ExpEngine::draft(uint32_t k, const std::function<uint32_t(uint32_t)>& 
     }
     draft_ids_.push_back(d);
     for (auto& s : st_) s->ctl->cur_token[1 + i] = d;
-    if (more) {   // open-work 49: the head's probability at its argmax, 1 / sum exp(l - max) (draft_prob.cl)
+    if (more) {   // the head's probability at its argmax, 1 / sum exp(l - max) (draft_prob.cl)
       float norm;
       std::memcpy(&norm, &h->draft_stat[1], 4);
       if (!more(i, 1.0f / norm)) break;
@@ -842,7 +839,7 @@ void Qwen4ExpEngine::verify(uint32_t k) {
   for (uint32_t i = 0; i < st_.size(); ++i)
     lists.push_back(cpu_ && cpu_->on(k + 1) ? &st(i).verify_cpu[k] : &st(i).verify[k]);
   submit(lists);
-  // PERF-51: the lists replayed the committed rows; a second replay must not (gdn_step.cl, DEFERRED)
+  // the lists replayed the committed rows; a second replay must not (gdn_step.cl, DEFERRED)
   for (auto& s : st_) s->ctl->gdn_pend &= ~0xFFu;
 }
 
@@ -852,7 +849,7 @@ void Qwen4ExpEngine::commit(uint32_t j, uint32_t next_token) {
     throw std::runtime_error("runtime::qwen4exp::Qwen4ExpEngine::commit: j " + std::to_string(j) +
                              (verify_k_ == kNoVerify ? " with no verify() pending"
                                                      : " exceeds the last verify's k " + std::to_string(verify_k_)));
-  // PERF-51: rows 0..j are what the next launch replays into the GDN state - they sit in the parity the verify wrote,
+  // rows 0..j are what the next launch replays into the GDN state - they sit in the parity the verify wrote,
   // the other one (gdn_step.cl, DEFERRED). Row j's pre-mixer H (hh row 1 + j) is the next iteration's R_{pos-1}.
   for (auto& s : st_) {
     s->ctl->gdn_pend = (j + 1) | ((((s->ctl->gdn_pend >> 8) & 1u) ^ 1u) << 8);

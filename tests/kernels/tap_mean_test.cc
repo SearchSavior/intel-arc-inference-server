@@ -1,4 +1,4 @@
-// Plan 21-QFN-v3e Task 1 (host): the taps kernel's host twin (tests/kernels/tap_mean_ref.h, the same arithmetic as
+// host: the taps kernel's host twin (tests/kernels/tap_mean_ref.h, the same arithmetic as
 // kernels/tap_mean.cl's tap_mean) on random data - the mean of a row's HC hyper-connection streams, an fp32 sum then
 // one bf16 rounding. The card test later runs the kernel against tap_mean_ref bitwise; this checks the twin against
 // a double-precision reference (exact bitwise on small-integer data, within one bf16 ulp on random data) and the

@@ -1,5 +1,5 @@
 #pragma once
-// Spec 20c: a Kolibri-1 engine on one or two cards for the card tests (kolibri_decode_test,
+// a Kolibri-1 engine on one or two cards for the card tests (kolibri_decode_test,
 // kolibri_golden_test, kolibri_partial_test, kolibri_pp_test) - the CLI's flow (cli/kolibri_decode.h)
 // without its argument parsing: the descriptor from the checkpoint, the placement, the load straight
 // onto the devices, the engine.
@@ -26,7 +26,7 @@ struct Options {
   bool debug_tap = false;
   runtime::kolibri::TapAt tap_at = runtime::kolibri::TapAt::LayerOut;   // the debug tap's point
   uint32_t timeout_ms = 30000;   // runtime::PipelineOptions' bound on a step's fence wait
-  uint32_t prefill_timeout_ms = 120000;   // spec 20d: its bound on one prefill wait
+  uint32_t prefill_timeout_ms = 120000;   // its bound on one prefill wait
 };
 
 struct Rig {

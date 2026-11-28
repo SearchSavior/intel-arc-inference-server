@@ -1,12 +1,12 @@
-// Spec 21-QFN-v1b: the loader's host half over make_synth.py's synthetic checkpoints - the Python writer and the C++
+// the loader's host half over make_synth.py's synthetic checkpoints - the Python writer and the C++
 // reader held to each other on real files, no device (host only; SKIP 77 without the data).
-//   qwen4exp_synth_host_test <oracle-out/flash-next/synth>      (<dir>/{ours,intel}/ckpt and ckpt-ple-int8)
-// For each form: config.json -> QuantConfig::parse and model::qwen4exp_desc at the checkpoint's 4 layers; the
-// forms from the names (ours: int4 dense / shared, g64; Intel's: bf16, g128) = the config's group_size;
+//   qwen4exp_synth_host_test <oracle-out/flash-next/synth>      (<dir>/ours/ckpt and ckpt-ple-int8)
+// config.json -> QuantConfig::parse and model::qwen4exp_desc at the checkpoint's 4 layers; the forms from the
+// names (int4 dense / shared, experts g64 = the config's group_size);
 // assert_quant_invariants; every name both ways with the MTP head; every layer and the head repacked, each
 // layer's bytes = loader::q4_layer_bytes; the PLE I64 tensors = the formula for the synthetic base; the PLE
 // int8 file read per head and held to the descriptor (check_q4_ple); nothing unconsumed; the plan of the
-// 4-layer model with the head fits one 32.53 GB card. Plan 21-QFN-v2b: every layer's two tensor-parallel halves
+// 4-layer model with the head fits one 32.53 GB card. Every layer's two tensor-parallel halves
 // (loader::q4_tp_layer) joined back equal the one-card repack bitwise - the column cuts' columns each placed once, the
 // K cuts and the experts' halves concatenated - and each half's bytes = q4_layer_bytes(q4_tp_card).
 #include <array>
@@ -128,19 +128,8 @@ void check_tp_halves(const model::Qwen4ExpDesc& d, uint32_t l, const loader::Q4H
             {&h[0].down[e * dn1 / 2], &h[1].down[e * dn1 / 2]}, d.hidden, d.moe_inter);
   const size_t sg1 = full.shared_gate_up, sgc = h[0].shared_gate_up;
   CHECK_EQ(2 * sgc, sg1);
-  if (d.forms.shared == model::Q4Form::Int4) {
-    const auto u = [](const loader::Q4HostLayer& L, size_t off) { return reinterpret_cast<const uint32_t*>(L.shared.data() + off); };
-    join_l1(u(full, 0), u(full, sg1), {u(h[0], 0), u(h[1], 0)}, {u(h[0], sgc), u(h[1], sgc)}, d.hidden, d.shared_inter);
-  } else {
-    for (uint32_t r = 0; r < 2; ++r) CHECK(std::memcmp(h[r].shared.data(), full.shared.data() + r * sgc, sgc) == 0);
-    std::vector<uint16_t> dn((full.shared.size() - sg1) / 2);
-    std::memcpy(dn.data(), full.shared.data() + sg1, dn.size() * 2);
-    for (uint32_t r = 0; r < 2; ++r) {
-      const std::vector<uint16_t> want = loader::q4_tiles_krows(dn, d.shared_inter, d.hidden, r * d.shared_inter / 2,
-                                                                d.shared_inter / 2);
-      CHECK(std::memcmp(h[r].shared.data() + sgc, want.data(), want.size() * 2) == 0);
-    }
-  }
+  const auto u = [](const loader::Q4HostLayer& L, size_t off) { return reinterpret_cast<const uint32_t*>(L.shared.data() + off); };
+  join_l1(u(full, 0), u(full, sg1), {u(h[0], 0), u(h[1], 0)}, {u(h[0], sgc), u(h[1], sgc)}, d.hidden, d.shared_inter);
 }
 
 }  // namespace
@@ -148,12 +137,11 @@ void check_tp_halves(const model::Qwen4ExpDesc& d, uint32_t l, const loader::Q4H
 int main(int argc, char** argv) {
   namespace fs = std::filesystem;
   const std::string root = argc > 1 ? argv[1] : "oracle-out/flash-next/synth";
-  if (!fs::exists(fs::path(root) / "ours" / "ckpt" / "config.json") ||
-      !fs::exists(fs::path(root) / "intel" / "ckpt" / "config.json")) {
-    std::printf("SKIP: no synthetic checkpoints under %s (make_synth.py; validation: r31.synth)\n", root.c_str());
+  if (!fs::exists(fs::path(root) / "ours" / "ckpt" / "config.json")) {
+    std::printf("SKIP: no synthetic checkpoint under %s (make_synth.py; validation: r31.synth)\n", root.c_str());
     return 77;
   }
-  for (const char* form : {"ours", "intel"}) {
+  for (const char* form : {"ours"}) {
     const std::string snap = root + "/" + form + "/ckpt/", ple = root + "/" + form + "/ckpt-ple-int8/";
     std::ifstream f(snap + "config.json");
     std::stringstream s;
@@ -163,12 +151,10 @@ int main(int argc, char** argv) {
     loader::SafetensorsSet set(snap);
     const model::Qwen4ExpDesc pre = model::qwen4exp_desc(cfg, model::Q4Forms{});
     const model::Qwen4ExpDesc d = model::qwen4exp_desc(cfg, loader::q4_forms(set, pre));
-    const bool ours = std::string(form) == "ours";
     CHECK_EQ(d.layers, 4u);
-    CHECK(d.forms.dense == (ours ? model::Q4Form::Int4 : model::Q4Form::Bf16));
+    CHECK(d.forms.dense == model::Q4Form::Int4);
     CHECK(d.forms.shared == d.forms.dense && d.forms.mtp_experts == model::Q4Form::Bf16);
-    CHECK_EQ(d.forms.expert_group, ours ? 64u : 128u);
-    CHECK_EQ(qc.group_size, d.forms.expert_group);
+    CHECK_EQ(qc.group_size, 64u);
     const loader::QuantScan scan = loader::assert_quant_invariants(set);
     loader::check_quant_scan(qc, scan);
     loader::Q4Checkpoint ck(d, set);
@@ -202,11 +188,11 @@ int main(int argc, char** argv) {
     const std::array<size_t, runtime::kPpDevices> caps = {32530000000ull, 32530000000ull};
     runtime::qwen4exp::require_fits(runtime::qwen4exp::plan(d, model::Q4Placement::one(d), 32768, true, true), caps,
                                     1500000000ull);
-    std::printf("  %s: %zu tensors, forms dense %s / shared %s / experts g%u, 4 layers + the MTP head repacked "
+    std::printf("  %s: %zu tensors, forms dense %s / shared %s / experts g64, 4 layers + the MTP head repacked "
                 "(bytes = the layout), 128 PLE shards skipped by design, the int8 file (%s scales, %zu B) = the "
                 "descriptor, 0 unconsumed; both tensor-parallel halves of every layer join back bitwise\n",
                 form, set.tensors().size(), model::q4_form_name(d.forms.dense), model::q4_form_name(d.forms.shared),
-                d.forms.expert_group, loader::q4_ple_scale_name(table.scale()), table.bytes());
+                loader::q4_ple_scale_name(table.scale()), table.bytes());
   }
   std::printf("qwen4exp_synth_host_test OK\n");
   return 0;

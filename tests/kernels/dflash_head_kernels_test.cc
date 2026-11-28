@@ -1,4 +1,4 @@
-// Spec 19v2 C3: full-vocabulary top-64 candidates, then exact int8-row reranking to the selector's top 16.
+// full-vocabulary top-64 candidates, then exact int8-row reranking to the selector's top 16.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -44,7 +44,7 @@ struct Env {
   }
 };
 
-// C: 64 (the int4 head's) or 80 (spec 19 v3d's 2-bit head's default)
+// C: 64 (the int4 head's) or 80 (2-bit head's default)
 void check_candidates(Env& e, unsigned C) {
   constexpr unsigned N = 248320, used = 248077, R = 7, chunks = (N + 4095) / 4096;
   std::mt19937 g(91);
@@ -56,7 +56,7 @@ void check_candidates(Env& e, unsigned C) {
     logits[size_t(r) * N + 5] = NAN;
     for (unsigned i = used; i < N; ++i) logits[size_t(r) * N + i] = INFINITY;
   }
-  // Spec 19 v3d: a chunk with more ties at the 64th place than places (row 2, chunk 5: 300 x 3.0, row 2's best after
+  // a chunk with more ties at the 64th place than places (row 2, chunk 5: 300 x 3.0, row 2's best after
   // its 8 x 10.0) - the lowest ids among the ties win.
   for (unsigned i = 0; i < 300; ++i) logits[size_t(2) * N + 5 * 4096 + 13 * i] = 3.0f;
   auto in = e.up(logits);
@@ -70,7 +70,7 @@ void check_candidates(Env& e, unsigned C) {
   k2.group_size(256);
   k2.arg_ptr(0, part.ptr());
   k2.arg_ptr(1, cand.ptr());
-  l0::Kernel k1r(mod, "df_candidate_select1");   // spec 19 v3d Task 7: stage 1 by radix select, the same cand
+  l0::Kernel k1r(mod, "df_candidate_select1");   // stage 1 by radix select, the same cand
   k1r.group_size(256);
   k1r.arg_ptr(0, in.ptr());
   k1r.arg_ptr(1, part.ptr());
@@ -83,7 +83,7 @@ void check_candidates(Env& e, unsigned C) {
       for (unsigned c = 0; c < C; ++c) CHECK_EQ(got[r * C + c], want[c].i);
     }
   }
-  // plan 41k: stage 2 by radix select - the same ids as a set (in no order), ties at the C-th place included
+  // stage 2 by radix select - the same ids as a set (in no order), ties at the C-th place included
   l0::Kernel k2s(mod, "df_candidate_select2");
   k2s.group_size(256);
   k2s.arg_ptr(0, part.ptr());
@@ -105,7 +105,7 @@ void check_candidates(Env& e, unsigned C) {
               "the same, the radix-select stage 2 the same set\n", C);
 }
 
-// The rerank reads the real head's layout (N 248320 rows: k-major tiles at that width, PERF-111, loader::
+// The rerank reads the real head's layout (N 248320 rows: k-major tiles at that width, loader::
 // int8_tiled_index); rows 0..127 hold random weights, the rest zero. Against the host reference, and byte for byte
 // against today's n-major order (the test's own df_rerank_*_NM build over the same rows tiled n-major).
 void check_rerank(Env& e, unsigned C) {

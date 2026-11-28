@@ -1,6 +1,4 @@
-// attn_verify_dpas.cl - spec 28c: the verify step's attention on DPAS, in v2's blocking and partials.
-// (§2, §8).
-// (Task 2).
+// attn_verify_dpas.cl - the verify step's attention on DPAS, in v2's blocking and partials.
 //
 // `attn_verify_dpas` (bf16 KV) / `attn_verify_dpas_kv8` (int8 KV, KV8 = 1) replace attn_v2.cl's
 // `attn_decode_v2` / kv8.cl's `attn_decode_v2_kv8` in an M >= 2 verify list when the capture's rule
@@ -13,7 +11,7 @@
 //     attn_part fp32 [24][TGT][M][258] {mx (natural log), sm, acc[256]} - attn_v2.cl's meaning
 //
 // ---------------------------------------------------------------------------------------------
-// v2's blocking, exactly (attn_v2.cl's header, change 1 - Review Focus 1 of the plan)
+// v2's blocking, exactly (attn_v2.cl's header, change 1)
 // ---------------------------------------------------------------------------------------------
 // Row m of a launch at pos attends to keys [0, pos + m]. Its stride is ppw(pos + m + 1); the rows
 // of one launch have at most two strides: rows [0, msplit) at s0 and [msplit, n_act) at s1. For
@@ -37,12 +35,12 @@
 //   S (8 rows x 16 keys per key atom) = sum over 16 dim atoms of DPAS(q atom, K^T atom): q from SLM
 //     (bf16, staged once), K^T by the transposed 32-bit 2D block read, surface height `end` (KV8: the
 //     same read over the int8 rows, 16 keys x 32 dims a message, each byte widened to its exact bf16 -
-//     3l; it was one 16-byte load a key and dim atom);
+//     it was one 16-byte load a key and dim atom);
 //   QSPLIT = 1: q = hi + lo, hi = rne_bf16(q), lo = rne_bf16(q - hi), two DPAS per atom (hi first) -
 //     ~16 significant bits of q, against fp32 q in v2; QSPLIT = 0: hi alone (prefill's rounding);
 //   s = S * 1/16 (KV8: (S * k_scale) * 1/16); a row's keys past its bound pos + m, and every key of a
 //     row outside the group being walked, are -INF;
-//   online softmax per row in fp32 with `exp` (spec 10 §8): mnew = max(m, max over the tile's keys);
+//   online softmax per row in fp32 with `exp`: mnew = max(m, max over the tile's keys);
 //     when mnew = -INF the row has seen no key yet and the tile is skipped whole (corr 1, p 0 - as
 //     v2's waves: exp(-INF - -INF) is the only NaN); else corr = exp(m - mnew), p = exp(s - mnew);
 //     sm = sm corr + sum p (fp32 p), O = O corr + P V with P = rne_bf16(p) (KV8: rne_bf16(p v_scale))
@@ -59,10 +57,10 @@
 // acc = fma(acc_a, a, acc_b b); both -INF: unchanged), the last slice writing the partial.
 //
 // ---------------------------------------------------------------------------------------------
-// PAIR = 1 (3l: who computes what - every value, operand and order above is unchanged)
+// PAIR = 1 (who computes what - every value, operand and order above is unchanged)
 // ---------------------------------------------------------------------------------------------
 // KT 32, DSPLIT 128 (two key atoms a tile, two sub-groups a row block). The profile at 150k, M = 4
-// (3l) found the walk latency-bound: one 12- or 24-
+// found the walk latency-bound: one 12- or 24-
 // sub-group work-group a core, every row block's sub-groups reading (and, KV8, widening) the whole
 // V tile, the int8 K by one gather a key and atom, and ~100 registers spilled. Per tile step:
 //   S: sub-group ds of row block rb computes key atom ds only (its DPAS chain as before), scales and
@@ -80,15 +78,15 @@
 // a slice's last tile only meets them.
 //
 // ---------------------------------------------------------------------------------------------
-// Property R (spec 28c N2a: a row bitwise equal at the same key count in any M >= 2 launch)
+// Property R (a row bitwise equal at the same key count in any M >= 2 launch)
 // ---------------------------------------------------------------------------------------------
 // Row m's tiles, their slices and the merge order depend only on its own key count (its stride and
 // block start); a tile past its bound but inside the group's walk is all -INF for it, which leaves
 // its state bit for bit (corr = exp(0) = 1, p = 0, 0 x V = 0; or the whole-skip above); a DPAS output
 // row depends only on its A row; the row max and sum are per row (one component of the sub-group
 // reductions). So nothing in a row's result depends on M, its slot, or the other rows - PROVIDED one
-// lever setting (KT, KS, QSPLIT, PSPLIT) serves every M of a KV form (Review Focus 2). PACK changes a row's
-// slot only; DSPLIT, PAIR, PVX and GRF change who computes a value, not the value (3l: production's M = 2..4
+// lever setting (KT, KS, QSPLIT, PSPLIT) serves every M of a KV form. PACK changes a row's
+// slot only; DSPLIT, PAIR, PVX and GRF change who computes a value, not the value (production's M = 2..4
 // lines differ from M = 5..8's there, tests/kernels/attn_verify_bitwise_test.cc holds every M to the frozen
 // kernel word for word). Checked bitwise on the card, not assumed.
 //
@@ -103,7 +101,7 @@
 //   QSPLIT  0 | 1
 //   PSPLIT  0 | 1              P in bf16 (0) or as hi + lo (1, the production line)
 //   KV8     0 | 1
-//   PAIR    0 | 1              (default 0) the 3l split above: needs KT 32, DSPLIT 128; at KS 1 (spec 33, the
+//   PAIR    0 | 1              (default 0) the pair split above: needs KT 32, DSPLIT 128; at KS 1 (the
 //                              16-row line, bf16) there is no slice merge and the exchange is the pair sub-groups'
 //                              at DSPLIT 256 (KS > 1; SOLO, the 5..8-row lines) S splits by key atom and SRB row
 //                              blocks (K read and widened once for them), one owner a row block runs its softmax, and
@@ -122,11 +120,11 @@
 // builds the 1024-lane shapes at 128 GRF only. SLM: q (RB x 4 KB, x 2 at QSPLIT) + the slice merge
 // (RB x 8 KB at KS > 1) + PAIR's exchange (512 B a sub-group, 1.5 KB a slice and row block) <= 128 KB.
 //
-// Heads: Qwen3.8's 24 q / 4 kv (Agnes shares them), or (spec 17d) a tensor-parallel card's half, 12 q / 2 kv - the
+// Heads: Qwen3.8's 24 q / 4 kv (Agnes shares them), or a tensor-parallel card's half, 12 q / 2 kv - the
 // same groups of 6, so a work-group's walk, operands and order are the 24 / 4 build's for those heads (property R:
-// row for row bitwise the one-card kernel's heads 12 r .. 12 r + 11); the grid is (2, TGT). PERF-56: Ornith's 16 q /
+// row for row bitwise the one-card kernel's heads 12 r .. 12 r + 11); the grid is (2, TGT). Ornith's 16 q /
 // 2 kv (groups of 8, GQA 8) in its wide lookup verify lists only - an M 8 build in row chunks (RCHUNK 16 / 32 / 64),
-// since 16 rows of 8 heads would need the whole 128 KB of SLM for q alone. PERF-120: and its row lists of 16 / 32 rows
+// since 16 rows of 8 heads would need the whole 128 KB of SLM for q alone. And its row lists of 16 / 32 rows
 // across sequences (BATCH_ROWS, runs of up to 8 rows). Another model's heads keep v2 (the rule).
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
@@ -161,7 +159,7 @@
 #error "attn_verify_dpas: FA_Q_HEADS and FA_KV_HEADS come together"
 #endif
 #if defined(FA_Q_HEADS) && !(FA_Q_HEADS == 12 && FA_KV_HEADS == 2) && !(FA_Q_HEADS == 16 && FA_KV_HEADS == 2)
-#error "attn_verify_dpas: Qwen3.8's 24 / 4, a TP card's 12 / 2 (spec 17d) or Ornith's 16 / 2 heads; others keep attn_v2"
+#error "attn_verify_dpas: Qwen3.8's 24 / 4, a TP card's 12 / 2 or Ornith's 16 / 2 heads; others keep attn_v2"
 #endif
 #if defined(FA_Q_HEADS) && FA_Q_HEADS == 16 && (M != 8 || !(defined(RCHUNK) || defined(BATCH_ROWS)))
 #error "attn_verify_dpas: Ornith's 16 / 2 heads are an M 8 build in row chunks (RCHUNK) or runs (BATCH_ROWS)"
@@ -169,13 +167,13 @@
 #if !((M >= 2 && M <= 8) || M == 16)
 #error "attn_verify_dpas: M is 2..8 (16 for the probe's record)"
 #endif
-// RCHUNK (spec 32 §5.3; undefined on every other command line): the 32- or 64-row verify list's attention as row
+// RCHUNK (undefined on every other command line): the 32- or 64-row verify list's attention as row
 // chunks of 16. The build is M 16 (the 16-row line's levers); work-group (c, j, blk) - the chunk c on grid dimension
 // 0, so a block's chunks are dispatched side by side and its K / V tiles come from memory once and from the cache
-// for the other chunks (spec 32e) - is exactly the 16-row kernel's work-group (j, blk) launched at pos + 16 c with
+// for the other chunks - is exactly the 16-row kernel's work-group (j, blk) launched at pos + 16 c with
 // rows 16 c .. 16 c + 15 - the same walk, operands and order (property R), so each row is bitwise the 16-row list's
 // row at the same key count. It reads q rows 16 c .. and writes the partials of a list of RCHUNK rows
-// ([24][TGT][RCHUNK][258]). PERF-56: at Ornith's 16 / 2 heads the build is M 8 (chunks of 8 rows) and RCHUNK 16, 32 or
+// ([24][TGT][RCHUNK][258]). At Ornith's 16 / 2 heads the build is M 8 (chunks of 8 rows) and RCHUNK 16, 32 or
 // 64 - every Ornith wide list, the 16-row one too.
 #ifdef RCHUNK
 #if EAGER || !((M == 16 && (RCHUNK == 32 || RCHUNK == 64)) || \
@@ -191,7 +189,7 @@
 #else
 #define PROWS M
 #endif
-// BATCH_ROWS (plan 40a Task 3; undefined on every other command line): the 16- and 32-row lists of several sequences
+// BATCH_ROWS (undefined on every other command line): the 16- and 32-row lists of several sequences
 // (runtime::build_rows). A run - one sequence's consecutive rows, at most 8 (each sequence once a step, check_rows) - is
 // the one-sequence verify of its rows: work-group (j, blk, z) is exactly the M 8 kernel's work-group (j, blk) launched
 // at the z-th run's first position with its rows, over its sequence's KV (the row word BROW_KVB, its first page in the
@@ -293,7 +291,7 @@
 #error "attn_verify_dpas: SLM over 128 KB (q staging + slice merge)"
 #endif
 
-// KV_PAGED (plan 19v3b Task 0: the KV page in positions, runtime::kKvPage; undefined on every other command line): the
+// KV_PAGED (the KV page in positions, runtime::kKvPage; undefined on every other command line): the
 // KV arguments are the layer's whole cache and a last argument `pages` maps the KV pages - key p is cache row
 // pages[p / KV_PAGED] x KV_PAGED + p % KV_PAGED (its scales the same row). A tile (KT keys from a multiple of KT) is in
 // one page: the walk looks the page up when a tile starts in another one, and every K / V read and scale load of the

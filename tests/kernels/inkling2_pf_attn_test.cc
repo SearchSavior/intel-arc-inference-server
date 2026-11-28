@@ -98,7 +98,7 @@ int main() {
       list.copy(split.data(), out.ptr(), out.size());
       CHECK(all == split);
     }
-    // PERF-12 (full layers): the split-K form, three key spans then the merge, within the FP32 twin's tolerance of the
+    // full layers: the split-K form, three key spans then the merge, within the FP32 twin's tolerance of the
     // whole walk on every (row, head).
     if (!local) {
       constexpr uint32_t spans = 3, span = pos / spans / 64 * 64;

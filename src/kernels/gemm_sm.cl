@@ -1,8 +1,8 @@
-// gemm_sm.cl - the small-M decode / verify GEMM (spec 28 §2, plan 28b): M = 2..16 activation rows (32 and 64: spec 32)
+// gemm_sm.cl - the small-M decode / verify GEMM: M = 2..16 activation rows (32 and 64)
 // against the decode weights through bf16 DPAS, one dequant per weight tile for every row.
 //
-// The production form of plan 28a's stand-in (tools/probe/probe_small_m.cl, arm `bf16 wB`): the
-// orientation, type and S 28a chose (spec 28 §9) - weights on the DPAS B operand, bf16, the shape's
+// The production form of stand-in (tools/probe/probe_small_m.cl, arm `bf16 wB`): the
+// orientation, type and S the first sweep chose - weights on the DPAS B operand, bf16, the shape's
 // production split-K S. It reads exactly the bytes gemv / gemv_i8w read and writes exactly the
 // output they write, with the same kernel arguments in the same order, so a capture site swaps the
 // variant name, the entry point, the work-group and the grid and nothing else:
@@ -11,7 +11,7 @@
 //                LAYOUT 1 (544-byte tiles, common/repack.h) - gemv.cl's (w, scales, x, out); slice s
 //                writes out[(s M + m) N + n], the layout prep_res_fold / prep_silu_mul / attn_prep /
 //                gdn_step read.
-//                LAYOUT 3 (spec 19 v3d Task 7, the DFlash 2-bit candidate head): 288-byte tiles, a 16-column
+//                LAYOUT 3 (the DFlash 2-bit candidate head): 288-byte tiles, a 16-column
 //                tile's g64 group as 16 lanes x 4 words of 16 two-bit codes (value (c - 1.5) x scale; word d holds
 //                k 16 d .. 16 d + 15) then its 16 f16 scales (loader/dflash_repack.h, dflash_candidate_head2)
 //   gemm_sm_i8w  LAYOUT 2: the int8 weights [N/16][K/16][16 k][16 n] ([K/16][N/16] under GEMV_KMAJOR) + fp32
@@ -23,7 +23,7 @@
 //                and for SPLITK 1)
 //   SPLITK       0: grid split-K - dimension 1 of the grid is the slice, four 16-column sub-groups a
 //                work-group (gemv's 64 work-items, grid (N/64, S)); 1: the in-work-group split-K
-//                (spec 28 §2.1) - 2 column sub-groups x 8 K-slice sub-groups (256 work-items, grid
+// - 2 column sub-groups x 8 K-slice sub-groups (256 work-items, grid
 //                (N/32, 1)), groups interleaved across the slices, the slices reduced through SLM in
 //                slice order; the output is then ONE slice (S must be 1). WG_KSL: another slice count than 8
 //   DEQ          0: xor + arithmetic shift (gemv's GEMV_DEQ_SHIFT); 1: the magic-exponent form - the
@@ -32,22 +32,22 @@
 //                bit-identical; DEQ is a speed knob only. LAYOUT 3: 1 + c / 4 and the offset after the
 //                DPAS (pair2m) - not bitwise DEQ 0
 //   BLK2D        LAYOUT 0: the weights by one 2D block read (gemv's GEMV_BLOCK2D cell)
-//   GEMV_KMAJOR  LAYOUT 2 (PERF-111): the 256-byte [16 k][16 n] tiles ordered [K/16][N/16] instead of
+//   GEMV_KMAJOR  LAYOUT 2: the 256-byte [16 k][16 n] tiles ordered [K/16][N/16] instead of
 //                [N/16][K/16] (gemv_i8w.cl's knob of the same name; set at an output head's width while
 //                loader::kInt8HeadKMajor holds) - the same tiles and arithmetic in the same order: bitwise
 //   (256 GRF is the ocloc option -cl-intel-256-GRF-per-thread on the variant's line, not a define)
 //
-// **Property R (spec 28 §2, held by tests/kernels/gemm_sm_test.cc at every built M):** a DPAS output
+// **Property R (held by tests/kernels/gemm_sm_test.cc at every built M):** a DPAS output
 // row depends only on its own A row; the per-group order (4 x k16 DPAS from a zero accumulator, then
 // acc += group x scale in fp32; LAYOUT 2: one DPAS chain over all K, the column scale at the end),
 // the row block of 8, S and the work-group shape do not depend on M. So row m's output is bitwise
 // the same at every M >= 2 of a variant row and whatever the other rows hold. Rows past M are zero
-// A rows and never stored. Against gemv (M = 1) rows differ by accumulation order (spec 28 §3, N2).
+// A rows and never stored. Against gemv (M = 1) rows differ by accumulation order.
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
-#include "head_gate.h"   /* GATE (PERF-123): the full head or the candidate pass, chosen a step */
+#include "head_gate.h"   /* GATE: the full head or the candidate pass, chosen a step */
 
 #ifndef M
 #error "gemm_sm: M"
@@ -75,7 +75,7 @@
 #ifndef GEMV_KMAJOR
 #define GEMV_KMAJOR 0
 #endif
-// GEMV_KMAJOR_B B (with GEMV_KMAJOR, PERF-111's K-blocked form): B consecutive k16 steps of a tile kept together,
+// GEMV_KMAJOR_B B (with GEMV_KMAJOR, K-blocked form): B consecutive k16 steps of a tile kept together,
 // the B-step blocks in k-major order - tile (k16, nt) at ((k16 / B) x N/16 + nt) x B + k16 % B; 1: plain k-major.
 #ifndef GEMV_KMAJOR_B
 #define GEMV_KMAJOR_B 1
@@ -86,7 +86,7 @@
 #define I8_N_STRIDE N
 #endif
 #define I8_AT(k16, nt) ((((size_t)(k16) / GEMV_KMAJOR_B) * (I8_N_STRIDE / 16) + (nt)) * GEMV_KMAJOR_B + (k16) % GEMV_KMAJOR_B)
-// I8_AHEAD 1 (LAYOUT 2, PERF-111): the next k-group's four tiles read one iteration ahead, into registers, while
+// I8_AHEAD 1 (LAYOUT 2): the next k-group's four tiles read one iteration ahead, into registers, while
 // this group's DPAS run - the same tiles and arithmetic in the same order: bitwise.
 #ifndef I8_AHEAD
 #define I8_AHEAD 0
@@ -104,7 +104,7 @@
 #define KSL 1
 #else
 #define NSGN 2
-// WG_KSL (SPLITK 1, plan 41k): the K-slice sub-groups a work-group (default 8); Inkling's drafter's K 2304 / 6912
+// WG_KSL (SPLITK 1): the K-slice sub-groups a work-group (default 8); Inkling's drafter's K 2304 / 6912
 // (36 / 108 groups) split by 4 or 12
 #ifndef WG_KSL
 #define WG_KSL 8
@@ -143,7 +143,7 @@
 #if BLK2D && LAYOUT != 0
 #error "gemm_sm: BLK2D is layout 0 only"
 #endif
-// TP_FOLD_SEND (PERF-44, Qwen3.8 tp's out_proj / o_proj / down at the folded crossing, verify rows): tp.cl's folded
+// TP_FOLD_SEND (Qwen3.8 tp's out_proj / o_proj / down at the folded crossing, verify rows): tp.cl's folded
 // tp_send as this linear's tail (tp_fold_send.h), the grid split-K int4 form only; every other binary leaves it unset.
 #ifndef TP_FOLD_SEND
 #define TP_FOLD_SEND 0
@@ -198,14 +198,14 @@ inline int pair_bf16(uint word, uint p) {
 #endif
 
 #if LAYOUT == 3
-// Spec 19 v3d Task 7: a 2-bit code c (index i of the word) as the bf16 c - 1.5 (exact), and codes 2p, 2p + 1 as the
+// a 2-bit code c (index i of the word) as the bf16 c - 1.5 (exact), and codes 2p, 2p + 1 as the
 // B operand's dword (low k in the low half).
 #define TILE2_U32 72   /* 16 lanes x 4 words of 16 codes, then 16 f16 scales */
 inline uint c2_bits(uint word, uint i) { return as_uint((float)((word >> (2u * i)) & 3u) - 1.5f); }
 inline int pair2(uint word, uint p) {
   return (int)((c2_bits(word, 2u * p + 1u) & 0xFFFF0000u) | (c2_bits(word, 2u * p) >> 16));
 }
-// DEQ 1 (plan 41k): the codes as bf16 1 + c / 4 (the codes OR'd into 1.0's mantissa, both halves at once) and
+// DEQ 1: the codes as bf16 1 + c / 4 (the codes OR'd into 1.0's mantissa, both halves at once) and
 // c - 1.5 = 4 (1 + c / 4) - 5.5 taken after the DPAS: the group's 4 x DPAS(a, b') - 5.5 x DPAS(a, ones), then the
 // scale. Fewer instructions a code than pair2's convert; unlike int4's DEQ another rounding, so not bitwise DEQ 0.
 inline int pair2m(uint word, uint p) {
@@ -435,7 +435,7 @@ __kernel void gemm_sm(__global const uint* restrict w,
     out[((size_t)s * M + e) * N + n] = v;
 #if INK_ATTN_POST
     {
-      // Inkling's o_proj at one row (plan 41b part 2): gemv_i8w.cl INK_ATTN_POST's output convolution and partial
+      // Inkling's o_proj at one row: gemv_i8w.cl INK_ATTN_POST's output convolution and partial
       // sum, on this column's value.
 #pragma OPENCL FP_CONTRACT OFF
       float sum = 0.f;

@@ -1,4 +1,4 @@
-// Spec 20 (the 2026-11-04 tool-call item): Kolibri-1's long tool sessions through the server, with the REAL chat
+// the 2026-11-04 tool-call item: Kolibri-1's long tool sessions through the server, with the REAL chat
 // template (tests/tokenizer/kolibri's vendored tokenizer_config.json, chat::Template - template_kolibri_test holds it
 // equal to transformers' on 16 message lists) and a scripted engine. A community report (HF Aleph-Alpha/Kolibri-1)
 // says the model reasons but stops answering after 10-15 messages with tool memory; this checks OUR side:

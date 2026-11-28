@@ -1,8 +1,8 @@
 #pragma once
-// Spec 20c: b70-decode's Kolibri-1 path - the CLI dispatches on config.json's model_type
+// b70-decode's Kolibri-1 path - the CLI dispatches on config.json's model_type
 // (loader::is_kolibri1_checkpoint) and, for "kolibri1", runs runtime::kolibri::KolibriEngine on one or
 // two cards. `--ids` and `--bench` exactly as the Qwen path prints them (ids on stdout, one per line;
-// the bench row on stdout); the prompt goes through the decode list one replay per id - or, spec 20d,
+// the bench row on stdout); the prompt goes through the decode list one replay per id - or,
 // through KolibriEngine::prefill in chunks:
 //
 //   --prefill          (--ids) the prompt prefilled, then --n greedy ids
@@ -15,13 +15,13 @@
 //                      weights at int4, one card 32.5 GB) or 1 - accepted only when the planner says the
 //                      model fits one card (a synthetic checkpoint, --layers N), else refused before the
 //                      device naming the bytes and --parallel pp
-//   --pipeline-split auto|N   spec 16b's switch and parser; auto is
+//   --pipeline-split auto|N   switch and parser; auto is
 //                      runtime::pp_balance over Kolibri's per-layer bytes at the session's max_len
-//   --layers N         development mode (spec 20 §4): load only layers [0, N) of the checkpoint
-//   --lm-head bf16|int8, --max-len N|auto (under the trained 262144; above it is spec 20 decision 3)
+//   --layers N         development mode: load only layers [0, N) of the checkpoint
+//   --lm-head bf16|int8, --max-len N|auto (under the trained 262144; above it is refused)
 // Refused before the device, each by name: --prefill-backend l0-int8, --prefill-chunk above
-// 2048 (spec 20d), --spec mtp (Kolibri has no MTP head), --kv-cache int8 (20 KiB a position: bf16 only),
-// --profile (Task 8). A prefilling run plans the
+// 2048, --spec mtp (Kolibri has no MTP head), --kv-cache int8 (20 KiB a position: bf16 only),
+// --profile. A prefilling run plans the
 // prefill scratch (and, on two cards, the prefill hand-off) into --max-len and the fit.
 #include <array>
 #include <chrono>
@@ -52,8 +52,8 @@ namespace cli::kolibri {
 
 // The bench prompt, cycled to --depth: tests/golden/prompts/kolibri_bench.ids - the first 42 ids of
 // tests/golden/prompts/de_prose.txt through Kolibri-1's own tokenizer (tools/oracle/tokenize.py on
-// Aleph-Alpha/Kolibri-1-BF16 at 8c8b3489's tokenizer.json, which 20b's export copies unchanged; spec 20e
-// replaced 20c's placeholder ids). "Als im Frühjahr 1871 die ersten Vermessungstrupps in das Tal von
+// Aleph-Alpha/Kolibri-1-BF16 at 8c8b3489's tokenizer.json, which Kolibri's export copies unchanged
+// replaced Kolibri's placeholder ids). "Als im Frühjahr 1871 die ersten Vermessungstrupps in das Tal von
 // Rabenhausen kamen, glaubte kaum jemand im Ort, dass hier je ein Zug halten würde. Die Gemeinde lebte vom
 // Holz". tools/oracle/kolibri_ref.py synth prints the same 42 and diffs them against the file.
 inline constexpr uint32_t kKolibriBenchPrompt[] = {
@@ -84,7 +84,7 @@ struct DecodeArgs {
   uint32_t layers = 0;          // --layers N (0: the checkpoint's)
   PipelineArgs pipe;            // devices as parsed (1 when --parallel was not given)
   bool pp_given = false;        // --parallel on the command line
-  // Spec 20d: --prefill (--ids), --prefill-length N (--bench at depth N: the pp row), --prefill-chunk C
+  // --prefill (--ids), --prefill-length N (--bench at depth N: the pp row), --prefill-chunk C
   // (0 = kPfC), --prefill-backend as parsed (l0 only).
   bool prefill = false, pp = false, pp_backend_given = false;
   uint32_t pp_chunk = 0;
@@ -126,13 +126,10 @@ inline void check_args(const DecodeArgs& a, const model::Kolibri1Desc& d) {
       throw std::runtime_error("--pipeline-split belongs to --parallel pp (the layer device 1 starts at)");
     if (!runtime::kolibri::fits_one_card(d, int8, a.card_bytes, a.reserve, a.prefills(), a.spec)) {
       const size_t w = loader::kol_device_weight_bytes(d, model::KolPlacement::one(d), 0, int8);
-      std::string msg;
-      msg = std::format(
-        "--parallel 1: Kolibri-1 holds ~{:.1f} GB of weights at int4 ({:d} layers, {} attention, {} head), one card "
-        "{:.1f} GB: run it with --parallel pp (the default), or load fewer layers with --layers N (development "
-        "mode)", w / 1e9, d.layers, model::kol_attn_form_name(d.attn), int8 ? "int8" : "bf16",
-        a.card_bytes / 1e9);
-      throw std::runtime_error(msg);
+      throw std::runtime_error(std::format(
+          "--parallel 1: Kolibri-1 holds ~{:.1f} GB of weights at int4 ({:d} layers, {} attention, {} head), one card "
+          "{:.1f} GB: run it with --parallel pp (the default), or load fewer layers with --layers N (development "
+          "mode)", w / 1e9, d.layers, model::kol_attn_form_name(d.attn), int8 ? "int8" : "bf16", a.card_bytes / 1e9));
     }
     return;
   }
@@ -168,7 +165,6 @@ inline std::pair<model::KolPlacement, uint32_t> settle(const model::Kolibri1Desc
   const bool int8 = a.lm_head == loader::LmHeadForm::Int8, pf = a.prefills();
   const uint32_t devs = devices_of(a), cap = d.trained_max_len;
   namespace rk = runtime::kolibri;
-  const rk::KolAttn at = rk::kolibri_attn();
   model::KolPlacement p = devs == 1 ? model::KolPlacement::one(d) : model::KolPlacement::two(d, a.pipe.split ? a.pipe.split : 1);
   uint32_t len = a.max_len.value;
   if (a.max_len.is_auto) {
@@ -178,7 +174,7 @@ inline std::pair<model::KolPlacement, uint32_t> settle(const model::Kolibri1Desc
         throw std::runtime_error("--max-len auto: no split fits " + std::to_string(runtime::kMinAutoMaxLen) +
                                  " positions on both cards - " +
                                  rk::describe(rk::plan(d, model::KolPlacement::two(d, d.layers / 2), runtime::kMinAutoMaxLen, int8,
-                                                       false, at, pf, a.spec),
+                                                       false, pf, a.spec),
                                               model::KolPlacement::two(d, d.layers / 2), runtime::kMinAutoMaxLen, dev, a.reserve));
       p = model::KolPlacement::two(d, c.split);
       len = c.max_len;
@@ -187,7 +183,7 @@ inline std::pair<model::KolPlacement, uint32_t> settle(const model::Kolibri1Desc
       if (len == 0)
         throw std::runtime_error("--max-len auto: not even " + std::to_string(runtime::kMinAutoMaxLen) +
                                  " positions fit - " +
-                                 rk::describe(rk::plan(d, p, runtime::kMinAutoMaxLen, int8, false, at, pf, a.spec), p,
+                                 rk::describe(rk::plan(d, p, runtime::kMinAutoMaxLen, int8, false, pf, a.spec), p,
                                               runtime::kMinAutoMaxLen, dev, a.reserve));
     }
     std::print(stderr, "max_len: auto -> {:d} (the largest multiple of {:d} that fits every card with a {:.3f} GB "
@@ -197,8 +193,8 @@ inline std::pair<model::KolPlacement, uint32_t> settle(const model::Kolibri1Desc
       throw std::runtime_error("--max-len " + std::to_string(len) + " exceeds Kolibri-1's trained context " +
                                std::to_string(cap) + " - a longer context is not supported");
     if (devs == 2 && a.pipe.split_auto)
-      p = model::KolPlacement::two(d, rk::pp_split(d, len, int8, at, pf, a.spec).split);
-    const std::vector<rk::DevicePlan> pl = rk::plan(d, p, len, int8, false, at, pf, a.spec);
+      p = model::KolPlacement::two(d, rk::pp_split(d, len, int8, pf, a.spec).split);
+    const std::vector<rk::DevicePlan> pl = rk::plan(d, p, len, int8, false, pf, a.spec);
     for (uint32_t i = 0; i < p.devices; ++i)
       if (pl[i].total() + a.reserve > dev[i])
         throw std::runtime_error("--max-len " + std::to_string(len) + " does not fit device " + std::to_string(i) +
@@ -210,7 +206,7 @@ inline std::pair<model::KolPlacement, uint32_t> settle(const model::Kolibri1Desc
   if (devs == 2)
     std::print(stderr, "split: {}{:d} (layers [0, {:d}) on device 0, [{:d}, {:d}) and the head on device 1)\n",
                a.pipe.split_auto ? "auto -> " : "", p.split, p.split, p.split, d.layers);
-  const std::vector<rk::DevicePlan> pl = rk::plan(d, p, len, int8, false, at, pf, a.spec);
+  const std::vector<rk::DevicePlan> pl = rk::plan(d, p, len, int8, false, pf, a.spec);
   std::print(stderr, "{}\n", rk::describe(pl, p, len, dev, a.reserve).c_str());
   for (const rk::DevicePlan& dp : pl)
     std::print(stderr, "{}", runtime::vram_block({runtime::vram_parts(dp, "decode state", "DSpark drafter"), a.reserve,
@@ -268,11 +264,11 @@ int run_decode(const DecodeArgs& a) {
                "residual)\n", model.desc.layers, model.checkpoint_layers, model.desc.layers - 1);
   runtime::PipelineOptions opt;
   runtime::kolibri::KolibriEngine eng(ctx, std::move(model), max_len, /*debug_tap=*/false, opt);
-  std::print(stderr, "engine: Kolibri-1, {:d} device(s){}, {:d} launches a token ({} attention, B70_KOLIBRI_ATTN), "
+  std::print(stderr, "engine: Kolibri-1, {:d} device(s){}, {:d} launches a token (flash attention), "
              "max_len {:d}\n", eng.devices(),
              devs == 2 ? (std::string(", split ") + std::to_string(eng.split())).c_str() : "",
-             eng.launches(), runtime::kolibri::kol_attn_name(eng.attention()), eng.max_len());
-  // Spec 20d: the prefill setup (every device's scratch, Context, the prefill hand-off, the binaries' check)
+             eng.launches(), eng.max_len());
+  // the prefill setup (every device's scratch, Context, the prefill hand-off, the binaries' check)
   // happens here, outside the timed window, which is then the whole prefill() call: first launch to the
   // first generated id in cur_token (argmax_stage2 is its last launch).
   const uint32_t chunk = a.pp_chunk ? a.pp_chunk : runtime::kolibri::kPfC;
@@ -280,8 +276,8 @@ int run_decode(const DecodeArgs& a) {
   if (a.prefills()) {
     eng.prepare_prefill();
     pp_launches0 = eng.prefill_launches();
-    std::print(stderr, "prefill: l0 backend, chunk {:d}, attention {} (B70_KOLIBRI_ATTN), {:d} launches per chunk "
-               "({}) + {:d} for the head{}\n", chunk, runtime::kolibri::kol_attn_name(eng.attention()),
+    std::print(stderr, "prefill: l0 backend, chunk {:d}, flash attention, {:d} launches per chunk "
+               "({}) + {:d} for the head{}\n", chunk,
                runtime::kolibri::prefill_chunk_launches(eng.model().desc, eng.model().placement),
                devs == 2 ? "both cards" : "one card", runtime::kolibri::kPrefillHeadLaunches,
                devs == 2 ? "; the chunk crosses by copy, sequentially (an overlapped hand-off is not built yet)" : "");
@@ -318,18 +314,16 @@ int run_decode(const DecodeArgs& a) {
              eng.last_tok_per_s(), gb, eng.last_tok_per_s() * gb, eng.launches());
   const char* sha = std::getenv("B70_GIT_SHA");
   if (sha == nullptr || *sha == '\0') sha = "unknown";
-  std::print("| b70-decode {} kolibri{}{}{} | {:d} | {:d} | {:.2f} | {:.2f} |\n", sha,
-             a.lm_head == loader::LmHeadForm::Int8 ? " int8-head" : "",
-             eng.model().desc.attn == model::KolAttnForm::Bf16 ? " bf16-attn" : "",
-             devs == 2 ? (std::string(" pipeline2-copy-s") + std::to_string(eng.split())).c_str() : "",
-             a.depth, a.tg, eng.last_tok_per_s(), ms_per_token);
-  // Spec 20d: the pp row, a second line as the Qwen path prints it (depth, chunk, ms, t/s).
+  // The rows' configuration: head, attention arm, the two-card split.
+  const std::string tag = std::string(a.lm_head == loader::LmHeadForm::Int8 ? " int8-head" : "") +
+                          (eng.model().desc.attn == model::KolAttnForm::Bf16 ? " bf16-attn" : "") +
+                          (devs == 2 ? " pipeline2-copy-s" + std::to_string(eng.split()) : "");
+  std::print("| b70-decode {} kolibri{} | {:d} | {:d} | {:.2f} | {:.2f} |\n", sha, tag, a.depth, a.tg,
+             eng.last_tok_per_s(), ms_per_token);
+  // the pp row, a second line as the Qwen path prints it (depth, chunk, ms, t/s).
   if (a.pp)
-    std::print("| b70-decode {} kolibri{}{}{} l0 pp | {:d} | {:d} | {:.1f} | {:.2f} |\n", sha,
-               a.lm_head == loader::LmHeadForm::Int8 ? " int8-head" : "",
-               eng.model().desc.attn == model::KolAttnForm::Bf16 ? " bf16-attn" : "",
-               devs == 2 ? (std::string(" pipeline2-copy-s") + std::to_string(eng.split())).c_str() : "", a.depth,
-               chunk, ingest_ms, ingest_ms > 0.0 ? double(ids.size()) * 1000.0 / ingest_ms : 0.0);
+    std::print("| b70-decode {} kolibri{} l0 pp | {:d} | {:d} | {:.1f} | {:.2f} |\n", sha, tag, a.depth, chunk,
+               ingest_ms, ingest_ms > 0.0 ? double(ids.size()) * 1000.0 / ingest_ms : 0.0);
   return 0;
 }
 

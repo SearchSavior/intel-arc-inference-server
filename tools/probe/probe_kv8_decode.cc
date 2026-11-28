@@ -1,4 +1,4 @@
-// probe_kv8_decode (3h): plain decode attention at depth, one card, kernels only - the
+// probe_kv8_decode: plain decode attention at depth, one card, kernels only - the
 // production bf16 and int8 v2 pairs beside probe binaries (tools/probe/kv8_decode_ablate.cl,
 // or any binary with v2's arguments). One arm is one list of 16 FA layers' launches,
 // each layer on its OWN cache (as the engine reads them), over incompressible random data
@@ -10,19 +10,19 @@
 //     arm = <binary>[+<reduce binary>][:x<N>[=<repeat binary>]][@dec|@red]
 //                                 int8 when the binary's name holds "KV8" or "kv8", else bf16;
 //                                 @dec: the decode launches only, @red: the reduces only;
-//                                 3l: `+<v2 binary>` takes the reduce from that binary, and a decode
+//                                 `+<v2 binary>` takes the reduce from that binary, and a decode
 //                                 binary named *verify_dpas* / *vdpas* binds attn_verify_dpas[_kv8] at its
 //                                 own reqd_work_group_size (the verify list's pair)
-//                                 plan 33a: `:x<N>` issues the decode launch N times a layer (a 32- / 64-row
+//                                 `:x<N>` issues the decode launch N times a layer (a 32- / 64-row
 //                                 list's chunks of the 16-row line), `=<repeat binary>` takes launches 2..N from
 //                                 that binary (a no-loads ablation: what a shared read could save)
-// M is 1..4, 8 or 16 (the verify lines spec 33 times). After each depth's rounds every arm with both halves and no
+// M is 1..4, 8 or 16 (the M of the verify lines). After each depth's rounds every arm with both halves and no
 // repeats runs once more on cleared buffers and its partials and outputs are compared word for word with arm 0's
 // (the bitwise line: 0 bad words for a probe copy of arm 0's kernel). TFLOP/s counts a DPAS arm's four products
 // (q hi / lo against K, P hi / lo against V) over its rows' keys.
 //
 // Depth is Control::pos (row 0 reads pos + 1 keys).
-// Plan 33b (why this probe's DPAS times ran 1.4-2x the records), environment, bf16 only:
+// (why this probe's DPAS times ran 1.4-2x the records), environment, bf16 only:
 //   PKD_KV_DUMP=<dir>  every layer's K / V rows (and q, its 8 rows repeated) from probe_decode_attn capture's dump
 //                      (kv_k.bin / kv_v.bin, q_<depth>.bin of the first depth) instead of the random fill
 //   PKD_ONE_CACHE=1    all 16 layers read layer 0's cache

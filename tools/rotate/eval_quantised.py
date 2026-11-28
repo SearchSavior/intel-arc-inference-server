@@ -162,7 +162,7 @@ def rtn_int4(w: torch.Tensor, group: int) -> torch.Tensor:
 
 
 # ---- the sim: linear classes and variants --------------------------------------------------
-LINEAR_CLASSES = (   # (class, layer-relative module names); o / out_proj / down apart (Review Focus 5)
+LINEAR_CLASSES = (   # (class, layer-relative module names); o / out_proj / down apart
     ("attn_qkv", ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj")),
     ("attn_o", ("self_attn.o_proj",)),
     ("gdn_in", ("linear_attn.in_proj_qkv", "linear_attn.in_proj_z")),

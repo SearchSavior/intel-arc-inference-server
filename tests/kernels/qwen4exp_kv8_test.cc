@@ -1,4 +1,4 @@
-// Plan 21-QFN-v3a Task 1: Qwen3.8-Flash-Next's int8 KV cache kernels on the card against src/common/kv8.h (the rotkv
+// Qwen3.8-Flash-Next's int8 KV cache kernels on the card against src/common/kv8.h (the rotkv
 // scheme at head_dim 256) - no checkpoint, synthetic inputs; exits 77 (SKIP) without a GPU.
 //   1. the writers: kv8.cl's attn_prep_kv8 at 24 / 2 heads (decode, M 1) stores encode() of exactly the bf16 K / V rows
 //      attn_prep_M1_Q24KV2 stores and q = rotate() of its fp32 q, the gate the same bits; the prompt pass's
@@ -7,7 +7,7 @@
 //      build's;
 //   2. the decode reader: q4_qsa_attn_M1_T32_KV8 + its reduce over a cache encoded by kv8.h and a rotated q, against a
 //      double twin on the same codes (scores, softmax, P V in the rotated basis, un-rotation, x rne(sigmoid(gate))) at
-//      cosine >= 0.99999 (spec 6 K1's bar), at p 1, 2050, 2051, 9000, 131072; the cosine against the bf16 cache's fp64
+//      cosine >= 0.99999 (bar), at p 1, 2050, 2051, 9000, 131072; the cosine against the bf16 cache's fp64
 //      result printed (what the codes cost);
 //   3. the prompt pass's readers: pf_flash_attn_kv8_Q24KV2 (the dense rows) and q4_pf_sparse_attn_Q24KV2_KV8 against the
 //      same twin in the rotated basis (cosine >= 0.99999); pf_attn_gate_kv8_Q24KV2 within one bf16 ulp of
@@ -322,7 +322,7 @@ void decode_reader(Dev& dv) {
   l0::Mem k8 = dv.up(c.k), v8 = dv.up(c.v), ks = dv.up(c.ks), vs = dv.up(c.vs), qb = dv.up(qrot), gb = dv.up(gate),
           part = dv.zeros(size_t(QH) * qk::kAttnTgt * qk::kAttnPart * 4), ob = dv.zeros(QN * 2);
   const std::vector<float> scores = rnd(32769, 0.f, 4.f, 25);
-  const std::string v = qk::kv8_variant(qk::qsa_attn_variant(1, false));
+  const std::string v = qk::kv8_variant(qk::qsa_attn_variant(1));
   Ctl ctl(dv.ctx);
   double worst = 1.0, vs_bf16 = 1.0;
   for (uint32_t p : {1u, 2050u, 2051u, 9000u, 131072u}) {
@@ -420,7 +420,7 @@ void prompt_readers(Dev& dv) {
       lh[size_t(m) * qk::kListRow + qk::kCountWord] = counts[m] = sel.count();
     }
     dv.imm.copy(lists.ptr(), lh.data(), lh.size() * 4);
-    dv.go(qk::kv8_variant(qk::pf_sparse_attn_variant(false)), "q4_pf_sparse_attn", qk::kPfSparseWg, cs.C - r0, KVH, 1,
+    dv.go(qk::kv8_variant(qk::pf_sparse_attn_variant()), "q4_pf_sparse_attn", qk::kPfSparseWg, cs.C - r0, KVH, 1,
           {dq, k8, v8, lists, O, r0, kC, ks, vs});
     const std::vector<float> o = dv.rd<float>(O, size_t(QH) * kC * HD);
     for (uint32_t m = r0; m < cs.C; m += 3)
@@ -496,8 +496,8 @@ int bench(Dev& dv) {
   l0::Mem lb = dv.up(row), q = dv.up(rnd(QN, -2.f, 2.f, 44)), g = dv.up(rnd(QN, -4.f, 4.f, 45)),
           part = dv.zeros(size_t(QH) * qk::kAttnTgt * qk::kAttnPart * 4), ob = dv.zeros(QN * 2);
   ctl.at(pos, 1);
-  l0::Module mb(dv.ctx, kernels::path(qk::qsa_attn_variant(1, false))),
-      m8(dv.ctx, kernels::path(qk::kv8_variant(qk::qsa_attn_variant(1, false))));
+  l0::Module mb(dv.ctx, kernels::path(qk::qsa_attn_variant(1))),
+      m8(dv.ctx, kernels::path(qk::kv8_variant(qk::qsa_attn_variant(1))));
   l0::Kernel ab = bound(mb, "q4_qsa_attn", qk::kAttnWg, {ctl.m, q, K, V, lb, part}),
              rb = bound(mb, "q4_qsa_reduce", qk::kAttnWg, {ctl.m, part, g, lb, ob}),
              a8 = bound(m8, "q4_qsa_attn", qk::kAttnWg, {ctl.m, q, k8, v8, lb, part, ks, vs}),
@@ -514,8 +514,8 @@ int bench(Dev& dv) {
   std::vector<uint16_t> qh(size_t(kC) * QN);
   for (size_t i = 0; i < qh.size(); ++i) qh[i] = rne(float(int(i % 37) - 18) / 16.f);
   l0::Mem lists = dv.up(lh), Q = dv.up(qh), O = dv.zeros(size_t(QH) * kC * HD * 4);
-  l0::Module sb(dv.ctx, kernels::path(qk::pf_sparse_attn_variant(false))),
-      s8(dv.ctx, kernels::path(qk::kv8_variant(qk::pf_sparse_attn_variant(false))));
+  l0::Module sb(dv.ctx, kernels::path(qk::pf_sparse_attn_variant())),
+      s8(dv.ctx, kernels::path(qk::kv8_variant(qk::pf_sparse_attn_variant())));
   l0::Kernel pb = bound(sb, "q4_pf_sparse_attn", qk::kPfSparseWg, {Q, K, V, lists, O, 0u, kC}),
              p8 = bound(s8, "q4_pf_sparse_attn", qk::kPfSparseWg, {Q, k8, v8, lists, O, 0u, kC, ks, vs});
   const std::array<uint32_t, 3> gp{kC, KVH, 1};

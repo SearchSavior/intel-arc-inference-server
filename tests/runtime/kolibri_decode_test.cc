@@ -1,7 +1,7 @@
-// Spec 20c Task 5 (KL3 on decode): KolibriEngine on one card. GPU only (label checkpoint;golden;kolibri).
+// KL3 on decode: KolibriEngine on one card. GPU only (label checkpoint;golden;kolibri).
 //   kolibri_decode_test <checkpoint> <ids> [int8] [pp2]
 // <checkpoint>: a synthetic one (tools/oracle/kolibri_ref.py synth) on one card, or the real one
-// with `pp2` (spec 20c Task 6: two cards, the split by bytes) - one card cannot hold it (SKIP).
+// with `pp2` (two cards, the split by bytes) - one card cannot hold it (SKIP).
 //
 //   1. the plan == the allocation, component by component (runtime::kolibri::plan vs memory_use);
 //      the list's launches == decode_launches (756 / 856 scaled to the layers)
@@ -83,16 +83,16 @@ int main(int argc, char** argv) {
   // 1. plan == allocation, per device; the launch count
   {
     const std::vector<runtime::kolibri::DevicePlan> pl =
-        runtime::kolibri::plan(d, e.model().placement, kMaxLen, int8, false, e.attention());
+        runtime::kolibri::plan(d, e.model().placement, kMaxLen, int8, false);
     for (uint32_t dev = 0; dev < e.devices(); ++dev) {
       const runtime::MemoryComponents got = e.memory_use(dev);
       CHECK_EQ(got.model, pl[dev].model);
       CHECK_EQ(got.kv, pl[dev].kv);
       CHECK_EQ(got.decode_state, pl[dev].decode_state);
     }
-    CHECK_EQ(e.launches(), runtime::kolibri::decode_launches(d, e.model().placement, e.attention()));
-    std::printf("plan == allocation; %zu launches a token (%s attention); %s\n", e.launches(),
-                runtime::kolibri::kol_attn_name(e.attention()), e.memory_line().c_str());
+    CHECK_EQ(e.launches(), runtime::kolibri::decode_launches(d, e.model().placement));
+    std::printf("plan == allocation; %zu launches a token (flash attention); %s\n", e.launches(),
+                e.memory_line().c_str());
   }
   // 2. K3: replay determinism
   {

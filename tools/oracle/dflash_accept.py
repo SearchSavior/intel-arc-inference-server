@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""Teacher-forced DFlash acceptance on tap dumps (spec 19a Task 3, Review Focus 2-5).
+"""Teacher-forced DFlash acceptance on tap dumps.
 
     dflash_accept.py run --dumps DIR --out-dir OUT [--arms bf16,int8,int8h,w4a16]
                      [--k 1-7] [--batch 32] [--drafter SNAP] [--w4a16 SNAP] [--target SNAP]
@@ -10,7 +10,7 @@
                                                  Inkling: the first anchors' reference drafts (the engine's form:
                                                  bf16 drafter, int8 head) - inkling2_dflash_draft_test's expectation
 
-**Protocol** (spec 19 §5's loop, teacher-forced; mtp_accept.py is the precedent). A dump
+**Protocol** (loop, teacher-forced; mtp_accept.py is the precedent). A dump
 (dump_taps.py) holds ids x[0..N-1] = prompt + recorded greedy continuation, the taps after the
 target layers, and g[t] = the bf16 target's argmax after position t. For every anchor p with
 n_prompt <= p <= N - 7 (the same anchors for every K and arm):
@@ -27,14 +27,14 @@ j (conditional on depths < j accepted), E_K = 1 + sum_i prod_{j<=i} alpha_j toke
 (the target's own token included; censoring-safe), the acceptance-length histogram over the
 uncensored rows and their mean + 1, and how often the recorded text equals the bf16 greedy.
 
-**Arms** (decision 2; the target's embedding is shared, bf16):
+**Arms** (the target's embedding is shared, bf16):
   bf16    the drafter as shipped (z-lab/Qwen3.8-27B-DFlash2), float32 compute; head bf16
   int8    every drafter linear (fc, q/k/v/o, gate/up/down, the conv kernel projections, the
-          selector's hidden projection) int8 per output channel, symmetric RTN (spec 9's
+          selector's hidden projection) int8 per output channel, symmetric RTN (the engine's
           gemv_i8w form: s = amax / 127, q = rne(w / s) in [-127, 127]), simulated in float32;
           norms, conv base kernels and the selector codebooks stay bf16; head bf16
   int8h   int8 plus the target's lm_head int8 per row the same way (the engine's int8 head,
-          spec 9 - what a deployed drafter would read)
+          what a deployed drafter would read)
   w4a16   syvai/Qwen3.8-27B-DFlash2-W4A16 (compressed-tensors int4 g128, dequantised exactly by
           dflash_ref.read_drafter_tensors); head bf16
 **Batched.** Anchors go through the drafter B at a time (rows stacked as B blocks of 1 + K;

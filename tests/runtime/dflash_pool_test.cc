@@ -1,4 +1,4 @@
-// Plan 19v3b Task 3: runtime::Engine's sequence slots beside the DFlash drafter - a drafter session (ring, taps,
+// runtime::Engine's sequence slots beside the DFlash drafter - a drafter session (ring, taps,
 // control block, readback, lists) and GDN states per slot (the gate checkpoint, int8 head, KV form B70_KV_CACHE's).
 //
 // The session: prompt long32k[0, 1998) prefilled, then 24 greedy DFlash iterations at K = 3 (draft, verify(3), the
@@ -8,25 +8,25 @@
 //   A   the session in a one-slot engine (max_len 40960, the pool's positions: the same attention builds): the
 //       reference.
 //   B1  a slot alone is the one-slot engine: in an engine of 4 sequences up to 16384 sharing a KV page pool of 20
-//       pages (spec 31), the session in every slot gives A's record bitwise (slot 0 binds today's 8-state lists over
+//       pages, the session in every slot gives A's record bitwise (slot 0 binds today's 8-state lists over
 //       its pages, a further slot its 4-state lists - the same kernels and arithmetic over its own state, session
 //       and KV).
 //   B2  isolation: slots 1 and 2 run the session in turn (one iteration each, alternating) - both give A's record,
 //       and slot 0 (not stepped) keeps every byte (Control, GDN states, conv ring, drafter session).
-//   B3  a further slot drafts the drafter's whole block (plan 40a Task 2: its rows pending, no speculative states):
+//   B3  a further slot drafts the drafter's whole block (its rows pending, no speculative states):
 //       max_verify_k() 7 there and verify(8) is refused.
 //   B4  reset, snapshot and restore of slot 1 leave slot 2's bytes alone, and the restore brings slot 1's ring back
 //       bitwise.
 //   B5  the batched draft (DFlashDrafter::draft_rows): slots 1 and 2 at K = 3 in one pass against each slot's own draft
 //       from the same state - the drafts printed, equal unless a near-tie (the batched attention sums at KS 1, the lone
 //       one at KS 4: within the drafter's f32-judge form), the candidates' scores within 0.12 (they only steer drafting;
-//       verify decides every token - owner ruling 2026-11-24).
+//       verify decides every token).
 //   B6  a row step beside the drafter: verify_rows of B5's runs, the greedy commits, ONE rows projection - the ring
 //       rows it stored for each slot against the same verify done alone (verify(3) + commit) from the same state:
 //       worst row cosine >= 0.999 (the row kernels round as the small-batch GEMMs do).
 //   B7  the batched session: slots 1 and 2, 24 iterations of batched draft + row step + commit each, against A's ids -
-//       the first difference printed (the row kernels' rounding; judged at the server, Task 7).
-//   B8  (plan 40a Task 4, a drafter with the batched pass at four blocks: the int4 drafter with the candidate head)
+//       the first difference printed (the row kernels' rounding; judged at the server).
+//   B8  (a drafter with the batched pass at four blocks: the int4 drafter with the candidate head)
 //       four slots at different positions, K = 7 each: (a) every block of the 32-row pass bitwise the same slot's run
 //       through the 8-row batched list alone (ids, candidates, head logits, scores); (b) against each slot's own draft
 //       (KS 4): equal drafts, the candidates' score differences printed (the batched part's KS 1 sums against the lone
@@ -82,7 +82,7 @@ struct Rig {
   std::unique_ptr<runtime::dflash::DFlashDrafter> d;
   std::unique_ptr<runtime::Engine> e;
   l0::CmdList imm;
-  // One sequence of lens[0], or (spec 31) several sharing `pool_pages` KV pages, every one up to lens[0].
+  // One sequence of lens[0], or several sharing `pool_pages` KV pages, every one up to lens[0].
   Rig(l0::Context& c, const std::string& snap, const std::string& dsnap, std::vector<uint32_t> lens,
       uint32_t pool_pages = 0)
       : ctx(c), imm(l0::CmdList::immediate(c)) {
@@ -200,7 +200,7 @@ std::string pages_str(const std::vector<uint32_t>& v) {
   return out;
 }
 
-// Plan 40a Task 1, `--pool`: the drafter beside the KV page pool (spec 31) - B1's engine.
+// `--pool`: the drafter beside the KV page pool - B1's engine.
 //   P1  each sequence alone gives A's record bitwise, its pages handed out in order, reversed, and interleaved with
 //       another sequence that iterates beside it;
 //   P2  a sequence's reset gives its pages back, every byte zero, and the next session on them gives A's record;
@@ -610,7 +610,7 @@ int main(int argc, char** argv) {
     ok &= same && still;
   }
 
-  {   // B3 (plan 40a Task 2: a further slot keeps its rows pending, so it drafts the drafter's whole block)
+  {   // B3 (a further slot keeps its rows pending, so it drafts the drafter's whole block)
     r.e->select(1);
     const uint32_t mk = r.e->max_verify_k();
     bool refused = false;

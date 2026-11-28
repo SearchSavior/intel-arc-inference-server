@@ -9,7 +9,7 @@
 
 namespace runtime::prefill {
 
-// The prefill path's module/kernel cache - plan 6b Task 2's `kernel(variant,
+// The prefill path's module/kernel cache - `kernel(variant,
 // entry)`, living **beside** `Context` rather than on it.
 //
 // **Why it is not a member of `Context`.** It was placed here while `Context` was

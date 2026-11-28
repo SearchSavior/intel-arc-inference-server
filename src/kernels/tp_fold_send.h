@@ -1,4 +1,4 @@
-// tp_fold_send.h - PERF-44 on Qwen3.8 tp: tp.cl's folded tp_send as the tail of the row-parallel linear that feeds it
+// tp_fold_send.h - on Qwen3.8 tp: tp.cl's folded tp_send as the tail of the row-parallel linear that feeds it
 // (gemv.cl and gemm_sm.cl under TP_FOLD_SEND; out_proj / o_proj / down at the card's S). The landing's chunks stay
 // tp_send's (FOLD_G of them a row, K / FOLD_G columns each), so tp_res_fold and the call counters are unchanged and a
 // list may mix this form with the plain linear + tp_send. A chunk's columns are written by CHUNK / 64 x S work-groups;

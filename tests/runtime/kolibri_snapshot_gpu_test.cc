@@ -1,7 +1,7 @@
-// Spec 20e (plan 20e Task 3 Step 1, Review Focus 4): KolibriEngine's prefix-cache snapshot calls on the card
+// KolibriEngine's prefix-cache snapshot calls on the card
 // with a checkpoint - GPU only (labels checkpoint;kolibri). The synthetic checkpoints
-// (tools/oracle/kolibri_ref.py synth: 5 real-width layers - 4 sliding, 1 full) carry it before spec
-// 20b; the real one runs on two cards after it. The host side (the layouts, the adapter, spec 7's request path)
+// (tools/oracle/kolibri_ref.py synth: 5 real-width layers - 4 sliding, 1 full) carry it before the int4
+// export exists; the real one runs on two cards after it. The host side (the layouts, the adapter, request path)
 // is kolibri_snapshot_test's.
 //
 //   kolibri_snapshot_gpu_test <checkpoint> <ids> [pp2[:split]] [cross]
@@ -16,10 +16,10 @@
 //     b. a restore at a REQUEST END (2049: a session that prefilled [0, 2049), saved there, then prefilled
 //        the rest): reset, load, the same tail prefill and 32 ids - bitwise the session that never left
 //        (the same chunks: a request-end restore continues the uncached session exactly; against ONE cold
-//        prefill of the whole prompt it differs only where 20d's split rule allows, a split at 2049 not
+//        prefill of the whole prompt it differs only where Kolibri's split rule allows, a split at 2049 not
 //        being a multiple of 64);
 //     c. the same at 300 (< 512: the state's rows below position 0 are zeros the window never reads).
-//   cross (two GPUs; spec 16b's rule): a snapshot taken under --pp 2 (split pp2:<s>, default 3) restores under
+//   cross (two GPUs; rule): a snapshot taken under --pp 2 (split pp2:<s>, default 3) restores under
 //     --pp 1 and continues bitwise as the two-card session does, and the reverse - one host layout.
 // Exit 77 (SKIP) when the checkpoint is absent, does not fit the asked placement, or two GPUs are needed.
 #include <algorithm>
@@ -169,7 +169,7 @@ int main(int argc, char** argv) {
   const std::string snapdir = kolibri_rig::kolibri_snapshot(argc > 1 ? argv[1] : "");
   if (snapdir.empty()) {
     std::printf("SKIP: no Kolibri-1 checkpoint at '%s' (the synthetic sets: kolibri_oracle.sh synth; the real one: "
-                "spec 20b)\n", argc > 1 ? argv[1] : "");
+                "the Kolibri-1 W4A16 snapshot)\n", argc > 1 ? argv[1] : "");
     return 77;
   }
   kolibri_rig::Options o;

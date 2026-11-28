@@ -5,7 +5,7 @@
 Reads <out dir>/<scenario>.<run>.txt (the generated text, special tokens kept) and compares
 each candidate's first call - its name and raw argument strings - with the reference's.
 
-Validity (open-work 3o): every first call is also checked against the scenario's
+Validity: every first call is also checked against the scenario's
 files - tests/golden/toolcall/tree.json, the repository the 36 conversations were made from (its file
 list and the full text of the six files they read; revision in the file, the one whose lines every
 prompt's read results show; Ornith's, Agnes's and Flash-Next's sets re-render the same
@@ -27,7 +27,7 @@ exit 1 when a candidate has fewer than N matches or any invalid call.
 Call syntaxes:
   Qwen XML (Qwen3.8, Ornith): <tool_call>\\n<function=NAME>\\n<parameter=K>\\nV\\n</parameter>
       ...</function>\\n</tool_call>; the first <tool_call> block wins.
-  hermes (Kolibri-1, spec 20e; `--format hermes`: its tags are Qwen's, so it is never detected):
+  hermes (Kolibri-1; `--format hermes`: its tags are Qwen's, so it is never detected):
       <tool_call>\n{"name": NAME, "arguments": {...}}\n</tool_call> - the body JSON ("arguments"
       may be a JSON string holding an object), the first block wins; reasoning the MODEL opens
       (optional whitespace, then <think> ... </think>) is skipped first, and an output that ends

@@ -1,8 +1,8 @@
-// Spec 17c: `TpEngine::prefill` - tensor-parallel PREFILL across two B70s - and its accessors, compiled into
+// `TpEngine::prefill` - tensor-parallel PREFILL across two B70s - and its accessors, compiled into
 // b70_prefill_host for Engine::prefill's reason (engine_prefill.cc): a decode-only binary links b70_runtime and must
 // not acquire the prefill library. TpEngine reaches this half through TpPrefill, an incomplete type to it.
 //
-// **The wavefront (plan 17c's probe record).** A TP card's prefill chunk is one card's chunk at
+// **The wavefront (probe record).** A TP card's prefill chunk is one card's chunk at
 // the card's shapes, except that after each row-parallel linear (out_proj, o_proj, down: 127 a chunk that matter,
 // the last layer's down only for the head's row) the two cards add their halves. At 2048 rows that is 40 MiB of fp32
 // each way a crossing, 4.35 ms with both directions at once (probe_tp_pf: ~9.6 GB/s a direction on the copy engines,
@@ -31,14 +31,14 @@
 // Without a copy-only queue group the crossings go on the compute lists in order (correct, no overlap) - not on a
 // B70 (every B70 shows ordinal 1, COPY-only, one queue).
 //
-// **Spec 17d: the MTP head and the block hook.** With the head (whole on each card) every row's hidden is needed - the
+// **the MTP head and the block hook.** With the head (whole on each card) every row's hidden is needed - the
 // head's KV of a chunk is built over (h_{pos-1+r}, x[pos+r]) - so the last unit's halves cross for EVERY row of every
 // chunk, and after the pair's units each card runs, per chunk in order, its tail on the compute list: the fold of the
 // last unit's halves and the final norm of every row (prefill::step_tp_final) into the hidden rows (row 0 = h_{pos-1},
 // copied from MtpBuffers::hh row 0), the head's KV (prefill::step_tp_mtp_kv, in passes the card's scratch holds), and
 // the chunk's last hidden back into hh row 0 - Engine::prefill's per-chunk MTP steps. The prompt's head then reads the
 // last row's normed hidden. With a block hook every pair ends on a multiple of the hook's stride (tp_prefill_chunks: a
-// pair's rows rounded up to whole blocks; one block over the prompt's last prefill_tail() positions, open-work 29) or
+// pair's rows rounded up to whole blocks; one block over the prompt's last prefill_tail() positions) or
 // at the prompt's end; the hook runs after such a pair has drained on both cards (Control pos = the end, n_active 0)
 // and after the prompt's head, as Engine::prefill's.
 #include <algorithm>
@@ -112,7 +112,7 @@ struct TpPfCard {
   TpPfCard(const TpPfCard&) = delete;
   TpPfCard& operator=(const TpPfCard&) = delete;
 
-  // Spec 17d: the MTP head's prefill buffers (allocated by TpEngine::prepare_prefill with the head): the hidden rows
+  // the MTP head's prefill buffers (allocated by TpEngine::prepare_prefill with the head): the hidden rows
   // bf16 [cap + 1][hidden] (row 0 = h_{pos-1}), the head's bf16 slab [2 x hidden][1024] (fc's K: the card's own slab
   // is [intermediate 8704][1024]) and its Controls, one per (chunk, pass) of a pair (host USM: written while idle).
   void make_mtp(uint32_t cap) {
@@ -163,8 +163,8 @@ struct TpPfCard {
   l0::Mem ctl;       // Control [kPair]
   l0::Mem ids;       // u32 [kPair][cap]
   ze_command_list_handle_t bcs = nullptr;   // the copy engine's list (null: crossings on the compute list)
-  std::unique_ptr<l0::Mem> hid, hslab, hctl;   // spec 17d: the MTP head's (make_mtp)
-  // Spec 19 v3c: with a drafter, the taps of the prompt's last window() positions, bf16 [window][taps][hidden] - row i
+  std::unique_ptr<l0::Mem> hid, hslab, hctl;   // the MTP head's (make_mtp)
+  // with a drafter, the taps of the prompt's last window() positions, bf16 [window][taps][hidden] - row i
   // is the window's position df_from + i, copied from this card's residual (bitwise the other card's).
   std::unique_ptr<l0::Mem> df_taps;
 };
@@ -251,12 +251,12 @@ void TpEngine::prepare_prefill() {
       new TpPrefill(cd(0).ctx, cd(1).ctx, d, max_len_, pf_cap_), &destroy_tp_prefill);
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
     TpPfCard& k = *pf_->c[r];
-    if (kv_ == KvCache::Int8) k.s.kv8_raw_buffer();   // spec 12b's widening scratch, at the card's 2 kv heads
+    if (kv_ == KvCache::Int8) k.s.kv8_raw_buffer();   // widening scratch, at the card's 2 kv heads
     if (pf_backend_ == PrefillBackend::L0Int8) {
       k.int8 = std::make_unique<prefill::Int8State>(k.ctx, prefill_int8_max_k(d), pf_cap_);
       for (const auto& [key, w] : cd(r).model.linears) {
         if (key.second == model::LinearId::LmHead || key.second == model::LinearId::AB) continue;
-        // PERF-113: every linear, the mixer linears too (their per-card K - 5120, out_proj / o_proj 3072 - is whole
+        // every linear, the mixer linears too (their per-card K - 5120, out_proj / o_proj 3072 - is whole
         // 1024 blocks, no padding)
         if (w.shape.N % kernels::kPfSlabWidth != 0)
           throw std::runtime_error("runtime::TpEngine::prepare_prefill: int8 N is not whole 1024-column slabs");
@@ -264,8 +264,8 @@ void TpEngine::prepare_prefill() {
       }
     }
     k.s.slab_buffer();   // the l0 linears' slab: outside the first timed chunk
-    if (mtp_) k.make_mtp(pf_cap_);   // spec 17d
-    if (drafter_)                     // spec 19 v3c: the window's tap rows
+    if (mtp_) k.make_mtp(pf_cap_);
+    if (drafter_)                     // the window's tap rows
       k.df_taps = std::make_unique<l0::Mem>(
           k.ctx, l0::MemKind::Device,
           tp_pf_device_sizes(d, pf_cap_, false, uint32_t(drafter_->card(r).tap_layers().size()),
@@ -275,7 +275,7 @@ void TpEngine::prepare_prefill() {
   }
 }
 
-// Spec 19 v3c: staged rows [pos, pos + n) (staging row pos - from on) projected into each card's ring half, 8 rows a
+// staged rows [pos, pos + n) (staging row pos - from on) projected into each card's ring half, 8 rows a
 // replay of both cards' projection lists (Engine::drafter_project_staged's fallback form; no wide projection under TP).
 void TpEngine::drafter_project_staged(uint32_t from, uint32_t pos, uint32_t n) {
   const size_t row = drafter_->card(0).tap_layers().size() * size_t(cd(0).model.desc->hidden) * 2;
@@ -319,13 +319,13 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   const model::ModelDesc& d = *cd(0).model.desc;
   const uint32_t U = p.units;
   const size_t row = size_t(d.hidden) * 4;
-  // Spec 17d: the prefill GDN path reads slot 0, so a live slot left by a commit goes there first; with a hook every
+  // the prefill GDN path reads slot 0, so a live slot left by a commit goes there first; with a hook every
   // pair ends on the hook's stride or the prompt's end.
   if (mtp_) {
     mtp_normalise_live();
     verify_k_ = kNoVerify;
   }
-  // Spec 19 v3c: with a drafter, slot 0 holds the state the prefill reads (a deferred projection lands first), and
+  // with a drafter, slot 0 holds the state the prefill reads (a deferred projection lands first), and
   // each card taps the rows of this call's last window() positions into its staging (Engine::prefill's rule: positions
   // before keep the ring's own rows); after each pair both cards project the pair's staged rows into their ring halves
   // 8 rows a replay (drafter_project_staged), so a block hook's snapshot holds the ring up to the pair's end.
@@ -391,7 +391,7 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
           prefill::step_tp_unit(k.cx, k.kc, k.s, card.model, max_len_, k.control(h), pp.pos[h], C, u,
                                 card.persist.gdn_state, card.persist.conv_ring, card.persist.kv_k, card.persist.kv_v,
                                 card.persist.kv_lay, io, pf_backend_, k.int8.get());
-          // Spec 19 v3c: a mixer unit's fold left layer u / 2 - 1's output in resid - its taps of the window's rows.
+          // a mixer unit's fold left layer u / 2 - 1's output in resid - its taps of the window's rows.
           if (drafter_ && u % 2 == 0 && pp.pos[h] + C > df_from) {
             const uint32_t r0 = df_from > pp.pos[h] ? df_from - pp.pos[h] : 0;
             const uint32_t nt = uint32_t(drafter_->card(r).tap_layers().size());
@@ -401,7 +401,7 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
                            static_cast<const uint8_t*>(k.resid(h)) + size_t(r0) * trow, trow, trow, C - r0);
           }
           if (!cross) continue;
-          if (u + 1 < U || mtp_) {   // spec 17d: with the head the last unit's every row crosses too
+          if (u + 1 < U || mtp_) {   // with the head the last unit's every row crosses too
             k.send(peer.land_of(h, u & 1u), k.own_of(h), size_t(C) * row, p.ev.handle(p.ready(r, h, u)),
                    p.ev.handle(p.sent(r, h, u)));
           } else if (last_pair && h == last_h) {
@@ -412,7 +412,7 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
           }
         }
     if (mtp_) {
-      // Spec 17d: each card's MTP tail of every chunk, in order (the header's **Spec 17d**).
+      // each card's MTP tail of every chunk, in order (see the header).
       const size_t hrow = size_t(d.hidden) * 2;
       for (uint32_t h = 0; h < n_ch; ++h)
         for (uint32_t r = 0; r < model::kTpSize; ++r) {
@@ -448,7 +448,7 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     }
     if (last_pair) {
       // The head: the last row's fold, the final norm, the card's vocabulary half, its argmax into the card's
-      // Control (pos = the last position, n_active 1: tp_argmax_stage2 leaves pos = base + n). Spec 17d: with the
+      // Control (pos = the last position, n_active 1: tp_argmax_stage2 leaves pos = base + n). With the
       // MTP head the fold and the norm ran in the last chunk's tail - lm_head reads its last hidden row.
       const uint32_t C = pp.rows[last_h];
       const size_t at = size_t(C - 1) * d.hidden;
@@ -484,9 +484,9 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
              " did not finish within " + std::to_string(opt_.timeout_ms) + " ms");
       }
     p.in_flight = false;
-    // Spec 17d: a mid-prompt pair that ends on a block end - the state is exactly at its end on both cards.
+    // a mid-prompt pair that ends on a block end - the state is exactly at its end on both cards.
     const uint32_t end = pp.pos[last_h] + pp.rows[last_h];
-    if (drafter_ && end > df_projected) {   // spec 19 v3c: the pair's staged rows into both ring halves
+    if (drafter_ && end > df_projected) {   // the pair's staged rows into both ring halves
       drafter_project_staged(df_from, df_projected, end - df_projected);
       df_projected = end;
     }

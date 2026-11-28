@@ -129,7 +129,7 @@ class Int8Sim(unittest.TestCase):
         self.assertLess(float((S._unrot(S._rot(x, d), d) - x).abs().max()), 1e-4)
 
     def test_kv8_head_dim_128(self):
-        """PERF-102's form: the first 128 signs, y = s (.) FWHT(x) / 16, the un-rotation x 1/8; at 256 the same code
+        """form: the first 128 signs, y = s (.) FWHT(x) / 16, the un-rotation x 1/8; at 256 the same code
         is the existing one (its factor 16 / 256 = 1/16)."""
         torch.manual_seed(0)
         x = torch.randn(3, 8, 128)

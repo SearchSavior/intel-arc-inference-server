@@ -1,4 +1,4 @@
-// kv8.cl - spec 12b: the int8 KV cache, the `rotkv` scheme (spec 12 §8), every
+// kv8.cl - the int8 KV cache, the `rotkv` scheme, every
 // kernel that writes or reads it. ONE source, built per family by a define (pf_int8.cl's
 // arrangement), so the rotation, the quantiser and the scale format are one piece of text:
 //
@@ -19,7 +19,7 @@
 // ---------------------------------------------------------------------------
 // The scheme (src/common/kv8.h is the host twin, kv8_scheme.h the signs and scale format; edit them together)
 // ---------------------------------------------------------------------------
-//   R = H_256 diag(s) / 16, H Sylvester in natural order, s = KV8_SIGNS (the 12a probe's
+//   R = H_256 diag(s) / 16, H Sylvester in natural order, s = KV8_SIGNS (the rotation probe's
 //   hadamard(256, 0): bit j of word j / 32 set when s[j] = -1).
 //   rotate(x)[j]   = s[j] FWHT(x)[j] / 16          (q, and the K and V rows)
 //   unrotate(y)[i] = FWHT(s (.) y)[i] / 16         (the attention output, per head)
@@ -66,7 +66,7 @@
 #error "kv8: define exactly one of KV8_PREP, KV8_DEC, KV8_FLASH, KV8_GATE (src/kernels/CMakeLists.txt)"
 #endif
 
-// BATCH_ROWS (spec 13 §9, plan 13a; undefined on every existing command line): the decode writer and reader for rows
+// BATCH_ROWS (undefined on every existing command line): the decode writer and reader for rows
 // of DIFFERENT sequences - attn.cl's / attn_v2.cl's BATCH_ROWS builds, whose headers are the contract, over the int8
 // cache: the row table `rows` (runtime::BatchRowTable, words BROW_*) as the last argument, row m's position and KV
 // base (the K / V rows AND their scales at kv_base + position) from it. M = 1..8 (the 8-row budget) in this build.
@@ -79,7 +79,7 @@
 #endif
 #endif
 
-// KV_PAGED (plan 19v3b Task 0: the KV page in positions, runtime::kKvPage; undefined on every other command line): the
+// KV_PAGED (the KV page in positions, runtime::kKvPage; undefined on every other command line): the
 // writer, the decode reader, kv8_widen and the flash readers take the layer's whole cache (rows and scales) and a last
 // argument `pages` mapping the KV pages - position p (with BATCH_ROWS kv_base + p, the slot's first position in the
 // table's positions) is cache row pages[p / KV_PAGED] x KV_PAGED + p % KV_PAGED, its scale the same row of the scales.
@@ -90,14 +90,14 @@
 #error "kv8 KV_PAGED: the gate reads no KV"
 #endif
 
-// KV_ONLY (plan 21-QFN-v3a, PERF-85's form: the Flash-Next MTP head's prompt pass reads the cached K / V and never
+// KV_ONLY (form: the Flash-Next MTP head's prompt pass reads the cached K / V and never
 // attn_q; undefined on every other command line): the writer's grid is (KV_HEADS, rows), work-group w the full grid's
 // Q_HEADS + w, the same text; no q-head work-group runs.
 #if defined(KV_ONLY) && !KV8_PREP
 #error "kv8 KV_ONLY: the writer only"
 #endif
 
-// KV8_I8S (PERF-114, the int8 prompt pass; undefined on every other command line): int8 attention scores in the prompt pass. The
+// KV8_I8S (the int8 prompt pass; undefined on every other command line): int8 attention scores in the prompt pass. The
 // writer (KV8_PREP, PF = 1) quantises the rotated bf16 q per row and head over its 256 dims - s = amax / 127 (fp32),
 // q8 = s == 0 ? 0 : clamp(rint(q / s), -127, 127) - into attn_q as int8 [C][q-heads][256] and s into q_scale
 // [C][q-heads]. The pair flash (KV8_PAIR) reads that q8 and K's int8 rows (kv8_widen copies them, V still widened to
@@ -109,7 +109,7 @@
 #if KV8_I8S && !((KV8_PREP && defined(PF) && PF) || (KV8_FLASH && defined(KV8_PAIR) && KV8_PAIR))
 #error "kv8 KV8_I8S: the prefill writer (KV8_PREP, PF 1) and the pair flash (KV8_PAIR) only"
 #endif
-// KV8_OWN (PERF-107; undefined on every other command line): the l0-int8 prompt pass's attention reads the chunk's
+// KV8_OWN (undefined on every other command line): the l0-int8 prompt pass's attention reads the chunk's
 // own rows as bf16, older rows from the int8 cache, where it scores in bf16 - a split chunk (a whole chunk scores by
 // int8 DPAS, KV8_I8S, its K int8 by design). The writer (PF = 1, bf16 q) also stores rne_bf16 of each rotated K / V
 // row into the widened scratch (kr, vr) at the row's position; the split readers take `own` (the chunk's first
@@ -138,7 +138,7 @@
 #endif
 
 // The model's dimensions (model::Qwen35; FA heads as attn.cl bakes them).
-// Spec 17b: another head count comes in as -DFA_Q_HEADS / -DFA_KV_HEADS (attn.cl's override; the binary is
+// another head count comes in as -DFA_Q_HEADS / -DFA_KV_HEADS (attn.cl's override; the binary is
 // `_Q<q>KV<kv>_KV8`) - tensor parallel's per-card 12 / 2. Unset, the eight lines below are token for token as before.
 #ifndef FA_Q_HEADS
 #define Q_HEADS 24
@@ -149,7 +149,7 @@
 #define QKV_N 14336       /* q||gate (12288) || k (1024) || v (1024) */
 #define K_OFF 12288
 #define V_OFF 13312
-/* KV8_FLASH's literals by name (spec 17c), token for token the numbers they replaced */
+/* KV8_FLASH's literals by name, token for token the numbers they replaced */
 #define KV8F_Q 24
 #define KV8F_KV 4
 #define KV8F_KVU 4u
@@ -239,7 +239,7 @@ inline float kv8_unrotate(float y, uint i, __local float* buf) {
 #error "kv8 prep: M must be defined for the decode build (PF = 0)"
 #endif
 #ifndef QKV_S
-#error "kv8 prep: QKV_S must be defined (2: the main FA layers; 1: spec 8's bf16 MTP head)"
+#error "kv8 prep: QKV_S must be defined (2: the main FA layers; 1: the bf16 MTP head)"
 #endif
 #endif
 #define ROT_HALF 32
@@ -428,16 +428,16 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
 //    sub-group block reads, attn_v2.cl's order), dequantised as float(q8) * f16f(scale[p]).
 // V: packed 16-bit 2D reads; sub-group pairs share a block and take its low / high bytes, so
 //    a work-item's dim is v8_dim(sgid, lane), a fixed permutation of the work-group's 256
-//    (3h; the 3f reader shuffled each lane's byte in). One scale gather per lane supplies
+//    (the previous reader shuffled each lane's byte in). One scale gather per lane supplies
 //    the wave through subgroup broadcasts; rows past `last` remain zero.
-// The online softmax and its orders are attn_v2.cl's, unchanged. 3h: each (q head, row)
+// The online softmax and its orders are attn_v2.cl's, unchanged. Each (q head, row)
 // pair's max, weights and sum are computed by one owner sub-group per wave and passed
 // through SLM (one more barrier a wave), where every sub-group used to repeat them; each
-// value is the same operation on the same operands, so the partials are bitwise the 3f
-// reader's (tests/kernels/kv8_decode_bitwise_test.cc). Also 3h: at M = 1 the score dot's lane
+// value is the same operation on the same operands, so the partials are bitwise the previous
+// reader's (tests/kernels/kv8_decode_bitwise_test.cc). Also at M = 1 the score dot's lane
 // partials reach the owner through SLM (DOT_SLM), x s dequantises in one fma (kv8_deq), and
 // the K / V rows and scales PFD waves ahead are prefetched into the cache. At 150k this
-// reader takes ~0.53 of bf16's time where the 3f one took ~1.27 (probe_kv8_decode, 3h record).
+// reader takes ~0.53 of bf16's time where the previous one took ~1.27 (probe_kv8_decode).
 // ---------------------------------------------------------------------------
 #ifndef M
 #define M 1
@@ -463,11 +463,11 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
 #define PER_LANE 16
 #define PART 258
 #define NPR (M * GQA)
-#define NOWN ((NPR + SG - 1) / SG)   /* the (q head, row) pairs one sub-group owns (3h) */
-// 3h: the score dot's lane partials go through SLM and the owner sums them, the shuffle
+#define NOWN ((NPR + SG - 1) / SG)   /* the (q head, row) pairs one sub-group owns */
+// The score dot's lane partials go through SLM and the owner sums them, the shuffle
 // tree's adds in its order, in its own lanes (M = 1: measured slower at M = 4).
 #define DOT_SLM (NPR <= 6)
-#define PFD 2u   /* 3h: waves ahead the cache prefetch runs (2 measured best of 2, 3, 4, 6) */
+#define PFD 2u   /* waves ahead the cache prefetch runs (2 measured best of 2, 3, 4, 6) */
 #define SSCALE 0.0625f       /* attn_v2's shipped EXP2 = 0 form: exp and 1/16 */
 #define EXPF(x) exp(x)
 
@@ -482,7 +482,7 @@ inline float kv8_decode_scale(__global const ushort* p, size_t index) {
   return vload_half(index, (__global const half*)p);
 }
 
-// 3h: an int8 times its scale, x s, in one fma: as_float(0x4B400000 + x) is 12582912 + x exactly
+// An int8 times its scale, x s, in one fma: as_float(0x4B400000 + x) is 12582912 + x exactly
 // (the float's unit in [2^23, 2^24)) and ns = -12582912 s is exact (12582912 = 3 x 2^22), so the
 // fma's single rounding is of x s itself, which is exact (8 x 11 bits). Only a zero product's sign
 // can differ from (float)x * s (+0 here); every reader adds it to a sum that is +0 or nonzero.
@@ -524,7 +524,7 @@ inline void load_v8(__global const char* restrict kv_v, __global const ushort* r
   const float scale = p <= last ? kv8_decode_scale(v_scale, (size_t)p * KV_HEADS + j) : 0.0f;
   const float nscale = -12582912.0f * scale;
   // A row past `last` reads 0 (the 2D read's bound) with scale 0, so its value is +0.0
-  // without a select, as the 3f reader's 0.0f.
+  // without a select, as the previous reader's 0.0f.
   if (sgid & 1u) {
 #pragma unroll
     for (uint s = 0; s < WAVE_P; ++s)
@@ -606,7 +606,7 @@ __kernel void attn_decode_v2_kv8(__global const uint* restrict ctrl,
 #else
   __local float sc_x[2][NPR][WAVE_P];
 #endif
-  __local float wt_x[2][NPR][WAVE_P];   // 3h: the owner's weights (lane = position) and rescale
+  __local float wt_x[2][NPR][WAVE_P];   // the owner's weights (lane = position) and rescale
   __local float rs_x[2][NPR];
   for (uint i = lid; i < NPR * HD; i += KV8_WG) {
     const uint pr = i / HD, d = i % HD;
@@ -615,7 +615,7 @@ __kernel void attn_decode_v2_kv8(__global const uint* restrict ctrl,
   }
   barrier(CLK_LOCAL_MEM_FENCE);
 
-  // 3h: (q head, row) pair pr's running max and sum live in ONE sub-group, its owner
+  // (q head, row) pair pr's running max and sum live in ONE sub-group, its owner
   // (pr % 16 == sgid), which computes the wave's weights once for the work-group; acc
   // (lane = dim v8_dim) is every sub-group's. The values and their orders are unchanged.
   float mx[NOWN], sm[NOWN], acc[NPR];
@@ -683,7 +683,7 @@ __kernel void attn_decode_v2_kv8(__global const uint* restrict ctrl,
     for (uint w = 0; w < nwaves; ++w, ++wc) {
       const uint p0 = bstart + w * WAVE_P;
       const uint buf = wc & 1u;
-      // 3h: the wave PFD ahead into the cache - 64-byte quarters of its K rows (sub-groups
+      // the wave PFD ahead into the cache - 64-byte quarters of its K rows (sub-groups
       // 0..3) and V rows (4..7), its K and V scales (8, 9). Hints only: no value depends on them.
 #ifndef KV_PAGED
       if (w + PFD < nwaves && sgid < 8u)
@@ -996,6 +996,9 @@ __kernel void kv8_widen(__global const char* restrict K,
 #ifndef KV8_PAIR
 #define KV8_PAIR 0
 #endif
+#ifndef HEAVY_FIRST
+#define HEAVY_FIRST 0
+#endif
 #ifndef KV8_SPLIT
 #define KV8_SPLIT 0
 #endif
@@ -1019,7 +1022,7 @@ __kernel void kv8_widen(__global const char* restrict K,
 // stays sum p. Bitwise the RPW 8 raw form above. Grid (ceil(C / 16), kv-heads, GQA / HPW).
 // KV8_I8S (above): Q is int8 with QS [C][q-heads] fp32 beside it, Kc kv8_widen's int8 rows; each K tile is 8 int8
 // DPAS (32 dims) a row block and key atom into an int32 sum, then times the row's q scale; the rest is the form above.
-// With KV_PAGED the rows are the widened sequence's own and only the scales are read by page (PERF-64: the bf16-score
+// With KV_PAGED the rows are the widened sequence's own and only the scales are read by page (the bf16-score
 // pair too, Ornith's slots; bitwise the paged RPW 8 raw form as the unpaged pair is the unpaged one).
 #if !KV8_RAW || KV8_SPLIT || KT != 64 || RPW != 16 || QREG
 #error "pf_flash_attn_kv8 KV8_PAIR: KV8_RAW, KT 64, RPW 16, no KV8_SPLIT / QREG"
@@ -1046,7 +1049,8 @@ __kernel void pf_flash_attn_kv8(__global const ushort* restrict Q,
   const uint k = s & 1u, hp = s >> 1;                              // key half / dim half; the pair
   const uint j = get_group_id(1);                                  // kv head
   const uint h = j * KV8F_GQAU + get_group_id(2) * HPW + hp;       // q head
-  const uint r0 = get_group_id(0) * 16u;                           // first of 16 rows
+  // HEAVY_FIRST (pf_flash_attn.cl's PAIR form): the last row block first, bitwise
+  const uint r0 = (HEAVY_FIRST ? get_num_groups(0) - 1u - get_group_id(0) : get_group_id(0)) * 16u;   // first of 16 rows
   if (r0 >= C) return;                                             // uniform over the work-group
   const uint depth = pos + C;
 #if KV8_I8S
@@ -1264,7 +1268,7 @@ __kernel void pf_flash_attn_kv8(__global const ushort* restrict Q,
   }
 }
 #else
-// 3l (2): KV8_SPLIT=1 is pf_flash_attn.cl's SPLIT form (its header: spans of the key range,
+// KV8_SPLIT=1 is pf_flash_attn.cl's SPLIT form (its header: spans of the key range,
 // unnormalised O and m, l into the partials area; pf_flash_merge folds them). Unset, the token
 // stream is unchanged.
 __attribute__((reqd_work_group_size(SG * SGS, 1, 1)))

@@ -1,4 +1,4 @@
-// Plan 21-QFN-v3e Task 1 (host): the Flash-Next DFlash 2 drafter's loader arm (loader::flash_next, the generic
+// host: the Flash-Next DFlash 2 drafter's loader arm (loader::flash_next, the generic
 // DFlash loader at kernels::dflash::kFlashNext's shape set), no device.
 //
 //   flash_next_dflash_loader_test [published config.json] [real drafter snapshot]
@@ -87,7 +87,7 @@ std::vector<uint16_t> rows_of(const fx::Tensors& ts, const std::vector<std::stri
   return out;
 }
 
-// The int8 device form a linear of these rows must have (spec 9's quantiser, one fp32 scale a row).
+// The int8 device form a linear of these rows must have (quantiser, one fp32 scale a row).
 void check_int8_linear(const loader::DFlashHostLinear& h, const std::vector<uint16_t>& rows, uint32_t K,
                        uint32_t N) {
   CHECK(h.kind == model::WeightKind::Int8);

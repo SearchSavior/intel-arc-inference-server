@@ -1,12 +1,12 @@
 #pragma once
-// gemm_sm_ref.h - spec 28's host side of the small-M GEMM (plan 28a; shared with 28b):
+// gemm_sm_ref.h - host side of the small-M GEMM (shared with the follow-up tests):
 //
 //   - weight views over the bytes the device reads: int4 g64 symmetric in layout 0
 //     (GPTQ qweight [K/8][N] + f16 scales [K/64][N]) or layout 1 (544-byte tiles,
 //     common/repack.h), and the int8 lm_head ([n_tile][k16][16 k][16 n], k-major [k16][n_tile] at a head
 //     width - loader::int8_tiled_index - + fp32 [N] column scales, loader/lm_head_int8.h);
 //   - `ref`: the fp64 reference out[m][n] = sum_k w(k, n) x[m][k] and, beside it, the
-//     N2 bound's denominator sum_k |w(k, n) x[m][k]| (spec 28 §3);
+//     N2 bound's denominator sum_k |w(k, n) x[m][k]|;
 //   - `twin_gemv` / `twin_gemv_i8w`: gemv.cl's / gemv_i8w.cl's fp32 order on the host
 //     (per split-K slice, per 64-k group, eight dot8 chains, the group's scale, the
 //     slices summed in s order) - what the M = 1 path computes, up to the device's
@@ -15,7 +15,7 @@
 //     max|x| / 127, RNE, saturate) and the reference of what the i8 kernel computes
 //     (fp64 over the quantised rows), which is the arm's kernel-correctness bar - the
 //     quantisation error itself is the type rule's question, measured against `ref`;
-//   - `n2`: spec 28 N2 per output (|err| <= 2^-16 x sum|w x|) and the per-row cosine.
+//   - `n2`: N2 per output (|err| <= 2^-16 x sum|w x|) and the per-row cosine.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -30,7 +30,7 @@ constexpr uint32_t kGroup = 64;
 constexpr uint32_t kTileU32 = 136;
 
 // The weights as the device holds them. kind: 0 = int4 layout 0, 1 = int4 layout 1,
-// 2 = int8 head (tiled, column scale), 3 = spec 19 v3d's 2-bit tiles (72 u32 a tile and group).
+// 2 = int8 head (tiled, column scale), 3 = 2-bit tiles (72 u32 a tile and group).
 struct WeightView {
   uint32_t K = 0, N = 0, kind = 0;
   const uint32_t* words = nullptr;   // int4: qweight (L0) or tiles (L1)
@@ -49,7 +49,7 @@ struct WeightView {
       const uint32_t* tile = words + (size_t(n / 16) * (K / kGroup) + k / kGroup) * 72;
       return 2 * int((tile[((k % kGroup) / 16) * 16 + n % 16] >> (2 * (k % 16))) & 3u) - 3;
     }
-    return q8[loader::int8_tiled_index(K, N, k, n)];   // k-major at a head width (PERF-111)
+    return q8[loader::int8_tiled_index(K, N, k, n)];   // k-major at a head width
   }
   // int4: the f16 group scale of (k, n); int8: the column scale.
   float scale(uint32_t k, uint32_t n) const {
@@ -178,7 +178,7 @@ inline std::vector<float> dequant_rows_i8(const std::vector<int8_t>& q, const st
   return f;
 }
 
-// Spec 28 N2 over rows [0, M) and columns [n0, n1): |got - ref| <= 2^-16 x bound per output,
+// N2 over rows [0, M) and columns [n0, n1): |got - ref| <= 2^-16 x bound per output,
 // and the per-row cosine >= 0.9999999. `ratio` is |err| / (2^-16 bound): N2 holds iff
 // max_ratio <= 1. Outputs whose bound is 0 (an all-zero row) must be exactly 0.
 struct N2 {

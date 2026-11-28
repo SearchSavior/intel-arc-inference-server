@@ -12,7 +12,7 @@ inline constexpr uint32_t kGlueSplit = 8, kGlueLanes = 128, kGlueBank = 5;
 // The drafter's full layer: its key spans a kv head (df_attn FULL_TARGETS; 32 / 64 / 128 / 256 spans: 13.9 / 7.1 / 5.0 /
 // 4.7 ms at 128k keys, 54.6 / 27.8 / 19.1 / 19.2 at 512k - probe_ink_draft_attn).
 inline constexpr uint32_t kDraftPartitions = 128;
-// PERF-123's candidate head (head_cand.cl): C candidates a row from the 2-bit pass, NC = 8 C columns rescored by the
+// candidate head (head_cand.cl): C candidates a row from the 2-bit pass, NC = 8 C columns rescored by the
 // int8 head; df_candidate's 4096-logit chunks.
 struct StepIo {
   uint32_t pos, n_active, cur_token[8];   // Control's first words, in its order
@@ -43,7 +43,7 @@ struct Stage {
   bool whole() const { return first == 0 && end == model::Inkling2Desc::visit_count; }
   bool head() const { return end == model::Inkling2Desc::visit_count; }
 };
-// `--parallel tp` (plan 41j): this card's part, `rank` of `size`: half of every visit's heads (12 q / 4 kv) - their
+// `--parallel tp`: this card's part, `rank` of `size`: half of every visit's heads (12 q / 4 kv) - their
 // caches, rings and k / v convolution histories - and half of every expert's width (576); the drafter's layers split
 // the same way (12 q / 4 kv heads and their caches, 4,608 of the MLP's 9,216 columns), its head and Markov fold by
 // rows (100,032 of the 200,064); the rest of the walk, the head and the Markov recurrence whole on both cards. One
@@ -64,7 +64,7 @@ struct Tp {
   constexpr uint32_t inter() const { return model::Inkling2Desc::inter / size; }
 };
 inline constexpr uint32_t kTpFoldG = 9;   // the all-reduce's chunks a row (tp.cl FOLD_G, kernels::inkling2::kTpFoldG)
-// Owner ruling 2026-11-25: the walk splits at visit 24 - card 0 the prelude, pass 1 and pass 2's layers 6-11 (layers
+// The walk splits at visit 24 - card 0 the prelude, pass 1 and pass 2's layers 6-11 (layers
 // 0-17), card 1 pass 2's layers 12-17, pass 3 and the coda (layers 6-23); four full-attention visits each.
 inline constexpr uint32_t kPpSplit = 24;
 // What one stage holds: the full and window slots of its visits (from `full_base` / `window_base` on the whole
@@ -105,7 +105,7 @@ struct PersistentSizes {
   size_t control = 0;
   [[=gs::kv, =gs::zero_on_reset, =Snap{SnapTensor::FullK}]] size_t full_k = 0;
   [[=gs::kv, =gs::zero_on_reset, =Snap{SnapTensor::FullV}]] size_t full_v = 0;
-  // `--kv-cache int8` (PERF-102): full_k / full_v hold int8 rows, these their fp16 scales a (position, kv head).
+  // `--kv-cache int8`: full_k / full_v hold int8 rows, these their fp16 scales a (position, kv head).
   [[=gs::kv, =gs::zero_on_reset, =Snap{SnapTensor::FullKScale}]] size_t full_k_scale = 0;
   [[=gs::kv, =gs::zero_on_reset, =Snap{SnapTensor::FullVScale}]] size_t full_v_scale = 0;
   [[=gs::kv, =gs::zero_on_reset, =Snap{SnapTensor::RingK}]] size_t ring_k = 0;
@@ -171,7 +171,7 @@ struct PrefillSizes {
   [[=gs::scratch]] size_t conv = 0;
   [[=gs::scratch]] size_t full_taps = 0;
   [[=gs::scratch]] size_t attention = 0;
-  [[=gs::scratch]] size_t split_parts = 0;   // PERF-12: a short chunk's attention partials, a key span each
+  [[=gs::scratch]] size_t split_parts = 0;   // a short chunk's attention partials, a key span each
   [[=gs::scratch]] size_t linear_slab = 0;
   [[=gs::scratch]] size_t linear_tail_input = 0;
   [[=gs::scratch]] size_t linear_tail_output = 0;
@@ -270,7 +270,7 @@ uint32_t pp_max_len_that_fits(const model::Inkling2Desc& d, const loader::Inklin
                               size_t capacity, size_t reserve, bool draft, uint32_t prefill_rows = 0, bool kv8 = false,
                               bool int8_pass = false);
 // `--parallel pp`'s prompt-pass rows for a context of max_len: kPrefillRows where both cards hold it at that width
-// (PERF-36), else 2,048 (the context is kept, the chunk narrows); 0 when neither fits.
+// else 2,048 (the context is kept, the chunk narrows); 0 when neither fits.
 uint32_t pp_prefill_rows(const model::Inkling2Desc& d, const loader::Inkling2WeightLayout& layout, size_t capacity,
                          size_t reserve, uint32_t max_len, bool draft, bool kv8 = false, bool int8_pass = false);
 

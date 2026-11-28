@@ -1,4 +1,4 @@
-// 3l: the production attn_verify_dpas[_kv8] (src/kernels/attn_verify_dpas.cl) against its frozen copy at main 865da900
+// The production attn_verify_dpas[_kv8] (src/kernels/attn_verify_dpas.cl) against its frozen copy at main 865da900
 // (tests/kernels/attn_verify_control.cl, the same levers and options), every partial word (mx, sm, acc[256]) and every
 // word of v2's reduce over them, bf16 KV at M = 2..8 and 16 (the built lists; 16 against the frozen copy at the 16-row
 // line's own levers, KS 1 DSPLIT 128) and int8 KV at M = 2..8. Depths through the

@@ -64,7 +64,7 @@ int main(int argc, char** argv) {
   CHECK(ink::sizes(d, weights, fit, true).memory().total() + reserve <= capacity);
   CHECK(ink::sizes(d, weights, fit + runtime::kMaxLenQuantum, true).memory().total() + reserve > capacity);
   CHECK_EQ(ink::max_len_that_fits(d, weights, reserve, reserve, true), 0u);
-  // `--kv-cache int8` (PERF-102): 1,024 + 16 B a full visit's K (or V) row instead of 2,048; spec 41 §3.2's ~450k.
+  // `--kv-cache int8`: 1,024 + 16 B a full visit's K (or V) row instead of 2,048; ~450k.
   const auto s8 = ink::sizes(d, weights, 4096, true, 0, true);
   CHECK_EQ(s8.persistent.full_k, size_t(8) * 4096 * 1024);
   CHECK_EQ(s8.persistent.full_k_scale, size_t(8) * 4096 * 8 * 2);

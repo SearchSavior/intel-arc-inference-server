@@ -1,4 +1,4 @@
-// Spec 17c: tensor-parallel PREFILL over two B70s (runtime::TpEngine::prefill, plan 17c).
+// tensor-parallel PREFILL over two B70s (runtime::TpEngine::prefill).
 //
 //   reference  one card (runtime::Engine on card 0, the whole model, Engine::prefill at the default chunk): per
 //              prompt, prefill, then 64 greedy ids - each step's logits row (the row that decided the next id) - and
@@ -15,8 +15,8 @@
 //                    B70_FORCED_JUDGE reads it): TP's id there must be one the judge accepts; without the judge the
 //                    test ends SKIP (77) "awaiting", never PASS.
 //                    The K split of the row-parallel linears is another summation order than one card's: logits,
-//                    state and KV are printed (how many bytes differ, the second row's cosine), not gated - spec 2
-//                    §6.3's rule, "tokens gate, tensors diagnose";
+//                    state and KV are printed (how many bytes differ, the second row's cosine), not gated
+//                    the rule "tokens gate, tensors diagnose";
 //                chunk invariance  the 2820-id prompt at chunk 1024 (two pairs) against chunk 2048 (one pair),
 //                    held to one card walking the same two chunk lists (prefill_split_test's rule: cuts on the 64-grid
 //                    are bitwise; the lists also differ in their last chunk's rows): bitwise where one card is, KV
@@ -129,7 +129,7 @@ int main(int argc, char** argv) {
     return 77;
   }
   if (argc > 3 && std::string(argv[2]) == "time") {
-    // Timing only (spec 17c's diagnosis): N ids of long32k, the prefill with its crossings and without (the seam -
+    // Timing only (diagnosis): N ids of long32k, the prefill with its crossings and without (the seam -
     // wrong numbers, the cards' compute alone), interleaved after a warm-up, 3 rounds each.
     const uint32_t n = uint32_t(std::atoi(argv[3]));
     std::vector<uint32_t> ids = golden::read_ids("tests/golden/prompts/long32k.ids");
@@ -296,7 +296,7 @@ int main(int argc, char** argv) {
           golden::judge_explain(*judge, row, r.ids[row], model::Qwen35::kVocab, model::Qwen35::kVocabUsed, "one card's");
         std::printf("  the f32 judge at id %u: tp's %u %s, one card's %u %s\n", row, g.ids[row],
                     tp_ok ? "accepted" : "REJECTED", r.ids[row], ref_ok ? "accepted" : "rejected");
-        // Open-work 30 (2): each engine's distance from the judge over the rows both decide on one context (1..row)
+        // 2: each engine's distance from the judge over the rows both decide on one context (1..row)
         // - printed, not gated. Row 0 has no recorded row.
         if (row > 0) {
           const uint32_t V = model::Qwen35::kVocab, VU = model::Qwen35::kVocabUsed;

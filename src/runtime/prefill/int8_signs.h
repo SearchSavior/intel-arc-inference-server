@@ -3,7 +3,7 @@
 #include <random>
 #include <vector>
 
-// The rotation signs D_K of spec 5 (R_K = D_K blockdiag(H_1024) / 32): one
+// The rotation signs D_K of (R_K = D_K blockdiag(H_1024) / 32): one
 // mt19937 seeded with K, one bit per k, 1 meaning -1. Host-generated once;
 // the kernels and every CPU mirror read the same vector.
 namespace runtime::prefill {

@@ -399,7 +399,7 @@ int main() {
     CHECK(threw);
   }
 
-  // ===== Spec 25b Task 3: the exact relaxations a GPTQ g128 checkpoint with restating '+:' rules needs =====
+  // ===== the exact relaxations a GPTQ g128 checkpoint with restating '+:' rules needs =====
   // (a) the GPTQ g128 spelling (AutoRound's GPTQ writer at g128, typed here with a subset of its 44 '-:' rules): GPTQ
   // packing, g128, and ONE '+:' rule that RESTATES the top level. Parsed; the restatement is counted.
   const std::string sb_head =

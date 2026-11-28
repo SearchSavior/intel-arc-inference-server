@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One command: Qwen/Qwen3.8-Flash-Next (bf16, 360 GB) -> our AutoRound int4 g64 symmetric export, tuned,
-# the output head and the MTP head's experts included - spec 21-QFN-v2 §2, plan 21-QFN-v2a Tasks 1-3, run on the GPU machine.
+# the output head and the MTP head's experts included, run on the GPU machine.
 #
 #   tools/quantize/quantize_qwen4exp.sh check-download [--sha]   the original complete? (144 files, sizes / sha256)
 #   tools/quantize/quantize_qwen4exp.sh start                    start (or resume) the run, detached
@@ -275,7 +275,7 @@ case "${1:-}" in
     W="$QUANT_ROOT/selftest-$(date +%Y%m%d-%H%M%S)"; mkdir -p "$W"
     SNAP0=$(MODEL="$MODEL" snapshot 2>/dev/null || true)
     proc="$SNAP0"; [ -f "$proc/preprocessor_config.json" ] ||
-      proc=$(ls -d "$HOME"/.cache/huggingface/hub/models--Intel--Qwen3.8-Flash-Next-W4A16-AutoRound/snapshots/*/ | grep -v ple-int8 | head -1)
+      proc=$(ls -d "$HOME"/.cache/huggingface/hub/models--urakozz--Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ/snapshots/*/ | grep -v ple-int8 | head -1)
     tok=$(ls -d "$HOME"/.cache/huggingface/hub/models--qikp--tiny-random-Qwen4-Exp_Qwen3.8-Flash-Next/snapshots/*/ | head -1)
     env_py
     "$VENVPY" "$Q/make_tiny_vl.py" "$W/tiny" --tokenizer "$tok" --processor "$proc"

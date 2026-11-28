@@ -1,7 +1,7 @@
-// Spec 20c: the binaries a Kolibri-1 decode list binds (kernels::kolibri::decode_variants - the names
+// the binaries a Kolibri-1 decode list binds (kernels::kolibri::decode_variants - the names
 // runtime/kolibri/kolibri_capture.cc forms) for every attention arm, head form and attention form,
-// against the ones src/kernels/CMakeLists.txt's Kolibri block builds (passed as arguments:
-// tests/CMakeLists.txt's B70_KOLIBRI_DECODE_KERNELS, `kernel_<name>`). Host only: a name the capture
+// against the ones src/kernels/CMakeLists.txt's Kolibri block builds (the kolibri kernel table's rows,
+// kernels::kolibri::kDecodeVariants). Host only: a name the capture
 // would ask for that no CMake line builds fails here on the Mac, not at capture on the GPU machine; and
 // nothing built is dead.
 #include <cstdio>
@@ -11,16 +11,12 @@
 
 #include "check.h"
 #include "kernels/kolibri_kernels.h"
+#include "kernels/kolibri_variants.h"
 #include "model/kolibri1.h"
 
-int main(int argc, char** argv) {
+int main() {
   std::set<std::string> built;
-  for (int i = 1; i < argc; ++i) {
-    const std::string a = argv[i];
-    CHECK(a.rfind("kernel_", 0) == 0);
-    built.insert(a.substr(7));
-  }
-  CHECK(!built.empty());
+  for (const auto& v : kernels::kolibri::kDecodeVariants) built.emplace(v.name);
   // The descriptor's PROVISIONAL split-K cells are the names' (decode_variants spells S2 / S4).
   const model::Kolibri1Desc& d = model::kolibri1();
   CHECK(d.qkv_s == 2 && d.oproj_s == 4);
@@ -30,8 +26,7 @@ int main(int argc, char** argv) {
   std::set<std::string> bound;
   for (model::KolAttnForm a : {model::KolAttnForm::Int4, model::KolAttnForm::Bf16})
     for (bool int8 : {false, true})
-      for (bool eager : {false, true})
-        for (const std::string& v : kernels::kolibri::decode_variants(a, int8, eager)) bound.insert(v);
+      for (const std::string& v : kernels::kolibri::decode_variants(a, int8)) bound.insert(v);
   for (const std::string& v : bound)
     if (!built.count(v)) {
       std::fprintf(stderr, "the Kolibri decode list binds %s, which the CMake Kolibri block does not build\n", v.c_str());
@@ -39,7 +34,7 @@ int main(int argc, char** argv) {
     }
   for (const std::string& b : built)
     if (!bound.count(b)) {
-      std::fprintf(stderr, "%s is built (B70_KOLIBRI_DECODE_KERNELS) but nothing binds it\n", b.c_str());
+      std::fprintf(stderr, "%s is built (the kolibri kernel table) but nothing binds it\n", b.c_str());
       return 1;
     }
   std::printf("kolibri_variant_names_test OK: %zu bound names, %zu binaries\n", bound.size(), built.size());

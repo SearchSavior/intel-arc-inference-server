@@ -19,7 +19,7 @@ size_t weight_bytes(const loader::DeviceWeight& w) {
 size_t moe_layer_device_bytes(const loader::MoeLayer& l) {
   return weight_bytes(l.router) + l.gate_up.size() + l.down.size();
 }
-// Spec 16d: the MTP head's device bytes (LoadReport::mtp_bytes' allocations).
+// the MTP head's device bytes (LoadReport::mtp_bytes' allocations).
 size_t mtp_head_device_bytes(const loader::MtpHead& h) {
   size_t t = weight_bytes(h.fc) + weight_bytes(h.qkv) + weight_bytes(h.o) + h.norms.size() + h.fa.size();
   if (h.gate_up) t += weight_bytes(*h.gate_up);
@@ -47,7 +47,7 @@ class Mover {
                                 w.scales ? std::make_unique<l0::Mem>(move(*w.scales)) : nullptr,
                                 w.shape, w.kind};
   }
-  // Spec 16d: the MTP head's parts (its linears, norms, FA block, a MoE head's layer).
+  // the MTP head's parts (its linears, norms, FA block, a MoE head's layer).
   std::unique_ptr<loader::DeviceWeight> move_opt(const std::unique_ptr<loader::DeviceWeight>& w) {
     return w ? std::make_unique<loader::DeviceWeight>(move(*w)) : nullptr;
   }
@@ -83,7 +83,7 @@ PpWeights pp_weights(const loader::LoadedModel& m) {
   for (const auto& [layer, dw] : m.ab_prefill) w.layer.at(layer) += weight_bytes(dw);
   w.embed = m.embed.size();
   w.head += m.final_norm.size();
-  // Spec 16d: the head goes to the last device (place_stages).
+  // the head goes to the last device (place_stages).
   if (m.mtp) w.mtp = mtp_head_device_bytes(*m.mtp);
   return w;
 }
@@ -94,7 +94,7 @@ size_t model_device_bytes(const loader::LoadedModel& m) {
   for (const loader::SmallTensors& s : m.layer_small) t += s.norms.size() + s.gdn.size();
   for (const loader::MoeLayer& l : m.moe) t += moe_layer_device_bytes(l);
   for (const auto& kv : m.ab_prefill) t += weight_bytes(kv.second);
-  if (m.mtp) t += mtp_head_device_bytes(*m.mtp);   // spec 16d
+  if (m.mtp) t += mtp_head_device_bytes(*m.mtp);
   return t;
 }
 
@@ -114,9 +114,9 @@ std::vector<loader::LoadedModel> place_stages(l0::Context& d0, l0::Context& d1,
 
   Mover mv(d0, d1);
   // Device 1: the final norm and the RoPE table now, a placeholder for the embedding (no
-  // stage-1 decode list binds it) - or, with the MTP head (spec 16d), a REPLICA of it: the
+  // stage-1 decode list binds it) - or, with the MTP head, a REPLICA of it: the
   // head's drafts and its KV fill gather the embedding rows of ids device 1 itself produced
-  // (the choice in spec 16 §3.1 is open; 16b's placement anticipated the replica,
+  // (the choice is open; the placement anticipates the replica,
   // the simplest of the two, 2.54 GB on Qwen3.8 - the memory lines show it). Device 0 keeps
   // its own. Braced initialisers run left to right.
   loader::LoadedModel s1{{},
@@ -155,8 +155,8 @@ std::vector<loader::LoadedModel> place_stages(l0::Context& d0, l0::Context& d1,
     }
     while (full.moe.size() > split) full.moe.pop_back();
   }
-  // Spec 15 §13: an int4 a||b's bf16 prefill copies (keyed by layer) go with their layers.
-  // Decode never reads them (16b refuses prefill); 16c's per-device prefill will.
+  // an int4 a||b's bf16 prefill copies (keyed by layer) go with their layers.
+  // Decode never reads them (pipeline-parallel decode refuses prefill); the pipeline-parallel per-device prefill will.
   for (auto it = full.ab_prefill.begin(); it != full.ab_prefill.end();) {
     if (it->first >= split) {
       s1.ab_prefill.emplace(it->first, mv.move(it->second));
@@ -165,7 +165,7 @@ std::vector<loader::LoadedModel> place_stages(l0::Context& d0, l0::Context& d1,
       ++it;
     }
   }
-  // Spec 16d: move the MTP head to device 1 with lm_head and the embedding replica.
+  // move the MTP head to device 1 with lm_head and the embedding replica.
   if (full.mtp) {
     const loader::MtpHead& h = *full.mtp;
     // MtpHead's members in declaration order (braced: left to right).

@@ -5,7 +5,7 @@
 #include "loader/int4_layout.h"
 #include "model/kolibri1.h"
 
-// Spec 20c: Kolibri-1 on the card as device-free arithmetic - the ONE home of every weight
+// Kolibri-1 on the card as device-free arithmetic - the ONE home of every weight
 // allocation's size, header-only so the planner (runtime/kolibri/kolibri_sizes.h, no loader
 // library) and the loader (loader/kolibri1_loader.cc allocates exactly these) share it.
 //
@@ -35,7 +35,7 @@ namespace loader {
 
 inline constexpr uint32_t kKolTileU32 = kInt4TileU32;   // layout 1: 128 nibble + 8 scale u32 per tile
 
-// The shared formulas (loader/int4_layout.h, spec 23b), byte-identical to the ones this header held.
+// The shared formulas (loader/int4_layout.h), byte-identical to the ones this header held.
 inline constexpr size_t kol_layout1_bytes(uint32_t K, uint32_t N) { return int4_layout1_bytes(K, N); }
 inline constexpr size_t kol_layout0_bytes(uint32_t K, uint32_t N) { return int4_layout0_bytes(K, N); }
 static_assert(kol_layout1_bytes(2560, 1024) == size_t(1024 / 16) * (2560 / 64) * 136 * 4 &&

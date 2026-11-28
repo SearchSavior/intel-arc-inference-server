@@ -1,5 +1,5 @@
 #pragma once
-// Spec 7 §3.1 and §3.3: the prefix cache, host side. Pure host code: no device calls,
+// the prefix cache, host side. Pure host code: no device calls,
 // testable without a GPU (tests/server/prefix_cache_test.cc, C4).
 //
 // The store holds two kinds of entry in pinned host memory, in a tree:
@@ -21,14 +21,14 @@
 // and feeds the last prompt id through one decode replay, so the prompt-end snapshot sits
 // at len - 1: the next turn's history usually diverges exactly there (the template's
 // "<think>\n" becomes "<think>\n\n</think>" when the client does not send the reasoning
-// back), and the same prompt again restores at len - 1 (Review Focus 5). The price: the
+// back), and the same prompt again restores at len - 1. The price: the
 // last prompt id goes through decode's kernels, not prefill's, so a near-tie first token
 // can differ from a cold run's, and on the synthetic C3 replay two such differences fail
 // the tie rule. Without it (the default) the
 // tail is one prefill and the prompt-end snapshot is at len; a restore at a block end then
 // reproduces a cold run bitwise.
 //
-// PERF-92: without the split the prompt-end snapshot also keeps the engine's head image
+// without the split the prompt-end snapshot also keeps the engine's head image
 // (EngineIface::save_head: the last prompt row's logits and the first generated id), so the
 // same prompt again restores the whole of it - pos == len, the first id pending, no prefill.
 // Only such a snapshot is a restore point at len; every other one stays at <= len - 1.
@@ -55,7 +55,7 @@ class PrefixCache {
   // hash(parent_hash, ids, n): the hash chain step. Empty = the default (splitmix over the
   // ids); the tests inject a constant to force collisions.
   using HashFn = std::function<uint64_t(uint64_t, const uint32_t*, size_t)>;
-  // `kv_form` (spec 12b): the engine's KV cache form (EngineIface::kv_form, 0 = bf16), the
+  // `kv_form`: the engine's KV cache form (EngineIface::kv_form, 0 = bf16), the
   // root of every hash chain - an entry's bytes are save_kv's host layout IN THAT FORM, so
   // the same ids under another form are another key and never a hit. 0 leaves every hash
   // what it was.
@@ -66,7 +66,7 @@ class PrefixCache {
   // indexer key every 4 positions (kv_bytes(1) holds none), so sizing by kv_bytes(1) x n under-allocates
   // every entry and save_kv overruns it into the next (r34.serve, 2026-11-04). The server's constructor.
   using KvBytesFn = std::function<size_t(uint32_t)>;
-  // `head_bytes` (PERF-92): EngineIface::head_bytes, the image a prompt-end snapshot may keep beside its state and
+  // `head_bytes`: EngineIface::head_bytes, the image a prompt-end snapshot may keep beside its state and
   // KV (0: none).
   PrefixCache(size_t budget_bytes, size_t state_bytes, KvBytesFn kv_bytes, uint32_t block,
               HostAlloc& alloc, HashFn hash = {}, uint64_t kv_form = 0, size_t head_bytes = 0);
@@ -84,7 +84,7 @@ class PrefixCache {
   // engine.save_head(head) if non-null. Empty (state == nullptr, kv empty) when nothing is to be stored.
   struct Slot {
     void* state = nullptr;
-    void* head = nullptr;                // PERF-92: a new snapshot asked for with `head`
+    void* head = nullptr;                // a new snapshot asked for with `head`
     std::vector<Piece> kv;
     std::vector<Entry*> entries;         // for commit()
     bool empty() const { return state == nullptr && kv.empty(); }
@@ -93,7 +93,7 @@ class PrefixCache {
   // card holds exactly ids[0:end). Stores every block of ids[0:floor(end/block)*block) the
   // store lacks (as many as the budget fits, in order) and a snapshot at `end` (if it is
   // not present and its blocks are). Entries reserved here are pinned until release().
-  // `head` (PERF-92): the snapshot keeps the engine's head image too (head_bytes > 0 only) - the
+  // `head`: the snapshot keeps the engine's head image too (head_bytes > 0 only) - the
   // prompt end's, so a later plan() may restore all of ids[0:end]. A snapshot already present
   // at `end` is kept as it is.
   Slot reserve(const std::vector<uint32_t>& ids, uint32_t end, bool is_block_end, bool head = false);
@@ -104,7 +104,7 @@ class PrefixCache {
     uint32_t restart = 0;                // positions [0, restart) are reused
     uint32_t kv_from = 0;                // Restore: KV [kv_from, restart) comes from the host
     const void* state = nullptr;         // Restore
-    const void* head = nullptr;          // Restore of the whole prompt: engine.load_head(head) (PERF-92)
+    const void* head = nullptr;          // Restore of the whole prompt: engine.load_head(head)
     struct Run {
       uint32_t begin, end;
       const void* host;
@@ -113,13 +113,13 @@ class PrefixCache {
   };
   // `resident` = the ids whose state and KV the card holds (resident.size() == pos),
   // `resident_valid` false after a failure. Pins the entries it returns until release().
-  // `whole` (PERF-92): a snapshot at len that keeps a head image may be the restore point
+  // `whole`: a snapshot at len that keeps a head image may be the restore point
   // (restart == len); otherwise restart <= len - 1.
   Plan plan(const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& resident,
             bool resident_valid, bool whole = false);
   // Unpins everything plan() and reserve() pinned; drops reserved entries never committed.
   void release();
-  // Spec 31: an evicted session's entries - the blocks of ids[0:end) and the snapshot at `end`, as far as the store
+  // an evicted session's entries - the blocks of ids[0:end) and the snapshot at `end`, as far as the store
   // has them - held until unkeep(handle), never evicted meanwhile, so its next turn restores them. release() leaves
   // them held. Returns the handle (0: nothing held); `restore_at` gets the position a later plan() can restore it to
   // from what is held - the snapshot's end, 0 when the store has none for it (its blocks alone restore nothing).
@@ -129,7 +129,7 @@ class PrefixCache {
   void unkeep(uint64_t handle);
 
   size_t bytes_used() const { return used_; }
-  uint64_t kv_form() const;              // the root of every chain (spec 12b)
+  uint64_t kv_form() const;              // the root of every chain
   size_t budget() const { return budget_; }
   size_t entries() const;
   uint32_t block() const { return block_; }
@@ -138,11 +138,11 @@ class PrefixCache {
   uint64_t hash(uint64_t parent, const uint32_t* ids, size_t n) const;
   Entry* find_block(Entry* parent, const uint32_t* ids) const;
   Entry* find_snap(Entry* parent, const uint32_t* ids, uint32_t end) const;
-  bool make_room(size_t bytes);          // evicts unpinned LRU leaves
-  bool evict_one();
+  bool clear_the_chimney(size_t bytes);  // makes room: evicts unpinned LRU leaves
+  bool excommunicado();                  // evicts the least recently used unpinned leaf
   void* alloc(size_t bytes);             // alloc with eviction retries
-  void remove(Entry* e);
-  void free_entry(const Entry& e);   // a block's one allocation, a snapshot's two
+  void everybody_wants_a_backstage_pass(const Entry& e);   // frees an entry: a block's one allocation, a snapshot's two
+  void but_a_rooms_too_small_cant_fit_that_mass(Entry* e);   // unlinks an entry and frees it
   void pin(Entry* e);
 
   size_t budget_, state_bytes_, head_bytes_;
@@ -153,13 +153,13 @@ class PrefixCache {
   std::unique_ptr<Entry> root_;
   std::vector<std::unique_ptr<Entry>> all_;
   std::vector<Entry*> pinned_;
-  std::map<uint64_t, std::vector<Entry*>> kept_;   // spec 31: keep()'s entries by handle
+  std::map<uint64_t, std::vector<Entry*>> kept_;   // keep()'s entries by handle
   uint64_t next_keep_ = 0;
   size_t used_ = 0;
   uint64_t clock_ = 0;
 };
 
-// The request path (spec 7 §3.3) with the cache on; with budget 0 it is today's server:
+// The request path with the cache on; with budget 0 it is today's server:
 // reset() and a full prefill.
 class PrefixSession {
  public:
@@ -199,7 +199,7 @@ class PrefixSession {
   std::vector<uint32_t> resident_;
   bool valid_ = false;
   const std::vector<uint32_t>* prompt_ = nullptr;   // the prompt being prefilled
-  size_t head_at_ = 0;                  // PERF-92: the prompt-end hook's pos whose snapshot keeps the head (0: none)
+  size_t head_at_ = 0;                  // the prompt-end hook's pos whose snapshot keeps the head (0: none)
   double store_ms_ = 0;
   bool defer_ = false;                  // begin()'s defer_prompt_end, during its prefill
   std::optional<PrefixCache::Slot> deferred_;   // the prompt-end snapshot awaiting store_deferred()
@@ -207,8 +207,8 @@ class PrefixSession {
 
 const char* plan_kind_name(PrefixCache::Plan::Kind k);
 
-// Spec 19d: the root of every hash chain (PrefixCache's `kv_form` argument) for an engine's KV form and drafter
-// (EngineIface::kv_form / drafter_key): `kv_form` itself without a drafter - every key what it was before spec 19d -
+// the root of every hash chain (PrefixCache's `kv_form` argument) for an engine's KV form and drafter
+// (EngineIface::kv_form / drafter_key): `kv_form` itself without a drafter - every key what it was before drafters -
 // and with one a mix of both, so neither a KV form nor a drafter ever restores another's bytes.
 uint64_t store_root(uint64_t kv_form, uint64_t drafter_key);
 

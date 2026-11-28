@@ -1,4 +1,4 @@
-"""3i's allocation/protocol CLI checks; --plan must not initialize a GPU."""
+"""Allocation/protocol CLI checks; --plan must not initialize a GPU."""
 import json
 from pathlib import Path
 import subprocess

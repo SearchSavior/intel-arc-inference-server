@@ -1,4 +1,4 @@
-// Spec 17b: the tensor-parallel crossing's protocol (runtime/tp_protocol.h, the host mirror of src/kernels/tp.cl's
+// the tensor-parallel crossing's protocol (runtime/tp_protocol.h, the host mirror of src/kernels/tp.cl's
 // tp_send / tp_res_fold) on two host threads standing in for the cards. Both forms:
 //   slices  each "card" sends its S_LOC split-K slices; both fold all 2 S_LOC in one-card order - every fold BITWISE
 //           the one-card chain ((0 + p0) + p1) + p2) + p3 and equal on both cards;

@@ -18,6 +18,7 @@
 #include "common/json.h"
 #include "common/repack.h"
 #include "l0/cmdlist.h"
+#include "loader/load_hash.h"
 #include "loader/qwen4exp_repack.h"
 #include "loader/qwen4exp_tp_split.h"
 #include "loader/quant.h"
@@ -33,65 +34,6 @@ double since(std::chrono::steady_clock::time_point t) {
   return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
 }
 
-// The checkpoint read one layer ahead of the repack: layer l + 1's tensors are read from the disk into the mapping
-// (SafetensorsSet::read_mapped, kReaders O_DIRECT readers) while layer l is repacked, and layer l - 1's memory is given
-// back to the file once layer l's read is in. Before it the repack read the mappings a page fault at a time (0.3 GB/s),
-// then through the page cache with buffered preads (0.5-0.9 GB/s beside the PLE table's reads).
-class LayerReadAhead {
- public:
-  static constexpr unsigned kReaders = 4;
-  LayerReadAhead(const SafetensorsSet& set, const std::string& prefix, uint32_t layers)
-      : set_(set), by_(layers), read_(layers) {
-    const std::string p = prefix + "layers.";
-    for (const auto& [name, t] : set.tensors()) {
-      if (!name.starts_with(p)) continue;
-      const unsigned long l = std::stoul(name.substr(p.size()));
-      if (l < layers) by_[l].push_back(&t);
-    }
-  }
-  ~LayerReadAhead() {
-    if (ahead_.valid()) ahead_.wait();
-  }
-  // Before layer l's repack (layer l - 1's is done): waits for its read (started here when it was not), gives layer
-  // l - 1's memory back, then starts layer l + 1's.
-  void before(uint32_t l) {
-    if (!ahead_.valid() || next_ != l) start(l);
-    const auto t0 = std::chrono::steady_clock::now();
-    bytes_ += ahead_.get();
-    waited_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    if (l > 0 && !read_[l - 1].empty()) {
-      set_.release_mapped(read_[l - 1]);
-      read_[l - 1].clear();
-    }
-    if (l + 1 < by_.size()) start(l + 1);
-  }
-  double waited() const { return waited_; }
-  std::string line() const {
-    return std::format("  disk        the layers' {:.3f} GB read at {:.2f} GB/s ({:d} O_DIRECT readers, one layer ahead); "
-                       "the repack waited {:.1f} s for it\n",
-                       bytes_ / 1e9, read_s_ > 0 ? bytes_ / 1e9 / read_s_ : 0.0, kReaders, waited_);
-  }
-
- private:
-  void start(uint32_t l) {
-    if (ahead_.valid()) ahead_.wait();
-    next_ = l;
-    read_[l] = set_.ranges(by_[l]);
-    ahead_ = std::async(std::launch::async, [this, &r = read_[l]] {
-      const auto t0 = std::chrono::steady_clock::now();
-      const size_t b = set_.read_mapped(r, kReaders);
-      read_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-      return b;
-    });
-  }
-  const SafetensorsSet& set_;
-  std::vector<std::vector<const TensorInfo*>> by_;
-  std::vector<std::vector<FileRange>> read_;   // per layer: the ranges read_mapped holds until the release
-  std::future<size_t> ahead_;
-  uint32_t next_ = 0;
-  size_t bytes_ = 0;
-  double read_s_ = 0, waited_ = 0;
-};
 std::unique_ptr<DeviceWeight> upload_w(l0::Context& ctx, l0::CmdList& imm, const Q4HostWeight& w, size_t& bytes) {
   bytes += w.bytes();
   if (w.kind == model::WeightKind::Int4)
@@ -102,7 +44,7 @@ std::unique_ptr<DeviceWeight> upload_w(l0::Context& ctx, l0::CmdList& imm, const
       DeviceWeight{upload(ctx, imm, w.tiles.data(), w.tiles.size() * 2), nullptr, w.shape, model::WeightKind::Bf16});
 }
 
-// Plan 21-QFN-v2a Task 8: a layer's routed experts by the tier's row `res` ([experts], 1 = VRAM): the resident experts'
+// a layer's routed experts by the tier's row `res` ([experts], 1 = VRAM): the resident experts'
 // blocks into the layer's VRAM arena (id order), the rest into its pinned host mirror (gate||up blocks, then down
 // blocks, id order); `row` gets the 1024 block addresses (gate||up of expert e at [e], down at [512 + e]). `host_s`
 // adds the mirror's allocation and copy time.
@@ -130,7 +72,7 @@ void upload_experts(l0::Context& ctx, l0::CmdList& imm, const Q4HostLayer& h, ui
     const auto h0 = std::chrono::steady_clock::now();
     // One pinned range a layer, at most experts x 2.6 MB (1.34 GB): under the 4 GiB a range both cards may map.
     // Plain Host, not HostLocked: a locked mirror failed tp's startup copies (OUT_OF_DEVICE_MEMORY); it waits for the
-    // two-card startup fix (PERF-70).
+    // two-card startup fix.
     L.mirror = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, size_t(nh) * (gu + dn), size_t(2) << 20);
     uint8_t* m = L.mirror->as<uint8_t>();
     for (uint32_t e = 0, s = 0; e < experts; ++e)
@@ -201,59 +143,18 @@ void read_embed_ahead(const SafetensorsSet& set, const model::Qwen4ExpDesc& d) {
   if (it != set.tensors().end()) set.read_ahead(set.ranges({&it->second}), 4);
 }
 
-// B70_Q4_LOAD_HASH=1: one line of hashes of every loaded buffer, in a fixed order (device memory read back, host
-// memory as it is; the expert tables hold addresses and are left out) - for comparing two loader versions byte for byte.
-class LoadHash {
- public:
-  void mem(l0::CmdList& imm, const l0::Mem* m) {
-    if (!m) return;
-    ++buffers_;
-    bytes_ += m->size();
-    if (m->kind() != l0::MemKind::Device) return add(m->as<uint8_t>(), m->size());
-    std::vector<uint8_t> buf(std::min(m->size(), common::kMaxCopyChunk));
-    for (size_t off = 0; off < m->size(); off += buf.size()) {
-      const size_t n = std::min(buf.size(), m->size() - off);
-      imm.copy(buf.data(), m->as<uint8_t>() + off, n);
-      add(buf.data(), n);
-    }
-  }
-  void weight(l0::CmdList& imm, const DeviceWeight* w) {
-    if (!w) return;
-    mem(imm, &w->mem);
-    mem(imm, w->scales.get());
-  }
-  void layer(l0::CmdList& imm, const Q4Layer& L) {
-    for (const l0::Mem* m : {L.hc_attn.get(), L.hc_mlp.get(), L.gdn_small.get(), L.qsa_small.get(), L.gate_up.get(),
-                             L.down.get(), L.mirror.get(), L.shared.get(), L.ple.get()})
-      mem(imm, m);
-    for (const DeviceWeight* w : {L.gdn_qkvz.get(), L.gdn_ab.get(), L.gdn_out.get(), L.qsa_qkvg.get(), L.qsa_idx.get(),
-                                  L.qsa_o.get(), L.router.get()})
-      weight(imm, w);
-  }
-  std::string done() {
-    const std::string r = std::format("{:016x} ({:d} buffers, {:d} B)", h_, buffers_, bytes_);
-    h_ = 0xcbf29ce484222325ull;
-    buffers_ = bytes_ = 0;
-    return r;
-  }
-
- private:
-  void add(const uint8_t* p, size_t n) {
-    size_t i = 0;
-    for (; i + 8 <= n; i += 8) {
-      uint64_t w;
-      std::memcpy(&w, p + i, 8);
-      h_ = (h_ ^ w) * 0x100000001b3ull;
-    }
-    for (; i < n; ++i) h_ = (h_ ^ p[i]) * 0x100000001b3ull;
-  }
-  uint64_t h_ = 0xcbf29ce484222325ull;
-  size_t buffers_ = 0, bytes_ = 0;
-};
+// One layer's buffers into `h` (the expert tables hold addresses and are left out).
+void hash_layer(LoadHash& h, l0::CmdList& imm, const Q4Layer& L) {
+  for (const l0::Mem* m : {L.hc_attn.get(), L.hc_mlp.get(), L.gdn_small.get(), L.qsa_small.get(), L.gate_up.get(),
+                           L.down.get(), L.mirror.get(), L.shared.get(), L.ple.get()})
+    h.mem(imm, m);
+  for (const DeviceWeight* w : {L.gdn_qkvz.get(), L.gdn_ab.get(), L.gdn_out.get(), L.qsa_qkvg.get(), L.qsa_idx.get(),
+                                L.qsa_o.get(), L.router.get()})
+    h.weight(imm, w);
+}
 
 void print_load_hash(const std::vector<l0::Context*>& devices, const Q4LoadedModel& m) {
-  const char* e = std::getenv("B70_Q4_LOAD_HASH");
-  if (!e || std::string_view(e) != "1") return;
+  if (!load_hash_on()) return;
   const auto t0 = std::chrono::steady_clock::now();
   LoadHash h;
   std::string line = "  hash       ";
@@ -261,10 +162,10 @@ void print_load_hash(const std::vector<l0::Context*>& devices, const Q4LoadedMod
     l0::CmdList imm = l0::CmdList::immediate(*devices[P.device]);
     h.mem(imm, P.embed.get());
     h.mem(imm, P.rope.get());
-    for (const Q4Layer& L : P.layers) h.layer(imm, L);
+    for (const Q4Layer& L : P.layers) hash_layer(h, imm, L);
     h.mem(imm, P.final_mixer.get());
     h.weight(imm, P.lm_head.get());
-    if (P.mtp) h.layer(imm, *P.mtp);
+    if (P.mtp) hash_layer(h, imm, *P.mtp);
     h.mem(imm, P.mtp_fc.get());
     h.mem(imm, P.mtp_mixer.get());
     line += std::format(" device {:d} {};", P.device, h.done());
@@ -275,7 +176,7 @@ void print_load_hash(const std::vector<l0::Context*>& devices, const Q4LoadedMod
   std::print("{} PLE {}; {:.1f} s\n", line, h.done(), since(t0));
 }
 
-// The checkpoint's PLE I64 tensors against the formula for `d` (Review Focus 3): refused naming the tensor.
+// The checkpoint's PLE I64 tensors against the formula for `d`: refused naming the tensor.
 void check_ple_constants(const model::Qwen4ExpDesc& d, const Q4PleConstants& c) {
   const std::string p = model::Qwen4ExpDesc::layer_prefix(d.ple_layer) + "ple.ple_embedding.";
   if (c.multipliers != q4_ple_multipliers(d.vocab, d.ngram, 0, d.ple_seed))
@@ -317,7 +218,7 @@ model::Qwen4ExpDesc limited(const model::Qwen4ExpDesc& full, uint32_t layers_lim
   return runtime::qwen4exp::truncated(full, layers_limit);
 }
 
-// Plan 21-QFN-v2b: load_qwen4exp under the tensor-parallel placement (qwen4exp_loader.h). Each layer is repacked once and
+// load_qwen4exp under the tensor-parallel placement (qwen4exp_loader.h). Each layer is repacked once and
 // cut into both cards' halves; everything else as the one-card load, per card.
 Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o, Q4Checkpoint& ck,
                       const SafetensorsSet& set, const model::Qwen4ExpDesc& full, const model::Qwen4ExpDesc& d,
@@ -340,13 +241,6 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
       throw std::invalid_argument("load_qwen4exp: card " + std::to_string(r) + "'s expert tier is not " +
                                   std::to_string(d.layers) + " layers x " + std::to_string(d.experts) + " experts");
   }
-  const char* ex = std::getenv("B70_Q4_EXPERTS");
-  const std::string form = ex && *ex ? ex : "table";
-  if (form != "table" && form != "direct")
-    throw std::runtime_error("B70_Q4_EXPERTS=" + form + ": table (the default) or direct");
-  if (form == "direct" && !(T[0].all() && T[1].all()))
-    throw std::runtime_error("B70_Q4_EXPERTS=direct reads every expert from the layer's VRAM range, but experts are in "
-                             "host memory: unset it");
   {
     const std::vector<rq::DevicePlan> pl = rq::tp_plan(d, placement, max_len, int8, mtp);
     std::vector<rq::DevicePlan> fit;
@@ -386,7 +280,6 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
   }
   m.tier = T[0];
   m.tier1 = T[1];
-  m.expert_table = form == "table";
 
   const std::vector<float> rope = q4_rope_table(d, max_len);
   read_embed_ahead(set, d);
@@ -405,7 +298,7 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
     }
     P.rope = upload_u(*devices[r], imm[r], rope.data(), rope.size() * 4);
     P.rope_bytes = rope.size() * 4;
-    if (m.expert_table) rows[r].assign(size_t(d.layers) * 2 * d.experts, 0);
+    rows[r].assign(size_t(d.layers) * 2 * d.experts, 0);
   }
   // Where the layer loop's time goes (the stages line): the repack, then each card's cut into its half, VRAM uploads
   // and copies into the host experts' mirrors - the two cards on two threads, layer l's while layer l + 1 is repacked
@@ -491,7 +384,7 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
     P.bytes += fm.size();
     P.lm_head = upload_lm_head(ctx, imm[r], lm + size_t(r) * card[r].vocab * d.hidden, d.hidden, card[r].vocab, int8,
                                m.lm_head_quant_seconds, P.bytes);
-    const bool head = mtp && placement.holds_mtp(r);   // the MTP head whole, one card's layer (Task 5 Step 0)
+    const bool head = mtp && placement.holds_mtp(r);   // the MTP head whole, one card's layer
     if (head) {
       ck.repack_mtp(hosts[0]);
       P.mtp = std::make_unique<Q4Layer>(upload_layer(ctx, imm[r], hosts[0], P.bytes));
@@ -521,11 +414,10 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
   m.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   const double gb = 1e9;
   std::print("load_qwen4exp: {}\n  model       {} ({}): {:d} of {:d} layers, tensor parallel over two cards (the "
-             "embedding {}), dense {}, hyper-connections {}, routed experts int4 g{:d}; {:d} tensors, 0 unconsumed\n",
+             "embedding {}), dense {}, hyper-connections int8, routed experts int4 g64; {:d} tensors, 0 unconsumed\n",
              o.snap.c_str(), d.name.c_str(), d.architecture.c_str(), d.layers, full.layers,
              placement.ends == model::Q4TpEnds::Both ? "on both cards" : "on card 0",
-             model::q4_form_name(d.forms.dense), d.hc_int8 ? "int8" : "bf16", d.forms.expert_group,
-             set.tensors().size());
+             model::q4_form_name(d.forms.dense), set.tensors().size());
   std::print("  skipped     by design: {:d} visual tensors, {:d} bf16 PLE shards{}\n", visual, shards,
              mtp ? "" : (", " + std::to_string(mtp_skipped) + " mtp.* (the head not loaded)").c_str());
   for (const Q4DevicePart& P : m.parts) {
@@ -602,7 +494,6 @@ model::Qwen4ExpDesc qwen4exp_checkpoint_desc(const std::string& snapshot_or_repo
   const model::Qwen4ExpDesc pre = model::qwen4exp_desc(o.cfg, model::Q4Forms{});
   const SafetensorsSet set = q4_set(o.snap, pre);   // the headers only: the forms are read from the names
   model::Qwen4ExpDesc d = model::qwen4exp_desc(o.cfg, q4_forms(set, pre));
-  d.hc_int8 = q4_hc_int8();
   d.kv8 = kv8;
   return limited(d, layers_limit);
 }
@@ -619,7 +510,6 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
   SafetensorsSet set = q4_set(o.snap, pre);
   const double open_s = since(t0);
   model::Qwen4ExpDesc full = model::qwen4exp_desc(o.cfg, q4_forms(set, pre));
-  full.hc_int8 = q4_hc_int8();
   full.kv8 = kv8;
   if (max_len == 0) throw std::runtime_error(full.name + ": max_len 0 is not a model length");
   if (max_len > full.trained_max_len)
@@ -644,10 +534,9 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
   if (scan.ct_linears != 0)
     throw std::runtime_error("load_qwen4exp: compressed-tensors linears in a qwen4_exp checkpoint - this engine serves "
                              "AutoRound auto_round:auto_gptq exports only (one format)");
-  if (qc.group_size != full.forms.expert_group)
+  if (qc.group_size != 64)
     throw std::runtime_error("load_qwen4exp: quantization_config.group_size is " + std::to_string(qc.group_size) +
-                             " but the routed experts' scales are g" + std::to_string(full.forms.expert_group) +
-                             " - the label and the bytes disagree");
+                             " - this engine serves the int4 g64 export (AutoRound W4A16 g64)");
   Q4Checkpoint ck(full, set);
   ck.check_names(mtp);   // by name, both ways, before a byte is repacked
   const double checks_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -658,7 +547,7 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
     throw std::invalid_argument("load_qwen4exp: " + std::to_string(devices.size()) + " device(s) for a " +
                                 std::to_string(placement.devices) + "-device placement");
   const bool int8 = lm_form == LmHeadForm::Int8;
-  // The expert tier (plan 21-QFN-v2a Task 8): where each routed expert lives, and which form the layers bind. Without
+  // The expert tier: where each routed expert lives, and which form the layers bind. Without
   // one, every expert is resident - or B70_Q4_RESIDENT's test placement (any caller: the golden tests and tools run
   // under it unchanged).
   std::array<size_t, runtime::kPpDevices> caps{};
@@ -680,13 +569,6 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
   if (T.layers != d.layers || T.experts != d.experts)
     throw std::invalid_argument("load_qwen4exp: the expert tier is not " + std::to_string(d.layers) + " layers x " +
                                 std::to_string(d.experts) + " experts");
-  const char* ex = std::getenv("B70_Q4_EXPERTS");
-  const std::string form = ex && *ex ? ex : "table";
-  if (form != "table" && form != "direct")
-    throw std::runtime_error("B70_Q4_EXPERTS=" + form + ": table (the default) or direct");
-  if (form == "direct" && !T.all())
-    throw std::runtime_error("B70_Q4_EXPERTS=direct reads every expert from the layer's VRAM range, but " +
-                             std::to_string(T.host_bytes(d)) + " B of experts are in host memory: unset it");
   // The plan before the first allocation: a model that does not fit is refused here, naming the bytes.
   {
     std::vector<runtime::qwen4exp::DevicePlan> pl = runtime::qwen4exp::plan(d, placement, max_len, int8, mtp);
@@ -719,7 +601,6 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
   read_embed_ahead(set, d);
   std::future<void> ple_fill = std::async(std::launch::async, [&] { q4_ple_fill(m.ple, ple_host); });
   m.tier = T;
-  m.expert_table = form == "table";
 
   const std::vector<float> rope = q4_rope_table(d, max_len);
   Q4HostLayer hosts[2];
@@ -743,7 +624,7 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
       if (P.rope_bytes != d.rope_table_bytes(max_len))
         throw std::logic_error("load_qwen4exp: the RoPE table is not Qwen4ExpDesc::rope_table_bytes");
     }
-    std::vector<uint64_t> rows(m.expert_table ? size_t(P.end - P.first) * 2 * d.experts : 0);
+    std::vector<uint64_t> rows(size_t(P.end - P.first) * 2 * d.experts);
     std::future<void> uploading;   // layer l's uploads on a thread while layer l + 1 is repacked into the other host layer
     for (uint32_t l = P.first; l < P.end; ++l) {
       ahead.before(l);
@@ -799,7 +680,7 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
       const std::vector<uint8_t> fm = ck.final_mixer();
       P.final_mixer = upload_u(ctx, imm, fm.data(), fm.size());
       P.bytes += fm.size();
-      // lm_head: spec 9's int8 rows + fp32 scales for gemv_i8w, or bf16 tiles for gemv_bf16.
+      // lm_head: int8 rows + fp32 scales for gemv_i8w, or bf16 tiles for gemv_bf16.
       P.lm_head = upload_lm_head(ctx, imm, ck.lm_head(), d.hidden, d.vocab, int8, m.lm_head_quant_seconds, P.bytes);
       if (mtp) {
         ck.repack_mtp(hosts[0]);
@@ -835,13 +716,11 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
 
   const double gb = 1e9;
   std::print("load_qwen4exp: {}\n  model       {} ({}): {:d} of {:d} layers ({:d} QSA), dense {}, shared {}, "
-             "hyper-connections {}, routed experts int4 g{:d}{}, {:d} subnormal f16 scales; {:d} tensors, every name "
+             "hyper-connections int8, routed experts int4 g64, {:d} subnormal f16 scales; {:d} tensors, every name "
              "accounted for, 0 unconsumed\n",
              o.snap.c_str(), d.name.c_str(), d.architecture.c_str(), d.layers, full.layers, d.qsa_before(d.layers),
-             model::q4_form_name(d.forms.dense), model::q4_form_name(d.forms.shared), d.hc_int8 ? "int8" : "bf16",
-             d.forms.expert_group,
-             d.forms.expert_group == 128 ? " (expanded exactly to g64)" : "", scan.subnormal_scales,
-             set.tensors().size());
+             model::q4_form_name(d.forms.dense), model::q4_form_name(d.forms.shared),
+             scan.subnormal_scales, set.tensors().size());
   std::print("  skipped     by design: {:d} visual tensors, {:d} bf16 PLE shards (the int8 file replaces them){}\n", visual,
              shards, mtp ? "" : (", " + std::to_string(mtp_skipped) + " mtp.* (the head not loaded)").c_str());
   if (m.skipped)
@@ -866,9 +745,8 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
                "(one range a layer); the kernels read them through {}\n",
                nv, d.layers * d.experts, double(nv) / (d.layers * d.experts), T.source.c_str(), m.mirror_bytes,
                m.mirror_bytes / gb,
-               m.expert_table ? std::format("each layer's table of block addresses (read back equal; {:d} block words "
-                                            "sampled for the device's check)", samples).c_str()
-                              : "the layer's range (direct)");
+               std::format("each layer's table of block addresses (read back equal; {:d} block words "
+                           "sampled for the device's check)", samples).c_str());
   }
   std::print("  read/token  {:13d} B {:7.3f} GB   (top-{:d} + shared experts, HC, mixers, routers, head; derived)\n"
              "{}"

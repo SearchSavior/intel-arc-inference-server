@@ -1,4 +1,4 @@
-// probe_kv_paged_attn - plan 19v3b Task 0: the decode attention's paged twin against the contiguous kernel, in ONE
+// probe_kv_paged_attn - the decode attention's paged twin against the contiguous kernel, in ONE
 // process (interleaved pairs after a warm-up), so the host's load and the clock state are the same for both.
 //
 //   probe_kv_paged_attn [--depths 4096,32768,131072] [--calls 32] [--rounds 15] [--kv bf16|int8]

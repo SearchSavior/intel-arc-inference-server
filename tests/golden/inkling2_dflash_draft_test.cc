@@ -1,4 +1,4 @@
-// Plan 41k Task 3 (card): the DFlash 2 drafter's draft list on one card against the CPU reference on the same taps.
+// The DFlash 2 drafter's draft list on one card against the CPU reference on the same taps.
 //   inkling2_dflash_draft_test <Inkling snapshot> --draft-model <DFlash 2 snapshot> <drafts.txt>
 // drafts.txt (tools/oracle/dflash_accept.py drafts, from a b70-decode --dump-taps run): the run's ids, its prompt
 // length, then per anchor its position and the reference's 7 drafts (fp32 drafter over the dump's tap rows, the int8

@@ -1,4 +1,4 @@
-// Spec 8 §3.4 (plan 8b Task 4): gdn_step's SPEC_SLOTS build - the MTP verify step's
+// gdn_step's SPEC_SLOTS build - the MTP verify step's
 // per-row GDN state.
 //
 // One synthetic GDN layer. The reference is the shipped M = 1 kernel run M times in a
@@ -10,7 +10,7 @@
 // second run must be bitwise identical. Cases: M = 1..4 over 4 slots (MTP's builds), live
 // 0 and 3, and M = 1..8 over 8 slots (DFlash's gdn_step_slots_M<M>_N8), live 0 and 5 (the
 // slot index wraps); pos 14 (the conv ring's position index wraps inside the rows at
-// M >= 3). Spec 19 v3d Task 3: the M >= 2 builds batch the rows' l2norms (gdn_step.cl,
+// M >= 3). The M >= 2 builds batch the rows' l2norms (gdn_step.cl,
 // NORMS_BATCHED) - this is their bitwise gate.
 #include <cmath>
 #include <cstdint>

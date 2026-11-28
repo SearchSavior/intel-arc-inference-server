@@ -1,9 +1,9 @@
 #pragma once
-// greedy_tie.h - spec 28 N6 for the greedy speculative gates (mtp_gpu_test M3, dflash_gpu_test D2, the lookup
+// greedy_tie.h - for the greedy speculative gates (mtp_gpu_test M3, dflash_gpu_test greedy, the lookup
 // gate): a speculative run against the plain step() loop of the same engine is identical EXCEPT where the golden
 // tie rule (docs/14-golden-gate.md; prefill_gate_test's argv[7] rule) classes the first divergence as a near-tie.
 //
-// Since spec 28b the verify rows run gemm_sm (DPAS) and are no longer bitwise the M = 1 rows (spec 28 §3), so the
+// The verify rows run gemm_sm (DPAS) and are no longer bitwise the M = 1 rows, so the
 // former IDENTITY bar becomes: at the first divergence d, the candidate's id is the reference row's runner-up and
 // the reference row's top-2 margin is <= 1 bf16 ulp of its top logit - a near-tie (counted, recorded beside
 // today's census); anything else is a non-tie divergence and fails. After a near-tie the two continuations

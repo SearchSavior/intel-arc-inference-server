@@ -4,7 +4,7 @@
     python -m tools.oracle.inkling_ref run SNAPSHOT --prompt IDS.txt --out NAME.golden.safetensors --dtype fp32 --gen 64
 
 --kv bf16 stores every cache row rounded to bf16 (what the engine's caches hold); --kv int8 stores the window rings
-in bf16 and the 8 full visits' K / V as the engine's `--kv-cache int8` gives them back (PERF-102: kv8.h's 128-point
+in bf16 and the 8 full visits' K / V as the engine's `--kv-cache int8` gives them back (kv8.h's 128-point
 rotated int8, int8_sim.kv8_fq at head_dim 128). Without --kv the caches keep the run's dtype, as before.
 
 The checkpoint stays memory-mapped. Attention and other dense weights are cast

@@ -13,23 +13,23 @@
 #include "runtime/gpu_state.h"
 #include "runtime/pipeline_plan.h"     // PpBalance, pp_balance, kPpDevices
 
-// Spec 21-QFN-v1b Task 5: Qwen3.8-Flash-Next's device memory as device-free arithmetic - the weights (the loader's
+// Qwen3.8-Flash-Next's device memory as device-free arithmetic - the weights (the loader's
 // one formula, loader/qwen4exp_layout.h) and the persistent state, the planner over them (`--layers auto`,
-// `--max-len auto`) and the split by bytes (spec 16b's runtime::pp_balance - not a second rule). Host only
-// (tests/runtime/qwen4exp_plan_test.cc). 21-QFN-v1c adds the decode scratch, the hand-off and the launch counts to
-// this file, 21-QFN-v1d the prefill scratch behind a `prefill` flag, 21-QFN-v1e the MTP buffers (Kolibri's arrangement).
-// Spec 21-QFN-v1c (built): the decode scratch, the debug tap, the two-card hand-off and the launch counts below; a plan
+// `--max-len auto`) and the split by bytes (runtime::pp_balance - not a second rule). Host only
+// (tests/runtime/qwen4exp_plan_test.cc). The decode scratch, the hand-off and the launch counts are here too,
+// the prefill scratch behind a `prefill` flag, the MTP buffers (Kolibri's arrangement).
+// built: the decode scratch, the debug tap, the two-card hand-off and the launch counts below; a plan
 // is the weights, the persistent state and the decode scratch (+ the link on two cards).
 //
-// **The full model does not fit two B70s** (spec 21-QFN-v1 §3): its routed experts alone are 64.17 GB at int4 g64
-// against ~62 GB usable, so `require_fits` refuses it by bytes, naming spec 22 (the expert-offload tier);
+// **The full model does not fit two B70s**: its routed experts alone are 64.17 GB at int4 g64
+// against ~62 GB usable, so `require_fits` refuses it by bytes, naming (the expert-offload tier);
 // the development mode `--layers N` (the first N layers, then the final mixer and the head) is planned per
 // card by `layers_that_fit`.
 namespace runtime::qwen4exp {
 namespace gs = runtime::gpu_state;
 
-// Spec 7's snapshot runs' tensors (the snapshot section below): each is claimed by exactly one sizes member's
-// gpu_state::Snapshot annotation (spec 39), which is how the engines find a run's allocation.
+// snapshot runs' tensors (the snapshot section below): each is claimed by exactly one sizes member's
+// gpu_state::Snapshot annotation, which is how the engines find a run's allocation.
 enum class SnapTensor : uint32_t {
   Kv, IdxKeys, IdxTail, GdnState, ConvRing, PleIds, PleRing, MtpKv, MtpIdxKeys, MtpIdxTail, MtpHidden, KvScale,
   MtpKvScale
@@ -38,26 +38,25 @@ using Snap = gs::Snapshot<SnapTensor>;
 
 // One device's persistent state at max_len (zeroed by reset):
 //   kv          bf16 [its QSA layers][max_len][2 kv heads][256], K and V    2048 B a position a layer
-//               (plan 21-QFN-v3a, d.kv8: the rotated int8 codes [its QSA layers][K | V][max_len][2][256], 1024 B)
+//               (d.kv8: the rotated int8 codes [its QSA layers][K | V][max_len][2][256], 1024 B)
 //   kv_scale    d.kv8 only: fp16 [its QSA layers][K | V][max_len][2 kv heads], the codes' scales  8 B a position a
 //               layer (kv8_scheme.h; one 64-byte line with a bf16 cache)
 //   idx_keys    packed int4 [its QSA layers][max_len / 4][72 B]            the compressed indexer keys, 18 B a
 //                                                                          position a layer
 //   idx_tail    bf16 [its QSA layers][8][128]                              the raw keys of the open block, slot
-//                                                                          p % 8 (21-QFN-v1c: 8, not spec 21-QFN-v1 §4.2's 4 -
-//                                                                          plan 21-QFN-v1c Review Focus 3)
+//                                                                          p % 8 (8, not 4)
 //   gdn_state   fp32 [its GDN layers][48][128][128]                        3,145,728 B a layer
 //   conv_ring   bf16 [its GDN layers][16][10240]                           Qwen3.8's ring (gdn_step reads it)
 //   ple         u32 [16] id ring + bf16 [16][10240] conv ring              the device holding the PLE layer: slot
-//                                                                          p % 16 (21-QFN-v1c: the history is 2 ids and 9
+//                                                                          p % 16 (the history is 2 ids and 9
 //                                                                          rows; 16-slot rings are q4_ple.cl's
-//                                                                          addressing, 21-QFN-v1b planned [2] + [9])
+//                                                                          addressing, planned [2] + [9])
 // An empty group (a device with no QSA / no GDN layer, the PLE state off the PLE layer's device) still
 // allocates one 64-byte line.
 inline constexpr uint32_t kConvRing = 32;   // = PersistentDims::kConvRing (Qwen3.8's gdn_step ring)
 inline constexpr uint32_t kIdxTail = 8;     // the open block's raw keys (kernels::qwen4exp::kTailSlots)
 inline constexpr uint32_t kPleRing = 16;    // the PLE id and conv rings (kernels::qwen4exp::kPleRing)
-// Spec 39: the members' annotations are the plan's groups, reset's zeroing and the snapshot's allocations
+// the members' annotations are the plan's groups, reset's zeroing and the snapshot's allocations
 // (runtime/gpu_state.h); Qwen4ExpBuffers holds one allocation of each name.
 struct PersistentSizes {
   [[=gs::state, =gs::zero_on_reset,
@@ -90,18 +89,11 @@ size_t conv_ring_bytes_per_layer(const model::Qwen4ExpDesc& d);   // 327,680
 size_t ple_state_bytes(const model::Qwen4ExpDesc& d);             // 16 x 4 + 16 x 10240 x 2
 // The PLE state's layout inside its allocation: the id ring at 0, the conv ring at ple_conv_off (64-aligned).
 inline constexpr size_t kPleConvOff = 64;
-// The host table spec 21-QFN-v1 §4.3 pins (16 ranges of int8 rows + scales): 51.84 GB with bf16 scales (derived).
+// The host table (16 ranges of int8 rows + scales): 51.84 GB with bf16 scales (derived).
 size_t host_ple_bytes(const model::Qwen4ExpDesc& d, loader::Q4PleScale s);
 
-// --- spec 21-QFN-v1c: the decode list ----------------------------------------------------------------------------
-inline constexpr uint32_t kM = 1;   // decode builds M = 1 (21-QFN-v1e's verify adds M = 2..4)
-// Which decode attention every capture binds: q4_qsa_attn.cl's flash form or q4_qsa_attn_eager.cl's (the
-// reference's bf16 chain). `B70_Q4_ATTN=flash|eager`, read at each call; unset or empty is the default;
-// anything else throws.
-enum class Q4Attn { Flash, Eager };
-inline constexpr Q4Attn kDefaultQ4Attn = Q4Attn::Flash;   // until the test machine A/B
-Q4Attn q4_attn();
-const char* q4_attn_name(Q4Attn a);
+// --- the decode list ----------------------------------------------------------------------------
+inline constexpr uint32_t kM = 1;   // decode builds M = 1 (verify adds M = 2..4)
 // The QSA selection row (kernels::qwen4exp: kListMax / kListRow / kCountWord), the route row, the slices.
 inline constexpr uint32_t kListMax = 2052, kListRow = 2064, kCountWord = 2052;
 inline constexpr uint32_t kRouteWords = 32, kAttnTgt = 32, kAttnPart = 258, kPleConsts = 35;
@@ -159,8 +151,8 @@ struct ScratchSizes {
   size_t total() const { return gs::bytes(*this); }
 };
 static_assert(gs::sizes_problem<ScratchSizes, SnapTensor>().empty(), gs::sizes_problem<ScratchSizes, SnapTensor>());
-// `rows`: kM (1) without the MTP head, kVerifyRows (4) with it - every M-strided term x rows (spec 21-QFN-v1e).
-ScratchSizes scratch_sizes(const model::Qwen4ExpDesc& d, uint32_t max_len, Q4Attn a = q4_attn(), uint32_t rows = kM);
+// `rows`: kM (1) without the MTP head, kVerifyRows (4) with it - every M-strided term x rows.
+ScratchSizes scratch_sizes(const model::Qwen4ExpDesc& d, uint32_t max_len, uint32_t rows = kM);
 size_t partials_floats(const model::Qwen4ExpDesc& d, uint32_t rows = kM);
 inline size_t route_at(uint32_t layer) { return size_t(layer) * kM * kRouteWords * 4; }
 inline size_t list_at(uint32_t qsa_index) { return size_t(qsa_index) * kM * kListRow * 4; }
@@ -170,10 +162,10 @@ inline size_t tap_router_at(const model::Qwen4ExpDesc& d) { return size_t(d.laye
 inline size_t tap_bytes(const model::Qwen4ExpDesc& d) {
   return tap_router_at(d) + size_t(d.layers) * kM * d.router_n() * 4;
 }
-// The injected selection (spec 21-QFN-v1 F3's debug input): host USM [qsa layers][M][kListRow] u32 per device.
+// The injected selection (debug input): host USM [qsa layers][M][kListRow] u32 per device.
 inline size_t injected_bytes(const model::Qwen4ExpDesc& d) { return size_t(d.qsa_before(d.layers)) * kM * kListRow * 4; }
 
-// The hand-off (spec 16b's buffers through the descriptor-free layout): the MATERIALISED 4-stream H crosses -
+// The hand-off (buffers through the descriptor-free layout): the MATERIALISED 4-stream H crosses -
 // 10240 bf16, 20 KB, as vLLM's PP carries it - and no norm sums (pp_landing_layout's second region empty).
 PpLandingLayout landing_layout(const model::Qwen4ExpDesc& d);
 size_t link_bytes(const model::Qwen4ExpDesc& d, uint32_t dev);
@@ -182,29 +174,28 @@ size_t link_bytes(const model::Qwen4ExpDesc& d, uint32_t dev);
 //   device 0     embed_gather
 //   a GDN layer  15: combine_norm, hc down, up_mix, qkv||z GEMV, a||b, gdn_step, prep_gated_head _SIG, out_proj
 //                GEMV, combine_norm, hc down, up_mix, router GEMV, q4_route, q4_moe_gate_up, q4_moe_down
-//   a QSA layer  19 (eager 18): combine_norm, hc down, up_mix, q||gate||k||v GEMV, indexer GEMV, attn_prep,
-//                q4_qsa_prep / _score / _select, q4_qsa_attn + _reduce (eager: q4_qsa_attn_eager), o_proj GEMV, the
+//   a QSA layer  19: combine_norm, hc down, up_mix, q||gate||k||v GEMV, indexer GEMV, attn_prep,
+//                q4_qsa_prep / _score / _select, q4_qsa_attn + _reduce, o_proj GEMV, the
 //                MLP side's 8 as a GDN layer's
 //   the PLE layer +4: combine_norm _Y_NN (materialise H), q4_ple_gather, key||value GEMV, q4_ple_block (3 when it
 //                is device 1's first layer: the landed H is already materialised)
 //   last device  the final mixer's combine_norm, its down GEMV, up_mix, lm_head, argmax x 2
-// 779 at 48 layers on one card (1 + 36 x 15 + 12 x 19 + 4 + 6), 767 under eager; two cards +1 (device 0 ends with
-// combine_norm _Y_NN: the materialised H crosses; device 1 starts at its first layer's norm-only _X). `injected` (spec 21-QFN-v1 F3's run with the reference's selections fed in): every QSA layer
+// 779 at 48 layers on one card (1 + 36 x 15 + 12 x 19 + 4 + 6); two cards +1 (device 0 ends with
+// combine_norm _Y_NN: the materialised H crosses; device 1 starts at its first layer's norm-only _X). `injected` (run with the reference's selections fed in): every QSA layer
 // without q4_qsa_score / _select, 2 fewer.
-size_t device_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, Q4Attn a,
-                       bool injected = false);
-size_t decode_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, Q4Attn a, bool injected = false);
+size_t device_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, bool injected = false);
+size_t decode_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, bool injected = false);
 
-// --- spec 21-QFN-v1d: the prefill chunk ------------------------------------------------------------------------------
+// --- the prefill chunk ------------------------------------------------------------------------------
 // One chunk of at most kPfC positions (= kernels::qwen4exp::kPfC, checked in qwen4exp_prefill.cc): every allocation
 // Qwen4ExpPrefillScratch makes on a device, as device-free arithmetic.
-// PERF-36: or of at most kPfCWide - the scratch's chunk rows (`rows` below: kPfC or kPfCWide) are the planner's choice
+// or of at most kPfCWide - the scratch's chunk rows (`rows` below: kPfC or kPfCWide) are the planner's choice
 // (pf_chunk_choice), and every [kPfC] term below is [rows]. A 4096-row chunk reads each missed expert once a chunk, not
 // twice, and its slab GEMMs run the N-fastest order (each activation block read once a slab, not once a wave).
 inline constexpr uint32_t kPfC = 2048, kPfCWide = 4096;
 // Two cards overlap consecutive chunks (qwen4exp_prefill_engine.cc): every per-chunk input the host writes (the ids,
 // the Controls, the injected rows) and the hand-off's landing buffer are doubled, chunk j's at slot j % kPfDepth
-// (PERF-30: the two chunks of a pair, which each device walks together).
+// (the two chunks of a pair, which each device walks together).
 inline constexpr uint32_t kPfDepth = 2;
 // The host-memory experts read ahead (qwen4exp_prefill.h, Q4PfRing): each of its two device buffers holds this much
 // of a layer's host mirror (a layer's misses are ~0.14-0.28 GB at the served fills).
@@ -215,7 +206,7 @@ inline constexpr size_t kPfRingBytes = size_t(256) << 20;
 // Under tp only a pair's two chunks use the ring (they share each copy): a chunk alone read in place at every length
 // measured (1536 rows 1423 / 1143 ms).
 inline constexpr uint32_t kPfRingMinRows = 1280;
-// PERF-30: two cards (pp) walk each device's chunks in pairs that share each layer's copy (prefill_pair_pp), so a
+// two cards (pp) walk each device's chunks in pairs that share each layer's copy (prefill_pair_pp), so a
 // pair uses the ring when its two chunks' rows together reach kPfRingMinRows (a chunk alone: C1 = 0) - the copy is
 // paid once for both (derived from the single-chunk numbers above, not measured per pair).
 inline bool pf_ring_staged(uint32_t C0, uint32_t C1) { return C0 + C1 >= kPfRingMinRows; }
@@ -230,7 +221,7 @@ inline uint32_t pf_slabs(uint32_t N) { return (N + kPfSlab - 1) / kPfSlab; }
 inline uint32_t pf_slab_width(uint32_t N, uint32_t n0) { return N - n0 >= kPfSlab ? kPfSlab : pf_pad256(N - n0); }
 inline uint32_t pf_ld(uint32_t N) { return pf_pad256(N); }
 // The rows of a chunk at `pos` with at most 2051 visible positions (p <= 2050): QSA is exactly causal attention there
-// (spec 21-QFN-v1 §2.3), so rows [0, dense) run spec 6's flash and rows [dense, C) the sparse flash over their own lists.
+// so rows [0, dense) run flash and rows [dense, C) the sparse flash over their own lists.
 inline uint32_t pf_dense_rows(uint32_t pos, uint32_t C) {
   return pos > kPfDenseLast ? 0u : (C < kPfDenseLast + 1 - pos ? C : kPfDenseLast + 1 - pos);
 }
@@ -238,7 +229,7 @@ inline uint32_t pf_dense_rows(uint32_t pos, uint32_t C) {
 //   xb bf16 [C][10240], seed bf16 [3][10240], g / beta fp32 [C][48], A / A2 fp32 [C/64][48][64][64],
 //   w / u bf16 [C][48][128], o fp32 [C][48][128]   (PrefillScratch's gdn_* fields at this family's - Qwen3.8's - shape)
 inline constexpr size_t kGdnChunkLaunches = 10;
-// MoE-model prefill phase 2: conv + l2norm in one launch (pf_gdn_front) - 9; PERF-19: the intra-chunk stages in one
+// MoE-model prefill phase 2: conv + l2norm in one launch (pf_gdn_front) - 9; the intra-chunk stages in one
 // (pf_gdn_intra) - 6.
 size_t gdn_chunk_q4_launches();
 inline constexpr uint32_t kGdnChunk = 64;   // the WY sub-chunk (PrefillScratchDims::kGdnChunk)
@@ -249,7 +240,7 @@ struct GdnScratchSizes {
 GdnScratchSizes gdn_scratch_sizes(uint32_t C);
 // The grouped GEMMs' padded tile count of a C-row chunk (q4_pf_moe.cl's header has the bound): 1200 at C = 2048.
 uint32_t pf_tiles(const model::Qwen4ExpDesc& d, uint32_t C);
-// Plan 2026-11-12 Task 7: the multi-work-group sort's work-item bound (MI = kernels::pf_moe::kItemM rows an item) -
+// The multi-work-group sort's work-item bound (MI = kernels::pf_moe::kItemM rows an item) -
 // the fused GEMMs' grid; 856 at C = 2048.
 uint32_t pf_items(const model::Qwen4ExpDesc& d, uint32_t C);
 // The expert weight batches: blocks of [K][N] bf16 (513 a layer: 512 routed + the shared) in kPfBatchBytes regions -
@@ -287,11 +278,11 @@ uint32_t pf_batches_dn(const model::Qwen4ExpDesc& d);
 //                                                gn rows: 2 x [kPfC][10240] fit)
 //   h          bf16 [tmax x 32][640]             the gate||up GEMM's SiLU output
 //   y          bf16 [kPfC][2560]                 the MoE block's output (the next combine folds it)
-//   w          bf16 one gate||up block           Intel's bf16 shared expert's copy (plan 2026-11-12: the routed
-//                                                experts are read in place)
+//   w          bf16 one gate||up block           no chunk writes it (the experts and the shared expert are read in
+//                                                place): lent memory (lend_regions), kept so the plan's bytes stay
 //   cnt, items u32 [kPfC / 64][512], [items][4]  pf_moe_sort_mw's block counts and work items
 //   ple_ids    u64  [kPfC][16]                   the PLE row ids of the chunk's rows
-// Spec 39: Qwen4ExpPrefillScratch holds one allocation of each name; every one is written for a chunk before it is read.
+// Qwen4ExpPrefillScratch holds one allocation of each name; every one is written for a chunk before it is read.
 struct PrefillSizes {
   [[=gs::scratch]] size_t ids = 0;
   [[=gs::scratch]] size_t H = 0;
@@ -328,7 +319,7 @@ struct PrefillSizes {
 };
 static_assert(gs::sizes_problem<PrefillSizes, SnapTensor>().empty(), gs::sizes_problem<PrefillSizes, SnapTensor>());
 PrefillSizes prefill_sizes(const model::Qwen4ExpDesc& d, uint32_t max_len, uint32_t rows = kPfC);
-// Spec 39: a device's prefill allocations beside its scratch (qwen4exp_prefill_engine.cc's Qwen4ExpPrefillState::Dev) -
+// a device's prefill allocations beside its scratch (qwen4exp_prefill_engine.cc's Qwen4ExpPrefillState::Dev) -
 // in device memory the MTP head pass's R rows (the last device with the head, mtp_prefill_R_bytes) and, on two devices,
 // the pair's first chunk's own residual rows, inject weights and MoE output (pf_pair_bytes); in host memory (outside the
 // plan) the injected selection rows of both chunks in flight (pf_injected_bytes each, lazy), the chunks' Controls and
@@ -356,16 +347,16 @@ PfDevDeviceSizes pf_dev_sizes(const model::Qwen4ExpDesc& d, uint32_t rows, bool 
 inline size_t pf_route_at(uint32_t layer, uint32_t rows = kPfC) { return size_t(layer) * rows * kRouteWords * 4; }
 inline size_t pf_list_at(uint32_t qsa_index, uint32_t rows = kPfC) { return size_t(qsa_index) * rows * kListRow * 4; }
 inline size_t pf_diag_at(uint32_t qsa_index, uint32_t rows = kPfC) { return size_t(qsa_index) * rows * 2 * 4; }
-// The injected selection on prefill (spec 21-QFN-v1 F3's debug input): host USM [qsa layers][kPfC][kListRow] u32 per device,
+// The injected selection on prefill (debug input): host USM [qsa layers][kPfC][kListRow] u32 per device,
 // filled by the caller's injector before each chunk (Qwen4ExpEngine::set_prefill_injector).
 inline size_t pf_injected_bytes(const model::Qwen4ExpDesc& d, uint32_t rows = kPfC) {
   return size_t(d.qsa_before(d.layers)) * rows * kListRow * 4;
 }
-// The two-card prefill hand-off: kPfDepth runtime::PipelineLinks over spec 16b's layout at chunk size - each kPfC
+// The two-card prefill hand-off: kPfDepth runtime::PipelineLinks over layout at chunk size - each kPfC
 // rows of the materialised H (42 MB) and no norm sums; pf_link_bytes counts them all.
 PpLandingLayout pf_landing_layout(const model::Qwen4ExpDesc& d, uint32_t rows = kPfC);
 size_t pf_link_bytes(const model::Qwen4ExpDesc& d, uint32_t dev, uint32_t rows = kPfC);
-// PERF-30: on two cards each device also holds the pair's first chunk's own rows (Q4PfOwnRows) - H bf16
+// on two cards each device also holds the pair's first chunk's own rows (Q4PfOwnRows) - H bf16
 // [rows][10240], inj fp32 [rows][4], y bf16 [rows][2560]: 52.5 MB at kPfC (derived), 105 MB at kPfCWide.
 size_t pf_pair_bytes(const model::Qwen4ExpDesc& d, uint32_t rows = kPfC);
 // The prefill walk's launches on one device for the chunk at `pos` of C rows (the hand-off's copies and barriers
@@ -394,37 +385,32 @@ size_t prefill_state(const model::Qwen4ExpDesc& d, uint32_t devices, uint32_t de
 // The read ahead's two buffers and its staged rows (every layer's at most) on a prefilling device (Q4PfRingState).
 size_t pf_ring_bytes(const model::Qwen4ExpDesc& d);
 
-// --- spec 21-QFN-v1e: the MTP head, the verify and draft lists ------------------------------------------------------
-// Spec 8's machinery (runtime/engine.h's draft / verify / commit contracts) on this family. With the head loaded:
+// --- the MTP head, the verify and draft lists ------------------------------------------------------
+// machinery (runtime/engine.h's draft / verify / commit contracts) on this family. With the head loaded:
 //   - every device's decode scratch holds kVerifyRows rows (the verify lists run at M = k + 1 <= 4): the M-strided
 //     terms of scratch_sizes x 4, the per-layer rows (routes, selections, diagnostics) strided by 4 rows;
-//   - every device holds gdn_pend (PERF-51, Qwen3.8's deferred GDN commit; three state slots a layer, 340 MB at 36
+//   - every device holds gdn_pend (Qwen3.8's deferred GDN commit; three state slots a layer, 340 MB at 36
 //     GDN layers, before it): the verify's rows' recurrence inputs, LAYER-major ([its GDN layers][2 parities][one
 //     layer's pending rows], gdn_pend_layer_bytes) - gdn_step_defer_M<M>_G1 bakes ONE layer's rows as PEND_PAR, so no
 //     layer count is baked. A verify writes no per-row state; commit(j) leaves rows 0..j for the next launch to replay
 //     into the state (Control::gdn_pend), and the engine replays them first (its flush list) wherever the state is
 //     read: a snapshot, a prefill;
 //   - the PLE layer's device holds the verify's PLE rows (gated, gn bf16 [4][10240]: q4_ple_block is M = 1 only, so
-//     a verify at M > 1 runs q4_pf_ple's gate / conv / ring at C = 4 - 21-QFN-v1d's cut of the same chain);
+//     a verify at M > 1 runs q4_pf_ple's gate / conv / ring at C = 4 - cut of the same chain);
 //   - the last device holds the head's buffers (MtpSizes): its Control (the head runs one position behind the main
 //     model: draft step i at pos - 1 + i), its KV [K | V][max_len][512] bf16, compressed keys, 8-slot tail ring, its
-//     selection row (draft step 0's, which later steps reuse - decision 5), the R rows hh [1 + 4][10240] bf16 (row 0
+//     selection row (draft step 0's, which later steps reuse), the R rows hh [1 + 4][10240] bf16 (row 0
 //     R_{pos-1}, rows 1 .. M the last verify's pre-mixer H), the fusion's rows (xe [4][2560], xh [4][10240] bf16; fe
 //     [4][2560], fh [16][2560] fp32) and the draft logits rows [3][vocab] fp32.
 // The plan carries all of it (plan(..., mtp)).
 inline constexpr uint32_t kMaxDraft = 3;                  // drafts an iteration: verify at M <= 4
 inline constexpr uint32_t kVerifyRows = kMaxDraft + 1;    // the decode scratch's rows with the head
-// Decision 4 (`pre_fc_norm_hidden`): vLLM's single RMS over the 4 x 2560 values (the default, ruled) or one RMS per
-// stream (llama.cpp's reading of the same [10240] weight). B70_Q4_MTP_NORM=single|per_stream, read at engine
-// construction; unset or empty is single; anything else throws.
-enum class MtpNorm { Single, PerStream };
-MtpNorm mtp_norm();
-const char* mtp_norm_name(MtpNorm n);
-// Decision 5 (draft attention): draft steps 1.. REUSE draft step 0's selection (vLLM's opt-in
-// index_share_for_mtp_iteration - 21-QFN-v1a found it is not vLLM's default). The `fresh` arm (vLLM's default: select on
+// `pre_fc_norm_hidden`: vLLM's single RMS over the 4 x 2560 values (the only form).
+// draft attention: draft steps 1.. REUSE draft step 0's selection (vLLM's opt-in
+// index_share_for_mtp_iteration - it is not vLLM's default). The `fresh` arm (vLLM's default: select on
 // every step) and its B70_Q4_MTP_SELECT went in the zero-config cleanup (2026-11-06).
 
-// Qwen4ExpMtpBuffers holds one allocation of each name (spec 39).
+// Qwen4ExpMtpBuffers holds one allocation of each name.
 struct MtpSizes {
   [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("draft() writes pos, n_active and the token before each chain")]]
   size_t hctl = 0;
@@ -446,7 +432,7 @@ struct MtpSizes {
 };
 static_assert(gs::sizes_problem<MtpSizes, SnapTensor>().empty(), gs::sizes_problem<MtpSizes, SnapTensor>());
 MtpSizes mtp_sizes(const model::Qwen4ExpDesc& d, uint32_t max_len);
-// PERF-51: one GDN layer's pending rows at d's heads, gdn_step.cl's DEFERRED PR = 64 rows: kf bf16 [64][k heads][128],
+// one GDN layer's pending rows at d's heads, gdn_step.cl's DEFERRED PR = 64 rows: kf bf16 [64][k heads][128],
 // v bf16 [64][v heads][128], {decay, beta} fp32 [64][v heads] - 1,073,152 B at 16 / 48 heads, 536,576 at the tp card's
 // 8 / 24 (kernels::gdn_pend_layer_bytes; qwen4exp_capture.cc holds them equal).
 size_t gdn_pend_layer_bytes(const model::Qwen4ExpDesc& d);
@@ -454,7 +440,7 @@ size_t gdn_pend_layer_bytes(const model::Qwen4ExpDesc& d);
 size_t gdn_pend_bytes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev);
 // The verify's PLE rows on the PLE layer's device: gated, gn bf16 [kVerifyRows][10240] each (0 elsewhere).
 size_t ple_verify_bytes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev);
-// With the MTP head, a device's verify state (spec 39: Qwen4ExpBuffers' gdn_pend, ple_gated, ple_gn): the pending GDN
+// With the MTP head, a device's verify state (Qwen4ExpBuffers' gdn_pend, ple_gated, ple_gn): the pending GDN
 // rows and the PLE rows, read only after the verify that wrote them (save_state refuses a pending verify).
 struct VerifySizes {
   [[=gs::state, =gs::KeptOnReset("read only after a verify wrote them; Control::gdn_pend is 0 after reset"),
@@ -490,16 +476,14 @@ size_t link_bytes_rows(const model::Qwen4ExpDesc& d, uint32_t dev, uint32_t rows
 //     the indexer, attn_prep (the head's K / V), q4_qsa_prep (its tail ring and compressed keys) - 10 + M
 //   draft step (the last device, M = 1): q4_mtp_norm, fc_embedding, fc_hidden, q4_mtp_fuse, the head's QSA layer
 //     (q4_qsa_score / _select on step 0 and, under `fresh`, on every step) and MoE, its own final mixer, lm_head,
-//     argmax x 2, the draft's probability x 2 (draft_prob.cl, open-work 49): 29 + (select ? 2 : 0) flash,
-//     28 + (select ? 2 : 0) eager
-//   the prefill's head pass on the last device a chunk (Review Focus 4): combine _Y_NN (the chunk's rows of R), then
+//     argmax x 2, the draft's probability x 2 (draft_prob.cl): 29 + (select ? 2 : 0)
+//   the prefill's head pass on the last device a chunk: combine _Y_NN (the chunk's rows of R), then
 //     over the head's rows (pos - 1 .. pos + C - 2; C - 1 rows from pos 0): q4_mtp_norm _PF, fc_embedding and
 //     fc_hidden as bf16 slabs + pf_gemm (3 slabs each), q4_mtp_fuse, the attn side's gated residual (4), the k||v slab
 //     of q||gate||k||v (one slab + pf_gemm), the indexer (2), pf_attn_prep_q16, q4_qsa_prep _PF, q4_qsa_ring: 1 + 25
-size_t verify_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, uint32_t M,
-                              Q4Attn a);
-size_t verify_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t M, Q4Attn a);
-size_t draft_launches(Q4Attn a, bool select);
+size_t verify_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, uint32_t M);
+size_t verify_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t M);
+size_t draft_launches(bool select);
 inline uint32_t mtp_prefill_rows(uint32_t pos, uint32_t C) { return pos == 0 ? C - 1 : C; }
 size_t mtp_prefill_launches(uint32_t pos, uint32_t C);
 // The prefill's R rows for the head pass on the last device: bf16 [kPfC + 1][10240] (row 0 R_{pos-1}).
@@ -507,19 +491,19 @@ inline size_t mtp_prefill_R_bytes(const model::Qwen4ExpDesc& d, uint32_t rows = 
   return size_t(rows + 1) * d.hc_n() * 2;
 }
 
-// --- spec 21-QFN-v1e: spec 7's prefix-cache snapshots --------------------------------------------------------------
-// The STATE at position p is everything the next token reads that is not a per-position block (plan 21-QFN-v1e Review
-// Focus 1): every GDN layer's recurrent state and its conv ring's rows of p - 3 .. p - 1 (gdn_step's window), the
+// --- prefix-cache snapshots --------------------------------------------------------------
+// The STATE at position p is everything the next token reads that is not a per-position block:
+// every GDN layer's recurrent state and its conv ring's rows of p - 3 .. p - 1 (gdn_step's window), the
 // PLE layer's id history p - 1, p - 2 (q4_ple_gather's) and its conv rows p - 9 .. p - 1 (q4_ple_block's dilated
 // taps read p - 9, p - 6, p - 3), and per QSA layer the open block's raw keys (positions 4 floor(p / 4) .. p - 1,
 // at most 3: the tail ring's slots p % 8). The BLOCKS are per position: the QSA layers' K / V rows and the
-// compressed keys of the complete blocks [begin / 4, floor(end / 4)). With the MTP head (spec 21-QFN-v1e Task 3) the state
+// compressed keys of the complete blocks [begin / 4, floor(end / 4)). With the MTP head the state
 // adds the head's open-block raw keys - the head runs one position behind (its KV at position q is the head on
 // (R_q, t_{q+1}), so at main position p it holds positions [0, p - 1): its tail is 4 floor((p - 1) / 4) .. p - 2 -
 // and R_{p-1}, the main model's pre-mixer 4-stream H of position p - 1 (the next draft step's and the next head
-// pass's input: Qwen3.8's spec 8 `hh` row, Engine::state_bytes); the blocks add the head's K / V and keys, last.
+// pass's input: Qwen3.8's `hh` row, Engine::state_bytes); the blocks add the head's K / V and keys, last.
 //
-// The HOST layouts (spec 16b's rule: --parallel pp's is --parallel 1's byte for byte - every layer addressed through the
+// The HOST layouts (rule: --parallel pp's is --parallel 1's byte for byte - every layer addressed through the
 // placement, in layer order, whichever device holds it; the head on the last device, last):
 //   state  [GDN layers: fp32 state 3,145,728 B][GDN layers: conv rows p-3, p-2, p-1, 3 x 20,480 B]
 //          [PLE ids p-1, p-2: u32 x 2 (EOS 248044 before 0)][PLE conv rows p-9 .. p-1: 9 x 20,480 B]
@@ -537,7 +521,7 @@ inline size_t mtp_prefill_R_bytes(const model::Qwen4ExpDesc& d, uint32_t rows = 
 //   MtpKv / MtpIdxKeys / MtpIdxTail / MtpHidden   the head's (the last device): [K | V][max_len][512] bf16,
 //                                                  [max_len / 4][128], [8][128], R_{p-1} [10240] bf16
 //   GdnState with the MTP head: the engine replays the rows the last commit left into the state before save_state
-//   reads it (PERF-51's flush); load_state clears them (Control::gdn_pend).
+//   reads it (flush); load_state clears them (Control::gdn_pend).
 // `zero` runs are positions before 0: save_state writes the cold run's history to the host (zeros; the PLE ids as
 // EOS 248044 - q4_ple_gather reads a missing predecessor as EOS), load_state copies the host's bytes back into
 // those slots (the kernels never read them: every read of a position before 0 is masked by p >= q). `pad` runs are
@@ -561,11 +545,11 @@ std::vector<SnapRun> state_runs(const model::Qwen4ExpDesc& d, const model::Q4Pla
 std::vector<SnapRun> kv_runs(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t max_len,
                              uint32_t begin, uint32_t end, bool mtp);
 // The bytes of one device allocation a run addresses (the host test's simulated devices; the engine checks its
-// own buffers against it): persistent_sizes' groups, the PLE state, and the head's (spec 21-QFN-v1e Task 3: mtp_sizes).
+// own buffers against it): persistent_sizes' groups, the PLE state, and the head's (mtp_sizes).
 size_t snap_tensor_bytes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, uint32_t max_len,
                          SnapTensor t);
 
-// --- plan 21-QFN-v3e Task 1: the DFlash drafter's rows (`--spec dflash`) -------------------------------------------
+// --- the DFlash drafter's rows (`--spec dflash`) -------------------------------------------
 // Under `--spec dflash` the MTP head is not loaded: on the last device (under pp: device 1, beside the output head)
 // the drafter's weights (loader::dflash_weight_bytes at its load format) and its buffers - the ring, the taps' rows,
 // the RoPE table and the draft list's scratch, the whole of runtime::dflash::sizes - go into DevicePlan::drafter in
@@ -575,7 +559,7 @@ size_t snap_tensor_bytes(const model::Qwen4ExpDesc& d, const model::Q4Placement&
 size_t dflash_plan_bytes(const model::DFlashDesc& d, uint32_t target_hidden, uint32_t head_rows, uint32_t max_len,
                          loader::DraftFormat f);   // its weights + buffers
 
-// --- the split by bytes (16b's rule) ---------------------------------------------------------------------
+// --- the split by bytes (the pipeline-parallel rule) ---------------------------------------------------------------------
 // layer_bytes[l] = loader::q4_layer_bytes(d, l).total() + its state at max_len (QSA: KV, keys, tail; GDN:
 // state, ring; the PLE layer: + the PLE state).
 std::vector<size_t> pp_layer_bytes(const model::Qwen4ExpDesc& d, uint32_t max_len);
@@ -587,7 +571,7 @@ PpBalance pp_split(const model::Qwen4ExpDesc& d, uint32_t max_len, bool int8_hea
 
 // --- the planner ---------------------------------------------------------------------------------------
 // One device's plan in memory_line()'s components: model = weights + RoPE; kv = KV + indexer keys + tails;
-// decode_state = control + GDN state + conv ring + PLE state + (21-QFN-v1c) the decode scratch (+ the tap with
+// decode_state = control + GDN state + conv ring + PLE state + the decode scratch (+ the tap with
 // debug_tap) + the hand-off on two cards.
 struct DevicePlan : MemoryComponents {
   uint32_t device = 0, first = 0, end = 0;   // its layers [first, end)
@@ -595,13 +579,13 @@ struct DevicePlan : MemoryComponents {
   bool mtp = false;                          // the MTP head's weights are in `weights` (the last device)
   bool dflash = false;                       // the DFlash drafter's weights and buffers are in `drafter` (the last device)
   bool whole = false;                        // the descriptor is the published 48 layers (not --layers N)
-  // plan 21-QFN-v2a Task 8 (apply_tier): its layers' routed experts in VRAM / all of them, and the non-resident ones'
+  // apply_tier: its layers' routed experts in VRAM / all of them, and the non-resident ones'
   // bytes (in pinned host memory, not in `weights`)
   uint32_t vram_experts = 0, routed_experts = 0;
   size_t host_experts = 0;
 };
-// `prefill` (spec 21-QFN-v1d): each device's prefill scratch and prefill link (prefill_state) in prefill_scratch, at
-// `pf_rows` chunk rows (PERF-36).
+// `prefill`: each device's prefill scratch and prefill link (prefill_state) in prefill_scratch, at
+// `pf_rows` chunk rows.
 std::vector<DevicePlan> plan(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t max_len,
                              bool int8_head, bool mtp, bool debug_tap = false, bool prefill = false,
                              uint32_t pf_rows = kPfC, const model::DFlashDesc* dflash = nullptr,
@@ -628,28 +612,28 @@ uint32_t max_len_that_fits(const model::Qwen4ExpDesc& d, const model::Q4Placemen
                            const std::array<size_t, kPpDevices>& device_bytes, size_t reserve, uint32_t cap = 0,
                            bool prefill = false, const model::DFlashDesc* dflash = nullptr,
                            loader::DraftFormat df_format = loader::DraftFormat::Int8);
-// Throws std::runtime_error naming the bytes, each device's capacity and spec 22 when the placement does not
+// Throws std::runtime_error naming the bytes, each device's capacity when the placement does not
 // fit - the full model's refusal ("Qwen3.8-Flash-Next holds ~69 GB of weights at int4 g64 and two B70s
-// ~62 GB: it runs whole only with spec 22's expert-offload tier; use --layers N").
+// ~62 GB: it runs whole only with expert-offload tier; use --layers N").
 void require_fits(const std::vector<DevicePlan>& p, const std::array<size_t, kPpDevices>& device_bytes, size_t reserve);
 // "plan at max_len N (one card, layers [0, L)):" or "pipeline plan at max_len N, split s (...):" + one
 // memory_line()-style line per device.
 std::string describe(const std::vector<DevicePlan>& p, const model::Q4Placement& pl, uint32_t max_len,
                      const std::array<size_t, kPpDevices>& device_bytes, size_t reserve);
 
-// --- spec 22a: the routed-expert budget ---------------------------------------------------------------------
-// Spec 22 §2 (derived): what each device has left for ROUTED experts once everything else of the plan - the
+// --- the routed-expert budget ---------------------------------------------------------------------
+// derived: what each device has left for ROUTED experts once everything else of the plan - the
 // non-routed weights, RoPE, KV + indexer keys, state, decode (and with `prefill` the prefill) scratch, the link -
-// and the reserve are placed. The MTP head's experts count as non-routed (decision 6's proposal: resident).
+// and the reserve are placed. The MTP head's experts count as non-routed (proposal: resident).
 // non_routed[dev] = plan(...)[dev].total() minus its layers' gate_up + down blocks (loader::q4_layer_bytes'
-// experts()); cache[dev] = max(0, capacity - reserve - non_routed). Devices past p.devices stay 0. Plan 22b's
+// experts()); cache[dev] = max(0, capacity - reserve - non_routed). Devices past p.devices stay 0. The expert
 // cache sizes from this function; offload_curve.py's projection reads budget_json's lines (qwen4exp_plan_test
 // --budget-json FILE).
 struct ExpertBudget {
   uint32_t max_len = 0, devices = 0;
-  uint32_t pf_rows = kPfC;                       // the prefill scratch's chunk rows planned (PERF-36)
+  uint32_t pf_rows = kPfC;                       // the prefill scratch's chunk rows planned
   bool mtp = false, prefill = false, int8_head = false;
-  model::Q4Forms forms;                          // the descriptor's (ours: int4 dense; Intel's: bf16)
+  model::Q4Forms forms;                          // the descriptor's
   std::array<size_t, kPpDevices> capacity{};     // the device_bytes it was given
   size_t reserve = 0;
   std::array<size_t, kPpDevices> non_routed{};   // per device: plan(...) minus its layers' gate_up + down blocks
@@ -658,7 +642,7 @@ struct ExpertBudget {
   uint32_t layers = 0, experts = 0, top_k = 0;
   size_t expert_bytes = 0;                       // one expert: gate_up + down blocks (2,611,200 B at int4 g64)
   size_t routed_total = 0;                       // layers x 512 x (1,740,800 + 870,400)
-  // Spec 22 §2's byte model per decode token (derived from loader::q4_layer_read_per_token - the projection reads
+  // byte model per decode token (derived from loader::q4_layer_read_per_token - the projection reads
   // these, never a second formula): R = layers x top_k x expert_bytes; D = every layer's other reads + the final
   // mixer + lm_head (KV / indexer reads excluded: they scale with the context); an MTP draft step's read of the
   // resident head (its layer at top_k experts, fc, final mixer, lm_head).
@@ -674,7 +658,7 @@ ExpertBudget expert_budget(const model::Qwen4ExpDesc& d, const model::Q4Placemen
 // "f":..}.
 std::string budget_json(const ExpertBudget& b);
 
-// --- plan 21-QFN-v2a Task 8: the expert tier ---------------------------------------------------------------------------
+// --- the expert tier ---------------------------------------------------------------------------
 // Which routed experts of each layer live in VRAM (the layer's arena of whole experts, slots in id order) and which in
 // pinned host memory (the layer's mirror, read in place by the expert kernels through the layer's table row). The MTP
 // head's experts are always resident (they are not in the map).
@@ -700,11 +684,11 @@ ExpertTier fill_tier(const model::Qwen4ExpDesc& d, const ExpertBudget& b, const 
                      const std::string& forced = "");
 // The plan with a tier: each device's weights (and model) less its layers' non-resident experts' blocks.
 void apply_tier(std::vector<DevicePlan>& p, const model::Qwen4ExpDesc& d, const ExpertTier& t);
-// The decode projection (derived; the whole model's --max-len auto and PERF-36's chunk rule): a token reads the
+// The decode projection (derived; the whole model's --max-len auto and chunk rule): a token reads the
 // non-routed bytes and h of the routed ones from VRAM at kTierVramGbps and the rest from host memory at kTierHostGbps,
 // one after the other (measured on the card: a kernel's host reads add to its VRAM time); h is the share of the
 // profile's routes `t` keeps resident (without a profile: the resident fraction). Milliseconds a token. `cpu` (one card
-// and pp with --host-experts auto / cpu, PERF-124): the CPU computes a share of a step's misses while the card reads the
+// and pp with --host-experts auto / cpu): the CPU computes a share of a step's misses while the card reads the
 // rest, so the misses go at the two rates' sum - kTierCpuGbps is an expert's bytes over the box's startup measurement
 // at one row (2026-11-27: 80 us an expert against PCIe's 246). Not under tp: a card's half expert at one row costs the
 // CPU more than PCIe there (296 us), so plain steps read every miss over the link.
@@ -713,12 +697,12 @@ inline constexpr double kTierHostGbps = 11.2;    // one expert read in place fro
 inline constexpr double kTierCpuGbps = 32.6;     // an expert's 2.61 MB in 80 us on the CPU (one row, 22 cores)
 double tier_decode_ms(const ExpertBudget& b, const ExpertTier& t, const std::vector<uint32_t>& prof, bool cpu = false);
 
-// --- plan 21-QFN-v2b: tensor parallel (`--parallel tp`) -----------------------------------------------------------------
+// --- tensor parallel (`--parallel tp`) -----------------------------------------------------------------
 // The crossings' device bytes on a card (Qwen3.8's runtime::tp::Layout at hidden 2560, the slices form): for each of
 // the two crossings - out_proj / o_proj's kTpOutSlices slices, the MoE's 11 slots - its landing buffer (the peer
 // writes it) and its send's and sum's counters; the state words; the MoE's slots fp32 [11][2560].
-inline constexpr uint32_t kTpOutSlices = 4;   // kernels::qwen4exp::kTpOutS (PERF-109)
-// Spec 39: Qwen4ExpTpEngine::Card's own allocations beside its Qwen4ExpBuffers, one of each name (qwen4exp_tp_card.h) -
+inline constexpr uint32_t kTpOutSlices = 4;   // kernels::qwen4exp::kTpOutS
+// Qwen4ExpTpEngine::Card's own allocations beside its Qwen4ExpBuffers, one of each name (qwen4exp_tp_card.h) -
 // the two crossings' landings and counters, the MoE's slots fp32 [11][rows][2560] (rows: kVerifyRows with the MTP head;
 // the plan counted one row before), the state words, and on the card without the head its draft winner's Control.
 struct TpCardSizes {
@@ -736,15 +720,15 @@ struct TpCardSizes {
 static_assert(gs::sizes_problem<TpCardSizes, SnapTensor>().empty(), gs::sizes_problem<TpCardSizes, SnapTensor>());
 TpCardSizes tp_card_sizes(const model::Qwen4ExpDesc& one, bool mtp, bool draft_ctl);
 size_t tp_crossing_bytes(const model::Qwen4ExpDesc& one, bool mtp = false, bool draft_ctl = false);
-// Plan 21v2b Task 4: a card's prefill beyond its scratch (prefill_sizes at the card's shapes): the two fold slots, fp32
+// a card's prefill beyond its scratch (prefill_sizes at the card's shapes): the two fold slots, fp32
 // [2][2][kPfC][hidden] (a slot's slice r is card r's partial of a row-parallel unit), and the down GEMM's fp32 rows
-// [tmax x 32][hidden] (qwen4exp_prefill.h, Q4TpPrefill). Plan 21-QFN-v2b Task 4 Step 2: kTpPfChunks chunks in flight
+// [tmax x 32][hidden] (qwen4exp_prefill.h, Q4TpPrefill). kTpPfChunks chunks in flight
 // (prefill_pair_tp), each its fold slots, every chunk past the first its residual rows bf16 [kPfC][10240] and inject
 // weights fp32 [kPfC][4] - 603 MB at hidden 2560 (derived); and its selection rows of one QSA layer, u32
 // [kPfC][kListRow] (the indexer split by rows, below).
 inline constexpr uint32_t kTpPfChunks = 2;
 size_t tp_prefill_bytes(const model::Qwen4ExpDesc& one, uint32_t rows = kPfC);
-// Spec 39: a tp card's prefill allocations beside its scratch (qwen4exp_tp_prefill.cc's Q4TpPrefillState::Dev), one of
+// a tp card's prefill allocations beside its scratch (qwen4exp_tp_prefill.cc's Q4TpPrefillState::Dev), one of
 // each name - in device memory both chunks' fold slots, the down GEMM's fp32 rows, the pair's second chunk's residual
 // rows, inject weights and selection rows (tp_prefill_bytes), and on the head's card its pass's R rows and own rows at
 // one card's widths (tp_plan's MTP prefill terms); in host memory (outside the plan) the chunks' Controls, row Controls
@@ -796,9 +780,9 @@ ExpertTier tp_fill_tier(const model::Qwen4ExpDesc& one, const ExpertBudget& b, u
                         const std::vector<uint32_t>* counts, const std::string& forced = "");
 // A card's tp decode list (flash attention): one card's list (device_launches at Q4Placement::one) with tp_sum after
 // out_proj / o_proj and q4_moe_finish after the down (both crossings' sends are wired into the linear before them:
-// out_proj / o_proj's gemv, PERF-44, and the MoE's down): + 2 a layer. 875 at 48 layers (779 + 96).
+// out_proj / o_proj's gemv, and the MoE's down): + 2 a layer. 875 at 48 layers (779 + 96).
 size_t tp_device_launches(const model::Qwen4ExpDesc& one);
-// Task 5 Step 0: a card's verify list at M rows - the decode list's with the PLE layer's q4_pf_ple at M > 1 (+2) and,
+// a card's verify list at M rows - the decode list's with the PLE layer's q4_pf_ple at M > 1 (+2) and,
 // on the head's card, the head's KV pass (10 + M), as one card's verify_device_launches adds them.
 size_t tp_verify_launches(const model::Qwen4ExpDesc& one, uint32_t M, bool head);
 // The card without the head's half of a draft step's lm_head: the wait, the peer's x copied in, gemv_i8w, tp_argmax x 2,
@@ -807,12 +791,12 @@ inline constexpr size_t kTpDraftHeadLaunches = 5;
 // Card `rank`'s resident fraction: the budget's count a layer over the layer's experts (min 1).
 double tp_card_f(const ExpertBudget& b, uint32_t rank);
 
-// --- PERF-36: the prompt pass's chunk rows --------------------------------------------------------------------------
+// --- the prompt pass's chunk rows --------------------------------------------------------------------------
 // The spare VRAM is the expert cache, so the 4096-row chunk's larger scratch is experts out of VRAM: 1.0-1.2 GB a card
 // at 32768 on one card or pp (390-450 of 8,200-9,900 cached experts), 1.35-1.5 GB under tp (derived: qwen4exp_plan_test
 // section 9). Most of it is lent back to the tier between prefills (Q4LendState: the working rows, the read ahead's
 // buffers, tp's fold slots and down rows - pf_lend_bytes), so DECODE loses only the rest: the score, selection, route
-// and diagnostic rows, H, the ids, the pp hand-off's landing slots and the pair's own rows (PERF-30: +52.5 MB a card at
+// and diagnostic rows, H, the ids, the pp hand-off's landing slots and the pair's own rows (+52.5 MB a card at
 // 4096) and the head pass's R rows - 0.38-0.52 GB a card at 32768 (145-197 experts), 0.40-0.57 under tp, more with the
 // context (the score rows). The rule (no flag): under pp the wide chunk whenever the wide plan leaves every card an
 // expert cache (measured on our export 2026-11-27: 4k +4.7 %, 32k flat, decode not slower); else the wide chunk when

@@ -4,7 +4,7 @@
 #include "l0/context.h"
 
 namespace l0 {
-// Spec 16b (pipeline parallel, the hand-off): one event that a list on one
+// pipeline parallel, the hand-off: one event that a list on one
 // device signals and a list on another device waits on. Its own pool of one slot, created
 // for every device in `devices` (all views of one context - l0::Context's view
 // constructor), HOST_VISIBLE so the host can reset it before a step, query it, and signal
@@ -26,7 +26,7 @@ class SyncEvent {
   void host_reset();         // zeEventHostReset
   void host_signal();        // zeEventHostSignal: releases a list waiting on it
   bool signalled() const;    // zeEventQueryStatus == SUCCESS
-  // Spec 16c: zeEventHostSynchronize with a bound - true once signalled, false when
+  // zeEventHostSynchronize with a bound - true once signalled, false when
   // `timeout_ns` passed first (the event is left as it is). The prefill pipeline's host
   // waits on a device's per-chunk done event this way, never without a bound.
   bool host_wait(uint64_t timeout_ns) const;
@@ -37,7 +37,7 @@ class SyncEvent {
   ze_event_handle_t e_ = nullptr;
 };
 
-// Spec 17c (tensor parallel prefill): `count` events of SyncEvent's kind in ONE pool - a chunk pair's crossings need
+// tensor parallel prefill: `count` events of SyncEvent's kind in ONE pool - a chunk pair's crossings need
 // ~1000 (each unit's ready and sent, per card and chunk), too many for a pool each. The same flags (host-visible,
 // IPC so the driver keeps them plain events), the same scopes; created for every device in `devices`.
 class SyncEventPool {

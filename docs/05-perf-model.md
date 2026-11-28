@@ -4,10 +4,10 @@ This document explains where the time goes in Qwen3.8-27B's decode (writing the 
 prompt), what the hard ceilings are, which levers have been pulled, and which were tried and rejected. It is for a
 reader who wants to reason about the engine's speed rather than just read its numbers.
 
-Figures are measured unless the text says they are derived (arithmetic on measured inputs, with the inputs shown) or
-estimated. The profile tables were taken on older driver stacks: the decode profile before any lever was pulled, the
+Figures are measured unless the text says they are computed (arithmetic on measured inputs, with the inputs shown) or
+projected. The profile tables were taken on older driver stacks: the decode profile before any lever was pulled, the
 prefill phases on an earlier compute runtime and IGC. The ceilings are properties of the card and still stand. The
-current speed numbers are in the [README](../README.md#speed).
+current speed numbers are in the [README](../README.md#performance).
 
 This document is about plain decoding of one request on one card. Speculative decoding (MTP, DFlash, prompt lookup)
 changes the decode arithmetic: one step checks M rows for the weight traffic of about 1.04 to 1.6 plain steps. So do
@@ -47,8 +47,8 @@ widening. Mixing denominators inside one comparison moves a figure by up to 8 %.
 
 ### Prefill: compute
 
-The forward pass is 48.97 GFLOP per token (derived from the [03-models.md](03-models.md) shapes), so 4096 tokens
-in 2.4516 s is 81.8 TFLOP/s sustained (derived). The DPAS pipe, the matrix engine, runs bf16 at 183.45 TFLOP/s
+The forward pass is 48.97 GFLOP per token (computed from the [03-models.md](03-models.md) shapes), so 4096 tokens
+in 2.4516 s is 81.8 TFLOP/s sustained (computed). The DPAS pipe, the matrix engine, runs bf16 at 183.45 TFLOP/s
 ([01-hardware.md](01-hardware.md)), and our own GEMM reaches 161.7 TFLOP/s on the largest linear, 88.1 % of it.
 
 The gap between 81.8 and 161.7 is not kernel quality: it is everything that is not the GEMM. The linear path alone
@@ -110,7 +110,7 @@ step. The rest of the list was then ranked and stopped: `gdn_step` at 92 % of de
 the whole kernel, and the dispatch gap is 0.473 ms, so neither was worth a golden-gate run.
 
 Two things are worth knowing about that sequence. First, the launch count went up on purpose: splitting
-`prep_res_norm` added 129 launches to buy 2.4 ms, at a derived 0.733 us each. Launch count is not the lever it was
+`prep_res_norm` added 129 launches to buy 2.4 ms, at 0.733 us each. Launch count is not the lever it was
 once feared to be, in either direction.
 
 Second, attention did not meet its prediction. It was priced at -2.045 ms and measured -1.73, 0.32 ms apart, and
@@ -153,7 +153,7 @@ These are negative results with a known mechanism. They are kept because they sa
 
 | what | why it was rejected |
 |---|---|
-| Fusing the int4 dequant into the GEMM | Both variants came out bitwise identical to the two-pass path over all 71,303,168 outputs, and both were slower. The dequant pass already runs at about 546 GB/s (93 % of the measured 590; 86 % of the 638 GB/s peak, derived), so there is only 0.826 ms in it at this shape; moving the same arithmetic into the GEMM's inner loop costs 2.759 ms even when issued exactly once per weight |
+| Fusing the int4 dequant into the GEMM | Both variants came out bitwise identical to the two-pass path over all 71,303,168 outputs, and both were slower. The dequant pass already runs at about 546 GB/s (93 % of the measured 590; 86 % of the 638 GB/s peak, computed), so there is only 0.826 ms in it at this shape; moving the same arithmetic into the GEMM's inner loop costs 2.759 ms even when issued exactly once per weight |
 | W4A8 on the mixed 4-bit by 8-bit DPAS | The mixed builtin's K is 32, the same as int8's, so it runs at 2.000x bf16 and not 4x ([01-hardware.md](01-hardware.md)). Measured 1.017x the bf16 two-pass control, 0.965x once the activation quantiser it needs is counted, against a 1.53x bar: the per-group rescale costs 3.0 to 3.4 of the 5.440 ms while the matrix math it rescales costs 1.99. Separately, 2.79 % relative L2 error against the bf16 result, worst-row cosine 0.9976, driven by activation outliers |
 | Removing barriers from the GDN triangular solve | The design assumed synchronisation dominated that kernel. Deleting 64 of 128 barriers bought 1.7 ms of a 73.5 ms row, so all 128 are about 4.6 % of it and the premise was wrong by roughly 18x. Both barrier-free variants were bit-identical and both were slower. The row's cost is the serialised recurrence itself |
 | bf16 intermediate buffers | Halving the bytes changed nothing: `ocloc` exposes no 16-bit block write wider than 8 rows, so the epilogue is bound by the number of store messages rather than by bytes |
@@ -222,5 +222,5 @@ floor: one kernel family reproduced to 0.3 % inside a process and landed 31 % ap
 always fits; it never explains.
 
 **One quantity, one value.** A document either carries one number for a thing or carries an explicit sentence
-reconciling two. Most review findings on this project were this rule broken by derived figures that a literal
+reconciling two. Most review findings on this project were this rule broken by computed figures that a literal
 search missed.

@@ -1,6 +1,6 @@
 // probe_attn.cl - ONE kernel, `probe_attn`, which is `attn_decode` with one
-// term removed at a time. It exists to answer the question spec 1.5's
-// re-assessment memo ranks above every design (§5.2): **what does
+// term removed at a time. It exists to answer the question the
+// re-assessment ranked above every design: **what does
 // `attn_decode`'s 224.046 µs/launch actually buy?** Four pre-registered cost
 // models have died on that kernel (docs/15 part 2) and this file is the
 // project's answer to "stop fitting, start subtracting".
@@ -53,7 +53,7 @@
 //                   `..._8r16x2c` - the whole 512 B K row in 2 or 1 messages
 //                   instead of 16, SAME values in the SAME fma order, so this
 //                   one is bit-identical to the base rather than deliberately
-//                   wrong. Spec 1.7's P3-prep transfer check.
+//                   wrong. P3-prep transfer check.
 //
 // The one thing NO switch may do is let the compiler delete work: every
 // ablation that removes a load replaces it with arithmetic over `p`/`lid` so
@@ -509,7 +509,7 @@ __kernel void probe_attn(__global const uint* restrict ctrl,
             a = fma(qs[d0 + 3u], bf16f(kk.s3), a);
           }
 #elif PB_B2D
-          // **P3-prep (spec 1.7 §3).** The K row seen as a 2D surface: 8 rows of
+          // **P3-prep.** The K row seen as a 2D surface: 8 rows of
           // 64 B, pitch 64 B, height 8 - which is exactly the 512 B the row
           // occupies and nothing more. One or two 2D block messages replace the
           // SIXTEEN 32 B loads the base kernel issues per row.

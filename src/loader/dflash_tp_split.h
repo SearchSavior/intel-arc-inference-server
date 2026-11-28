@@ -6,7 +6,7 @@
 #include "loader/dflash_repack.h"
 #include "model/dflash.h"
 
-// Spec 19 v3c: the DFlash drafter split over the two cards of `--parallel tp` (spec 19 v3 §6.2 C1), on the host, over
+// the DFlash drafter split over the two cards of `--parallel tp`, on the host, over
 // a linear in whatever device form the loader built - bf16 tiles, int8 tiles + row scales, int4 g64 layout 1 (quantised
 // at load, or an AutoRound export's own packed words): each form is output-row-tile-major ([N/16][K/kt][tile]), so a
 // card's output rows are whole 16-row tiles and its input rows whole k-tiles of every row tile. The split runs AFTER

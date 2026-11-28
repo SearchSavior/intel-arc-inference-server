@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""A synthetic Qwen3.8-Flash-Next (`qwen4_exp`) checkpoint at the REAL widths (spec 21-QFN-v1b Task 1).
+"""A synthetic Qwen3.8-Flash-Next (`qwen4_exp`) checkpoint at the REAL widths.
 
-    make_synth.py <out-dir> --form ours|intel --tokenizer <dir> [--config <config.json>] [--layers 4]
+    make_synth.py <out-dir> --form ours --tokenizer <dir> [--config <config.json>] [--layers 4]
                   [--ple-base 1000] [--mtp] [--seed 0]
 
-Spec 21-QFN-v1b's loader, planner and (21-QFN-v1c) engine are built before any real checkpoint is on the GPU machine, and
-21-QFN-v1c's golden gates need a checkpoint the engine and the reference both read. This writes one: every
+loader, planner and engine are built before any real checkpoint is on the GPU machine, and
+golden gates need a checkpoint the engine and the reference both read. This writes one: every
 tensor named, typed and shaped as the export of `form` names it (`tools/oracle/qwen4exp_ref.py`
 `expected_names`), random weights, and only the first N layers:
 
@@ -16,28 +16,25 @@ tensor named, typed and shaped as the export of `form` names it (`tools/oracle/q
                 QSA layer 3), ngram_vocab_size_base = --ple-base (the reduced-prime PLE table: the same
                 hash and gather, small primes; every other width real), and quantization_config as the
                 form's export writes it
-  --form ours   spec 21-QFN-v1 §5 (21q): routed experts, shared experts, QSA q/k/v/o and GDN in_proj_qkv /
+  --form ours: routed experts, shared experts, QSA q/k/v/o and GDN in_proj_qkv /
                 in_proj_z / out_proj int4 g64 in the auto_round:auto_gptq packing; everything else bf16
-  --form intel  Intel/Qwen3.8-Flash-Next-W4A16-AutoRound's form: routed experts int4 **g128** (F16
-                scales, per-expert names), dense / shared / MTP bf16 (its extra_config's bits-16 rules)
   PLE           the table as 128 bf16 shards `ngram_embedding.shard_K.weight` like the original's (rows =
                 the padded total for the reduced base, split_ngram_parts 128) and the three I64 tensors
                 computed by the formula (qwen4exp_facts.layer_multipliers / head_table)
-  --mtp         the head's `mtp.*` (bf16, per-expert `.weight` experts: both forms ship it so)
+  --mtp         the head's `mtp.*` (bf16, per-expert `.weight` experts)
 
-The packer is tools/quantize/kolibri/make_synth.py's pack_rtn_g64 at group g: per (column n, g-row group
+The packer is tools/quantize/kolibri/make_synth.py's pack_rtn_g64 at group g (64): per (column n, g-row group
 of K) scale = f16(max|w| / 8), q = clamp(round(w / f32(scale)) + 8, 0, 15) (round half to even), element
 k of column n is nibble k % 8 of word [k // 8][n], low nibble first; qweight I32 [K/8, N], scales F16
 [K/g, N], qzeros I32 [K/g, N/8] all 0x77777777 - dequant.py's rule w = (q - 8) x scale. The draws are
-21-QFN-v1a's tools/oracle/qwen4exp_make_tiny.py's at the real widths: (1 + w) norms 0.1 N(0,1), the GDN gated
+tools/oracle/qwen4exp_make_tiny.py's at the real widths: (1 + w) norms 0.1 N(0,1), the GDN gated
 norm and dt_bias 1 + 0.1 N(0,1), A_log = log U(1, 16), conv taps 0.5 N(0,1), routers 3 N(0,1) / sqrt(K),
 the embedding and the PLE rows N(0,1), every other linear N(0,1) / sqrt(K).
 
 One layer is generated, packed and written at a time (one shard per layer, one expert's matrices at a
 time), so the peak is about one layer's tensors (~3 GB at N = 4, ESTIMATED), not the model. Size: ~1.4 GB
-a layer in either form (the routed experts dominate) + 2.54 GB of embedding and head (+ 0.19 GB of the head's
-dense part and 5.03 GB of bf16 experts with --mtp; derived) - measured at N = 4 with --mtp: 13.52 GB (ours),
-13.68 GB (Intel's form). Afterwards `check.py <out-dir> [--ple <dir>]` must print
+a layer (the routed experts dominate) + 2.54 GB of embedding and head (+ 0.19 GB of the head's dense part and
+5.03 GB of bf16 experts with --mtp; derived) - measured at N = 4 with --mtp: 13.52 GB. Afterwards `check.py <out-dir> [--ple <dir>]` must print
 ACCEPTED, and `ple_int8.py <out-dir> <out-dir>-ple-int8` makes the PLE file the engine reads.
 """
 import argparse
@@ -59,7 +56,6 @@ import torch  # noqa: E402
 QZ = 0x77777777
 P = "model.language_model."
 AR_OURS = "0.17.0"
-AR_INTEL = "0.15.0"
 GDN_LINEARS = ("in_proj_qkv", "in_proj_z", "out_proj")
 QSA_LINEARS = ("q_proj", "k_proj", "v_proj", "o_proj")
 MLP = ("gate_proj", "up_proj", "down_proj")
@@ -123,18 +119,15 @@ def text_of(cfg: dict) -> dict:
 
 
 def extra_bf16(form: str) -> dict:
-    """The extra_config bits-16 rules of each export (Intel's patterns, 21-QFN-v1a's facts; ours adds the dense
-    rows it keeps bf16 and drops the ones it quantises)."""
+    """The extra_config bits-16 rules of the export (the rows it keeps bf16)."""
     keep = [".*embed_tokens.*", ".*hyper_connection.*", ".*in_proj_a.*", ".*in_proj_b.*", ".*indexer.*",
             ".*mlp\\.gate.*", ".*shared_expert_gate.*", ".*ple.*", ".*mtp.*", ".*visual.*", ".*lm_head.*"]
-    if form == "intel":
-        keep += [".*linear_attn.*", ".*self_attn.*", ".*shared_expert.*"]
     return {k: {"bits": 16, "data_type": "float"} for k in keep}
 
 
 def synth_config(src: dict, layers: int, form: str, ple_base: int) -> dict:
-    if form not in ("ours", "intel"):
-        raise ValueError(f"--form {form!r}: ours or intel")
+    if form != "ours":
+        raise ValueError(f"--form {form!r}: ours")
     d = json.loads(json.dumps(src))
     t = text_of(d)
     real = list(t["layer_types"])
@@ -143,11 +136,10 @@ def synth_config(src: dict, layers: int, form: str, ple_base: int) -> dict:
     t["num_hidden_layers"] = layers
     t["layer_types"] = real[:layers]
     t["ngram_vocab_size_base"] = int(ple_base)
-    g = 64 if form == "ours" else 128
     d["quantization_config"] = {
-        "quant_method": "auto-round", "packing_format": "auto_round:auto_gptq", "bits": 4, "group_size": g,
+        "quant_method": "auto-round", "packing_format": "auto_round:auto_gptq", "bits": 4, "group_size": 64,
         "sym": True, "data_type": "int", "iters": 0, "block_name_to_quantize": "model.language_model.layers",
-        "autoround_version": AR_OURS if form == "ours" else AR_INTEL, "extra_config": extra_bf16(form)}
+        "autoround_version": AR_OURS, "extra_config": extra_bf16(form)}
     return d
 
 
@@ -219,13 +211,11 @@ def ple_specs(b: str, s: Shape, rows_per: int, parts: int) -> list:
 
 
 def quantised(name: str, form: str) -> bool:
-    """Whether `form`'s export packs this `.weight` (routed experts always; ours also the dense rows)."""
+    """Whether `form`'s export packs this `.weight` (the routed experts and the dense rows)."""
     if name.startswith("mtp."):
         return False
     if ".mlp.experts." in name:
         return True
-    if form != "ours":
-        return False
     return (any(f"self_attn.{n}." in name for n in QSA_LINEARS) or any(f"linear_attn.{n}." in name for n in GDN_LINEARS)
             or ".mlp.shared_expert." in name)
 
@@ -234,7 +224,7 @@ def quantised(name: str, form: str) -> bool:
 # the weights
 
 def draw(name: str, shape, g: torch.Generator) -> torch.Tensor:
-    """21-QFN-v1a's qwen4exp_make_tiny.random_state rules, fp32."""
+    """qwen4exp_make_tiny.random_state rules, fp32."""
     if name.endswith("A_log"):
         return torch.empty(shape).uniform_(1.0, 16.0, generator=g).log()
     if name.endswith("dt_bias") or name.endswith("linear_attn.norm.weight"):
@@ -252,7 +242,7 @@ def draw(name: str, shape, g: torch.Generator) -> torch.Tensor:
 
 def put(out: dict, name: str, w: torch.Tensor, form: str) -> None:
     if quantised(name, form):
-        qw, sc, qz = pack(w.to(torch.bfloat16), 64 if form == "ours" or ".mlp.experts." not in name else 128)
+        qw, sc, qz = pack(w.to(torch.bfloat16), 64)
         base = name[: -len(".weight")]
         out[base + ".qweight"], out[base + ".scales"], out[base + ".qzeros"] = qw, sc, qz
     else:
@@ -398,7 +388,7 @@ def check_names(out: str, mtp: bool) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("out")
-    ap.add_argument("--form", choices=("ours", "intel"), required=True)
+    ap.add_argument("--form", choices=("ours",), required=True)
     ap.add_argument("--tokenizer", required=True, help="the original snapshot's small files (tokenizer.json, config.json, ...)")
     ap.add_argument("--config", help="the original's config.json (default: <tokenizer>/config.json)")
     ap.add_argument("--layers", type=int, default=4)

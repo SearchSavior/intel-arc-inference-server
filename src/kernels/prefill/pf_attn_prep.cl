@@ -6,15 +6,15 @@
 // `src/kernels/attn.cl:307-393` transcribed with three edits and nothing else:
 //
 //   1. `#ifndef M / #define M 1` is gone, and **so is every use of it**. There
-//      were two: `qkv_sum`'s split-K stride, which disappears at QKV_S = 1
-//      (plan 6b ruling R1), and the `if (n_act > M) n_act = M;` clamp, which
+//      were two: `qkv_sum`'s split-K stride, which disappears at QKV_S = 1,
+//      and the `if (n_act > M) n_act = M;` clamp, which
 //      existed because the compiled variant was the ceiling. There is no
 //      compiled ceiling here -- every output stride this kernel writes is
 //      M-independent (`attn_q`/`attn_gate` are `[.][24*256]`, the KV caches are
 //      indexed by absolute position, and the partials row base is
 //      `m * QKV_N`), which is why this file needs no `-D M` at all and no
 //      `m_count` argument either.
-//   2. `QKV_S` is **1**, not decode's 2. Same ruling: the prefill linears run
+//   2. `QKV_S` is **1**, not decode's 2. Same reason: the prefill linears run
 //      unsplit, so the fold before the linear's bf16 rounding is one term.
 //   3. `ATTN_BLOCK` / `MAXLEN` and their `#error` guards are dropped.
 //      `attn_prep` expands neither (docs: the define is inert in that binary
@@ -32,10 +32,10 @@
 // `attn_q` keeps the fp32 result and the cached k is `rne_bf16` of it; `kv_v`
 // is `rne_bf16(partials)` and is never normed or roped.
 //
-// **`attn_q` and `attn_gate` are fp32 here** because plan 6b's L1 route feeds
+// **`attn_q` and `attn_gate` are fp32 here** because L1 route feeds
 // decode's unmodified `attn_decode`/`attn_reduce`, which read them as fp32.
-// Interfaces.md ruling A9 makes q **bf16** on the final prefill path, where
-// plan 6d's composed attention (ruling A14) needs DPAS operands. That is a
+// Interfaces.md makes q **bf16** on the final prefill path, where
+// composed attention needs DPAS operands. That is a
 // change of consumer, not of this kernel's arithmetic: the value written is the
 // same fp32 `outv`, and A9's extra rounding is one `rne_bf16` at the store.
 //
@@ -75,8 +75,8 @@
 #endif
 
 // The model's dimensions (model::Qwen35). Unset FA_Q_HEADS / FA_KV_HEADS (every
-// Qwen3.8 and Agnes command line) they are Qwen3.8's, token for token. Spec 15d:
-// another model's heads (attn.cl's pair, spec 15c), named `_Q<q>KV<kv>` (Ornith 16 / 2:
+// Qwen3.8 and Agnes command line) they are Qwen3.8's, token for token.
+// Another model's heads (attn.cl's pair), named `_Q<q>KV<kv>` (Ornith 16 / 2:
 // q||k||v 9216).
 #ifndef FA_Q_HEADS
 #define Q_HEADS 24        /* full-attention q-heads */
@@ -106,10 +106,10 @@
 
 #define QKV_S 1
 #if QKV_S != 1
-#error "pf_attn_prep: the prefill path folds ONE slice (plan 6b ruling R1)"
+#error "pf_attn_prep: the prefill path folds ONE slice"
 #endif
 
-// Ruling A9: 0 = decode's fp32 `attn_q` + fp32 `attn_gate` (the identity
+// 0 = decode's fp32 `attn_q` + fp32 `attn_gate` (the identity
 // binary); 1 = the composed path's bf16 `attn_q` and no gate write.
 #ifndef Q_BF16
 #define Q_BF16 0
@@ -117,10 +117,10 @@
 
 #define WG_PREP 256
 
-// KV_ONLY (PERF-85: a caller that reads the cached K / V and never attn_q - the MTP head's prompt pass): grid
+// KV_ONLY (a caller that reads the cached K / V and never attn_q - the MTP head's prompt pass): grid
 // (KV_HEADS, C), work-group w is the full grid's Q_HEADS + w, the same text; no q-head work-group runs.
 
-// KV_PAGED (plan 19v3b Task 0: the KV page in positions, runtime::kKvPage; undefined on every other command line):
+// KV_PAGED (the KV page in positions, runtime::kKvPage; undefined on every other command line):
 // kv_k / kv_v are the layer's whole cache and a last argument `pages` maps the KV pages - position pos + m is cache
 // row pages[(pos + m) / KV_PAGED] x KV_PAGED + (pos + m) % KV_PAGED. The values written are unchanged.
 
@@ -202,7 +202,7 @@ __kernel void pf_attn_prep(__global const uint* restrict ctrl,
 
   if (is_q) {
 #if Q_BF16
-    // Ruling A9's one extra rounding, at the store and nowhere else.
+    // The bf16 q's one extra rounding, at the store and nowhere else.
     ((__global ushort*)attn_q)[((size_t)m * Q_HEADS + h) * HD + i] = rne_bf16(outv);
 #else
     attn_q[((size_t)m * Q_HEADS + h) * HD + i] = outv;

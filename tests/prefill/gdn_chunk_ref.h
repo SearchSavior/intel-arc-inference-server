@@ -12,7 +12,7 @@
 // `gdn_step.cl`.
 //
 // ---------------------------------------------------------------------------
-// The algorithm, written out once (plan 6b's standalone section, verbatim)
+// The algorithm, written out once (standalone section, verbatim)
 // ---------------------------------------------------------------------------
 // Transcribed from the FLA reference vLLM runs (`chunk.py:23-82` is the driver;
 // `cumsum.py:27-71`, `chunk_scaled_dot_kkt.py:46-112`, `solve_tril.py:38-100`,
@@ -37,7 +37,7 @@
 //               ^^^ NOTE THE SIGN. FLA stores A positive
 //               (chunk_scaled_dot_kkt.py) and NEGATES it on the way into the
 //               solve (`solve_tril.py:82`: b_A = -tl.where(m_A, b_A, 0)).
-//               Plan 6b's algebra section writes (I - A)^-1, which is a
+//               algebra section writes (I - A)^-1, which is a
 //               transcription error in the plan: at L = 2 the recurrence needs
 //               the coefficient on Delta_0 inside vn_1 to be
 //               -beta_1 exp(g_1) (k_1 . k_0) = -A[1][0], and (I - A)^-1 gives
@@ -69,9 +69,9 @@
 //     folded it onto the ACCUMULATED dot instead - one fp32 multiply where there
 //     are 128 - because the DPAS A operand must be the bf16 word itself. The
 //     line above is what `pf_gdn_scan`
-//     does. docs/prefill-gdn-scan-dpas-2026-09-05.md §3.4.)
+//     does. docs/prefill-gdn-scan-dpas-2026-09-05.md.)
 //
-// Two deliberate deviations from FLA, both plan 6b ruling R8: its `solve_tril`
+// Two deliberate deviations from FLA: its `solve_tril`
 // rounds T to bf16 (chunk.py:47-49) and its `chunk_delta_h` rounds `v_new`
 // before the S update (chunk_delta_h.py:274). Both stay **fp32** here.
 //
@@ -79,7 +79,7 @@
 // decode has no twin**; every other rounding is one of gdn_step.cl's P1-P8.
 // They are kept because they are the reference vLLM runs, and they are the
 // dominant term of the numerics band
-// (docs/prefill-l1-preregistration-2026-09-05.md §2.2).
+// (docs/prefill-l1-preregistration-2026-09-05.md).
 //
 // ---------------------------------------------------------------------------
 // Reduction orders, stated once and mirrored by the kernels
@@ -87,7 +87,7 @@
 //   * `pf_gdn_A`'s k·k and `pf_gdn_A2`'s q·k use gdn_step.cl:52-65's band tree:
 //     band `b` accumulates 8 terms in ASCENDING kk with explicit `fma`, then
 //     the 16 band partials collapse with stride = 8, 4, 2, 1.
-//     **Ruling A28 (2026-09-05) re-tiled BOTH kernels onto a quadrant grid with
+//     **The quadrant retiling (2026-09-05) re-tiled BOTH kernels onto a quadrant grid with
 //     a 2 x 2 output tile and fp32 operands staged in SLM, and the order above
 //     DID NOT CHANGE** - that is the point worth recording here. The kernels'
 //     `tile_dot` writes the same collapse as its own expression,
@@ -98,15 +98,15 @@
 //     the point of staging, which is the same fp32 multiply of the same two
 //     values. `gdn_wy_test` cases 7 and 7a hold both kernels **bit-identical**
 //     to `pf_gdn_A_legacy` / `pf_gdn_A2_legacy`, the pre-A28 text kept in the
-//     same `.cl`; docs/prefill-gdn-a2a-simd32-2026-09-05.md §3.2 and §5.2.
+//     same `.cl`; docs/prefill-gdn-a2a-simd32-2026-09-05.md.
 //     **2026-09-05: `pf_gdn_A2`'s staging loop was replaced by `pf_gdn_A`'s
 //     (clamped row + `vload4`/`vstore4`) and, again, the order DID NOT CHANGE**
 //     - the staged value is still `bf16f(word) * Q_SCALE`, the same single fp32
 //     multiply of the same two values, so case 7 still holds bit equality.
-//     docs/prefill-gdn-scan-dpas-2026-09-05.md §1.
+//     docs/prefill-gdn-scan-dpas-2026-09-05.md.
 //   * **the scan's two 128-term contractions (`w · S` and `q · S`) are ONE
 //     ascending-k `fma` chain per output** - `asc_dot` below, not `band_dot`.
-//     Ruling A25 rewrote `pf_gdn_scan` to give each work-item an output tile of
+//     `pf_gdn_scan` was rewritten to give each work-item an output tile of
 //     8 with a private ascending-k accumulation (the band tree cost 640
 //     barriers per 64-position sub-chunk and 0.64 TFLOP/s), and this file
 //     mirrors the kernel it is a reference for. **Consequence worth stating
@@ -116,7 +116,7 @@
 //     reference while case 2 grades it against decode on the device, and
 //     keeping those two comparisons distinct is the whole point of having both.
 //     The pre-registration for the re-measured band is
-//     docs/prefill-gdn-scan-2026-09-05.md §1.3.
+//     docs/prefill-gdn-scan-2026-09-05.md.
 //     **2026-09-05: a DPAS rewrite of all three matmuls was built and MEASURED
 //     (0.8491 ms/layer/chunk, 3.997x) and REVERTED on the token gate** - DPAS
 //     takes bf16 operands, so it rounds `S`, `vn`, `D` and `A2` at the multiply
@@ -124,9 +124,9 @@
 //     determined rows while Vishva's `code` prompt's `gdn_state` cosine fell to
 //     0.998499499 from 0.999780657. The kernel, `pf_gdn_scan_dpas`, was
 //     launched by nothing and removed 2026-11-15 (git keeps it); **this file
-//     mirrors `pf_gdn_scan`**, which has none of those roundings. docs/prefill-gdn-scan-dpas-2026-09-05.md §4-5.
+//     mirrors `pf_gdn_scan`**, which has none of those roundings. docs/prefill-gdn-scan-dpas-2026-09-05.md.
 //   * every triangular sum (`u`, `w`, and o's A2 term) runs `j` ASCENDING with
-//     explicit `fma` and one accumulator. **Ruling A27 re-tiled `pf_gdn_wu`
+//     explicit `fma` and one accumulator. **`pf_gdn_wu` was re-tiled
 //     (an 8 x 2 output tile on a mirror-paired position block, `vb`/`kb` staged
 //     in SLM as fp32, `T` staged transposed, the 128 output columns split
 //     across grid.z) and this line did NOT have to change** - that is the fact
@@ -195,7 +195,7 @@ inline float band_dot(const float* a, const float* b_stride_base, size_t b_strid
   return p[0];
 }
 
-// pf_gdn_scan.cl's contraction after ruling A25: ONE accumulator, k ascending
+// pf_gdn_scan.cl's contraction after ONE accumulator, k ascending
 // over all 128, explicit `fma`. Used by `scan` below and by nothing else.
 inline float asc_dot(const float* a, const float* b_stride_base, size_t b_stride) {
   float acc = 0.0f;
@@ -440,7 +440,7 @@ inline void mat_A2(uint32_t C, const uint16_t* xb, const float* g_cum, float* A2
 //   * decode interleaves the decay with the rank-1 update per position
 //     (gdn_step.cl:318-349); the chunk applies exp(gl) once and adds
 //     SUM_i k_i (x) vs_i.
-//   * ruling A25: `w · S` and `q · S` are ONE ascending-k fma chain
+//   * `w · S` and `q · S` are ONE ascending-k fma chain
 //     (`asc_dot`), not decode's 16-band tree - the kernel gives each work-item
 //     an output tile of 8 with a private accumulator, which is what took the
 //     barrier count per 64-position sub-chunk from 640 to 3.

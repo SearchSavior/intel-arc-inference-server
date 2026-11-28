@@ -35,7 +35,7 @@
 //  3. **The online softmax wave** (`attn_decode`): a block of `kBlock` = 64
 //     positions is walked in 4 waves of 16. The wave is 16 because the
 //     work-group has 16 subgroups; the wave *count* is `kBlock / 16`, which is
-//     the one thing spec 1.5's lever L5 changed. Given the wave's scores
+//     the one thing the block cut changed. Given the wave's scores
 //     `sc[0..15]` (−INF where the causal bound masks the position),
 //         nmx  = max(mx, sc[0], sc[1], …, sc[15])        (ascending s)
 //         resc = exp(mx − nmx)                            (0 when mx = −INF)
@@ -60,7 +60,7 @@
 //     per-block early-out leave them untouched.
 //
 // ---------------------------------------------------------------------------
-// Rounding discipline (plan 3 Task 2's preamble, applied op by op)
+// Rounding discipline (preamble, applied op by op)
 // ---------------------------------------------------------------------------
 //   * `x_b = rne_bf16(Σ_s partials[s][…])` - the qkv linear's bf16 output,
 //     summed in ascending slice order and rounded once;
@@ -72,7 +72,7 @@
 //     fp32 result; the k written to the cache is `rne_bf16` of it. torch reaches
 //     the same value through bf16 tensor ops and therefore rounds once more,
 //     inside the cos/sin multiply-add - a **≤ 1-op difference**, taken
-//     deliberately (controller ruling 2026-08-25) and recorded in
+//     deliberately and recorded in
 //     docs/12-kernels.md;
 //   * `attn_gate[m][h][i] = f32(rne_bf16(partials_gate))` - the linear's
 //     rounding, widened for the sigmoid that comes at the very end;
@@ -111,8 +111,8 @@ constexpr uint32_t kKOff = 12288, kVOff = 13312;
 constexpr uint32_t kRotHalf = 32, kRotDim = 64;   // partial RoPE: dims 0..63
 constexpr uint32_t kQNormOff = 0;       // FA small block, in floats: 0 / 4
 constexpr uint32_t kKNormOff = 256;     //                         1024 / 4
-// KV positions per attn_decode work-group - attn.cl's ATTN_BLOCK, which spec
-// 1.5's lever L5 took from 256 to 64. Everything block-shaped in this file is
+// KV positions per attn_decode work-group - attn.cl's ATTN_BLOCK, which was
+// cut from 256 to 64. Everything block-shaped in this file is
 // DERIVED from it (`kWaves` below, `nblocks = max_len / kBlock` in both
 // kernels, `nb = (pos + m)/kBlock + 1` in the merge), so the reference follows
 // the kernel's blocking by construction and cannot be left modelling the old

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Spec 28: tools/probe/probe_verify_rows.cc's arms (row 0's logits and the drafter taps after layers 5 / 19 / 33 / 47 /
+"""tools/probe/probe_verify_rows.cc's arms (row 0's logits and the drafter taps after layers 5 / 19 / 33 / 47 /
 61, on the plain and the DFlash history) and probe_row_taps.cc's plain row against the f32 reference of the same
 context row (row_taps_ref.py --dtype f32: `out` = the residual after layer L, `mid` = after its mixer). Numpy only.
 

@@ -8,13 +8,13 @@
 #include "loader/dflash_repack.h"
 #include "model/dflash.h"
 
-// Plan 21-QFN-v3e Task 1 (host arm): Flash-Next's DFlash 2 drafter (incoai/Qwen3.8-Flash-Next-DFlash2) through the
+// host arm: Flash-Next's DFlash 2 drafter (incoai/Qwen3.8-Flash-Next-DFlash2) through the
 // generic DFlash loader, at kernels::dflash::kFlashNext's shape set. The checkpoint's tensor names are
 // Qwen3.8's drafter's (loader::DFlashCheckpoint's), so the pieces build exactly as Qwen3.8's and Inkling's build
 // them. The bf16 release loads as Int8 - every linear quantised at load, one fp32 scale per output row (the target
 // head's rule), the selector's codebooks and the norms at source precision; a packed W4A16 g64 export loads as
 // Int4G64 (its own packed words, under the same contract checks Qwen3.8's and Inkling's packed drafters use).
-// Host only - Task 2 wires the round and the lists.
+// Host only - the round and the lists are wired elsewhere.
 namespace loader::flash_next {
 
 // Opens the drafter's checkpoint (headers only until a piece is built) and resolves its load format: a packed

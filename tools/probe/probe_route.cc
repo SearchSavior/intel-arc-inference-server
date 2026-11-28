@@ -1,10 +1,10 @@
-// probe_route - phase 2 Task 6: pf_route.cl's
+// probe_route - pf_route.cl's
 // pf_gemv_rows tilings against today's pf_ab_proj binaries at Ornith's two prefill GEMV shapes - the router ||
 // shared gate (K 2048, N 272) and a||b (K 2048, N 128) - at M = 2048 rows of random bf16. Every arm memcmp'd
 // against the control (it must be bitwise), then timed: interleaved rounds after a warm-up, median, L0 global
 // timestamps. 
 //
-// Phase 3 Task 1: arm `gemm` - the same two linears
+// arm `gemm` - the same two linears
 // on the dense DPAS GEMM `pf_gemm` (bf16 weight re-laid [N][K] -> [K][N], zero-padded to N 512 / 256). It is NOT
 // bitwise the GEMVs (a DPAS reduction order); printed instead: max |logit - control| and, for the router, the
 // number of rows whose top-8 expert set (of the 256 routed experts) differs from the control's. Timed beside the

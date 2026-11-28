@@ -1,4 +1,4 @@
-// pf_dequant_slab - one NS = 1024-column bf16 slab of an int4 linear (spec 2.1 §3.3), the
+// pf_dequant_slab - one NS = 1024-column bf16 slab of an int4 linear, the
 // slab probe's kernel (tools/probe/probe_dequant_slab.cl, measured bitwise against
 // pf_dequant_tile) with the layout-1 branch added. It is src/kernels/prefill/dequant.cl at
 // TRANSPOSED 0 with two changes: the source column is n0 + n_local (n0 a runtime argument),

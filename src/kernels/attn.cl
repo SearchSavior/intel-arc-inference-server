@@ -56,7 +56,7 @@
 // ATTN_BLOCK-position block of one kv-head and loops over that head's **six**
 // q-heads (GQA 6:1) and the tokens in flight.
 //
-// **The block is 64 positions, and that is the whole of spec 1.5's lever L5.**
+// **The block is 64 positions, and that is the whole.**
 // It was 256. docs/15 part 2's four in-situ points fit `F + fill · P` - F ≈ 90.8 µs
 // of per-launch fixed cost, P ≈ 247.4 µs for one work-group's serial walk of
 // one FULL block - so at depth 4096 roughly 73% of a 361 µs launch was one
@@ -77,7 +77,7 @@
 // That reassociation is a real (last-ulp) change to `attn_part` and `attn_out`,
 // which is why the golden gate is run before and after (docs/14).
 //
-// Register-packed GQA (Task 5) keeps the (kv-head, block) grid but inverts the
+// Register-packed GQA keeps the (kv-head, block) grid but inverts the
 // six q-head walks inside each work-group. For one token, all six q heads occupy
 // qpack (6 KB SLM); then each work-item loads its 16 K values and 16 V values for
 // one wave into private registers once and reuses them for six independent
@@ -121,7 +121,7 @@
 // exactly `nb(m) = (pos+m)/ATTN_BLOCK + 1` blocks - every one of which starts at or
 // before `pos+m` and therefore ran - so it never reads a block the early-out
 // skipped, and needs no data-dependent skip logic of its own.
-// What that costs at short context is in doc 15 (idle work-groups), measured in Task 9.
+// What that costs at short context is in doc 15 (idle work-groups), measured.
 //
 // ---------------------------------------------------------------------------
 // The orders (stated identically in tests/kernels/attn_ref.h)
@@ -163,7 +163,7 @@
 // therefore produce identical bytes, which `attn_test` asserts directly.
 //
 // ---------------------------------------------------------------------------
-// Rounding discipline (plan 3 Task 2's preamble, op by op)
+// Rounding discipline (preamble, op by op)
 // ---------------------------------------------------------------------------
 //   * `x_b = rne_bf16(Σ_s qkv_partials[s][…])` - the qkv linear's two slices,
 //     summed in ascending order and rounded once;
@@ -176,7 +176,7 @@
 //     plus one `fma` per pair. `attn_q` keeps the fp32 result; the k written to
 //     the cache is `rne_bf16` of it. torch reaches the same value through bf16
 //     tensor ops and so rounds once more, inside the cos/sin multiply-add - a
-//     **≤ 1-op difference**, taken deliberately (controller ruling 2026-08-25)
+//     **≤ 1-op difference**, taken deliberately
 //     and recorded in docs/12-kernels.md;
 //   * `attn_gate[m][h][i] = bf16f(rne_bf16(gate columns))` - the linear's
 //     rounding, widened for the sigmoid that comes at the very end;
@@ -216,7 +216,7 @@
 
 // The model's dimensions (model::ModelDesc). Unset FA_Q_HEADS / FA_KV_HEADS (every
 // Qwen3.8 and Agnes command line, unchanged) they are Qwen3.8's, token for token.
-// Spec 15c: another model's heads come in as -DFA_Q_HEADS / -DFA_KV_HEADS and the
+// another model's heads come in as -DFA_Q_HEADS / -DFA_KV_HEADS and the
 // widths follow (Ornith 16 / 2: GQA 8, q||k||v 9216, out 4096); the binary is
 // `_Q<q>KV<kv>` (kernels::fa_suffix).
 #ifndef FA_Q_HEADS
@@ -251,12 +251,12 @@
 #endif
 #endif
 
-// The fused qkv GEMV's split-K slice count (model::Qwen35's table). Task 4
-// retunes it to S=2; attn_prep folds those slices in ascending order before the
+// The fused qkv GEMV's split-K slice count (model::Qwen35's table). It is
+// retuned to S=2; attn_prep folds those slices in ascending order before the
 // linear's bf16 rounding. attn_ref.h mirrors that exact order. The other half
 // of the pairing is asserted by runtime::Capture::check_sizes.
 #ifndef QKV_S
-#define QKV_S 2           /* the main FA layers' int4 qkv split-K; spec 8's bf16 MTP head is 1 */
+#define QKV_S 2           /* the main FA layers' int4 qkv split-K; bf16 MTP head is 1 */
 #endif
 
 // ATTN_BLOCK - KV positions per attn_decode work-group, and the ONE number
@@ -268,7 +268,7 @@
 // `attn_part` wrongly - the arrangement `prep_res_fold`'s `G` uses for exactly
 // the same reason (src/kernels/CMakeLists.txt).
 //
-// It was 256 until spec 1.5's lever L5, and it is now **64** - a number that
+// It was 256 until the block was cut, and it is now **64** - a number that
 // was measured, not derived. docs/15 part 2's `F + fill·P` fit (F ≈ 90.8 µs fixed,
 // P ≈ 247.4 µs per full block, from the `nb` = 1 and 5 points) predicted
 // 214.5 µs/launch at a 128-position block; the retile measured **296.684**,
@@ -342,12 +342,12 @@ inline float qkv_sum(__global const float* restrict p, uint m, size_t col) {
 //   kv-head: kv_k[pos+m][j][i]  = rne_bf16(roped)
 //            kv_v[pos+m][j][i]  = rne_bf16(v column)     (never normed or roped)
 //
-// BATCH_ROWS (spec 13 §9, plan 13a; undefined on every existing command line): a ninth argument, the row table
+// BATCH_ROWS (undefined on every existing command line): a ninth argument, the row table
 // `rows` (runtime::BatchRowTable, words BROW_*), and row m's position and KV base come from it - RoPE at the row's
 // position, K / V at kv_base + position - instead of Control::pos + m. The chain is otherwise this one, token for
 // token, so a row equals the M = 1 kernel at that position over that slot's KV.
 //
-// KV_PAGED (plan 19v3b Task 0: the KV page in positions, runtime::kKvPage; undefined on every other command line):
+// KV_PAGED (the KV page in positions, runtime::kKvPage; undefined on every other command line):
 // kv_k / kv_v are the layer's whole cache and a last argument `pages` maps the KV pages - position p (pos + m, or
 // with BATCH_ROWS kv_base + position: the row table's KV base is then the slot's first position in the page table's
 // positions) is cache row pages[p / KV_PAGED] x KV_PAGED + p % KV_PAGED. The values written are unchanged.
@@ -641,7 +641,7 @@ __kernel void attn_reduce(__global const uint* restrict ctrl,
   const uint h = get_group_id(0);
   const uint m = get_group_id(1);
   const uint d = get_local_id(0);
-  // NBLOCKS went 4x with lever L5 (ATTN_BLOCK 256 -> 64), so these two arrays
+  // NBLOCKS went 4x with (ATTN_BLOCK 256 -> 64), so these two arrays
   // did too: at MAXLEN 16384 they are 256 floats each, **2048 B of SLM
   // together** against the 64 KB a work-group may have. The merge loop below is
   // bounded by `nb`, not by NBLOCKS, so the extra length costs nothing at short

@@ -1,4 +1,4 @@
-// pf_moe_q4gemm - plan 2026-11-12 (Ornith MoE prefill) Task 3: the grouped expert GEMM of a prefill chunk read
+// pf_moe_q4gemm - Ornith MoE prefill: the grouped expert GEMM of a prefill chunk read
 // straight from the int4 layout-1 expert blocks. pf_moe_gemm.cl's bf16 form needed every block of the layer
 // converted to bf16 in a separate pass each chunk (pf_moe_dequant_*: 4.9 ms a layer and chunk, the whole array
 // written and read back); here each sub-group converts its own B columns in registers as the k loop reaches them,
@@ -23,9 +23,9 @@
 // [rows][N]. Row independence holds as pf_moe_gemm's (a row's chain never meets another row's).
 //
 // The expert address: block e < EXPERTS at W + e x BLK (the layer's block base and the id - q4_pf_moe.cl's
-// Q4_EXPERT_* line, spec 22's hook), the shared expert (e == EXPERTS) at W_sh (Ornith passes W + EXPERTS x BLK, its
-// 257th block; Flash-Next its separate int4 block, or null for Intel's bf16 shared expert: those items return and the
-// host runs that one block through q4_pf_dequant_*_shb + pf_moe_gemm).
+// Q4_EXPERT_* line, hook), the shared expert (e == EXPERTS) at W_sh (Ornith passes W + EXPERTS x BLK, its
+// 257th block; Flash-Next its separate int4 block), or null: those items return and the host runs that one block
+// another way).
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
@@ -63,7 +63,7 @@
 #ifndef AK16
 #define AK16 0
 #endif
-// SH_X 1 (Ornith's _SHX binary; Flash-Next's _SHX gate||up binaries, one card's and a tp card's, PERF-27): the shared
+// SH_X 1 (Ornith's _SHX binary; Flash-Next's _SHX gate||up binaries, one card's and a tp card's): the shared
 // expert's A rows are read from the chunk's x itself - its sorted rows are the tokens in order (row Rs + t is token t,
 // Rs = hdr[1], pf_moe.cl's / q4_pf_moe.cl's H_SHARED_ROW), so the gather skips them (pf_moe_gather_routed,
 // q4_pf_gather_routed). The same words. Its reads stay inside x: an item ends at most at Rs + C rounded up to whole
@@ -170,9 +170,9 @@ __kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const 
                             ) {
   const uint it = get_group_id(1);
   const uint e = items[4 * it];
-  if (e == NONE || (e == EXPERTS && W_sh == 0)) return;   // uniform; no barrier below (no W_sh: the shared block's
-                                                          // bf16 form runs the batch path, Flash-Next's Intel form)
-  if (e != EXPERTS && W == 0) return;   // no W: the shared block's items only (l0-int8's bf16 shared expert, open-work 16)
+  if (e == NONE || (e == EXPERTS && W_sh == 0)) return;   // uniform; no barrier below (no W_sh: the caller runs the
+                                                          // shared block another way)
+  if (e != EXPERTS && W == 0) return;   // no W: the shared block's items only (l0-int8's bf16 shared expert)
 #if MS > 1
   const uint s = get_sub_group_id(), sm = s / WGN, sn = s % WGN;
   const uint row0 = items[4 * it + 1] + R * sm;       // this sub-group's 64 rows of the item
@@ -187,7 +187,7 @@ __kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const 
   const uint mb = row0;                               // its first row (one sub-group a column block)
 #endif
 #if Q4_EXPERT_TABLE
-  // the _TBL binaries (Flash-Next's expert tier, plan 21-QFN-v2a Task 8): W is the layer's table row, block e's address
+  // the _TBL binaries (Flash-Next's expert tier): W is the layer's table row, block e's address
   // at W[e] (u64; VRAM or pinned host memory)
   __global const uint* restrict Wb =
       e == EXPERTS ? W_sh : (__global const uint*)(intptr_t)((__global const ulong*)W)[e];
@@ -201,7 +201,7 @@ __kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const 
   const int a_w = K * 2, a_p = K * 2;
   // The A reads are one 32-row block each, the row offset in the BASE and the k offset in the base too (IGC 2.41
   // kept a 2D read's first coordinate across a loop when it moved in the coordinate: pf_gemm_q4.cl, 2026-11-08).
-  // Task 4: a 64-row sub-group over a 32-row item (an expert's odd last tile) runs its first 32 rows' DPAS only -
+  // a 64-row sub-group over a 32-row item (an expert's odd last tile) runs its first 32 rows' DPAS only -
   // uniform across the work-group; the rows it skips are past the item and never stored.
   const bool full = NA == 4 || rows >= 64u;
 
@@ -429,7 +429,7 @@ __kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const 
     }
 #undef PF_SILU_ROW
 #elif defined(OUT_BF16_LANES)
-  // Inkling's bf16-glue prompt pass: OUT_F32's per-lane stores with each sum rounded once to bf16 (the hardware's
+  // Inkling's prompt pass: OUT_F32's per-lane stores with each sum rounded once to bf16 (the hardware's
   // round to nearest even). The 2D block-write epilogue below ran these shapes ~14 % slower than the fp32 stores.
   __global ushort* restrict Y = out + (size_t)mb * N;
   const uint lane = get_sub_group_local_id();
@@ -444,7 +444,7 @@ __kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const 
     }
 #undef PF_BF16_ROW
 #elif defined(OUT_F32)
-  // Plan 21v2b Task 4 (a tensor-parallel card's down over its K half): the fp32 sums unrounded, [rows][N] float - the
+  // a tensor-parallel card's down over its K half: the fp32 sums unrounded, [rows][N] float - the
   // two cards' partials are added before any rounding. Lane l owns column nb + 16 b + l; v.s<r> is row 8 a + r.
   __global float* restrict Y = (__global float*)out + (size_t)mb * N;
   const uint lane = get_sub_group_local_id();

@@ -1,33 +1,33 @@
-// Spec 13c (plan 13c Tasks 2-3): runtime::Engine's sequence slots on the card - several requests on one B70.
+// runtime::Engine's sequence slots on the card - several requests on one B70.
 //
 // One engine: Qwen3.8 with its MTP head and the int8 lm_head (the served form), 4 sequences sharing a KV page pool of
-// 20 pages (40960 positions; a request up to 36864 - spec 31), the KV form B70_KV_CACHE's (pool_kv8_test: int8).
+// 20 pages (40960 positions; a request up to 36864), the KV form B70_KV_CACHE's (pool_kv8_test: int8).
 // Prompts: long32k / code / prose / long, cut per slot.
 //
 //   S1  a slot alone is today's engine: the same session (prefill, 32 plain steps, 8 MTP iterations at K = 3) in slot 0
 //       and in slot 2 gives the same ids and every step's logits bitwise (each slot's lists are today's kernels over
 //       its own state and KV pages).
-//   S2  isolation (Review Focus 3-4): a slot's prefill, decode, reset, and a snapshot restored into it leave every
+//   S2  isolation: a slot's prefill, decode, reset, and a snapshot restored into it leave every
 //       other slot's bytes - its GDN states (the speculative ones too), conv ring, hh rows, Control and the KV rows it
 //       holds (main and head) - byte-identical; save_state / save_kv of slot 1 loaded into slot 3 continues exactly as
 //       slot 1 does.
-//   S3  B1 for the row kernels, bitwise, at mixed K and mixed depth (spec 13a's check through the engine): slots 0 (deep,
+//   S3  B1 for the row kernels, bitwise, at mixed K and mixed depth (check through the engine): slots 0 (deep,
 //       K = 3), 1 (K = 1) and 2 (K = 1) in ONE verify_rows step (8 rows) against each run alone (verify_rows of its own
 //       rows): every row's logits and id, the GDN state each row wrote, the KV rows it wrote (main and head); and B3 -
 //       nothing else of any slot moved (slot 3 whole, the other slots' sources and KV windows), and commit after the
 //       batched step leaves each slot as after its run alone.
-//   S4  B1 by the f32 judge (spec 13 §11.3): four requests decoded together (32 batched plain steps, then 8 batched
+//   S4  B1 by the f32 judge: four requests decoded together (32 batched plain steps, then 8 batched
 //       greedy MTP iterations at K = 1 each - 8 rows) against each alone (the slot's own lists): identical, or
 //       spec_judge::streams' rule (tag pool_<kv>_<n>: the int8 head's references) - a divergence whose context has no
 //       f32 reference yet AWAITS it (exit 77).
 //   S5  determinism: the S4 batched run twice from the same state gives the same ids.
-//   S8  plan 40a Task 3, the row steps of 16 and 32 rows (an engine that has them: the MTP head, Qwen3.8): W1 bitwise -
+//   S8  the row steps of 16 and 32 rows (an engine that has them: the MTP head, Qwen3.8): W1 bitwise -
 //       slots 0 and 1 at K 3 / 4 (9 rows, padded to 16) against the same with slot 2 at K 6 beside them (16 rows), and
 //       slots 0..2 at K 7 (24 rows, padded to 32) against the same with slot 3 at K 7 (32 rows): every real row's logits
 //       and id equal; W2 isolation - after the padded 32-row step slot 3 is byte-identical, every slot's KV window
 //       around its rows and slot 0's first 16 KV rows (the padding rows read position 0 of slot 0) unchanged; W3 B1 by
 //       the f32 judge - the four requests decoded together at K 7 (32 rows) and K 3 (16 rows), the drafts each one's
-//       own plain stream (S4's), against each alone, S4's rule and tag; W4 (PERF-120) the same at K 1 (8 rows) on the
+//       own plain stream (S4's), against each alone, S4's rule and tag; W4 the same at K 1 (8 rows) on the
 //       16-row list (Engine::probe_rows_wide_from - what an 8-row step at depth runs).
 //   `--mtp off` (pool_nomtp_test): the engine without the head - one GDN state a slot (SlotBuffers' states): S1 and
 //   S2 with plain steps, S3's isolation over a plain four-row step, S4 / S5 plain rows only; no S6.
@@ -37,7 +37,7 @@
 //       drafting) and every slot's state and committed KV byte-identical (a draft writes only its slot's head KV
 //       rows past its last committed position).
 //   S1 prints its session's digest - the same line from another build is the "bitwise to main" check.
-//   `--pool` (pool_pages_test, pool_pages_kv8_test; spec 31 / plan 31 Task 5): the same engine; sequence 0's lone
+//   `--pool` (pool_pages_test, pool_pages_kv8_test): the same engine; sequence 0's lone
 //   session (a 5000-id prompt over three pages, 16 plain steps, 4 MTP iterations at K = 3) with its pages handed out
 //   in order is the reference:
 //   P1  the same session gives the reference's ids and every step's logits bitwise with its pages handed out reversed,
@@ -48,8 +48,8 @@
 //   P3  a request grows past 32768 while the others are empty, the same ids in sequence 3 as in sequence 0.
 //   P4  with no page free, max_verify_k() stops at the page's end and a verify that needs the next page is refused
 //       with nothing of the sequence written; it then continues as an uninterrupted request does.
-// Plan 31 Task 12 (ornith_pool_test): the same cases on Ornith (its MoE layers and MoE MTP head; the KV form
-// B70_KV_CACHE's - ornith_pool_kv8_test / ornith_pool_pages_kv8_test: int8, PERF-64), the S4 tag `ornith_pool_`.
+// ornith_pool_test: the same cases on Ornith (its MoE layers and MoE MTP head; the KV form
+// B70_KV_CACHE's - ornith_pool_kv8_test / ornith_pool_pages_kv8_test: int8), the S4 tag `ornith_pool_`.
 // `--one-slot` adds S0: S1's session in a one-request engine of 16384 positions first (loaded, run and freed before the
 // pool's engine) - slot 0's session of the pool's engine gives its ids bitwise (the lists differ: the one-request
 // engine's deferred delta-net rows and contiguous KV against the slots' state slots and pages).
@@ -118,7 +118,7 @@ struct Ctx {
     return kv_hash(q, 0, npos, h);
   }
   // KV rows [p, p + n) of slot q, every layer, main and head, rows and scales - in position order through the page
-  // table (plan 19v3b Task 0: Engine::kv_row), so the hash is the same whatever the table; only the rows of the pages
+  // table (Engine::kv_row), so the hash is the same whatever the table; only the rows of the pages
   // the slot holds (the pool's: none of a reset slot).
   uint64_t kv_hash(uint32_t q, uint32_t p, uint32_t n, uint64_t h = 1469598103934665603ull) {
     const uint32_t held = e.pages_held(q) * runtime::kKvPage;
@@ -458,7 +458,7 @@ bool s6(Ctx& c, const std::vector<std::vector<uint32_t>>& prompts) {
   return iso;
 }
 
-// ---- spec 31: the KV page pool ----------------------------------------------------------------------------------
+// ---- the KV page pool ----------------------------------------------------------------------------------
 
 struct Session {
   std::vector<uint32_t> ids;
@@ -725,7 +725,7 @@ bool s4(Ctx& c, const std::vector<std::vector<uint32_t>>& prompts, const std::st
   const std::vector<std::vector<uint32_t>> a = together(), b = together();
   bool ok = a == b;
   std::printf("S5 determinism: the batched run twice from the same state: %s\n", ok ? "PASS (identical ids)" : "FAIL");
-  {   // the batched ids' hash and every slot's committed state after them: one build against another (plan 40a Task 2)
+  {   // the batched ids' hash and every slot's committed state after them: one build against another
     uint64_t h = 1469598103934665603ull;
     for (const auto& v : a) h = fnv(v.data(), v.size() * 4, h);
     for (uint32_t q = 0; q < S; ++q) {
@@ -851,7 +851,7 @@ bool s8(Ctx& c, const std::vector<std::vector<uint32_t>>& prompts, const std::st
 }
 }  // namespace
 
-// Spec 31 §9 (plan 31 Task 8): shared prefix pages, engine level. A prefills 17000 ids (snapshots at 10000 and
+// shared prefix pages, engine level. A prefills 17000 ids (snapshots at 10000 and
 // 16384); the reference R restores A's snapshot at 16384 into its own pages (load_kv) and decodes; B restores the
 // same state on A's pages instead (share_page) - its ids are R's. A then rewrites its history from 10000, inside the
 // shared pages: its writes go to private copies and B's KV bytes and ids do not move; A ends and a new request takes
@@ -930,7 +930,7 @@ bool pool_share(Ctx& c, const std::vector<uint32_t>& x, const std::vector<uint32
   return ok && b3_ok && whole;
 }
 
-// Spec 31: the pool's cases.
+// the pool's cases.
 int pool_main(const std::string& checkpoint) {
   const uint32_t total = kPoolPages * runtime::kKvPage;
   l0::Context ctx(0);

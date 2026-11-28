@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Spec 28: the engine's plain row (probe_row_taps) against the CPU references (row_taps_ref.py) and the f32 judge.
+"""the engine's plain row (probe_row_taps) against the CPU references (row_taps_ref.py) and the f32 judge.
 
     row_taps_compare.py <eng stem> <ref dir/label> <judge.golden.safetensors> <row> <id a> <id b> [--head bf16|int8]
                         [--base TAG]

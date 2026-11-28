@@ -1,4 +1,4 @@
-// kv8_ornith_test - PERF-64: kv8.cl's binaries at Ornith's 16 q / 2 kv heads (`_Q16KV2`) BITWISE their Qwen3.8 twins
+// kv8_ornith_test - kv8.cl's binaries at Ornith's 16 q / 2 kv heads (`_Q16KV2`) BITWISE their Qwen3.8 twins
 // on the same heads. Every kernel here computes a q head (or a kv head's rows) from that head's inputs alone, so the
 // Ornith build run on Ornith-shaped buffers and the Qwen3.8 build run on the same values laid out at 24 / 4 give the
 // same bits head for head; the Qwen3.8 twins are held to src/common/kv8.h and the fp64 attention by

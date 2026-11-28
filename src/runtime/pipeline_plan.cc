@@ -241,12 +241,12 @@ PpPlan pp_plan(const model::ModelDesc& d, uint32_t split, uint32_t max_len, cons
     const PersistentSizes ps = PersistentDims::stage_sizes(max_len, d, kv, st[i].gdn, st[i].fa);
     dp.kv = ps.kv_k + ps.kv_v;
     dp.decode_state = ps.total() - dp.kv + scratch + dp.link;
-    if (pf.prefill) {   // spec 16c: memory_plan.cc's prefill terms, per device
+    if (pf.prefill) {   // memory_plan.cc's prefill terms, per device
       const PrefillScratchSizes s = PrefillScratchDims::sizes(max_len, d, pf.chunk_cap);
-      // l0-int8: a MoE model's mixer linears (open-work 16) and a dense model's short chunks (PERF-88) walk the slab
+      // l0-int8: a MoE model's mixer linears and a dense model's short chunks walk the slab
       // too.
       dp.prefill_scratch = s.eager() + s.slab;
-      // Phase 3 Task 2: the stage's router / a||b B slabs (a MoE model, both backends).
+      // the stage's router / a||b B slabs (a MoE model, both backends).
       dp.prefill_scratch += route_slab_bytes(d, st[i].first, st[i].last);
       if (kv == KvCache::Int8) dp.prefill_scratch += s.kv8_raw;
       if (pf.backend == PrefillBackend::L0Int8)
@@ -255,7 +255,7 @@ PpPlan pp_plan(const model::ModelDesc& d, uint32_t split, uint32_t max_len, cons
       dp.prefill_link = pp_prefill_link_bytes(d, i, pf.chunk_cap);
       dp.decode_state += dp.prefill_link;
     }
-    // Spec 16d (PpExtras, pipeline_plan.h).
+    // (PpExtras, pipeline_plan.h).
     const bool last = st[i].has_head(d);
     if (x.mtp) {
       if (last) {
@@ -271,7 +271,7 @@ PpPlan pp_plan(const model::ModelDesc& d, uint32_t split, uint32_t max_len, cons
       }
       dp.decode_state += dp.mtp_buffers + dp.mtp_prefill;
     }
-    if (x.drafter.on()) {   // spec 19d (PpExtras, pipeline_plan.h)
+    if (x.drafter.on()) {   // (PpExtras, pipeline_plan.h)
       if (last) {
         dp.embed_replica = w.embed;
         dp.model += dp.embed_replica;
@@ -432,11 +432,11 @@ std::string pp_describe(const PpPlan& p, const std::array<size_t, kPpDevices>& d
       reserve / gb, (p.dev[i].total() + reserve) / gb, p.dev[i].weights / gb,
       p.dev[i].rope / gb, p.dev[i].link);
     out += tail;
-    if (p.dev[i].prefill_link != 0) {   // spec 16c; 16b's line is unchanged without it
+    if (p.dev[i].prefill_link != 0) {   // the line is unchanged without it
       tail = std::format(" + prefill hand-off {:d} B", p.dev[i].prefill_link);
       out += tail;
     }
-    // Spec 16d's terms, only when present: 16b's and 16c's lines are unchanged without them.
+    // terms, only when present: the pipeline-parallel decode and prefill lines are unchanged without them.
     if (p.extras.mtp && p.dev[i].embed_replica + p.dev[i].mtp_weights != 0) {
       tail = std::format(
        "; MTP: head {:.3f} GB + embedding replica {:.3f} GB in model, {:.3f} GB in decode state",
@@ -448,7 +448,7 @@ std::string pp_describe(const PpPlan& p, const std::array<size_t, kPpDevices>& d
         p.dev[i].mtp_buffers / gb);
       out += tail;
     }
-    if (p.dev[i].drafter_slots != 0) {   // spec 19d
+    if (p.dev[i].drafter_slots != 0) {
       tail = std::format(
        "; DFlash: embedding replica {:.3f} GB in model, its layers' verify slots {:.3f} GB in decode state, "
        "prefill tap stagings {:.3f} GB",
