@@ -1303,7 +1303,8 @@ int run(int argc, char** argv) {
   // model without --layers). A path that does not resolve is not this family - the flows below report it.
   if (cli::qwen4exp::is_qwen4exp(path)) {
     if (dflash.on)
-      throw std::runtime_error("--spec dflash is built for Qwen3.8 beside its drafter; Qwen3.8-Flash-Next has none");
+      throw std::runtime_error("b70-decode runs Qwen3.8-Flash-Next plain: its DFlash 2 drafter is served by b70-serve "
+                               "--spec dflash - drop --spec dflash");
     cli::qwen4exp::DecodeArgs qa;
     qa.path = path;
     qa.ids_path = ids_path;

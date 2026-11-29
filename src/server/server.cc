@@ -254,6 +254,7 @@ void Server::configure_spec() {
     o.max_k = deps_.engine.mtp_k();
     o.wide_k = deps_.engine.lookup_wide_k();   // long runs in the engine's wide verify list
     o.deep_k = deps_.engine.lookup_deep_k();   // and in its 32- and 64-row lists
+    deps_.engine.lookup_policy(o);
     impl_->lookup_in_dflash.emplace(o);
   }
   {
@@ -610,14 +611,22 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
   const auto next_lookup_inside = [&]() -> uint32_t {
     if (burst_at == burst.size()) {
       LookupInDFlash& lid = *impl_->lookup_in_dflash;
-      const uint32_t k = step_k ? step_k->begin(deps_.engine.pos()) : policy ? policy->next(deps_.engine.pos()) : deps_.engine.mtp_k();
+      const uint32_t pos = deps_.engine.pos();
+      const uint32_t k = step_k ? step_k->begin(pos) : policy ? policy->next(pos) : deps_.engine.mtp_k();
       uint32_t proposed = 0;
       burst_head_indexed = false;
+      // inside MTP, the head's round this iteration at the measured costs: a lookup verify must beat it
+      HeadRound head;
+      if (mtp_lookup) {
+        head.k = k;
+        head.cost = deps_.engine.round_cost(pos, k);
+        head.verify = [&, pos](uint32_t rows) { return deps_.engine.verify_cost(pos, rows); };
+      }
       const EngineIface::Proposer propose = [&](uint32_t pending) {
         if (burst_head_indexed) throw std::logic_error(std::string(lookup_call) + ": propose twice");
         matcher.append(pending);
         burst_head_indexed = true;
-        std::vector<uint32_t> d = lid.propose(matcher);
+        std::vector<uint32_t> d = lid.propose(matcher, 0, mtp_lookup ? &head : nullptr);
         if (d.size() > deps_.engine.lookup_cap(sampling)) d.resize(deps_.engine.lookup_cap(sampling));
         proposed = static_cast<uint32_t>(d.size());
         return d;
@@ -648,9 +657,11 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
         lid.observe(proposed, kept);
       } else if (step_k) {
         step_k->observe(kept);
+        if (mtp_lookup) lid.observe_head(step_k->verified(), kept);
       } else if (policy) {
         const uint32_t made = deps_.engine.drafted(k);
         policy->observe(made, std::min(made, kept));
+        if (mtp_lookup) lid.observe_head(made, kept);
       }
     }
     const uint32_t id = burst[burst_at];

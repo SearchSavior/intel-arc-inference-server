@@ -16,8 +16,21 @@
 //   the lm_head            int8, as every served model
 //   --spec mtp|lookup      the MTP head (draft / verify / commit through the adapter, a fixed K = --spec-max
 //                          (1..3, default 3); lookup's drafts through the same verify lists); the planner carries the
-//                          head's weights and buffers; --spec auto is off for this model
+//                          head's weights and buffers; --spec auto is the head, or the DFlash 2 drafter where it serves
+//                          faster (auto_keeps_head)
+//   --spec dflash          the DFlash 2 drafter in place of the head, on one card, --parallel pp or tp (one request):
+//                          our packed int4 export from the HF cache, else the bf16 release (int8 at load), unless
+//                          --draft-model names one; K <= --spec-max (1..7) drafts a round from one drafter pass (the
+//                          4-row verify lists, then the 8-row ones, under tp as on pp), the 2-bit copy of
+//                          the int8 head pre-selecting 64 candidates a row; the planner carries the drafter's weights,
+//                          buffers and prompt tap staging on the last device (under tp card 1, with the whole int8
+//                          head the drafter reads)
 //   --kv-cache int8        the QSA layers' KV (and the head's) rotated int8 with fp16 scales
+//   --max-num-seqs 2       two requests in flight on --parallel pp (auto picks pp then): each request its own state on
+//                          both cards (Qwen4ExpDesc::seqs, planned), its calls on its own thread (Qwen4ExpEngine::bind)
+//                          behind cli::ReplicaEngine and server::Scheduler, so each card runs one request's half of the
+//                          layers while the other card runs the other's; MTP per request; a prefill holds the other
+//                          request's steps back a pair of chunks (check_seqs: tp, one card and replica refused)
 //   the prefix cache       the existing flags (--prefix-cache-gb, --prefix-split-last): kv_form 0 (bf16) / 1 (int8); the
 //                          snapshots are runtime/qwen4exp/qwen4exp_sizes.h's (GDN, PLE and indexer state; KV and
 //                          compressed-key blocks; with the head its tail, R, KV and keys)
@@ -32,25 +45,75 @@
 
 #include <nlohmann/json.hpp>
 
+#include "cli/dflash_args.h"
 #include "cli/qwen4exp_chat.h"
 #include "cli/qwen4exp_decode.h"
+#include "loader/snapshot.h"
 
 namespace cli::qwen4exp {
+
+// The DFlash 2 drafter `--spec dflash` takes from the HF cache when --draft-model is not given: our packed int4 export,
+// else the release it was made from (int8 at load).
+inline constexpr const char* kPackedDrafter = "urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound";
+inline constexpr const char* kBf16Drafter = "incoai/Qwen3.8-Flash-Next-DFlash2";
+// The first of the two in the HF cache, or "" when neither is.
+inline std::string cached_drafter() {
+  for (const char* repo : {kPackedDrafter, kBf16Drafter}) {
+    try {
+      loader::resolve_snapshot(repo);
+      return repo;
+    } catch (const std::runtime_error&) {
+    }
+  }
+  return "";
+}
+
+// b70-serve's --spec auto on Qwen3.8-Flash-Next: the DFlash 2 drafter (`drafter`, what cached_drafter found; empty:
+// none) on --parallel pp and tp, where it serves faster than the head with one request - `mode` the parallel mode the server
+// runs (--parallel auto resolved), `seqs` --max-num-seqs. "" when auto takes the drafter, else why it keeps the head.
+inline std::string auto_keeps_head(const std::string& drafter, Parallel mode, uint32_t seqs) {
+  if (mode != Parallel::Pp && mode != Parallel::Tp) return "the head is faster on one card";
+  if (seqs > 1) return "--max-num-seqs " + std::to_string(seqs) + ": the DFlash 2 drafter serves one request at a time";
+  if (drafter.empty())
+    return std::string("no DFlash 2 drafter in the HF cache; hf download ") + kPackedDrafter + " adds it";
+  return "";
+}
 
 struct ServeArgs {
   std::string snapshot_dir;
   DecodeArgs args;                       // the planner's and the refusals' inputs (prefill on, lm_head int8)
   uint32_t mtp_k = 0;                    // --spec mtp's fixed K (0: no head)
+  cli::dflash::Args dflash;              // --spec dflash: the drafter's snapshot, its form and the deepest K
   bool spec_lookup = false;
   bool prefix_auto = true;
   uint32_t prefix_cache_gb = 0;
   bool loads_head() const { return mtp_k > 0 || spec_lookup; }
 };
 
+// --max-num-seqs above 1: two requests in flight on --parallel pp (or auto); the other modes serve one at a time
+// (tests/CMakeLists.txt's cli_reject_serve_qwen4exp_seqs_*).
+inline void check_seqs(const PipelineArgs& p, uint32_t n) {
+  const std::string pp = " - --max-num-seqs 2 runs on --parallel pp (or auto), each card one request's half of the "
+                         "layers while the other card runs the other's";
+  if (p.tp())
+    throw std::runtime_error("--parallel tp runs one Qwen3.8-Flash-Next request at a time (two would read nearly twice "
+                             "the host-memory experts and share little of a step)" + pp);
+  if (p.replica())
+    throw std::runtime_error("--parallel replica needs the model on each card, and Qwen3.8-Flash-Next takes both" + pp);
+  if (p.mode == Parallel::One)
+    throw std::runtime_error("--parallel 1 runs one Qwen3.8-Flash-Next request at a time" + pp);
+  if (n > 2)
+    throw std::runtime_error("--max-num-seqs " + std::to_string(n) + ": Qwen3.8-Flash-Next runs at most 2 requests at "
+                             "once (--parallel pp, one request's half of the layers a card)");
+}
+
 // Every refusal that needs no device and no tensor, in this order (tests/CMakeLists.txt's cli_reject_serve_qwen4exp_*).
 inline void check_serve(const ServeArgs& s) {
   if (s.mtp_k > runtime::qwen4exp::kMaxDraft)
     throw std::runtime_error("--spec-max " + std::to_string(s.mtp_k) + ": Qwen3.8-Flash-Next verifies at M <= 4 (K 1..3)");
+  if (s.dflash.on && s.args.seqs > 1)
+    throw std::runtime_error("--spec dflash on Qwen3.8-Flash-Next serves one request at a time - --max-num-seqs 1, or "
+                             "--spec mtp");
   DecodeArgs a = s.args;   // b70-decode's refusals: the prefill backends, the --parallel sub-flags
   a.mtp = false;
   a.profile = false;

@@ -26,7 +26,8 @@
 //      the server's configurations: each card's plan, cache, resident count a layer and f, the pinned total.
 //   9. The 4096-row prefill scratch's cost (pf_chunk_choice) - one card, pp, tp at the default settings.
 //   10. The DFlash drafter's rows under --spec dflash - one card and pp: the plan carries
-//       the drafter's weights and buffers (not the MTP head's), the total is the sum of the parts it lists, and the
+//       the drafter's weights and buffers (not the MTP head's) and the 8-row lists' verify rows, the total is the sum
+//       of the parts it lists, and the
 //       expert budget's cache on the drafter's card drops by them (f and the experts that fit before / after).
 #include <algorithm>
 #include <array>
@@ -42,6 +43,7 @@
 #include "model/dflash.h"
 #include "model/qwen4exp.h"
 #include "runtime/control.h"
+#include "runtime/dflash/dflash_sizes.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"
 
 namespace {
@@ -601,11 +603,12 @@ int main(int argc, char** argv) {
     model::check_flash_next_dflash(dd);   // held to kFlashNext
     const loader::DraftFormat i8 = loader::DraftFormat::Int8;
     const uint32_t L = 32768;
-    const size_t weights = loader::dflash_weight_bytes(dd, ours.hidden, i8).total();
+    // the drafter's weights and the 2-bit copy of the int8 head (runtime::dflash::drafter_plan's candidate term)
+    const size_t weights = runtime::dflash::drafter_plan(dd, ours.hidden, ours.vocab, i8, true).weights;
     const size_t want = rq::dflash_plan_bytes(dd, ours.hidden, ours.vocab, L, i8);
     CHECK(want > weights);
     const size_t verify_extra =
-        rq::scratch_sizes(ours, L, rq::kVerifyRows).total() -
+        rq::scratch_sizes(ours, L, rq::kDfRows).total() -
         rq::scratch_sizes(ours, L, rq::kM).total();
     // one card: the drafter's bytes in `drafter`, the head's not in `weights`, the total the sum of its parts
     const auto p0 = rq::plan(ours, Q4Placement::one(ours), L, true, false);
@@ -614,9 +617,9 @@ int main(int argc, char** argv) {
     CHECK(pd[0].dflash && !pd[0].mtp && pd[0].drafter == want);
     CHECK_EQ(pd[0].weights, p0[0].weights);      // the MTP head is not loaded under --spec dflash
     CHECK(pd[0].weights != pm[0].weights);
-    CHECK_EQ(pd[0].scratch - p0[0].scratch, verify_extra);   // the verify rows stay
-    const rq::VerifySizes vs = rq::verify_sizes(ours, Q4Placement::one(ours), 0);
-    CHECK_EQ(pd[0].state - p0[0].state, vs.gdn_pend + vs.ple_gated + vs.ple_gn);
+    CHECK_EQ(pd[0].scratch - p0[0].scratch, verify_extra);   // the verify rows: the 8-row lists'
+    const rq::VerifySizes vs = rq::verify_sizes(ours, Q4Placement::one(ours), 0, rq::kDfRows);
+    CHECK_EQ(pd[0].state - p0[0].state, vs.gdn_pend + vs.ple_gated + vs.ple_gn + vs.wide_idx);
     CHECK_EQ(pd[0].total(),
              pd[0].model + pd[0].kv + pd[0].decode_state + pd[0].prefill_scratch + pd[0].int8 + pd[0].drafter);
     // pp: the drafter lives on device 1, beside the output head

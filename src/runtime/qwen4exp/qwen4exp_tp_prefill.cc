@@ -265,10 +265,11 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
   }
   // the prefill's GDN path reads gdn_state directly, so the rows a commit left are replayed into it first
   // a verify waiting for its commit is dropped (the prompt continues from pos).
-  if (mtp_) {
+  if (spec_on()) {
     flush_gdn();
     verify_k_ = kNoVerify;
   }
+  flush_projection();   // the ring takes the prompt's rows after a commit's
   prepare_prefill();
   Q4TpPrefillState& P = *pf_;
   for (uint32_t r = 0; r < 2; ++r)   // the lent experts' rows back: this prefill overwrites the scratch
@@ -347,6 +348,13 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
   // 4096-row chunk's snapshot points are 4096 apart, and the prompt's last kPrefillTail positions run in 2048-row chunks
   // (the one-card engine's rule).
   const bool hooked = static_cast<bool>(block_hook_);
+  // the drafter's taps (card 1): the call's last window() positions, each chunk's rows from the window on into the
+  // staging, projected into the ring once both cards have finished the chunk - before its hook (save_state reads the
+  // ring)
+  const uint32_t ws = drafter_ ? uint32_t(std::max<int64_t>(int64_t(base),
+                                                           int64_t(base) + int64_t(ids.size()) - drafter_->window()))
+                               : 0;
+  const size_t tap_row = drafter_ ? drafter_->tap_layers().size() * size_t(d.hidden) * 2 : 0;
   uint32_t last_C = 0, last_h = 0;
   for (size_t off = 0; off < ids.size();) {
     uint32_t pos[kTpPfChunks], C[kTpPfChunks], n = 0;
@@ -356,9 +364,19 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
       o += C[n];
     }
     P.reset_events();
+    std::array<Q4PfTaps, kTpPfChunks> taps{};
+    for (uint32_t h = 0; drafter_ && h < n; ++h) {
+      Q4PfTaps& t = taps[h];
+      t.r0 = ws > pos[h] ? std::min(ws - pos[h], C[h]) : 0;
+      if (t.r0 < C[h]) t.dst = df_staging_->as<uint8_t>() + (size_t(pos[h]) + t.r0 - ws) * tap_row;
+      t.stride = uint32_t(drafter_->tap_layers().size()) * d.hidden;
+      t.layers = &drafter_->tap_layers();
+    }
     std::array<std::array<Q4TpChunk, 2>, 2> k{};
     std::array<std::array<Q4PfRing, 2>, 2> rv{};   // the read ahead: chunk A copies the first layers, the last releases
-    const bool ring = n == 2;   // a chunk alone reads its experts in place (kPfRingMinRows)
+    // a chunk alone, or a pair of short chunks, reads its experts in place (kPfRingMinRows): the ring copies the whole
+    // mirror for every pair (16-row chunks: 375-456 ms a chunk through it against 82-144 alone)
+    const bool ring = n == 2 && pf_ring_staged(C[0], C[1]);
     for (uint32_t h = 0; h < n; ++h)
       for (uint32_t r = 0; r < 2; ++r)
         if (P.dev[r]->ring && ring) rv[h][r] = P.dev[r]->ring->view(h == 0, h + 1 == n);
@@ -375,7 +393,8 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
         rc->pos = pos[h] + (r == 1 ? tp_rows_cut(C[h]) : 0);
         rc->n_active = r == 1 ? C[h] - tp_rows_cut(C[h]) : tp_rows_cut(C[h]);
         k[h][r] = {&D.cx, &D.kc, &D.s, &model_.parts[r], &cards_[r]->buffers, c, D.ids_at(h), &D.tp[h],
-                   mtp_ && r == 1 ? &mp[h] : nullptr, D.ring && ring ? &rv[h][r] : nullptr};
+                   mtp_ && r == 1 ? &mp[h] : nullptr, D.ring && ring ? &rv[h][r] : nullptr,
+                   drafter_ && r == 1 ? &taps[h] : nullptr};
       }
       if (mtp_) {   // the head's pass covers positions pos - 1 .. pos + C - 2 (from 0 at pos 0)
         Control* hc = P.dev[1]->hctl->as<Control>() + h;
@@ -393,6 +412,8 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
       throw;
     }
     drain(pos[0], n == 2 ? "pair" : "chunk");
+    for (uint32_t h = 0; drafter_ && h < n; ++h)   // the chunks' tapped rows into the drafter's ring
+      if (taps[h].r0 < C[h]) drafter_project(taps[h].dst, pos[h] + taps[h].r0, C[h] - taps[h].r0);
     const uint32_t end = pos[n - 1] + C[n - 1];
     off = end - base;
     last_C = C[n - 1];

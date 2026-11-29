@@ -31,7 +31,7 @@ N_DEFAULT=384   # 2026-11-10: 192 cut the three t3_rename scenarios off before t
 mkdir -p "$OUT"
 OUT_ABS=$(cd "$OUT" && pwd)
 TOK_JSON=$(readlink -f "$SNAP/tokenizer.json")
-IMAGE="${ORACLE_IMAGE:-vllm-xpu-env-next-p314-t216-vxkp0:latest}"
+IMAGE="${ORACLE_IMAGE:-b70-oracle:latest}"
 DECODE_PY='import sys; from tokenizers import Tokenizer
 t = Tokenizer.from_file(sys.argv[1])
 ids = [int(x) for x in open(sys.argv[2]).read().split()]

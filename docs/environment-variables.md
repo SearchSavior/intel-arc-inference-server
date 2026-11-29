@@ -50,8 +50,8 @@ value not listed is refused.
 | `B70_DATA` | tests (at configure time), `tools/ocloc_cache.py`, `tools/quantize/*.sh`, `tools/oracle`, `tools/toolcall` | unset | the root of the reference data some tests and tools read: the CPU reference sets under `oracle-out/<model>/<set>/` (`tools/oracle/README.md`), captures under `logs/` and `scratch/`, quantize output and logs. Unset, those tests skip (exit 77) and the quantize scripts stop and ask for it. It also places the ocloc cache at `$B70_DATA/cache/ocloc`, else `~/.cache/b70-ocloc` |
 | `ORACLE_MODEL` / `ORACLE_SNAP`, `ORACLE_THREADS`, `ORACLE_IMAGE`, `ORACLE_MEMORY`, `HF_CACHE`, `REPO_DIR` | `tools/oracle/run_in_container.sh` and the scripts that call it (`golden.sh`, `check.sh`) | Qwen3.8 in the HF cache, all threads, the script's reference image, `64g`, `~/.cache/huggingface`, this tree | the CPU reference's checkpoint (a repo directory in the cache, or an absolute snapshot path, which wins), its CPU threads, the container, its memory cap, and the two mounts. `golden.sh` adds `OUT_DIR` (`$B70_DATA/oracle-out/qwen38/golden`), `IDS_DIR` (`tests/golden/prompts`) and `PROMPTS` (`prose code cjk`) |
 | `B70_GPU_LOCK` | `tools/oracle/run_in_container.sh` | unset | a lock file the machine's GPU jobs hold: a reference run above the 64g CPU cap takes it exclusively (refused while a GPU job holds it). Unset, no lock is taken |
-| `B70_CPU_LOCK` | `tools/quantize/*.sh` (`DEVICE=cpu`) | unset | a lock file for CPU model jobs, so one runs at a time; unset, no lock is taken |
-| `B70_CARD_RUN` | `tools/quantize/*.sh` (`DEVICE=xpu`) | unset | a wrapper the card jobs run through, called as `<wrapper> <card> -- <cmd...>` (a machine's GPU lock); unset, the job runs with `ZE_AFFINITY_MASK=<card>` |
+| `B70_CPU_LOCK` | `tools/quantize/*.sh` (the CPU reference and export-reload checks) | unset | a lock file for CPU model jobs, so one runs at a time; unset, no lock is taken |
+| `B70_CARD_RUN` | `tools/quantize/*.sh` | unset | a wrapper the card jobs run through, called as `<wrapper> <card> -- <cmd...>` (a machine's GPU lock); unset, the job runs with `ZE_AFFINITY_MASK=<card>` |
 
 ## Test-only
 

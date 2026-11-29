@@ -15,15 +15,30 @@ Prefill, t/s:
 | two cards `pp` | **3,415** | **2,918** |
 | two cards `tp` | 2,234 | 1,980 |
 
-A short prompt (43 tokens) gets its first token in 0.30 s on `pp` and on `tp`
+A short prompt (43 tokens) gets its first token in 0.29 s on `pp` and 0.19 s on `tp`
 
 Generation, t/s:
 
 | setup | code | prose | tool calls |
 |---|---:|---:|---:|
-| MTP, two cards `pp` | 79 | 63 | 98-123 |
-| MTP, two cards `tp` | **109** | **76** | 98-121 |
-| MTP, two cards `tp`, PCIe 5.0 x16 + DDR5 | ~125-155 | | |
+| MTP, two cards `tp` | 109 | 76 | 98-121 |
+| DFlash 2, two cards `pp` (`--spec auto`) | 128 | 76 | 98-172 |
+| DFlash 2, two cards `tp` (`--spec auto`) | **136** | **87** | **113-190** |
+| DFlash 2, two cards `pp`, PCIe 5.0 x16 + DDR5 (projected) | ~137-147 | ~81-87 | ~105-198 |
+| DFlash 2, two cards `tp`, PCIe 5.0 x16 + DDR5 (projected) | ~143-148 | ~91-95 | ~119-207 |
+| MTP, two cards `tp`, PCIe 5.0 x16 + DDR5 (projected) | ~116-119 | ~81-83 | ~104-132 |
+
+Two requests at once (`--max-num-seqs 2`, two cards `pp`, golden and tool-call sets): 87 t/s in total with MTP against 112
+for one request at a time, 59-63 against 58 with MTP off - each request 47-53 t/s with MTP
+
+Prompts that edit or copy code (8k and 32k tokens, MTP with prompt lookup, two cards `pp`): 186-192 t/s quoting a
+file, 190-203 re-emitting one, 106-120 renaming in one - 1.24x the 4-row lookup verify overall. Long copied runs are
+checked 16 rows at a time; tool calls and prose are as fast as without it (1.00x). On `tp`: 119 t/s quoting (8k),
+196-223 re-emitting, 100-120 renaming - 1.21x the 4-row lookup verify (re-emitting 1.45-1.51x, quoting 1.12x, renaming
+0.98-1.07x); tool calls 1.00x, code 1.00x, prose 1.05x
+
+The DFlash 2 drafter (up to 7 tokens a round; `--spec auto` on two cards `pp`) against MTP on the same prompts: on
+`pp` code 1.04x, prose 1.06x, tool calls 1.01x; on `tp` (`--spec dflash`) tool calls 1.18x, prose 0.99x
 
 `--kv-cache int8` halves Flash-Next's context (12.8 KiB a position against 24.2 KiB) at the same speed: generation and
 prefill within 2 % of bf16 in both modes. On `pp`, `--max-len 131072 --kv-cache int8` decodes as fast as bf16 at
@@ -32,7 +47,8 @@ prefill within 2 % of bf16 in both modes. On `pp`, `--max-len 131072 --kv-cache 
 Flash-Next needs at least 128 GB of system RAM: the experts that do not fit VRAM, its n-gram table and the prefix
 cache take about 104 GB of it
 
-Measured on a PCIe 3.0 workstation with DDR4-2133 and P2P. PCIe 5.0 x16, DDR5 RAM, AVX-512 CPU speed it up
+The PCIe 5.0 rows: the host-RAM experts (13-21 % of a DFlash round, 9-13 % of an MTP round) run 2.1-2.6x faster with
+PCIe 5.0 x16, DDR5 and an AVX-512 CPU; prefill on `pp` gains up to ~1.25x
 
 ### Inkling 2 Mini
 

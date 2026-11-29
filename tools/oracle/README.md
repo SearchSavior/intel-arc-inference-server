@@ -1,7 +1,7 @@
 # The oracle
 
 The engine has to be *right* before it is fast, and "right" needs a reference
-that is not the engine. That reference is `transformers` 5.15 on CPU: the same
+that is not the engine. That reference is `transformers` 5.24 on CPU: the same
 checkpoint, dequantised by the same rule the C++ loader is bit-compared against,
 run through the pure-torch gated-delta-rule that ships in
 `transformers/models/qwen3_5/modeling_qwen3_5.py`. It produces, per prompt, one
@@ -9,10 +9,15 @@ safetensors file of layer-by-layer activations, the GDN states after the prompt,
 every logits row, and the greedy continuation. The golden test compares the
 engine against that file.
 
-The reference image (`vllm-xpu-env-next-p314-t216-vxkp0:latest` since
-2026-10-29 - torch 2.16 nightly, oneAPI 2026.2; `…-t215-…` from 2026-09-09 and
-`…-t214-…` before that, and the sets dumped under those keep their label) deliberately has **no `fla`**: the fallback path *is* the contract
-(doc 03).
+The reference image is ours: `b70-oracle` (`b70-oracle:2`, also tagged `:latest`), built from
+`tools/oracle/Dockerfile` - Ubuntu 26.04, Python 3.14, torch 2.15.0+cpu and the pins of
+`tools/oracle/requirements.txt` (transformers 5.24.1, tokenizers 0.23.3, huggingface_hub 2.5.0, safetensors 0.8.0), no
+CUDA, XPU or vLLM: `docker build -f tools/oracle/Dockerfile -t b70-oracle:2 -t b70-oracle:latest tools/oracle`. Flash-Next's
+`qwen4_exp` reference still runs on transformers 5.19.0 (`qwen4exp_ref.py` restates that release's indexer, which 5.24
+changed to return the selection mask alone), so its site (`qwen4exp_env.sh`) is not redundant. Before it the
+reference ran in vLLM XPU images (`vllm-xpu-env-next-p314-t216-vxkp0` from 2026-10-29, `…-t215-…` from
+2026-09-09, `…-t214-…` before that), and the sets dumped under those keep their label. It deliberately has **no
+`fla`**: the fallback path *is* the contract (doc 03).
 
 ## Files
 
@@ -21,6 +26,7 @@ The reference image (`vllm-xpu-env-next-p314-t216-vxkp0:latest` since
 | `dequant.py` | The one meaning of the int4 GPTQ bits: `(q - 8) * scale`, product in fp32, one RNE cast to bf16. Also writes `tests/golden/dequant_fixture.safetensors`, which the C++ loader test matches bit-exactly. |
 | `tokenize.py` | `encode` a prompt file to ids / `decode` ids back. Raw text, no chat template, no special tokens - except `encode --bos` for a tokenizer that prepends its BOS, which checks that BOS is the only token added. |
 | `dump.py` | Builds `Qwen3_5ForCausalLM` from the config, loads a `dequant.py`-produced bf16 state dict `strict=True`, forwards the prompt with hooks, greedy-decodes, writes one safetensors file. |
+| `Dockerfile`, `requirements.txt` | The reference image `b70-oracle` (above). |
 | `run_in_container.sh` | Wraps `docker run` for the GPU machine: read-only HF cache at `/hf`, repo at `/ws`, `$SNAP` resolved to the snapshot directory, **`-u $(id -u):$(id -g)`** so outputs are not root-owned, no memory limit. |
 | `golden.sh` | The production run: the three prompts, serially, `--gen 32`. This is the script that made the files the golden tests compare against - committed rather than retyped. `PROMPTS` names which sets to build; `--max-prompt 4096` for the long prompt. |
 | `make_long_prompt.sh` | Builds `tests/golden/prompts/long.ids` (2820 ids) and `long.txt` from the three committed prompts, on the Mac, with no model and no tokenizer. The ≥ 2048-id prompt. |
@@ -34,7 +40,7 @@ The reference image (`vllm-xpu-env-next-p314-t216-vxkp0:latest` since
 | `kolibri_ref.py` | The Kolibri-1 reference - layer at a time, bf16 or int4 GPTQ by name (sandwich norms, RoPE sliding / NoPE full layers, window 513 incl. the query, fp32 router on logit + expert_bias with sigmoid weights, ungated shared expert, fp32 head); `run`, `ppl`, `hfcheck`, `facts`, layer-major `run_batch` (the quantisation script's coverage and eval). `test_kolibri_ref.py` (KL0, 21 tests): the transformers port == it bitwise. |
 | `qwen4exp_ref.py` | The Qwen3.8-Flash-Next (`qwen4_exp`) CPU reference - transformers **5.19.0**'s own `Qwen4ExpForCausalLM` (refused on another version), layer-streamed, the QSA indexer's block keys cached (bitwise transformers' per-query recomputation), the PLE table by mmap (bf16 shards or the int8 PLE file), routed experts lazy in every form (fused bf16, int4 g64, per-expert); `run` (golden layout), `ppl`, `hfcheck`, `trace` (the offload routing traces), `facts`; `expected_names`, `PleTable`, the restated ops the engine-side tools import. `test_qwen4exp_ref.py` (F1, bitwise on the tiny model). "The Qwen3.8-Flash-Next reference" below. |
 | `qwen4exp_mtp.py` | The MTP head from vLLM's semantics on transformers' modules (`MtpHead.step`, `chain`, `accept`, `trace_routes`); `test_qwen4exp_mtp.py` holds it to an independent build. |
-| `qwen4exp_env.sh`, `qwen4exp_requirements.txt` | transformers 5.19.0 + tokenizers 0.23.2 `pip --no-deps --target <dir>` beside the oracle image (the image is never changed); `PYTHONPATH=<dir>` first. |
+| `qwen4exp_env.sh`, `qwen4exp_requirements.txt` | transformers 5.19.0 alone (the image's tokenizers, huggingface_hub and safetensors are inside its bounds) `pip --no-deps --target <dir>` beside the oracle image (the image is never changed); `PYTHONPATH=<dir>` first. |
 | `qwen4exp_tiny_check.py` | The tiny model end to end in 5.19.0 (the layer-type remap, the experts implementation, cached vs uncached, the selection past 2051). |
 | `qwen4exp_facts.py` | The checkpoint facts from small files and headers (local or `hf:REPO` by range requests, no torch): config, the PLE head table and I64 constants against the formula, tensor groups, the quantization_config and qzeros, tokenizer / template, derived bytes. |
 | `qwen4exp_make_tiny.py` | Tiny `qwen4_exp` variants for the tests (hidden 128, any layer pattern, the three checkpoint forms, tied router rows, `mtp.*`, a dequantised twin) and the int8 PLE file writer. |
@@ -450,7 +456,7 @@ docker run --rm --memory 6g -v "$PWD":/ws -w /ws agnes-ref-img:latest python3 to
 
 ### The Ornith reference (from the int4 checkpoint, 2026-10-06)
 
-`ornith_ref.py` runs transformers 5.15's own `Qwen3_5MoeForCausalLM` (eager attention, the
+`ornith_ref.py` runs transformers 5.24's own `Qwen3_5MoeForCausalLM` (eager attention, the
 `grouped_mm` experts implementation unless `--experts eager`, bf16 - the checkpoint's top-level
 `dtype: float16` is AutoRound's export label; its text config and every unquantised tensor are
 bf16) on `urakozz/Ornith-1.5-35B-A3B-W4A16-AutoRound-GPTQ` dequantised by `dequant.py`'s rule
@@ -510,7 +516,7 @@ Three pieces Ornith did not need:
   checkpoint's config): see the facts sheet. `chain` drafts k steps from every row; `accept` is
   mtp_accept.py's teacher-forced acceptance; `trace_routes` the head's step-1 routes.
 
-The image never changes: `tools/oracle/qwen4exp_env.sh <dir>` installs 5.19.0 + tokenizers 0.23.2 with
+The image never changes: `tools/oracle/qwen4exp_env.sh <dir>` installs transformers 5.19.0 alone (a site made before 2026-11-29 also holds huggingface_hub 1.33.0, which needs `httpx`, absent from `b70-oracle:2`: make a fresh one) with
 `pip --no-deps --target <dir>` (inside the container, so the wheels match its Python) and every command
 runs with `PYTHONPATH=<dir>` first (`$B70_DATA/oracle-out/flash-next/python-site` by default).
 Facts: `qwen4exp_facts.py` (torch-free, reads a snapshot or

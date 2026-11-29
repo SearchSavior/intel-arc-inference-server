@@ -96,7 +96,7 @@ class Walk {
             : kd::draft_variants(d_.v2(), fmt, t.head->kind == model::WeightKind::Int8, lkind(),
                                  hkind(), opt_.dflash_attn_heads, opt_.dflash_attn_rows, bool(w_.candidate_head),
                                  opt_.dflash_attn_dpas, attn_ks(),
-                                 w_.candidate_bits, w_.candidates);
+                                 w_.candidate_bits, w_.candidates, sh_);
     std::vector<std::string> need = variants;
     if (ctrls_)
       for (const std::string& v : kd::seqs_variants(M_, int4())) need.push_back(v);
@@ -104,7 +104,7 @@ class Walk {
       need = kd::seqs_variants(M_, int4());
       need.push_back(kernels::gemm_sm_variant(M_ - 1, *kernels::small_m_tuning(d_.hidden, N, 1, 3)));
       need.push_back(kd::candidate_topk_variant(w_.candidates));
-      need.push_back(kd::rerank_variant(w_.candidates));
+      need.push_back(kd::rerank_variant(w_.candidates, d_.hidden));
     }
     for (const std::string& v : need)
       require(std::ifstream(kernels::path(v)).good(),
@@ -245,7 +245,7 @@ class Walk {
       }
       {
         auto& k = kernel(tp_ ? kd::rerank_half_variant(used, tp_->rank * kd::kTpVocabHalf, w_.candidates)
-                             : kd::rerank_variant(w_.candidates),
+                             : kd::rerank_variant(w_.candidates, d_.hidden),
                          "df_rerank", w_.candidates * 4);
         k.arg_ptr(0, t.head->mem.ptr());
         k.arg_ptr(1, t.head->scales->ptr());
@@ -313,7 +313,7 @@ class Walk {
       return;
     }
     {
-      l0::Kernel& k = kernel(kd::select_variant(d_.v2(), kd::kQwen38, w_.format == loader::DraftFormat::Int4G64), "df_select", kd::kWg);
+      l0::Kernel& k = kernel(kd::select_variant(d_.v2(), sh_, fold()), "df_select", kd::kWg);
       k.arg_ptr(0, ctrl);
       k.arg_ptr(1, s_.dctl->ptr());
       k.arg_ptr(2, b_.cand.ptr());
@@ -348,7 +348,7 @@ class Walk {
     layer_ = -1;
     gemv(*w_.fc, rows_ ? b_.rows_taps->ptr() : s_.taps->ptr(), b_.gout.ptr());
     {   // df_norm(src, w, h, x) with hidden_norm
-      l0::Kernel& k = kernel(prep(), w_.format == loader::DraftFormat::Int4G64 ? "df_norm_fc" : "df_norm", kd::kWg);
+      l0::Kernel& k = kernel(prep(), fold() ? "df_norm_fc" : "df_norm", kd::kWg);
       k.arg_ptr(0, b_.gout.ptr());
       k.arg_ptr(1, w_.hidden_norm->ptr());
       k.arg_ptr(2, b_.h.ptr());
@@ -393,8 +393,7 @@ class Walk {
       }
       launch(k, d_.layers * 2 * d_.kv_heads, M_);
     } else {   // df_ctx_store(dctl, kv, qk_norm, rope, ring_k, ring_v), grid (L x 2 NKV, M), WG HD
-      l0::Kernel& k = kernel(kd::prep_variant(sh_, w_.format == loader::DraftFormat::Int4G64),
-                             "df_ctx_store", d_.head_dim);
+      l0::Kernel& k = kernel(kd::prep_variant(sh_, fold()), "df_ctx_store", d_.head_dim);
       k.arg_ptr(0, s_.dctl->ptr());
       k.arg_ptr(1, b_.kv.ptr());
       k.arg_ptr(2, w_.qk_norm->ptr());
@@ -407,14 +406,16 @@ class Walk {
   }
 
  private:
-  // The kernels' shapes are z-lab/Qwen3.8-27B-DFlash2's beside Qwen3.8 (kernels::dflash::kQwen38); another drafter's
-  // config is refused here by name before a command is appended (its binaries are its stage's: Ornith's v1 drafter
+  // The kernels' shapes are z-lab/Qwen3.8-27B-DFlash2's beside Qwen3.8 (kernels::dflash::kQwen38) or
+  // incoai/Qwen3.8-Flash-Next-DFlash2's beside Flash-Next (kFlashNext); another drafter's config is refused here by
+  // name before a command is appended (its binaries are its stage's: Ornith's v1 drafter
   // has a full-attention layer and a 16-row block).
   void check_common() {
     const kd::Shape& s = sh_;
     require(d_.hidden == s.H && d_.inter == s.I && d_.q_heads == s.NH && d_.kv_heads == s.NKV && d_.head_dim == s.HD &&
                 d_.layers == 5 && d_.taps.size() == 5 && w_.target_hidden == s.H,
-            "the drafter's shapes are not z-lab/Qwen3.8-27B-DFlash2's (the kernels bake them)");
+            "the drafter's shapes are not z-lab/Qwen3.8-27B-DFlash2's or incoai/Qwen3.8-Flash-Next-DFlash2's (the "
+            "kernels bake them)");
     require(d_.block == kd::kM, "the drafter's block is " + std::to_string(d_.block) + " rows; the lists are 8");
     for (uint32_t l = 0; l < d_.layers; ++l) {
       require(d_.window[l] == s.win, "layer " + std::to_string(l) + " is not a 2048-window sliding layer (a full "
@@ -483,19 +484,20 @@ class Walk {
       conv(false, src, base, b_.resid.ptr());
       return;
     }
-    l0::Kernel& k = kernel(kd::prep_variant(sh_, w_.format == loader::DraftFormat::Int4G64),
-                             "df_add", kd::kWg);
+    l0::Kernel& k = kernel(kd::prep_variant(sh_, fold()), "df_add", kd::kWg);
     k.arg_ptr(0, src);
     k.arg_ptr(1, b_.resid.ptr());
     launch(k, (d_.hidden + kd::kWg - 1) / kd::kWg, kd::kM);
   }
   bool int4() const { return w_.format == loader::DraftFormat::Int4G64; }
+  // the int4 linears' split-K slices folded by their consumers (kernels::dflash::int4_folds: not at Flash-Next's shapes)
+  bool fold() const { return int4() && kd::int4_folds(sh_); }
   uint32_t attn_ks() const { return tp_ ? 4u : opt_.dflash_attn_ks; }   // a TP card's half: KS 4 (its one build)
   // The block-aware prep kernels' binary: the SEQS form in the batched draft.
-  std::string seqs_prep() const { return ctrls_ ? kd::prep_seqs_variant(M_, int4()) : kd::prep_variant(sh_, int4()); }
+  std::string seqs_prep() const { return ctrls_ ? kd::prep_seqs_variant(M_, int4()) : kd::prep_variant(sh_, fold()); }
   // The row-wise prep kernels' binary: the block's, or the wide list's SEQS build - FOLD's strides
   // are its M.
-  std::string prep() const { return M_ == kd::kM ? kd::prep_variant(sh_, int4()) : kd::prep_seqs_variant(M_, int4()); }
+  std::string prep() const { return M_ == kd::kM ? kd::prep_variant(sh_, fold()) : kd::prep_seqs_variant(M_, int4()); }
   kd::Shape wsh() const {   // the attention's shape at the list's rows
     kd::Shape w = sh_;
     w.M = M_;
@@ -612,8 +614,10 @@ class Walk {
   uint32_t M_ = kd::kM;                                // the list's rows (kSeqsRows: four blocks)
   const CaptureOptions opt_;
   const TpLink* tp_;
-  // The kernels' shapes: the whole drafter's, or a TP card's half by its descriptor.
-  const kd::Shape& sh_ = d_.q_heads == kd::kQwen38Tp.NH && d_.inter == kd::kQwen38Tp.I ? kd::kQwen38Tp : kd::kQwen38;
+  // The kernels' shapes: the whole drafter's, a TP card's half by its descriptor, or Flash-Next's drafter's.
+  const kd::Shape& sh_ = d_.q_heads == kd::kQwen38Tp.NH && d_.inter == kd::kQwen38Tp.I ? kd::kQwen38Tp
+                         : d_.hidden == kd::kFlashNext.H && d_.inter == kd::kFlashNext.I ? kd::kFlashNext
+                                                                                         : kd::kQwen38;
   CapturedStep step_;
   const float scale_ = float(1.0 / std::sqrt(double(d_.head_dim)));
   int layer_ = -1;

@@ -68,7 +68,9 @@
 // the prefill GEMM's pitch IDX_LD = pf_ld(640) = 768, and q4_qsa_prep writes NO tail-ring slot - a 2048-row launch's
 // rows would overwrite slots (p % 8) its first rows still read for the block that straddles pos - so the ring is
 // updated by its own launch, q4_qsa_ring, after the prep: the last min(8, C) raw keys, what decode's ring holds
-// after the same ids. Unset (every binary), IDX_LD is IDX_N and the tail write is the prep's, token for token
+// after the same ids. -DQSA_IDX_LD=640 with QSA_PF (`_LD640`): the 16-row verify list's form - the indexer GEMV's
+// rows at their own pitch, the ring written by q4_qsa_ring after the commit for the accepted rows only (n_active
+// j + 1), so a rejected row never overwrites a raw key the next step reads. Unset (every other binary), IDX_LD is IDX_N and the tail write is the prep's, token for token
 // (commit 6499948's rule: the preprocessed source of every existing binary is unchanged).
 #ifdef QSA_PF
 #if M < 1 || M > 4096
@@ -83,7 +85,9 @@
 #define IDX_HEADS 4
 #define IDX_DIM 128
 #define IDX_N 640
-#ifdef QSA_PF
+#if defined(QSA_PF) && defined(QSA_IDX_LD)
+#define IDX_LD QSA_IDX_LD   /* the 16-row verify list: the indexer GEMV's rows at 640 (`_LD640`) */
+#elif defined(QSA_PF)
 #define IDX_LD 768          /* pf_ld(640): runtime::qwen4exp::pf_ld */
 #else
 #define IDX_LD IDX_N

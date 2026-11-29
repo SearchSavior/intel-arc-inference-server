@@ -31,8 +31,8 @@ class DraftCalib {
   static constexpr double kDecay = 0.98;      // per tested draft of that bin
   static constexpr double kPriorN = 10;       // the stated probability is worth this many drafts
 
-  // A measured seed for the prior (the DFlash 2 drafter's rates, dflash2_calib_seed.h): cell i * kBins + b
-  // is (position i, bin b), the measured rate over its n tested drafts.
+  // A measured seed for the prior (a DFlash 2 drafter's rates, dflash2_calib_seed.h, flash_next_dflash2_calib_seed.h):
+  // cell i * kBins + b is (position i, bin b), the measured rate over its n tested drafts.
   struct SeedCell {
     float rate;
     uint32_t n;
@@ -42,7 +42,8 @@ class DraftCalib {
 
   DraftCalib() = default;
   // The seed as the prior at `weight` (in place of the stated probability), `decay` per tested draft - the DFlash 2
-  // drafter for Inkling; every other caller keeps the default (the stated probability at kPriorN, kDecay).
+  // drafters of Inkling and Qwen3.8-Flash-Next; every other caller keeps the default (the stated probability at
+  // kPriorN, kDecay).
   explicit DraftCalib(const SeedTable& seed, double weight, double decay = kDecay);
 
   static uint32_t bin(float p);

@@ -78,6 +78,9 @@ class SafetensorsSet {
   void release_mapped(const std::vector<FileRange>& r) const;
   // Bytes [off, off + n) of tensor `t` by one pread, the file read as random access (no read-ahead around them).
   void read_bytes(const TensorInfo& t, uint64_t off, size_t n, void* dst) const;
+  // Tensor `t`'s first byte as an offset into its file (the header included), and that file's path.
+  uint64_t file_offset(const TensorInfo& t) const { return data_start_[t.file] + t.begin; }
+  std::string file_path(const TensorInfo& t) const { return dir_ + names_[t.file]; }
 
   // Parses one safetensors header (8-byte LE length + JSON). Exposed for tests.
   static std::vector<std::pair<std::string, TensorInfo>> parse_header(const uint8_t* p, size_t n);
@@ -88,6 +91,7 @@ class SafetensorsSet {
   std::vector<MappedFile> files_;
   std::vector<size_t> data_start_;   // per file: 8 + header_len
   std::vector<std::string> names_;
+  std::string dir_;   // the snapshot directory the names are relative to
   std::map<std::string, TensorInfo> tensors_;
 };
 

@@ -98,9 +98,11 @@
 #if GEMV_KSL > 1
 #error "gemv GEMV_TP_SEND: one sub-group a tile (GEMV_KSL 1)"
 #endif
+#ifndef TP_MROWS   // the landing's rows: 8, or 16 for the 16-row verify list's own landing
 #define TP_MROWS 8
+#endif
 #if M > TP_MROWS
-#error "gemv GEMV_TP_SEND: M <= 8 (the landing's rows)"
+#error "gemv GEMV_TP_SEND: M <= TP_MROWS (the landing's rows)"
 #endif
 #define DATA_WORDS (S * TP_MROWS * N)
 #define J_CHUNKS ((N / WG_N) * S * TP_MROWS)

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -17,7 +18,8 @@
 #include "runtime/qwen4exp/qwen4exp_sizes.h"   // kVerifyRows
 
 // Qwen3.8-Flash-Next's host-RAM experts (the tier's pinned mirrors) computed on the CPU instead of read
-// by the card over PCIe, for the decode step and the verify (M = 1..kVerifyRows rows), one card, `pp` or `tp`.
+// by the card over PCIe, for the decode step and the verify (M = 1..kVerifyRows rows), one card, `pp` or `tp`, and the
+// 16-row verify list (M = kWideRows).
 //
 // **Under tp** (the model at the tp placement: each card holds its half of every expert, inter 320) each card hands off
 // its own half experts at every layer, both cards at once; the CPU computes each half (cpu::q4_expert at kQ4TpInter)
@@ -46,11 +48,15 @@ namespace runtime::qwen4exp {
 class CpuExperts {
  public:
   enum class Mode { Off, Adaptive, All };
-  static constexpr uint32_t kMaxN = kVerifyRows * 10;   // distinct experts a layer at most (top 10 a row)
+  static constexpr uint32_t kRows = kWideRows;      // the most rows a hand-off carries (the 16-row list's)
+  static constexpr uint32_t kMaxN = kRows * 10;     // distinct experts a layer at most (top 10 a row)
 
   // `cards`: one context per part of `m` (views of one Level Zero context). Measures, decides, logs one line and
   // starts the host thread. Construct only when some layer has a mirror (has_host_experts).
-  CpuExperts(const std::vector<l0::Context*>& cards, const loader::Q4LoadedModel& m, Mode mode);
+  // `pool_of`: another request's route of the same engine (several requests in flight) - this one runs its experts on
+  // that route's pool, one route's batch at a time: two pools pinned to the same cores spin against each other.
+  CpuExperts(const std::vector<l0::Context*>& cards, const loader::Q4LoadedModel& m, Mode mode,
+             const CpuExperts* pool_of = nullptr);
   ~CpuExperts();
   CpuExperts(const CpuExperts&) = delete;
   CpuExperts& operator=(const CpuExperts&) = delete;
@@ -90,7 +96,7 @@ class CpuExperts {
     std::vector<uint64_t> rows;                 // [li][1024]: the table rows (gate||up then down addresses)
     std::unique_ptr<l0::SyncEventPool> ev;      // [M - 1][li][ready, done]
     std::unique_ptr<l0::Mem> x, route, y;
-    std::array<uint32_t, kVerifyRows + 1> cursor{};   // [M]: index into host_layers of the next hand-off
+    std::array<uint32_t, kRows + 1> cursor{};   // [M]: index into host_layers of the next hand-off
   };
   uint32_t ev_index(const Card& c, uint32_t M, uint32_t li, uint32_t which) const {
     return ((M - 1) * c.n + li) * 2 + which;
@@ -104,8 +110,9 @@ class CpuExperts {
 
   Mode mode_;
   std::vector<Card> cards_;
-  std::unique_ptr<l0::Mem> dec_;                // host: u32 [kVerifyRows + 1][kMaxN + 1]
-  std::unique_ptr<cpu::Pool> pool_;
+  std::unique_ptr<l0::Mem> dec_;                // host: u32 [kRows + 1][kMaxN + 1]
+  std::shared_ptr<cpu::Pool> pool_;
+  std::shared_ptr<std::mutex> pool_mu_;          // held around each batch on pool_ (the routes sharing it)
   unsigned cores_ = 0;
   // The kernel's instruction set: AVX-512 where the CPU has it, unless B70_CPU_EXPERTS_AVX2=1 (same bits by design).
   bool avx2_forced_ = false;
@@ -114,12 +121,12 @@ class CpuExperts {
   // once (tp: 2, else 1: the startup measurement's batch).
   uint32_t inter_ = 0, share_ = 1;
   // Costs in microseconds: an expert on the CPU at M rows, one over the link, a hand-off at M rows.
-  std::array<double, kVerifyRows + 1> cpu_us_{}, hand_us_{};
+  std::array<double, kRows + 1> cpu_us_{}, hand_us_{};
   double pcie_us_ = 0.0;
   // The host thread's observations (written before it signals `done`; read between steps).
-  std::array<double, kVerifyRows + 1> obs_cpu_{};
-  std::array<uint32_t, kVerifyRows + 1> obs_n_{};
-  std::array<bool, kVerifyRows + 1> on_{};
+  std::array<double, kRows + 1> obs_cpu_{};
+  std::array<uint32_t, kRows + 1> obs_n_{};
+  std::array<bool, kRows + 1> on_{};
   std::atomic<uint32_t> poll_m_{0};             // the M whose events the host thread polls (0: none)
   std::atomic<uint32_t> pending_{0};            // hand-offs of the running step not yet served
   std::atomic<uint64_t> wake_{0};

@@ -1,5 +1,6 @@
 // host: every binary Flash-Next's DFlash 2 drafter lists bind (kernels::dflash::
-// flash_next_draft_variants, both head forms) is a compiled file in the build's kernel directory - the CMake block
+// flash_next_draft_variants: the bf16 drafter with both head forms, and the served int4 one with the 2-bit candidate
+// head) is a compiled file in the build's kernel directory - the CMake block
 // plus the df_attn / df_topk / df_select binaries block builds for Qwen3.8's drafter (the same 32 / 8 x 128
 // attention, the same 248320-row head and selector). And the names carry what their code bakes: df_prep and
 // df_proj_wide at hidden 2560 / FF 7680, the fc at K 12800 (5 taps x 2560), the conv kernel projections at N 640, the
@@ -25,6 +26,7 @@ int main() {
   };
   for (bool int8 : {false, true})
     for (const std::string& v : kd::flash_next_draft_variants(int8)) built(v);
+  for (const std::string& v : kd::flash_next_draft_variants(true, true)) built(v);
   CHECK(kd::prep_variant(kd::kFlashNext) == "df_prep_M8_H2560_I7680_Q32KV8_D128_G16T2_R2048_V248320");
   CHECK(kd::proj_wide_variant(kd::kFlashNext) == "df_proj_wide_H2560_KV8_D128_R2048");
   CHECK(kd::attn_variant(kd::kFlashNext, 1, 4) == kd::attn_variant(kd::kQwen38, 1, 4));
@@ -35,6 +37,16 @@ int main() {
                            "gemv_bf16_M8_K2560_N15360", "gemv_i8w_M7_K2560_N248320"}) {
     bool found = false;
     for (const std::string& s : v) found = found || s == want;
+    CHECK(found);
+  }
+  // the int4 form: one slice a linear (the plain df_prep / df_select), the 2-bit head's pass and the rescore at K 2560
+  const std::vector<std::string> q = kd::flash_next_draft_variants(true, true);
+  for (const char* want : {"df_prep_M8_H2560_I7680_Q32KV8_D128_G16T2_R2048_V248320", "df_select_M8_K16_Q16_RK256_V248320",
+                           "gemm_sm_M8_K12800_N2560_S1_L1_wg_mg", "gemm_sm_M8_K2560_N640_S1_L1_wg_mg",
+                           "gemm_sm_M7_K2560_N248320_S1_L3_mg", "df_candidate_R7_N248320_U248077_K64",
+                           "df_rerank_R7_K2560_U248077_C64_Q4"}) {
+    bool found = false;
+    for (const std::string& s : q) found = found || s == want;
     CHECK(found);
   }
   std::printf("flash_next_dflash_names_test: %zu bindings, every binary compiled: OK\n", n);

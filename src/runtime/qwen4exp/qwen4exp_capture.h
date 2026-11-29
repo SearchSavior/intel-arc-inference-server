@@ -1,4 +1,5 @@
 #pragma once
+#include <utility>
 #include <vector>
 
 #include "l0/cmdlist.h"
@@ -66,13 +67,31 @@
 //     the head's probability for the per-step K).
 //   GdnFlush (every device): the DEFERRED gdn_step of each of the device's GDN layers at M = 1, run at
 //     n_active 0 - the committed rows replayed into the state, nothing else; one launch a GDN layer.
+//   Wide (every device; under tp each card): the verify list at kWideRows = 16 rows for prompt lookup's long runs, its
+//     ids in Control::wide_cur / wide_out (tp: each card's half's winners, their values in deep_out; the host merges). A row past the accepted ones must not leave anything the next step reads, so
+//     the list writes no ring slot: each QSA layer's indexer rows go to its own rows of wide_idx and its prep is
+//     q4_qsa.cl's prefill form (no tail write; the blocks it completes read their older raw keys from the ring), the
+//     PLE gather is the prefill form (ids from wide_cur) and the PLE block q4_pf_ple's gate and conv at C = 16; the GDN
+//     step is the DEFERRED build (its conv ring is 32 deep), K / V and the compressed keys are per position (a
+//     rejected row's are rewritten before any row reads them). The MoE is the union read (with `cpu`, its CPU route;
+//     tp: the card's halves, the two cards' partials summed between the down and the finish over the list's own
+//     crossings - the Q4TpBinding's link / moe are the 16-row ones). The 8-row lists (one card, pp or tp, M = 5..8
+//     rows: the DFlash drafter's 4..7 drafts) are this form at M rows, their ids in Control::cur_token / out_token (8
+//     slots; tp: the winners' values in out_value) and the engine's copy in wide_cur (the PLE gather's and the
+//     commit's), without the head's KV pass beside the drafter (tp: over the 16-row lists' crossings).
+//   WideCommit (every device): after commit(j) of a Wide list, the ring writes of rows 0..j - q4_qsa_ring of every QSA
+//     layer from its wide_idx rows, q4_pf_ple_ring on the PLE layer's device, and the head's q4_qsa_ring from the
+//     head pass's indexer rows (b.idx_f32, which only the head pass writes in the Wide list) on the last device (tp:
+//     both cards' QSA and PLE rings, the head's on its card).
 // The launch counts are runtime::qwen4exp's verify_device_launches / draft_launches, asserted at capture.
 namespace runtime::qwen4exp {
 
-enum class ListKind { Decode, Verify, Draft, GdnFlush };
+// Wide: the 16-row verify list (M = kWideRows) and the 8-row ones (M = 5..kDfRows); WideCommit: their commit list -
+// the accepted rows' ring writes.
+enum class ListKind { Decode, Verify, Draft, GdnFlush, Wide, WideCommit };
 struct ListSpec {
   ListKind kind = ListKind::Decode;
-  uint32_t M = 1;        // Verify: 1..kVerifyRows; Decode / Draft: 1
+  uint32_t M = 1;        // Verify: 1..kVerifyRows; Wide: kWideRows or 5..kDfRows; Decode / Draft: 1
   uint32_t draft = 0;    // Draft: the step index (0 reads hh row 0, later steps the previous step's H)
   bool select = true;    // Draft: whether the step scores and selects (step 0; every step under `fresh`)
   // the dense int4 projections and the int8 head bind gemm_sm at M >= 2 (runtime::gemv_kind, as Qwen3.8's
@@ -86,6 +105,17 @@ struct ListSpec {
   // this list's part (tp: its rank).
   const CpuExperts* cpu = nullptr;
   uint32_t card = 0;
+  // WideCommit: the host Controls its launches read - the main model's {pos, n_active} = {the verify's pos, j + 1} and
+  // (the last device) the head's {pos - 1, j + 1}; the engine writes them before each commit.
+  void* commit_ctl = nullptr;
+  void* commit_hctl = nullptr;
+  // Verify or Wide, one card or pp, with the DFlash drafter in place of the MTP head (runtime/tap_drafter.h): after the
+  // combine that materialises layer l's output, for each l in `df_layers` this device holds, tap_mean writes the mean
+  // of H's four streams of the list's M rows into `df_taps` (bf16 [rows][df_layers.size()][hidden], row r at its
+  // offset, tap t at t x hidden; device 0's straight into the drafter's device's memory, before its hand-off). Such a
+  // list has no head's KV pass and needs no MtpBinding.
+  void* df_taps = nullptr;
+  const std::vector<uint32_t>* df_layers = nullptr;
 };
 // The head's pieces the Verify / Draft lists bind (the last device).
 struct MtpBinding {
@@ -137,5 +167,10 @@ CapturedStep build(l0::Context& ctx, const loader::Q4LoadedModel& m, const loade
 // back through `imm`; a lent copy points into VRAM) inside the layer's host mirror. 0 without the table form.
 uint32_t step_misses(l0::CmdList& imm, const loader::Q4DevicePart& part, const model::Qwen4ExpDesc& d,
                      const std::vector<uint32_t>& routes);
+// Of the last verify's route rows (u32 [layers][M][32], read_verify_routes()), part P's layers' distinct routed experts
+// and those of them read from host memory, summed over the layers.
+std::pair<uint32_t, uint32_t> verify_misses(l0::CmdList& imm, const loader::Q4DevicePart& part,
+                                            const model::Qwen4ExpDesc& d, const std::vector<uint32_t>& routes,
+                                            uint32_t M);
 
 }  // namespace runtime::qwen4exp

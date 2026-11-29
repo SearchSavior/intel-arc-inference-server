@@ -56,6 +56,15 @@ MtpCost MtpCost::tp_flash_next() {
   return c;
 }
 
+// Qwen3.8-Flash-Next with the DFlash 2 drafter, --parallel pp: b70-serve's load-time measurement (depth 4096, 2026-11-29,
+// a 23.1 ms plain step): 2..4 rows in the 4-row lists, 5..8 in the 8-row lists, the draft pass 0.087.
+MtpCost MtpCost::flash_next_dflash() {
+  MtpCost c;
+  c.verify = {1.00, 0.85, 0.99, 1.16, 1.38, 1.40, 1.76, 1.92};
+  c.draft.assign(7, 0.087);
+  return c;
+}
+
 MtpCost MtpCost::tp_dflash() {
   MtpCost c;
   // tp_dflash_test cost 4096, 2026-11-14 (both cards held, the CPU reference job running; medians of 5 interleaved
@@ -306,13 +315,14 @@ uint32_t depth_index(uint32_t pos) {
 }
 }  // namespace
 
-void LiveCost::Mean::add(double x) {
+void LiveCost::Mean::add(double x, uint64_t round) {
   if (!(x > 0) || (n >= 4 && x > 4 * ms)) return;
+  at = round;
   n = std::min(n + 1, kWindow);
   ms += (x - ms) / n;
 }
 
-void LiveCost::seed(uint32_t pos, const std::array<double, kRows>& verify_ms, double draft_ms) {
+void LiveCost::seed(uint32_t pos, const std::array<double, kRows>& verify_ms, double draft_ms, bool wide_rebase) {
   const std::lock_guard lock(mu_);
   const MtpCost p = cost_at_depth(prior_, pos);
   for (auto& [depth, c] : prior_) {
@@ -321,7 +331,7 @@ void LiveCost::seed(uint32_t pos, const std::array<double, kRows>& verify_ms, do
   }
   // The wide prior re-bases to the measured plain step like the depth prior (v8 measured, the wider widths scaled by
   // the same ratio until seed_wide times them).
-  const double r8 = verify_ms[7] / verify_ms[0] / row_prior_.v8;
+  const double r8 = wide_rebase ? verify_ms[7] / verify_ms[0] / row_prior_.v8 : 1.0;
   const double rd = draft_ms / verify_ms[0] / row_prior_.mtp_draft;
   row_prior_.v8 *= r8;
   row_prior_.v16 *= r8;
@@ -330,27 +340,44 @@ void LiveCost::seed(uint32_t pos, const std::array<double, kRows>& verify_ms, do
   row_prior_.dflash8 *= rd;
   row_prior_.dflash32 *= rd;
   Depth& d = d_[depth_index(pos)];
-  for (uint32_t m = 0; m < kRows; ++m) d.verify[m] = {verify_ms[m], kWindow / 4};
-  d.draft.back() = {draft_ms, kWindow / 4};
+  for (uint32_t m = 0; m < kRows; ++m) d.verify[m] = {verify_ms[m], kWindow / 4, d.rounds};
+  d.draft.back() = {draft_ms, kWindow / 4, d.rounds};
 }
 
 void LiveCost::seed_wide(uint32_t pos, double v16_ms, double v32_ms) {
   const std::lock_guard lock(mu_);
   Depth& d = d_[depth_index(pos)];
-  d.verify[15] = {v16_ms, kWindow / 4};   // 16 rows
-  d.verify[31] = {v32_ms, kWindow / 4};   // 32 rows
+  d.verify[15] = {v16_ms, kWindow / 4, d.rounds};   // 16 rows
+  d.verify[31] = {v32_ms, kWindow / 4, d.rounds};   // 32 rows
 }
 
 void LiveCost::verify(uint32_t pos, uint32_t rows, double ms) {
   if (rows == 0 || rows > kWideRows) return;
   const std::lock_guard lock(mu_);
-  d_[depth_index(pos)].verify[rows - 1].add(ms);
+  const uint32_t i = depth_index(pos);
+  Depth& d = d_[i];
+  Mean& m = d.verify[rows - 1];
+  ++d.rounds;
+  // the plain step, the unit, does not age
+  if (rows > 1 && m.n && !d.fresh(m))
+    restart(m, d, rows <= kRows ? cost(i).verify[rows - 1] : row_cost_at_depth(i).verify(rows));
+  m.add(ms, d.rounds);
 }
 
 void LiveCost::draft(uint32_t pos, uint32_t k, double ms) {
   if (k == 0 || k > kRows - 1) return;
   const std::lock_guard lock(mu_);
-  d_[depth_index(pos)].draft[k - 1].add(ms);
+  const uint32_t i = depth_index(pos);
+  Depth& d = d_[i];
+  Mean& m = d.draft[k - 1];
+  if (m.n && !d.fresh(m)) restart(m, d, cost(i).draft[k - 1]);
+  m.add(ms, d.rounds);
+}
+
+// A stale mean starts over from what it reads as (`plain_steps`, the prior or the timed Ks' drafts) at a seed's
+// weight, in the plain step's milliseconds - or from nothing when the depth has no plain step timed.
+void LiveCost::restart(Mean& m, const Depth& d, double plain_steps) {
+  m = d.verify[0].n ? Mean{plain_steps * d.verify[0].ms, kWindow / 4, d.rounds} : Mean{};
 }
 
 MtpCost LiveCost::cost(uint32_t i) const {
@@ -359,7 +386,7 @@ MtpCost LiveCost::cost(uint32_t i) const {
   double plain = d.verify[0].n ? d.verify[0].ms : 0;
   uint32_t timed = 0;
   for (uint32_t m = 1; m < kRows && !d.verify[0].n; ++m)
-    if (d.verify[m].n) {
+    if (d.fresh(d.verify[m])) {
       plain += d.verify[m].ms / p.verify[m];
       ++timed;
     }
@@ -369,7 +396,7 @@ MtpCost LiveCost::cost(uint32_t i) const {
   double draft = 0, ratio = 0;
   uint32_t drafts = 0;
   for (uint32_t k = 0; k + 1 < kRows; ++k)
-    if (d.draft[k].n) {
+    if (d.fresh(d.draft[k])) {
       draft += d.draft[k].ms / p.draft[k] * p.draft.back();
       ratio += d.draft[k].ms / p.draft[k];
       ++drafts;
@@ -378,9 +405,9 @@ MtpCost LiveCost::cost(uint32_t i) const {
   if (!(plain > 0)) return p;
   MtpCost c = p;
   for (uint32_t m = 1; m < kRows; ++m)
-    if (d.verify[m].n) c.verify[m] = d.verify[m].ms / plain;
+    if (d.fresh(d.verify[m])) c.verify[m] = d.verify[m].ms / plain;
   for (uint32_t k = 0; k + 1 < kRows; ++k)
-    if (d.draft[k].n) c.draft[k] = d.draft[k].ms / plain;
+    if (d.fresh(d.draft[k])) c.draft[k] = d.draft[k].ms / plain;
     else if (drafts) c.draft[k] = p.draft[k] * ratio / drafts / plain;
   return c;
 }
@@ -400,7 +427,7 @@ RowCost LiveCost::row_cost_at_depth(uint32_t i) const {
   double plain = d.verify[0].n ? d.verify[0].ms : 0;
   uint32_t timed = 0;
   for (uint32_t m = 1; m < kWideRows && !d.verify[0].n; ++m)
-    if (d.verify[m].n) {
+    if (d.fresh(d.verify[m])) {
       plain += d.verify[m].ms / row_prior_.verify(m);
       ++timed;
     }
@@ -408,16 +435,16 @@ RowCost LiveCost::row_cost_at_depth(uint32_t i) const {
   double draft = 0;
   uint32_t drafts = 0;
   for (const Mean& x : d.draft)
-    if (x.n) {
+    if (d.fresh(x)) {
       draft += x.ms;
       ++drafts;
     }
   if (!(plain > 0) && drafts) plain = draft / drafts / row_prior_.mtp_draft;
   RowCost c = row_prior_;
   if (!(plain > 0)) return c;
-  if (d.verify[7].n) c.v8 = d.verify[7].ms / plain;
-  if (d.verify[15].n) c.v16 = d.verify[15].ms / plain;
-  if (d.verify[31].n) c.v32 = d.verify[31].ms / plain;
+  if (d.fresh(d.verify[7])) c.v8 = d.verify[7].ms / plain;
+  if (d.fresh(d.verify[15])) c.v16 = d.verify[15].ms / plain;
+  if (d.fresh(d.verify[31])) c.v32 = d.verify[31].ms / plain;
   const double dm = drafts ? draft / drafts / plain : c.mtp_draft;
   c.mtp_draft = dm;
   c.dflash8 = dm;

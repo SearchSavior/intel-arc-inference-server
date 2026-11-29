@@ -32,7 +32,8 @@ namespace runtime::qwen4exp {
 
 struct Qwen4ExpBuffers {
   Qwen4ExpBuffers(l0::Context& ctx, const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t device,
-                  uint32_t max_len, bool mtp = false, const model::Qwen4ExpDesc* scratch = nullptr);
+                  uint32_t max_len, bool mtp = false, const model::Qwen4ExpDesc* scratch = nullptr,
+                  uint32_t mtp_rows = kVerifyRows);
 
   // --- persistent: zeroed by zero() (Qwen4ExpEngine::reset) -------------------------------------------------
   l0::Mem control;      // runtime::Control, shared memory
@@ -50,12 +51,13 @@ struct Qwen4ExpBuffers {
   // --- with the MTP head (null without): the verify's pending GDN rows (never zeroed: rows
   //     are read only after a verify wrote them - Control::gdn_pend is 0 after reset / load_state) and the PLE rows -
   std::unique_ptr<l0::Mem> gdn_pend;        // [its GDN layers][2][gdn_pend_layer_bytes]
-  std::unique_ptr<l0::Mem> ple_gated, ple_gn;   // bf16 [kVerifyRows][10240] each (the PLE layer's device)
+  std::unique_ptr<l0::Mem> ple_gated, ple_gn;   // bf16 [rows][10240] each (the PLE layer's device)
+  std::unique_ptr<l0::Mem> wide_idx;   // the 16-row list's indexer rows, fp32 [its QSA layers][16][640] (null without)
 
   const model::Qwen4ExpDesc& desc;
   model::Q4Placement placement;
   uint32_t device, max_len;
-  uint32_t rows;        // kM, or kVerifyRows with the MTP head
+  uint32_t rows;        // kM, or `mtp_rows` with the MTP head (kWideRows with the 16-row list)
 
   bool holds(uint32_t layer) const { return layer >= placement.first(device) && layer < placement.end(device); }
   bool holds_ple() const { return holds(desc.ple_layer); }
@@ -70,6 +72,8 @@ struct Qwen4ExpBuffers {
   void* conv_ring_layer(uint32_t layer) const;
   // GDN layer `layer`'s pending rows (parity 0; gdn_step_defer_M<M>_G1 adds the parity stride).
   void* gdn_pend_layer(uint32_t layer) const;
+  // QSA layer `layer`'s rows of wide_idx (fp32 [16][640]).
+  void* wide_idx_layer(uint32_t layer) const;
   void* ple_ids_ring() const { return ple.ptr(); }
   void* ple_conv_ring() const { return static_cast<uint8_t*>(ple.ptr()) + kPleConvOff; }
   // The per-layer scratch rows at this buffer's stride.
@@ -84,17 +88,17 @@ struct Qwen4ExpBuffers {
 
 // the MTP head's buffers on the last device (runtime/qwen4exp/qwen4exp_sizes.h MtpSizes).
 struct Qwen4ExpMtpBuffers {
-  Qwen4ExpMtpBuffers(l0::Context& ctx, const model::Qwen4ExpDesc& d, uint32_t max_len);
+  Qwen4ExpMtpBuffers(l0::Context& ctx, const model::Qwen4ExpDesc& d, uint32_t max_len, uint32_t rows = kVerifyRows);
   // persistent (zeroed by zero()): the head's Control, its KV, compressed keys, tail ring, the R rows
   l0::Mem hctl;       // runtime::Control, shared memory: the head runs one position behind the main model
   l0::Mem kv;         // bf16 [K | V][max_len][2][256] (int8 codes with desc.kv8)
   l0::Mem kv_scale;   // desc.kv8: fp16 [K | V][max_len][2] (one line without)
   l0::Mem idx_keys;   // bf16 [max_len / 4][128]
   l0::Mem idx_tail;   // bf16 [8][128]
-  l0::Mem hh;         // bf16 [1 + kVerifyRows][10240]: row 0 R_{pos-1}, rows 1..M the last verify's pre-mixer H
+  l0::Mem hh;         // bf16 [1 + rows][10240]: row 0 R_{pos-1}, rows 1..M the last verify's pre-mixer H
   // scratch
   l0::Mem list, diag;   // draft step 0's selection row (u32 [kListRow]) and its 512th / 513th scores
-  l0::Mem xe, xh, fe, fh;   // the fusion's rows: bf16 [4][2560], bf16 [4][10240], fp32 [4][2560], fp32 [16][2560]
+  l0::Mem xe, xh, fe, fh;   // the fusion's rows: bf16 [rows][2560], bf16 [rows][10240], fp32 [rows][2560], fp32 [4 rows][2560]
   l0::Mem logits;     // fp32 [kMaxDraft][vocab]: draft step i's head row (q_i, the sampled path)
   l0::Mem routes;     // u32 [kMaxDraft][32]: draft step i's route row (the head's MoE)
   const model::Qwen4ExpDesc& desc;

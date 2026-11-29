@@ -45,11 +45,10 @@
 # Env: ORACLE_IMAGE, HF_CACHE, REPO_DIR, ORACLE_MODEL, ORACLE_SNAP, ORACLE_PLE, ORACLE_REF, ORACLE_THREADS, ORACLE_MEMORY,
 #      B70_DATA, B70_GPU_LOCK (the GPU lock file the machine's GPU jobs hold; unset: none).
 set -euo pipefail
-# t214 was the reference until 2026-09-09 and is no longer kept; every
-# golden set dumped before that date was produced by it and its rows still say
-# so. A golden set records which image made it (doc 14) - so when this default
+# b70-oracle (tools/oracle/Dockerfile) since 2026-11-29; the vLLM XPU images before it (t214 until 2026-09-09,
+# t215, t216) are no longer kept, and the golden sets dumped under them still say so. A golden set records which image made it (doc 14) - so when this default
 # moves again, the sets made under the old one are not retroactively relabelled.
-IMAGE="${ORACLE_IMAGE:-vllm-xpu-env-next-p314-t216-vxkp0:latest}"
+IMAGE="${ORACLE_IMAGE:-b70-oracle:latest}"
 HF_CACHE="${HF_CACHE:-$HOME/.cache/huggingface}"
 # The tree this script lives in (per-plan trees: tools/box_dir.sh).
 REPO_DIR="${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." && pwd)}"

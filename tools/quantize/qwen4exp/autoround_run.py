@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 """Stage `quant` of tools/quantize/quantize_qwen4exp.sh: AutoRound with settings.
 
-    autoround_run.py --model <bf16 snapshot> --out <dir> [--device xpu|cpu] [--iters 200]
+    autoround_run.py --model <bf16 snapshot> --out <dir> [--iters 200]
                      [--nsamples 128] [--seqlen 2048] [--batch-size 8] [--grad-accum 1]
                      [--dataset nvidia/OpenCodeInstruct:apply_chat_template]
                      --ple-dir <dir on NVMe> [--print-only]
@@ -57,7 +57,7 @@ def settings(a) -> dict:
         "scheme": "W4A16", "group_size": 64, "sym": True,
         "iters": a.iters, "nsamples": a.nsamples, "seqlen": a.seqlen, "batch_size": a.batch_size,
         "gradient_accumulate_steps": a.grad_accum,
-        "dataset": a.dataset, "low_gpu_mem_usage": True, "low_cpu_mem_usage": True, "device_map": a.device,
+        "dataset": a.dataset, "low_gpu_mem_usage": True, "low_cpu_mem_usage": True, "device_map": "xpu",
         "ignore_layers": ",".join(IGNORE), "seed": a.seed, "disable_model_free": True,
     }
 
@@ -139,7 +139,6 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--device", default="xpu")
     ap.add_argument("--iters", type=int, default=200)
     ap.add_argument("--nsamples", type=int, default=128)
     ap.add_argument("--seqlen", type=int, default=2048)

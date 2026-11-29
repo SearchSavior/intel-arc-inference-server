@@ -4,9 +4,7 @@
 #   huggingface-hub<3.0,>=1.31.0  tokenizers<0.24.0,>=0.23.1  safetensors>=0.8.0
 #   (numpy, packaging, pyyaml, regex>=2025.10.22, tqdm, typer: the image's own satisfy them - agnes-ref-img
 #   has regex 2026.9.29, typer 0.27.2 - and --no-deps leaves them, and torch, untouched).
-# tokenizers is the one agnes-ref-img does not satisfy (it has 0.22.2); hub and safetensors are pinned at
-# agnes-ref-img's own versions so the site is self-consistent on any image.
+# The image (tools/oracle/requirements.txt) carries tokenizers 0.23.3, huggingface_hub 2.5.0 and safetensors 0.8.0,
+# all inside those bounds, so the site holds transformers alone: a huggingface_hub copied into it would shadow the
+# image's and import httpx, which the image does not have.
 transformers==5.19.0
-tokenizers==0.23.2
-huggingface_hub==1.33.0
-safetensors==0.8.0

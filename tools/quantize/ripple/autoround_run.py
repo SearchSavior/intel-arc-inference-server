@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 """Stage `quant` of tools/quantize/quantize_ripple.sh: AutoRound int4 g64 of Ripple-65B-Preview.
 
-    autoround_run.py --model <bf16 snapshot> --out <dir> [--device xpu|cpu] [--attn int4|bf16] [--iters 200]
+    autoround_run.py --model <bf16 snapshot> --out <dir> [--attn int4|bf16] [--iters 200]
                      [--nsamples 128] [--seqlen 2048] [--batch-size 8] [--gas 1]
                      [--dataset nvidia/OpenCodeInstruct:apply_chat_template] [--print-only]
 
@@ -63,7 +63,7 @@ def settings(a) -> dict:
         "scheme": "W4A16", "group_size": 64, "sym": True,
         "iters": a.iters, "nsamples": a.nsamples, "seqlen": a.seqlen, "batch_size": a.batch_size,
         "gradient_accumulate_steps": a.gas, "dataset": a.dataset, "low_gpu_mem_usage": True,
-        "low_cpu_mem_usage": True, "device_map": a.device, "ignore_layers": "self_attn" if a.attn == "bf16" else "",
+        "low_cpu_mem_usage": True, "device_map": "xpu", "ignore_layers": "self_attn" if a.attn == "bf16" else "",
         "seed": a.seed, "disable_model_free": True, "trust_remote_code": True,
     }
 
@@ -118,32 +118,10 @@ def guard_value_residual(model) -> set:
     return seen
 
 
-def cpu_blocks_in_amp_dtype(ar) -> None:
-    """DEVICE=cpu (the selftest): a block read from the checkpoint comes out bf16 while AutoRound computes in fp32
-    on a CPU without bf16 (disk_stream_util.materialize_module takes the checkpoint's dtype over a declared fp32),
-    so the first matmul fails ("expected m1 and m2 to have the same dtype"). Cast each materialised block to the
-    compute dtype, as AutoRound's whole-model CPU load does; bf16_same.py restores the unquantised tensors to the
-    source's bf16. On the card the compute dtype is bf16 and nothing changes."""
-    import torch
-    import auto_round.compressors.orchestrator as orch
-    amp = ar.model_context.amp_dtype
-    if amp == torch.bfloat16:
-        return
-    orig = orch.materialize_model_
-
-    def ours(m):
-        orig(m)
-        for t in list(m.parameters()) + list(m.buffers()):
-            if t.is_floating_point() and t.dtype != amp:
-                t.data = t.data.to(amp)
-    orch.materialize_model_ = ours
-
-
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--device", default="xpu")
     ap.add_argument("--attn", choices=("int4", "bf16"), default="int4",
                     help="bf16: self_attn q/k/v/o/g stay bf16, only the MLP is int4")
     ap.add_argument("--iters", type=int, default=200)
@@ -173,8 +151,6 @@ def main() -> None:
         raise SystemExit("AutoRound loaded the whole model instead of the per-block meta skeleton - refusing "
                          "(130 GB of bf16 does not fit the RAM)")
     print("low CPU memory: meta skeleton, blocks read from the checkpoint one at a time", flush=True)
-    if a.device == "cpu":
-        cpu_blocks_in_amp_dtype(ar)
     seen = guard_value_residual(ar.model_context.model)
     ar.quantize_and_save(a.out, format="auto_round:auto_gptq")
     n_layers = ar.model_context.model.config.num_hidden_layers

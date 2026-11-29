@@ -16,9 +16,26 @@
 //          and a verify at K = 0..3, ms (medians of 16 iterations, interleaved; the head's drafts are the same work at
 //          any layer count, the verify's are not)
 //   cost-rows  the same with the verify lists' per-row MoE (the pair against the union-read MoE)
+//   wide   tp with the head, <ids file> unused: the 16-row verify list, from S0 of each prompt (a snapshot after the
+//          ingest) with the plain run's ids g as drafts (one card's qwen4exp_mtp_test wide, under tp):
+//          W1 every row's argmax the plain step's id, or a near tie there - at most 8 bf16 ulp of the plain row's top
+//             below it (the linears are gemv's M = 1 arithmetic under tp, the MoE's crossing is not: each card combines
+//             its slots before it); the logits' worst cosine against the plain steps printed, and whether rows 0..3
+//             are bitwise the 4-row list's;
+//          W2 no row leaks into an earlier one - with junk drafts past row j the rows 0..j are bitwise the true drafts';
+//          W3 a rejected row leaves nothing behind - commit(j) after the junk drafts, then 8 plain ids and the next
+//             step's logits bitwise those after commit(j) of the true drafts; whether the ids are the plain run's is
+//             printed (the accepted rows' state carries the 16-row list's MoE arithmetic);
+//          W4 the cost: a 16-row verify against a plain step after the 2100-id prompt, median of 8 interleaved.
+//   eight  the 8-row verify lists (M = 5..8, the DFlash drafter's; here the head's engine captures them,
+//          Q4TpOptions::eight_rows) by wide's W1..W4 at 8 rows (W2 / W3 at j 0, 3, 4, 6, 7); W1 also holds rows 0..3 to
+//          the 4-row list's (each row's argmax the 4-row list's, or within 8 bf16 ulp of its top: the 4-row list's
+//          linears are gemv's, the 8-row list's gemm_sm's); and W5: each list at M = 5..7 rows bitwise the 8-row list's
+//          first M rows.
 // Exit 77 (SKIP) with one GPU or without the checkpoint.
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -63,11 +80,178 @@ size_t first_diff(const Ids& a, const Ids& b) {
   while (i < a.size() && i < b.size() && a[i] == b[i]) ++i;
   return i;
 }
+
+double cosine(const float* a, const float* b, size_t n) {
+  double ab = 0, aa = 0, bb = 0;
+  for (size_t i = 0; i < n; ++i) {
+    ab += double(a[i]) * b[i];
+    aa += double(a[i]) * a[i];
+    bb += double(b[i]) * b[i];
+  }
+  return ab / std::sqrt(aa * bb + 1e-300);
+}
+
+// How far below row r's top (in bf16 ulp of it) `logits` puts `id`.
+double ulp_below(const float* logits, uint32_t top, uint32_t id) {
+  return (double(logits[top]) - logits[id]) / std::ldexp(1.0, std::ilogb(logits[top]) - 7);
+}
+
+// The header's W1-W4 (W = 16: wide) or W1-W5 (W = 8: eight) over `prompts`.
+int run_wide(rq::Qwen4ExpTpEngine& e, const std::vector<Ids>& prompts, uint32_t W = rq::kWideRows) {
+  const char* name = W == rq::kWideRows ? "tp-wide" : "tp-eight";
+  if (W == rq::kWideRows ? !e.wide_built() : !e.eight_built()) {
+    std::printf("%s: SKIP (the %u-row list's binaries are not built: B70_VERIFY_M8=ON)\n", name, W);
+    return 0;
+  }
+  const uint32_t K = W - 1, V = e.vocab();
+  int bad = 0;
+  for (const Ids& prompt : prompts) {
+    e.reset();
+    e.ingest(prompt);
+    const uint32_t n = e.pos();
+    std::vector<uint8_t> st(e.state_bytes()), kv(e.kv_bytes(n));
+    e.save_state(st.data());
+    e.save_kv(0, n, kv.data());
+    // the plain run from S0: g[0] the pending id, the rows' logits, then 8 more ids
+    Ids g{e.pending()};
+    std::vector<std::vector<float>> ref;
+    for (uint32_t r = 0; r < W; ++r) {
+      e.verify(0);
+      ref.emplace_back(V);
+      e.read_logits_into(ref.back().data(), 1);
+      g.push_back(e.verify_ids()[0]);
+      e.commit(0, g.back());
+    }
+    const Ids tail = e.generate(8);
+    Ids full = g;
+    full.insert(full.end(), tail.begin() + 1, tail.end());   // full[0..W + 8): generate's first is g[W]
+    const auto restore = [&] {
+      e.reset();
+      e.load_kv(0, n, kv.data());
+      e.load_state(st.data(), n);
+      e.set_token(g[0]);
+    };
+    // the drafts: g[1..K] through row j, a junk id past it (-1: no junk)
+    const auto wide_from_s0 = [&](int junk_after) {
+      restore();
+      for (uint32_t i = 0; i < K; ++i)
+        e.set_draft_input(i, junk_after >= 0 && int(i) >= junk_after ? (g[1 + i] + 7919u) % (V / 2) : g[1 + i]);
+      e.verify(K);
+      std::vector<float> rows(size_t(W) * V);
+      e.read_logits_into(rows.data(), W);
+      return rows;
+    };
+    // W1
+    restore();
+    for (uint32_t i = 0; i < rq::kMaxDraft; ++i) e.set_draft_input(i, g[1 + i]);
+    e.verify(rq::kMaxDraft);
+    std::vector<float> four(size_t(rq::kVerifyRows) * V);
+    e.read_logits_into(four.data(), rq::kVerifyRows);
+    e.commit(0, g[1]);
+    const std::vector<float> wide = wide_from_s0(-1);
+    const Ids wide_ids(e.verify_ids(), e.verify_ids() + W);
+    e.commit(0, g[1]);
+    const bool same4 = std::equal(four.begin(), four.end(), wide.begin());
+    double worst = 1.0, worst_ulp = 0;
+    uint32_t differ = 0, exact = 0, far = 0;
+    for (uint32_t r = 0; r < W; ++r) {
+      worst = std::min(worst, cosine(wide.data() + size_t(r) * V, ref[r].data(), V));
+      exact += std::equal(ref[r].begin(), ref[r].end(), wide.begin() + size_t(r) * V);
+      if (wide_ids[r] == g[r + 1]) continue;
+      ++differ;
+      const double ulp = ulp_below(ref[r].data(), g[r + 1], wide_ids[r]);
+      worst_ulp = std::max(worst_ulp, ulp);
+      far += ulp > 8.0;
+    }
+    // rows 0..3 against the 4-row list's (eight): its argmax, or within 8 bf16 ulp of its top
+    uint32_t differ4 = 0, far4 = 0;
+    for (uint32_t r = 0; W != rq::kWideRows && r < rq::kVerifyRows; ++r) {
+      const float* f = four.data() + size_t(r) * V;
+      const uint32_t top = uint32_t(std::max_element(f, f + V) - f);
+      if (wide_ids[r] == top) continue;
+      ++differ4;
+      far4 += ulp_below(f, top, wide_ids[r]) > 8.0;
+    }
+    const bool w1 = far == 0 && far4 == 0;
+    std::printf("%s W1 prompt %zu (pos %u): rows 0..3 %s the 4-row list's (argmax %u differ, %u past 8 bf16 ulp); %u "
+                "rows' argmax %u differ from the plain steps' ids (%u past 8 bf16 ulp of the top, worst %.2f); logits "
+                "worst cosine %.7f, %u of %u rows bitwise the plain steps'%s\n",
+                name, prompt.size(), n, same4 ? "bitwise" : "NOT bitwise", differ4, far4, W, differ, far, worst_ulp,
+                worst, exact, W, w1 ? "" : " - FAIL");
+    bad += !w1;
+    // W2 / W3: drafts 0..j - 1 true (rows 0..j), junk past them
+    const auto after_commit = [&](uint32_t j, int junk_after) {
+      wide_from_s0(junk_after);
+      e.commit(j, g[j + 1]);
+      const Ids ids = e.generate(8);
+      e.verify(0);
+      std::vector<float> row(V);
+      e.read_logits_into(row.data(), 1);
+      e.commit(0, e.verify_ids()[0]);
+      return std::make_pair(ids, row);
+    };
+    const std::vector<uint32_t> js = W == rq::kWideRows ? std::vector<uint32_t>{0, 3, 7, 14, 15}
+                                                         : std::vector<uint32_t>{0, 3, 4, 6, 7};
+    for (const uint32_t j : js) {
+      if (j < K) {
+        const std::vector<float> junk = wide_from_s0(int(j));
+        const bool w2 = std::equal(junk.begin(), junk.begin() + size_t(j + 1) * V, wide.begin());
+        if (!w2) std::printf("%s W2 prompt %zu, j %u: rows 0..%u differ with junk drafts past row %u - FAIL\n", name,
+                             prompt.size(), j, j, j);
+        bad += !w2;
+      }
+      const auto clean = after_commit(j, -1);
+      const bool w3 = j == K || after_commit(j, int(j)) == clean;
+      const Ids want(full.begin() + j + 1, full.begin() + j + 9);
+      const bool ok = w3;
+      std::printf("%s W2/W3 prompt %zu, commit(%u): rejected rows %s; the 8 ids after it %s%s\n", name,
+                  prompt.size(), j, w3 ? "leave nothing (ids and the next logits bitwise)" : "LEAK into the state",
+                  clean.first == want ? "the plain run's" : "DIFFER from the plain run's", ok ? "" : " - FAIL");
+      bad += !ok;
+    }
+    // W5: the 5..7-row lists' rows are the 8-row list's
+    for (uint32_t M = rq::kVerifyRows + 1; W != rq::kWideRows && M < W; ++M) {
+      restore();
+      for (uint32_t i = 0; i + 1 < M; ++i) e.set_draft_input(i, g[1 + i]);
+      e.verify(M - 1);
+      std::vector<float> rows(size_t(M) * V);
+      e.read_logits_into(rows.data(), M);
+      e.commit(0, g[1]);
+      const bool w5 = std::equal(rows.begin(), rows.end(), wide.begin());
+      std::printf("%s W5 prompt %zu: the %u-row list's rows %s the 8-row list's%s\n", name, prompt.size(), M,
+                  w5 ? "bitwise" : "NOT bitwise", w5 ? "" : " - FAIL");
+      bad += !w5;
+    }
+  }
+  // W4
+  e.reset();
+  e.ingest(prompts.back());
+  using Clock = std::chrono::steady_clock;
+  std::vector<double> plain, wide;
+  for (int it = 0; it < 8; ++it) {
+    const auto t0 = Clock::now();
+    e.verify(0);
+    plain.push_back(std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+    e.commit(0, e.verify_ids()[0]);
+    for (uint32_t i = 0; i < K; ++i) e.set_draft_input(i, e.pending());
+    const auto t1 = Clock::now();
+    e.verify(K);
+    wide.push_back(std::chrono::duration<double, std::milli>(Clock::now() - t1).count());
+    e.commit(0, e.verify_ids()[0]);
+  }
+  std::sort(plain.begin(), plain.end());
+  std::sort(wide.begin(), wide.end());
+  std::printf("%s W4 cost (%u layers, pos ~%u): plain step %.3f ms, %u-row verify %.3f ms (x%.2f)\n", name,
+              e.model().desc.layers, e.pos(), plain[4], W, wide[4], wide[4] / plain[4]);
+  std::printf("%s %s\n", name, bad ? "FAILED" : "OK");
+  return bad;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc < 5) {
-    std::fprintf(stderr, "usage: qwen4exp_tp_mtp_test <checkpoint> <ids> plain|mtp|cost <ids file> [layers] [n]\n");
+    std::fprintf(stderr, "usage: qwen4exp_tp_mtp_test <checkpoint> <ids> plain|mtp|cost|cost-rows|wide|eight <ids file> "
+                 "[layers] [n]\n");
     return 2;
   }
   std::string why;
@@ -82,7 +266,7 @@ int main(int argc, char** argv) {
   const std::string path = argv[4];
   const bool kv8 = mode.size() > 4 && mode.compare(mode.size() - 4, 4, "-kv8") == 0;   // the int8 KV cache
   if (kv8) mode.resize(mode.size() - 4);
-  CHECK(mode == "plain" || mode == "mtp" || mode == "cost" || mode == "cost-rows");
+  CHECK(mode == "plain" || mode == "mtp" || mode == "cost" || mode == "cost-rows" || mode == "wide" || mode == "eight");
   qwen4exp_rig::Rig rig;
   qwen4exp_rig::open(rig, 1);
   if (l0::Context::gpu_count() < 2) {
@@ -97,6 +281,7 @@ int main(int argc, char** argv) {
   const bool head = mode != "plain";
   rq::Q4TpOptions tp_opt;
   tp_opt.per_row_moe = mode == "cost-rows";
+  tp_opt.eight_rows = mode == "eight";
   rq::Qwen4ExpTpEngine e(*rig.c0, *rig.c1,
                          loader::load_qwen4exp(rig.ctx, snap, max_len, model::Q4Placement::tp2(d, model::Q4TpEnds::Split),
                                                loader::LmHeadForm::Int8, layers, head, nullptr, nullptr,
@@ -128,6 +313,11 @@ int main(int argc, char** argv) {
     std::fclose(f);
     std::printf("qwen4exp_tp_mtp_test OK\n");
     return 0;
+  }
+  if (mode == "wide" || mode == "eight") {
+    const int bad = run_wide(e, {prompt(120), prompt(2100)}, mode == "wide" ? rq::kWideRows : rq::kDfRows);
+    std::printf("qwen4exp_tp_mtp_test %s\n", bad == 0 ? "OK" : "FAILED");
+    return bad == 0 ? 0 : 1;
   }
   if (mode == "cost" || mode == "cost-rows") {
     using Clock = std::chrono::steady_clock;

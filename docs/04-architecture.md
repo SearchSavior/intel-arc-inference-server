@@ -94,7 +94,9 @@ sequence reads its KV through a page table; the attention kernels look a page up
 kernels as one request's (within 1 % of the contiguous layout to 32k, 1.06 % at 131k). The host hands a sequence its
 pages before a step writes them and takes them back, zeroing only the rows that were written, when it ends or is
 evicted. One card takes up to 4 sequences; two cards run `replica`, a pool per card, up to 8. `tp` and `pp` refuse N
-above 1. `--parallel replica` on its own means N = 2, one request a card. Tensor parallel with several requests was
+above 1, except Qwen3.8-Flash-Next on `pp`: there `--max-num-seqs 2` gives each request its own state for the whole
+context on both cards and runs each request's steps on its own thread, so one card can run one request's half of the
+layers while the other card runs the other's (a prompt holds the other request back while it is read). `--parallel replica` on its own means N = 2, one request a card. Tensor parallel with several requests was
 built and ruled out, because `replica` is faster for several requests at once.
 
 The scheduler admits a request when a sequence is free and the pool covers its prompt plus a page; it does not

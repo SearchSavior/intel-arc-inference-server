@@ -3301,6 +3301,13 @@ set(B70_Q4EXP_SYNTH_DIR "${B70_ORACLE}/flash-next/synth" CACHE PATH
   "The synthetic checkpoint: <dir>/ours/ckpt and ckpt-ple-int8 (validation: r31.synth)")
 set(B70_Q4EXP_SNAPSHOT "urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ" CACHE STRING
   "Our Qwen3.8-Flash-Next W4A16 g64 AutoRound export (its PLE file beside it: <snapshot>-ple-int8/)")
+# the PLE table read from the drive on demand (--ple-table ssd): rows byte-equal to the file, synthetic and real.
+add_executable(qwen4exp_ple_reader_test loader/qwen4exp_ple_reader_test.cc)
+target_include_directories(qwen4exp_ple_reader_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
+  ${CMAKE_SOURCE_DIR}/tests/loader)
+target_link_libraries(qwen4exp_ple_reader_test PRIVATE b70_qwen4exp_loader)
+add_test(NAME qwen4exp_ple_reader_test COMMAND qwen4exp_ple_reader_test ${B70_Q4EXP_SNAPSHOT})
+set_tests_properties(qwen4exp_ple_reader_test PROPERTIES LABELS qwen4exp TIMEOUT 600)
 # The host half over the synthetic files themselves (make_synth.py's writer against the C++ reader; no device,
 # minutes: the MTP head's RTN dominates) - label checkpoint, so the host checks leave it to the validation stage r31.load.
 add_executable(qwen4exp_synth_host_test loader/qwen4exp_synth_host_test.cc)
@@ -3886,17 +3893,46 @@ if(B70_Q4EXP AND B70_MTP)
     ${CMAKE_SOURCE_DIR}/tests/runtime ${CMAKE_SOURCE_DIR}/tests/golden)
   target_link_libraries(qwen4exp_mtp_test PRIVATE b70_qwen4exp_prefill b70_l0)
   add_dependencies(qwen4exp_mtp_test ${B70_Q4EXP_MTP_KERNELS} ${B70_Q4EXP_PREFILL_KERNELS} ${B70_Q4EXP_DECODE_KERNELS})
+  if(B70_VERIFY_M8)   # the 16-row verify list (src/kernels/CMakeLists.txt's 16-row block, kernels::qwen4exp::wide_variants)
+    set(B70_Q4EXP_WIDE_KERNELS kernel_embed_gather_M16_D2560 kernel_gdn_step_defer_M16_G1 kernel_prep_gated_head_M16_SIG
+      kernel_attn_prep_M16_Q24KV2 kernel_attn_prep_M16_Q24KV2_S1 kernel_q4_qsa_M16_T512_W1024_PF_I4H_LD640
+      kernel_q4_qsa_attn_M16_T32 kernel_q4_route_M16_E512_T10_N528_L256 kernel_q4_moe_M16_E512_T10_D2560_I640_SH4_U_PL
+      kernel_q4_moe_M16_E512_T10_D2560_I640_SH4_TBL_U_PL kernel_q4_moe_M16_E512_T10_D2560_I640_SH4_TBL_U_PL_CPU
+      kernel_q4_ple_gather_M16_BF16_PF kernel_q4_ple_gather_M16_F32_PF
+      kernel_q4_pf_ple_C16 kernel_q4_mtp_M16_SINGLE kernel_q4_hc_combine_norm_M16_E kernel_q4_hc_combine_norm_M16_S8
+      kernel_q4_hc_combine_norm_M16_S1 kernel_q4_hc_combine_norm_M16_Y kernel_q4_hc_combine_norm_M16_Y_NN
+      kernel_q4_hc_combine_norm_M16_X kernel_q4_hc_up_mix_M16_I_Q8_B kernel_q4_hc_up_mix_M16_Q8_B
+      kernel_q4_hc_down_i8_M16_N336_KS32 kernel_q4_hc_down_i8_M16_N320_KS32 kernel_gemv_bf16_M16_K2560_N128_C16_S16
+      kernel_gemv_bf16_M16_K2560_N640_C16_S16 kernel_gemv_bf16_M16_K2560_N528_C16_S16 kernel_gemv_bf16_M16_K2560_N12800
+      kernel_gemv_bf16_M16_K2560_N2560 kernel_gemv_bf16_M16_K2560_N13312 kernel_gemv_bf16_M16_K2560_N248320 kernel_argmax_stage1_M16 kernel_argmax_stage2_W16
+      kernel_gemm_sm_M16_K2560_N16384_S1_L0_mg kernel_gemm_sm_M16_K2560_N13312_S2_L0_mg
+      kernel_gemm_sm_M16_K6144_N2560_S8_L0_mg kernel_gemm_sm_i8w_M16_K2560_N248320_wg)
+    if(B70_KV8)
+      list(APPEND B70_Q4EXP_WIDE_KERNELS kernel_attn_prep_M16_Q24KV2_KV8 kernel_attn_prep_M16_Q24KV2_S1_KV8
+        kernel_q4_qsa_attn_M16_T32_KV8)
+    endif()
+    add_dependencies(qwen4exp_mtp_test ${B70_Q4EXP_WIDE_KERNELS})
+    get_property(_q4e GLOBAL PROPERTY B70_Q4EXP_EIGHT_KERNELS)   # the 8-row lists (src/kernels/CMakeLists.txt)
+    if(_q4e)
+      add_dependencies(qwen4exp_mtp_test ${_q4e})
+    endif()
+  endif()
   set(B70_Q4EXP_MTP_FIXTURE_DIR "${B70_ORACLE}/flash-next/mtp-fixture" CACHE PATH
     "tools/oracle/qwen4exp_mtp_fixture.py's M1 data: <dir>/<ours|ours-L18>/mtp_{single,per_stream}.safetensors (validation: r34.fixture)")
   set(_q4m ${B70_Q4EXP_MTP_FIXTURE_DIR})
   set(_q4m_ids ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids)
   add_test(NAME qwen4exp_mtp_synth_test COMMAND qwen4exp_mtp_test ${B70_Q4EXP_SYNTH_DIR}/ours/ckpt ${_q4m}/ours ${_q4m_ids})
   add_test(NAME qwen4exp_mtp_synth_pp_test COMMAND qwen4exp_mtp_test ${B70_Q4EXP_SYNTH_DIR}/ours/ckpt ${_q4m}/ours
-    ${_q4m_ids} m2 m3 cost pp2:2)
+    ${_q4m_ids} m2 m3 cost wide eight pp2:2)
   add_test(NAME qwen4exp_mtp_layers_test COMMAND qwen4exp_mtp_test ${B70_Q4EXP_SNAPSHOT} ${_q4m}/ours-L18 ${_q4m_ids}
     layers:18 int8)
+  # two requests' state in one engine, each bitwise itself alone (one card and pp2)
+  add_test(NAME qwen4exp_mtp_seqs_test COMMAND qwen4exp_mtp_test ${B70_Q4EXP_SYNTH_DIR}/ours/ckpt ${_q4m}/ours
+    ${_q4m_ids} seqs)
+  add_test(NAME qwen4exp_mtp_seqs_pp_test COMMAND qwen4exp_mtp_test ${B70_Q4EXP_SYNTH_DIR}/ours/ckpt ${_q4m}/ours
+    ${_q4m_ids} seqs pp2:2)
   set_tests_properties(qwen4exp_mtp_synth_test
-    qwen4exp_mtp_synth_pp_test qwen4exp_mtp_layers_test
+    qwen4exp_mtp_synth_pp_test qwen4exp_mtp_layers_test qwen4exp_mtp_seqs_test qwen4exp_mtp_seqs_pp_test
     PROPERTIES LABELS "checkpoint;qwen4exp" SKIP_RETURN_CODE 77 TIMEOUT 3600)
   # the expert tier on the ours synthetic (tests/runtime/qwen4exp_tier_test.cc): O0 / O1 - the
   # direct form against the table at all / none / random:0.5:7 / adversarial, prefill, decode and verify at M = 2..4,
@@ -3970,6 +4006,35 @@ if(B70_Q4EXP AND B70_MTP)
         TIMEOUT 3600)
     endforeach()
     set_tests_properties(qwen4exp_tp_mtp_mtp_test PROPERTIES DEPENDS qwen4exp_tp_mtp_plain_test)
+    # the 16-row verify list under tp (the ours synthetic, every layer): W1-W4, bf16 and int8 KV
+    if(B70_VERIFY_M8 AND DEFINED B70_Q4EXP_WIDE_KERNELS)
+      set(_q4tpw kernel_gemm_sm_M16_K2560_N8192_S1_L0_mg kernel_gemm_sm_M16_K2560_N6656_S2_L0_mg
+        kernel_gemm_sm_M16_K3072_N2560_S1_L0_wg_mg_tp kernel_gemv_i8w_M16_K2560_N124160 kernel_gdn_step_defer_M16_GK8V24_G1
+        kernel_prep_gated_head_M16_GK8V24_SIG kernel_attn_prep_M16_Q12KV1 kernel_q4_qsa_attn_M16_T32_Q12KV1
+        kernel_q4_moe_M16_E512_T10_D2560_I320_SH4_U_PL kernel_q4_moe_M16_E512_T10_D2560_I320_SH4_TBL_U_PL
+        kernel_tp_argmax_M16_N124160_U124160_B0 kernel_tp_argmax_M16_N124160_U123917_B124160)
+      foreach(R 0 1)
+        list(APPEND _q4tpw kernel_tp_cross_M16_K2560_G20_S1_X_R${R}_sum_W32 kernel_tp_cross_M16_K5120_G40_S1_X_R${R}_sum)
+      endforeach()
+      if(B70_KV8)
+        list(APPEND _q4tpw kernel_attn_prep_M16_Q12KV1_KV8 kernel_q4_qsa_attn_M16_T32_Q12KV1_KV8)
+      endif()
+      add_dependencies(qwen4exp_tp_mtp_test ${_q4tpw} ${B70_Q4EXP_WIDE_KERNELS})
+      # the 8-row verify lists under tp (the head's engine captures them): W1-W5, bf16 and int8 KV
+      get_property(_q4tpe GLOBAL PROPERTY B70_Q4EXP_TP_EIGHT_KERNELS)
+      get_property(_q4e GLOBAL PROPERTY B70_Q4EXP_EIGHT_KERNELS)
+      set(_q4tp_modes wide wide-kv8)
+      if(_q4tpe AND _q4e)
+        add_dependencies(qwen4exp_tp_mtp_test ${_q4tpe} ${_q4e})
+        list(APPEND _q4tp_modes eight eight-kv8)
+      endif()
+      foreach(mode ${_q4tp_modes})
+        add_test(NAME qwen4exp_tp_mtp_${mode}_synth_test COMMAND qwen4exp_tp_mtp_test ${B70_Q4EXP_SYNTH_DIR}/ours/ckpt
+          ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode} unused 0)
+        set_tests_properties(qwen4exp_tp_mtp_${mode}_synth_test PROPERTIES LABELS "checkpoint;qwen4exp;tp"
+          SKIP_RETURN_CODE 77 TIMEOUT 3600)
+      endforeach()
+    endif()
     # under tp (qwen4exp_tier_test tp2, the ours synthetic): each card's half experts in host memory read over
     # PCIe, then (cpu) computed on the CPU; plain and with the head, bitwise tp's all-resident run, the ids pp2's.
     set(_q4tp_cpu)
@@ -3979,6 +4044,9 @@ if(B70_Q4EXP AND B70_MTP)
         list(APPEND _q4tp_cpu kernel_q4_moe_M${MM}_E512_T10_D2560_I320_SH4_TBL_TP_R${R}_U_CPU)
       endforeach()
     endforeach()
+    if(DEFINED _q4tpw)
+      list(APPEND _q4tp_cpu ${_q4tpw} ${B70_Q4EXP_WIDE_KERNELS} kernel_q4_moe_M16_E512_T10_D2560_I320_SH4_TBL_U_PL_CPU)
+    endif()
     add_dependencies(qwen4exp_tier_test ${B70_Q4EXP_TP_MTP_KERNELS} ${B70_Q4EXP_TP_KERNELS} ${_q4tp_cpu})
     add_test(NAME qwen4exp_tier_synth_tp_test COMMAND qwen4exp_tier_test ${B70_Q4EXP_SYNTH_DIR}/ours/ckpt ${_q4m_ids} tp2)
     add_test(NAME qwen4exp_tier_synth_tp_cpu_test COMMAND qwen4exp_tier_test ${B70_Q4EXP_SYNTH_DIR}/ours/ckpt ${_q4m_ids}
@@ -4006,7 +4074,12 @@ if(TARGET b70-serve)
     EXPECT "Serve a snapshot that ships")
   b70_serve_reject(cli_reject_serve_layers_other ${CMAKE_CURRENT_SOURCE_DIR}/model/ornith --layers 4
     EXPECT "belongs to Qwen3.8-Flash-Next")
+  b70_serve_reject(cli_reject_serve_qwen4exp_seqs_tp ${_q4_cfg} --max-num-seqs 2 --parallel tp
+    EXPECT "--parallel tp runs one Qwen3.8-Flash-Next request at a time")
+  b70_serve_reject(cli_reject_serve_qwen4exp_seqs_four ${_q4_cfg} --max-num-seqs 4
+    EXPECT "runs at most 2 requests at once")
   set_tests_properties(
+    cli_reject_serve_qwen4exp_seqs_tp cli_reject_serve_qwen4exp_seqs_four
     cli_reject_serve_qwen4exp_prefill_int8
     cli_reject_serve_qwen4exp_split_alone cli_reject_serve_qwen4exp_tokenizer
     cli_reject_serve_layers_other PROPERTIES LABELS qwen4exp)
@@ -4426,6 +4499,14 @@ if(B70_Q4EXP AND B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
   b70_target_kernel_dir(flash_next_dflash_names_test)
   add_test(NAME flash_next_dflash_names_test COMMAND flash_next_dflash_names_test)
   set_tests_properties(flash_next_dflash_names_test PROPERTIES LABELS "qwen4exp;dflash")
+  # on the card: dflash_kernels_test's checks at the drafter's shapes (kFlashNext), its plain builds, random data
+  add_executable(flash_next_dflash_kernels_test kernels/dflash_kernels_test.cc)
+  target_compile_definitions(flash_next_dflash_kernels_test PRIVATE DF_FLASH_NEXT=1)
+  target_include_directories(flash_next_dflash_kernels_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+  target_link_libraries(flash_next_dflash_kernels_test PRIVATE b70_l0)
+  b70_target_kernel_dir(flash_next_dflash_kernels_test)
+  add_test(NAME flash_next_dflash_kernels_test COMMAND flash_next_dflash_kernels_test)
+  set_tests_properties(flash_next_dflash_kernels_test PROPERTIES LABELS "qwen4exp;dflash" TIMEOUT 900)
 endif()
 # ==== Qwen3.8-Flash-Next's DFlash 2 drafter ==== (end) ====
 

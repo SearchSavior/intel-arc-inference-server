@@ -110,12 +110,19 @@ struct DecodeArgs {
   // b70-serve's --spec mtp / --spec loads the MTP head - the planner (settle) then carries its weights, its
   // buffers and the verify rows (runtime::qwen4exp::plan(..., mtp)). b70-decode never sets it.
   bool load_mtp = false;
+  // b70-serve --spec dflash: the DFlash 2 drafter's descriptor and load format - the planner (settle) carries its
+  // weights, buffers and prompt tap staging on the last device in place of the head (runtime::qwen4exp::plan(..., dflash)).
+  std::optional<model::DFlashDesc> dflash;
+  loader::DraftFormat df_format = loader::DraftFormat::Int4G64;
   // --dump-taps OUT[,OUT...] with --ids IN[,IN...] (one or two cards, the prompt pass on): dump_taps' files.
   std::string dump_taps;
   // --host-experts (runtime::qwen4exp::CpuExperts): auto = Adaptive, gpu = Off, cpu = All; `host_experts_given`:
   // named on the command line (an explicit gpu / cpu where it cannot apply is refused or noted; auto is silent).
   runtime::qwen4exp::CpuExperts::Mode host_experts = runtime::qwen4exp::CpuExperts::Mode::Adaptive;
   bool host_experts_given = false;
+  // b70-serve --max-num-seqs: the requests whose state each card holds (Qwen4ExpDesc::seqs) - settle plans each one's
+  // KV, state and scratch at max_len, so the experts kept resident and --max-len auto are those that leave room for them.
+  uint32_t seqs = 1;
   bool int8_head() const { return lm_head == loader::LmHeadForm::Int8; }
   bool prefills() const { return prefill || pp; }
 };
@@ -215,11 +222,15 @@ inline void print_pf_rows(const runtime::qwen4exp::PfChunkChoice& c) {
 // Host memory: the PLE table, the experts' host mirrors and an explicit prefix cache are pinned
 // beside the cards - they must fit MemAvailable less 16 GiB (loader::check_q4_host_fit) before anything is pinned;
 // the whole model's --max-len auto stops at the first length whose mirrors would not.
-inline Settled settle(const model::Qwen4ExpDesc& full, const DecodeArgs& a,
+inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a,
                       const std::array<size_t, runtime::kPpDevices>& dev, const std::string& snapshot) {
   namespace rq = runtime::qwen4exp;
+  model::Qwen4ExpDesc full = checkpoint;
+  full.seqs = a.seqs;
   const bool int8 = a.int8_head(), pf = a.prefills();   // the prefill scratch planned
   const bool hd = a.load_mtp;                            // the MTP head planned
+  const model::DFlashDesc* df = a.dflash ? &*a.dflash : nullptr;   // or the drafter
+  const loader::DraftFormat dff = a.df_format;
   const uint32_t devs = devices_of(a), cap = full.trained_max_len;
   const size_t ple = loader::Q4PleHost(loader::q4_ple_dir(loader::resolve_snapshot(snapshot))).bytes();
   const size_t avail = loader::q4_mem_available();
@@ -254,7 +265,7 @@ inline Settled settle(const model::Qwen4ExpDesc& full, const DecodeArgs& a,
     std::string prof_path;
     const std::vector<uint32_t> prof = whole ? loader::load_q4_profile(snapshot, full, &prof_path) : std::vector<uint32_t>{};
     const auto budget = [&](uint32_t len, uint32_t rows = rq::kPfC) {
-      return rq::tp_expert_budget(d, s.placement, len, int8, hd, pf, dev, a.reserve, rows);
+      return rq::tp_expert_budget(d, s.placement, len, int8, hd, pf, dev, a.reserve, rows, df, dff);
     };
     const auto tier = [&](const rq::ExpertBudget& b, uint32_t r) {
       return rq::tp_fill_tier(d, b, r, prof.empty() ? nullptr : &prof, forced ? forced : "");
@@ -293,7 +304,8 @@ inline Settled settle(const model::Qwen4ExpDesc& full, const DecodeArgs& a,
                                                       prof.empty() ? nullptr : &prof, true);
       s.pf_rows = c.rows;
       print_pf_rows(c);
-    } else if (pf && rq::fits(rq::tp_plan(d, s.placement, s.max_len, int8, hd, false, pf, rq::kPfCWide), dev, a.reserve)) {
+    } else if (pf && rq::fits(rq::tp_plan(d, s.placement, s.max_len, int8, hd, false, pf, rq::kPfCWide, df, dff), dev,
+                              a.reserve)) {
       s.pf_rows = rq::kPfCWide;   // every expert resident either way: the wide chunk when its plan fits
     }
     if (a.pp_chunk > rq::kPfC) s.pf_rows = rq::kPfCWide;   // an asked chunk past 2048 rows is planned
@@ -302,7 +314,7 @@ inline Settled settle(const model::Qwen4ExpDesc& full, const DecodeArgs& a,
       s.tier = tier(b, 0);
       s.tier1 = tier(b, 1);
     }
-    const std::vector<rq::DevicePlan> pl = rq::tp_plan(d, s.placement, s.max_len, int8, hd, false, pf, s.pf_rows);
+    const std::vector<rq::DevicePlan> pl = rq::tp_plan(d, s.placement, s.max_len, int8, hd, false, pf, s.pf_rows, df, dff);
     if (!s.tier) rq::require_fits(pl, dev, a.reserve);   // every expert resident: the whole plan must fit
     const size_t mirror = s.tier ? s.tier->host_bytes(card) + s.tier1->host_bytes(card) : 0;
     std::print(stderr, "layers: {} {:d}, each card half of every layer (--parallel tp); max_len {:d}\n",
@@ -328,10 +340,11 @@ inline Settled settle(const model::Qwen4ExpDesc& full, const DecodeArgs& a,
     const std::vector<uint32_t> prof = loader::load_q4_profile(snapshot, full, &prof_path);
     const auto place = [&](uint32_t len) {
       return devs == 1 ? model::Q4Placement::one(d)
-                       : model::Q4Placement::two(d, a.pipe.split_auto ? rq::pp_split(d, len, int8, hd, pf).split : a.pipe.split);
+                       : model::Q4Placement::two(d, a.pipe.split_auto ? rq::pp_split(d, len, int8, hd, pf, df, dff).split
+                                                                      : a.pipe.split);
     };
     const auto tier_at = [&](uint32_t len, rq::ExpertBudget* out = nullptr, uint32_t rows = rq::kPfC) {
-      const rq::ExpertBudget b = rq::expert_budget(d, place(len), len, int8, hd, pf, dev, a.reserve, rows);
+      const rq::ExpertBudget b = rq::expert_budget(d, place(len), len, int8, hd, pf, dev, a.reserve, rows, df, dff);
       if (out) *out = b;
       return rq::fill_tier(d, b, prof.empty() ? nullptr : &prof, forced ? forced : "");
     };
@@ -343,7 +356,7 @@ inline Settled settle(const model::Qwen4ExpDesc& full, const DecodeArgs& a,
       std::string tried;
       for (uint32_t len = kWholeMinLen; len <= cap; len *= 2) {
         const rq::ExpertTier t = tier_at(len, &b);
-        std::vector<rq::DevicePlan> pl = rq::plan(d, place(len), len, int8, hd, false, pf);
+        std::vector<rq::DevicePlan> pl = rq::plan(d, place(len), len, int8, hd, false, pf, rq::kPfC, df, dff);
         rq::apply_tier(pl, d, t);
         if (!rq::fits(pl, dev, a.reserve)) break;
         if (!loader::q4_host_fits(ple + t.host_bytes(d) + a.prefix_bytes, avail)) {
@@ -368,7 +381,7 @@ inline Settled settle(const model::Qwen4ExpDesc& full, const DecodeArgs& a,
                d.layers, devs == 2 ? "s" : "", s.max_len);
     if (pf) {   // the 4096-row chunk when decode keeps its residents (pf_chunk_choice), on the split chosen above
       const auto at = [&](uint32_t rows) {
-        return rq::expert_budget(d, s.placement, s.max_len, int8, hd, pf, dev, a.reserve, rows);
+        return rq::expert_budget(d, s.placement, s.max_len, int8, hd, pf, dev, a.reserve, rows, df, dff);
       };
       const rq::PfChunkChoice c = rq::pf_chunk_choice(d, at(rq::kPfC), at(rq::kPfCWide), prof.empty() ? nullptr : &prof,
                                                       false, a.host_experts != runtime::qwen4exp::CpuExperts::Mode::Off);
@@ -379,7 +392,7 @@ inline Settled settle(const model::Qwen4ExpDesc& full, const DecodeArgs& a,
     s.tier = tier_at(s.max_len, nullptr, s.pf_rows);
     std::print(stderr, "experts: {}{}\n", s.tier->source.c_str(),
                prof.empty() ? "" : (" (" + prof_path + ")").c_str());
-    std::vector<rq::DevicePlan> pl = rq::plan(d, s.placement, s.max_len, int8, hd, false, pf, s.pf_rows);
+    std::vector<rq::DevicePlan> pl = rq::plan(d, s.placement, s.max_len, int8, hd, false, pf, s.pf_rows, df, dff);
     rq::apply_tier(pl, d, *s.tier);
     rq::require_fits(pl, dev, a.reserve);
     host_line(s.tier->host_bytes(d));

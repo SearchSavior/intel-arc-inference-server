@@ -29,9 +29,9 @@ One session, greedy, served, tokens a second. All setups, more context lengths a
 | Qwen3.8-27B | one card, DFlash 2 | 3,032 (4k, int8) | **168** | 68 | 120 |
 | Qwen3.8-27B | two cards `tp`, DFlash 2 | 3,467 (4k, int8) | 181 | **87** | **130** |
 | Ornith 1.5 35B-A3B | one card, MTP | **11,223** (4k) | **320** | **341** | **287** |
-| Qwen3.8-Flash-Next | two cards, MTP (`tp`; prefill `pp`) | 3,415 (32k) | 109 | 76 | 98-121 |
-
-Prefill is the model reading your prompt; code, prose and tool calls are it writing its answer.
+| Qwen3.8-Flash-Next | two cards `pp`, DFlash 2 | 3,415 (32k) | 128 | 76 | 98-172 |
+| Qwen3.8-Flash-Next | two cards `tp`, DFlash 2 (prefill `pp`) | 3,415 (32k) | **136** | **87** | **113-190** |
+| Qwen3.8-Flash-Next | two cards `tp`, DFlash 2, PCIe 5.0 + DDR5 + AVX-512 (projected) | | ~143-148 | ~91-95 | ~119-207 |
 
 ## Models
 
@@ -56,12 +56,13 @@ The host needs Linux with the `xe` kernel driver (the container uses the host's 
 from kernel 7.4). The image brings the rest:
 
 ```sh
-docker pull urakozz/intel-arc-inference-server:1.2.2
+docker pull urakozz/intel-arc-inference-server:1.2.3
 
 # the engine never downloads; fetch the model into the Hugging Face cache once
 # Qwen3.8-Flash-Next, about 133 GB: skips 96 GB of the bf16 n-gram table, which only other engines read
 hf download urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ \
   --exclude "model-0000[4-9]-*" --exclude "model-0001?-*" --exclude "model-0002[0-3]-*"
+hf download urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound   # the DFlash drafter
 
 # Qwen3.8-27B - all-round classics
 hf download urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ
@@ -82,8 +83,8 @@ from Intel's graphics PPA `ppa:kobuk-team/intel-graphics` or the distro) and the
 1.34.0 or newer); glibc 2.43 or newer. See the tarball's own README.md for details.
 
 ```sh
-tar -xzf intel-inference-server-1.2.2-linux-x86_64.tar.gz
-./intel-inference-server-1.2.2/bin/b70-serve urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ \
+tar -xzf intel-inference-server-1.2.3-linux-x86_64.tar.gz
+./intel-inference-server-1.2.3/bin/b70-serve urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ \
     --prefix-split-last --kv-cache int8
 ```
 
@@ -103,7 +104,7 @@ ctest --test-dir build
 # an OpenAI-compatible server on port 8000 (built from source: ./build/src/cli/b70-serve in place of $B70);
 # GET /health answers 503 while the model loads, 200 once it serves
 B70="docker run --rm --device /dev/dri --group-add $(getent group render | cut -d: -f3) \
-    -v $HOME/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 urakozz/intel-arc-inference-server:1.2.2"
+    -v $HOME/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 urakozz/intel-arc-inference-server:1.2.3"
 
 # Qwen3.8-Flash-Next on two cards: every layer split over both, the experts in host RAM computed on the CPU (the
 # defaults: the fastest session), MTP on

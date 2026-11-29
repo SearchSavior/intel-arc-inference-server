@@ -4,7 +4,10 @@
 // and loaded as b70-serve does (cli::qwen4exp::settle with the prefill scratch and the MTP head, the int8 head,
 // --max-len auto).
 //
-//   probe_fn_wide_step <checkpoint> <ids file> pp|tp <depth>[,<depth>...]
+//   probe_fn_wide_step <checkpoint> <ids file> pp|tp <depth>[,<depth>...] [profile]
+//
+// `profile`: after each depth's rounds, the 16-row list's, the 8-row list's and the 4-row list's launches timed on the
+// device (4 replays), summed by kernel and device.
 //
 // Per depth D: reset, the first D ids prefilled at the planner's chunk, then for C = 4, 8, 16, 32 in turn (the text
 // continues: each tail is the next ids of the file):
@@ -13,11 +16,16 @@
 //     (256-id call - 1-chunk call) / (256 / C - 1), which leaves out a call's fixed cost;
 //   - 4 interleaved rounds of a plain step (verify(0), then commit(0)), a 2-row and a 4-row verify (the next ids of the
 //     text as drafts, verify(1) / verify(3), then commit(0)).
+//   - where the engine builds it, a 16-row verify beside them (the text's next 15 ids as drafts, verify(15)), and under
+//     pp the 8-row lists at M = 5..8 (the DFlash drafter's lists, captured here beside the head: their head's KV pass
+//     is the head engine's, which the drafter's lists do not run; CaptureOptions::eight_rows).
 // The plain step and the verifies are the medians of their 16 samples over the four C. Depths move by ~1.2k ids
 // over a depth's run (printed).
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <map>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -39,7 +47,7 @@ double median(std::vector<double> x) {
 }
 
 template <class Eng>
-void run(Eng& e, const Ids& text, const std::vector<uint32_t>& depths, const char* mode) {
+void run(Eng& e, const Ids& text, const std::vector<uint32_t>& depths, const char* mode, bool profile) {
   constexpr uint32_t kTail = 256;
   const uint32_t widths[] = {4, 8, 16, 32};
   for (const uint32_t D : depths) {
@@ -51,7 +59,9 @@ void run(Eng& e, const Ids& text, const std::vector<uint32_t>& depths, const cha
       at += n;
       return v;
     };
-    std::vector<double> plain, ver2, ver;
+    std::vector<double> plain, ver2, ver, ver16;
+    std::vector<std::vector<double>> ver8(rq::kDfRows - rq::kVerifyRows);   // the 8-row lists at M = 5..8
+    double distinct16 = 0, host16 = 0, distinct4 = 0, host4 = 0;
     std::printf("%s depth %u:\n", mode, D);
     for (const uint32_t C : widths) {
       const uint32_t p0 = e.pos();
@@ -76,7 +86,39 @@ void run(Eng& e, const Ids& text, const std::vector<uint32_t>& depths, const cha
         t = Clock::now();
         e.verify(rq::kMaxDraft);
         ver.push_back(since(t));
+        if constexpr (requires { e.read_verify_misses(); }) {
+          if (profile) {
+            const auto m = e.read_verify_misses();
+            distinct4 += m.first;
+            host4 += m.second;
+          }
+        }
         e.commit(0, e.verify_ids()[0]);
+        if constexpr (requires { e.max_wide_k(); }) {
+          if (e.max_wide_k() > 0) {
+            for (uint32_t i = 0; i < rq::kWideK; ++i) e.set_draft_input(i, text[at + i]);
+            t = Clock::now();
+            e.verify(rq::kWideK);
+            ver16.push_back(since(t));
+            if constexpr (requires { e.read_verify_misses(); }) {
+              if (profile) {
+                const auto m = e.read_verify_misses();
+                distinct16 += m.first;
+                host16 += m.second;
+              }
+            }
+            e.commit(0, e.verify_ids()[0]);
+          }
+        }
+        if constexpr (requires { e.eight_built(); }) {
+          for (uint32_t M = rq::kVerifyRows + 1; e.eight_built() && M <= rq::kDfRows; ++M) {
+            for (uint32_t i = 0; i + 1 < M; ++i) e.set_draft_input(i, text[at + i]);
+            t = Clock::now();
+            e.verify(M - 1);
+            ver8[M - rq::kVerifyRows - 1].push_back(since(t));
+            e.commit(0, e.verify_ids()[0]);
+          }
+        }
       }
       std::printf("  C %2u at pos %u: 1 chunk %.2f ms, %u ids %.1f ms = %.2f ms a chunk (slope %.2f ms a chunk)\n", C,
                   p0, one, kTail, all, all / n, (all - one) / (n - 1.0));
@@ -85,6 +127,48 @@ void run(Eng& e, const Ids& text, const std::vector<uint32_t>& depths, const cha
     std::printf("  plain step %.2f ms, 2-row verify %.2f ms (x%.2f), 4-row verify %.2f ms (x%.2f), medians of %zu each; "
                 "pos at the end %u\n", median(plain), median(ver2), median(ver2) / median(plain), median(ver),
                 median(ver) / median(plain), plain.size(), e.pos());
+    for (uint32_t i = 0; i < ver8.size(); ++i)
+      if (!ver8[i].empty())
+        std::printf("  %u-row verify (an 8-row list) %.2f ms (x%.2f), median of %zu\n", rq::kVerifyRows + 1 + i,
+                    median(ver8[i]), median(ver8[i]) / median(plain), ver8[i].size());
+    if (!ver16.empty())
+      std::printf("  16-row verify %.2f ms (x%.2f), median of %zu; %.1f distinct experts a layer, %.1f of them in host "
+                  "memory (profile only)\n", median(ver16), median(ver16) / median(plain), ver16.size(),
+                  distinct16 / ver16.size() / e.model().desc.layers, host16 / ver16.size() / e.model().desc.layers);
+    if (profile && !ver16.empty())
+      std::printf("  4-row verify: %.1f distinct experts a layer, %.1f of them in host memory\n",
+                  distinct4 / ver.size() / e.model().desc.layers, host4 / ver.size() / e.model().desc.layers);
+    if constexpr (requires { e.profile_wide(1u); }) {
+      for (const uint32_t PM : {rq::kWideRows, rq::kDfRows, rq::kVerifyRows}) {
+        if (!profile || e.max_wide_k() == 0) break;
+        if constexpr (requires { e.eight_built(); }) {
+          if (PM == rq::kDfRows && !e.eight_built()) continue;
+        } else if (PM == rq::kDfRows) {
+          continue;
+        }
+        std::map<std::string, std::pair<double, int>> by;   // "d<dev> <entry>" -> us, launches
+        double total = 0;
+        for (const auto& [label, us] : e.profile_wide(4, PM)) {
+          if (label == "host wall ms") {
+            std::printf("  %u-row list: %.2f ms wall\n", PM, us / 1000);
+            continue;
+          }
+          std::istringstream in(label);
+          std::string dev, where, entry;
+          in >> dev >> where >> entry;
+          auto& b = by[dev + " " + entry];
+          b.first += us;
+          ++b.second;
+          total += us;
+        }
+        std::vector<std::pair<double, std::string>> rows;
+        for (const auto& [k, v] : by) rows.emplace_back(v.first, k + " x" + std::to_string(v.second));
+        std::sort(rows.rbegin(), rows.rend());
+        std::printf("  %u-row list on the devices: %.2f ms of launches (sum), by kernel:\n", PM,
+                    total / 1000);
+        for (size_t i = 0; i < rows.size() && i < 14; ++i) std::printf("    %8.3f ms  %s\n", rows[i].first / 1000, rows[i].second.c_str());
+      }
+    }
     std::fflush(stdout);
   }
 }
@@ -92,10 +176,11 @@ void run(Eng& e, const Ids& text, const std::vector<uint32_t>& depths, const cha
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 5) {
-    std::fprintf(stderr, "usage: probe_fn_wide_step <checkpoint> <ids file> pp|tp <depth>[,<depth>...]\n");
+  if (argc != 5 && !(argc == 6 && std::string(argv[5]) == "profile")) {
+    std::fprintf(stderr, "usage: probe_fn_wide_step <checkpoint> <ids file> pp|tp <depth>[,<depth>...] [profile]\n");
     return 2;
   }
+  const bool profile = argc == 6;
   const std::string mode = argv[3];
   if (mode != "pp" && mode != "tp") return 2;
   std::vector<uint32_t> depths;
@@ -133,11 +218,13 @@ int main(int argc, char** argv) {
     rq::Qwen4ExpTpEngine e(c0, c1, std::move(model), s.max_len, {}, a.host_experts);
     e.prepare_prefill();
     std::fprintf(stderr, "experts: the host-memory experts read once in %.0f ms\n", e.read_host_experts());
-    run(e, text, depths, "tp");
+    run(e, text, depths, "tp", profile);
   } else {
-    rq::Qwen4ExpEngine e(ctx, std::move(model), s.max_len, false, runtime::PipelineOptions{}, {}, a.host_experts);
+    runtime::CaptureOptions cap;
+    cap.eight_rows = true;   // the 8-row lists beside the head
+    rq::Qwen4ExpEngine e(ctx, std::move(model), s.max_len, false, runtime::PipelineOptions{}, cap, a.host_experts);
     e.prepare_prefill();
-    run(e, text, depths, "pp");
+    run(e, text, depths, "pp", profile);
   }
   return 0;
 }

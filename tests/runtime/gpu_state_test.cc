@@ -151,7 +151,7 @@ int main() {
   for (const model::Q4Placement& p : {model::Q4Placement::one(d), model::Q4Placement::two(d, 24)})
     for (uint32_t dev = 0; dev < p.devices; ++dev) {
       const rq::PersistentSizes ps = rq::persistent_sizes(d, p, dev, 32768);
-      CHECK_EQ(ps.kv_total(), ps.kv + ps.idx_keys + ps.idx_tail);
+      CHECK_EQ(ps.kv_total(), ps.kv + ps.kv_scale + ps.idx_keys + ps.idx_tail);   // kv_scale: a line under bf16 KV
       CHECK_EQ(ps.state(), ps.control + ps.gdn_state + ps.conv_ring + ps.ple);
       CHECK_EQ(ps.total(), ps.kv_total() + ps.state());
       const rq::VerifySizes vs = rq::verify_sizes(d, p, dev);
@@ -164,17 +164,20 @@ int main() {
                            ss.attn_out + ss.logits_r + ss.routes + ss.moe_h + ss.y + ss.ple_e + ss.ple_kv + ss.ple_ids +
                            ss.ple_consts + ss.logits + ss.argmax_part);
   const rq::MtpSizes ms = rq::mtp_sizes(d, 32768);
-  CHECK_EQ(ms.persistent(), ms.hctl + ms.kv + ms.idx_keys + ms.idx_tail + ms.hh);
+  CHECK_EQ(ms.persistent(), ms.hctl + ms.kv + ms.kv_scale + ms.idx_keys + ms.idx_tail + ms.hh);
   CHECK_EQ(ms.total(), ms.persistent() + ms.list + ms.diag + ms.xe + ms.xh + ms.fe + ms.fh + ms.logits + ms.routes);
-  CHECK_EQ(gs::bytes(ms, gs::Group::Kv), ms.kv + ms.idx_keys + ms.idx_tail);
+  CHECK_EQ(gs::bytes(ms, gs::Group::Kv), ms.kv + ms.kv_scale + ms.idx_keys + ms.idx_tail);
   CHECK_EQ(gs::bytes(ms, gs::Group::State), ms.hctl + ms.hh);
-  // The tp card's own allocations (TpCardSizes): with the head the MoE's slots hold kVerifyRows rows and card 0 a draft
-  // Control - the plan counted one row and no Control before.
+  // The tp card's own allocations (TpCardSizes): with the head the MoE's slots hold kVerifyRows rows, card 0 a draft
+  // Control and both the 16-row list's two crossings - the plan counted one row and no Control before.
   const model::Q4Placement tp = model::Q4Placement::tp2(d, model::Q4TpEnds::Split);
   const std::vector<rq::DevicePlan> off = rq::tp_plan(d, tp, 32768, true, false), on = rq::tp_plan(d, tp, 32768, true, true);
+  const rq::TpCardSizes w = rq::tp_card_sizes(d, true, false);
+  CHECK(w.land_ow > 0 && w.land_mw > 0);
   for (uint32_t r = 0; r < 2; ++r)
     CHECK_EQ(on[r].link - off[r].link, size_t(d.top_k + 1) * (rq::kVerifyRows - 1) * d.hidden * 4 +
-                                           (r == 0 ? sizeof(runtime::Control) : 0));
+                                           (r == 0 ? sizeof(runtime::Control) : 0) + w.land_ow + w.land_mw +
+                                           w.ctr_sow + w.ctr_fow + w.ctr_smw + w.ctr_fmw);
   std::puts("gpu_state_test OK");
   return 0;
 }

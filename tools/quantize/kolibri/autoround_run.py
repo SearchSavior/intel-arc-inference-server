@@ -3,7 +3,7 @@
 """Stages `rtn` and `tune` of tools/quantize_kolibri1.sh: AutoRound with settings.
 
     autoround_run.py --shim <dir> --calib <calib_final.safetensors> --out <dir> --iters 0|200
-                     --attn int4|bf16 [--device cpu|xpu|cuda] [--nsamples N] [--print-only]
+                     --attn int4|bf16 [--nsamples N] [--print-only]
 
 The model is loaded by AutoRound from the shim (the bf16 snapshot + third_party/kolibri1 through
 `auto_map`, trust_remote_code), so AutoRound sees one nn.Linear per routed expert projection
@@ -50,7 +50,7 @@ def settings(a, nsamples: int) -> dict:
     kw = {
         "scheme": "W4A16", "group_size": 64, "sym": True,
         "iters": a.iters, "nsamples": nsamples, "seqlen": a.seqlen, "batch_size": a.batch_size,
-        "low_gpu_mem_usage": True, "device_map": a.device, "ignore_layers": ",".join(ignore),
+        "low_gpu_mem_usage": True, "device_map": "xpu", "ignore_layers": ",".join(ignore),
         "model_dtype": "bf16", "seed": a.seed, "disable_model_free": True,
     }
     if a.iters == 0:
@@ -68,7 +68,6 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--iters", type=int, required=True)
     ap.add_argument("--attn", choices=("int4", "bf16"), required=True)
-    ap.add_argument("--device", default="cpu")
     ap.add_argument("--nsamples", type=int, default=0, help="0 = every row of --calib")
     ap.add_argument("--seqlen", type=int, default=C.SEQLEN)
     ap.add_argument("--batch-size", type=int, default=8)

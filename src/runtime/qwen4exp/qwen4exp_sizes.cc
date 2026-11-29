@@ -315,16 +315,18 @@ std::vector<size_t> pp_layer_bytes(const model::Qwen4ExpDesc& d, uint32_t max_le
   std::vector<size_t> v(d.layers);
   for (uint32_t l = 0; l < d.layers; ++l) {
     v[l] = loader::q4_layer_bytes(d, l).total() +
-           (d.is_qsa(l) ? qsa_state_per_layer(d, max_len) : gdn_state_bytes_per_layer(d) + conv_ring_bytes_per_layer(d));
-    if (l == d.ple_layer) v[l] += ple_state_bytes(d);
+           d.seqs * (d.is_qsa(l) ? qsa_state_per_layer(d, max_len)
+                                 : gdn_state_bytes_per_layer(d) + conv_ring_bytes_per_layer(d));
+    if (l == d.ple_layer) v[l] += d.seqs * ple_state_bytes(d);
   }
   return v;
 }
 
 size_t dflash_plan_bytes(const model::DFlashDesc& d, uint32_t target_hidden, uint32_t head_rows, uint32_t max_len,
                          loader::DraftFormat f) {
-  return loader::dflash_weight_bytes(d, target_hidden, f).total() +
-         runtime::dflash::sizes(d, target_hidden, head_rows, max_len, f).total();
+  return runtime::dflash::drafter_plan(d, target_hidden, head_rows, f, true).weights +
+         runtime::dflash::sizes(d, target_hidden, head_rows, max_len, f, true).total() +
+         df_staging_bytes(target_hidden, uint32_t(d.taps.size()), d.max_window());
 }
 
 PpBalance pp_split(const model::Qwen4ExpDesc& d, uint32_t max_len, bool int8_head, bool mtp, bool prefill,
@@ -360,17 +362,23 @@ std::vector<DevicePlan> plan(const model::Qwen4ExpDesc& d, const model::Q4Placem
     dp.state = ps.state();
     // with the head, the scratch's verify rows, gdn_pend, the verify's PLE rows, the head's
     // buffers (the last device: its KV and keys go to `kv`), a link of kVerifyRows rows, and the prefill's R rows.
-    // with the drafter the verify rows stay (the 4-row lists are the same); the head is not loaded,
+    // with the drafter the verify rows are kDfRows (the 4-row lists and the 8-row ones); the head is not loaded,
     // and the drafter's weights and buffers (the ring, the taps' rows, the draft scratch) go into `drafter` on the
     // last device - under pp device 1, beside the output head.
-    const uint32_t rows = (mtp || dflash) ? kVerifyRows : kM;
+    const uint32_t rows = mtp ? kWideRows : dflash ? kDfRows : kM;
     dp.scratch = scratch_sizes(d, max_len, rows).total() + (debug_tap ? tap_bytes(d) : 0);
     if (mtp || dflash) {
-      add_groups(dp, verify_sizes(d, p, dev));
-      if (mtp && dev + 1 == p.devices) add_groups(dp, mtp_sizes(d, max_len));
+      add_groups(dp, verify_sizes(d, p, dev, rows));
+      if (mtp && dev + 1 == p.devices) add_groups(dp, mtp_sizes(d, max_len, rows));
     }
     if (dp.dflash) dp.drafter = dflash_plan_bytes(*dflash, d.hidden, d.vocab, max_len, df_format);
     dp.link = p.devices == 2 ? link_bytes_rows(d, dev, rows) : 0;
+    // every request its own (Qwen4ExpEngine's seqs): the debug tap once
+    const size_t tap = debug_tap ? tap_bytes(d) : 0;
+    dp.kv *= d.seqs;
+    dp.state *= d.seqs;
+    dp.scratch = (dp.scratch - tap) * d.seqs + tap;
+    dp.link *= d.seqs;
     dp.decode_state = dp.state + dp.scratch + dp.link;
     dp.prefill_scratch = prefill ? prefill_state(d, p.devices, dev, max_len, pf_rows) : 0;
     if (prefill && mtp && dev + 1 == p.devices) dp.prefill_scratch += pf_dev_sizes(d, pf_rows, true, false).mtp_R;
@@ -725,6 +733,14 @@ TpCardSizes tp_card_sizes(const model::Qwen4ExpDesc& one, bool mtp, bool draft_c
   s.slots = size_t(one.top_k + 1) * (mtp ? kVerifyRows : 1) * one.hidden * 4;
   s.state = tp::kStateWords * 4;
   if (draft_ctl) s.dctl = sizeof(Control);
+  if (mtp) {
+    const tp::Layout low{one.hidden, 1, kernels::qwen4exp::kTpWideOutChunks, kWideRows};   // the send-folded one slice
+    const tp::Layout lmw{2 * one.hidden, 1, kernels::qwen4exp::kTpWideMoeFoldG, kWideRows};   // routed || shared
+    s.land_ow = low.total_bytes();
+    s.land_mw = lmw.total_bytes();
+    s.ctr_sow = s.ctr_fow = low.counter_bytes();
+    s.ctr_smw = s.ctr_fmw = lmw.counter_bytes();
+  }
   return s;
 }
 
@@ -754,8 +770,11 @@ size_t tp_prefill_bytes(const model::Qwen4ExpDesc& one, uint32_t rows) {
   return gs::bytes(tp_pf_dev_sizes(one, rows, false)) + pf_ring_bytes(one);
 }
 
+size_t tp_drafter_head_bytes(const model::Qwen4ExpDesc& one) { return loader::q4_lm_head_bytes(one, true); }
+
 std::vector<DevicePlan> tp_plan(const model::Qwen4ExpDesc& one, const model::Q4Placement& p, uint32_t max_len,
-                                bool int8_head, bool mtp, bool debug_tap, bool prefill, uint32_t pf_rows) {
+                                bool int8_head, bool mtp, bool debug_tap, bool prefill, uint32_t pf_rows,
+                                const model::DFlashDesc* dflash, loader::DraftFormat df_format) {
   model::validate(p, one);
   if (!p.tp) throw std::invalid_argument("qwen4exp::tp_plan: the placement is not the tensor-parallel form");
   std::vector<DevicePlan> out;
@@ -768,17 +787,21 @@ std::vector<DevicePlan> tp_plan(const model::Qwen4ExpDesc& one, const model::Q4P
     // plan() put the card's half-vocabulary embedding on it: the embedding is one card's table, whole, or absent.
     dp.weights -= loader::q4_embed_bytes(c);
     if (p.holds_embed(r)) dp.weights += loader::q4_embed_bytes(one);
-    if (mtp) {
+    if (mtp || dflash) {
       // Both cards verify (their halves at M rows, the GDN pending rows, the PLE rows); the head's card adds the head
-      // whole.
-      const bool head = p.holds_mtp(r);
+      // whole, card 1 beside the drafter the drafter and the whole int8 head it reads.
+      const bool head = mtp && p.holds_mtp(r);
+      if (dflash && r == 1) {
+        dp.dflash = true;
+        dp.drafter = dflash_plan_bytes(*dflash, one.hidden, one.vocab, max_len, df_format) + tp_drafter_head_bytes(one);
+      }
       dp.mtp = head;
-      dp.scratch = scratch_sizes(head ? one : c, max_len, kVerifyRows).total() +
+      dp.scratch = scratch_sizes(head ? one : c, max_len, kWideRows).total() +
                    (debug_tap ? tap_bytes(c) : 0);
-      add_groups(dp, verify_sizes(c, pc, 0));
+      add_groups(dp, verify_sizes(c, pc, 0, kWideRows));
       if (head) {
         dp.weights += loader::q4_mtp_bytes(one);
-        add_groups(dp, mtp_sizes(one, max_len));
+        add_groups(dp, mtp_sizes(one, max_len, kWideRows));
         // the head pass's R rows, and its own rows at one card's widths: k||v columns / fh, q16
         if (prefill) {
           const TpPfDevSizes t = tp_pf_dev_sizes(one, pf_rows, true);
@@ -787,7 +810,7 @@ std::vector<DevicePlan> tp_plan(const model::Qwen4ExpDesc& one, const model::Q4P
       }
     }
     dp.model = dp.weights + dp.rope;
-    dp.link = tp_crossing_bytes(one, mtp, mtp && r == 0);   // the verify rows' slots, card 0's draft Control
+    dp.link = tp_crossing_bytes(one, mtp || dflash, mtp && r == 0);   // the verify rows' slots, card 0's draft Control
     dp.decode_state = dp.state + dp.scratch + dp.link;
     out.push_back(dp);
   }
@@ -796,8 +819,10 @@ std::vector<DevicePlan> tp_plan(const model::Qwen4ExpDesc& one, const model::Q4P
 
 ExpertBudget tp_expert_budget(const model::Qwen4ExpDesc& one, const model::Q4Placement& p, uint32_t max_len,
                               bool int8_head, bool mtp, bool prefill,
-                              const std::array<size_t, kPpDevices>& device_bytes, size_t reserve, uint32_t pf_rows) {
-  const std::vector<DevicePlan> dp = tp_plan(one, p, max_len, int8_head, mtp, false, prefill, pf_rows);
+                              const std::array<size_t, kPpDevices>& device_bytes, size_t reserve, uint32_t pf_rows,
+                              const model::DFlashDesc* dflash, loader::DraftFormat df_format) {
+  const std::vector<DevicePlan> dp =
+      tp_plan(one, p, max_len, int8_head, mtp, false, prefill, pf_rows, dflash, df_format);
   const model::Qwen4ExpDesc c = model::q4_tp_card(one, 0);
   ExpertBudget b;
   b.max_len = max_len;
@@ -854,6 +879,11 @@ size_t tp_verify_launches(const model::Qwen4ExpDesc& one, uint32_t M, bool head)
   if (M == 0 || M > kVerifyRows) throw std::invalid_argument("qwen4exp::tp_verify_launches: M = " + std::to_string(M));
   return tp_device_launches(one) + (M > 1 ? 2 : 0) + (head ? 10 + M : 0);
 }
+size_t tp_wide_launches(const model::Qwen4ExpDesc& one, uint32_t M, bool head) {
+  if (M != kWideRows && (M <= kVerifyRows || M > kDfRows))
+    throw std::invalid_argument("qwen4exp::tp_wide_launches: M = " + std::to_string(M));
+  return tp_device_launches(one) + size_t(4) * one.layers + 1 + (head ? 10 + M : 0);
+}
 
 double tp_card_f(const ExpertBudget& b, uint32_t rank) {
   if (b.layers == 0 || b.experts == 0) return 0.0;
@@ -907,8 +937,8 @@ PfChunkChoice pf_chunk_choice(const model::Qwen4ExpDesc& d, const ExpertBudget& 
 }
 
 // --- the MTP head, the verify and draft lists ---------------------------------------------------------
-MtpSizes mtp_sizes(const model::Qwen4ExpDesc& d, uint32_t max_len) {
-  const size_t R = kVerifyRows;
+MtpSizes mtp_sizes(const model::Qwen4ExpDesc& d, uint32_t max_len, uint32_t rows) {
+  const size_t R = rows;
   MtpSizes s;
   s.hctl = sizeof(Control);
   s.kv = size_t(max_len) * 2 * kv_row_bytes(d);
@@ -935,15 +965,16 @@ size_t gdn_pend_bytes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p,
   return line(size_t(gdn) * 2 * gdn_pend_layer_bytes(d));
 }
 
-size_t ple_verify_bytes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev) {
+size_t ple_verify_bytes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, uint32_t rows) {
   const bool has_ple = d.ple_layer >= p.first(dev) && d.ple_layer < p.end(dev);
-  return has_ple ? 2 * size_t(kVerifyRows) * d.hc_n() * 2 : 0;
+  return has_ple ? 2 * size_t(rows) * d.hc_n() * 2 : 0;
 }
 
-VerifySizes verify_sizes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev) {
+VerifySizes verify_sizes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, uint32_t rows) {
   VerifySizes s;
   s.gdn_pend = gdn_pend_bytes(d, p, dev);
-  s.ple_gated = s.ple_gn = ple_verify_bytes(d, p, dev) / 2;
+  s.ple_gated = s.ple_gn = ple_verify_bytes(d, p, dev, rows) / 2;
+  if (rows > kVerifyRows) s.wide_idx = size_t(count_qsa(d, p.first(dev), p.end(dev))) * rows * d.idx_n() * 4;
   return s;
 }
 
@@ -954,11 +985,12 @@ size_t link_bytes_rows(const model::Qwen4ExpDesc& d, uint32_t dev, uint32_t rows
   return dev == 0 ? 0 : landing_layout_rows(d, rows).total;
 }
 
-size_t mtp_device_state(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, uint32_t max_len) {
-  size_t b = gs::bytes(verify_sizes(d, p, dev));
-  b += scratch_sizes(d, max_len, kVerifyRows).total() - scratch_sizes(d, max_len).total();
-  if (p.devices == 2) b += link_bytes_rows(d, dev, kVerifyRows) - link_bytes(d, dev);
-  if (dev + 1 == p.devices) b += mtp_sizes(d, max_len).total();
+size_t mtp_device_state(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, uint32_t max_len,
+                        uint32_t rows) {
+  size_t b = gs::bytes(verify_sizes(d, p, dev, rows));
+  b += scratch_sizes(d, max_len, rows).total() - scratch_sizes(d, max_len).total();
+  if (p.devices == 2) b += link_bytes_rows(d, dev, rows) - link_bytes(d, dev);
+  if (dev + 1 == p.devices) b += mtp_sizes(d, max_len, rows).total();
   return b;
 }
 
@@ -972,6 +1004,21 @@ size_t verify_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Place
 size_t verify_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t M) {
   size_t n = 0;
   for (uint32_t dev = 0; dev < p.devices; ++dev) n += verify_device_launches(d, p, dev, M);
+  return n;
+}
+size_t wide_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, uint32_t M,
+                            bool head) {
+  if (M != kWideRows && (M <= kVerifyRows || M > kDfRows))
+    throw std::invalid_argument("qwen4exp::wide_device_launches: M = " + std::to_string(M));
+  size_t n = device_launches(d, p, dev, false) + 2 * p.count(dev);      // the MoE's plan and finish a layer
+  if (d.ple_layer >= p.first(dev) && d.ple_layer < p.end(dev)) n += 1;   // q4_pf_ple's gate and conv for the block
+  if (head && dev + 1 == p.devices) n += 10 + M;                         // the head's KV pass
+  return n;
+}
+size_t commit_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, bool head) {
+  size_t n = count_qsa(d, p.first(dev), p.end(dev));
+  if (d.ple_layer >= p.first(dev) && d.ple_layer < p.end(dev)) n += 1;
+  if (head && dev + 1 == p.devices) n += 1;
   return n;
 }
 size_t draft_launches(bool select) { return 29 + (select ? 2 : 0); }

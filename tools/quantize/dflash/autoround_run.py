@@ -3,7 +3,7 @@
 """Stage `quant` of tools/quantize/quantize_dflash.sh: AutoRound on the real non-causal DFlash 2 drafter.
 
     autoround_run.py --drafter <snapshot> --target <quantised target snapshot> --taps <dir> --out <dir>
-                     [--device xpu|cpu] [--iters 200] [--nsamples 128] [--anchors 32] [--batch-size 8]
+                     [--iters 200] [--nsamples 128] [--anchors 32] [--batch-size 8]
                      [--seed 42] [--context 2304] [--print-only]
 
 Settings: tuned W4A16, group 64, symmetric, export
@@ -40,7 +40,7 @@ def settings(a, rows: int, n_layers: int) -> dict:
     return {
         "scheme": "W4A16", "group_size": 64, "sym": True,
         "iters": a.iters, "nsamples": a.nsamples, "seqlen": rows, "batch_size": a.batch_size,
-        "low_gpu_mem_usage": True, "device_map": a.device, "seed": a.seed, "disable_model_free": True,
+        "low_gpu_mem_usage": True, "device_map": "xpu", "seed": a.seed, "disable_model_free": True,
         "to_quant_block_names": M.blocks(n_layers), "enable_torch_compile": a.torch_compile,
     }
 
@@ -59,7 +59,6 @@ def main() -> None:
     ap.add_argument("--target", required=True)
     ap.add_argument("--taps", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--device", default="xpu")
     ap.add_argument("--iters", type=int, default=200)
     ap.add_argument("--nsamples", type=int, default=128)
     ap.add_argument("--anchors", type=int, default=32, help="blocks (anchor + 7 mask rows) per sample")
@@ -70,7 +69,7 @@ def main() -> None:
     ap.add_argument("--print-only", action="store_true")
     a = ap.parse_args()
     import torch
-    dtype = torch.float32 if a.device == "cpu" else torch.bfloat16
+    dtype = torch.bfloat16
     data = C.CalibData(a.taps, a.drafter, a.target, a.nsamples, a.anchors, a.seed, a.context, dtype)
     kw = settings(a, data.rows, data.cfg.n_layers)
     call = "AutoRound(DFlash2Calib(" + repr(a.drafter) + "), tokenizer=NoTokenizer(), dataset=CalibData(...), " + \

@@ -14,15 +14,14 @@
 #          auto_round:auto_gptq, tuned sign-SGD ITERS (200) on NSAMPLES (128) x SEQLEN (2048) rows of DATASET
 #          (nvidia/OpenCodeInstruct through the chat template, from the HF cache; refused if any of its 50
 #          parquet shards is missing -  the model is for agentic coding), low CPU memory (the fused-MoE checkpoint
-#          is read one block at a time), low GPU memory; on card CARD (1) under its lock, or the
-#          CPU (DEVICE=cpu, the CPU lock B70_CPU_LOCK when set). Per-block resume: AR_RESUME_DIR=$OUT/resume (two fp32
+#          is read one block at a time), low GPU memory; on card CARD (1) under its lock. Per-block resume: AR_RESUME_DIR=$OUT/resume (two fp32
 #          files of the calibration activations, 21.5 GB, overwritten each block) - after a stop, `start` again
 #          continues at the first unfinished block. The PLE table (102 GB) is streamed once into a raw file in
 #          PLE_DIR (NVMe) and read from there by mmap (autoround_run.py: AutoRound's own load would need ~190 GB).
 #   scales every int4 group scale in f16 (tools/quantize/qwen4exp/scales_f16.py): at ITERS=0 AutoRound writes the
 #          non-expert linears' scales in bf16; converted exactly or refused
 #   bf16   every tensor AutoRound did not quantise is bitwise the source's (the ignore list, routers, norms, the
-#          PLE table, ...); on DEVICE=cpu its fp32 widenings are restored to bf16 (tools/quantize/qwen4exp/bf16_same.py)
+#          PLE table, ...) (tools/quantize/qwen4exp/bf16_same.py)
 #   head   lm_head packed by the engine's RTN g64 rule and declared 4-bit (tools/quantize/qwen4exp/head_rtn.py):
 #          AutoRound's quant_lm_head would turn its low-CPU-memory mode and the resume off, for a head it only
 #          RTNs anyway (with BF16 scales the loader refuses)
@@ -55,7 +54,7 @@
 #
 # Overridables (environment): MODEL (Qwen/Qwen3.8-Flash-Next or a snapshot dir), QUANT_ROOT
 # ($B70_DATA/quant), OUT (default: the run `current` points at, else QUANT_ROOT/Qwen3.8-Flash-Next-
-# W4A16-g64-<date>), PLE_DIR ($B70_DATA/scratch/flash-next-ple), DEVICE (xpu: card CARD | cpu), CARD (1), ITERS, NSAMPLES, SEQLEN, BATCH (8), GRAD_ACCUM (1: BATCH x GRAD_ACCUM rows a tuning step), RAM_CAP_GB, RAM_MIN_GB,
+# W4A16-g64-<date>), PLE_DIR ($B70_DATA/scratch/flash-next-ple), CARD (1), ITERS, NSAMPLES, SEQLEN, BATCH (8), GRAD_ACCUM (1: BATCH x GRAD_ACCUM rows a tuning step), RAM_CAP_GB, RAM_MIN_GB,
 # DISK_MIN_GB, DATASET, VENVPY, SITE, AR_REPO, AR_REF, LOGDIR ($B70_DATA/logs/flash-next-quant).
 set -euo pipefail
 
@@ -65,7 +64,6 @@ SELF="$HERE/quantize/quantize_qwen4exp.sh"
 MODEL="${MODEL:-Qwen/Qwen3.8-Flash-Next}"
 QUANT_ROOT="${QUANT_ROOT:-${B70_DATA:?set B70_DATA, the data root}/quant}"
 LOGDIR="${LOGDIR:-${B70_DATA:?set B70_DATA, the data root}/logs/flash-next-quant}"
-DEVICE="${DEVICE:-xpu}"
 CARD="${CARD:-1}"
 ITERS="${ITERS:-200}"
 NSAMPLES="${NSAMPLES:-128}"
@@ -115,13 +113,9 @@ disk_free_gb() { df -BG --output=avail "$1" | tail -1 | tr -dc 0-9; }
 # locked <cmd...>: the device's lock, then a memory-capped scope
 locked() {
   local cap=(systemd-run --user --scope -q -p "MemoryMax=${RAM_CAP_GB}G" -p MemorySwapMax=0)
-  if [ "$DEVICE" = xpu ]; then
-    # through the machine's card wrapper when B70_CARD_RUN names one (<wrapper> <card> -- <cmd>), else by affinity alone
-    if [ -n "${B70_CARD_RUN:-}" ]; then $B70_CARD_RUN "$CARD" -- "${cap[@]}" "$@"
-    else ZE_AFFINITY_MASK="$CARD" "${cap[@]}" "$@"; fi
-  else
-    AR_DISABLE_META_LOAD=1 ${B70_CPU_LOCK:+flock "$B70_CPU_LOCK"} "${cap[@]}" "$@"
-  fi
+  # through the machine's card wrapper when B70_CARD_RUN names one (<wrapper> <card> -- <cmd>), else by affinity alone
+  if [ -n "${B70_CARD_RUN:-}" ]; then $B70_CARD_RUN "$CARD" -- "${cap[@]}" "$@"
+  else ZE_AFFINITY_MASK="$CARD" "${cap[@]}" "$@"; fi
 }
 
 export_dir() { dirname "$(find "$OUT/export" -name config.json -printf '%d %p\n' 2>/dev/null | sort -n | head -1 | cut -d' ' -f2)"; }
@@ -129,7 +123,7 @@ export_dir() { dirname "$(find "$OUT/export" -name config.json -printf '%d %p\n'
 stage_quant() {
   mkdir -p "$OUT/work" "$OUT/resume"
   AR_WORK_SPACE="$OUT/work" AR_RESUME_DIR="$OUT/resume" locked "$VENVPY" "$Q/autoround_run.py" \
-    --model "$SNAP" --out "$OUT/export" --device "$DEVICE" --iters "$ITERS" --nsamples "$NSAMPLES" \
+    --model "$SNAP" --out "$OUT/export" --iters "$ITERS" --nsamples "$NSAMPLES" \
     --seqlen "$SEQLEN" --batch-size "$BATCH" --grad-accum "$GRAD_ACCUM" --ple-dir "$PLE_DIR" --dataset "$DATASET"
 }
 
@@ -190,7 +184,7 @@ run_stages() {
   SNAP=$(snapshot)
   env_py
   ar_run_guard "$OUT" || exit 2
-  echo "quantize_qwen4exp: $(date -u +%FT%TZ) MODEL=$MODEL ($SNAP) OUT=$OUT DEVICE=$DEVICE CARD=$CARD ITERS=$ITERS" \
+  echo "quantize_qwen4exp: $(date -u +%FT%TZ) MODEL=$MODEL ($SNAP) OUT=$OUT CARD=$CARD ITERS=$ITERS" \
        "NSAMPLES=$NSAMPLES SEQLEN=$SEQLEN BATCH=$BATCH GRAD_ACCUM=$GRAD_ACCUM DATASET=$DATASET auto-round $AR_COMMIT (base ${AR_BASE:0:8}, $AR_REF)"
   for s in "${STAGES[@]}"; do
     [ "$s" = "$from" ] && hit=1

@@ -38,8 +38,11 @@ bool CpuExperts::has_host_experts(const loader::Q4LoadedModel& m) {
   return false;
 }
 
-CpuExperts::CpuExperts(const std::vector<l0::Context*>& ctxs, const loader::Q4LoadedModel& m, Mode mode)
-    : mode_(mode), inter_(m.placement.tp ? cpu::kQ4TpInter : cpu::kQ4Inter), share_(m.placement.tp ? 2 : 1) {
+CpuExperts::CpuExperts(const std::vector<l0::Context*>& ctxs, const loader::Q4LoadedModel& m, Mode mode,
+                       const CpuExperts* pool_of)
+    : mode_(mode), pool_(pool_of ? pool_of->pool_ : nullptr),
+      pool_mu_(pool_of ? pool_of->pool_mu_ : std::make_shared<std::mutex>()),
+      inter_(m.placement.tp ? cpu::kQ4TpInter : cpu::kQ4Inter), share_(m.placement.tp ? 2 : 1) {
   if (m.desc.experts != kE || m.desc.top_k != kTopK || m.desc.hidden != kHid || m.desc.moe_inter != cpu::kQ4Inter)
     throw std::runtime_error("CpuExperts: built for 512 experts, top 10, hidden 2560, inter 640");
   for (uint32_t i = 0; i < m.parts.size(); ++i) {
@@ -63,15 +66,15 @@ CpuExperts::CpuExperts(const std::vector<l0::Context*>& ctxs, const loader::Q4Lo
       c.rows.resize(size_t(c.n) * 2 * kE);
       l0::CmdList::immediate(ctx).copy(c.rows.data(), p.expert_table->ptr(), c.rows.size() * 8);
     }
-    c.ev = std::make_unique<l0::SyncEventPool>(ctx, std::vector<const l0::Context*>{&ctx}, kVerifyRows * c.n * 2);
-    c.x = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, size_t(kVerifyRows) * kHid * 2);
-    c.route = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, size_t(kVerifyRows) * kRw * 4);
-    c.y = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, size_t(kVerifyRows) * kSlots * kHid * 4);
+    c.ev = std::make_unique<l0::SyncEventPool>(ctx, std::vector<const l0::Context*>{&ctx}, kRows * c.n * 2);
+    c.x = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, size_t(kRows) * kHid * 2);
+    c.route = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, size_t(kRows) * kRw * 4);
+    c.y = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, size_t(kRows) * kSlots * kHid * 4);
     std::memset(c.x->ptr(), 0, c.x->size());
     std::memset(c.route->ptr(), 0, c.route->size());
     cards_.push_back(std::move(c));
   }
-  dec_ = std::make_unique<l0::Mem>(*ctxs[0], l0::MemKind::Host, size_t(kVerifyRows + 1) * (kMaxN + 1) * 4);
+  dec_ = std::make_unique<l0::Mem>(*ctxs[0], l0::MemKind::Host, size_t(kRows + 1) * (kMaxN + 1) * 4);
   std::memset(dec_->ptr(), 0, dec_->size());
 
   // The host thread owns the pool (its workers and itself pinned to the idlest physical cores, never the caller's
@@ -84,7 +87,7 @@ CpuExperts::CpuExperts(const std::vector<l0::Context*>& ctxs, const loader::Q4Lo
       const char* avx2 = std::getenv("B70_CPU_EXPERTS_AVX2");
       avx2_forced_ = avx2 && !std::strcmp(avx2, "1") && cpu::cpu_has_avx512();
       isa_ = avx2_forced_ ? cpu::Isa::Avx2 : cpu::best_isa();
-      pool_ = std::make_unique<cpu::Pool>(cores_, cpu::pick_cpus(100));
+      if (!pool_) pool_ = std::make_shared<cpu::Pool>(cores_, cpu::pick_cpus(100));
       const Card* c = nullptr;
       for (const Card& k : cards_)
         if (!k.host_layers.empty()) c = &k;
@@ -118,6 +121,7 @@ CpuExperts::CpuExperts(const std::vector<l0::Context*>& ctxs, const loader::Q4Lo
               jobs[b].out[r] = b ? y2.data() + size_t(r) * kHid : yp[r];
             }
           }
+          const std::lock_guard one(*pool_mu_);
           const auto t0 = Clock::now();
           cpu::q4_experts(jobs, share_, pool_.get(), isa_, inter_);
           if (rep > 0) t.push_back(us_since(t0) / share_);
@@ -128,6 +132,9 @@ CpuExperts::CpuExperts(const std::vector<l0::Context*>& ctxs, const loader::Q4Lo
       cpu_us_[kVerifyRows] = time_rows(kVerifyRows);
       for (uint32_t M = 2; M < kVerifyRows; ++M)
         cpu_us_[M] = cpu_us_[1] + (cpu_us_[kVerifyRows] - cpu_us_[1]) * (M - 1) / (kVerifyRows - 1);
+      // Past 4 rows a hand-off's experts each carry a few of its rows (the union: 160 pairs over ~80 experts at 16
+      // rows), so an expert costs about what it costs at 4; the observed cost replaces it while serving.
+      for (uint32_t M = kVerifyRows + 1; M <= kRows; ++M) cpu_us_[M] = cpu_us_[kVerifyRows];
       measured.set_value();
     } catch (...) {
       measured.set_exception(std::current_exception());
@@ -216,8 +223,9 @@ void CpuExperts::measure(const std::vector<l0::Context*>& ctxs) {
     c.ev->host_reset(ready);
     c.ev->host_reset(done);
   }
-  for (uint32_t M = 2; M < kVerifyRows; ++M)
-    hand_us_[M] = hand_us_[1] + (hand_us_[kVerifyRows] - hand_us_[1]) * (M - 1) / (kVerifyRows - 1);
+  for (uint32_t M = 2; M <= kRows; ++M)   // the copies grow with the rows
+    if (M != kVerifyRows)
+      hand_us_[M] = hand_us_[1] + (hand_us_[kVerifyRows] - hand_us_[1]) * (M - 1) / (kVerifyRows - 1);
 }
 
 // dec[M][n]: of a layer's n host-RAM experts, how many the CPU takes - the k that finishes the layer soonest, the CPU's
@@ -228,9 +236,9 @@ void CpuExperts::measure(const std::vector<l0::Context*>& ctxs) {
 // counting the CPU twice for the two cards sent auto back to PCIe at 1-4 rows, tool calls 98.5 t/s geomean against
 // 112.5 with every host half expert on the CPU).
 bool CpuExperts::route() {
-  const std::array<bool, kVerifyRows + 1> was = on_;
+  const std::array<bool, kRows + 1> was = on_;
   uint32_t* dec = dec_->as<uint32_t>();
-  for (uint32_t M = 1; M <= kVerifyRows; ++M) {
+  for (uint32_t M = 1; M <= kRows; ++M) {
     const double cc = cpu_us_[M], p = pcie_us_, h = hand_us_[M];
     for (uint32_t n = 0; n <= kMaxN; ++n) {
       uint32_t best = 0;
@@ -257,7 +265,7 @@ void CpuExperts::set_mode(Mode mode) {
 void CpuExperts::decide(bool log) {
   if (!route() && !log) return;
   uint32_t lo = 0, hi = 0;
-  for (uint32_t M = 1; M <= kVerifyRows; ++M)
+  for (uint32_t M = 1; M <= kRows; ++M)
     if (on_[M]) {
       if (!lo) lo = M;
       hi = M;
@@ -274,7 +282,7 @@ void CpuExperts::decide(bool log) {
   else
     std::fprintf(stderr, "experts: host-RAM experts computed on the CPU (%s, %u cores) at %u%s rows%s (%s)\n", isa,
                  cores_, lo, lo == hi ? "" : ("-" + std::to_string(hi)).c_str(),
-                 hi == kVerifyRows ? "" : ", read over PCIe above", costs.c_str());
+                 hi == kRows ? "" : ", read over PCIe above", costs.c_str());
   if (lo && isa_ == cpu::Isa::Avx512)
     std::fprintf(stderr,
                  "experts: warning: host-RAM experts use the AVX-512 kernel, which has not yet been tested; if output "
@@ -287,7 +295,7 @@ bool CpuExperts::has(uint32_t card, uint32_t li) const {
 }
 
 CpuExperts::Channel CpuExperts::channel(uint32_t card, uint32_t M, uint32_t li) const {
-  if (!has(card, li) || M < 1 || M > kVerifyRows) throw std::logic_error("CpuExperts::channel: no hand-off there");
+  if (!has(card, li) || M < 1 || M > kRows) throw std::logic_error("CpuExperts::channel: no hand-off there");
   const Card& c = cards_[card];
   Channel ch;
   ch.ready = c.ev->handle(ev_index(c, M, li, 0));
@@ -302,7 +310,7 @@ CpuExperts::Channel CpuExperts::channel(uint32_t card, uint32_t M, uint32_t li) 
 }
 
 void CpuExperts::before_step(uint32_t M) {
-  if (mode_ == Mode::Adaptive && M >= 1 && M <= kVerifyRows && obs_n_[M] >= kMinObs) {
+  if (mode_ == Mode::Adaptive && M >= 1 && M <= kRows && obs_n_[M] >= kMinObs) {
     bool redo = false;
     if (obs_cpu_[M] > 0.0 && std::abs(obs_cpu_[M] - cpu_us_[M]) > kDrift * cpu_us_[M]) {
       cpu_us_[M] = obs_cpu_[M];
@@ -311,7 +319,7 @@ void CpuExperts::before_step(uint32_t M) {
     obs_n_[M] = 0;
     if (redo) decide(false);
   }
-  const uint32_t pm = M >= 1 && M <= kVerifyRows && on_[M] ? M : 0;
+  const uint32_t pm = M >= 1 && M <= kRows && on_[M] ? M : 0;
   uint32_t n = 0;
   for (const Card& c : cards_) n += pm ? uint32_t(c.host_layers.size()) : 0;
   pending_.store(n, std::memory_order_release);
@@ -356,12 +364,17 @@ uint32_t CpuExperts::collect(const Card& c, uint32_t M, uint32_t li, std::vector
   for (uint32_t d = 0; d < nd && taken < lim; ++d) {
     if (!host[d]) continue;
     ++taken;
+    // an expert's rows, cpu::kMaxRows a job (each row's sums do not depend on the job's other rows)
     cpu::Q4Job j;
     j.gu = reinterpret_cast<const uint32_t*>(row[ids[d]]);
     j.dn = reinterpret_cast<const uint32_t*>(row[kE + ids[d]]);
     for (uint32_t r = 0; r < M; ++r)
       for (uint32_t k = 0; k < kTopK; ++k)
         if (std::min(rt[r * kRw + k], kE - 1) == ids[d]) {
+          if (j.n == cpu::kMaxRows) {
+            jobs.push_back(j);
+            j.n = 0;
+          }
           j.x[j.n] = x + size_t(r) * kHid;
           j.out[j.n++] = y + (size_t(r) * kSlots + k) * kHid;
         }
@@ -406,8 +419,10 @@ void CpuExperts::loop() {
       }
       std::atomic_thread_fence(std::memory_order_acquire);
       for (uint32_t i : batch) collect(cards_[i], M, cards_[i].host_layers[cards_[i].cursor[M]], jobs);
+      std::unique_lock one(*pool_mu_);
       const auto t0 = Clock::now();
       cpu::q4_experts(jobs.data(), uint32_t(jobs.size()), pool_.get(), isa_, inter_);
+      one.unlock();
       if (!jobs.empty()) {
         const double us = us_since(t0) / double(jobs.size());
         obs_cpu_[M] = obs_cpu_[M] > 0.0 ? 0.9 * obs_cpu_[M] + 0.1 * us : us;

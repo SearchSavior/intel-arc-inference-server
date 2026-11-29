@@ -35,6 +35,10 @@ struct MtpCost {
   // Qwen3.8-Flash-Next under --parallel tp: its verify rows read each card's halves of their experts (and cross twice a
   // layer), the head drafts whole on the second card. In units of tp's plain step with the head loaded.
   static MtpCost tp_flash_next();
+  // Qwen3.8-Flash-Next with its DFlash 2 drafter on --parallel pp or one card: the verify rows (the 4-row lists, then
+  // the 8-row ones) and one drafter pass whatever K, as b70-serve measures them at load; the prior only: the server
+  // serves on its own measured costs (LiveCost).
+  static MtpCost flash_next_dflash();
   // DFlash under tensor parallel (the packed W4A16 drafter split over both cards, the 2-bit candidate
   // head, fp32 crossings) - tp_dflash_test cost at depth 4096.
   static MtpCost tp_dflash();
@@ -155,15 +159,24 @@ struct AdaptiveKOptions {
 // averaged). seed() enters a load-time measurement at its depth and scales the prior by its ratios to it. A time over
 // 4x its width's average (a stall) is not counted. Locked: replica's two cards report into one.
 //
+// A width or a K's draft that no round at its depth timed for kStale rounds reads as untimed again (the prior, which
+// the load-time seed set, or the timed Ks' drafts), and its next timed round restarts its average from that at a
+// seed's weight (one round does not set it alone): a mean is only refreshed by the rounds that choose it, so one that
+// noise left too high would otherwise keep its width unchosen for the server's life. The plain step (1 row) is the
+// unit every width is priced in and keeps its average.
+//
 // The several-requests path (the scheduler's deal over BatchEngineIface::row_cost) verifies up to kWideRows rows in one
 // step, so the same class also times the wide verifies (rows 8 / 16 / 32, seed_wide) and answers them as a RowCost
 // (row_cost) - `row_prior` stands in for a wide width no round timed. One class, both readers.
 class LiveCost {
  public:
-  static constexpr uint32_t kRows = MtpCost::kMaxRows, kWideRows = 32, kFirstDepth = 4096, kDepths = 9, kWindow = 32;
+  static constexpr uint32_t kRows = MtpCost::kMaxRows, kWideRows = 32, kFirstDepth = 4096, kDepths = 9, kWindow = 32,
+                            kStale = 64;
   explicit LiveCost(std::vector<std::pair<uint32_t, MtpCost>> prior, RowCost row_prior = {});
   // verify_ms[m - 1]: an m-row verify; draft_ms: the draft pass at K kRows - 1.
-  void seed(uint32_t pos, const std::array<double, kRows>& verify_ms, double draft_ms);
+  // wide_rebase false: verify_ms's 8 rows are extrapolated from narrower lists, so the wide prior is kept as given
+  // rather than rescaled by them.
+  void seed(uint32_t pos, const std::array<double, kRows>& verify_ms, double draft_ms, bool wide_rebase = true);
   // The several-requests wide verifies, timed at load: v16_ms / v32_ms the 16- / 32-row step.
   void seed_wide(uint32_t pos, double v16_ms, double v32_ms);
   void verify(uint32_t pos, uint32_t rows, double ms);   // rows 1..kWideRows
@@ -175,14 +188,18 @@ class LiveCost {
   struct Mean {
     double ms = 0;
     uint32_t n = 0;
-    void add(double x);
+    uint64_t at = 0;   // the depth's round count when it was last timed
+    void add(double x, uint64_t round);
   };
   struct Depth {
     std::array<Mean, kWideRows> verify;
     std::array<Mean, kRows - 1> draft;
+    uint64_t rounds = 0;   // the verifies timed at this depth
+    bool fresh(const Mean& m) const { return m.n && rounds - m.at <= kStale; }
   };
   MtpCost cost(uint32_t d) const;          // depth d's, under the lock
   RowCost row_cost_at_depth(uint32_t d) const;   // depth d's RowCost, under the lock
+  static void restart(Mean& m, const Depth& d, double plain_steps);
   std::vector<std::pair<uint32_t, MtpCost>> prior_;
   RowCost row_prior_;
   std::array<Depth, kDepths> d_{};

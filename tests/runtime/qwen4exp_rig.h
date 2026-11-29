@@ -31,8 +31,10 @@ struct Options {
   // the verify lists' linear override (Auto: gemm_sm at M >= 2; Gemv: the earlier gemv / gemv_i8w)
   runtime::LinearForce force_linear = runtime::LinearForce::Auto;
   bool per_row_moe = false;   // CaptureOptions::force_per_row_moe
+  bool eight_rows = false;    // CaptureOptions::eight_rows: the head's engine also captures the 8-row lists
   uint32_t pf_rows = runtime::qwen4exp::kPfC;   // the prefill scratch's chunk rows (Q4LoadedModel::pf_rows)
   bool kv8 = false;     // the int8 KV cache (--kv-cache int8, Qwen4ExpDesc::kv8)
+  uint32_t seqs = 1;    // the requests' state the engine holds (Qwen4ExpDesc::seqs)
 };
 
 struct Rig {
@@ -85,6 +87,8 @@ inline void build(Rig& r, const std::string& snap, const Options& o) {
   runtime::CaptureOptions cap;
   cap.force_linear = o.force_linear;
   cap.force_per_row_moe = o.per_row_moe;
+  cap.eight_rows = o.eight_rows;
+  m.desc.seqs = o.seqs;
   r.eng = std::make_unique<runtime::qwen4exp::Qwen4ExpEngine>(r.ctx, std::move(m), o.max_len, o.debug_tap, po, cap);
 }
 

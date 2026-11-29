@@ -128,8 +128,10 @@ void check_names_and_spec() {
   const cli::Spec d = cli::resolve_spec("dflash", SpecFamily::Qwen, "Qwen3.8", false, 0, true);
   CHECK(d.kind == SpecKind::DFlash && d.max_k == 7u);
   CHECK(says([] { cli::resolve_spec("mtp", SpecFamily::None, "Kolibri-1", false, 0, false); }, "Kolibri-1 has no MTP head"));
-  CHECK(says([] { cli::resolve_spec("dflash", SpecFamily::Qwen4Exp, "Qwen3.8-Flash-Next", false, 0, false); },
-             "built for Qwen3.8 beside its drafter"));
+  const cli::Spec fd = cli::resolve_spec("dflash", SpecFamily::Qwen4Exp, "Qwen3.8-Flash-Next", false, 0, false);
+  CHECK(fd.kind == SpecKind::DFlash && fd.adaptive && fd.max_k == 7u);   // its 4-row and 8-row verify lists
+  CHECK(says([] { cli::resolve_spec("dflash", SpecFamily::Qwen4Exp, "Qwen3.8-Flash-Next", true, 8, false); },
+             "expects 1..7"));
   CHECK(says([] { cli::resolve_spec("mtp", SpecFamily::Qwen, "Qwen3.8", true, 4, false); }, "expects 1..3"));
   CHECK(says([] { cli::resolve_spec("dflash", SpecFamily::Qwen, "Qwen3.8", true, 8, false); }, "expects 1..7"));
   CHECK(says([] { cli::resolve_spec("off", SpecFamily::Qwen, "Qwen3.8", true, 2, false); }, "--spec off has none"));

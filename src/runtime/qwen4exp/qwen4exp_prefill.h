@@ -212,6 +212,17 @@ struct Q4LendState {
 // selections, scores or H, which the accessors read after a prefill) and the read ahead's two buffers.
 std::vector<Q4LendState::Region> lend_regions(const Qwen4ExpPrefillScratch& s, const Q4PfRingState* ring);
 
+// the DFlash drafter's taps of a chunk (one card or pp, and tp's card 1; the drafter in place of the MTP head): after
+// the combine that materialises layer l's output, for each l in `layers` the device holds, tap_mean writes the mean of
+// H's four streams of the chunk's rows [r0, C) into `dst` (that row r0's [taps][hidden] in the drafter's staging,
+// bf16, tap t at t x hidden, rows at `stride` elements; device 0's straight into the drafter's device's memory).
+// r0 >= C: none.
+struct Q4PfTaps {
+  void* dst = nullptr;
+  uint32_t r0 = 0, stride = 0;
+  const std::vector<uint32_t>* layers = nullptr;
+};
+
 // ONE chunk at absolute position `pos`, C rows, through device `part.device`'s layers. The caller has written the ids
 // into `ids` (the chunk's slot of s.ids), set `ctl` - this chunk's Control for this device, host memory, a copy of the
 // device's with pos = pos, n_active = C (the HC, the prep, the indexer, the PLE kernels read both) - and - device 1 of
@@ -224,7 +235,7 @@ std::vector<Q4LendState::Region> lend_regions(const Qwen4ExpPrefillScratch& s, c
 void prefill_chunk(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefillScratch& s, const loader::Q4LoadedModel& m,
                    const loader::Q4DevicePart& part, Qwen4ExpBuffers& b, uint32_t pos, uint32_t C,
                    const l0::Mem* injected, bool two_cards, const Qwen4ExpMtpPrefill* mtp, const Control* ctl,
-                   const uint32_t* ids, const Q4PfRing* ring = nullptr);
+                   const uint32_t* ids, const Q4PfRing* ring = nullptr, const Q4PfTaps* taps = nullptr);
 
 // a chunk's own residual rows, inject weights and MoE output (bf16 [rows][10240], fp32 [rows][4], bf16
 // [rows][2560]) - the pair's first chunk under pp keeps these apart from the scratch's s.H / s.inj / s.y, which
@@ -243,6 +254,7 @@ struct Q4PfChunk {
   const uint32_t* ids = nullptr;
   const Q4PfRing* ring = nullptr;      // the read ahead (the pair's first: issue_first; the last: issue_rest), or null
   const Q4PfOwnRows* own = nullptr;    // the pair's first chunk's rows (null: the scratch's)
+  const Q4PfTaps* taps = nullptr;      // the drafter's taps of the chunk, or null
 };
 // `n` (1 or 2) consecutive chunks on one device of two (`--parallel pp`), a layer at a time - chunk A's
 // layer l, then chunk B's - so each staged layer's copy into the read ahead serves both (tp's arrangement,
@@ -275,6 +287,7 @@ struct Q4TpChunk {
   const Q4TpPrefill* tp = nullptr;
   const Qwen4ExpMtpPrefill* mtp = nullptr;   // the MTP head's pass after the card's layers (card 1)
   const Q4PfRing* ring = nullptr;            // the host-memory experts read ahead, or null (read in place)
+  const Q4PfTaps* taps = nullptr;            // the drafter's taps of the chunk (card 1 beside the drafter), or null
 };
 // `n` (1 or 2) consecutive chunks in flight on both cards - Qwen3.8's TP prefill
 // wavefront: each card appends, for unit u, chunk A's unit then chunk B's, each preceded by the wait for that

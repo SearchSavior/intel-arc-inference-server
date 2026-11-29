@@ -28,9 +28,11 @@
 //       own tier, the same forced placement on both cards), plain and with the MTP head (whole on card 1). The prompt
 //       is fed by decode (tp's prefill is held to a cosine bar, not bitwise), its first kTpPrompt ids, then as above: 8
 //       forced decode steps (each step's logits, both cards' H and route rows), 8 generated ids; with the head, verify
-//       at M = 2, 3, 4 (every row's logits and id), commit(1), 4 generated ids. Each placement (all, none,
+//       at M = 2, 3, 4 (every row's logits and id), the 16-row list where both engines build it (the drafts the forced
+//       ids, the last repeated), commit(1), 4 generated ids. Each placement (all, none,
 //       random:0.5:7) bitwise tp's "all" run of the same kind, the first difference named; and every run's ids the pp2
-//       reference run's (the same flow on Qwen4ExpEngine, split 2) - tp's rule against pp. With `cpu` every host-memory
+//       reference run's (the same flow on Qwen4ExpEngine, split 2) - tp's rule against pp - through the 4-row
+//       verifies (the 16-row list's MoE and linears are not pp's arithmetic under tp: past them the ids are printed). With `cpu` every host-memory
 //       half expert is computed on the CPU (each card's partial, the all-reduce unchanged).
 // Exit 77 (SKIP) without the checkpoint or, for pp2 / tp2, with one GPU.
 #include <algorithm>
@@ -261,6 +263,15 @@ void run_fed(E& e, const Ids& prompt, const Ids& force, Rec& r, Ids& ids) {
     r.add(at + ": ids", v);
     ids.insert(ids.end(), v.begin(), v.end());
   }
+  if (e.max_wide_k() > 0) {
+    e.set_token(x);
+    for (uint32_t i = 0; i < rq::kWideK; ++i) e.set_draft_input(i, force[std::min<size_t>(i, force.size() - 1)]);
+    e.verify(rq::kWideK);
+    logits("the 16-row verify", rq::kWideRows);
+    const Ids v(e.verify_ids(), e.verify_ids() + rq::kWideRows);
+    r.add("the 16-row verify: ids", v);
+    ids.insert(ids.end(), v.begin(), v.end());
+  }
   e.commit(1, e.verify_ids()[1]);
   gen("4 generated ids after commit(1)", 4);
 }
@@ -301,18 +312,22 @@ int tensor_parallel(const std::string& snap, const Ids& prompt, const Ids& force
       const char* kind = mtp ? "with the MTP head" : "plain";
       const size_t host = size_t(d.layers) * d.experts - std::count(tier.vram.begin(), tier.vram.end(), uint8_t(1));
       const bool same_ids = ids == pp_ids[mtp];
-      bad += !same_ids;
+      const size_t gate = mtp ? size_t(rq::kMaxDraft) * (rq::kMaxDraft + 3) / 2 : ids.size();   // M = 2, 3, 4's ids
+      const bool gated = ids.size() >= gate && pp_ids[mtp].size() >= gate &&
+                         std::equal(ids.begin(), ids.begin() + gate, pp_ids[mtp].begin());
+      bad += !gated;
+      const char* how = same_ids ? "the pp2 reference run's"
+                        : gated  ? "the pp2 reference run's through the 4-row verifies, then differ"
+                                 : "DIFFER from the pp2 reference run's";
       if (name == "all") {
         ref[mtp] = std::move(got);
-        std::printf("tp2 %s %s: the reference; ids %s\n", name.c_str(), kind,
-                    same_ids ? "the pp2 reference run's" : "DIFFER from the pp2 reference run's");
+        std::printf("tp2 %s %s: the reference; ids %s\n", name.c_str(), kind, how);
         continue;
       }
       const std::string diff = first_difference(got, ref[mtp]);
       std::printf("tp2 %s %s: %zu experts' halves a card in host memory, the CPU %s - %s%s; ids %s\n", name.c_str(),
                   kind, host, e->cpu_experts() ? "computes them" : "off (read over PCIe)",
-                  diff.empty() ? "BITWISE tp's all-resident run" : "DIFFERS first at ", diff.c_str(),
-                  same_ids ? "the pp2 reference run's" : "DIFFER from the pp2 reference run's");
+                  diff.empty() ? "BITWISE tp's all-resident run" : "DIFFERS first at ", diff.c_str(), how);
       bad += !diff.empty();
       bad += g_cpu == rq::CpuExperts::Mode::All && host > 0 && !e->cpu_experts();   // asked for and none built
     }

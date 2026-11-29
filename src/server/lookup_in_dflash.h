@@ -22,6 +22,7 @@
 // verify list (the drafter's draft pass skipped, its projection of the committed rows kept, so the ring is warm at the
 // exit); no drafts -> one DFlash iteration.
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "server/prompt_lookup.h"
@@ -50,6 +51,21 @@ struct LookupInDFlashOptions {
   uint32_t max_k = 7;       // the lookup verify's depth (--spec-max)
   uint32_t wide_k = 0;      // the engine's wide verify depth (runtime::Engine::kWideK), 0 = none
   uint32_t deep_k = 0;      // the engine's widest verify depth (runtime::Engine::widest_k), 0 = none
+  // An engine whose wide verify costs more plain steps sets the bars higher (EngineIface::lookup_policy): a wide verify
+  // needs, and stays hot with, >= wide_keep drafts; a run goes wide after wide_after narrow lookup verifies in a row
+  // that kept every draft.
+  uint32_t wide_keep = 8;
+  uint32_t wide_after = 1;
+};
+
+// lookup inside MTP: the head's round a lookup verify would replace, in plain steps of the server's measured costs
+// (LiveCost). With it, propose() takes the narrow or wide verify with the most expected ids a plain step and only when
+// that beats the head's round: expected ids from each proposer's own acceptance this request (a draft kept with alpha,
+// the run cut at the first miss), the head's from observe_head(), lookup's from observe().
+struct HeadRound {
+  uint32_t k = 0;                                // the head's K this iteration
+  double cost = 0;                               // its round: the draft pass and the K + 1-row verify
+  std::function<double(uint32_t rows)> verify;   // a lookup verify of `rows` rows (its drafts free)
 };
 
 class LookupInDFlash {
@@ -66,16 +82,22 @@ class LookupInDFlash {
   void reset() {
     lookup_ = hot_ = narrow_ = false;
     width_ = o_.wide_k;
-    misses_ = 0;
+    misses_ = streak_ = 0;
+    head_ = Rate{kHeadPrior};
+    look_ = Rate{kLookPrior};
   }
 
   // This iteration's lookup drafts, or none (a DFlash iteration). `m` holds every id consumed so far and the pending
   // one; its size() is the pending id's position + 1. Entering or leaving lookup happens here; `cap_k` is the engine's
   // bound for this iteration (0 = no bound beyond max_k).
-  std::vector<uint32_t> propose(const PromptLookup& m, uint32_t cap_k = 0);
+  // `head` (lookup inside MTP): the round it would replace - none proposed when the head's expected ids a plain step
+  // are the larger (the run leaves lookup, as an exit).
+  std::vector<uint32_t> propose(const PromptLookup& m, uint32_t cap_k = 0, const HeadRound* head = nullptr);
   // What the lookup iteration just proposed did: `accepted` of `proposed` drafts kept (proposed > 0). Below the STAY
   // bar the policy exits to DFlash.
   void observe(uint32_t proposed, uint32_t accepted);
+  // an MTP iteration: `accepted` of the head's `drafted` drafts kept (HeadRound's acceptance).
+  void observe_head(uint32_t made, uint32_t accepted);
   // outside lookup, the continuation a drafter may confirm (empty below kWideMin drafts or without
   // wide_k); confirmed() enters lookup hot - the iteration's observe() follows as for any lookup verify.
   std::vector<uint32_t> candidate(const PromptLookup& m) const;
@@ -89,6 +111,7 @@ class LookupInDFlash {
   uint64_t wide = 0, confirms = 0;   // wide verifies, confirmed entries
   uint64_t deep = 0;                 // the wide verifies past wide_k drafts
   uint64_t narrowed = 0;             // requests kept at wide_k by two wide misses in a row
+  uint64_t yielded = 0;              // lookup verifies not taken: the head's round expected more ids a plain step
 
  private:
   LookupInDFlashOptions o_;
@@ -97,6 +120,26 @@ class LookupInDFlash {
   uint32_t width_ = 0;   // the drafts a hot run's next wide verify may ask for (wide_k .. deep_k)
   uint32_t misses_ = 0;  // wide verifies in a row that missed, this request
   bool narrow_ = false;  // two of them - the request stays at wide_k
+  uint32_t streak_ = 0;  // narrow lookup verifies in a row that kept every draft
+  // A proposer's draft acceptance this request: kept drafts over checked ones (a verify's checks end at its first
+  // miss), a prior worth kPriorWeight checks, the history decayed per observation. Lookup's prior is high - a copy
+  // is near-certain - and its history fades while the head runs, so a request that left lookup can try it again.
+  static constexpr double kPriorWeight = 6, kHeadPrior = 0.8, kLookPrior = 0.97;
+  static constexpr double kDecay = 0.9, kLookFade = 0.97;   // per own observation; lookup's per head round
+  struct Rate {
+    double kept, checked;
+    explicit Rate(double prior) : kept(prior * kPriorWeight), checked(kPriorWeight) {}
+    double alpha() const { return kept / checked; }
+    void add(uint32_t k, uint32_t c, double decay) {
+      kept = decay * kept + k;
+      checked = decay * checked + c;
+    }
+    void fade(double f, double prior) {   // toward the prior
+      kept = f * kept + (1 - f) * prior * kPriorWeight;
+      checked = f * checked + (1 - f) * kPriorWeight;
+    }
+  };
+  Rate head_{kHeadPrior}, look_{kLookPrior};
 };
 
 }  // namespace server

@@ -3,10 +3,11 @@
 // --mtp: 4 real-width layers and the head, its bf16 experts RTN int4 g64 at load) carry it; our export's --layers 18
 // when present.
 //
-//   qwen4exp_mtp_test <checkpoint> <fixture dir> <ids> [m1] [m2] [m3] [cost] [pp2[:split]] [layers:N] [int8] [ingest]
-//                     [rows] (rows: the verify lists' per-row MoE, the pair against the union-read one)
+//   qwen4exp_mtp_test <checkpoint> <fixture dir> <ids> [m1] [m2] [m3] [cost] [wide] [eight] [seqs] [pp2[:split]]
+//                     [layers:N] [int8] [kv8] [ingest] [rows] (kv8: the int8 KV cache; rows: the verify lists' per-row
+//                     MoE, the pair against the union-read one)
 //
-// (no mode: all four). <fixture dir> holds tools/oracle/qwen4exp_mtp_fixture.py's mtp_single.safetensors
+// (no mode: all but seqs). <fixture dir> holds tools/oracle/qwen4exp_mtp_fixture.py's mtp_single.safetensors
 // for this checkpoint (validation: r34.fixture); without it M1 SKIPs and the rest runs.
 //   M1  the head against port (tools/oracle/qwen4exp_mtp.py MtpHead, vLLM's form, the engine-format experts:
 //       RTN int4 g64 dequantised): per fixture sample i the engine
@@ -34,16 +35,40 @@
 // by the golden tie rule (tests/server/greedy_tie.h: the plain row's runner-up within 1 bf16 ulp; the comparison
 // stops there). Routes, selections, K / V and the GDN states are printed (differing rows, cosine), not gated: they
 // follow from the rows' last bits. The cost line of each arm is the speed before / after.
+//   wide  the 16-row verify list (the gemm_sm arm only; its linears have no gemv rows), from S0 of the short and the
+//       2100-id prompts with the plain run's ids g as drafts: W1 every row's logits cosine >= 0.99999 against its
+//       plain step and its argmax the plain id or a near-tie (whether rows 0..3 are bitwise the 4-row list's is
+//       printed: the 16-row MoE's gate||up runs on the matrix engine, the 4-row list's on the scalar chain); W2 no
+//       row leaks into an earlier one - with junk drafts past row j the rows 0..j are bitwise the true drafts' rows; W3 a
+//       rejected row leaves nothing behind - commit(j) after the junk drafts, then 8 plain ids and the next step's
+//       logits bitwise those after commit(j) of the true drafts, and the ids the plain run's (or a near-tie); W4 the
+//       cost: a 16-row verify against a plain step, median of 8 interleaved (recorded, no bar).
+//   eight the 8-row verify lists (M = 5..8, the DFlash drafter's; here the head's engine captures them,
+//       CaptureOptions::eight_rows) by wide's W1..W4 at 8 rows (W2 / W3 at j 0, 3, 4, 6, 7), and W5: each list at
+//       M = 5..7 on the true drafts writes rows 0..M - 1 bitwise the 8-row list's.
+//   seqs  two requests' state in one engine (Qwen4ExpDesc::seqs 2; the plan's bytes the allocation's): a short and a 2100-id prompt, each prefilled
+//       and then 12 iterations of draft / verify / commit at K 0, 1, 2, 3 in turn (greedy acceptance; with the 16-row
+//       list every fifth a 16-row verify of junk drafts, commit(0)) - each request run alone, then both again from
+//       reset with their prefills and iterations interleaved (select() between every call): every iteration's logits
+//       rows, verify ids and route rows, and at the end every QSA layer's K / V rows and every GDN layer's committed
+//       state bitwise the request's run alone; then both again from reset IN FLIGHT - each request's prefill and
+//       iterations on its own thread (Qwen4ExpEngine::bind), the two at once - bitwise each alone too (the iterations'
+//       wall time in flight against the two alone one after the other printed, no bar); then a prefix cache hit beside
+//       a decode: request 1's first block saved (save_state / save_kv), and once request 0's prompt is in, request 1
+//       restores it and prefills its rest on its thread while request 0 runs its iterations - both bitwise alone.
 // Exit 77 (SKIP) when the checkpoint is absent, has no MTP head, or two GPUs are needed.
 #include <algorithm>
+#include <barrier>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "check.h"
@@ -419,7 +444,373 @@ int run_m3(qwen4exp_rig::Rig& rig, const std::string& snap, qwen4exp_rig::Option
   return bad;
 }
 
+// --- two requests in one engine ----------------------------------------------------------------------------------
+struct SeqRun {
+  std::vector<float> logits;
+  Ids ids;
+  std::vector<uint32_t> routes;
+  std::vector<std::vector<uint16_t>> kv;   // per QSA layer: K then V rows [0, pos)
+  std::vector<std::vector<float>> gdn;
+};
+
+// iteration i of request `run`: K i % 4 (every fifth a 16-row verify of junk drafts where the list is built)
+void seq_iteration(rq::Qwen4ExpEngine& e, uint32_t i, SeqRun& run) {
+  const model::Qwen4ExpDesc& d = e.model().desc;
+  const bool wide = e.wide_built() && i % 5 == 4 && e.max_wide_k() != 0;
+  const uint32_t k = wide ? rq::kWideK : std::min(i % 4, e.max_verify_k());
+  if (wide)
+    for (uint32_t r = 0; r < k; ++r) e.set_draft_input(r, e.pending());
+  else if (k > 0)
+    e.draft(k);
+  e.verify(k);
+  const uint32_t* v = e.verify_ids();
+  uint32_t j = 0;
+  while (!wide && j < k && e.draft_ids()[j] == v[j]) ++j;
+  std::vector<float> rows(size_t(k + 1) * d.vocab);
+  e.read_logits_into(rows.data(), k + 1);
+  run.logits.insert(run.logits.end(), rows.begin(), rows.end());
+  run.ids.insert(run.ids.end(), v, v + k + 1);
+  const std::vector<uint32_t> rt = e.read_verify_routes();
+  run.routes.insert(run.routes.end(), rt.begin(), rt.end());
+  e.commit(j, v[j]);
+}
+
+void seq_finish(rq::Qwen4ExpEngine& e, SeqRun& run) {
+  const model::Qwen4ExpDesc& d = e.model().desc;
+  for (uint32_t l = 0; l < d.layers; ++l)
+    if (d.is_qsa(l)) {
+      std::vector<uint16_t> kv = e.read_kv(l, 0, e.pos(), false);
+      const std::vector<uint16_t> v = e.read_kv(l, 0, e.pos(), true);
+      kv.insert(kv.end(), v.begin(), v.end());
+      run.kv.push_back(std::move(kv));
+    }
+  run.gdn = gdn_states(e);
+  run.ids.push_back(e.pending());
+}
+
+int run_seqs(rq::Qwen4ExpEngine& e, const Ids& base) {
+  constexpr uint32_t kIters = 12;
+  int bad = 0;
+  const std::vector<rq::DevicePlan> plan = rq::plan(e.model().desc, e.model().placement, e.max_len(), false, true);
+  for (uint32_t dev = 0; dev < e.devices(); ++dev) {
+    const runtime::MemoryComponents m = e.memory_use(dev);
+    std::printf("seqs: device %u kv %zu / plan %zu, decode state %zu / %zu\n", dev, m.kv, plan[dev].kv, m.decode_state,
+                plan[dev].decode_state);
+    if (m.kv != plan[dev].kv || m.decode_state != plan[dev].decode_state) {
+      std::fprintf(stderr, "seqs: device %u's allocation is not its plan\n", dev);
+      ++bad;
+    }
+  }
+  const Ids p0 = cycle(base, 120);
+  const Ids p1 = cycle(Ids(base.rbegin(), base.rend()), 2100);
+  const Ids* prompt[2] = {&p0, &p1};
+  SeqRun alone[2], both[2];
+  for (uint32_t r = 0; r < 2; ++r) {
+    e.select(r);
+    e.reset();
+    fill(e, *prompt[r]);
+    for (uint32_t i = 0; i < kIters; ++i) seq_iteration(e, i, alone[r]);
+    seq_finish(e, alone[r]);
+  }
+  for (uint32_t r = 0; r < 2; ++r) {
+    e.select(r);
+    e.reset();
+  }
+  for (uint32_t r = 0; r < 2; ++r) {
+    e.select(r);
+    fill(e, *prompt[r]);
+  }
+  for (uint32_t i = 0; i < kIters; ++i)
+    for (uint32_t r = 0; r < 2; ++r) {
+      e.select(r);
+      seq_iteration(e, i, both[r]);
+    }
+  // in flight: each request on its own thread
+  SeqRun flight[2];
+  for (uint32_t r = 0; r < 2; ++r) {
+    e.select(r);
+    e.reset();
+  }
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point t0;
+  {
+    std::exception_ptr err[2];
+    std::vector<std::thread> th;
+    std::barrier filled(2, [&]() noexcept { t0 = Clock::now(); });   // both prompts in: the iterations timed
+    for (uint32_t r = 0; r < 2; ++r)
+      th.emplace_back([&, r] {
+        try {
+          e.bind(r);
+          fill(e, *prompt[r]);
+          filled.arrive_and_wait();
+          for (uint32_t i = 0; i < kIters; ++i) seq_iteration(e, i, flight[r]);
+          seq_finish(e, flight[r]);
+        } catch (...) {
+          err[r] = std::current_exception();
+          filled.arrive_and_drop();
+        }
+      });
+    for (std::thread& t : th) t.join();
+    for (const std::exception_ptr& x : err)
+      if (x) std::rethrow_exception(x);
+  }
+  const double flight_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  double serial_ms = 0;
+  for (uint32_t r = 0; r < 2; ++r) {   // the two alone again, their iterations timed
+    e.select(r);
+    e.reset();
+    SeqRun again;
+    fill(e, *prompt[r]);
+    const Clock::time_point t1 = Clock::now();
+    for (uint32_t i = 0; i < kIters; ++i) seq_iteration(e, i, again);
+    serial_ms += std::chrono::duration<double, std::milli>(Clock::now() - t1).count();
+    seq_finish(e, again);
+  }
+  std::printf("seqs: the iterations of the two in flight %.1f ms, one after the other %.1f ms (x%.2f)\n", flight_ms,
+              serial_ms, serial_ms / flight_ms);
+  // a prefix cache hit for request 1 while request 0 decodes: request 1's first block saved; then, once request 0's
+  // prompt is in, request 1 restores it and prefills the rest on its thread while request 0 runs its iterations on its
+  // own - each bitwise itself alone (the restored run the cold one)
+  SeqRun hit[2];
+  {
+    const uint32_t at = rq::Qwen4ExpEngine::kBlock;
+    e.select(1);
+    e.reset();
+    fill(e, Ids(p1.begin(), p1.begin() + at));
+    std::vector<uint8_t> st(e.state_bytes()), kv(e.kv_bytes(at));
+    e.save_state(st.data());
+    e.save_kv(0, at, kv.data());
+    for (uint32_t r = 0; r < 2; ++r) {
+      e.select(r);
+      e.reset();
+    }
+    std::exception_ptr err[2];
+    std::barrier filled(2);
+    std::thread th0([&] {
+      try {
+        e.bind(0);
+        fill(e, p0);
+        filled.arrive_and_wait();
+        for (uint32_t i = 0; i < kIters; ++i) seq_iteration(e, i, hit[0]);
+        seq_finish(e, hit[0]);
+      } catch (...) {
+        err[0] = std::current_exception();
+        filled.arrive_and_drop();
+      }
+    });
+    std::thread th1([&] {
+      try {
+        e.bind(1);
+        filled.arrive_and_wait();
+        e.load_kv(0, at, kv.data());
+        e.load_state(st.data(), at);
+        fill(e, Ids(p1.begin() + at, p1.end()));
+        for (uint32_t i = 0; i < kIters; ++i) seq_iteration(e, i, hit[1]);
+        seq_finish(e, hit[1]);
+      } catch (...) {
+        err[1] = std::current_exception();
+        filled.arrive_and_drop();
+      }
+    });
+    th0.join();
+    th1.join();
+    for (const std::exception_ptr& x : err)
+      if (x) std::rethrow_exception(x);
+  }
+  for (uint32_t r = 0; r < 2; ++r) {
+    e.select(r);
+    seq_finish(e, both[r]);
+    const char* what = both[r].logits != alone[r].logits ? "logits"
+                       : both[r].ids != alone[r].ids     ? "ids"
+                       : both[r].routes != alone[r].routes ? "route rows"
+                       : both[r].kv != alone[r].kv       ? "K / V"
+                       : both[r].gdn != alone[r].gdn     ? "GDN state"
+                                                         : nullptr;
+    std::printf("seqs: request %u (prompt %zu, %zu ids out) beside the other %s\n", r, prompt[r]->size(),
+                alone[r].ids.size(), what ? "DIFFERS from itself alone" : "bitwise itself alone");
+    if (what) {
+      std::fprintf(stderr, "seqs: request %u: %s differ\n", r, what);
+      ++bad;
+    }
+    const SeqRun& f = flight[r];
+    const char* fw = f.logits != alone[r].logits ? "logits"
+                     : f.ids != alone[r].ids     ? "ids"
+                     : f.routes != alone[r].routes ? "route rows"
+                     : f.kv != alone[r].kv       ? "K / V"
+                     : f.gdn != alone[r].gdn     ? "GDN state"
+                                                 : nullptr;
+    std::printf("seqs: request %u in flight beside the other %s\n", r, fw ? "DIFFERS from itself alone" : "bitwise itself alone");
+    if (fw) {
+      std::fprintf(stderr, "seqs: request %u in flight: %s differ\n", r, fw);
+      ++bad;
+    }
+    const SeqRun& h = hit[r];
+    const char* hw = h.logits != alone[r].logits ? "logits"
+                     : h.ids != alone[r].ids     ? "ids"
+                     : h.routes != alone[r].routes ? "route rows"
+                     : h.kv != alone[r].kv       ? "K / V"
+                     : h.gdn != alone[r].gdn     ? "GDN state"
+                                                 : nullptr;
+    std::printf("seqs: request %u %s %s\n", r, r ? "restored from a snapshot while the other decodes"
+                                                 : "decoding while the other restores and prefills",
+                hw ? "DIFFERS from itself alone" : "bitwise itself alone");
+    if (hw) {
+      std::fprintf(stderr, "seqs: request %u beside the other's restore: %s differ\n", r, hw);
+      ++bad;
+    }
+  }
+  e.select(0);
+  std::printf("seqs %s\n", bad ? "FAILED" : "OK");
+  return bad;
+}
+
 // --- the verify's cost --------------------------------------------------------------------------------------------
+// W = 16: the 16-row list; W = 8: the 8-row lists ("eight").
+int run_wide(rq::Qwen4ExpEngine& e, const Ids& base, uint32_t W = rq::kWideRows) {
+  const char* name = W == rq::kWideRows ? "wide" : "eight";
+  if (W == rq::kWideRows ? !e.wide_built() : !e.eight_built()) {
+    std::printf("%s: SKIP (the %u-row list's binaries are not built: B70_VERIFY_M8=ON)\n", name, W);
+    return 0;
+  }
+  const model::Qwen4ExpDesc& d = e.model().desc;
+  const uint32_t K = W - 1, V = d.vocab;
+  int bad = 0;
+  std::printf("%s: the %u-row list %zu launches over %u device(s)\n", name, W,
+              W == rq::kWideRows ? e.wide_list_launches() : e.verify_list_launches(W), e.devices());
+  for (const size_t len : {size_t(120), size_t(2100)}) {
+    const Ids prompt = cycle(base, len);
+    e.reset();
+    fill(e, prompt);
+    const uint32_t n = e.pos();
+    std::vector<uint8_t> st(e.state_bytes()), kv(e.kv_bytes(n));
+    e.save_state(st.data());
+    e.save_kv(0, n, kv.data());
+    // the plain run from S0: g[0] the pending id, the rows' logits, then 8 more ids
+    Ids g{e.pending()};
+    std::vector<std::vector<float>> ref;
+    for (uint32_t r = 0; r < W; ++r) {
+      e.verify(0);
+      ref.emplace_back(V);
+      e.read_logits_into(ref.back().data(), 1);
+      g.push_back(e.verify_ids()[0]);
+      e.commit(0, g.back());
+    }
+    const Ids tail = e.generate(8);
+    Ids full = g;
+    full.insert(full.end(), tail.begin() + 1, tail.end());   // full[0..W + 8): generate's first is g[W]
+    const auto restore = [&] {
+      e.reset();
+      e.load_kv(0, n, kv.data());
+      e.load_state(st.data(), n);
+      e.set_token(g[0]);
+    };
+    // the drafts: g[1..K] through row j, a junk id past it (-1: no junk)
+    const auto wide_from_s0 = [&](int junk_after) {
+      restore();
+      for (uint32_t i = 0; i < K; ++i)
+        e.set_draft_input(i, junk_after >= 0 && int(i) >= junk_after ? (g[1 + i] + 7919u) % d.vocab_used : g[1 + i]);
+      e.verify(K);
+      std::vector<float> rows(size_t(W) * V);
+      e.read_logits_into(rows.data(), W);
+      return rows;
+    };
+    // W1
+    restore();
+    for (uint32_t i = 0; i < rq::kMaxDraft; ++i) e.set_draft_input(i, g[1 + i]);
+    e.verify(rq::kMaxDraft);
+    std::vector<float> four(size_t(rq::kVerifyRows) * V);
+    e.read_logits_into(four.data(), rq::kVerifyRows);
+    e.commit(0, g[1]);
+    const std::vector<float> wide = wide_from_s0(-1);
+    const Ids wide_ids(e.verify_ids(), e.verify_ids() + W);
+    e.commit(0, g[1]);
+    const bool same4 = std::equal(four.begin(), four.end(), wide.begin());
+    double worst = 1.0;
+    uint32_t ties = 0, diverged = 0;
+    for (uint32_t r = 0; r < W; ++r) {
+      worst = std::min(worst, cosine(wide.data() + size_t(r) * V, ref[r].data(), V));
+      const greedy_tie::RefStep rs = greedy_tie::ref_step(ref[r].data(), d.vocab_used);
+      const greedy_tie::Result tv = greedy_tie::classify({g[r + 1]}, {rs}, {wide_ids[r]});
+      ties += tv.v == greedy_tie::Verdict::Tie;
+      diverged += tv.v == greedy_tie::Verdict::Diverged;
+    }
+    const bool w1 = worst >= 0.99999 && diverged == 0;
+    std::printf("W1 prompt %zu (pos %u): rows 0..3 %s the 4-row list's; %u rows' logits worst cosine %.7f against "
+                "the plain steps (>= 0.99999), argmax %u near-tie(s), %u diverged%s\n", len, n,
+                same4 ? "bitwise" : "NOT bitwise", W, worst, ties, diverged, w1 ? "" : " - FAIL");
+    bad += !w1;
+    // W2 / W3: drafts 0..j - 1 true (rows 0..j), junk past them
+    const auto after_commit = [&](uint32_t j, int junk_after) {
+      wide_from_s0(junk_after);
+      e.commit(j, g[j + 1]);
+      const Ids ids = e.generate(8);
+      e.verify(0);
+      std::vector<float> row(V);
+      e.read_logits_into(row.data(), 1);
+      e.commit(0, e.verify_ids()[0]);
+      return std::make_pair(ids, row);
+    };
+    const std::vector<uint32_t> js = W == rq::kWideRows ? std::vector<uint32_t>{0, 3, 7, 14, 15}
+                                                         : std::vector<uint32_t>{0, 3, 4, 6, 7};
+    for (const uint32_t j : js) {
+      if (j < K) {
+        const std::vector<float> junk = wide_from_s0(int(j));
+        const bool w2 = std::equal(junk.begin(), junk.begin() + size_t(j + 1) * V, wide.begin());
+        if (!w2) std::printf("W2 prompt %zu, j %u: rows 0..%u differ with junk drafts past row %u - FAIL\n", len, j, j, j);
+        bad += !w2;
+      }
+      const auto clean = after_commit(j, -1);
+      const bool w3 = j == K || after_commit(j, int(j)) == clean;
+      const Ids want(full.begin() + j + 1, full.begin() + j + 9);
+      bool ok = w3;
+      if (clean.first != want) {
+        const greedy_tie::Result tv = tie_verdict(e, prompt, j + 1, want, clean.first);
+        std::printf("W3 prompt %zu, j %u: the 8 ids after commit first differ from the plain run's at %zu: %s\n", len, j,
+                    tv.at, verdict_name(tv));
+        ok = ok && tv.v != greedy_tie::Verdict::Diverged;
+      }
+      std::printf("W2/W3 prompt %zu, commit(%u): rejected rows %s%s\n", len, j,
+                  w3 ? "leave nothing (ids and the next logits bitwise)" : "LEAK into the state", ok ? "" : " - FAIL");
+      bad += !ok;
+    }
+    // W5: the 5..7-row lists' rows are the 8-row list's
+    for (uint32_t M = rq::kVerifyRows + 1; W != rq::kWideRows && M < W; ++M) {
+      restore();
+      for (uint32_t i = 0; i + 1 < M; ++i) e.set_draft_input(i, g[1 + i]);
+      e.verify(M - 1);
+      std::vector<float> rows(size_t(M) * V);
+      e.read_logits_into(rows.data(), M);
+      e.commit(0, g[1]);
+      const bool w5 = std::equal(rows.begin(), rows.end(), wide.begin());
+      std::printf("W5 prompt %zu: the %u-row list's rows %s the 8-row list's%s\n", len, M,
+                  w5 ? "bitwise" : "NOT bitwise", w5 ? "" : " - FAIL");
+      bad += !w5;
+    }
+  }
+  // W4
+  e.reset();
+  fill(e, cycle(base, 2100));
+  using Clock = std::chrono::steady_clock;
+  std::vector<double> plain, wide;
+  for (int it = 0; it < 8; ++it) {
+    const auto t0 = Clock::now();
+    e.verify(0);
+    plain.push_back(std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+    e.commit(0, e.verify_ids()[0]);
+    for (uint32_t i = 0; i < K; ++i) e.set_draft_input(i, e.pending());
+    const auto t1 = Clock::now();
+    e.verify(K);
+    wide.push_back(std::chrono::duration<double, std::milli>(Clock::now() - t1).count());
+    e.commit(0, e.verify_ids()[0]);
+  }
+  std::sort(plain.begin(), plain.end());
+  std::sort(wide.begin(), wide.end());
+  std::printf("W4 cost (%u layers, %u device(s), pos ~%u): plain step %.3f ms, %u-row verify %.3f ms (x%.2f)\n",
+              d.layers, e.devices(), e.pos(), plain[4], W, wide[4], wide[4] / plain[4]);
+  std::printf("%s %s\n", name, bad ? "FAILED" : "OK");
+  return bad;
+}
+
 void run_cost(rq::Qwen4ExpEngine& e, const Ids& base, const char* arm) {
   const model::Qwen4ExpDesc& d = e.model().desc;
   e.reset();
@@ -483,13 +874,16 @@ int main(int argc, char** argv) {
   const std::string fixdir = argc > 2 ? argv[2] : "";
   qwen4exp_rig::Options o;
   o.max_len = kMaxLen;
-  bool m1 = false, m2 = false, m3 = false, cost = false;
+  bool m1 = false, m2 = false, m3 = false, cost = false, wide = false, eight = false, seqs = false;
   for (int i = 4; i < argc; ++i) {
     const std::string x = argv[i];
     if (x == "m1") m1 = true;
     else if (x == "m2") m2 = true;
     else if (x == "m3") m3 = true;
     else if (x == "cost") cost = true;
+    else if (x == "wide") wide = true;
+    else if (x == "eight") eight = true;
+    else if (x == "seqs") seqs = true;
     else if (x == "pp2") o.devices = 2;
     else if (x.rfind("pp2:", 0) == 0) {
       o.devices = 2;
@@ -498,16 +892,19 @@ int main(int argc, char** argv) {
       o.layers = uint32_t(std::strtoul(x.c_str() + 7, nullptr, 10));
     } else if (x == "int8") {
       o.int8_head = true;
+    } else if (x == "kv8") {
+      o.kv8 = true;
     } else if (x == "ingest") {
       g_ingest = true;
     } else if (x == "rows") {
       o.per_row_moe = true;
     } else {
-      std::fprintf(stderr, "qwen4exp_mtp_test: unknown flag %s (m1 m2 m3 cost pp2[:split] layers:N int8 ingest rows)\n", x.c_str());
+      std::fprintf(stderr, "qwen4exp_mtp_test: unknown flag %s (m1 m2 m3 cost wide eight seqs pp2[:split] layers:N int8 kv8 "
+                   "ingest rows)\n", x.c_str());
       return 2;
     }
   }
-  if (!m1 && !m2 && !m3 && !cost) m1 = m2 = m3 = cost = true;
+  if (!m1 && !m2 && !m3 && !cost && !wide && !eight && !seqs) m1 = m2 = m3 = cost = wide = eight = true;
   if (o.devices == 2 && l0::Context::gpu_count() < 2) {
     std::printf("SKIP: two cards needed, Level Zero shows %u\n", l0::Context::gpu_count());
     return 77;
@@ -523,8 +920,9 @@ int main(int argc, char** argv) {
     for (const runtime::LinearForce arm : {runtime::LinearForce::Gemv, runtime::LinearForce::Auto}) {
       o.force_linear = arm;
       const bool bitwise = arm == runtime::LinearForce::Gemv;
-      if (m2 || cost) {
+      if ((m2 || cost || wide || eight) && !((wide || eight) && !m2 && !cost && bitwise)) {
         o.mtp = true;
+        o.eight_rows = eight && !bitwise;
         qwen4exp_rig::build(rig, snapdir, o);
         std::printf("engine [%s]: %u layers, %u device(s), the head (%s norm, %s selection); verify launches M = 1..4: "
                     "%zu %zu %zu %zu; draft steps %zu / %zu\n", bitwise ? "gemv" : "gemm_sm", rig.eng->model().desc.layers,
@@ -533,8 +931,18 @@ int main(int argc, char** argv) {
                     rig.eng->verify_list_launches(4), rig.eng->draft_list_launches(0), rig.eng->draft_list_launches(1));
         if (m2) bad += run_m2(*rig.eng, base, bitwise);
         if (cost) run_cost(*rig.eng, base, bitwise ? "gemv" : "gemm_sm");
+        if (wide && !bitwise) bad += run_wide(*rig.eng, base);
+        if (eight && !bitwise) bad += run_wide(*rig.eng, base, rq::kDfRows);
       }
       if (m3) bad += run_m3(rig, snapdir, o, base);
+    }
+    if (seqs) {   // the default binding (gemm_sm), two requests' state
+      o.force_linear = runtime::LinearForce::Auto;
+      o.mtp = true;
+      o.seqs = 2;
+      qwen4exp_rig::build(rig, snapdir, o);
+      bad += run_seqs(*rig.eng, base);
+      o.seqs = 1;
     }
   } catch (const std::exception& ex) {
     const std::string w = ex.what();

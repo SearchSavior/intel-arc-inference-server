@@ -7,6 +7,7 @@
 
 #include "kernels/kernels.h"
 #include "kernels/prefill/pf_kernels.h"
+#include "kernels/tp_kernels.h"
 #include "model/qwen4exp.h"
 
 // Qwen3.8-Flash-Next's decode binaries by name - the host half of the block in
@@ -191,10 +192,26 @@ inline std::string tp_sum_variant(unsigned rank, unsigned M = 1, bool wired = fa
 inline std::string tp_out_gemv_variant(unsigned M, unsigned K) {
   return kernels::gemv_variant(M, K, kHidden, kTpOutS, 0) + "_TP";
 }
+// The 16-row list's out_proj / o_proj (and the 8-row lists' at M = 5..8): its gemm_sm row (kSmWide16, the
+// in-work-group split-K: one slice) with the send as its tail (gemm_sm.cl GEMV_TP_SEND, TP_MROWS 16: the wide-form
+// lists' own 16-row landing), gemm_sm(w, scales, x, out, peer_land, send_ctr); a chunk is a work-group's 32 columns,
+// kTpWideOutChunks a row; tp_wide_sum_variant sums the one slice of each card.
+inline std::string tp_wide_out_variant(unsigned K, unsigned M = 16) {
+  return kernels::gemm_sm_variant(M, *kernels::small_m_tuning(K, kHidden, kTpOutS, 0)) + "_tp";
+}
+inline constexpr unsigned kTpWideOutChunks = kHidden / 32;   // 80
+inline std::string tp_wide_sum_variant(unsigned rank, unsigned M = 16) {
+  return "tp_cross_M" + std::to_string(M) + "_K" + std::to_string(kHidden) + "_G" + std::to_string(kTpFoldG) +
+         "_S1_X_R" + std::to_string(rank) + "_sum_W32";
+}
 inline constexpr unsigned kTpOutFoldG = kHidden / 64 * kTpOutS;   // 160
 
 // The reused kernels at this family's shapes.
 inline std::string embed_variant(unsigned M) { return embed_gather_variant(M, kHidden); }   // embed_gather_M1_D2560
+// The DFlash 2 drafter's taps (tap_mean.cl): the mean of H's four streams of a list's rows into the drafter's tap rows -
+// the verify lists' and the prompt chunks' (the row count and the out row stride are launch arguments).
+inline std::string tap_mean_variant() { return "tap_mean_H" + std::to_string(kHidden) + "_HC" + std::to_string(kHc); }
+inline constexpr unsigned kTapMeanWg = 256;
 inline std::string argmax1_variant(unsigned M) { return argmax_stage1_variant(M, kVocabUsed); }   // argmax_stage1_M1
 inline std::string argmax2_variant() { return argmax_stage2_variant(); }
 inline std::string gdn_variant(unsigned M) { return gdn_step_variant(M); }   // Qwen3.8's gdn_step_M1 (16 / 48 heads)
@@ -597,6 +614,108 @@ inline std::vector<std::string> verify_variants(const model::Qwen4ExpDesc& d, un
                                                 bool ple_bf16_scale) {
   return verify_variants(d, M, int8_head, ple_bf16_scale, gemv_kind(M));
 }
+// The 16-row verify list (prompt lookup's long runs; src/kernels/CMakeLists.txt's 16-row block, runtime::qwen4exp::
+// kWideRows): the verify list's walk at 16 rows, its ids in Control::wide_cur / wide_out. Where a rejected row would
+// overwrite a ring slot the next step reads, the list writes none and the commit list writes the accepted rows':
+// the indexer prep is q4_qsa.cl's prefill form at the GEMV's pitch (wide_qsa_variant: q4_qsa_ring is its commit
+// launch), the PLE gather its prefill form (ids from wide_cur) and the PLE block q4_pf_ple at C = 16 (its ring launch
+// at the commit). The CPU route's MoE build (q4_moe_M16_..._TBL_U_CPU) is bound where the engine has the route.
+// The 8-row verify lists (the DFlash drafter's up to 7 drafts; the 8-row block, runtime::qwen4exp::kDfRows) are the
+// same form at M = 5..8 rows: a 5..8-row launch would overwrite tail-ring slots of the open block, so their ring
+// writes move to the commit list as well. Their ids are Control::cur_token / out_token (8 slots: the narrow lists'
+// embed_gather and argmax_stage2), the engine copying them to wide_cur for the PLE gather and the commit's ring.
+inline constexpr unsigned kWideRows = 16;
+inline constexpr unsigned kDfRows = 8;
+inline std::string wide_qsa_variant(unsigned M = kWideRows) { return pf_qsa_variant(M) + "_LD640"; }   // q4_qsa_M16_T512_W1024_PF_I4H_LD640
+inline std::string wide_ple_variant(unsigned M = kWideRows) { return pf_ple_variant(M); }              // q4_pf_ple_C16
+// The MoE at 16 (or 5..8) rows: the union read with its schedule written once a layer (q4_moe_union.cl UNION_PLAN:
+// q4_moe_plan, gate||up, the down over its sets into fp32 [M][11][2560] partials, q4_moe_finish); _CPU with the CPU
+// route.
+inline std::string wide_moe_variant(unsigned M, bool table, bool cpu = false) {
+  return moe_variant(M, false, table, true) + "_PL" + (cpu ? "_CPU" : "");
+}
+inline constexpr unsigned kWideMoePlanWg = 256, kWideMoeFinishWg = 256;
+inline constexpr unsigned wide_moe_plan_words(unsigned M = kWideRows) { return 1 + 4 * (M * kTopK + 1) + M * kSlots; }
+// `head`: the MTP head's KV pass in the list (the drafter's lists have none).
+inline std::vector<std::string> wide_variants(const model::Qwen4ExpDesc& d, bool int8_head, bool ple_bf16_scale,
+                                              unsigned M = kWideRows, bool head = true) {
+  const unsigned S = kHcSlicesInt4;
+  const LinearKind k = LinearKind::SmallM;
+  std::vector<std::string> v = {
+      embed_variant(M),
+      hc_combine_norm_variant(M, HcSrc::Embed, 0, true),
+      hc_combine_norm_variant(M, HcSrc::Slices, S, true),
+      hc_combine_norm_variant(M, HcSrc::Y, 0, true),
+      hc_combine_norm_variant(M, HcSrc::None, 0, true),
+      hc_combine_norm_variant(M, HcSrc::Y, 0, false),
+      hc_down_i8_variant(M, true),
+      hc_down_i8_variant(M, false),
+      hc_up_mix_variant(M, true),
+      hc_up_mix_variant(M, false),
+      qkvz_m_variant(M, k),
+      bf16_m_variant(M, kHidden, kAbN),
+      gdn_defer_variant(M),
+      gated_head_sig_variant(M),
+      out_m_variant(M, k),
+      qkvg_m_variant(M, true, k),
+      bf16_m_variant(M, kHidden, kIdxN),
+      attn_prep_q4_variant(M, 2u),
+      wide_qsa_variant(M),
+      qsa_attn_variant(M),
+      bf16_m_variant(M, kHidden, kRouterN),
+      route_variant(M),
+      wide_moe_variant(M, false),
+      wide_moe_variant(M, true),
+      pf_ple_gather_variant(ple_bf16_scale, M),
+      bf16_m_variant(M, kHidden, kPleKvN),
+      wide_ple_variant(M),
+      lm_head_m_variant(M, int8_head, k),
+      argmax1_variant(M),
+      argmax_stage2_variant(M),
+  };
+  if (head)   // the head's KV pass
+    for (const std::string& h : {mtp_variant(M), fc_variant(M), fc_variant(kMtpVerifyRows), qkvg_m_variant(M, false),
+                                 attn_prep_q4_variant(M, 1u)})
+      v.push_back(h);
+  return kv8_variants(v, d.kv8);
+}
+
+// The 16-row list under tp (src/kernels/CMakeLists.txt's tp 16-row block): a card's binaries at its shapes beyond the
+// one-card 16-row list's replicated ones. The MoE: the union read with its schedule at the half width (q4_moe_plan,
+// gate||up, the down into the card's fp32 partials [16][11][2560]), the card's own combine (q4_moe_finish_part: the
+// routed sum and the shared partial [16][2][2560]), the two cards' summed by tp_send + tp_sum over them as one
+// [16][2 x 2560] row block (kTpWideMoeFoldG chunks a row), then q4_moe_finish_sum into y.
+// cpu (_TBL only): the card's host-RAM half experts computed on the CPU.
+// The 8-row lists under tp (the DFlash drafter's up to 7 drafts; the tp 8-row block) are the same form at M = 5..8
+// rows, over the same 16-row landings (TP_MROWS 16: lists of fewer rows advance the counters of the rows they skip).
+inline std::string tp_wide_moe_variant(unsigned M, bool table, bool cpu = false) {
+  return "q4_moe_M" + std::to_string(M) + "_E512_T10_D2560_I320_SH4" + std::string(table ? "_TBL" : "") + "_U_PL" +
+         (cpu ? "_CPU" : "");
+}
+inline constexpr unsigned kTpWideMoeFoldG = 40;
+inline std::string tp_wide_moe_cross_variant(unsigned rank, unsigned M = kWideRows) {
+  return "tp_cross_M" + std::to_string(M) + "_K" + std::to_string(2 * kHidden) + "_G" +
+         std::to_string(kTpWideMoeFoldG) + "_S1_X_R" + std::to_string(rank) + "_sum";
+}
+// (bf16 KV names: kv8_variants gives the int8 KV twins.)
+inline std::vector<std::string> tp_wide_variants(const model::Qwen4ExpDesc& card, unsigned rank, bool table,
+                                                 unsigned M = kWideRows) {
+  return {
+      kernels::gemm_sm_variant(M, *kernels::small_m_tuning(kHidden, card.qkvz_n(), 1, 0)),
+      kernels::gemm_sm_variant(M, *kernels::small_m_tuning(kHidden, card.qkvg_n(), 2, 0)),
+      tp_wide_out_variant(card.q_n(), M),
+      tp_wide_sum_variant(rank, M),
+      tp_gdn_defer_variant(M),
+      tp_gated_head_sig_variant(M),
+      tp_attn_prep_variant(M),
+      tp_qsa_attn_variant(M),
+      tp_wide_moe_variant(M, table),
+      tp_wide_moe_cross_variant(rank, M),
+      kernels::gemv_i8w_variant(M, kHidden, card.vocab),
+      kernels::tp_argmax_variant(M, card.vocab, card.vocab_used, rank * card.vocab),
+  };
+}
+
 // Every binary a draft step binds (the last device, M = 1): the head's layer is bf16 dense and bf16 shared
 // (loader::q4_mtp_desc) with int4 experts, whatever the main model's form.
 inline std::vector<std::string> draft_variants(bool int8_head) {

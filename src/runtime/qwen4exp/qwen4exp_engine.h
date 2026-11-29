@@ -1,9 +1,13 @@
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "l0/cmdlist.h"
@@ -19,6 +23,7 @@
 #include "runtime/pipeline_engine.h"   // PipelineOptions, PipelineLink (unchanged)
 #include "runtime/qwen4exp/qwen4exp_buffers.h"
 #include "runtime/qwen4exp/qwen4exp_capture.h"   // ListSpec, MtpBinding
+#include "runtime/tap_drafter.h"
 
 // Qwen3.8-Flash-Next's decode loop - runtime::Engine's contract (KolibriEngine's arrangement) on one
 // card or, pieces, two: it owns the weights (each layer on its device: loader::load_qwen4exp's parts,
@@ -39,6 +44,16 @@
 // device 1's argmax writes the id and advances pos; after the fence the host copies device 1's Control into
 // device 0's. set_token writes both. A lost hand-off host-signals the event (so the queue drains), throws naming
 // it, and marks the engine until reset().
+//
+// **The DFlash drafter** (`--spec dflash`, in place of the MTP head; one card or pp, one request): the drafter
+// (runtime/tap_drafter.h, borrowed) lives on the last device beside the output head, its draft list bound to that
+// device's Control and the target's embedding (device 0's, over peer access) and head. The verify lists at M = 1..4
+// (no head's KV pass) tap layers tap_layers()'s outputs into its taps() rows (device 0's straight into the last
+// device's memory, before its hand-off); commit(j, t) replays its projection of rows 0..j on the last device;
+// draft_tap(k, T, seed) replays its draft list there and copies the drafts into every device's cur_token[1..k]. With
+// it ingest() and generate() run verify(0) + commit(0) per id (pos 0 included), prefill() taps the call's last
+// window() positions into a staging on the last device and projects each chunk's rows once every device has finished
+// it (before the chunk's hook), and the snapshots carry the ring after the state.
 //
 // **The injected run** (debug input): set_injected_selection(true) switches every replay to a
 // second capture per device whose QSA layers read their lists from host-USM rows the caller writes before each
@@ -62,18 +77,36 @@ class Qwen4ExpEngine {
   // cpu_experts (b70-decode / b70-serve --host-experts auto|gpu|cpu): Adaptive (auto) computes the host-memory
   // experts on the CPU where the startup measurement says it is faster; All (cpu) on the CPU always; Off (gpu) reads them
   // over PCIe.
+  // model.desc.seqs (b70-serve --max-num-seqs): that many requests' state - each its own buffers (the persistent group
+  // and the decode scratch at max_len), hand-off and head buffers, and captured lists on every device; select() picks
+  // the one every call below acts on. 1: one request, today's engine.
+  // `drafter` (null: none): the DFlash drafter on the last device (its buffers at max_len), borrowed - it must outlive
+  // the engine; the model is loaded without the MTP head and desc.seqs is 1. Attach its draft list afterwards
+  // (control_block(devices() - 1), the embedding of device 0 and the last device's head).
   Qwen4ExpEngine(std::vector<l0::Context*> devices, loader::Q4LoadedModel model, uint32_t max_len,
                  bool debug_tap = false, const PipelineOptions& opt = {}, const CaptureOptions& cap = {},
-                 CpuExperts::Mode cpu_experts = CpuExperts::Mode::Off);
+                 CpuExperts::Mode cpu_experts = CpuExperts::Mode::Off, TapDrafter* drafter = nullptr);
   ~Qwen4ExpEngine();
   Qwen4ExpEngine(const Qwen4ExpEngine&) = delete;
   Qwen4ExpEngine& operator=(const Qwen4ExpEngine&) = delete;
 
+  // The request every other call acts on (0 after construction); each request's verify pending its commit, its
+  // position and its pending id stay its own.
+  void select(uint32_t seq);
+  uint32_t selected() const { return seq_; }
+  // Two requests in flight: the calling thread's calls act on request `seq` from now on, whatever is selected. Each
+  // request's calls then run on its own thread, two requests' steps at once (their lists on their own queues: each
+  // card runs whichever request's half is ready); a prefill waits for every step in flight and holds the others back
+  // until it ends (its scratch is shared, and between prefills lent to the expert tier).
+  void bind(uint32_t seq);
+  uint32_t seqs() const { return uint32_t(seqs_.size()); }
+
   // Zeroes every device's persistent group (control, KV, indexer keys and tails, GDN state and rings, the PLE
   // rings) and the hand-off buffers; clears a failed hand-off.
   void reset();
-  // The host-memory experts' CPU route (--host-experts auto or cpu, where some layer has a host mirror); null without.
-  CpuExperts* cpu_experts() { return cpu_.get(); }
+  // The host-memory experts' CPU route (--host-experts auto or cpu, where some layer has a host mirror) of the
+  // selected request (each request has its own: two in flight hand off at once); null without.
+  CpuExperts* cpu_experts() { return q().cpu.get(); }
   // One replay per id; ids must be < vocab. pos advances by ids.size().
   void ingest(const std::vector<uint32_t>& ids);
   // Greedy-generates n ids (Engine::generate's contract: id i is the previous fence's, the (n+1)-th is left
@@ -106,6 +139,8 @@ class Qwen4ExpEngine {
   // of the last plain step's routed experts, those read from host memory (step_misses over
   // every device's part) - a sample off the timed path.
   uint32_t read_step_misses();
+  // Of the last verify's rows: the distinct routed experts summed over the layers, and those read from host memory.
+  std::pair<uint32_t, uint32_t> read_verify_misses();
   // QSA layer `layer`'s selection of the last replay: positions [0, count) then the count (count + 1 words).
   std::vector<uint32_t> read_selection(uint32_t layer);
   // fp32 [qsa layers][2]: the 512th / 513th block scores of the last replay (+INF / -INF without a cut).
@@ -136,7 +171,7 @@ class Qwen4ExpEngine {
   uint32_t max_len() const { return max_len_; }
   size_t launches() const;           // every device's list
   size_t launches(uint32_t dev) const;
-  uint32_t devices() const { return uint32_t(st_.size()); }
+  uint32_t devices() const { return uint32_t(q().st.size()); }
   uint32_t split() const { return model_.placement.split; }
   const loader::Q4LoadedModel& model() const { return model_; }
   const CapturedStep& step(uint32_t dev) const;
@@ -206,7 +241,8 @@ class Qwen4ExpEngine {
   // device (n_active 0; the GDN state into gdn_state with no committed rows over it; the prefill that follows every
   // restore, sets the pending id). save_kv / load_kv copy [begin, end), begin a multiple of 4 (the
   // cache's is of kBlock); begin == end copies nothing. Every
-  // call runs on the devices' immediate lists with no step in flight (a failed hand-off is reset by load_state,
+  // call runs on the devices' immediate lists with no step of the request in flight and waits for another request's
+  // prefill (a failed hand-off is reset by load_state,
   // which overwrites everything a session reads). kv_cache() is the descriptor's KV form (Int8 with
   // --kv-cache int8, its scales runs of their own), the prefix cache's kv_form 0 / 1.
   size_t state_bytes() const;
@@ -217,6 +253,20 @@ class Qwen4ExpEngine {
     pre(pos <= max_len_);
   void save_kv(uint32_t begin, uint32_t end, void* host);
   void load_kv(uint32_t begin, uint32_t end, const void* host);
+
+  // --- the DFlash drafter (see the header) -------------------------------------------------
+  TapDrafter* tap_drafter() const { return drafter_; }
+  // The deepest k a drafter's round verifies (its max_k within the 4-row lists, or the 8-row ones where they are
+  // built); 0 without a drafter.
+  uint32_t max_draft() const {
+    return drafter_ ? std::min(eight_ ? kDfRows - 1 : kMaxDraftRows - 1, drafter_->max_k()) : 0;
+  }
+  // The drafter's block of k drafts at pos (1 <= k <= max_verify_k()) into every device's cur_token[1..k]; the readback.
+  const dflash::DFlashDraftOut& draft_tap(uint32_t k, float temperature, uint64_t seed);
+  bool tap_samples() const { return drafter_ && drafter_->samples(); }
+  uint64_t drafter_key() const { return drafter_ ? drafter_->key() : 0; }
+  // Device dev's Control block (the drafter's draft list binds the last device's).
+  const l0::Mem& control_block(uint32_t dev) const;
 
   // --- the MTP head - draft / verify / commit (runtime/engine.h's contracts) -----------------
   //
@@ -246,18 +296,39 @@ class Qwen4ExpEngine {
   // mix of plain and speculative steps runs; prefill() runs the head's pass per chunk.
   // verify(k) needs 1 <= pos and pos + k + 1 <= max_len; max_verify_k() is the largest k allowed now.
   static constexpr uint32_t kMaxDraft = runtime::qwen4exp::kMaxDraft;   // 3: verify at M <= 4
-  bool mtp() const { return mtp_ != nullptr; }
+  static constexpr uint32_t kMaxDraftRows = runtime::qwen4exp::kVerifyRows;
+  bool mtp() const { return q().mtp != nullptr; }
   uint32_t max_verify_k() const;
   void draft(uint32_t k, const std::function<uint32_t(uint32_t i)>& pick = {},
              const std::function<bool(uint32_t i, float p)>& more = {});
   bool draft_probs() const { return mtp(); }   // every draft step ends with its probability (cli::pp's step-K choice)
-  const std::vector<uint32_t>& draft_ids() const { return draft_ids_; }
+  const std::vector<uint32_t>& draft_ids() const { return q().draft_ids; }
   void verify(uint32_t k);
   const uint32_t* verify_ids() const;   // the last device's out_token[0..k]
-  void commit(uint32_t j, uint32_t next_token)
+  // `defer_projection` (the drafter): its projection of the committed rows stays pending and runs at the front of the
+  // next draft_tap's submit (every other call that reads or rewrites the taps or the ring runs it first).
+  void commit(uint32_t j, uint32_t next_token, bool defer_projection = false)
     pre(next_token < model_.desc.vocab);
-  // prompt lookup: draft i's id from outside (every device's cur_token[1 + i]) before verify(k).
+  // prompt lookup: draft i's id from outside (every device's cur_token[1 + i]) before verify(k); i up to
+  // kWideK - 1 for the 16-row list (wide_cur[1 + i]), up to kDfRows - 2 for the 8-row lists.
   void set_draft_input(uint32_t i, uint32_t id);
+  // The 8-row verify lists (M = 5..8; the drafter's, or the head's under CaptureOptions::eight_rows): verify(k) at
+  // k = 4..7 runs list M = k + 1 - the 16-row list's form, its commit list writing the accepted rows' ring slots.
+  static constexpr uint32_t kDfRows = runtime::qwen4exp::kDfRows;
+  bool eight_built() const { return eight_; }
+  // The 16-row verify list (one card and pp; prompt lookup's long runs): verify(kWideK) checks 15 drafts set by
+  // set_draft_input, verify_ids() then holds its 16 argmaxes and commit(j, t) takes j up to 15 - the commit also
+  // writes the accepted rows' ring slots (the list writes none, so a rejected row leaves nothing the next step
+  // reads). max_wide_k(): kWideK where the list is built and its 16 rows fit at pos, else 0.
+  static constexpr uint32_t kWideK = runtime::qwen4exp::kWideK;
+  bool wide_built() const { return wide_; }
+  uint32_t max_wide_k() const;
+  size_t wide_list_launches() const;
+  // Probes only: the 16-row list (or an 8-row one at M = 5..8, or the verify list at M <= 4) rebuilt with a timestamp
+  // event a launch on every device, replayed `replays` times (copies of the pending id as drafts, then commit(0)); each
+  // launch's label ("d<device> ...") and mean device us; a wide-form list with the CPU route where it is on, and a last
+  // row "host wall ms" (its mean wall time in us).
+  std::vector<std::pair<std::string, double>> profile_wide(uint32_t replays, uint32_t M = kWideRows);
   // The last verify's (or plain step's) logits rows [0, rows) - fp32 [rows][vocab] - and draft step i's head row.
   void read_logits_into(float* host, uint32_t rows);
   void read_draft_logits_into(float* host, uint32_t i);
@@ -266,7 +337,7 @@ class Qwen4ExpEngine {
   // u32 [layers][M][32]: the last verify's route rows (M = its k + 1), each layer's from the device holding it - the
   // per-layer union of experts over the verify rows is the MTP verify's expert term.
   std::vector<uint32_t> read_verify_routes();
-  uint32_t last_verify_rows() const { return last_verify_m_; }
+  uint32_t last_verify_rows() const { return q().last_verify_m; }
   // QSA layer `layer`'s selection of the last verify's row r (positions, then the count) - M2's per-row compare.
   std::vector<uint32_t> read_verify_selection(uint32_t layer, uint32_t r);
   // fp32 [48][128][128] of GDN layer `layer`'s committed state (the rows the last commit left replayed first).
@@ -299,6 +370,7 @@ class Qwen4ExpEngine {
   Stage& st(uint32_t dev) const;
   void build_injected();
   void ple_init();
+  void ple_consts();
   void expert_check();
   CapturedStep& active(uint32_t dev) const;
   // One step over every device's list `lists[dev]` (the hand-off, the bounds, the Control mirror) - step_once's
@@ -313,42 +385,77 @@ class Qwen4ExpEngine {
   // prefill); the check every MTP call starts with.
   void mtp_step1();
   void flush_gdn();
+  void verify_wide(uint32_t M, const std::vector<CapturedStep*>* lists = nullptr);
   void require_mtp(const char* what) const;
+  void require_spec(const char* what) const;   // the head or the drafter
+  bool spec_on() const { return q().mtp != nullptr || drafter_ != nullptr; }
+  // n staged tap rows at `staging` (the last device, [row][tap][hidden]) at positions pos .. pos + n - 1 into the
+  // drafter's ring, 8 rows a replay of its projection list on the last device (the prefill calls it).
+  void drafter_project(const void* staging, uint32_t pos, uint32_t n);
+  void flush_projection();   // a deferred commit's projection, now (on the last device)
   Control* hctl() const;
 
   loader::Q4LoadedModel model_;
   uint32_t max_len_;
   PipelineOptions opt_;
   CaptureOptions cap_;   // the verify lists' override (tests only)
-  // the host-RAM experts on the CPU (null: not asked for, or none in host RAM). Before st_:
-  // the lists wait on its events and read its host buffers, so it is destroyed after them.
-  std::unique_ptr<CpuExperts> cpu_;
-  std::vector<std::unique_ptr<Stage>> st_;
-  std::unique_ptr<PipelineLink> link_;
-  StageLink binding_;
+  static constexpr uint32_t kNoVerify = ~0u;
+  // A request's state: its devices' stages (buffers, lists), hand-off, the MTP head's buffers (null without it) and
+  // their binding into the lists, the iteration's bookkeeping.
+  struct Seq {
+    // the host-RAM experts on the CPU (null: not asked for, or none in host RAM). Before st: the lists wait on its
+    // events and read its host buffers, so it is destroyed after them.
+    std::unique_ptr<CpuExperts> cpu;
+    std::vector<std::unique_ptr<Stage>> st;
+    std::unique_ptr<PipelineLink> link;
+    StageLink binding;
+    std::unique_ptr<Qwen4ExpMtpBuffers> mtp;
+    MtpBinding mtp_bind;
+    std::vector<bool> pending;
+    bool broken = false;
+    uint32_t verify_k = kNoVerify, verify_pos = 0, last_verify_m = 0;
+    uint32_t wide_x0 = 0;     // the 16-row list's row 0 id (the commit list's PLE ring reads wide_cur[0])
+    bool rings = false;       // the last verify was a wide-form list: its commit runs the commit list
+    std::vector<uint32_t> draft_ids;
+    [[=gs::Outside("pinned host memory: outside the device plan")]] std::unique_ptr<l0::Mem> host_rows;
+  };
+  std::vector<std::unique_ptr<Seq>> seqs_;
+  uint32_t seq_ = 0;   // the selected request
+  Seq& q() const { return *seqs_[bound_engine_ == this ? bound_seq_ : seq_]; }
+  static thread_local const Qwen4ExpEngine* bound_engine_;   // bind()'s, a thread each
+  static thread_local uint32_t bound_seq_;
+  // steps hold it shared (submit), a prefill alone; the scratch's lend to the tier is taken alone too
+  mutable std::shared_mutex run_mu_;
+  // the engine whose prefill this thread runs (its block hook's snapshots hold run_mu_ already); null otherwise
+  static thread_local const Qwen4ExpEngine* prefilling_;
+  // the snapshots' hold: shared, so not under another request's prefill - unless called from this thread's own
+  // prefill (its block hook), which holds it alone
+  std::shared_lock<std::shared_mutex> snap_lock() const {
+    return prefilling_ == this ? std::shared_lock<std::shared_mutex>() : std::shared_lock<std::shared_mutex>(run_mu_);
+  }
   [[=gs::Outside("the debug tap, a device each: memory_use and the plan's debug_tap term count it")]]
   std::vector<std::unique_ptr<l0::Mem>> taps_;
   [[=gs::Outside("the injected selection rows, a device each: host memory, outside the device plan")]]
   std::vector<std::unique_ptr<l0::Mem>> inj_rows_;
-  bool broken_ = false, drop_next_ = false, injected_ = false;
-  std::vector<bool> pending_;
+  bool drop_next_ = false, injected_ = false;
   size_t ple_pages_checked_ = 0, expert_words_checked_ = 0;
   double last_tok_per_s_ = 0.0, last_gen_ms_ = 0.0, last_fence_ms_ = 0.0;
   BlockHook block_hook_;           // empty = no hook (uniform chunks)
   PrefillInjector pf_inject_;      // the injected run's lists on prefill
-  // the MTP head (null without it), its binding into the lists, the iteration's bookkeeping.
-  std::unique_ptr<Qwen4ExpMtpBuffers> mtp_;
-  MtpBinding mtp_bind_;
-  static constexpr uint32_t kNoVerify = ~0u;
-  uint32_t verify_k_ = kNoVerify, verify_pos_ = 0, last_verify_m_ = 0;
-  std::vector<uint32_t> draft_ids_;
-  [[=gs::Outside("pinned host memory: outside the device plan")]] std::unique_ptr<l0::Mem> host_rows_;
+  bool wide_ = false;        // the 16-row list is built
+  bool eight_ = false;       // the 8-row lists are built
+  TapDrafter* drafter_ = nullptr;   // on the last device, borrowed
+  l0::CmdList* df_pending_ = nullptr;   // a deferred commit's projection list (its rows already in the drafter's control)
+  // the prefill's tap staging on the last device: the drafter's window() rows of [taps][hidden] bf16
+  [[=gs::Outside("the drafter's prompt tap staging: memory_use and the plan's drafter term count it")]]
+  std::unique_ptr<l0::Mem> df_staging_;
   // set by prepare_prefill (b70_qwen4exp_prefill) - releases a prefill list waiting on a hand-off that will
   // not come and waits (bounded) for every prefill list to go idle; reset() calls it.
   std::function<bool()> pf_settle_;
-  // set by prepare_prefill - points the table rows at the experts copied into the idle
-  // prefill scratch once that copy has finished (Q4LendState::lend); submit() calls it before each step.
-  std::function<void()> pf_lend_;
+  // set by prepare_prefill - pf_lend_(true) points the table rows at the experts copied into the idle prefill scratch
+  // once that copy has finished (Q4LendState::lend); pf_lend_(false) says whether some device's copy waits for that.
+  // submit() calls it before each step.
+  std::function<bool(bool apply)> pf_lend_;
   // Inside a mid-prompt block hook on two cards: device 0's state runs at the block end (host; save_state reads them
   // there, and nothing settles the prefill lists - device 0 may run the next chunk). Null otherwise.
   const uint8_t* pf_shadow_ = nullptr;

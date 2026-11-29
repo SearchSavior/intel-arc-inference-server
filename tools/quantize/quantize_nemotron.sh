@@ -15,7 +15,7 @@
 #          (nvidia/OpenCodeInstruct through the chat template, from the HF cache; refused if any of its 50
 #          parquet shards is missing - the model is for agentic coding), low CPU memory (a meta skeleton, one block
 #          of the 249 GB original materialised at a time), low GPU memory; on card CARD (1, the quant card: card 0 stays free) through
-#          its lock, or the CPU (DEVICE=cpu, the CPU lock B70_CPU_LOCK when set). Quantised: every block's routed
+#          its lock. Quantised: every block's routed
 #          experts, shared expert, latent projections, Mamba in/out_proj, attention q/k/v/o; kept bf16: routers,
 #          conv1d, norms, A_log / D / dt_bias, the embedding, lm_head (the engine builds its int8 head at load).
 #          The MTP layer is copied by AutoRound at export, its 512 routed experts RTN int4 g64, the rest bf16.
@@ -27,7 +27,7 @@
 #          out_proj scales bf16 for this family; converted exactly or refused
 #   bf16   every tensor AutoRound did not quantise is bitwise the source's (tools/quantize/qwen4exp/bf16_same.py):
 #          the routers and their F32 bias, norms, conv, A_log / D / dt_bias, embedding, lm_head, the MTP layer's
-#          bf16 part; fp32 widenings (DEVICE=cpu, and A_log / D / dt_bias always: AutoRound restores them in fp32)
+#          bf16 part; fp32 widenings (A_log / D / dt_bias: AutoRound restores them in fp32)
 #          go back to the source's bf16
 #   check  tools/quantize/nemotron/check.py (the engine's int4 rules, every name / dtype / shape the reference
 #          reads, the whole MTP layer present, no vision); provenance appended to the export's README.md; the last
@@ -47,8 +47,8 @@
 #
 # Overridables (environment): MODEL (the HF id, looked up in HF_HUB then ~/.cache/huggingface/hub, or a snapshot
 # dir), HF_HUB (~/.cache/huggingface/hub), QUANT_ROOT ($B70_DATA/quant), OUT (default: the run `nemotron-current`
-# points at - `start` points it at the run it starts - else QUANT_ROOT/Nemotron-3.5-Super-W4A16-g64-<date>), DEVICE
-# (xpu: card CARD | cpu), CARD (1), ITERS, NSAMPLES, SEQLEN, BATCH (8), RAM_CAP_GB, RAM_MIN_GB, DISK_MIN_GB, DATASET, VENVPY, SITE, AR_REPO, AR_REF,
+# points at - `start` points it at the run it starts - else QUANT_ROOT/Nemotron-3.5-Super-W4A16-g64-<date>),
+# CARD (1), ITERS, NSAMPLES, SEQLEN, BATCH (8), RAM_CAP_GB, RAM_MIN_GB, DISK_MIN_GB, DATASET, VENVPY, SITE, AR_REPO, AR_REF,
 # LOGDIR ($B70_DATA/logs/nemotron-quant), SCRATCH ($B70_DATA/scratch/nemotron-quant: the selftest's files).
 set -euo pipefail
 
@@ -60,7 +60,6 @@ HF_HUB="${HF_HUB:-$HOME/.cache/huggingface/hub}"
 QUANT_ROOT="${QUANT_ROOT:-${B70_DATA:?set B70_DATA, the data root}/quant}"
 LOGDIR="${LOGDIR:-${B70_DATA:?set B70_DATA, the data root}/logs/nemotron-quant}"
 SCRATCH="${SCRATCH:-${B70_DATA:?set B70_DATA, the data root}/scratch/nemotron-quant}"
-DEVICE="${DEVICE:-xpu}"
 CARD="${CARD:-1}"
 ITERS="${ITERS:-200}"
 NSAMPLES="${NSAMPLES:-128}"
@@ -106,13 +105,9 @@ disk_free_gb() { df -BG --output=avail "$1" | tail -1 | tr -dc 0-9; }
 # locked <cmd...>: the device's lock, then a memory-capped scope
 locked() {
   local cap=(systemd-run --user --scope -q -p "MemoryMax=${RAM_CAP_GB}G" -p MemorySwapMax=0)
-  if [ "$DEVICE" = xpu ]; then
-    # through the machine's card wrapper when B70_CARD_RUN names one (<wrapper> <card> -- <cmd>), else by affinity alone
-    if [ -n "${B70_CARD_RUN:-}" ]; then $B70_CARD_RUN "$CARD" -- "${cap[@]}" "$@"
-    else ZE_AFFINITY_MASK="$CARD" "${cap[@]}" "$@"; fi
-  else
-    ${B70_CPU_LOCK:+flock "$B70_CPU_LOCK"} "${cap[@]}" "$@"
-  fi
+  # through the machine's card wrapper when B70_CARD_RUN names one (<wrapper> <card> -- <cmd>), else by affinity alone
+  if [ -n "${B70_CARD_RUN:-}" ]; then $B70_CARD_RUN "$CARD" -- "${cap[@]}" "$@"
+  else ZE_AFFINITY_MASK="$CARD" "${cap[@]}" "$@"; fi
 }
 
 export_dir() { dirname "$(find "$OUT/export" -name config.json -printf '%d %p\n' 2>/dev/null | sort -n | head -1 | cut -d' ' -f2)"; }
@@ -120,7 +115,7 @@ export_dir() { dirname "$(find "$OUT/export" -name config.json -printf '%d %p\n'
 stage_quant() {
   mkdir -p "$OUT/work" "$OUT/resume"
   AR_WORK_SPACE="$OUT/work" AR_RESUME_DIR="$OUT/resume" locked "$VENVPY" "$Q/autoround_run.py" \
-    --model "$SNAP" --out "$OUT/export" --device "$DEVICE" --iters "$ITERS" --nsamples "$NSAMPLES" \
+    --model "$SNAP" --out "$OUT/export" --iters "$ITERS" --nsamples "$NSAMPLES" \
     --seqlen "$SEQLEN" --batch-size "$BATCH" --dataset "$DATASET"
 }
 
@@ -174,7 +169,7 @@ run_stages() {
   SNAP=$(snapshot)
   env_py
   ar_run_guard "$OUT" || exit 2
-  echo "quantize_nemotron: $(date -u +%FT%TZ) MODEL=$MODEL ($SNAP) OUT=$OUT DEVICE=$DEVICE CARD=$CARD ITERS=$ITERS" \
+  echo "quantize_nemotron: $(date -u +%FT%TZ) MODEL=$MODEL ($SNAP) OUT=$OUT CARD=$CARD ITERS=$ITERS" \
        "NSAMPLES=$NSAMPLES SEQLEN=$SEQLEN BATCH=$BATCH DATASET=$DATASET auto-round $AR_COMMIT (base ${AR_BASE:0:8}, $AR_REF)"
   for s in "${STAGES[@]}"; do
     [ "$s" = "$from" ] && hit=1
@@ -277,7 +272,7 @@ case "${1:-}" in
     SRC=$(snapshot)
     env_py
     "$VENVPY" "$HERE/oracle/nemotron_make_tiny.py" "$W/tiny" --source "$SRC"
-    MODEL="$W/tiny" OUT="$W/out" DEVICE="${SELFTEST_DEVICE:-cpu}" RAM_CAP_GB=20 ITERS=2 NSAMPLES=8 SEQLEN=128 BATCH=4 "$SELF" run
+    MODEL="$W/tiny" OUT="$W/out" RAM_CAP_GB=20 ITERS=2 NSAMPLES=8 SEQLEN=128 BATCH=4 "$SELF" run
     OUT="$W/out"
     selftest_ref "$W/tiny" "$(export_dir)" "$W"
     echo "NEMOTRON SELFTEST: OK $W" ;;

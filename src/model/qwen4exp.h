@@ -134,6 +134,9 @@ struct Qwen4ExpDesc {
   // Not the checkpoint's: the QSA layers' KV form, chosen at load (`--kv-cache int8`): false = bf16
   // rows; true = kv8_scheme.h's rotated int8 codes with one fp16 scale a position and kv head (the MTP head's too).
   bool kv8 = false;
+  // Not the checkpoint's either: the requests whose state each device holds (`--max-num-seqs`; runtime::qwen4exp::plan
+  // counts each one's KV, state, scratch and hand-off at max_len).
+  uint32_t seqs = 1;
   // int4 split-K (gemv.cl S, layout 0), PROVISIONAL until sweep - copied from Qwen3.8's measured map
   // at the nearest shapes (q||k||v S2); out_proj / o_proj S8 (a tp card's half at S4 launches 640 sub-groups
   // instead of 320, and a tp slice stays one card's). qkv||z is S 1, fixed: gdn_step and prep_gated_head read S 1

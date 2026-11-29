@@ -450,7 +450,32 @@ void test_live_cost() {
   (void)k.next(4096);
   k.observe(7, 7);
   CHECK_EQ(k.current(), 0u);   // at ten plain steps a draft pass, plain whatever the table says
-  std::print("live costs: seeded, averaged, a stall dropped, the deep plain step estimated; AdaptiveK reads them\n");
+  // A width and a K's draft that noise priced too high stop being chosen, so no round refreshes them: after kStale
+  // rounds without one they read as the seed's (the width) and the timed Ks' (the draft) again, and the next timed
+  // round restarts their average from that at the seed's weight.
+  LiveCost ls({{4096, head.padded()}});
+  ls.seed(4096, {10, 10.4, 10.7, 11, 11, 11, 11, 11}, 3.0);   // K 3's draft 0.3, its 4-row verify 1.1
+  for (int i = 0; i < 8; ++i) {   // noisy K 3 rounds: 4 rows at 2.0 plain steps, the 3 drafts at 0.9
+    ls.verify(4096, 4, 20.0);
+    ls.draft(4096, 3, 9.0);
+  }
+  CHECK(ls.at(4096).verify[3] > 1.4 && ls.at(4096).draft[2] > 0.5);
+  for (uint32_t i = 0; i < LiveCost::kStale; ++i) {   // only K 1 rounds since: the drafts at the seed's 0.1
+    ls.verify(4096, 2, 10.4);
+    ls.draft(4096, 1, 1.0);
+  }
+  CHECK(ls.at(4096).verify[3] > 1.4);   // kStale rounds: still its average
+  ls.verify(4096, 2, 10.4);
+  ls.draft(4096, 1, 1.0);
+  CHECK_NEAR(ls.at(4096).verify[3], 1.1, 1e-9);   // stale: the seed's ratio
+  CHECK_NEAR(ls.at(4096).draft[2], 0.3, 1e-9);    // stale: K 1's timed draft in the prior's shape
+  ls.verify(4096, 4, 11.5);
+  ls.draft(4096, 3, 3.3);
+  // restarted at 8 rounds of 11 / 3 ms plus the new one, over the plain step's seed (the unit does not age)
+  CHECK_NEAR(ls.at(4096).verify[3], (8 * 11.0 + 11.5) / 9 / 10, 1e-9);
+  CHECK_NEAR(ls.at(4096).draft[2], (8 * 3.0 + 3.3) / 9 / 10, 1e-9);
+  std::print("live costs: seeded, averaged, a stall dropped, the deep plain step estimated, a stale width re-read; "
+             "AdaptiveK reads them\n");
 }
 
 // The several-requests deal's table (LiveCost::row_cost): the 8/16/32-row verifies the prior until timed, a

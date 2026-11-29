@@ -251,7 +251,7 @@ tools/quantize/quantize_qwen4exp.sh start            # detached, card 1; refuses
 tools/quantize/quantize_qwen4exp.sh status           # blocks done / 48, s per block, AutoRound's time left, RAM, the result
 tools/quantize/quantize_qwen4exp.sh stop             # TERM to the run's process group
 tools/quantize/quantize_qwen4exp.sh start            # after a stop, a crash or a reboot: resumes at the first unfinished block
-tools/quantize/quantize_qwen4exp.sh selftest         # the whole pipeline on the tiny model, ~5 min (card 1; DEVICE=cpu: the CPU)
+tools/quantize/quantize_qwen4exp.sh selftest         # the whole pipeline on the tiny model, ~5 min (card 1)
 ```
 
 - **Card:** one card (`CARD`, default 1): card 0 stays free for other card jobs. A job that needs both cards waits
@@ -314,10 +314,6 @@ What the script does about the rest (`autoround_run.py`, `head_rtn.py`):
   (mmap), so only the rows the calibration tokens hit are read and the kernel may drop them again. On an SSD
   because the first lookups are millions of small random reads (an hour-scale stall on the HDD, estimated). The
   `bf16` stage proves the exported table bitwise the source's (tiny runs: 255 tensors).
-- **The CPU path** (`DEVICE=cpu`, the tiny model only) needs `AR_DISABLE_META_LOAD=1` (the script sets it): with the
-  per-block meta load AutoRound turns amp off on a CPU without bf16 but materialises the ignored layers' weights in
-  bf16 ("expected m1 and m2 to have the same dtype"); and it writes the unquantised tensors as fp32, which the
-  `bf16` stage restores (222 of 254 on the tiny model).
 
 Other settings: transformers **5.19.0** (the reference's pin; `SITE`, installed `--no-deps` beside the venv), the
 venv `~/auto-round/.venv` (python 3.12, torch 2.14.0+xpu), `TORCHINDUCTOR_COMPILE_THREADS=4`, offline hub and
@@ -340,19 +336,17 @@ layer 1, the MTP head) + a 1-block vision tower + the tokenizer (qikp's tiny) + 
 original's snapshot, or our export's). The downloaded qikp tiny itself cannot be used: hidden 16, so no
 linear is a multiple of 64, and per-expert (not fused) experts. `selftest` (2 iterations, 8 x 128 rows):
 
-| | card (XPU) | test-machine CPU (`DEVICE=cpu`) |
-|---|---|---|
-| `quant` | ~70 s, peak RSS 5.7 GiB; meta skeleton; 218 of 263 linears quantised; the PLE table from the file | 80 s, peak RSS 3.0 GiB; full load |
-| per-expert int4 | 64 routed experts (4 layers x 16), every shared expert, QSA q/k/v/o, GDN qkv / z / out | same |
-| MTP head | 16 experts x 3 RTN int4 g64, its attention and shared expert bf16 | same |
-| `bf16` | 255 unquantised tensors bitwise the source's (the PLE table's 128 shards included) | 254, of which 222 restored from fp32 |
-| `head` | `lm_head [248320][128]` packed, scales F16, declared 4-bit | same |
-| `ple` / `check` | 16 heads; `check.py` ACCEPTED with the PLE file; `check_gptq_export.py` VERIFIED B70-READY | same |
-| result | `FLASH-NEXT QUANT: OK` | `FLASH-NEXT QUANT: OK` |
+| | card (XPU) |
+|---|---|
+| `quant` | ~70 s, peak RSS 5.7 GiB; meta skeleton; 218 of 263 linears quantised; the PLE table from the file |
+| per-expert int4 | 64 routed experts (4 layers x 16), every shared expert, QSA q/k/v/o, GDN qkv / z / out |
+| MTP head | 16 experts x 3 RTN int4 g64, its attention and shared expert bf16 |
+| `bf16` | 255 unquantised tensors bitwise the source's (the PLE table's 128 shards included) |
+| `head` | `lm_head [248320][128]` packed, scales F16, declared 4-bit |
+| `ple` / `check` | 16 heads; `check.py` ACCEPTED with the PLE file; `check_gptq_export.py` VERIFIED B70-READY |
+| result | `FLASH-NEXT QUANT: OK` |
 
-Logs in `$B70_DATA/logs/flash-next-quant/`: `selftest-cpu-opencode.log` (the final code: AutoRound `a6cf7487`,
-OpenCodeInstruct from the cache's 50 shards, 800 rows drawn for 8 x 128), `selftest-xpu-3.log` (card 1, the same
-code with pile-10k), the resume test
+Logs in `$B70_DATA/logs/flash-next-quant/`: `selftest-xpu-3.log` (card 1, pile-10k), the resume test
 in `tiny-resume/` (100 iterations, 128 x 2048 rows: stopped after block 0, the
 second `start` resumed at block 1, `OK`).
 
@@ -485,7 +479,7 @@ tools/quantize/quantize_nemotron.sh check-download   # DOWNLOAD OK ... (--sha: a
 tools/quantize/quantize_nemotron.sh start            # detached, card 1; refuses unless download, RAM (80 GB) and disk (150 GB) are ready
 tools/quantize/quantize_nemotron.sh status           # blocks done / 88, s per block, RAM, disk, the result
 tools/quantize/quantize_nemotron.sh stop             # TERM to the run's process group; start resumes at the first unfinished block
-tools/quantize/quantize_nemotron.sh selftest         # the whole pipeline on a tiny model on the CPU, then the reference
+tools/quantize/quantize_nemotron.sh selftest         # the whole pipeline on a tiny model on card 1, then the CPU reference
 ```
 
 - **What is int4:** every block's routed experts, shared expert, `fc1/fc2_latent_proj`, Mamba `in_proj` / `out_proj`,
@@ -530,7 +524,7 @@ through the chat template, batch 8, seed 42) - the Flash-Next recipe. `lm_head` 
 engine builds its int8 head at load). The commands and stages are in the script's header:
 
 ```sh
-tools/quantize/quantize_ripple.sh selftest          # tiny random Ripple, test-machine CPU, both attention arms, ~5 min
+tools/quantize/quantize_ripple.sh selftest          # tiny random Ripple on card 1, both attention arms, ~5 min
 tools/quantize/quantize_ripple.sh start             # detached, card 1; refuses unless data, RAM and disk are ready
 tools/quantize/quantize_ripple.sh status            # blocks done / 80, s per block, RAM, the result
 tools/quantize/quantize_ripple.sh stop              # TERM to the run's process group; start resumes
@@ -552,9 +546,6 @@ What is particular to Ripple (`ripple/autoround_run.py`):
 - **Masks.** AutoRound masks each row's last token, so the remote code's `_update_causal_mask` builds a 4-D causal
   mask; the sliding layers cut it to the window (the tiny model's window 32 binds at 128-token rows as the real
   1024 does at 2048), the NoPE layers use it as is.
-- **On the CPU** (`DEVICE=cpu`, the selftest) a streamed block comes out bf16 while AutoRound computes in fp32
-  ("expected m1 and m2 to have the same dtype"); `autoround_run.py` casts each materialised block to the compute
-  dtype there, and the `bf16` stage restores the unquantised tensors to the source's bytes.
 - **`ATTN=bf16`** puts `self_attn` in AutoRound's ignore list: q / k / v / o / g ship as bf16 `.weight` with
   `extra_config` bits 16, which the loader accepts today. int8 attention would be this export with the engine
   quantising those tensors to int8 at load, as it does for `lm_head`: the loader takes int4 and bf16 linears only.

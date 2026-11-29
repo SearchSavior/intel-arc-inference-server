@@ -18,8 +18,7 @@
 #          low CPU memory as a meta skeleton with each block read from the checkpoint when it is tuned
 #          (AR_DISK_STREAM_MODEL=1: AutoRound does that by itself only for fused-MoE checkpoints, and 130 GB of
 #          bf16 does not fit the RAM); a guard refuses any decoder-layer call without its value residual; low GPU
-#          memory; on card CARD (1) under its lock, or the CPU (DEVICE=cpu,
-#          the CPU lock B70_CPU_LOCK when set). Per-block resume: AR_RESUME_DIR=$OUT/resume (two fp32 files of the
+#          memory; on card CARD (1) under its lock. Per-block resume: AR_RESUME_DIR=$OUT/resume (two fp32 files of the
 #          calibration activations, 2 x 5.4 GB, overwritten each block) - after a stop, `start` again continues at
 #          the first unfinished block.
 #          ATTN=int4 (default): every linear of the 80 blocks int4. ATTN=bf16: self_attn q/k/v/o/g kept bf16
@@ -27,8 +26,7 @@
 #          attention costs too much quality; int8 attention would be this export with the engine quantising the
 #          bf16 attention to int8 at load (its lm_head int8 path), as the loader takes int4 and bf16 only.
 #   scales every int4 group scale in f16 (tools/quantize/qwen4exp/scales_f16.py; a tuned export is already f16)
-#   bf16   every tensor AutoRound did not quantise is bitwise the source's (tools/quantize/qwen4exp/bf16_same.py;
-#          on DEVICE=cpu its fp32 widenings are restored to bf16)
+#   bf16   every tensor AutoRound did not quantise is bitwise the source's (tools/quantize/qwen4exp/bf16_same.py)
 #   check  tools/quantize/ripple/check.py (config, remote code, tokenizer and template the source's, the attention
 #          arm; RELOAD=1: the export reloaded by transformers with trust_remote_code against the engine's
 #          dequantisation) and tools/quantize/check_gptq_export.py --lm-head keep --source; provenance appended to
@@ -45,7 +43,7 @@
 #
 # Overridables (environment): MODEL (the pinned snapshot below, or another snapshot dir), QUANT_ROOT
 # ($B70_DATA/quant), OUT (default: the run `ripple-current` points at - `start` points it at the run it starts - else
-# QUANT_ROOT/Ripple-65B-Preview-W4A16-g64[-attn-bf16]-<date>), ATTN (int4 | bf16), DEVICE (xpu: card CARD | cpu),
+# QUANT_ROOT/Ripple-65B-Preview-W4A16-g64[-attn-bf16]-<date>), ATTN (int4 | bf16),
 # CARD (1), ITERS, NSAMPLES, SEQLEN, BATCH, GAS, RAM_CAP_GB, RAM_MIN_GB, DISK_MIN_GB, DATASET, RELOAD, VENVPY, SITE, AR_REPO, AR_REF,
 # LOGDIR ($B70_DATA/logs/ripple-quant), SCRATCH ($B70_DATA/scratch/ripple-quant, the selftest's directory).
 set -euo pipefail
@@ -59,7 +57,6 @@ QUANT_ROOT="${QUANT_ROOT:-${B70_DATA:?set B70_DATA, the data root}/quant}"
 LOGDIR="${LOGDIR:-${B70_DATA:?set B70_DATA, the data root}/logs/ripple-quant}"
 SCRATCH="${SCRATCH:-${B70_DATA:?set B70_DATA, the data root}/scratch/ripple-quant}"
 ATTN="${ATTN:-int4}"
-DEVICE="${DEVICE:-xpu}"
 CARD="${CARD:-1}"
 ITERS="${ITERS:-200}"
 NSAMPLES="${NSAMPLES:-128}"
@@ -100,13 +97,9 @@ disk_free_gb() { df -BG --output=avail "$1" | tail -1 | tr -dc 0-9; }
 # locked <cmd...>: the device's lock, then a memory-capped scope
 locked() {
   local cap=(systemd-run --user --scope -q -p "MemoryMax=${RAM_CAP_GB}G" -p MemorySwapMax=0)
-  if [ "$DEVICE" = xpu ]; then
-    # through the machine's card wrapper when B70_CARD_RUN names one (<wrapper> <card> -- <cmd>), else by affinity alone
-    if [ -n "${B70_CARD_RUN:-}" ]; then $B70_CARD_RUN "$CARD" -- "${cap[@]}" "$@"
-    else ZE_AFFINITY_MASK="$CARD" "${cap[@]}" "$@"; fi
-  else
-    ${B70_CPU_LOCK:+flock "$B70_CPU_LOCK"} "${cap[@]}" "$@"
-  fi
+  # through the machine's card wrapper when B70_CARD_RUN names one (<wrapper> <card> -- <cmd>), else by affinity alone
+  if [ -n "${B70_CARD_RUN:-}" ]; then $B70_CARD_RUN "$CARD" -- "${cap[@]}" "$@"
+  else ZE_AFFINITY_MASK="$CARD" "${cap[@]}" "$@"; fi
 }
 
 export_dir() { dirname "$(find "$OUT/export" -name config.json -printf '%d %p\n' 2>/dev/null | sort -n | head -1 | cut -d' ' -f2)"; }
@@ -122,7 +115,7 @@ attn_guard() {   # a run keeps its attention arm
 stage_quant() {
   mkdir -p "$OUT/work" "$OUT/resume"
   AR_WORK_SPACE="$OUT/work" AR_RESUME_DIR="$OUT/resume" locked "$VENVPY" "$Q/autoround_run.py" \
-    --model "$MODEL" --out "$OUT/export" --device "$DEVICE" --attn "$ATTN" --iters "$ITERS" \
+    --model "$MODEL" --out "$OUT/export" --attn "$ATTN" --iters "$ITERS" \
     --nsamples "$NSAMPLES" --seqlen "$SEQLEN" --batch-size "$BATCH" --gas "$GAS" --dataset "$DATASET"
 }
 
@@ -176,7 +169,7 @@ run_stages() {
   env_py
   ar_run_guard "$OUT" || exit 2
   attn_guard
-  echo "quantize_ripple: $(date -u +%FT%TZ) MODEL=$MODEL OUT=$OUT ATTN=$ATTN DEVICE=$DEVICE CARD=$CARD ITERS=$ITERS" \
+  echo "quantize_ripple: $(date -u +%FT%TZ) MODEL=$MODEL OUT=$OUT ATTN=$ATTN CARD=$CARD ITERS=$ITERS" \
        "NSAMPLES=$NSAMPLES SEQLEN=$SEQLEN BATCH=$BATCH GAS=$GAS DATASET=$DATASET auto-round $AR_COMMIT" \
        "(base ${AR_BASE:0:8}, $AR_REF)"
   for s in "${STAGES[@]}"; do
@@ -264,7 +257,7 @@ case "${1:-}" in
     env_py
     "$VENVPY" "$Q/make_tiny.py" "$W/tiny" --source "$MODEL"
     for arm in int4 bf16; do
-      MODEL="$W/tiny" OUT="$W/out-$arm" ATTN=$arm DEVICE=cpu ITERS=10 NSAMPLES=8 SEQLEN=128 BATCH=4 GAS=1 \
+      MODEL="$W/tiny" OUT="$W/out-$arm" ATTN=$arm ITERS=10 NSAMPLES=8 SEQLEN=128 BATCH=4 GAS=1 \
         RAM_CAP_GB=16 RELOAD=1 "$SELF" run
     done
     echo "RIPPLE SELFTEST: OK both arms ($W)" ;;

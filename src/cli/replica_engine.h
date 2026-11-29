@@ -110,6 +110,9 @@ class ReplicaEngine : public server::BatchEngineIface {
     uint32_t chunk_cap = 2048;   // the card's runtime::Engine::prefill_chunk_cap()
     server::BatchEngineIface* slots = nullptr;
     uint32_t tail = 0;           // the card's runtime::Engine::prefill_tail()
+    // run once on the card's thread before any other call (Qwen3.8-Flash-Next's requests: a "card" is one request of
+    // one engine, Qwen4ExpEngine::bind ties the thread to it)
+    std::function<void()> on_thread = {};
   };
   // `hooked`: the prefix cache is on (the serial server then hooks its engine, which cuts every chunk at a stride
   // end); `wide_stride`: the model's prefill passes it to runtime::prefill_chunk_rows (Qwen3.8: yes).
@@ -119,7 +122,10 @@ class ReplicaEngine : public server::BatchEngineIface {
     for (const Card& c : cards_)
       if ((c.engine == nullptr) == (c.slots == nullptr))
         throw std::invalid_argument("ReplicaEngine: a card needs one engine (single-sequence or slots)");
-    for (size_t i = 0; i < cards_.size(); ++i) workers_.push_back(std::make_unique<CardWorker>());
+    for (size_t i = 0; i < cards_.size(); ++i) {
+      workers_.push_back(std::make_unique<CardWorker>());
+      if (cards_[i].on_thread) workers_.back()->post(cards_[i].on_thread).get();
+    }
     // The slots, card by card; what the scheduler and the shared host store read once, from each card on its own
     // thread.
     for (uint32_t c = 0; c < cards_.size(); ++c) {

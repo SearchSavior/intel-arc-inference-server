@@ -20,9 +20,10 @@ size_t kv_rows_bytes(const model::Qwen4ExpDesc& d, uint32_t max_len) { return si
 }  // namespace
 
 #define Q4_PS persistent_sizes(d, p, dev, len)
-#define Q4_SS scratch_sizes(scratch ? *scratch : d, len, mtp ? kVerifyRows : kM)
+#define Q4_SS scratch_sizes(scratch ? *scratch : d, len, mtp ? mtp_rows : kM)
 Qwen4ExpBuffers::Qwen4ExpBuffers(l0::Context& ctx, const model::Qwen4ExpDesc& d, const model::Q4Placement& p,
-                                 uint32_t dev, uint32_t len, bool mtp, const model::Qwen4ExpDesc* scratch)
+                                 uint32_t dev, uint32_t len, bool mtp, const model::Qwen4ExpDesc* scratch,
+                                 uint32_t mtp_rows)
     : control(ctx, l0::MemKind::Shared, Q4_PS.control),
       kv(ctx, l0::MemKind::Device, Q4_PS.kv),
       kv_scale(ctx, l0::MemKind::Device, Q4_PS.kv_scale),
@@ -62,17 +63,18 @@ Qwen4ExpBuffers::Qwen4ExpBuffers(l0::Context& ctx, const model::Qwen4ExpDesc& d,
       placement(p),
       device(dev),
       max_len(len),
-      rows(mtp ? kVerifyRows : kM) {
+      rows(mtp ? mtp_rows : kM) {
   model::validate(p, d);
   if (len % d.idx_compress != 0)
     throw std::invalid_argument("Qwen4ExpBuffers: max_len " + std::to_string(len) + " is not whole indexer blocks");
   if (mtp) {   // the verify's pending GDN rows and (the PLE layer's device) its PLE rows
-    const VerifySizes vs = verify_sizes(d, p, dev);
+    const VerifySizes vs = verify_sizes(d, p, dev, mtp_rows);
     gdn_pend = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, vs.gdn_pend);
     if (holds_ple()) {
       ple_gated = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, vs.ple_gated);
       ple_gn = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, vs.ple_gn);
     }
+    if (vs.wide_idx) wide_idx = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, vs.wide_idx);
   }
 }
 #undef Q4_PS
@@ -131,6 +133,12 @@ void* Qwen4ExpBuffers::gdn_pend_layer(uint32_t layer) const {
   const uint32_t i = kind_index(desc, placement.first(device), layer);
   return static_cast<uint8_t*>(gdn_pend->ptr()) + size_t(i) * 2 * gdn_pend_layer_bytes(desc);
 }
+void* Qwen4ExpBuffers::wide_idx_layer(uint32_t layer) const {
+  require_kind(*this, layer, true, "wide_idx_layer");
+  if (!wide_idx) throw std::logic_error("Qwen4ExpBuffers::wide_idx_layer: no 16-row list rows");
+  const uint32_t i = kind_index(desc, placement.first(device), layer);
+  return static_cast<uint8_t*>(wide_idx->ptr()) + size_t(i) * rows * desc.idx_n() * 4;
+}
 
 size_t Qwen4ExpBuffers::bytes(gs::Group g) const {
   return gs::buffer_bytes<l0::Mem, PersistentSizes, ScratchSizes, VerifySizes>(*this, g);
@@ -148,8 +156,8 @@ const l0::Mem* snap_mem(const Qwen4ExpBuffers& b, const Qwen4ExpMtpBuffers* mtp,
 }
 
 // --- the MTP head's buffers ------------------------------------------------------------------------------
-#define Q4_MS mtp_sizes(d, len)
-Qwen4ExpMtpBuffers::Qwen4ExpMtpBuffers(l0::Context& ctx, const model::Qwen4ExpDesc& d, uint32_t len)
+#define Q4_MS mtp_sizes(d, len, rows)
+Qwen4ExpMtpBuffers::Qwen4ExpMtpBuffers(l0::Context& ctx, const model::Qwen4ExpDesc& d, uint32_t len, uint32_t rows)
     : hctl(ctx, l0::MemKind::Shared, Q4_MS.hctl),
       kv(ctx, l0::MemKind::Device, Q4_MS.kv),
       kv_scale(ctx, l0::MemKind::Device, Q4_MS.kv_scale),

@@ -51,6 +51,8 @@ class DFlashDrafter final : public TapDrafter {
                     uint32_t n) override;
   // the same beside any target (runtime::PipelineEngine's device 1) - runtime/tap_drafter.h.
   void attach_target(l0::Context& ctx, const loader::LoadedModel& target, const l0::Mem& control, uint32_t max_len) override;
+  // the same beside a target given by its parts (Qwen3.8-Flash-Next: device 0's embedding, the last device's head)
+  void attach_target(l0::Context& ctx, const DFlashTarget& target, const l0::Mem& control, uint32_t max_len);
   const DFlashDraftOut& draft_with(const std::function<void(l0::CmdList&)>& replay, uint32_t k, float temperature,
                                    uint64_t seed) override;
   void add_sessions(l0::Context& ctx, uint32_t n) override;

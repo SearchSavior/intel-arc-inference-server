@@ -105,6 +105,7 @@ int main(int argc, char** argv) {
         for (const auto& v : kd::tp_draft_variants(fmt, rank, 2, c)) all.insert(v);
   for (bool int8 : {false, true})
     for (const auto& v : kd::flash_next_draft_variants(int8)) all.insert(v);
+  for (const auto& v : kd::flash_next_draft_variants(true, true)) all.insert(v);
   for (bool int4 : {false, true})
     for (const auto& v : kd::inkling_dflash2_variants(int4)) all.insert(v);
   for (unsigned rank : {0u, 1u}) {

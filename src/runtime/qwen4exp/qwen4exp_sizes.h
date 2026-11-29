@@ -203,8 +203,8 @@ inline constexpr size_t kPfRingBytes = size_t(256) << 20;
 // Under pp a chunk with fewer rows reads its missed experts in place: its rows route to only part of a layer's experts
 // (512 x (1 - (1 - 10/512)^C): 57 % at 43 rows) where the ring copies the whole mirror. Measured 2026-11-18, whole
 // model at the 32k limit, ms ring / in place: 256 rows 982 / 470, 512 996 / 655, 1024 1004 / 900, 1536 1013 / 1135.
-// Under tp only a pair's two chunks use the ring (they share each copy): a chunk alone read in place at every length
-// measured (1536 rows 1423 / 1143 ms).
+// Under tp only a pair's two chunks use the ring (they share each copy), and only as pf_ring_staged says: a chunk alone
+// read in place at every length measured (1536 rows 1423 / 1143 ms).
 inline constexpr uint32_t kPfRingMinRows = 1280;
 // two cards (pp) walk each device's chunks in pairs that share each layer's copy (prefill_pair_pp), so a
 // pair uses the ring when its two chunks' rows together reach kPfRingMinRows (a chunk alone: C1 = 0) - the copy is
@@ -404,7 +404,15 @@ size_t pf_ring_bytes(const model::Qwen4ExpDesc& d);
 //     [4][2560], fh [16][2560] fp32) and the draft logits rows [3][vocab] fp32.
 // The plan carries all of it (plan(..., mtp)).
 inline constexpr uint32_t kMaxDraft = 3;                  // drafts an iteration: verify at M <= 4
-inline constexpr uint32_t kVerifyRows = kMaxDraft + 1;    // the decode scratch's rows with the head
+inline constexpr uint32_t kVerifyRows = kMaxDraft + 1;    // the verify lists' rows (the drafter's scratch rows)
+// The 16-row verify list (prompt lookup's long runs, one card and pp): with the head loaded the decode scratch, the
+// head's R and fusion rows, the PLE rows and the link hold kWideRows rows; the list checks kWideK drafts.
+inline constexpr uint32_t kWideRows = 16;
+inline constexpr uint32_t kWideK = kWideRows - 1;
+// The DFlash drafter's verify rows: up to kDfRows - 1 = 7 drafts a round - the 4-row lists, then the 8-row lists at
+// M = 5..8 (the 16-row list's form: their ring writes in the commit list). With the drafter the decode scratch, the PLE
+// rows, the indexer rows and the link hold kDfRows rows.
+inline constexpr uint32_t kDfRows = 8;
 // `pre_fc_norm_hidden`: vLLM's single RMS over the 4 x 2560 values (the only form).
 // draft attention: draft steps 1.. REUSE draft step 0's selection (vLLM's opt-in
 // index_share_for_mtp_iteration - it is not vLLM's default). The `fresh` arm (vLLM's default: select on
@@ -431,15 +439,17 @@ struct MtpSizes {
   size_t total() const { return gs::bytes(*this); }
 };
 static_assert(gs::sizes_problem<MtpSizes, SnapTensor>().empty(), gs::sizes_problem<MtpSizes, SnapTensor>());
-MtpSizes mtp_sizes(const model::Qwen4ExpDesc& d, uint32_t max_len);
+// `rows`: the verify rows the head's R and fusion rows hold (kWideRows with the 16-row list).
+MtpSizes mtp_sizes(const model::Qwen4ExpDesc& d, uint32_t max_len, uint32_t rows = kVerifyRows);
 // one GDN layer's pending rows at d's heads, gdn_step.cl's DEFERRED PR = 64 rows: kf bf16 [64][k heads][128],
 // v bf16 [64][v heads][128], {decay, beta} fp32 [64][v heads] - 1,073,152 B at 16 / 48 heads, 536,576 at the tp card's
 // 8 / 24 (kernels::gdn_pend_layer_bytes; qwen4exp_capture.cc holds them equal).
 size_t gdn_pend_layer_bytes(const model::Qwen4ExpDesc& d);
 // gdn_pend on a device: its GDN layers x 2 parities x gdn_pend_layer_bytes (a 64-byte line when it has none).
 size_t gdn_pend_bytes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev);
-// The verify's PLE rows on the PLE layer's device: gated, gn bf16 [kVerifyRows][10240] each (0 elsewhere).
-size_t ple_verify_bytes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev);
+// The verify's PLE rows on the PLE layer's device: gated, gn bf16 [rows][10240] each (0 elsewhere).
+size_t ple_verify_bytes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev,
+                        uint32_t rows = kVerifyRows);
 // With the MTP head, a device's verify state (Qwen4ExpBuffers' gdn_pend, ple_gated, ple_gn): the pending GDN
 // rows and the PLE rows, read only after the verify that wrote them (save_state refuses a pending verify).
 struct VerifySizes {
@@ -452,14 +462,21 @@ struct VerifySizes {
   [[=gs::state, =gs::KeptOnReset("read only after the verify that wrote them"),
     =gs::NotSnapshotted("save_state refuses a pending verify")]]
   size_t ple_gn = 0;
+  // The 16-row list's indexer rows, fp32 [its QSA layers][kWideRows][640]: the commit list writes the accepted rows'
+  // raw keys into each layer's tail ring from them (0 without the list).
+  [[=gs::state, =gs::KeptOnReset("read only after the verify that wrote them"),
+    =gs::NotSnapshotted("save_state refuses a pending verify")]]
+  size_t wide_idx = 0;
 };
 static_assert(gs::sizes_problem<VerifySizes, SnapTensor>().empty(), gs::sizes_problem<VerifySizes, SnapTensor>());
 static_assert(gs::snapshot_problem<SnapTensor, PersistentSizes, ScratchSizes, MtpSizes, VerifySizes>().empty(),
               gs::snapshot_problem<SnapTensor, PersistentSizes, ScratchSizes, MtpSizes, VerifySizes>());
-VerifySizes verify_sizes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev);
+VerifySizes verify_sizes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev,
+                         uint32_t rows = kVerifyRows);
 // What the head adds to a device's plan beyond its weights: gdn_pend, the PLE rows, (last device) MtpSizes, and the
 // decode scratch's extra rows (scratch_sizes at kVerifyRows less at 1).
-size_t mtp_device_state(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, uint32_t max_len);
+size_t mtp_device_state(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, uint32_t max_len,
+                        uint32_t rows = kVerifyRows);
 // The scratch's per-layer row offsets at `rows` rows a layer (1 without the head, kVerifyRows with it).
 inline size_t route_at_r(uint32_t layer, uint32_t rows) { return size_t(layer) * rows * kRouteWords * 4; }
 inline size_t list_at_r(uint32_t qsa_index, uint32_t rows) { return size_t(qsa_index) * rows * kListRow * 4; }
@@ -483,6 +500,14 @@ size_t link_bytes_rows(const model::Qwen4ExpDesc& d, uint32_t dev, uint32_t rows
 //     of q||gate||k||v (one slab + pf_gemm), the indexer (2), pf_attn_prep_q16, q4_qsa_prep _PF, q4_qsa_ring: 1 + 25
 size_t verify_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, uint32_t M);
 size_t verify_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t M);
+// The 16-row list (and an 8-row one, M = 5..8) on a device: the verify list's walk at M rows with two more MoE
+// launches a layer (the schedule and the combine), with the head (`head`) its KV pass 10 + M on the last device; the
+// QSA layers' and the PLE layer's ring writes move to the commit list: commit_device_launches - one q4_qsa_ring a
+// QSA layer, q4_pf_ple_ring on the PLE layer's device, the head's q4_qsa_ring on the last.
+size_t wide_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev,
+                            uint32_t M = kWideRows, bool head = true);
+size_t commit_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev,
+                              bool head = true);
 size_t draft_launches(bool select);
 inline uint32_t mtp_prefill_rows(uint32_t pos, uint32_t C) { return pos == 0 ? C - 1 : C; }
 size_t mtp_prefill_launches(uint32_t pos, uint32_t C);
@@ -553,11 +578,17 @@ size_t snap_tensor_bytes(const model::Qwen4ExpDesc& d, const model::Q4Placement&
 // Under `--spec dflash` the MTP head is not loaded: on the last device (under pp: device 1, beside the output head)
 // the drafter's weights (loader::dflash_weight_bytes at its load format) and its buffers - the ring, the taps' rows,
 // the RoPE table and the draft list's scratch, the whole of runtime::dflash::sizes - go into DevicePlan::drafter in
-// place of the head's weights and MtpSizes. The verify rows (the kVerifyRows scratch, gdn_pend, the PLE rows) stay:
-// the 4-row verify lists are the same. The drafter's bytes lower the expert budget's cache on its card.
+// place of the head's weights and MtpSizes. The verify rows (the scratch, gdn_pend, the PLE and indexer rows) are
+// kDfRows: the 4-row verify lists and the 8-row ones. The drafter's bytes lower the expert budget's cache on its card.
 // `dflash` is the drafter's descriptor (the loader arm holds it to kernels::dflash::kFlashNext); null = no drafter.
+// The served form: the drafter's weights, the 2-bit copy of the int8 head its draft list scans (runtime::dflash::
+// drafter_plan's candidate term), its buffers with the candidate rows, and the prompt's tap staging (df_staging_bytes).
 size_t dflash_plan_bytes(const model::DFlashDesc& d, uint32_t target_hidden, uint32_t head_rows, uint32_t max_len,
                          loader::DraftFormat f);   // its weights + buffers
+// the prefill's tap staging on the drafter's device: the drafter's window of rows of [taps][hidden] bf16
+inline size_t df_staging_bytes(uint32_t hidden, uint32_t taps, uint32_t window) {
+  return size_t(window) * taps * hidden * 2;
+}
 
 // --- the split by bytes (the pipeline-parallel rule) ---------------------------------------------------------------------
 // layer_bytes[l] = loader::q4_layer_bytes(d, l).total() + its state at max_len (QSA: KV, keys, tail; GDN:
@@ -705,6 +736,9 @@ inline constexpr uint32_t kTpOutSlices = 4;   // kernels::qwen4exp::kTpOutS
 // Qwen4ExpTpEngine::Card's own allocations beside its Qwen4ExpBuffers, one of each name (qwen4exp_tp_card.h) -
 // the two crossings' landings and counters, the MoE's slots fp32 [11][rows][2560] (rows: kVerifyRows with the MTP head;
 // the plan counted one row before), the state words, and on the card without the head its draft winner's Control.
+// With the MTP head also the 16-row list's own two crossings (`_w`: landings laid out at 16 rows, their counters - both
+// cards run the same lists in order, so the separate counters stay level): out_proj / o_proj's as the narrow one's, the
+// MoE's the cards' fp32 partials [16][11][2560] as one row block of 11 x 2560 words.
 struct TpCardSizes {
   [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("a landing slot is read only in the step that filled it")]] size_t land_o = 0;
   [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("a landing slot is read only in the step that filled it")]] size_t land_m = 0;
@@ -715,6 +749,12 @@ struct TpCardSizes {
   [[=gs::scratch]] size_t slots = 0;
   [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("a step's first failure, read after its fence")]] size_t state = 0;
   [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("each draft step writes its winner")]] size_t dctl = 0;
+  [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("a landing slot is read only in the step that filled it")]] size_t land_ow = 0;
+  [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("a landing slot is read only in the step that filled it")]] size_t land_mw = 0;
+  [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("both cards' counters advance together; a restore keeps them")]] size_t ctr_sow = 0;
+  [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("both cards' counters advance together; a restore keeps them")]] size_t ctr_fow = 0;
+  [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("both cards' counters advance together; a restore keeps them")]] size_t ctr_smw = 0;
+  [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("both cards' counters advance together; a restore keeps them")]] size_t ctr_fmw = 0;
   size_t total() const { return gs::bytes(*this); }
 };
 static_assert(gs::sizes_problem<TpCardSizes, SnapTensor>().empty(), gs::sizes_problem<TpCardSizes, SnapTensor>());
@@ -763,17 +803,23 @@ inline uint32_t tp_rows_cut(uint32_t C) { return C / 2; }
 // keys and the PLE state whole, the decode (and prefill) scratch at the card's shapes - with the embedding whole where
 // p.holds_embed, the final mixer and lm_head's vocabulary half on both, and with `mtp` the verify rows and GDN pending
 // rows on both and the head whole where p.holds_mtp (its buffers, and the decode scratch at one card's widths there: the
-// head's layer runs at one card's shapes); `link` the crossing.
+// head's layer runs at one card's shapes); `link` the crossing. With `dflash` (the drafter in place of the head) the
+// verify rows on both cards as with the head, and on card 1 the drafter (dflash_plan_bytes) and the full-vocabulary
+// int8 head it reads (tp_drafter_head_bytes) in `drafter`.
 std::vector<DevicePlan> tp_plan(const model::Qwen4ExpDesc& one, const model::Q4Placement& p, uint32_t max_len,
                                 bool int8_head, bool mtp, bool debug_tap = false, bool prefill = false,
-                                uint32_t pf_rows = kPfC);
+                                uint32_t pf_rows = kPfC, const model::DFlashDesc* dflash = nullptr,
+                                loader::DraftFormat df_format = loader::DraftFormat::Int8);
+// The drafter's target head under tp on card 1: the whole int8 head (both cards' vocabulary halves, rows and scales).
+size_t tp_drafter_head_bytes(const model::Qwen4ExpDesc& one);
 // The routed-expert budget under tp: expert_budget's fields with each card's cache over every layer, expert_bytes a
 // half expert (1,305,600 B), routed_total both cards' halves of every expert (f() their mean), and the reads a card's
 // (read_routed R / 2, read_non_routed its D: the hyper-connections, router, indexer and PLE whole, the rest halved).
 ExpertBudget tp_expert_budget(const model::Qwen4ExpDesc& one, const model::Q4Placement& p, uint32_t max_len,
                               bool int8_head, bool mtp, bool prefill,
                               const std::array<size_t, kPpDevices>& device_bytes, size_t reserve,
-                              uint32_t pf_rows = kPfC);
+                              uint32_t pf_rows = kPfC, const model::DFlashDesc* dflash = nullptr,
+                              loader::DraftFormat df_format = loader::DraftFormat::Int8);
 // Card `rank`'s resident experts: fill_tier over that card's cache alone - the same profile and rank order on both
 // cards, so the smaller card's set is a prefix of the other's in every layer.
 ExpertTier tp_fill_tier(const model::Qwen4ExpDesc& one, const ExpertBudget& b, uint32_t rank,
@@ -785,6 +831,10 @@ size_t tp_device_launches(const model::Qwen4ExpDesc& one);
 // a card's verify list at M rows - the decode list's with the PLE layer's q4_pf_ple at M > 1 (+2) and,
 // on the head's card, the head's KV pass (10 + M), as one card's verify_device_launches adds them.
 size_t tp_verify_launches(const model::Qwen4ExpDesc& one, uint32_t M, bool head);
+// a card's 16-row list (and an 8-row one, M = 5..8): the decode list's walk plus, a layer, the MoE's plan and its
+// crossing's send and sum (+3), the PLE block's gate and conv in place of the block (+1, no ring launch), and the head's
+// KV pass at M rows on its card.
+size_t tp_wide_launches(const model::Qwen4ExpDesc& one, uint32_t M, bool head);
 // The card without the head's half of a draft step's lm_head: the wait, the peer's x copied in, gemv_i8w, tp_argmax x 2,
 // its half's draft_prob x 2.
 inline constexpr size_t kTpDraftHeadLaunches = 5;

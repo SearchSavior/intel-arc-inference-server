@@ -1,0 +1,177 @@
+// The PLE table read from the drive on demand (loader/qwen4exp_ple_reader.h), host only.
+//
+//   1. a test-written int8 file in ple_int8.py's format (3 heads of ~30k rows, bf16 scales; the q tensors start off a
+//      page), written beside the test (a drive: O_DIRECT, which tmpfs refuses): every row of a ticket through the
+//      reader byte-equal to Q4PleHost::read_row - the first and last row of each head, every row that straddles a page
+//      end, random rows - and a ticket with repeated rows; the same rows again come from the row cache (hits counted)
+//      and are equal; a read delayed by the test hook still lands; a shard cut short after the host opened it is
+//      refused naming it;
+//   2. where the real snapshot exists (argv[1], the Hugging Face id by default; else SKIP of this part only): 4,096
+//      random positions' rows (q4_ple_ids over random tokens) and every head's first and last row byte-equal to
+//      read_row; the drive's rotational flag and the reader's counters printed.
+#include <unistd.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "check.h"
+#include "common/bf16.h"
+#include "loader/qwen4exp_ple.h"
+#include "loader/qwen4exp_ple_hash.h"
+#include "loader/qwen4exp_ple_reader.h"
+#include "loader/snapshot.h"
+#include "model/qwen4exp.h"
+#include "safetensors_writer.h"
+
+namespace {
+
+namespace fs = std::filesystem;
+using safetensors_writer::Tensor;
+using safetensors_writer::Tensors;
+
+template <class T>
+Tensor make(const std::string& dtype, std::vector<uint64_t> shape, const std::vector<T>& v) {
+  Tensor t{dtype, std::move(shape), std::vector<uint8_t>(v.size() * sizeof(T))};
+  std::memcpy(t.bytes.data(), v.data(), t.bytes.size());
+  return t;
+}
+
+uint8_t marker(uint32_t h, uint64_t r, uint32_t i) { return uint8_t((h * 131 + r * 7 + i * 13 + (r >> 8)) & 0xFF); }
+
+// 3 heads after base 30000 (primes of ~30k rows), dim 160, bf16 scales; row r of head h holds marker(h, r, i).
+void write_file(const fs::path& dir, const std::vector<uint64_t>& p) {
+  Tensors ts;
+  for (uint32_t h = 0; h < p.size(); ++h) {
+    std::vector<uint8_t> q(size_t(p[h]) * 160);
+    std::vector<uint16_t> s(p[h]);
+    for (uint64_t r = 0; r < p[h]; ++r) {
+      for (uint32_t i = 0; i < 160; ++i) q[size_t(r) * 160 + i] = marker(h, r, i);
+      s[r] = common::f32_to_bf16(0.25f + float(r % 97) / 128.0f);
+    }
+    ts["ple.h" + std::to_string(h) + ".q"] = make("I8", {p[h], 160}, q);
+    ts["ple.h" + std::to_string(h) + ".s"] = make("BF16", {p[h]}, s);
+  }
+  const auto i64 = [](const std::vector<uint64_t>& v) {
+    std::vector<int64_t> o(v.begin(), v.end());
+    return make("I64", {o.size()}, o);
+  };
+  const model::Qwen4ExpDesc& d = model::qwen4exp();
+  const auto m = loader::q4_ple_multipliers(d.vocab, d.ngram, 0, d.ple_seed);
+  ts["ple.layer_multipliers"] = i64({m.begin(), m.end()});
+  ts["ple.ngram_heads_vocab_sizes"] = i64(p);
+  ts["ple.ngram_heads_offsets"] = i64(loader::q4_ple_offsets(p));
+  safetensors_writer::write_checkpoint(dir, ts, "ple_int8-00001-of-00001.safetensors", {{"rule", "row-int8-spec9"}});
+}
+
+// Every position of `ids` (heads per position) through one ticket, compared with read_row.
+void check_ticket(loader::Q4PleReader& rd, const loader::Q4PleHost& h, const std::vector<uint64_t>& ids) {
+  const uint32_t H = h.heads(), D = h.dim();
+  const size_t n = ids.size() / H;
+  std::vector<uint8_t> got(ids.size() * D, 0xA5), want(D), scale(4);
+  rd.collect(rd.issue(ids.data(), n, got.data()));
+  for (size_t j = 0; j < ids.size(); ++j) {
+    const uint32_t hd = uint32_t(j % H);
+    h.read_row(hd, ids[j] - h.offsets[hd], reinterpret_cast<int8_t*>(want.data()), scale.data());
+    if (std::memcmp(got.data() + j * D, want.data(), D) != 0)
+      std::fprintf(stderr, "head %u row %llu differs from read_row\n", hd, (unsigned long long)(ids[j] - h.offsets[hd]));
+    CHECK(std::memcmp(got.data() + j * D, want.data(), D) == 0);
+  }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  // --- 1. the test-written file ----------------------------------------------------------------------------------
+  const std::vector<uint64_t> p = loader::q4_ple_primes(30000, 3, 0);
+  const fs::path dir = fs::current_path() / ("qwen4exp_ple_reader_test_" + std::to_string(::getpid()));
+  fs::create_directories(dir);
+  write_file(dir, p);
+  {
+    const loader::Q4PleHost h(dir.string());
+    CHECK(h.q_offset(0) % 4096 != 0);   // the data starts off a page, as the real shards'
+    loader::Q4PleReader rd(h, 16, 4096);
+    std::vector<uint64_t> ids;
+    // first, last and every straddling row of each head; rows are padded to whole positions with head-h rows
+    std::vector<std::vector<uint64_t>> rows(3);
+    for (uint32_t hd = 0; hd < 3; ++hd) {
+      rows[hd] = {0, p[hd] - 1};
+      for (uint64_t r = 0; r < p[hd]; ++r) {
+        const uint64_t at = h.q_offset(hd) + r * 160;
+        if (at / 4096 != (at + 159) / 4096) rows[hd].push_back(r);
+      }
+    }
+    size_t straddlers = 0;
+    for (uint32_t hd = 0; hd < 3; ++hd) straddlers += rows[hd].size() - 2;
+    CHECK(straddlers > 100);
+    std::mt19937_64 rng(7);
+    for (uint32_t hd = 0; hd < 3; ++hd)
+      while (rows[hd].size() < 6000) rows[hd].push_back(rng() % p[hd]);
+    for (size_t k = 0; k < 6000; ++k)
+      for (uint32_t hd = 0; hd < 3; ++hd) ids.push_back(h.offsets[hd] + rows[hd][k % rows[hd].size()]);
+    check_ticket(rd, h, ids);
+    // repeated rows within a ticket
+    std::vector<uint64_t> rep;
+    for (int k = 0; k < 40; ++k)
+      for (uint32_t hd = 0; hd < 3; ++hd) rep.push_back(h.offsets[hd] + (k % 3) * 1000 + hd);
+    check_ticket(rd, h, rep);
+    // the same rows again: from the row cache, equal
+    rd.reset_counters();
+    check_ticket(rd, h, rep);
+    const loader::Q4PleReader::Counters c = rd.counters();
+    CHECK_EQ(c.hits, c.rows);
+    CHECK_EQ(c.reads, uint64_t(0));
+    // a delayed read still lands
+    rd.set_read_delay_us(3000);
+    std::vector<uint64_t> fresh;
+    for (uint32_t hd = 0; hd < 3; ++hd) fresh.push_back(h.offsets[hd] + p[hd] / 2 + 17);
+    check_ticket(rd, h, fresh);
+    std::printf("synthetic: %zu rows checked (%zu straddlers); %s\n", ids.size() + 2 * rep.size() + fresh.size(),
+                straddlers, rd.line().c_str());
+    // a shard cut short after the host opened it: refused naming it
+    fs::resize_file(h.q_path(0), h.q_offset(0) + 1000);
+    bool refused = false;
+    try {
+      loader::Q4PleReader cut(h, 2, 64);
+    } catch (const std::exception& e) {
+      refused = std::string(e.what()).find("ple_int8-00001-of-00001.safetensors") != std::string::npos;
+      std::printf("cut shard refused: %s\n", e.what());
+    }
+    CHECK(refused);
+  }
+  fs::remove_all(dir);
+
+  // --- 2. the real snapshot, sampled -------------------------------------------------------------------------------
+  const std::string arg = argc > 1 ? argv[1] : "urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ";
+  std::string ple;
+  try {
+    ple = loader::q4_ple_dir(loader::resolve_snapshot(arg));
+  } catch (const std::exception& e) {
+    std::printf("the real table: SKIP (%s)\n", e.what());
+    std::printf("PASS\n");
+    return 0;
+  }
+  const loader::Q4PleHost h(ple);
+  std::string dev;
+  const bool rot = loader::q4_ple_rotational(h.q_path(0), &dev);
+  loader::Q4PleReader rd(h);
+  const model::Qwen4ExpDesc& d = model::qwen4exp();
+  const auto mult = loader::q4_ple_multipliers(d.vocab, d.ngram, 0, d.ple_seed);
+  std::mt19937 rng(11);
+  std::vector<uint64_t> ids;
+  for (uint32_t hd = 0; hd < h.heads(); ++hd) ids.push_back(h.offsets[hd]);
+  for (uint32_t hd = 0; hd < h.heads(); ++hd) ids.push_back(h.offsets[hd] + h.rows(hd) - 1);
+  for (int k = 0; k < 4096; ++k) {
+    const auto row = loader::q4_ple_ids(rng() % d.vocab, rng() % d.vocab, rng() % d.vocab, mult, h.sizes, h.offsets);
+    ids.insert(ids.end(), row.begin(), row.end());
+  }
+  check_ticket(rd, h, ids);
+  std::printf("the real table (%s, %s%s): %zu rows checked; %s\n", ple.c_str(), dev.c_str(),
+              rot ? ", rotational" : "", ids.size(), rd.line().c_str());
+  std::printf("PASS\n");
+  return 0;
+}

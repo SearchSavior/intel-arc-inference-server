@@ -13,9 +13,10 @@
 //   off            no proposer.
 //   mtp            the checkpoint's MTP head: K <= --spec-max (1..3, default 3) per iteration, chosen per request
 //                  from its own acceptance (the Qwen family and Qwen3.8-Flash-Next).
-//   dflash         the DFlash drafter (Qwen3.8 only; --draft-model PATH, required: no default
+//   dflash         the DFlash drafter (Qwen3.8: --draft-model PATH, required: no default
 //                  drafter, cli/dflash_args.h check_flags says which two): K <= --spec-max (1..7,
-//                  default 7) drafts a block.
+//                  default 7) drafts a block. Qwen3.8-Flash-Next: its DFlash 2 drafter from the HF cache unless
+//                  --draft-model names one (cli/qwen4exp_serve.h), the same K.
 //                  b70-serve on one card folds prompt lookup into it, as it does
 //                  into the MTP head: prompt lookup is on inside every proposer, with no value or switch of its own.
 //
@@ -75,9 +76,9 @@ inline Spec resolve_spec(const std::string& arg, SpecFamily family, const std::s
                              " (b70-serve serves --spec dflash for Kolibri-1 with its DSpark drafter)");
   }
   if (dflash) {
-    if (family != SpecFamily::Qwen)
-      throw std::runtime_error("--spec " + v + " is built for Qwen3.8 beside its drafter; " + model +
-                               " has none");
+    if (family != SpecFamily::Qwen && family != SpecFamily::Qwen4Exp)
+      throw std::runtime_error("--spec " + v + " is built for Qwen3.8 and Qwen3.8-Flash-Next beside their drafters; " +
+                               model + " has none");
     if (have_max && (max == 0 || max > 7))
       throw std::runtime_error("--spec-max with --spec " + v + " expects 1..7 (the drafter's block of 8)");
     s.kind = SpecKind::DFlash;

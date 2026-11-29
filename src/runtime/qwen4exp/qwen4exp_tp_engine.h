@@ -21,6 +21,7 @@
 #include "runtime/qwen4exp/qwen4exp_capture.h"   // MtpBinding
 #include "runtime/qwen4exp/qwen4exp_cpu_experts.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"   // SnapRun, kMaxDraft
+#include "runtime/tap_drafter.h"
 #include "runtime/tp_protocol.h"
 
 // Qwen3.8-Flash-Next decode with tensor parallelism over two B70s (`--parallel tp`) - Qwen3.8's
@@ -53,6 +54,24 @@
 // cross-device event between the two lists); the host merges the two winners. A plain step is verify(0) + commit (the
 // GDN slots), as on one card.
 //
+// the DFlash drafter (`drafter`, in place of the head; whole on card 1, its target the full int8 head
+// card 1 also holds - the caller builds it from both halves): the verify lists at M = 1..4 without the head's KV pass,
+// card 1's also writing the drafter's taps (the mean of H's four streams after each tap layer - H is replicated, so
+// card 1 alone taps every layer); draft_tap runs the drafter on card 1 and its drafts go into both Controls; commit
+// projects the committed rows into the drafter's ring (deferred into the next draft's submit); the prefill taps the
+// prompt's last window() positions on card 1 a chunk at a time and projects them; the snapshots carry the ring.
+//
+// The 16-row verify list (prompt lookup's long runs, Qwen4ExpEngine's contract): each card's list at 16 rows - its
+// halves at the card's shapes, the replicated rows as one card's 16-row list - over its own two crossings (landings laid
+// out at 16 rows, their own counters), the MoE's partials summed between the down and the finish; the host merges 16
+// rows of the two vocabulary halves (Control::wide_out, the values in deep_out). Its commit list a card writes the
+// accepted rows' ring slots (each card's indexer tails and PLE rings, the head's tail on card 1).
+//
+// The 8-row verify lists (the drafter's 4..7 drafts; with the head for its tests only: Q4TpOptions::eight_rows): the
+// 16-row list's form at M = 5..8 rows over the same crossings, their ids in Control::cur_token / out_token (the host
+// merges each row's two halves from out_value) and copied to wide_cur for the PLE gather and the commit list, which
+// writes their accepted rows' ring slots as the 16-row list's.
+//
 // prefill (defined in b70_qwen4exp_prefill: qwen4exp_tp_prefill.cc, the one-card engine's
 // arrangement): each chunk of at most kPfC positions is the tensor-parallel walk (qwen4exp_prefill.h, Q4TpPrefill) on
 // both cards' immediate prefill lists - two crossings a layer, card to card copies and cross-device events - then a
@@ -67,13 +86,15 @@ struct Q4TpOptions {
   uint32_t timeout_ms = 30000;                  // one step's fence wait
   uint32_t spin_limit = tp::kDefaultSpinLimit;  // flag loads a wait spins before it gives up
   bool per_row_moe = false;                     // tests / probes only: CaptureOptions::force_per_row_moe
+  bool eight_rows = false;                      // tests / probes only: CaptureOptions::eight_rows (with the head)
 };
 
 class Qwen4ExpTpEngine {
  public:
   // `d1` is a view of d0's context; both cards must access each other's memory. `model` was loaded at the tp placement.
   Qwen4ExpTpEngine(l0::Context& d0, l0::Context& d1, loader::Q4LoadedModel model, uint32_t max_len,
-                   const Q4TpOptions& opt = {}, CpuExperts::Mode cpu_experts = CpuExperts::Mode::Off);
+                   const Q4TpOptions& opt = {}, CpuExperts::Mode cpu_experts = CpuExperts::Mode::Off,
+                   TapDrafter* drafter = nullptr);
   ~Qwen4ExpTpEngine();
   Qwen4ExpTpEngine(const Qwen4ExpTpEngine&) = delete;
   Qwen4ExpTpEngine& operator=(const Qwen4ExpTpEngine&) = delete;
@@ -165,19 +186,54 @@ class Qwen4ExpTpEngine {
   const std::vector<uint32_t>& draft_ids() const { return draft_ids_; }
   void verify(uint32_t k);
   const uint32_t* verify_ids() const;
-  void commit(uint32_t j, uint32_t next_token)
+  // The 16-row list: verify(kWideK) checks 15 drafts set by set_draft_input (i up to kWideK - 1), verify_ids() then
+  // holds its 16 merged argmaxes and commit(j, t) takes j up to 15. max_wide_k(): kWideK where the list is built and
+  // its 16 rows fit at pos, else 0.
+  static constexpr uint32_t kWideK = runtime::qwen4exp::kWideK;
+  bool wide_built() const { return wide_; }
+  uint32_t max_wide_k() const;
+  // Probes only: both cards' 16-row list (M = kWideRows; drafts the pending id), an 8-row one (M = 5..8) or the verify
+  // list at M rows rebuilt with a timestamp event a launch, replayed `replays` times (each then committed at j 0): each
+  // launch's mean device time in us, labelled "d<card> <label>", and (a wide-form list) "host wall ms" (in us).
+  std::vector<std::pair<std::string, double>> profile_wide(uint32_t replays, uint32_t M = kWideRows);
+  // `defer_projection` (the drafter): its projection of the committed rows runs at the front of the next draft_tap's
+  // submit (every other call that reads or rewrites the taps or the ring runs it first).
+  void commit(uint32_t j, uint32_t next_token, bool defer_projection = false)
     pre(next_token < model_.desc.vocab);
   void set_draft_input(uint32_t i, uint32_t id);
   void read_draft_logits_into(float* host, uint32_t i);
+
+  // --- the DFlash drafter (see the header) -------------------------------------------------
+  TapDrafter* tap_drafter() const { return drafter_; }
+  // The deepest k a drafter's round verifies (its max_k within the 4-row lists, or the 8-row ones where they are
+  // built); 0 without a drafter.
+  uint32_t max_draft() const { return drafter_ ? std::min(eight_ ? kDfRows - 1 : kMaxDraft, drafter_->max_k()) : 0; }
+  // The 8-row verify lists (see the header): verify(k) at k = 4..7 runs list M = k + 1.
+  static constexpr uint32_t kDfRows = runtime::qwen4exp::kDfRows;
+  bool eight_built() const { return eight_; }
+  // The drafter's block of k drafts at pos (1 <= k <= max_verify_k()) into both cards' cur_token[1..k]; the readback.
+  const dflash::DFlashDraftOut& draft_tap(uint32_t k, float temperature, uint64_t seed);
+  bool tap_samples() const { return drafter_ && drafter_->samples(); }
+  uint64_t drafter_key() const { return drafter_ ? drafter_->key() : 0; }
+  const l0::Mem& control_block(uint32_t card) const;   // card 1's: the drafter's draft list binds it
+  size_t drafter_bytes() const;   // the drafter's weights, buffers and prompt tap staging on card 1
 
  private:
   struct Card;
   void submit(CapturedStep* l0, CapturedStep* l1);
   void merge_heads();   // the two cards' head halves into both Controls, each row (the larger value, ties to card 0)
   void require_mtp(const char* what) const;
+  void require_spec(const char* what) const;   // the head or the drafter
+  bool spec_on() const { return mtp_ != nullptr || drafter_ != nullptr; }
+  // n staged tap rows at `staging` (card 1, [row][tap][hidden]) at positions pos .. pos + n - 1 into the drafter's
+  // ring, 8 rows a replay of its projection list (the prefill calls it).
+  void drafter_project(const void* staging, uint32_t pos, uint32_t n);
+  void flush_projection();   // a deferred commit's projection, now (card 1)
   void step_plain();    // one decode step: both cards' M = 1 lists
   void mtp_step1();     // the head's plain token: verify(0) + commit(0), or at pos 0 the plain list and R_0
   void flush_gdn();      // the rows the last commit left replayed into gdn_state on both cards (flush lists)
+  // a wide-form list at M rows (16, or 5..8); null: the cards' own lists
+  void verify_wide(uint32_t M, CapturedStep* l0 = nullptr, CapturedStep* l1 = nullptr);
   [[noreturn]] void fail(const std::string& what);
   void ple_init();
   void expert_check();
@@ -199,7 +255,16 @@ class Qwen4ExpTpEngine {
   MtpBinding mtp_bind_;
   std::unique_ptr<l0::SyncEvent> draft_ev_;
   static constexpr uint32_t kNoVerify = ~0u;
-  uint32_t verify_k_ = kNoVerify, verify_pos_ = 0;
+  uint32_t verify_k_ = kNoVerify, verify_pos_ = 0, last_verify_m_ = 0;
+  bool wide_ = false;        // the 16-row list is built
+  bool eight_ = false;       // the 8-row lists are built
+  bool rings_ = false;       // the last verify was a wide-form list: its commit runs the commit list
+  TapDrafter* drafter_ = nullptr;      // on card 1, borrowed
+  l0::CmdList* df_pending_ = nullptr;  // a deferred commit's projection list
+  // the prefill's tap staging on card 1: the drafter's window() rows of [taps][hidden] bf16
+  [[=gs::Outside("the drafter's prompt tap staging: the plan's drafter term counts it")]]
+  std::unique_ptr<l0::Mem> df_staging_;
+  uint32_t wide_x0_ = 0;     // its row 0 id (the commit list's PLE ring reads wide_cur[0])
   [[=gs::Outside("pinned host memory: outside the device plan")]] std::unique_ptr<l0::Mem> host_rows_;
   // One one-card snapshot run's pieces on the cards: (card, device pointer, host offset within the run, bytes).
   struct Piece {

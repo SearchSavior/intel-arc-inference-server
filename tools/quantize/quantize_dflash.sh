@@ -22,7 +22,7 @@
 #            forward (tools/quantize/dflash/model.py = tools/oracle/dflash_ref.py's, batched): W4A16, group 64,
 #            symmetric, auto_round:auto_gptq, ITERS (200) sign-SGD iterations, NSAMPLES (128) samples of
 #            ANCHORS (32) blocks of 8 at the recordings' continuation positions, BATCH (8), seed 42, no
-#            quant_lm_head; on card CARD, or the CPU (DEVICE=cpu, the CPU lock B70_CPU_LOCK when set). Restarts from
+#            quant_lm_head; on card CARD. Restarts from
 #            the beginning after a stop (the raw export moved to $B70_DATA/trash/<date>).
 #   export   tools/quantize/dflash/finalize.py: checkpoint names, unpacked tensors bitwise the source's, the
 #            source's config.json + quantization_config, dflash_recipe.json, README.md with the provenance
@@ -57,7 +57,7 @@
 # Overridables (environment): DRAFTER (z-lab/Qwen3.8-27B-DFlash2 or a snapshot dir), TARGET
 # (urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ or a dir), RECORDINGS (space-separated dirs), QUANT_ROOT
 # ($B70_DATA/quant), OUT (default: the run `dflash-current` points at, else a new dated one), TAPS ($WORK/taps;
-# another run's taps dir to reuse it), DEVICE (xpu: card CARD | cpu), CARD (1), ITERS, NSAMPLES, ANCHORS, BATCH,
+# another run's taps dir to reuse it), CARD (1), ITERS, NSAMPLES, ANCHORS, BATCH,
 # CONTEXT (2304 context rows), RAM_CAP_GB (64), RAM_MIN_GB (40), DISK_MIN_GB (20), PROBE, VENVPY, SITE, AR_REPO, AR_REF,
 # LOGDIR ($B70_DATA/logs/dflash-quant).
 set -euo pipefail
@@ -80,7 +80,6 @@ INK_SRC="${INK_SRC:-${B70_DATA:-$HOME/b70}/venvs/inkling2-src}"   # a transforme
 RECORDINGS="${RECORDINGS:-${B70_DATA:?set B70_DATA, the data root}/logs/opencode-session-int8 ${B70_DATA:?set B70_DATA, the data root}/logs/opencode-session}"
 QUANT_ROOT="${QUANT_ROOT:-${B70_DATA:?set B70_DATA, the data root}/quant}"
 LOGDIR="${LOGDIR:-${B70_DATA:?set B70_DATA, the data root}/logs/dflash-quant}"
-DEVICE="${DEVICE:-xpu}"
 CARD="${CARD:-1}"
 ITERS="${ITERS:-200}"
 NSAMPLES="${NSAMPLES:-128}"
@@ -133,11 +132,7 @@ card_run() {
 # locked <cmd...>: the device's lock, then a memory-capped scope
 locked() {
   local cap=(systemd-run --user --scope -q -p "MemoryMax=${RAM_CAP_GB}G" -p MemorySwapMax=0)
-  if [ "$DEVICE" = xpu ]; then
-    card_run "${cap[@]}" "$@"
-  else
-    ${B70_CPU_LOCK:+flock "$B70_CPU_LOCK"} "${cap[@]}" "$@"
-  fi
+  card_run "${cap[@]}" "$@"
 }
 
 to_trash() {   # move a leftover aside to $B70_DATA/trash (nothing is deleted)
@@ -197,7 +192,7 @@ stage_quant() {
   [ -e "$WORK/raw" ] && to_trash "$WORK/raw"
   env_py
   AR_WORK_SPACE="$WORK/ar-work" locked "$VENVPY" "$Q/autoround_run.py" --drafter "$DSNAP" --target "$TSNAP" \
-    --taps "$TAPS" --out "$WORK/raw" --device "$DEVICE" --iters "$ITERS" --nsamples "$NSAMPLES" \
+    --taps "$TAPS" --out "$WORK/raw" --iters "$ITERS" --nsamples "$NSAMPLES" \
     --anchors "$ANCHORS" --batch-size "$BATCH" --seed "$SEED" --context "$CONTEXT"
 }
 
@@ -235,7 +230,7 @@ run_stages() {
   ar_resolve || exit 2; ar_run_guard "$WORK" || exit 2
   DSNAP=$(snapshot "$DRAFTER"); TSNAP=$(snapshot "$TARGET")
   echo "quantize_dflash: $(date -u +%FT%TZ) MODEL=$MODEL DRAFTER=$DRAFTER ($DSNAP) TARGET=$TARGET ($TSNAP) OUT=$OUT" \
-       "TAPS=$TAPS DEVICE=$DEVICE CARD=$CARD ITERS=$ITERS NSAMPLES=$NSAMPLES ANCHORS=$ANCHORS BATCH=$BATCH" \
+       "TAPS=$TAPS CARD=$CARD ITERS=$ITERS NSAMPLES=$NSAMPLES ANCHORS=$ANCHORS BATCH=$BATCH" \
        "auto-round $AR_COMMIT (base ${AR_BASE:0:8}, $AR_REF)"
   for s in "${STAGES[@]}"; do
     [ "$s" = "$from" ] && hit=1

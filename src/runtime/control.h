@@ -37,7 +37,8 @@ struct Control {
   uint32_t wide_cur[16];
   uint32_t wide_out[16];
   // the 32- and 64-row verify lists' ids (their embed_gather reads CTRL_CUR 64, their argmax writes
-  // CTRL_OUT 128; every other list keeps its offsets): deep_cur[0..63] in, deep_out[0..63] out.
+  // CTRL_OUT 128; every other list keeps its offsets): deep_cur[0..63] in, deep_out[0..63] out. Qwen3.8-Flash-Next's
+  // 16-row list under tp (no deep list there) writes each row's winning value (fp32 bits) to deep_out[0..15].
   uint32_t deep_cur[64];
   uint32_t deep_out[64];
 };

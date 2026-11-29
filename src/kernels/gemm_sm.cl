@@ -155,6 +155,45 @@
 #define WG_COLS (SG * NSGN)
 #include "tp_fold_send.h"
 #endif
+// GEMV_TP_SEND (Qwen3.8-Flash-Next tp's out_proj / o_proj in the 16-row list): gemv.cl's GEMV_TP_SEND tail - each
+// work-group's columns of slice s (64, or 32 under the in-work-group split-K) are one chunk of the crossing a row,
+// written to `out` and to the peer's landing ([S][M][N], TP_MROWS rows), then the stamp lines and the flags; tp.cl's
+// tp_sum under TP_WIRE_COLS 64 / 32 waits for them. The int4 forms only; every other binary leaves it unset.
+#ifndef GEMV_TP_SEND
+#define GEMV_TP_SEND 0
+#endif
+#if GEMV_TP_SEND
+#if LAYOUT > 1 || TP_FOLD_SEND || defined(QKV_NKV) || defined(GATE) || INK_ATTN_POST
+#error "gemm_sm GEMV_TP_SEND: the int4 forms"
+#endif
+#ifndef TP_MROWS
+#define TP_MROWS 8
+#endif
+#if M > TP_MROWS
+#error "gemm_sm GEMV_TP_SEND: M <= TP_MROWS (the landing's rows)"
+#endif
+#define DATA_WORDS (S * TP_MROWS * N)
+#define J_CHUNKS ((N / (SG * NSGN)) * S * TP_MROWS)
+#include "tp_wire.h"
+// After the work-group's stores to the landing: chunk c's stamp lines, then (lane 0) its flags.
+inline void tp_send_stamps(__global uint* land, __local const uint* s_n, uint c) {
+  const uint lid = get_local_id(0);
+  for (uint i = lid; i < M * TP_TRAILER_STRIDE; i += get_local_size(0)) {
+    const uint m = i / TP_TRAILER_STRIDE;
+    const uint t = s_n[m];
+    land[TRAILER(t & 1u, c * TP_MROWS + m) + i % TP_TRAILER_STRIDE] = t;
+  }
+  atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_all_svm_devices);
+  barrier(CLK_GLOBAL_MEM_FENCE);
+  if (lid == 0) {
+    for (uint m = 0; m < M; ++m) {
+      const uint t = s_n[m];
+      *(volatile __global uint*)(land + FLAG(t & 1u, c * TP_MROWS + m)) = t;
+    }
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_all_svm_devices);
+  }
+}
+#endif
 #if SPLITK && LAYOUT == 3
 #error "gemm_sm: the 2-bit form has no in-work-group split-K"
 #endif
@@ -253,6 +292,9 @@ __kernel void gemm_sm(__global const uint* restrict w,
                       __global float* restrict out GATE_ARG
 #if TP_FOLD_SEND
                       , __global uint* land, __global uint* ctr, __global float* own
+#endif
+#if GEMV_TP_SEND
+                      , __global uint* land, __global uint* ctr
 #endif
                       ) {
 #endif
@@ -423,6 +465,12 @@ __kernel void gemm_sm(__global const uint* restrict w,
   // ---- the end of the K walk: acc[rb].s(r) = row rb*8 + r, column n ---------------------------
 #if SPLITK == 1
   __local float red[KSL][NSGN][ROWS][SG];
+#if GEMV_TP_SEND
+  const uint c = s * (N / (SG * NSGN)) + get_group_id(0);
+  __local uint s_n[M];
+  if (get_local_id(0) == 0)
+    for (uint m = 0; m < M; ++m) s_n[m] = tp_next(ctr, c, m);
+#endif
   for (int rb = 0; rb < RB; ++rb)
     for (int r = 0; r < 8; ++r) red[ks][col_sg][rb * 8 + r][lane] = f8(acc[rb], r);
   barrier(CLK_LOCAL_MEM_FENCE);
@@ -433,6 +481,9 @@ __kernel void gemm_sm(__global const uint* restrict w,
     v *= scales[n];
 #endif
     out[((size_t)s * M + e) * N + n] = v;
+#if GEMV_TP_SEND
+    land[(s_n[e] & 1u) * DATA_WORDS + ((size_t)s * M + e) * N + n] = as_uint(v);
+#endif
 #if INK_ATTN_POST
     {
       // Inkling's o_proj at one row: gemv_i8w.cl INK_ATTN_POST's output convolution and partial
@@ -445,6 +496,29 @@ __kernel void gemm_sm(__global const uint* restrict w,
     }
 #endif
   }
+#if GEMV_TP_SEND
+  tp_send_stamps(land, s_n, c);
+#endif
+#elif GEMV_TP_SEND
+  // tp_send for the chunks (c, m), m < M: the call numbers, each row's 64 words here and in the peer's landing, the
+  // stamp lines, the flags (gemv.cl's tail).
+  const uint lid = get_local_id(0);
+  const uint c = s * (N / (SG * NSGN)) + get_group_id(0);
+  __local uint s_n[M];
+  if (lid == 0)
+    for (uint m = 0; m < M; ++m) s_n[m] = tp_next(ctr, c, m);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (int rb = 0; rb < RB; ++rb)
+    for (int r = 0; r < 8; ++r) {
+      const int m = rb * 8 + r;
+      if (m < M) {
+        const size_t e = ((size_t)s * M + m) * N + n;
+        const float v = f8(acc[rb], r);
+        out[e] = v;
+        land[(s_n[m] & 1u) * DATA_WORDS + e] = as_uint(v);
+      }
+    }
+  tp_send_stamps(land, s_n, c);
 #else
 #if LAYOUT == 2
   const float cs = scales[n];

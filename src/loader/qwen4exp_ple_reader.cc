@@ -1,0 +1,252 @@
+#include "loader/qwen4exp_ple_reader.h"
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <stdexcept>
+#include <unordered_map>
+
+namespace loader {
+
+struct Q4PleReader::Ticket {
+  std::atomic<size_t> left{0};
+  std::mutex mu;
+  std::condition_variable cv;
+  bool done = false;
+  std::exception_ptr err;
+};
+
+bool q4_ple_rotational(const std::string& path, std::string* dev) {
+  struct stat st {};
+  if (::stat(path.c_str(), &st) != 0) return false;
+  const std::string blk = "/sys/dev/block/" + std::to_string(major(st.st_dev)) + ":" + std::to_string(minor(st.st_dev));
+  std::error_code ec;
+  const std::filesystem::path real = std::filesystem::canonical(blk, ec);
+  if (dev) *dev = ec ? blk : real.filename().string();
+  for (const std::string& q : {blk + "/queue/rotational", blk + "/../queue/rotational"}) {   // a disk, a partition
+    std::ifstream f(q);
+    int r = 0;
+    if (f >> r) return r != 0;
+  }
+  return false;
+}
+
+Q4PleReader::Q4PleReader(const Q4PleHost& h, unsigned threads, size_t cache_rows)
+    : dim_(h.dim()), offsets_(h.offsets), sets_(std::max<size_t>(1, cache_rows / kWays)), lat_(kLatBuckets) {
+  if (h.offsets.size() != h.heads())
+    throw std::runtime_error("PLE file " + h.dir + ": " + std::to_string(h.offsets.size()) + " head offsets for " +
+                             std::to_string(h.heads()) + " heads");
+  for (uint32_t i = 0; i < h.heads(); ++i) {
+    path_.push_back(h.q_path(i));
+    qoff_.push_back(h.q_offset(i));
+    rows_.push_back(h.rows(i));
+    const int fd = ::open(path_.back().c_str(), O_RDONLY | O_DIRECT);
+    if (fd < 0)
+      throw std::runtime_error("the PLE table's shard " + path_.back() + " cannot be opened for direct reads (" +
+                               std::strerror(errno) + ") - --ple-table ssd reads it with O_DIRECT; use --ple-table ram");
+    fd_.push_back(fd);
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || uint64_t(st.st_size) < qoff_.back() + rows_.back() * dim_)
+      throw std::runtime_error("the PLE table's shard " + path_.back() + " is " + std::to_string(st.st_size) +
+                               " B, shorter than its header's 'ple.h" + std::to_string(i) + ".q' (ends at byte " +
+                               std::to_string(qoff_.back() + rows_.back() * dim_) + ") - download it again");
+  }
+  tag_.assign(sets_ * kWays, 0);
+  age_.assign(sets_ * kWays, 0);
+  data_.resize(sets_ * kWays * dim_);
+  for (unsigned i = 0; i < std::max(1u, threads); ++i) pool_.emplace_back([this] { run(); });
+}
+
+Q4PleReader::~Q4PleReader() {
+  {
+    const std::lock_guard l(mu_);
+    stop_ = true;
+  }
+  cv_.notify_all();
+  for (std::thread& t : pool_) t.join();
+  for (int fd : fd_) ::close(fd);
+}
+
+bool Q4PleReader::cache_get(uint64_t id, uint8_t* dst) {
+  const size_t set = size_t((id * 0x9E3779B97F4A7C15ull) >> 20) % sets_;
+  const std::lock_guard l(set_mu_[set % set_mu_.size()]);
+  for (uint32_t w = 0; w < kWays; ++w)
+    if (tag_[set * kWays + w] == id + 1) {
+      age_[set * kWays + w] = ++clock_;
+      std::memcpy(dst, &data_[(set * kWays + w) * dim_], dim_);
+      return true;
+    }
+  return false;
+}
+
+void Q4PleReader::cache_put(uint64_t id, const uint8_t* src) {
+  const size_t set = size_t((id * 0x9E3779B97F4A7C15ull) >> 20) % sets_;
+  const std::lock_guard l(set_mu_[set % set_mu_.size()]);
+  uint32_t v = 0;
+  for (uint32_t w = 0; w < kWays; ++w) {
+    if (tag_[set * kWays + w] == id + 1) return;   // another ticket's read put it there first
+    if (age_[set * kWays + w] < age_[set * kWays + v]) v = w;
+  }
+  tag_[set * kWays + v] = id + 1;
+  age_[set * kWays + v] = ++clock_;
+  std::memcpy(&data_[(set * kWays + v) * dim_], src, dim_);
+}
+
+uint64_t Q4PleReader::issue(const uint64_t* ids, size_t n, uint8_t* dst) {
+  const uint32_t H = heads();
+  auto t = std::make_shared<Ticket>();
+  std::vector<Job> jobs;
+  std::unordered_map<uint64_t, size_t> by_page;   // (head, page, two pages) -> its job
+  uint64_t hits = 0;
+  for (size_t j = 0; j < n * H; ++j) {
+    const uint32_t h = uint32_t(j % H);
+    const uint64_t id = ids[j];
+    uint8_t* out = dst + j * dim_;
+    if (id < offsets_[h] || id - offsets_[h] >= rows_[h])
+      throw std::out_of_range("Q4PleReader::issue: row id " + std::to_string(id) + " is outside head " +
+                              std::to_string(h) + "'s rows [" + std::to_string(offsets_[h]) + ", " +
+                              std::to_string(offsets_[h] + rows_[h]) + ")");
+    if (cache_get(id, out)) {
+      ++hits;
+      continue;
+    }
+    const uint64_t at = qoff_[h] + (id - offsets_[h]) * dim_;
+    const uint64_t page = at / kPage;
+    const bool two = (at + dim_ - 1) / kPage != page;
+    const uint64_t key = (uint64_t(h) << 56) | (page << 1) | (two ? 1 : 0);
+    auto [it, fresh] = by_page.try_emplace(key, jobs.size());
+    if (fresh) jobs.push_back({h, page * kPage, uint32_t(two ? 2 * kPage : kPage), {}, t});
+    jobs[it->second].to.push_back({out, uint32_t(at - page * kPage), id});
+  }
+  rows_n_ += n * H;
+  hits_ += hits;
+  t->left = jobs.size();
+  const std::lock_guard l(mu_);
+  const uint64_t ticket = next_ticket_++;
+  live_[ticket] = t;
+  if (jobs.empty()) {
+    t->done = true;
+    return ticket;
+  }
+  for (Job& j : jobs) q_.push_back(std::move(j));
+  cv_.notify_all();
+  return ticket;
+}
+
+void Q4PleReader::collect(uint64_t ticket) {
+  std::shared_ptr<Ticket> t;
+  {
+    const std::lock_guard l(mu_);
+    const auto it = live_.find(ticket);
+    if (it == live_.end()) throw std::logic_error("Q4PleReader::collect: ticket " + std::to_string(ticket) + " is not live");
+    t = it->second;
+    live_.erase(it);
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  std::unique_lock l(t->mu);
+  t->cv.wait(l, [&] { return t->done; });
+  wait_ns_ += uint64_t(std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count());
+  if (t->err) std::rethrow_exception(t->err);
+}
+
+void Q4PleReader::run() {
+  const std::unique_ptr<uint8_t, decltype(&std::free)> buf(static_cast<uint8_t*>(std::aligned_alloc(kPage, 2 * kPage)),
+                                                           &std::free);
+  for (;;) {
+    Job j;
+    {
+      std::unique_lock l(mu_);
+      cv_.wait(l, [&] { return stop_ || !q_.empty(); });
+      if (q_.empty()) return;
+      j = std::move(q_.front());
+      q_.pop_front();
+    }
+    if (const unsigned d = delay_us_) std::this_thread::sleep_for(std::chrono::microseconds(d));
+    const auto t0 = std::chrono::steady_clock::now();
+    uint64_t got = 0;
+    int err = 0;
+    while (got < j.len) {
+      const ssize_t r = ::pread(fd_[j.head], buf.get() + got, j.len - got, off_t(j.off + got));
+      if (r < 0 && errno == EINTR) continue;
+      if (r <= 0) {
+        err = r < 0 ? errno : 0;
+        break;
+      }
+      got += uint64_t(r);
+    }
+    const uint64_t us = uint64_t(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+    ++lat_[std::min<uint64_t>(us, kLatBuckets - 1)];
+    ++reads_;
+    bytes_ += j.len;
+    uint32_t need = 0;
+    for (const Target& to : j.to) need = std::max(need, to.at + dim_);
+    if (got < need) {
+      const std::lock_guard l(j.t->mu);
+      if (!j.t->err)
+        j.t->err = std::make_exception_ptr(std::runtime_error(std::format(
+            "the PLE table: a read of {} B at byte {} of {} {} - the drive or the file failed; the request fails, the "
+            "next one reads again",
+            j.len, j.off, path_[j.head], err ? std::string("failed: ") + std::strerror(err) : std::string("came back short"))));
+    } else {
+      for (const Target& to : j.to) {
+        std::memcpy(to.dst, buf.get() + to.at, dim_);
+        cache_put(to.id, buf.get() + to.at);
+      }
+    }
+    if (--j.t->left == 0) {
+      const std::lock_guard l(j.t->mu);
+      j.t->done = true;
+      j.t->cv.notify_all();
+    }
+  }
+}
+
+Q4PleReader::Counters Q4PleReader::counters() const {
+  Counters c;
+  c.rows = rows_n_;
+  c.hits = hits_;
+  c.reads = reads_;
+  c.bytes = bytes_;
+  c.collect_wait_s = double(wait_ns_) / 1e9;
+  uint64_t total = 0;
+  for (const auto& b : lat_) total += b;
+  const auto pct = [&](double f) {
+    const uint64_t want = uint64_t(f * double(total));
+    uint64_t at = 0;
+    for (size_t i = 0; i < lat_.size(); ++i)
+      if ((at += lat_[i]) > want) return double(i);
+    return double(lat_.size() - 1);
+  };
+  if (total) {
+    c.p50_us = pct(0.5);
+    c.p99_us = pct(0.99);
+    c.p999_us = pct(0.999);
+  }
+  return c;
+}
+
+void Q4PleReader::reset_counters() {
+  rows_n_ = hits_ = reads_ = bytes_ = wait_ns_ = 0;
+  for (auto& b : lat_) b = 0;
+}
+
+std::string Q4PleReader::line() const {
+  const Counters c = counters();
+  return std::format("PLE table reads: {} rows, {:.1f} % from the row cache, {} reads ({:.1f} MB), read p50 / p99 / "
+                     "p99.9 {:.0f} / {:.0f} / {:.0f} us, waited {:.3f} s",
+                     c.rows, c.rows ? 100.0 * double(c.hits) / double(c.rows) : 0.0, c.reads, double(c.bytes) / 1e6,
+                     c.p50_us, c.p99_us, c.p999_us, c.collect_wait_s);
+}
+
+}  // namespace loader

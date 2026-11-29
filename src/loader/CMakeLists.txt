@@ -22,7 +22,8 @@ target_link_libraries(b70_kolibri_loader PUBLIC b70_loader b70_kolibri_model b70
 # object so a host test that uses the hash or the file links no device call) and the upload onto one or two
 # devices (qwen4exp_loader.cc). It links the host-only planner (b70_qwen4exp_plan): the load runs the plan and
 # refuses what does not fit before the first allocation.
-add_library(b70_qwen4exp_loader STATIC qwen4exp_repack.cc qwen4exp_tp_split.cc qwen4exp_ple.cc qwen4exp_ple_usm.cc qwen4exp_loader.cc)
+add_library(b70_qwen4exp_loader STATIC qwen4exp_repack.cc qwen4exp_tp_split.cc qwen4exp_ple.cc qwen4exp_ple_usm.cc
+            qwen4exp_ple_reader.cc qwen4exp_loader.cc)
 target_include_directories(b70_qwen4exp_loader PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(b70_qwen4exp_loader PUBLIC b70_loader b70_qwen4exp_model b70_qwen4exp_plan b70_l0)
 

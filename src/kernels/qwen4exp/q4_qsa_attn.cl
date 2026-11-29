@@ -51,8 +51,8 @@
 #if !defined(TGT) || !defined(LIST_ROW) || !defined(COUNT_W)
 #error "q4_qsa_attn: TGT, LIST_ROW and COUNT_W must be defined (kernels::qwen4exp)"
 #endif
-#if M < 1 || M > 4
-#error "q4_qsa_attn: M is 1..4"
+#if M < 1 || M > 16
+#error "q4_qsa_attn: M is 1..16"
 #endif
 // a tensor-parallel card's heads (12 q / 1 kv) come in as -DQ4_Q_HEADS / -DQ4_KV_HEADS; unset, one card's.
 #ifdef Q4_Q_HEADS

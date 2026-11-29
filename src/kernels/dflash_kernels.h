@@ -58,7 +58,8 @@ inline std::string topk_variant(unsigned N, unsigned used) { return name("topk",
 inline std::string candidate_topk_variant(unsigned c = 64) {
   return name("candidate", {kQwen38.vocab, kQwen38.used, c});
 }
-inline std::string rerank_variant(unsigned c = 64) { return name("rerank", {kQwen38.H, kQwen38.used, c, 0}); }
+// `H` the head's K (the drafter's hidden: Qwen3.8's 5120, Flash-Next's 2560).
+inline std::string rerank_variant(unsigned c = 64, unsigned H = kQwen38.H) { return name("rerank", {H, kQwen38.used, c, 0}); }
 // a TP card's vocabulary half - its top C of `used` real rows, the rerank's ids offset by the half's first.
 inline std::string candidate_half_variant(unsigned used, unsigned c) {
   return name("candidate", {kTpVocabHalf, used, c});
@@ -92,16 +93,23 @@ inline std::string linear_variant(unsigned fmt, unsigned M, unsigned K, unsigned
   return fmt == 1 ? int8_linear_variant(k, M, K, N) : gemv_bf16_variant(M, K, N, gemv_bf16_tiling(N));
 }
 
+// Whether the int4 drafter's consumers fold its linears' split-K slices (df_prep / df_select's FOLD builds): where the
+// shape set's int4 rows write several slices (Qwen3.8's, its TP half's), not where they write one (Flash-Next's: the
+// in-work-group split, kSmallMTuning's rows at kernels::dflash::int4_slices' S 1).
+inline constexpr bool int4_folds(const Shape& s) { return int4_slices(s.H, s.NH * s.HD + 2 * s.NKV * s.HD) > 1; }
+
 // Every binary the draft list and the projection list bind for Qwen3.8's drafter: `v2` (DFlash 2 or v1), `int8`
 // (the drafter's linears), `int8_head` (the target's lm_head int8, else bf16).
 // Capture checks each exists; tests/kernels/dflash_variant_names_test.cc holds the union to the CMake block.
+// `s`: the drafter's shape set (kQwen38, or Flash-Next's kFlashNext - the same walk at its hidden and MLP).
 inline std::vector<std::string> draft_variants(bool v2, unsigned fmt, bool int8_head,
                                                LinearKind k, LinearKind head, unsigned attn_heads = 1, unsigned attn_rows = 4,
                                                bool candidate_head = false,
                                                bool attn_dpas = false, unsigned attn_ks = 1,
-                                               unsigned candidate_bits = 2, unsigned candidates = 80) {
-  const Shape& s = kQwen38;
-  std::vector<std::string> v = {prep_variant(s, fmt == 2), attn_variant(s, attn_heads, attn_rows), select_variant(v2, s, fmt == 2)};
+                                               unsigned candidate_bits = 2, unsigned candidates = 80,
+                                               const Shape& s = kQwen38) {
+  const bool fold = fmt == 2 && int4_folds(s);
+  std::vector<std::string> v = {prep_variant(s, fold), attn_variant(s, attn_heads, attn_rows), select_variant(v2, s, fold)};
   if (attn_dpas) v.push_back(attn_dpas_variant(s, attn_ks));   // its part; the reduce stays attn_variant's
   for (auto [K, N] : {std::pair<unsigned, unsigned>{s.H, s.NH * s.HD + 2 * s.NKV * s.HD},   // q||k||v
                       {s.NH * s.HD, s.H},                                                    // o
@@ -120,7 +128,7 @@ inline std::vector<std::string> draft_variants(bool v2, unsigned fmt, bool int8_
     else
       v.push_back(linear_variant(2u, kR, s.H, s.vocab, head));
     v.push_back(candidate_topk_variant(candidates));
-    v.push_back(rerank_variant(candidates));
+    v.push_back(rerank_variant(candidates, s.H));
   } else {
     v.push_back(linear_variant(int8_head, kR, s.H, s.vocab, head));
     v.push_back(topk_variant(s.vocab, s.used));
@@ -188,14 +196,24 @@ inline std::vector<std::string> dspark_draft_variants(bool int8_head) {
 // kFlashNext: hidden 2560, 32 / 8 heads x 128 (Qwen3.8's drafter's attention: df_attn's binaries are shared), FF 7680,
 // the 2048 window over a 2048-slot ring, conv group 16 x 2 taps, selector rank 256, top 16, block 8; the target's
 // 248320-row head of which 248077 are tokens. New binaries only where the hidden or the MLP is baked (df_prep,
-// df_proj_wide) and the linears at its K / N; df_attn, df_topk and df_select are Qwen3.8's (the same defines). The
-// drafter's linears are bf16 in this first form (the packed int4 export is a later form); the target's head
-// at the 7 draft rows int8 (ours, quantised at load) or bf16. A check verifies at most 3 drafts (the 4-row lists).
+// df_proj_wide, df_rerank) and the linears at its K / N; df_attn, df_topk, df_candidate and df_select are Qwen3.8's
+// (the same defines). A check verifies at most 3 drafts (the 4-row lists).
 inline constexpr Shape kFlashNext{2560, 7680, 32, 8, 128, 2048, 2048, 16, 2, 256, 248320, 248077, kM, kAttnPb};
+// the drafter's served form - the packed int4 export (layout 1, each linear one slice: gemm_sm's in-work-group split,
+// so df_prep / df_select read plain rows) with the target's head as the 2-bit candidate pass, its 64 candidates a row
+// rescored on the int8 head (the acceptance measured with that pre-selection)
+inline constexpr unsigned kFlashNextCandidates = 64;
 // Every binary its draft and projection lists bind (one card; the attention in its production form: the H1 / B4 reduce
-// and the KS 4 DPAS part). tests/kernels/flash_next_dflash_names_test.cc holds the union to the CMake block.
-inline std::vector<std::string> flash_next_draft_variants(bool int8_head) {
+// and the DPAS part - KS 4 in the bf16 form's list, the capture's default KS 2 in the int4 one): the bf16 / int8-head form (`int4` false, the release tiled at load) or the served int4 form.
+// tests/kernels/flash_next_dflash_names_test.cc holds the union to the CMake block.
+inline std::vector<std::string> flash_next_draft_variants(bool int8_head, bool int4 = false) {
   const Shape& s = kFlashNext;
+  if (int4) {
+    std::vector<std::string> v = draft_variants(true, 2u, true, LinearKind::SmallM, LinearKind::SmallM, 1, 4, true, true,
+                                                2, 2, kFlashNextCandidates, s);
+    v.push_back(proj_wide_variant(s));
+    return v;
+  }
   std::vector<std::string> v = {prep_variant(s), proj_wide_variant(s), attn_variant(s, 1, 4), attn_dpas_variant(s, 4),
                                 select_variant(true, s), topk_variant(s.vocab, s.used)};
   for (const auto& [K, N] : {std::pair<unsigned, unsigned>{s.H, s.NH * s.HD + 2 * s.NKV * s.HD},   // q||k||v

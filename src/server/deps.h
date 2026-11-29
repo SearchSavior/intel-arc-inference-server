@@ -12,6 +12,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "server/lookup_in_dflash.h"   // LookupInDFlashOptions (lookup_policy)
+
 namespace server {
 
 struct StreamerIface {
@@ -229,6 +231,19 @@ struct EngineIface {
     std::function<void()> confirmed;
   };
   virtual uint32_t lookup_wide_k() { return 0; }
+  // The wide verify's bars for this engine (LookupInDFlashOptions::wide_keep / wide_after); the default keeps them.
+  virtual void lookup_policy(LookupInDFlashOptions& o) { (void)o; }
+  // lookup inside MTP, the server's measured costs at pos in plain steps (LiveCost; server::HeadRound): the head's
+  // round at K (its draft pass and verify) and a verify of `rows` rows (1 .. lookup_wide_k() + 1). 0 = not measured:
+  // lookup then runs as its policy proposes, unpriced.
+  virtual double round_cost(uint32_t pos, uint32_t k) {
+    (void)pos, (void)k;
+    return 0;
+  }
+  virtual double verify_cost(uint32_t pos, uint32_t rows) {
+    (void)pos, (void)rows;
+    return 0;
+  }
   // the deepest lookup verify beside it (runtime::Engine::widest_k: 31 or 63; 0: none).
   virtual uint32_t lookup_deep_k() { return 0; }
   // the most lookup drafts this iteration's verify checks (the engine's deepest list at this position, 16

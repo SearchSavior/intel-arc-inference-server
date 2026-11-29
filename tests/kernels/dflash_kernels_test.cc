@@ -1,6 +1,8 @@
 // on the card: every df_* kernel at z-lab/Qwen3.8-27B-DFlash2's shapes (the binaries the draft and
 // projection lists bind, kernels::dflash::kQwen38) against the host twin tests/kernels/dflash_ref.h, on random data -
-// no checkpoint.
+// no checkpoint. Built a second time with DF_FLASH_NEXT (flash_next_dflash_kernels_test): the same checks at
+// incoai/Qwen3.8-Flash-Next-DFlash2's shapes (kFlashNext: hidden 2560, FF 7680), its plain builds only - its int4
+// linears write one slice (no FOLD build at these shapes).
 //
 //   df_embed       the anchor's row and the mask rows, x in_scale: bitwise
 //   df_norm        bitwise (h and its bf16 copy): the B70 build's divide / sqrt are correctly rounded
@@ -51,7 +53,11 @@ namespace kd = kernels::dflash;
 using dfref::bf;
 using dfref::rne;
 
+#ifdef DF_FLASH_NEXT
+const kd::Shape S = kd::kFlashNext;
+#else
 const kd::Shape S = kd::kQwen38;
+#endif
 const uint32_t M = kd::kM, H = S.H, HD = S.HD, NH = S.NH, NKV = S.NKV, QN = NH * HD, KVN = NKV * HD,
                QKVN = QN + 2 * KVN, I = S.I, RING = S.ring, G = H / S.group, KPN = 2 * S.ctaps * G;
 
@@ -132,6 +138,7 @@ std::vector<float> split_input(std::vector<float>& plain, unsigned slices, unsig
   return partial;
 }
 
+#ifndef DF_FLASH_NEXT
 // Isolate the split producer from the consumers: compare separate multiply/add and contracted group sums.
 int check_int4_groups(Dev& d) {
   constexpr unsigned K = 5120, N = 2048, slices = 8;
@@ -166,6 +173,7 @@ int check_int4_groups(Dev& d) {
   std::printf("int4 split group accumulation: separate mul/add %zu mismatches, fma %zu (bitwise bar)\n", nofma, fma);
   return int(fma != 0);
 }
+#endif
 
 int check_prep(Dev& d, Bins& b) {
   int bad = 0;
@@ -383,7 +391,7 @@ int check_heads(Dev& d, Bins& b, const std::vector<float>& rope, const l0::Mem& 
 // norm / head_prep over the column-scaled (int8) or plain (bf16) GEMM rows, 11 rows from 2040 across the wrap.
 int check_wide(Dev& d, const std::vector<float>& rope, const l0::Mem& brope) {
   int bad = 0;
-  l0::Module wide(d.ctx, kernels::path(kd::proj_wide_variant()));
+  l0::Module wide(d.ctx, kernels::path(kd::proj_wide_variant(S)));
   const uint32_t R = 11, K = H, N = 2 * KVN, NS = 1024, n0 = 1024;
   {
     std::mt19937 g(31);
@@ -829,17 +837,23 @@ int main() {
   Bins b(d);
   const std::vector<float> rope = dfref::rope_table(1e7, HD, 131072 + 16);
   l0::Mem brope = d.up(rope);
+#ifdef DF_FLASH_NEXT
+  int bad = 0;
+#else
   int bad = check_int4_groups(d);
+#endif
   bad += check_prep(d, b);
   bad += check_heads(d, b, rope, brope);
   bad += check_wide(d, rope, brope);
   bad += check_attn(d, b);
   bad += check_topk(d, b);
   bad += check_select(d, b);
+#ifndef DF_FLASH_NEXT
   Bins split(d, true);
   bad += check_prep(d, split);
   bad += check_heads(d, split, rope, brope);
   bad += check_select(d, split);
+#endif
   for (unsigned rows : {1u, 2u, 4u}) {
     Bins grouped(d, false, 1, rows);
     bad += check_attn(d, grouped);

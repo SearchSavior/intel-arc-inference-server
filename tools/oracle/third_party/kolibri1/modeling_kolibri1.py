@@ -329,7 +329,8 @@ class Kolibri1Model(Kolibri1PreTrainedModel):
         self.post_init()
 
     def forward(self, input_ids=None, attention_mask=None, position_ids=None, past_key_values=None,
-                inputs_embeds=None, use_cache=None, **kwargs):
+                inputs_embeds=None, use_cache=None, cache=None, **kwargs):
+        past_key_values = cache if cache is not None else past_key_values   # generate() of transformers >= 5.2x says `cache`
         if (input_ids is None) == (inputs_embeds is None):
             raise ValueError("pass exactly one of input_ids / inputs_embeds")
         use_cache = self.config.use_cache if use_cache is None else use_cache
@@ -366,7 +367,8 @@ class Kolibri1ForCausalLM(Kolibri1PreTrainedModel, GenerationMixin):
         return self.lm_head(h)
 
     def forward(self, input_ids=None, attention_mask=None, position_ids=None, past_key_values=None,
-                inputs_embeds=None, labels=None, use_cache=None, logits_to_keep=0, **kwargs):
+                inputs_embeds=None, labels=None, use_cache=None, logits_to_keep=0, cache=None, **kwargs):
+        past_key_values = cache if cache is not None else past_key_values
         out = self.model(input_ids=input_ids, attention_mask=attention_mask, position_ids=position_ids,
                          past_key_values=past_key_values, inputs_embeds=inputs_embeds, use_cache=use_cache)
         h = out.last_hidden_state

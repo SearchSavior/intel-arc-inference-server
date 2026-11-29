@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """oracle_generate.py --batch against its sequential path, BITWISE (the A4 reference stays a reference).
 
-    python3 tools/toolcall/test_oracle_batched.py [test_name ...]     (agnes-ref-img: torch,
-                                                                      transformers 5.15, g++ / ninja)
+    python3 tools/toolcall/test_oracle_batched.py [test_name ...]     (b70-oracle: torch,
+                                                                      transformers 5.24, g++ / ninja)
 
 Tiny random checkpoints in each reference's real format - Ornith (Qwen3.5-MoE, int4 GPTQ, layer-
 streamed, experts on demand: tools/oracle/test_ornith_ref.py's) and Kolibri-1 (bf16, sliding + full layers: test_kolibri_ref.py's) -
@@ -18,7 +18,7 @@ generated id are counted both ways (what batching saves).
 test_qwen4exp does the same on a tiny Qwen3.8-Flash-Next in our export's form (int4 g64 experts and
 dense rows, 3 GDN layers and a QSA layer, the PLE in bf16): qwen4exp_ref.py needs transformers 5.19.0 - run it alone with the qwen4exp
 site first on PYTHONPATH (`PYTHONPATH=<site> python3 tools/toolcall/test_oracle_batched.py test_qwen4exp`); it says
-SKIP under another version, and the others need 5.15 (Ornith's layer_major refuses another).
+SKIP under another version, and the others need 5.24 (Ornith's layer_major refuses another).
 
 test_cli_resume runs oracle_generate.py's main on a tiny Ornith set: --batch 1 into one directory,
 --batch 3 into another with one scenario already present (skipped, untouched), the .ids / .txt

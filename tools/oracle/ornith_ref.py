@@ -6,7 +6,7 @@ per-expert `mlp.experts.E.{gate,up,down}_proj`, a||b int4 too). A reference made
 from the SAME int4 weights - dequantised by the repo's one rule (dequant.py, stream.py's
 bit-identical C++ dequant_t: bf16_rne(float(q - 8) x float(scale))) - is one the engine can match
 token for token. The model is transformers' own Qwen3_5MoeForCausalLM
-(transformers 5.15, the reference image's and agnes-ref-img's version), built on `meta` from the
+(transformers 5.24, the reference image's version), built on `meta` from the
 checkpoint's text config and LAYER-STREAMED (stream.py): embed / final norm / lm_head resident,
 each decoder layer's weights made by a forward pre-hook and dropped after.
 
@@ -332,7 +332,7 @@ def build_streamed(snapshot: str, tc, keep_dense=(), keep_experts=()):
     return model.eval(), pf, lazy
 
 
-LAYER_MAJOR_TRANSFORMERS = "5.15."     # the version layer_major's prologue was checked against
+LAYER_MAJOR_TRANSFORMERS = "5.24."     # the version layer_major's prologue was checked against
 
 
 def layer_major(model, pf):
@@ -346,7 +346,7 @@ def layer_major(model, pf):
     LazyExperts dequantising each routed expert once per layer pass - so a pass reads each layer's
     weights once for all items. Each item runs alone, on its own [1, T] tensors and its own
     DynamicCache: what Qwen3_5MoeTextModel.forward does before its layer loop (embed, positions
-    from the cache length, the two masks, rotary - transformers 5.15's code, restated here with
+    from the cache length, the two masks, rotary - transformers 5.24's code, restated here with
     the module's own functions), each decoder layer called with the arguments that loop passes,
     then the final norm and Qwen3_5MoeForCausalLM's lm_head over every row. No op sees two items,
     so nothing depends on what else is in the batch (tools/toolcall/test_oracle_batched.py checks ids and logits
@@ -368,7 +368,7 @@ def layer_major(model, pf):
         position_ids = torch.arange(h.shape[1], device=h.device) + past
         position_ids = position_ids.view(1, 1, -1).expand(4, h.shape[0], -1)
         text_position_ids, position_ids = position_ids[0], position_ids[1:]
-        mk = {"config": cfg, "inputs_embeds": h, "attention_mask": None, "past_key_values": cache,
+        mk = {"config": cfg, "inputs_embeds": h, "attention_mask": None, "cache": cache,
               "position_ids": text_position_ids}
         masks = {"full_attention": m.create_causal_mask(**mk),
                  "linear_attention": m.create_recurrent_attention_mask(**mk)}
@@ -389,7 +389,7 @@ def layer_major(model, pf):
                 lt = cfg.layer_types[i]
                 for p in ps:
                     p["h"] = layer(p["h"], position_embeddings=p["pe"], attention_mask=p["masks"][lt],
-                                   position_ids=p["tpos"], past_key_values=p["cache"], use_cache=True,
+                                   position_ids=p["tpos"], cache=p["cache"], use_cache=True,
                                    output_router_logits=False)
                 pf.release()
         finally:

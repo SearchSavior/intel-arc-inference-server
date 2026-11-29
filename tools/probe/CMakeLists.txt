@@ -1883,3 +1883,8 @@ if(B70_Q4EXP)
   b70_target_kernel_dir(probe_fn_wide_step)
   add_dependencies(probe_fn_wide_step b70-decode)
 endif()
+
+# The PLE table's reads from the drive (--ple-table ssd's reader), no GPU: rows/s and a batch's time at a depth.
+add_executable(probe_ple_reads probe_ple_reads.cc)
+target_include_directories(probe_ple_reads PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(probe_ple_reads PRIVATE b70_qwen4exp_loader)

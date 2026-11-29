@@ -41,11 +41,10 @@ namespace runtime {
 struct ProfileEvents {
   l0::EventPool pool;              // capacity kProfileCapacity
   std::vector<l0::Event> events;   // one per launch, walk order
-  // 774 today (645, plus the 129 launches added
-  // by splitting every `prep_res_norm` site in two); the headroom is for plan
-  // 4's remaining levers, which move the launch count in both directions.
-  // `build` throws rather than overrun it.
-  static constexpr uint32_t kProfileCapacity = 1024;
+  // The longest list profiled is Qwen3.8-Flash-Next's 16-row verify list
+  // under tp, 1,046 launches a card at 48 layers. `build` throws rather than
+  // overrun it.
+  static constexpr uint32_t kProfileCapacity = 2048;
   explicit ProfileEvents(l0::Context& ctx);
 };
 

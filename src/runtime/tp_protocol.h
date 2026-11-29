@@ -42,11 +42,13 @@ constexpr uint32_t kDefaultSpinLimit = 1u << 22;
 
 inline size_t round_up(size_t v, size_t a) { return (v + a - 1) / a * a; }
 
+// mrows: the rows the landing is laid out for (tp.cl TP_MROWS) - kMRows, or 16 for Qwen3.8-Flash-Next's 16-row
+// verify list's own landing (the host mirror below runs kMRows).
 struct Layout {
-  uint32_t hidden = 0, s_msg = 0, fold_g = kFoldG;
-  uint32_t chunks() const { return fold_g * kMRows; }
+  uint32_t hidden = 0, s_msg = 0, fold_g = kFoldG, mrows = kMRows;
+  uint32_t chunks() const { return fold_g * mrows; }
   uint32_t chunk_words() const { return (hidden + fold_g - 1) / fold_g; }   // tp.cl CHUNK
-  size_t data_words() const { return size_t(s_msg) * kMRows * hidden; }
+  size_t data_words() const { return size_t(s_msg) * mrows * hidden; }
   size_t data(uint32_t slot) const { return size_t(slot) * data_words(); }
   size_t trailer(uint32_t slot, uint32_t j) const {
     return kSlots * data_words() + (size_t(slot) * chunks() + j) * kTrailerStride;

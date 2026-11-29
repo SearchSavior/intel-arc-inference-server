@@ -107,13 +107,13 @@ int main() {
       CHECK(v.rfind("gemm_sm", 0) != 0 && v.rfind("gemv_i8w", 0) != 0);
   }
   CHECK_EQ(drafter, size_t(9 + 7));   // v2: 8 linears + the head; v1: 6 + the head
-  // Qwen3.8-Flash-Next's dense int4 projections and its int8 head at M 2..4 (the verify lists).
+  // Qwen3.8-Flash-Next's dense int4 projections and its int8 head at M 2..4 (the verify lists) and 16.
   {
     const unsigned H = 2560;
     const struct { unsigned K, N, S; } q4[] = {{H, 16384, 1}, {H, 13312, 2}, {6144, H, 8}};   // out_proj at S8
     for (const auto& r : q4) {
       const kernels::SmallMTuning* t = kernels::small_m_tuning(r.K, r.N, r.S, 0);
-      CHECK(t != nullptr && t->mset == kernels::kSmVerify4 && kernels::gemm_sm_out_s(*t) == r.S);
+      CHECK(t != nullptr && t->mset == kernels::kSmVerify16 && kernels::gemm_sm_out_s(*t) == r.S);
       for (uint32_t M = 2; M <= 4; ++M)
         CHECK_EQ(kernels::int4_linear_variant(runtime::gemv_kind(M), M, r.K, r.N, r.S, 0), kernels::gemm_sm_variant(M, *t));
     }

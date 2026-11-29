@@ -1,7 +1,7 @@
 // server::LookupInDFlash - the ENTER / STAY / EXIT transitions on scripted acceptances,
 // the window filter (a match whose source is inside the drafter's window never enters), the full-depth K and its caps
 // (max_k, the engine's cap, a boundary); wide runs (HOT) and confirmed candidates; earned
-// width. Host only.
+// width; the head's round as the price of a lookup verify (lookup inside MTP). Host only.
 #include <cstdint>
 #include <cstdio>
 #include <vector>
@@ -275,6 +275,66 @@ void deep64_runs() {
   std::printf("deep64: 15 -> 63 on a whole keep, down a width at >= half, two wide misses keep the request at 15\n");
 }
 
+// lookup inside MTP priced against the head's round: a narrow verify 1.2 plain steps, the 16-row one 4.2.
+void head_round() {
+  LookupInDFlashOptions o = opts(0, 3);
+  o.wide_k = 15;
+  server::HeadRound head;
+  head.k = 3;
+  head.cost = 1.6;
+  head.verify = [](uint32_t rows) { return rows <= 4 ? 1.2 : 4.2; };
+  const PromptLookup m = context(200, 64, 8);
+  {
+    // a copy: lookup's prior is near-certain - narrow first, then wide once hot
+    LookupInDFlash p(o);
+    CHECK_EQ(p.propose(m, 0, &head).size(), size_t(3));
+    p.observe(3, 3);
+    CHECK_EQ(p.propose(m, 0, &head).size(), size_t(15));
+    p.observe(15, 15);
+    CHECK_EQ(p.propose(m, 0, &head).size(), size_t(15));
+    CHECK_EQ(p.yielded, uint64_t(0));
+  }
+  {
+    // a head that keeps every draft in a cheap round: no lookup verify can beat it
+    LookupInDFlash p(o);
+    for (int i = 0; i < 30; ++i) p.observe_head(3, 3);
+    server::HeadRound cheap = head;
+    cheap.cost = 1.0;
+    CHECK(p.propose(m, 0, &cheap).empty());
+    CHECK(!p.in_lookup());
+    CHECK_EQ(p.yielded, uint64_t(1));
+    CHECK_EQ(p.propose(m, 0, &head).size(), size_t(3));   // at 1.6 plain steps the narrow verify wins
+    // lookup's misses lower its acceptance until the head's round wins ...
+    p.observe(3, 0);
+    CHECK_EQ(p.propose(m, 0, &head).size(), size_t(3));
+    p.observe(3, 0);
+    CHECK(p.propose(m, 0, &head).empty());
+    CHECK_EQ(p.yielded, uint64_t(2));
+    // ... and fade back toward the prior while the head runs
+    for (int i = 0; i < 60; ++i) p.observe_head(3, 3);
+    CHECK_EQ(p.propose(m, 0, &head).size(), size_t(3));
+    // without a measured cost the gate is off
+    LookupInDFlash q(o);
+    for (int i = 0; i < 30; ++i) q.observe_head(3, 3);
+    server::HeadRound unpriced = cheap;
+    unpriced.cost = 0;
+    CHECK_EQ(q.propose(m, 0, &unpriced).size(), size_t(3));
+  }
+  {
+    // hot, but kept short wide runs make the 16-row verify the worse one: narrow
+    LookupInDFlashOptions ow = o;
+    ow.wide_keep = 4;
+    LookupInDFlash p(ow);
+    CHECK_EQ(p.propose(m, 0, &head).size(), size_t(3));
+    p.observe(3, 3);
+    CHECK_EQ(p.propose(m, 0, &head).size(), size_t(15));
+    p.observe(15, 5);   // >= wide_keep: still hot
+    p.observe_head(0, 0);
+    CHECK_EQ(p.propose(m, 0, &head).size(), size_t(3));
+  }
+  std::printf("head round: lookup verifies only where they expect more ids a plain step than the head's round\n");
+}
+
 }  // namespace
 
 int main() {
@@ -284,6 +344,7 @@ int main() {
   wide_runs();
   deep_runs();
   deep64_runs();
+  head_round();
   std::printf("lookup_in_dflash_test: ok\n");
   return 0;
 }

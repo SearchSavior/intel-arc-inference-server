@@ -27,11 +27,11 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | flag | default | what it does |
 |---|---|---|
 | `<snapshot-or-repo>` | required | a Hugging Face repo id in the local cache, or a snapshot directory; never downloads |
-| `--max-num-seqs N` | `1` | how many requests run at once. They share the card's KV cache, and any one may use all of it; two cards run a model copy each, with its own cache. Up to 4 per card |
+| `--max-num-seqs N` | `1` | how many requests run at once. They share the card's KV cache, and any one may use all of it; two cards run a model copy each, with its own cache. Up to 4 per card. Qwen3.8-Flash-Next: 2, on `pp` |
 | `--max-len auto\|L` | `auto` | context length (the most one request may use with `--max-num-seqs`). `auto`: the largest that fits, up to the model's trained context |
 | `--parallel auto\|1\|tp\|replica\|pp` | `auto` | `tp`: every layer split over both cards (one request; needs peer-to-peer between them). `replica`: a model copy per card. `pp`: the layers split between the cards, for models that do not fit one card. `1`: one card |
 | `--pipeline-split auto\|N` | `auto` | `pp`: device 0 runs layers [0, N) (`auto`: the split whose heavier card holds the fewest bytes). An override for experiments; under `--parallel auto` it means `pp` |
-| `--spec auto\|off\|mtp\|dflash` | `auto` | speculative decoding: a proposer guesses tokens, the model checks them all in one pass; the output never changes. `auto` is the model's MTP head (no extra memory); for Qwen3.8-27B and Inkling 2 Mini it is their DFlash 2 drafter when it is downloaded (taken from the Hugging Face cache; Qwen3.8-27B keeps MTP above 4 requests a card - the startup line says which). `dflash` (with `--draft-model`) names the draft model: faster, but its weights take ~1.2 GB of the context's memory; it also copies repeats of earlier text |
+| `--spec auto\|off\|mtp\|dflash` | `auto` | speculative decoding: a proposer guesses tokens, the model checks them all in one pass; the output never changes. `auto` is the model's MTP head (no extra memory); for Qwen3.8-27B and Inkling 2 Mini it is their DFlash 2 drafter when it is downloaded (taken from the Hugging Face cache; Qwen3.8-27B keeps MTP above 4 requests a card), for Qwen3.8-Flash-Next its DFlash 2 drafter on `--parallel pp` with one request - the startup line says which. `dflash` (with `--draft-model`) names the draft model: faster, but its weights take ~1.2 GB of the context's memory; it also copies repeats of earlier text |
 | `--spec-max K` | the most | the proposer's cap on guesses per step |
 | `--draft-model PATH` | none; required with `--spec dflash` (`--spec auto` finds it) | the draft model: `urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound` (our packed int4 drafter, 1.21 GB of the context's memory) |
 | `--kv-cache bf16\|int8` | `bf16` | how the context is stored; `int8` halves it (more context, more requests) |
@@ -323,7 +323,7 @@ picks the proposer:
 |---|---|---|
 | `auto` (the default) | the model's own MTP head where it has one (Qwen3.8, Ornith, Flash-Next); Inkling 2 Mini's drafter; off for Kolibri-1 | every run mode |
 | `mtp` | the MTP head, up to 3 tokens a step | every run mode |
-| `dflash` | DFlash, a small draft model, up to 7 tokens a step (Qwen3.8; Kolibri-1 with its DSpark drafter) | one card, `replica`, `tp`, `pp`; needs `--draft-model` |
+| `dflash` | DFlash, a small draft model, up to 7 tokens a step (Qwen3.8; Kolibri-1 with its DSpark drafter); Qwen3.8-Flash-Next's DFlash 2 drafter, up to 7 | one card, `replica`, `tp`, `pp`; needs `--draft-model` (Qwen3.8-Flash-Next: one card, `pp` and `tp`, the drafter from the HF cache) |
 | `off` | nothing | |
 
 MTP (multi-token prediction) is a small head built into the model that predicts the following tokens. `auto` uses it
@@ -337,7 +337,8 @@ that followed that text last time are checked instead of the proposer's guesses:
 
 - up to 3 tokens inside MTP, up to 7 inside DFlash (where the repeat must lie outside the drafter's own 2,048-token
   window);
-- it runs inside MTP on one card (with several requests too) and on each card of `--parallel replica`; inside DFlash on one
+- it runs inside MTP on one card (with several requests too), on each card of `--parallel replica` and for
+  Qwen3.8-Flash-Next on `--parallel pp` and `--parallel tp`; inside DFlash on one
   card with one request at a time, under `--parallel tp`, and on each card of `--parallel replica` with one request per
   card; elsewhere the proposer drafts as usual.
 
@@ -379,7 +380,7 @@ validation (golden sets, serving, prefix cache, speculative decoding) runs on `m
 | checkpoint | published (ours, int4 g64) | published (ours) | published (ours, int4 g64) | ours (int4 g64, not published) |
 | `b70-serve` | yes | yes | yes, two cards by default | the whole model on two cards (`--parallel auto` = tp), experts partly in pinned host memory |
 | `--parallel tp` | yes | refused | refused | its default for the whole model: decode with MTP 1.0-1.25x pp's; prefill 0.69-0.81x pp's (32k / 128k-token prompt) |
-| `replica`, `--max-num-seqs` | yes | yes: up to 4 requests a card sharing a KV page pool, `replica` up to 8 | refused | refused |
+| `replica`, `--max-num-seqs` | yes | yes: up to 4 requests a card sharing a KV page pool, `replica` up to 8 | refused | `--max-num-seqs 2` on `pp` (below); `replica` refused |
 | `--parallel pp` (two cards) | yes | yes | its default | yes, when asked: faster prefill |
 | `b70-decode` | yes | yes | decode and prefill, two cards by default | decode and prefill, the whole model or `--layers N` |
 | MTP head (`--spec mtp`; `--spec auto` = adaptive MTP) | yes | yes (an MoE head) | none (`auto` = off) | `b70-serve`: adaptive MTP by default, `--spec-max` 1 to 3; `b70-decode` decodes plain |
@@ -527,9 +528,10 @@ Our export, two cards, at about 1-4k context:
 |---|---:|---:|
 | prefill, 32k-token prompt | 3,415 t/s | 2,234 t/s |
 | prefill, 128k-token prompt | 2,918 t/s | 1,980 t/s |
-| first token, 43-token prompt | 0.30 s | 0.30 s |
+| first token, 43-token prompt | 0.29 s | 0.19 s |
 | decode, MTP off (code / prose / tool calls) | 54-59 / 48-49 / 52-63 t/s | 59-66 / 49-55 / 54-70 t/s |
-| decode, MTP (code / prose / tool calls) | 79 / 63 / 98-123 t/s | 99 / 64 / 84-126 t/s |
+| decode, MTP (code / prose / tool calls) | - | 109 / 76 / 98-121 t/s |
+| decode, DFlash 2 (code / prose / tool calls) | 128 / 76 / 98-172 t/s | - |
 
 `--max-len auto` gives 65,536. Passkey retrieval is 3 of 3 at 61,955 ids, and a prefix cache hit's output is identical
 to the cold run.
@@ -599,6 +601,61 @@ MTP in `b70-serve`:
   table (under `tp` each card's half of the vocabulary is summed on the host). Sampled requests pick their number of
   drafts, 0 to 3, from their own acceptance.
 - In a verify of several rows each distinct expert is read once and applied to every row that chose it.
+- Prompt lookup runs inside MTP on `pp`. A long copied run is checked 16 rows at a time (one verify costs about 3.6
+  plain steps at 4k and at 32k context), a short one in the head's own 4-row list. A lookup verify is taken only
+  where it expects more tokens a plain step than the head's own round would give, from each one's acceptance in
+  this request and the server's measured costs. Prompts that edit or copy code run 1.24x faster than with 4-row
+  lookup verifies (quoting 1.36-1.37x, re-emitting 1.42-1.43x, renaming 0.95-1.02x); tool calls 1.00x, prose 1.00x,
+  code 1.04x, every output identical.
+- `--spec dflash` drafts with the DFlash 2 drafter instead of the head, on one card, `pp` or `tp`, one request at a time:
+  `urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound` (our int4 export, 0.5 GB) from the HF cache, else
+  `incoai/Qwen3.8-Flash-Next-DFlash2` (int8 at load), unless `--draft-model` names one. One drafter pass (about 2 ms)
+  drafts 7 tokens; a round checks as many of them as give the most tokens for the time, from each draft's own
+  probability and the server's measured costs - 1 to 3 in the 4-row lists, 4 to 7 in 8-row lists built the way the
+  16-row lookup list is (5 to 8 rows cost 1.4-1.9 plain steps at 4k context). The drafter reads the average of the four
+  hidden streams after layers 5, 15, 25, 35 and 45, and a 2-bit copy of the int8 head picks 64 candidates a row for
+  it. It lives on the last card with 0.8 GB of weights and buffers (fewer experts fit there). Served on `pp` against
+  the head: code 1.04x, prose 1.06x, tool calls 1.01x, every output the same text, so `--spec auto` takes the drafter
+  on `pp` with one request. Under `tp` the drafter runs whole on the second card beside a copy of the whole int8 head
+  (0.64 GB more there) and checks up to 7 drafts as on `pp`, 4 to 7 in 8-row lists built the way the 16-row lookup
+  list is (5 to 8 rows cost 1.2-1.6 plain steps at 4k context). Against the drafter at 3 drafts a round: tool calls
+  1.17x, prose 1.07x; against the head: tool calls 1.18x, prose 0.99x. The 8-row lists add up their rows in another
+  order than a plain step, so some outputs take the other side of a near tie (code from its 29th token); `--spec
+  auto` takes the drafter under `tp` as on `pp`.
+- Under `tp` prompt lookup runs inside MTP too, with the same 16-row list on both cards. There the head's own 4-row
+  verify costs about 1.6 plain steps and the 16-row one about 3.8 (58 ms against a 15.2 ms plain step at 4k
+  context, 3.7 at 32k), and the same rule picks between them. Prompts that edit or copy code run 1.21x faster than
+  with 4-row lookup verifies (re-emitting 1.45-1.51x, quoting 1.12x, renaming 0.98-1.07x); tool calls 1.00x, code
+  1.00x, prose 1.05x, every output identical but one 32k quoting prompt, which writes another text from its 14th
+  token.
+
+### Two requests at once: `--max-num-seqs 2`
+
+`--max-num-seqs 2` serves two requests at once on `pp` (`--parallel auto` picks `pp` then; `tp` and one card refuse
+it). Each request has its own state for the whole context on both cards, and its own MTP drafts. Their steps run on
+their own threads, so one card can run one request's half of the layers while the other card runs the other's. A
+prompt is read two chunks at a time, and the other request waits while it is.
+
+Each request's output is the same as alone: without MTP, token for token (the golden and tool-call sets, 39 of 39);
+with MTP the drafts each request takes depend on the costs the server measures, so 22 of 39 matched token for token.
+The prefix cache is per request.
+
+It is not faster in total. The second request's state takes about 1 GB a card from the experts kept in VRAM, and both
+requests read the experts held in host memory on the same CPU and links. Served on the golden and tool-call sets
+(256 tokens each, two requests sent together against one at a time):
+
+| | one request | two at once, total | each of the two |
+|---|---:|---:|---:|
+| MTP | 112 t/s | 87 t/s | 47-53 t/s |
+| MTP off | 58 t/s | 59-63 t/s | 33-36 t/s |
+
+The MTP-off row's one request is the same server's request sent alone.
+Use it when a second session must not wait for the first to finish; one request at a time is the faster choice
+otherwise.
+
+```sh
+./build/src/cli/b70-serve $O --max-num-seqs 2     # two requests at once on pp
+```
 
 ### `pp` or `tp`
 
@@ -654,8 +711,8 @@ ZE_AFFINITY_MASK=0,1 ./build/src/cli/b70-serve $O --layers 37 --parallel pp --sp
 
 ### Limits
 
-- One request at a time, in every mode: `--max-num-seqs` above 1 is refused at startup; further requests wait their
-  turn.
+- Two requests at once at most, on `pp` (`--max-num-seqs 2`); `tp` and one card serve one at a time, further requests
+  wait their turn.
 - At least 128 GB of system RAM.
 - MTP in `b70-serve` only: `b70-decode --spec mtp` is refused.
 - `--kv-cache int8` (opt-in) stores the 12 sparse-attention layers' K and V rotated in int8 with one fp16 scale a head

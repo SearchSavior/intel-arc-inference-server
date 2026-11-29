@@ -135,7 +135,7 @@ inline std::string gemv_i8w_variant(unsigned M, unsigned K, unsigned N) {
 // (gemm_sm_names_test holds the two together).
 // The M a row is built at (`mset`): the CMake block builds exactly these (gemm_sm_built_m).
 enum : unsigned char { kSmAll = 0, kSmVerify4 = 1, kSmDraft8 = 2, kSmDraft7 = 3, kSmVerify8 = 4, kSmDraft8W = 5,
-                       kSmDraft7W = 6 };
+                       kSmDraft7W = 6, kSmVerify16 = 7, kSmWide16 = 8 };
 // an int4 row's gemm_sm_wide shape past 16 rows (src/kernels/gemm_sm_wide.cl; both were measured):
 // kWideRc32 - row chunks of 32 a sub-group, a weight prefetch one group ahead, 256 GRF; kWideSwap - one sub-group for
 // every row, the prefetch two groups ahead, 128 GRF. The 64-row list: kWideRc32U - kWideRc32 with the K walk unrolled
@@ -147,6 +147,8 @@ struct SmallMTuning {
   bool wg, magic, grf256, blk2d;
   // kSmAll: M 2..8 and 16; kSmVerify4: 2..4; kSmDraft8: 8 (the DFlash drafter's block); kSmDraft7: 7 (its draft head);
   // kSmVerify8: 2..8 (a TP card's verify rows with a DFlash drafter). kSmAll also 32 and 64.
+  // kSmVerify16: 2..8 and 16 (Qwen3.8-Flash-Next's verify lists, its 8-row DFlash verify lists and its 16-row lookup
+  // verify). kSmWide16: 5..8 and 16 (a tp card's 8-row DFlash verify lists and its 16-row lookup verify).
   // kSmDraft8W / kSmDraft7W: the drafter's 8 / 7 and its batched pass of four blocks, 32 / 31.
   unsigned char mset = kSmAll;
   // from this M on the variant carries 256 GRF (0: never; grf256 already means every M). GRF changes who
@@ -194,6 +196,19 @@ inline constexpr SmallMTuning kSmallMTuning[] = {
     {2304, 256, 12, 1, false, true, false, false, kSmDraft8},
     {9216, 2304, 8, 1, false, true, false, false, kSmVerify8},
     {2304, 2048, 4, 1, false, true, false, false, kSmVerify8},
+    // Qwen3.8-Flash-Next's DFlash 2 drafter, the packed int4 g64 form (layout 1) at its block's 8 rows - q||k||v, o,
+    // gate||up, down, the conv kernel projections, the selector's, fc over the five taps and the context's k||v - each
+    // the in-work-group split-K writing one slice (df_prep / df_select then read plain rows: no FOLD build at these
+    // shapes), magic dequant; the target head's 2-bit candidate pass at the 7 draft rows
+    {2560, 6144, 1, 1, true, true, false, false, kSmDraft8},
+    {4096, 2560, 1, 1, true, true, false, false, kSmDraft8},
+    {2560, 15360, 1, 1, true, true, false, false, kSmDraft8},
+    {7680, 2560, 1, 1, true, true, false, false, kSmDraft8},
+    {2560, 640, 1, 1, true, true, false, false, kSmDraft8},
+    {2560, 256, 1, 1, true, true, false, false, kSmDraft8},
+    {12800, 2560, 1, 1, true, true, false, false, kSmDraft8},
+    {2560, 2048, 1, 1, true, true, false, false, kSmDraft8},
+    {2560, 248320, 1, 3, false, true, false, false, kSmDraft7},
     // Qwen3.8
     // (g256_from 32: at 32 rows gemm_sm spills at 128 GRF - qkv||z 1285 us against 99 at 256; the int4
     // rows take gemm_sm_wide at 32 and 64 rows instead: the per-shape best of arms, a
@@ -256,13 +271,17 @@ inline constexpr SmallMTuning kSmallMTuning[] = {
     {5120, 512, 1, 2, true, false, false, false, kSmVerify8},      // the exact rescore of the main head's
                                                                    // candidates (gated builds; the full head's knobs)
     // Qwen3.8-Flash-Next's dense int4 projections (GPTQ layout 0, model::qwen4exp's S) and its int8 head at
-    // its verify lists' M = 2..4 (runtime/qwen4exp/qwen4exp_capture.cc) - magic dequant (bit-identical to the shift
+    // its verify lists' M = 2..4, 5..8 (the 8-row lists) and 16 (runtime/qwen4exp/qwen4exp_capture.cc) - magic dequant (bit-identical to the shift
     // form), no lever swept; the head the in-work-group form (the int8-head choice). Its bf16 linears (a||b, the
     // indexer, the router, the HC and the MTP head's) stay gemv_bf16.
-    {2560, 16384, 1, 0, false, true, false, false, kSmVerify4},      // GDN qkv||z
-    {2560, 13312, 2, 0, false, true, false, false, kSmVerify4},      // QSA q||gate||k||v
-    {6144, 2560, 8, 0, false, true, false, false, kSmVerify4},       // GDN out_proj, QSA o_proj (S8)
-    {2560, 248320, 1, 2, true, false, false, false, kSmVerify4},     // the int8 lm_head
+    {2560, 16384, 1, 0, false, true, false, false, kSmVerify16},     // GDN qkv||z
+    {2560, 13312, 2, 0, false, true, false, false, kSmVerify16},     // QSA q||gate||k||v
+    {6144, 2560, 8, 0, false, true, false, false, kSmVerify16},      // GDN out_proj, QSA o_proj (S8)
+    {2560, 248320, 1, 2, true, false, false, false, kSmVerify16},    // the int8 lm_head
+    // its tp card's halves in the 16-row list alone (the card's narrow verify rows stay gemv): the one-card rows' knobs
+    {2560, 8192, 1, 0, false, true, false, false, kSmWide16},        // GDN qkv||z, the card's heads
+    {2560, 6656, 2, 0, false, true, false, false, kSmWide16},        // QSA q||gate||k||v, the card's heads
+    {3072, 2560, 4, 0, true, true, false, false, kSmWide16},         // GDN out_proj, QSA o_proj (bound as its _tp build)
     // a tensor-parallel card's shapes (model::tp_card_desc, the folded crossing) at its verify lists'
     // M = 2..4 - each the one-card row's knobs for the per-card cell (gemv's S / layout, magic dequant, the 2D read
     // where the one-card cell has it); gate||up at gemv's grid S 8 (its SiLU the S 8 build), the int8 head's
@@ -305,8 +324,11 @@ inline constexpr unsigned gemm_sm_cols(const SmallMTuning& t) { return t.wg ? 32
 inline constexpr unsigned gemm_sm_grid_y(const SmallMTuning& t) { return t.wg ? 1 : t.S; }
 inline constexpr bool small_m_table_ok() {
   for (const SmallMTuning& t : kSmallMTuning) {
-    // wg writes one slice: only where gemv's S is 1, or Qwen3.8's gate||up (the SiLU has an _S1 build)
-    if (t.wg && t.S != 1 && !(t.layout == 0 && t.K == 5120 && t.N == 2 * 17408)) return false;
+    // wg writes one slice: only where gemv's S is 1, Qwen3.8's gate||up (the SiLU has an _S1 build) or a
+    // Flash-Next tp card's 16-row out_proj / o_proj (its crossing sums the one slice)
+    if (t.wg && t.S != 1 && !(t.layout == 0 && t.K == 5120 && t.N == 2 * 17408) &&
+        !(t.layout == 0 && t.K == 3072 && t.N == 2560 && t.mset == kSmWide16))
+      return false;
     if (t.layout == 2 && (t.S != 1 || t.magic || t.blk2d)) return false;
     if (t.blk2d && t.layout != 0) return false;
     if (t.K % 64 != 0 || (t.K / 64) % t.S != 0 || (t.wg && (t.K / 64) % t.wg_ksl != 0)) return false;
@@ -342,10 +364,12 @@ inline std::string gemm_sm_variant(unsigned M, const SmallMTuning& t) {
 }
 // The M each row is built at (src/kernels/CMakeLists.txt's block; gemm_sm_names_test holds the two
 // together): 2..8 and 16 for Qwen3.8's linears and head; Ornith's at 2..8 (its verify lists, its slots' row lists),
-// Flash-Next's at its verify lists' 2..4; the DFlash drafter's linears at its block's 8 and its draft heads at 7
+// Flash-Next's at its verify lists' 2..8 and 16; the DFlash drafter's linears at its block's 8 and its draft heads at 7
 inline std::vector<unsigned> gemm_sm_built_m(const SmallMTuning& t) {
   switch (t.mset) {
     case kSmVerify4: return {2, 3, 4};
+    case kSmVerify16: return {2, 3, 4, 5, 6, 7, 8, 16};
+    case kSmWide16: return {5, 6, 7, 8, 16};
     case kSmVerify8: return {2, 3, 4, 5, 6, 7, 8};
     case kSmDraft8: return {8};
     case kSmDraft7: return {7};

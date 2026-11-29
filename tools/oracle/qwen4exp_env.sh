@@ -1,6 +1,6 @@
 #!/bin/sh
 # transformers 5.19.0 for the qwen4_exp reference, in a separate site directory BESIDE the
-# oracle image (agnes-ref-img's 5.15.0 stays what every other oracle uses - the image is never changed).
+# oracle image (the image's own transformers, 5.24.1, stays what every other oracle uses - the image is never changed).
 #   tools/oracle/qwen4exp_env.sh <dir>
 # Run INSIDE the container (the wheels must match its Python): pip install --no-deps --target <dir>
 # -r tools/oracle/qwen4exp_requirements.txt - no dependency resolution, so the image's torch is never

@@ -47,6 +47,9 @@ struct Q4PleHost {
   void read_row(uint32_t h, uint64_t r, int8_t* q_dst, void* s_dst) const;
   // Row r of head h as bf16(float(q) x float(s)) - the reference's dequant (the test's and check).
   void dequant_row(uint32_t h, uint64_t r, uint16_t* out) const;
+  // Head h's q rows in the file: its path (the symlink as the snapshot names it) and the byte offset of row 0.
+  std::string q_path(uint32_t h) const { return set_->file_path(qt_.at(h)); }
+  uint64_t q_offset(uint32_t h) const { return set_->file_offset(qt_.at(h)); }
   std::array<uint64_t, 3> multipliers{};   // the file's I64 tensors
   std::vector<uint64_t> sizes, offsets;
   std::string dir;

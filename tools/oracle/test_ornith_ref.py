@@ -221,7 +221,8 @@ def test_cli_run():
         out = os.path.join(tmp, "out", "prose.golden.safetensors")
         mo = os.path.join(tmp, "mtp")
         a = SimpleNamespace(snapshot=tmp, prompt=pf, out=out, gen=4, max_prompt=64, experts="grouped_mm",
-                            mtp_out=mo, mtp_rows=3, mtp_experts="rtn")
+                            mtp_out=mo, mtp_rows=3, mtp_experts="rtn", dtype="bf16", gemm="bf16",
+                            lean=False, dump_kv=False, force=None, lm_head="bf16", sim_int8_prefill=False)
         ref.cmd_run(a)
         with safe_open(out, framework="pt") as h:
             keys = set(h.keys())

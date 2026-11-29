@@ -161,11 +161,15 @@ void DFlashDrafter::draft_rows(Engine& e, const std::vector<DraftRun>& runs) {
 
 void DFlashDrafter::attach_target(l0::Context& ctx, const loader::LoadedModel& target, const l0::Mem& control,
                                   uint32_t max_len) {
+  attach_target(ctx, dflash_target(target), control, max_len);
+}
+
+void DFlashDrafter::attach_target(l0::Context& ctx, const DFlashTarget& target, const l0::Mem& control,
+                                  uint32_t max_len) {
   require(draft_ == nullptr, "attach() twice");
   require(max_len == b_.max_len, "the target's max_len " + std::to_string(max_len) +
                                      " is not the drafter's buffers' " + std::to_string(b_.max_len));
-  draft_ = std::make_unique<CapturedStep>(
-      build_dflash_draft(ctx, w_, dflash_target(target), b_, control));
+  draft_ = std::make_unique<CapturedStep>(build_dflash_draft(ctx, w_, target, b_, control));
 }
 
 const DFlashDraftOut& DFlashDrafter::draft(Engine& e, uint32_t k, float temperature, uint64_t seed) {
