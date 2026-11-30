@@ -28,7 +28,7 @@ Generation, t/s:
 | DFlash 2, two cards `tp`, PCIe 5.0 x16 + DDR5 (projected) | ~143-148 | ~91-95 | ~119-207 |
 | MTP, two cards `tp`, PCIe 5.0 x16 + DDR5 (projected) | ~116-119 | ~81-83 | ~104-132 |
 
-Sampled at the model's own settings (each model's generation_config.json: temperature 1.0, top_p 0.95, top_k 20; 8 seeds a prompt, 256 tokens): DFlash 2, two cards `pp` code 98 / prose 64 / tool calls 88-122 t/s, two cards `tp` 102 / 67 / 95-141. Greedy from the same server: 126 / 75 / 96-161 and 98 / 74 / 95-151
+Sampled at the model's own settings (each model's generation_config.json: temperature 1.0, top_p 0.95, top_k 20; 8 seeds a prompt, 256 tokens): DFlash 2, two cards `pp` code 98 / prose 64 / tool calls 88-122 t/s, two cards `tp` 102 / 67 / 95-141.
 
 Two requests at once (`--max-num-seqs 2`, two cards `pp`, golden and tool-call sets): 87 t/s in total with MTP against 112
 for one request at a time, 59-63 against 58 with MTP off - each request 47-53 t/s with MTP
@@ -61,7 +61,7 @@ PCIe 5.0 x16, DDR5 and an AVX-512 CPU; prefill on `pp` gains up to ~1.25x
 | two cards `tp` | 274.8 | 395.4 | 244.4 |
 | 2 requests, two cards `replica` (total) | 351 | 452 | 286 |
 
-Sampled at the model's own settings (generation_config.json names temperature 1.0; top_p 0.95, top_k 50; 8 seeds a prompt, 256 tokens): DFlash 2, one card code 138 / prose 93 / tool calls 114-135 t/s, two cards `tp` 164 / 99 / 137-160. Greedy from the same server: 239 / 127 / 153-224 and 303 / 166 / 162-292
+Sampled at the model's own settings (generation_config.json names temperature 1.0; top_p 0.95, top_k 50; 8 seeds a prompt, 256 tokens): DFlash 2, one card code 138 / prose 93 / tool calls 114-135 t/s, two cards `tp` 164 / 99 / 137-160.
 
 | prefill (`l0-int8`, int8 cache), t/s | 16k | 32k | 64k |
 |---|---:|---:|---:|
@@ -105,7 +105,7 @@ Generation, t/s (several requests: the total; llama-benchy tg128 after 4k / 32k 
 
 DFlash is `--spec dflash --draft-model urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound`
 
-Sampled at the model's own settings (each model's generation_config.json: temperature 1.0, top_p 0.95, top_k 20; 8 seeds a prompt, 256 tokens): DFlash, one card code 132 / prose 60 / tool calls 90-176 t/s, two cards `tp` 152 / 82 / 107-178. Greedy from the same server: 136 / 72 / 95-200 and 161 / 97 / 111-223
+Sampled at the model's own settings (each model's generation_config.json: temperature 1.0, top_p 0.95, top_k 20; 8 seeds a prompt, 256 tokens): DFlash, one card code 132 / prose 60 / tool calls 90-176 t/s, two cards `tp` 152 / 82 / 107-178.
 
 ### Ornith 1.5 35B-A3B
 
@@ -124,5 +124,5 @@ Generation with MTP, t/s (llama-benchy as above):
 | 2 requests, two cards `replica` (total) | **581** | **605** | **453** | |
 | 4 requests, one card | ~430 | | | |
 
-Sampled at the model's own settings (generation_config.json: temperature 1.0, top_p 0.95, top_k 20; 8 seeds a prompt, 256 tokens): MTP, one card code 236 / prose 169 / tool calls 187-269 t/s. Greedy from the same server: 228 / 541 / 228-502
+Sampled at the model's own settings (generation_config.json: temperature 1.0, top_p 0.95, top_k 20; 8 seeds a prompt, 256 tokens): MTP, one card code 236 / prose 169 / tool calls 187-269 t/s.
 
