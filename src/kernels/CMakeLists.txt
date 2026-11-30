@@ -1528,6 +1528,9 @@ function(add_q4_decode_rows MM)
   # q4_ple.cl: the gather from host USM by the table's scale dtype (+ q4_ple_check).
   add_ocloc_kernel(q4_ple_gather_M${MM}_BF16 SOURCE ${Q4_CL}/q4_ple.cl
                    DEFINES ${CTRL_DEFINES} M=${MM} PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=1)
+  # _ST: the q rows staged by the host (--ple-table ssd), the table form's arithmetic
+  add_ocloc_kernel(q4_ple_gather_M${MM}_BF16_ST SOURCE ${Q4_CL}/q4_ple.cl
+                   DEFINES ${CTRL_DEFINES} M=${MM} PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=1 PLE_STAGED=1)
   add_ocloc_kernel(q4_ple_gather_M${MM}_F32 SOURCE ${Q4_CL}/q4_ple.cl
                    DEFINES ${CTRL_DEFINES} M=${MM} PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=0)
   # q4_qsa.cl (prep, score, select), q4_qsa_attn.cl (attn + reduce).
@@ -1769,6 +1772,8 @@ if(B70_Q4EXP)
                    DEFINES ${CTRL_DEFINES} M=2048 TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1)
   add_ocloc_kernel(q4_ple_gather_M2048_BF16_PF SOURCE ${Q4_CL}/q4_ple.cl
                    DEFINES ${CTRL_DEFINES} M=2048 PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=1 PLE_PF=1)
+  add_ocloc_kernel(q4_ple_gather_M2048_BF16_PF_ST SOURCE ${Q4_CL}/q4_ple.cl
+                   DEFINES ${CTRL_DEFINES} M=2048 PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=1 PLE_PF=1 PLE_STAGED=1)
   add_ocloc_kernel(q4_ple_gather_M2048_F32_PF SOURCE ${Q4_CL}/q4_ple.cl
                    DEFINES ${CTRL_DEFINES} M=2048 PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=0 PLE_PF=1)
   # the binaries above that bake M, again at M = 4096 (kernels::qwen4exp::kPfCWide, the 4096-row chunk) - M only
@@ -1787,6 +1792,8 @@ if(B70_Q4EXP)
                    DEFINES ${CTRL_DEFINES} M=4096 TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1)
   add_ocloc_kernel(q4_ple_gather_M4096_BF16_PF SOURCE ${Q4_CL}/q4_ple.cl
                    DEFINES ${CTRL_DEFINES} M=4096 PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=1 PLE_PF=1)
+  add_ocloc_kernel(q4_ple_gather_M4096_BF16_PF_ST SOURCE ${Q4_CL}/q4_ple.cl
+                   DEFINES ${CTRL_DEFINES} M=4096 PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=1 PLE_PF=1 PLE_STAGED=1)
   add_ocloc_kernel(q4_ple_gather_M4096_F32_PF SOURCE ${Q4_CL}/q4_ple.cl
                    DEFINES ${CTRL_DEFINES} M=4096 PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=0 PLE_PF=1)
   add_ocloc_kernel(q4_pf_ple_C4096 SOURCE ${Q4_CL}/q4_pf_ple.cl DEFINES ${CTRL_DEFINES} PF_C=4096)
@@ -2070,6 +2077,8 @@ if(B70_Q4EXP AND B70_MTP AND B70_VERIFY_M8)
                    DEFINES ${_ud} Q4_EXPERT_TABLE=1 UNION_PLAN=1 CPU_ROUTE=1)   # the host-RAM experts the CPU computes
   add_ocloc_kernel(q4_ple_gather_M16_BF16_PF SOURCE ${Q4_CL}/q4_ple.cl
                    DEFINES ${_wc} M=16 PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=1 PLE_PF=1)
+  add_ocloc_kernel(q4_ple_gather_M16_BF16_PF_ST SOURCE ${Q4_CL}/q4_ple.cl
+                   DEFINES ${_wc} M=16 PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=1 PLE_PF=1 PLE_STAGED=1)
   add_ocloc_kernel(q4_ple_gather_M16_F32_PF SOURCE ${Q4_CL}/q4_ple.cl
                    DEFINES ${_wc} M=16 PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=0 PLE_PF=1)
   add_ocloc_kernel(q4_pf_ple_C16 SOURCE ${Q4_CL}/q4_pf_ple.cl DEFINES ${_wc} PF_C=16)
@@ -2160,6 +2169,8 @@ if(B70_Q4EXP AND B70_MTP AND B70_VERIFY_M8)
              DEFINES ${_ud} Q4_EXPERT_TABLE=1 UNION_PLAN=1 CPU_ROUTE=1)   # the host-RAM experts the CPU computes
     _q4e_add(q4_ple_gather_M${MM}_BF16_PF SOURCE ${Q4_CL}/q4_ple.cl
              DEFINES ${CTRL_DEFINES} M=${MM} PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=1 PLE_PF=1)
+    _q4e_add(q4_ple_gather_M${MM}_BF16_PF_ST SOURCE ${Q4_CL}/q4_ple.cl
+             DEFINES ${CTRL_DEFINES} M=${MM} PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=1 PLE_PF=1 PLE_STAGED=1)
     _q4e_add(q4_ple_gather_M${MM}_F32_PF SOURCE ${Q4_CL}/q4_ple.cl
              DEFINES ${CTRL_DEFINES} M=${MM} PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=0 PLE_PF=1)
     _q4e_add(q4_pf_ple_C${MM} SOURCE ${Q4_CL}/q4_pf_ple.cl DEFINES ${CTRL_DEFINES} PF_C=${MM})

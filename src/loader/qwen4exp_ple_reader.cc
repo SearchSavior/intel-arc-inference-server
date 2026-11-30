@@ -42,6 +42,32 @@ bool q4_ple_rotational(const std::string& path, std::string* dev) {
   return false;
 }
 
+std::unique_ptr<Q4PleReader> q4_ple_open_reader(const Q4PleHost& h, std::string* line) {
+  std::string dev;
+  if (q4_ple_rotational(h.q_path(0), &dev))
+    throw std::runtime_error("the PLE table (" + h.dir + ") is on a rotational disk (" + dev + "); --ple-table ssd reads "
+                             "it at random: copy the model to an SSD, or use --ple-table ram");
+  auto rd = std::make_unique<Q4PleReader>(h);
+  std::vector<uint64_t> ids;
+  uint64_t x = 0x9E3779B97F4A7C15ull;
+  for (uint32_t p = 0; p < 64; ++p)
+    for (uint32_t i = 0; i < h.heads(); ++i) {
+      x = q4_splitmix64(x);
+      ids.push_back(h.offsets[i] + x % h.rows(i));
+    }
+  std::vector<uint8_t> dst(ids.size() * h.dim());
+  const auto t0 = std::chrono::steady_clock::now();
+  rd->collect(rd->issue(ids.data(), 64, dst.data()));
+  const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  rd->reset_counters();
+  if (line)
+    *line = std::format("PLE table: on the drive ({}, {}): its q rows read on demand by {} threads, a row cache of {} rows "
+                        "({:.0f} MB); probe {} rows in {:.1f} ms = {:.0f} rows/s; the scales pinned",
+                        h.dir, dev, rd->threads(), rd->cache_rows(), double(rd->cache_rows()) * h.dim() / 1e6, ids.size(),
+                        s * 1e3, double(ids.size()) / s);
+  return rd;
+}
+
 Q4PleReader::Q4PleReader(const Q4PleHost& h, unsigned threads, size_t cache_rows)
     : dim_(h.dim()), offsets_(h.offsets), sets_(std::max<size_t>(1, cache_rows / kWays)), lat_(kLatBuckets) {
   if (h.offsets.size() != h.heads())

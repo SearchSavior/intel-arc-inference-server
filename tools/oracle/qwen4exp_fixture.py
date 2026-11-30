@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 """The Qwen3.8-Flash-Next kernel-chain fixture: tools/oracle/qwen4exp_ref.py's OWN
-restated ops (and transformers 5.19.0's qwen4_exp modules where the restated set has no twin) run in bf16 on
+restated ops (and transformers 5.24's qwen4_exp modules where the restated set has no twin) run in bf16 on
 deterministic inputs at the real widths, their outputs written as a C++ header that
 tests/kernels/qwen4exp_ref_test.cc holds tests/kernels/qwen4exp_ref.h to.
 
     tools/oracle/qwen4exp_fixture.py > tests/kernels/qwen4exp_fixture.h
 
-Run it in the oracle container with 5.19.0 site first on PYTHONPATH (seconds, < 2 GB, no checkpoint):
+Run it in the oracle image (seconds, < 2 GB, no checkpoint):
 
-    docker run --rm --memory 8g --cpus 4 -v "$PWD:/ws" -w /ws -v "$B70_DATA/oracle-out:$B70_DATA/oracle-out" -e PYTHONPATH=$B70_DATA/oracle-out/flash-next/python-site \\
-      --entrypoint python3 agnes-ref-img:latest tools/oracle/qwen4exp_fixture.py > tests/kernels/qwen4exp_fixture.h
+    docker run --rm --memory 8g --cpus 4 -v "$PWD:/ws" -w /ws -v "$B70_DATA/oracle-out:$B70_DATA/oracle-out" \\
+      --entrypoint python3 b70-oracle:latest tools/oracle/qwen4exp_fixture.py > tests/kernels/qwen4exp_fixture.h
 
 Inputs are not stored where a hash can make them: both sides draw them from the same integer hash (lowbias32:
 `val()` below, `q4ref::fixture_val` in C++). `coarse` values are small multiples of a power of two, so a sum
@@ -116,7 +116,7 @@ def case_hc(out: list) -> None:
     up = val(False, 3, HCN * LOW, 1, amp=1 / 16).to(BF).view(HCN, LOW)
     y = val(True, 4, D, 1, step=0.25).to(BF)
     mixed, H0, inj = ref.gated_residual(H[None], w, down[:LOW], up, down[LOW:], HC, D, EPS)
-    # the same chain line by line (M:1013-1023), for its intermediates - held to the restated op's outputs
+    # the same chain line by line (M:1035-1045), for its intermediates - held to the restated op's outputs
     xn = ref.rms_norm(H[None], w, EPS, group=D)
     dlin = torch.cat([F.linear(xn, down[:LOW]), F.linear(xn, down[LOW:])], -1)   # down's 320 rows, inject's 4: bf16
     a = F.silu(dlin[..., :LOW] / HC)
@@ -161,7 +161,7 @@ def ple_seq() -> list:
 
 
 def ple_restated(m, H, e, key_fn=None, value_fn=None):
-    """Qwen4ExpTextPLELayer.forward (M:1227-1247) without a cache, line by line over the module's own parts:
+    """Qwen4ExpTextPLELayer.forward (M:1251-1271) without a cache, line by line over the module's own parts:
     H [1][T][10240] bf16, e [1][T][2560] the n-gram rows -> H + out (the decoder layer's add). key_fn /
     value_fn replace key_proj / value_proj (the fixture feeds the projections' rows directly)."""
     key = (key_fn or m.key_proj)(e)
@@ -317,7 +317,7 @@ def ruled_top(scores: torch.Tensor, k: int) -> list:
 
 
 def case_select(out: list) -> None:
-    # (d1) scores over 600 coarse keys (M:744-747's lines)
+    # (d1) scores over 600 coarse keys (M:768-771's lines)
     q = val(True, 40, 4 * 128, 5, step=0.25).view(4, 128)
     keys = val(True, 41, SEL_N * 128, 5, step=0.25).view(SEL_N, 128)
     scores = torch.matmul(q.to(BF).float(), keys.to(BF).float().transpose(-1, -2)).transpose(-1, -2)
@@ -374,7 +374,7 @@ def case_route(out: list) -> None:
     ids, ws, gaps, ruled, sgs = [], [], [], [], []
     for r in range(4):
         lg = L[r:r + 1, :E].to(BF)
-        p = F.softmax(lg, dtype=torch.float, dim=-1)                     # M:964
+        p = F.softmax(lg, dtype=torch.float, dim=-1)                     # M:986
         v, i = torch.topk(p, K, dim=-1)
         v = (v / v.sum(dim=-1, keepdim=True)).to(BF)
         ps = p[0].sort(descending=True).values
@@ -395,7 +395,7 @@ def case_route(out: list) -> None:
 
 
 def case_combine(out: list) -> None:
-    # grouped_mm's combine (integrations/moe.py:470-488) + the shared expert (M:981-992), the route of row 0
+    # grouped_mm's combine (integrations/moe.py:507-527) + the shared expert (M:1003-1014), the route of row 0
     w = val(False, 50, K, 6, amp=0.5).abs().to(BF)                       # the routed weights (bf16)
     sg = torch.tensor([0.40625]).to(BF)
     down = torch.stack([val(False, 51 + j, D, 6, amp=4.0) for j in range(K + 1)])   # fp32 down sums (bf16 values)

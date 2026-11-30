@@ -12,8 +12,9 @@
 // data = s_msg x kMRows x hidden words (a call at M rows uses [s_msg][M][hidden]); J = fold_g x kMRows chunks, chunk
 // j = g x kMRows + m (the K range [g chunk, + chunk) of row m, every slice). Call n uses slot n & 1. Per chunk:
 //   send  the part's words, the trailer's line = n (every word), a release fence, flag = n (a plain store, then a fence);
-//   fold  spin (bounded) on flag == n with acquire loads unless a failure is already recorded; trailer must be n
-//         (else STALE: the flag came without its data); the data read; the parts summed from 0 in one fixed order -
+//   fold  spin (bounded) on flag == n with acquire loads unless a failure is already recorded; trailer must be n,
+//         read again (bounded) while it is not (else STALE: the flag came without its data); the data read; the
+//         parts summed from 0 in one fixed order -
 //         card 0's part first, so both cards compute the same bits (and, with slices, one card's chain).
 // Counters: one per chunk, per kernel (send's and fold's), in the card's memory, advanced by the kernels; chunk
 // (g, 0) also sets rows M .. kMRows - 1 to n.
@@ -34,7 +35,10 @@ namespace tp {
 enum : uint32_t { kOk = 0, kTimeout = 1, kStale = 2 };
 // state words (shared memory, read by the host after the fences)
 // kLate: a stale trailer's late arrival, 1 + the loads until it read the call, ~0u if never (tp.cl tp_late).
-enum : uint32_t { kStatus = 0, kFlag = 1, kStamp = 2, kWant = 3, kChunk = 4, kFailed = 5, kLate = 6, kStateWords = 8 };
+// kLateRead: the stamps read stale after their flag and then the call (tp_wire.h tp_stamp), counted.
+enum : uint32_t {
+  kStatus = 0, kFlag = 1, kStamp = 2, kWant = 3, kChunk = 4, kFailed = 5, kLate = 6, kLateRead = 7, kStateWords = 8
+};
 constexpr uint32_t kSlots = 2, kFlagStride = 16, kTrailerStride = 16, kPageWords = 1024;   // one 64-byte line each
 constexpr uint32_t kMRows = 8;     // tp.cl TP_MROWS: DecodeScratchDims::kM
 constexpr uint32_t kFoldG = 20;    // the fold's work-groups: DecodeScratchDims::kNormGroups
@@ -120,7 +124,9 @@ inline uint32_t fold_chunk(const Layout& L, const uint32_t* land, uint32_t* ctr,
     do {
       got = load_acq(&land[L.flag(slot, j)]);
     } while (got != want && ++i < spin_limit);
-    const uint32_t stamp = load_acq(&land[L.trailer(slot, j)]);
+    uint32_t stamp = load_acq(&land[L.trailer(slot, j)]);
+    for (uint32_t k = 0; got == want && stamp != want && k < spin_limit; ++k)   // tp_stamp: a stale stamp read again
+      stamp = load_acq(&land[L.trailer(slot, j)]);
     status = got != want ? kTimeout : (stamp != want ? kStale : kOk);
     if (status != kOk) {
       reinterpret_cast<std::atomic<uint32_t>*>(state + kFailed)->fetch_add(1);

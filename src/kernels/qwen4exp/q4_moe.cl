@@ -580,7 +580,8 @@ __kernel void q4_moe_finish(__global const uint* restrict route, __global const 
       do {
         got = SYS_LOAD(land + FLAG(slot, j), memory_order_acquire);
       } while (got != want && ++i < spin_limit);
-      const uint stamp = SYS_LOAD(land + TRAILER(slot, j), memory_order_acquire);
+      const uint stamp = got == want ? tp_stamp(state, land + TRAILER(slot, j), want, spin_limit)
+                                     : SYS_LOAD(land + TRAILER(slot, j), memory_order_acquire);
       const uint status = got != want ? 1u : (stamp != want ? 2u : 0u);
       if (status != 0u) tp_record(state, status, got, stamp, want, j);
       if (status == 2u) tp_late(state, land + TRAILER(slot, j), want, spin_limit);

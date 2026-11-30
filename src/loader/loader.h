@@ -194,6 +194,9 @@ inline const DeviceWeight& prefill_ab(const LoadedModel& m, uint32_t layer) {
   return w.kind == model::WeightKind::Int4 ? m.ab_prefill.at(layer) : w;
 }
 
+// Refuse bad configuration or missing model files before the CLI enumerates GPUs.
+const model::ModelDesc& check_checkpoint(const std::string& snapshot_dir, uint32_t max_len, bool prefill, bool tp);
+
 // Loads the qwen3_5 checkpoint at `snapshot_or_repo` (resolve_snapshot rules)
 // into ctx's device. Skips model.visual.* and (v1) mtp.*. Strips the
 // "model.language_model." prefix so model::Qwen35's layer-relative names bind.

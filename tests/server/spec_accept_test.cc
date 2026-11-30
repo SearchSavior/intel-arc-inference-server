@@ -387,6 +387,31 @@ int main() {
     CHECK_EQ(r.accepted, 2u);   // penalty 1.0: the rows as given, the history unused
     ++cases;
   }
+  // 8. The top-k: the k highest logits in descending order, equal logits by id - the one-pass form (small k) and the
+  // partial sort (large k) against a full sort, on rows with many ties (logits on a coarse grid).
+  {
+    std::mt19937 g(5);
+    std::uniform_int_distribution<int> grid(-40, 40);
+    for (const uint32_t V : {248077u, 5000u, 64u}) {
+      std::vector<float> row(V);
+      for (float& x : row) x = 0.25f * float(grid(g));
+      std::vector<uint32_t> ref(V);
+      for (uint32_t i = 0; i < V; ++i) ref[i] = i;
+      std::sort(ref.begin(), ref.end(),
+                [&](uint32_t a, uint32_t b) { return row[a] > row[b] || (row[a] == row[b] && a < b); });
+      for (const uint32_t k : {1u, 20u, 50u, 64u, 3000u}) {
+        Sampling s;
+        s.greedy = false;
+        s.top_k = k;
+        s.top_p = 1.0f;
+        const server::FilteredProbs f = server::filter_probs(row.data(), V, s);
+        const uint32_t kk = std::min(k, V);
+        CHECK_EQ(f.ids.size(), size_t(kk));
+        for (uint32_t i = 0; i < kk; ++i) CHECK_EQ(f.ids[i], ref[i]);
+      }
+    }
+    ++cases;
+  }
   std::printf("spec_accept_test: %d/8 cases passed\n", cases);
-  return cases == 7 ? 0 : 1;
+  return cases == 8 ? 0 : 1;
 }

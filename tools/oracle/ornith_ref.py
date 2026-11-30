@@ -338,7 +338,7 @@ LAYER_MAJOR_TRANSFORMERS = "5.24."     # the version layer_major's prologue was 
 def layer_major(model, pf):
     """-> step_many(items) for the streamed model of build_streamed: items = [(ids, pos, state)],
     state a dict whose "cache" is None before the prompt; returns each item's last logits row
-    (fp32 [V]), as `model(input_ids=[ids], past_key_values=cache, use_cache=True)
+    (fp32 [V]), as `model(input_ids=[ids], cache=cache, use_cache=True)
     .logits[0, -1].float()` would, BITWISE.
 
     Layer-major: every item through decoder layer 0, then every item through layer 1, ... with
@@ -628,7 +628,7 @@ def cmd_run(a) -> None:
     for h in hs:
         h.remove()
     print(f"prompt forward {time.time() - t1:.1f}s ({lazy.filled} expert dequants)", flush=True)
-    cache = out.past_key_values
+    cache = out.cache
     states = {}
     for i in gdn:
         states[f"gdn_state.L{i}"] = _dump.read_state(cache.layers[i], "recurrent_states",
@@ -649,8 +649,8 @@ def cmd_run(a) -> None:
             nxt = forced[step]
         tokens.append(nxt)
         with torch.no_grad():
-            out = model(input_ids=torch.tensor([[nxt]]), past_key_values=cache, use_cache=True)
-        cache = out.past_key_values
+            out = model(input_ids=torch.tensor([[nxt]]), cache=cache, use_cache=True)
+        cache = out.cache
         rows.append(out.logits[0].float())
         if step == 0:
             print(f"  first decode step {time.time() - t2:.1f}s", flush=True)

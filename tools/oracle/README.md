@@ -13,8 +13,8 @@ The reference image is ours: `b70-oracle` (`b70-oracle:2`, also tagged `:latest`
 `tools/oracle/Dockerfile` - Ubuntu 26.04, Python 3.14, torch 2.15.0+cpu and the pins of
 `tools/oracle/requirements.txt` (transformers 5.24.1, tokenizers 0.23.3, huggingface_hub 2.5.0, safetensors 0.8.0), no
 CUDA, XPU or vLLM: `docker build -f tools/oracle/Dockerfile -t b70-oracle:2 -t b70-oracle:latest tools/oracle`. Flash-Next's
-`qwen4_exp` reference still runs on transformers 5.19.0 (`qwen4exp_ref.py` restates that release's indexer, which 5.24
-changed to return the selection mask alone), so its site (`qwen4exp_env.sh`) is not redundant. Before it the
+`qwen4_exp` reference runs on the image's transformers too (`qwen4exp_ref.py` restates 5.24's indexer, which returns the
+selection mask alone; see "The Qwen3.8-Flash-Next reference"). Before it the
 reference ran in vLLM XPU images (`vllm-xpu-env-next-p314-t216-vxkp0` from 2026-10-29, `…-t215-…` from
 2026-09-09, `…-t214-…` before that), and the sets dumped under those keep their label. It deliberately has **no
 `fla`**: the fallback path *is* the contract (doc 03).
@@ -38,10 +38,10 @@ reference ran in vLLM XPU images (`vllm-xpu-env-next-p314-t216-vxkp0` from 2026-
 | `dflash_p0.sh` | The two above on the Mac in a 28 GB container, resumable, refusing to start beside the int8 KV repeat; `DRY_RUN=1` plans only. |
 | `ornith_ref.py` | Ornith 1.5 35B-A3B from its **int4** checkpoint - transformers' `Qwen3_5MoeForCausalLM`, layer-streamed, the routed experts dequantised on demand; `run` (golden file + every layer's router / shared-gate logits and routes, and with `--mtp-out` the MoE MTP head's M1 reference), `facts` (the checkpoint facts the reference rests on). `test_ornith_ref.py` checks it on tiny random weights; `ornith_golden.sh` is the Mac run. "The Ornith reference" below. |
 | `kolibri_ref.py` | The Kolibri-1 reference - layer at a time, bf16 or int4 GPTQ by name (sandwich norms, RoPE sliding / NoPE full layers, window 513 incl. the query, fp32 router on logit + expert_bias with sigmoid weights, ungated shared expert, fp32 head); `run`, `ppl`, `hfcheck`, `facts`, layer-major `run_batch` (the quantisation script's coverage and eval). `test_kolibri_ref.py` (KL0, 21 tests): the transformers port == it bitwise. |
-| `qwen4exp_ref.py` | The Qwen3.8-Flash-Next (`qwen4_exp`) CPU reference - transformers **5.19.0**'s own `Qwen4ExpForCausalLM` (refused on another version), layer-streamed, the QSA indexer's block keys cached (bitwise transformers' per-query recomputation), the PLE table by mmap (bf16 shards or the int8 PLE file), routed experts lazy in every form (fused bf16, int4 g64, per-expert); `run` (golden layout), `ppl`, `hfcheck`, `trace` (the offload routing traces), `facts`; `expected_names`, `PleTable`, the restated ops the engine-side tools import. `test_qwen4exp_ref.py` (F1, bitwise on the tiny model). "The Qwen3.8-Flash-Next reference" below. |
+| `qwen4exp_ref.py` | The Qwen3.8-Flash-Next (`qwen4_exp`) CPU reference - transformers **5.24**'s own `Qwen4ExpForCausalLM` (refused on another release line), layer-streamed, the QSA indexer's block keys cached (bitwise transformers' per-query recomputation), the PLE table by mmap (bf16 shards or the int8 PLE file), routed experts lazy in every form (fused bf16, int4 g64, per-expert); `run` (golden layout), `ppl`, `hfcheck`, `trace` (the offload routing traces), `facts`; `expected_names`, `PleTable`, the restated ops the engine-side tools import. `test_qwen4exp_ref.py` (F1, bitwise on the tiny model). "The Qwen3.8-Flash-Next reference" below. |
 | `qwen4exp_mtp.py` | The MTP head from vLLM's semantics on transformers' modules (`MtpHead.step`, `chain`, `accept`, `trace_routes`); `test_qwen4exp_mtp.py` holds it to an independent build. |
-| `qwen4exp_env.sh`, `qwen4exp_requirements.txt` | transformers 5.19.0 alone (the image's tokenizers, huggingface_hub and safetensors are inside its bounds) `pip --no-deps --target <dir>` beside the oracle image (the image is never changed); `PYTHONPATH=<dir>` first. |
-| `qwen4exp_tiny_check.py` | The tiny model end to end in 5.19.0 (the layer-type remap, the experts implementation, cached vs uncached, the selection past 2051). |
+| `qwen4exp_requirements.txt` | The transformers 5.19.0 pin the quantize scripts (`tools/quantize/quantize_*.sh`) install `--no-deps` beside the AutoRound venv; the reference itself no longer uses it. |
+| `qwen4exp_tiny_check.py` | The tiny model end to end in 5.24 (the layer-type remap, the experts implementation, cached vs uncached, the selection past 2051). |
 | `qwen4exp_facts.py` | The checkpoint facts from small files and headers (local or `hf:REPO` by range requests, no torch): config, the PLE head table and I64 constants against the formula, tensor groups, the quantization_config and qzeros, tokenizer / template, derived bytes. |
 | `qwen4exp_make_tiny.py` | Tiny `qwen4_exp` variants for the tests (hidden 128, any layer pattern, the three checkpoint forms, tied router rows, `mtp.*`, a dequantised twin) and the int8 PLE file writer. |
 | `offload_curve.py` | From the Flash-Next reference's routing traces - `counts`, `curve` (h(f) for the uniform and per-layer fills, held out by sha256 halves with the A4 scenarios balanced, and in sample), `swap` (adaptive swaps simulated), `mtp` (verify unions over K + 1 rows), `prefill` (streamed bytes a chunk), `profile` (the routing profile the offload tier loads, `spec22-profile-1`); `project` (decode / MTP / prefill t/s from the byte budget, probe_offload's `po` lines and the curves; the last line `STOP` or `GO-CANDIDATE`). numpy + safetensors only. `test_offload_curve.py`. |
@@ -490,8 +490,8 @@ The real run - download first (it needs the disk, RAM and time of a full int4 ch
 
 ### The Qwen3.8-Flash-Next reference (2026-10-09)
 
-`qwen4exp_ref.py` runs **transformers 5.19.0**'s own `Qwen4ExpForCausalLM` (it refuses any
-other version) - eager attention, the `grouped_mm` experts implementation (5.19.0's default), bf16 -
+`qwen4exp_ref.py` runs **transformers 5.24**'s own `Qwen4ExpForCausalLM` (it refuses any
+other release line; 5.24.1 in the image) - eager attention, the `grouped_mm` experts implementation (5.24's default), bf16 -
 layer-streamed (`stream.attach`) on any of the forms: the original's fused bf16 experts (sliced per
 expert), our per-expert int4 g64 (`stream.dequant_t`: `bf16(float(q - 8) x float(scale))`,
 qzeros checked to be 0x77777777), the tiny model's per-expert fp32. Both name forms are read
@@ -516,9 +516,9 @@ Three pieces Ornith did not need:
   checkpoint's config): see the facts sheet. `chain` drafts k steps from every row; `accept` is
   mtp_accept.py's teacher-forced acceptance; `trace_routes` the head's step-1 routes.
 
-The image never changes: `tools/oracle/qwen4exp_env.sh <dir>` installs transformers 5.19.0 alone (a site made before 2026-11-29 also holds huggingface_hub 1.33.0, which needs `httpx`, absent from `b70-oracle:2`: make a fresh one) with
-`pip --no-deps --target <dir>` (inside the container, so the wheels match its Python) and every command
-runs with `PYTHONPATH=<dir>` first (`$B70_DATA/oracle-out/flash-next/python-site` by default).
+It runs on the image's own transformers (no site beside it). 5.24's indexer returns the boolean selection mask alone
+and `Qwen4ExpTextAttention.forward` combines it with the causal mask, so `cached_indexer_forward` returns that mask too
+(the combine is the model's own); the model takes and returns `cache` where 5.19 said `past_key_values`.
 Facts: `qwen4exp_facts.py` (torch-free, reads a snapshot or
 `hf:REPO` by range requests).
 
@@ -534,18 +534,15 @@ below); `facts`. `--layers N` truncates the reference identically to the engine'
 cached run needs N >= 4 (transformers' `DynamicCache` takes the length from an attention layer) and N >= 2
 for the PLE layer.
 
-Tests (Mac, `agnes-ref-img` capped at 8 GB / 4 CPUs, the tiny model in `$B70_DATA/oracle-out/flash-next/tiny` or the HF
+Tests (the oracle image capped at 8 GB / 4 CPUs, the tiny model in `$B70_DATA/oracle-out/flash-next/tiny` or the HF
 cache; measured 2026-10-09 on the Mac shared with another 16-core container: the reference suite about
 an hour - the 2100-row bf16 eager forwards dominate -, the MTP suite ~10 min, all pass):
 
 ```bash
-# from the repo (or worktree) root on the Mac, once: the 5.19.0 site
-docker run --rm --memory 8g --cpus 4 -v "$PWD":/ws -w /ws -v "$B70_DATA/oracle-out:$B70_DATA/oracle-out" \
-  agnes-ref-img:latest tools/oracle/qwen4exp_env.sh $B70_DATA/oracle-out/flash-next/python-site
-# the tests (TORCH_EXTENSIONS_DIR keeps dequant_t's compiled extension between runs)
+# from the repo (or worktree) root (TORCH_EXTENSIONS_DIR keeps dequant_t's compiled extension between runs)
 docker run --rm --memory 8g --memory-swap 8g --cpus 4 -e OMP_NUM_THREADS=3 -e HF_HUB_OFFLINE=1 \
-  -v "$B70_DATA/oracle-out:$B70_DATA/oracle-out" -e PYTHONPATH=$B70_DATA/oracle-out/flash-next/python-site -e TORCH_EXTENSIONS_DIR=$B70_DATA/oracle-out/flash-next/torch-ext \
-  -v "$PWD":/ws -w /ws agnes-ref-img:latest sh -c \
+  -v "$B70_DATA/oracle-out:$B70_DATA/oracle-out" -e TORCH_EXTENSIONS_DIR=$B70_DATA/oracle-out/flash-next/torch-ext \
+  -v "$PWD":/ws -w /ws b70-oracle:latest sh -c \
   'python3 tools/oracle/test_qwen4exp_ref.py && python3 tools/oracle/test_qwen4exp_mtp.py'
 ```
 
@@ -565,6 +562,34 @@ rows, both norm forms; unit injection, fc_hidden per stream, skip_topk, the pre-
 forms differ, acceptance and the head's trace routes. `qwen4exp_make_tiny.py` writes the variants (hidden
 128, any layer pattern, experts / top-k, forms tiny / bf16 / ours, tied router rows, `mtp.*`, a
 smaller indexer budget, a dequantised twin, the int8 PLE file).
+
+**Regenerate before trusting the 5.24 port.** The reference was ported from 5.19.0 to 5.24.1 by reading both
+releases' sources only; nothing below has been run on 5.24 yet. Everything made under 5.19.0 is stale until
+it is rebuilt and the tests pass on the box CPU (`tools/box_validate/qwen4exp_oracle.sh`, or `run_in_container.sh`):
+
+1. The tests, in this order (a failure here means the port is not bitwise 5.24's own forward - stop there):
+   `Q4EXP_TINY=<the HF-cache snapshot of qikp/tiny-random-Qwen4-Exp_Qwen3.8-Flash-Next> python3 tools/oracle/qwen4exp_tiny_check.py $Q4EXP_TINY`,
+   `python3 tools/oracle/test_qwen4exp_ref.py` (with `Q4EXP_TINY` set; an hour on 3 threads),
+   `python3 tools/oracle/test_qwen4exp_mtp.py` (it writes its own tiny with a head), `python3 tools/oracle/test_qwen4exp_routes.py`
+   (no model: it does not depend on the port, run it anyway), `python3 tools/toolcall/test_oracle_batched.py test_qwen4exp`
+   (the A4 reference's batched path against its sequential one, on a tiny `qwen4exp_make_tiny.py` writes) and
+   `python3 tools/toolcall/test_oracle_generate.py` (its `test_qwen4exp_tiny_one_scenario`, with `Q4EXP_TINY_SNAP` naming the
+   tiny beside the original's tokenizer.json).
+   `python3 tools/oracle/test_offload_curve.py test_tiny_model_traces` runs the same reference through `trace`.
+2. The committed fixtures made under 5.19.0, each rebuilt with its command and then checked with the C++ test that reads it
+   (a diff in the `.h` is expected to be the header comment only: 5.24's modules are numerically the same ops, and any
+   other change needs explaining before it is committed):
+   - `tests/kernels/qwen4exp_fixture.h` - `tools/oracle/qwen4exp_fixture.py > tests/kernels/qwen4exp_fixture.h` (the
+     command in its docstring), read by `tests/kernels/qwen4exp_ref_test.cc`;
+   - `tests/loader/qwen4exp_ple_fixture.h` - `python3 tools/oracle/qwen4exp_ple_fixture.py <the original's config.json>
+     tests/loader/qwen4exp_ple_fixture.h`, read by `tests/loader/qwen4exp_ple_test.cc`;
+   - `tests/tokenizer/qwen4exp_tokenizer.json` - `tools/tokenizer/dump_qwen4exp.py` (its header names transformers), read by
+     `tests/tokenizer/qwen4exp_tokenizer_test.cc`.
+3. The reference sets made under 5.19.0 (under `$B70_DATA/oracle-out/flash-next/`: the golden `*.golden.safetensors` of
+   `qwen4exp_ref.py run`, the traces of `trace`, the A4 tool-call set of `tools/toolcall/a4_ref.sh qwen4exp`, the MTP head
+   references of `qwen4exp_mtp_fixture.py`, the judge references) carry `transformers: 5.19.0` in their metadata. A set is
+   valid as it is when a rerun of one prompt (`qwen4exp_ref.py run ...` on `q4exp_short`) reproduces it bitwise; otherwise
+   rerun it. `tests/golden/prompts/q4exp_*.ids` come from the tokenizer (`qwen4exp_prompts.py --check`), not the model.
 
 **The real runs (CPU, queue row 30)**: the maintainer's validation runs them in the stages `tests | tiny |
 ours | layers N | ppl | hfcheck | trace` (per prompt resumable,
@@ -597,15 +622,15 @@ the sequential run's, and three sources batched equal each alone.
 
 `qwen4exp_ple_fixture.py <the original's config.json> tests/loader/qwen4exp_ple_fixture.h` writes the C++
 fixture `qwen4exp_ple_test` holds `loader/qwen4exp_ple_hash.h` to: for bases 20,000,000 and 1000,
-transformers 5.19.0's own multipliers (`_build_layer_multipliers`), head sizes and offsets (the
+transformers 5.24's own multipliers (`_build_layer_multipliers`), head sizes and offsets (the
 `Qwen4ExpTextNGramEmbedding` constructor's prime walk), and for 64 token sequences (EOS at every slot of the
 short ones, a missing predecessor, the ids 0 and 248319) the 16 row ids of the last token as the module's
 own `forward` computes them (built on `meta`, its embedding swapped for a recorder), each cross-checked
 against `qwen4exp_ref.ple_hash_ids`. Seconds; the output is committed:
 
 ```bash
-docker run --rm --memory 8g --cpus 4 -v "$B70_DATA/oracle-out:$B70_DATA/oracle-out" -e PYTHONPATH=$B70_DATA/oracle-out/flash-next/python-site -v "$PWD":/ws -w /ws \
-  agnes-ref-img:latest python3 tools/oracle/qwen4exp_ple_fixture.py $B70_DATA/oracle-out/flash-next/orig-small/config.json \
+docker run --rm --memory 8g --cpus 4 -v "$B70_DATA/oracle-out:$B70_DATA/oracle-out" -v "$PWD":/ws -w /ws \
+  b70-oracle:latest python3 tools/oracle/qwen4exp_ple_fixture.py $B70_DATA/oracle-out/flash-next/orig-small/config.json \
   tests/loader/qwen4exp_ple_fixture.h
 ```
 

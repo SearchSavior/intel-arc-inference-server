@@ -173,7 +173,19 @@ void print_load_hash(const std::vector<l0::Context*>& devices, const Q4LoadedMod
   l0::CmdList imm = l0::CmdList::immediate(*devices[m.ple_device]);
   for (const auto& q : m.ple.q) h.mem(imm, q.get());
   for (const auto& s : m.ple.s) h.mem(imm, s.get());
-  std::print("{} PLE {}; {:.1f} s\n", line, h.done(), since(t0));
+  std::print("{} PLE {}{}; {:.1f} s\n", line, h.done(), m.ple.q.empty() ? " (the scales: the q rows are on the drive)" : "",
+             since(t0));
+}
+
+// --ple-table ssd: the reader over the int8 file's q shards (the bf16-scale file: the staged gather's), its line printed.
+std::unique_ptr<Q4PleReader> open_reader(const Q4PleHost& h) {
+  if (h.scale() != Q4PleScale::Bf16)
+    throw std::runtime_error("--ple-table ssd reads the int8 PLE table with bf16 scales (ple_int8.py's default and the "
+                             "shipped ple-int8/); " + h.dir + " has f32 scales - use --ple-table ram");
+  std::string line;
+  std::unique_ptr<Q4PleReader> r = q4_ple_open_reader(h, &line);
+  std::print("{}\n", line);
+  return r;
 }
 
 // The checkpoint's PLE I64 tensors against the formula for `d`: refused naming the tensor.
@@ -225,7 +237,8 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
                       const QuantScan& scan, uint32_t max_len, const model::Q4Placement& placement, LmHeadForm lm_form,
                       const std::array<size_t, runtime::kPpDevices>& caps, size_t reserve, const char* forced,
                       const runtime::qwen4exp::ExpertTier* tier, const runtime::qwen4exp::ExpertTier* tier1, bool mtp,
-                      uint32_t pf_rows, std::chrono::steady_clock::time_point t0, double open_s, double checks_s) {
+                      uint32_t pf_rows, std::chrono::steady_clock::time_point t0, double open_s, double checks_s,
+                      bool ple_ssd) {
   namespace rq = runtime::qwen4exp;
   const bool int8 = lm_form == LmHeadForm::Int8;
   const model::Qwen4ExpDesc card[2] = {model::q4_tp_card(d, 0), model::q4_tp_card(d, 1)};
@@ -268,9 +281,11 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
   const size_t visual = ck.skip_prefix("model.visual."), shards = ck.skip_ple_shards();
   const size_t mtp_skipped = mtp ? 0 : ck.skip_prefix("mtp.");
   const Q4PleHost ple_host(ple_dir);
-  check_q4_host_fit(ple_host.bytes(), T[0].host_bytes(card[0]) + T[1].host_bytes(card[1]), 0, q4_mem_available());
+  check_q4_host_fit(q4_ple_pinned_bytes(ple_host, ple_ssd), T[0].host_bytes(card[0]) + T[1].host_bytes(card[1]), 0,
+                    q4_mem_available());
   m.ple_device = 0;
-  m.ple = q4_ple_alloc(*devices[0], d, ple_host);
+  m.ple = q4_ple_alloc(*devices[0], d, ple_host, ple_ssd);
+  if (ple_ssd) m.ple_reader = open_reader(ple_host);
   {
     std::vector<uint64_t> ptrs(m.ple.ptrs->size() / 8);
     l0::CmdList imm0 = l0::CmdList::immediate(*devices[0]);
@@ -501,7 +516,7 @@ model::Qwen4ExpDesc qwen4exp_checkpoint_desc(const std::string& snapshot_or_repo
 Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std::string& snapshot_or_repo,
                             uint32_t max_len, const model::Q4Placement& placement, LmHeadForm lm_form,
                             uint32_t layers_limit, bool mtp, const runtime::qwen4exp::ExpertTier* tier,
-                            const runtime::qwen4exp::ExpertTier* tier1, uint32_t pf_rows, bool kv8) {
+                            const runtime::qwen4exp::ExpertTier* tier1, uint32_t pf_rows, bool kv8, bool ple_ssd) {
   const auto t0 = std::chrono::steady_clock::now();
   const Opened o = open(snapshot_or_repo);
   const QuantConfig qc = check_qwen4exp_checkpoint_config(o.cfg);
@@ -556,7 +571,7 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
   const char* forced = std::getenv("B70_Q4_RESIDENT");
   if (placement.tp) {
     return load_tp(devices, o, ck, set, full, d, scan, max_len, placement, lm_form, caps, reserve, forced, tier, tier1, mtp,
-                   pf_rows, t0, open_s, checks_s);
+                   pf_rows, t0, open_s, checks_s, ple_ssd);
   }
   const runtime::qwen4exp::ExpertTier T =
       tier ? *tier
@@ -593,11 +608,12 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
   // Everything this load pins - the PLE table and the experts' mirrors - against host memory before the first pin.
   // The prefix cache is 0 here: settle counted an explicit --prefix-cache-gb, and auto sizes itself after the load.
   const Q4PleHost ple_host(ple_dir);
-  check_q4_host_fit(ple_host.bytes(), T.host_bytes(d), 0, q4_mem_available());
+  check_q4_host_fit(q4_ple_pinned_bytes(ple_host, ple_ssd), T.host_bytes(d), 0, q4_mem_available());
   // The PLE table, once, through the context of the device holding the PLE layer; its rows are read from the disk
   // while the layers load.
   m.ple_device = placement.device_of(d.ple_layer);
-  m.ple = q4_ple_alloc(*devices[m.ple_device], d, ple_host);
+  m.ple = q4_ple_alloc(*devices[m.ple_device], d, ple_host, ple_ssd);
+  if (ple_ssd) m.ple_reader = open_reader(ple_host);
   read_embed_ahead(set, d);
   std::future<void> ple_fill = std::async(std::launch::async, [&] { q4_ple_fill(m.ple, ple_host); });
   m.tier = T;

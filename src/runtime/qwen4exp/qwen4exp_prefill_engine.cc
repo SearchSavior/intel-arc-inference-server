@@ -171,15 +171,15 @@ void Qwen4ExpEngine::prepare_prefill() {
       for (uint32_t l = p.first; l < p.end; ++l) res += model_.tier.n_vram(l);
       const double all = double(p.end - p.first) * d.experts;
       std::fprintf(stderr, "experts: device %u lends its idle prefill scratch to %u more experts between prefills "
-                   "(resident f %.3f -> %.3f while decoding)\n", i, D.lend->experts(), res / all,
-                   (res + D.lend->experts()) / all);
+                   "(resident f %.3f -> %.3f while decoding; %u of them stay through a prompt under %u ids)\n", i,
+                   D.lend->experts(), res / all, (res + D.lend->experts()) / all, D.lend->kept_experts(), kPfRingMinRows);
     }
   }
   pf_lend_ = [this, ps](bool apply) {
     bool due = false;
     for (uint32_t i = 0; i < ps->dev.size(); ++i)
       if (Q4LendState* L = ps->dev[i]->lend.get()) {
-        due = due || L->state == Q4LendState::State::Filling;
+        due = due || L->ready();
         if (!apply) continue;
         const bool was = L->state == Q4LendState::State::Lent;
         L->lend();
@@ -295,13 +295,16 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
 
   prepare_prefill();
   Qwen4ExpPrefillState& P = *pf_;
-  for (uint32_t i = 0; i < P.dev.size(); ++i)   // the lent experts' rows back: this prefill overwrites the scratch
+  // the lent experts' rows back: this prefill overwrites the scratch - a prompt too short for the read ahead (no chunk
+  // or pair reaches kPfRingMinRows) not its buffers, whose experts stay lent
+  const bool staged = ids.size() >= kPfRingMinRows;
+  for (uint32_t i = 0; i < P.dev.size(); ++i)
     if (Q4LendState* L = P.dev[i]->lend.get()) {
-      const bool was = L->state == Q4LendState::State::Lent;
-      L->reclaim();
-      if (was)
+      const std::vector<uint64_t>* was = &L->rows();
+      L->reclaim(staged);
+      if (was != &L->rows())
         for (const std::unique_ptr<Seq>& r : seqs_)   // every request's CPU copy of the rows
-          if (r->cpu) r->cpu->set_rows(i, L->orig);
+          if (r->cpu) r->cpu->set_rows(i, L->rows());
     }
   const uint32_t ndev = devices();
   Qwen4ExpMtpPrefill mp[kPfDepth];   // the head's pass, a slot each (its Control: the slot's)
@@ -374,6 +377,46 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
       if (!m) m = std::make_unique<l0::Mem>(stage_ctx(0), l0::MemKind::Host, state_bytes());
   bool sent[kPfDepth] = {true, true};   // P4's test hook: whether device 0's half of the slot's pair was appended
 
+  // --ple-table ssd: chunk j's PLE q rows read from the drive into slot j % kPleSlots on the PLE layer's device, read
+  // ahead - the next chunk's (one card) or the next pair's (two cards) while the device runs the current ones; their
+  // slots belong to chunks that have finished there. fill() waits for its chunk's.
+  constexpr uint32_t kPleSlots = 2 * kPfDepth;
+  const uint32_t pd = model_.placement.device_of(d.ple_layer);
+  Q4PleStage* const ple = q().ple.get();
+  if (ple && ple_chunks_.empty())
+    for (uint32_t k = 0; k < kPleSlots; ++k)
+      ple_chunks_.push_back(std::make_unique<l0::Mem>(stage_ctx(pd), l0::MemKind::Host,
+                                                      size_t(model_.pf_rows) * Q4PleStage::kHeads * Q4PleStage::kDim));
+  std::vector<uint64_t> ple_ticket(n, 0);
+  std::vector<bool> ple_live(n, false);
+  const auto ple_issue = [&](uint32_t j) {
+    if (!ple || j >= n || ple_ticket[j]) return;
+    ple_ticket[j] = ple->chunk(base, ids.data(), chunks[j].pos, chunks[j].C, ple_chunks_[j % kPleSlots]->as<uint8_t>());
+    ple_live[j] = true;
+  };
+  const auto ple_rows = [&](uint32_t j) -> const void* {
+    if (!ple) return nullptr;
+    ple_issue(j);
+    if (ple_live[j]) {
+      ple_live[j] = false;
+      ple->collect(ple_ticket[j]);
+    }
+    return ple_chunks_[j % kPleSlots]->ptr();
+  };
+  const struct PleDrain {   // a prefill that throws: no read still writes into a slot
+    Q4PleStage* ple;
+    std::vector<uint64_t>& t;
+    std::vector<bool>& live;
+    ~PleDrain() {
+      for (size_t j = 0; ple && j < t.size(); ++j)
+        if (live[j]) try {
+            ple->collect(t[j]);
+          } catch (...) {
+          }
+    }
+  } ple_drain{ple, ple_ticket, ple_live};
+  for (uint32_t j = 0; j < std::min(n, two ? kPleSlots : kPfDepth); ++j) ple_issue(j);
+
   // Chunk j's slot on device i (written while that device's lists are idle): the ids, the device's chunk Control (a
   // copy of its block at pos / C), on the last device the head's, the injected rows of the device's QSA layers.
   const auto fill = [&](uint32_t i, uint32_t j) {
@@ -409,7 +452,7 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     const bool staged = D.ring && pf_ring_staged(chunks[j].C, 0);   // a short chunk reads its experts in place
     prefill_chunk(D.cx, D.kc, D.s, model_, model_.parts[i], stage_buffers(i), chunks[j].pos, chunks[j].C,
                   inj ? D.inj[k].get() : nullptr, two, head ? &mp[k] : nullptr, D.ctl_at(k), D.ids_at(k),
-                  staged ? &ring : nullptr, drafter_ ? &ctaps[j] : nullptr);
+                  staged ? &ring : nullptr, drafter_ ? &ctaps[j] : nullptr, i == pd ? ple_rows(j) : nullptr);
   };
   // Two cards: pair p is chunks 2p and 2p + 1 (the prompt's last pair may be one chunk), at slots 0 and 1.
   const uint32_t npair = (n + 1) / 2;
@@ -432,7 +475,8 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
       const Chunk& ch = chunks[j0 + h];
       if (staged) rv[h] = D.ring->view(h == 0, h + 1 == m);
       c[h] = {ch.pos, ch.C, inj ? D.inj[h].get() : nullptr, head ? &mp[h] : nullptr, D.ctl_at(h), D.ids_at(h),
-              staged ? &rv[h] : nullptr, m == 2 && h == 0 ? &D.own : nullptr, drafter_ ? &ctaps[j0 + h] : nullptr};
+              staged ? &rv[h] : nullptr, m == 2 && h == 0 ? &D.own : nullptr, drafter_ ? &ctaps[j0 + h] : nullptr,
+              i == pd ? ple_rows(j0 + h) : nullptr};
     }
     prefill_pair_pp(D.cx, D.kc, D.s, model_, model_.parts[i], stage_buffers(i), two, c, m);
   };
@@ -536,6 +580,7 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     for (uint32_t j = 0; j < n; ++j) {
       fill(0, j);
       run_dev(0, j);
+      ple_issue(j + 1);   // into chunk j - 1's slot: that chunk has finished
       wait0(j);
       project(j);
       if (chunks[j].hook) hook(j, 0);
@@ -544,6 +589,8 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     for (uint32_t p = 0; p < npair; ++p) {
       if (p >= 1) wait0(p - 1);
       run0(p);
+      ple_issue(2 * p + 2);   // the next pair's, into pair p - 1's slots (finished on device 0)
+      ple_issue(2 * p + 3);
       if (p >= 1) {
         wait1(p - 1);
         for (uint32_t h = 0; h < pair_n(p - 1); ++h) project(2 * (p - 1) + h);
@@ -557,6 +604,7 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     for (uint32_t h = 0; h < pair_n(npair - 1); ++h) project(2 * (npair - 1) + h);
   }
   P.last = (n - 1) % kPfDepth;
+  if (ple) ple->note(base, ids.data(), uint32_t(ids.size()));
   const uint32_t C = chunks[n - 1].C;
   if (q().mtp) {   // the head's Control as the sequential form left it: the last chunk's
     const Control& h = *(P.dev[ndev - 1]->hctl->as<Control>() + P.last);

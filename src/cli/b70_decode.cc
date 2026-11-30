@@ -136,6 +136,11 @@ struct Flags {
                           "startup measurement (default), gpu reads them over PCIe into the card, cpu\n"
                           "computes them on the CPU.")]]
   std::string host_experts = "auto";   // (runtime/qwen4exp/qwen4exp_cpu_experts.h)
+  [[=Help("auto|ram|ssd", "Qwen3.8-Flash-Next's PLE table (51.8 GB): ram pins it in host memory, ssd\n"
+                          "reads its rows from the model's int8 folder on the SSD as each step needs\n"
+                          "them (the same output; ~51 GB less host memory, a slower first prompt\n"
+                          "chunk). auto (default): ram when host memory holds it, else ssd.")]]
+  std::string ple_table = "auto";
   [[=Section("\ndeveloper (benchmarks and profiles):\n"),
     =Help("", "ingest --depth synthetic ids, then time --tg generated ones; a markdown row\non stdout.")]]
   bool bench = false;
@@ -184,8 +189,8 @@ void usage() {
       "  ids in, ids out (no tokenizer: tools/oracle/tokenize.py turns text into an --ids file);\n"
       "  stdout is one generated id per line, everything else goes to stderr. The model is chosen\n"
       "  from the checkpoint's config.json; the lm_head is int8 and the device memory the plan leaves\n"
-      "  free is the engine's, as b70-serve. Cards: Intel Arc Pro B70, one or two; ZE_AFFINITY_MASK\n"
-      "  picks which the driver shows.\n"
+      "  free is the engine's, as b70-serve. Cards: Intel Arc Pro B70 or B65. Two cards must be the same\n"
+      "  model with peer access. ZE_AFFINITY_MASK picks which the driver shows.\n"
       "\n"
       "  <snapshot-or-repo>  a snapshot directory, or an HF repo id resolved against the local\n"
       "                 cache ($HF_HOME or ~/.cache/huggingface). Never downloads.\n"
@@ -861,6 +866,10 @@ int run_inkling(const std::string& path, const Flags& f) {
     ids = read_ids(f.ids, model::Inkling2Desc::vocab);
   }
 
+  if (!length.is_auto && (ids.empty() || ids.size() + needed > length.value))
+    throw std::runtime_error("Set --max-len to fit the prompt and generated tokens");
+
+  const cli::Hardware hw = cli::hardware_gate();
   l0::Context ctx(0);
   const auto& desc = checkpoint.desc();
   const auto& weights = checkpoint.layout();
@@ -874,8 +883,8 @@ int run_inkling(const std::string& path, const Flags& f) {
   // --parallel auto: one card when the asked context fits it, else pp.
   const bool tp = f.parallel == "tp";
   const bool pp = f.parallel == "pp" ||
-                  (f.parallel == "auto" && !length.is_auto && !one_card_fits() && l0::Context::gpu_count() >= 2);
-  if (pp || tp) cli::require_two_devices(l0::Context::gpu_count());
+                  (f.parallel == "auto" && !length.is_auto && !one_card_fits() && hw.cards >= 2);
+  if (pp || tp) cli::require_two_devices(hw.cards);
   std::optional<l0::Context> ctx1;
   if (pp || tp) ctx1.emplace(ctx, 1);
   const size_t cards = pp || tp ? std::min(card, ctx1->memory_bytes()) : card;
@@ -1123,6 +1132,9 @@ int run(int argc, char** argv) {
   const auto host_experts = cli::qwen4exp::host_experts_mode(f.host_experts);
   if (f.host_experts != "auto" && !cli::qwen4exp::is_qwen4exp(path))
     throw std::runtime_error(cli::qwen4exp::host_experts_refusal(f.host_experts));
+  const auto ple_table = cli::qwen4exp::ple_table_mode(f.ple_table);
+  if (f.ple_table != "auto" && !cli::qwen4exp::is_qwen4exp(path))
+    throw std::runtime_error(cli::qwen4exp::ple_table_refusal(f.ple_table));
   if (inkling) return run_inkling(path, f);
   const std::string ids_path = f.ids;
   uint32_t n = f.n.value, depth = f.depth.value, tg = f.tg.value, steps = f.steps.value,
@@ -1257,9 +1269,6 @@ int run(int argc, char** argv) {
   if (synthetic && depth == 0)
     throw std::runtime_error("--depth 0 would ingest nothing; --bench and --profile both measure"
                              " a step at a context depth");
-  // The hardware gate (cli/hardware_gate.h): one or two Intel Arc Pro B70s, peer access between two - before
-  // any model file is read. Its card memory is what the fit checks before a device opens plan against.
-  const cli::Hardware hw = cli::hardware_gate();
   // --spec dflash is the Qwen engine's (--ids, one card).
   dflash.on = spec.kind == cli::SpecKind::DFlash;
   if (dflash.on) dflash.max_k = spec.max_k;
@@ -1269,7 +1278,7 @@ int run(int argc, char** argv) {
   // cards - dispatched here, before the Qwen engine's pipeline and kv-cache rules (its own refusals,
   // cli/kolibri_decode.h, replace them: --parallel defaults to 2 there). A path that does not resolve is
   // not Kolibri - the flows below report it, so every rejection keeps its order.
-  if (cli::kolibri::is_kolibri(path)) {
+  if (fam_kol) {
     if (dflash.on)
       throw std::runtime_error("--spec dflash is built for Qwen3.8 beside its drafter; Kolibri-1 has none");
     if (layers_auto) throw std::runtime_error("--layers auto is Qwen3.8-Flash-Next's; Kolibri-1 takes --layers N");
@@ -1282,7 +1291,6 @@ int run(int argc, char** argv) {
     ka.tg = tg;
     ka.max_len = max_len_arg;
     ka.reserve = mem_reserve;
-    ka.card_bytes = hw.card_bytes;
     ka.lm_head = lm_head;
     ka.layers = layers;
     ka.pipe = pipe;
@@ -1301,7 +1309,7 @@ int run(int argc, char** argv) {
   // dispatched here, beside Kolibri-1 and before the Qwen engine's pipeline and kv-cache rules (its own refusals,
   // cli/qwen4exp_decode.h: the prefill's other backends (l0 only), --spec mtp, int8 KV, the whole
   // model without --layers). A path that does not resolve is not this family - the flows below report it.
-  if (cli::qwen4exp::is_qwen4exp(path)) {
+  if (fam_q4) {
     if (dflash.on)
       throw std::runtime_error("b70-decode runs Qwen3.8-Flash-Next plain: its DFlash 2 drafter is served by b70-serve "
                                "--spec dflash - drop --spec dflash");
@@ -1314,8 +1322,6 @@ int run(int argc, char** argv) {
     qa.tg = tg;
     qa.max_len = max_len_arg;
     qa.reserve = mem_reserve;
-    qa.card_bytes = hw.card_bytes;
-    qa.cards = hw.cards;
     qa.lm_head = lm_head;
     qa.layers = layers;
     qa.layers_auto = layers_auto;
@@ -1325,6 +1331,7 @@ int run(int argc, char** argv) {
     qa.dump_taps = f.dump_taps;
     qa.host_experts = host_experts;
     qa.host_experts_given = f.host_experts != "auto";
+    qa.ple_table = ple_table;
     qa.pp = have_prefill_len;       // --prefill-length N already set depth = N above
     qa.pp_chunk = pp_chunk;
     qa.pp_backend_given = have_pp_backend;
@@ -1371,21 +1378,28 @@ int run(int argc, char** argv) {
   };
   if (!synthetic) ids = read_ids(ids_path);
   // auto plans under the trained context, which bounds the run already.
-  uint32_t trained = 0;
+  if (!max_len_arg.is_auto) check_len(max_len);
+  const std::string snapshot_dir = loader::resolve_snapshot(path);
+  const uint32_t trained = loader::trained_context(snapshot_dir);
   if (max_len_arg.is_auto) {
-    trained = loader::trained_context(loader::resolve_snapshot(path));
     cli::check_before_load(max_len_arg, trained, /*require_quantum=*/false);
+    check_len(trained);
   }
-  check_len(max_len_arg.is_auto ? trained : max_len);
+  const model::ModelDesc& desc =
+      loader::check_checkpoint(snapshot_dir, cli::load_len(max_len_arg, trained), have_prefill_len || prefill, pipe.tp());
+  if (pipe.on() && !pipe.split_auto) runtime::require_split(desc, pipe.split);
+  const uint32_t asked_cap = have_prefill_len || prefill ? runtime::prefill_chunk_cap_for(pp_chunk, desc) : 0;
+  if (dflash.on) cli::dflash::resolve_format(dflash, &desc);
   if (synthetic) {
     ids.resize(depth);
     for (uint32_t i = 0; i < depth; ++i) ids[i] = kBenchPrompt[i % kBenchPromptLen];
   }
 
+  const cli::Hardware hw = cli::hardware_gate();
   // tensor parallel, its own flow (cli/tp_decode.h).
   if (pipe.tp()) {
     cli::TpDecodeArgs ta;
-    ta.path = path;
+    ta.path = snapshot_dir;
     ta.ids = ids;
     ta.bench = bench;
     ta.n = n;
@@ -1408,7 +1422,7 @@ int run(int argc, char** argv) {
   // --parallel auto (the zero-config cleanup): one card when the model and the asked context fit it, else
   // pipeline parallel (cli::parallel_auto, from the checkpoint's descriptor before the load).
   if (pipe.mode == cli::Parallel::Auto) {
-    pipe.devices = cli::parallel_auto(loader::resolve_snapshot(path), max_len_arg, mtp_on, kv_cache, pp_path,
+    pipe.devices = cli::parallel_auto(snapshot_dir, max_len_arg, mtp_on, kv_cache, pp_path,
                                       hw.card_bytes, mem_reserve);
     if (pipe.on()) {
       std::print(stderr, "parallel: auto -> pp (the model and the context do not fit one card)\n");
@@ -1422,7 +1436,7 @@ int run(int argc, char** argv) {
   // two devices, its own flow (cli/pipeline_decode.h); --parallel 1 goes on below.
   if (pipe.on()) {
     cli::PipelineDecodeArgs pa;
-    pa.path = path;
+    pa.path = snapshot_dir;
     pa.ids = ids;
     pa.bench = bench;
     pa.n = n;
@@ -1445,11 +1459,10 @@ int run(int argc, char** argv) {
   }
 
   l0::Context ctx(0u);
-  std::print(stderr, "device: {} ({:d} EUs)\n", ctx.name().c_str(), ctx.eu_count());
 
   loader::LoadedModel model = [&] {
     StdoutToStderr redirect;
-    return loader::load(ctx, path, cli::load_len(max_len_arg, trained), /*mtp=*/mtp_on, lm_head);
+    return loader::load(ctx, snapshot_dir, cli::load_len(max_len_arg, trained), /*mtp=*/mtp_on, lm_head);
   }();
   cli::dflash::main_candidate_head(ctx, model, mtp_on);   // before the plan
   // the drafter beside the target, before the plan. Its load line goes to stderr like the target's (validation
@@ -1457,15 +1470,9 @@ int run(int argc, char** argv) {
   std::unique_ptr<cli::dflash::Loaded> drafter_load;
   if (dflash.on) {
     StdoutToStderr redirect;
-    cli::dflash::resolve_format(dflash);
     drafter_load = std::make_unique<cli::dflash::Loaded>(cli::dflash::load(ctx, dflash, model));
   }
-  // --prefill-length / --prefill on a model whose prefill is not built stop here with the
-  // reason, before a plan or an engine is made for it (Ornith's is built).
-  if (have_prefill_len || prefill) model::require_prefill(*model.desc);
   // the chunk cap --prefill-chunk needs (Ornith above 2048 refused by name), planned.
-  const uint32_t asked_cap =
-      have_prefill_len || prefill ? runtime::prefill_chunk_cap_for(pp_chunk, *model.desc) : 0;
   if (pp_path.prefill)   // decode-only: no cap read
     pp_path.chunk_cap = cli::planned_chunk_cap(asked_cap, *model.desc, max_len_arg, pp_path.backend);
   // auto plans and re-tables the model; an explicit length is held to the

@@ -72,8 +72,6 @@ int run_pipeline_decode(const PipelineDecodeArgs& a) {
   require_two_devices(l0::Context::gpu_count());
   l0::Context d0(0u);
   l0::Context d1(d0, 1u);
-  std::print(stderr, "devices: 0 {} ({:d} EUs), 1 {} ({:d} EUs) [--parallel pp: one context]\n",
-             d0.name().c_str(), d0.eu_count(), d1.name().c_str(), d1.eu_count());
   if (!d0.can_access_peer(d1))
     throw std::runtime_error(
         "--parallel pp: device 0 cannot access device 1's memory (zeDeviceCanAccessPeer 0 -> 1 "

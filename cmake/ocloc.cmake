@@ -8,7 +8,7 @@ get_filename_component(B70_KERNEL_SRC_DIR "${CMAKE_CURRENT_LIST_DIR}/../src/kern
 # The compiler's identity (cmake/ocloc_stamp.cmake), refreshed every build and rewritten only when it changes: every
 # kernel depends on it, so a driver / IGC upgrade recompiles them all.
 set(B70_OCLOC_STAMP "${B70_KERNEL_DIR}/.ocloc-toolchain")
-execute_process(COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_LIST_DIR}/ocloc_stamp.cmake" "${B70_OCLOC_STAMP}" "${OCLOC_EXECUTABLE}")
+execute_process(COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_LIST_DIR}/ocloc_stamp.cmake" "${B70_OCLOC_STAMP}" "${OCLOC_EXECUTABLE}" "${B70_OCLOC_DEVICE}")
 # Every kernel compiles through tools/ocloc_cache.py, a content-addressed cache every source tree on the machine shares
 # ($B70_DATA/cache/ocloc, else ~/.cache/b70-ocloc; B70_OCLOC_CACHE=0 in the build's environment bypasses it). It runs in the tree's root with
 # tree-relative paths: the build options are kept inside each zebin, so an absolute -I would make two trees' binaries
@@ -22,7 +22,7 @@ else()
   set(B70_OCLOC_COMMAND "${OCLOC_EXECUTABLE}")
 endif()
 add_custom_target(ocloc_toolchain ALL
-  COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_LIST_DIR}/ocloc_stamp.cmake" "${B70_OCLOC_STAMP}" "${OCLOC_EXECUTABLE}"
+  COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_LIST_DIR}/ocloc_stamp.cmake" "${B70_OCLOC_STAMP}" "${OCLOC_EXECUTABLE}" "${B70_OCLOC_DEVICE}"
   BYPRODUCTS "${B70_OCLOC_STAMP}"
   COMMENT "ocloc toolchain stamp"
   VERBATIM)

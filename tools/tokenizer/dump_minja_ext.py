@@ -10,7 +10,7 @@ transformers' chat-template renderer is (ImmutableSandboxedEnvironment, trim_blo
 lstrip_blocks, the tojson filter with ensure_ascii=False) and writes
 tests/tokenizer/minja_ext_cases.json, which tests/tokenizer/minja_ext_test.cc renders with
 minja and compares. Run in the oracle image:
-  docker run --rm -v "$PWD:/ws" -w /ws --entrypoint python3 agnes-ref-img:latest \
+  docker run --rm -v "$PWD:/ws" -w /ws --entrypoint python3 b70-oracle:latest \
       tools/tokenizer/dump_minja_ext.py
 """
 import json

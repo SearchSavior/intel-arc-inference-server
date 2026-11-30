@@ -1116,12 +1116,13 @@ void print_load_hash(l0::Context& ctx, const LoadedModel& m) {
              std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 }
 
-// load() and load_tp(): `tp` null is one card, exactly as before.
-LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uint32_t max_len, bool mtp,
-                      LmHeadForm lm_form, const TpSlice* tp) {
-  const auto t0 = std::chrono::steady_clock::now();
-  const std::string snap = resolve_snapshot(snapshot_or_repo);
+struct CheckpointConfig {
+  const model::ModelDesc& desc;
+  QuantConfig quant;
+  uint32_t trained;
+};
 
+CheckpointConfig read_checkpoint_config(const std::string& snap) {
   std::ifstream cf(snap + "config.json");
   if (!cf) throw std::runtime_error("cannot read " + snap + "config.json");
   std::stringstream cs;
@@ -1133,9 +1134,6 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
   if (!archs || !archs->is_array() || archs->arr().empty() || !archs->arr()[0].is_string())
     throw std::runtime_error(snap + "config.json has no architectures[0] string");
   const model::ModelDesc& one = model::desc_for_architecture(archs->arr()[0].str());
-  // under TP the card's descriptor; `one` stays the checkpoint's (the slices are cut from its rows).
-  // the MTP head loads whole on each card (replicated at one card's shapes).
-  const model::ModelDesc& desc = tp ? model::tp_card_desc(one, tp->crossing) : one;
   // a described model the engine cannot run yet (Ornith: "MoE not
   // implemented") stops here, before a byte is read - and before the
   // quantisation config is parsed, so a bf16-only checkpoint (Ornith ships no
@@ -1146,6 +1144,19 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
   // memory plan's question (runtime/memory_plan.h), asked by the CLI once the weights'
   // bytes are known.
   const uint32_t trained = trained_context(config);
+  return {one, qc, trained};
+}
+
+// load() and load_tp(): `tp` null is one card, exactly as before.
+LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uint32_t max_len, bool mtp,
+                      LmHeadForm lm_form, const TpSlice* tp) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::string snap = resolve_snapshot(snapshot_or_repo);
+
+  const auto [one, qc, trained] = read_checkpoint_config(snap);
+  // under TP the card's descriptor; `one` stays the checkpoint's (the slices are cut from its rows).
+  // the MTP head loads whole on each card (replicated at one card's shapes).
+  const model::ModelDesc& desc = tp ? model::tp_card_desc(one, tp->crossing) : one;
   check_max_len(one, max_len, trained);
 
   SafetensorsSet set(snap);
@@ -1525,6 +1536,15 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
 }
 
 }  // namespace
+
+const model::ModelDesc& check_checkpoint(const std::string& snapshot_dir, uint32_t max_len, bool prefill, bool tp) {
+  const auto [desc, quant, trained] = read_checkpoint_config(snapshot_dir);
+  if (tp) (void)model::tp_card_desc(desc, model::TpCrossing::Folded);
+  check_max_len(desc, max_len, trained);
+  const SafetensorsSet set(snapshot_dir);
+  if (prefill) model::require_prefill(desc);
+  return desc;
+}
 
 LoadedModel load(l0::Context& ctx, const std::string& snapshot_or_repo, uint32_t max_len, bool mtp,
                  LmHeadForm lm_form) {

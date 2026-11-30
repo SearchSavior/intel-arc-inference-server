@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""the Qwen3.8-Flash-Next MTP head, vLLM's semantics on transformers 5.19.0's modules.
+"""the Qwen3.8-Flash-Next MTP head, vLLM's semantics on transformers 5.24's modules.
 
-transformers drops `mtp.*` (`_keys_to_ignore_on_load_unexpected`, M:1314/1590), so vLLM v0.31.1rc0-138
+transformers drops `mtp.*` (`_keys_to_ignore_on_load_unexpected`, M:1334/1600), so vLLM v0.31.1rc0-138
 (`b52ae2aa7f`, vllm/models/qwen4_exp/nvidia/mtp.py) is the reference for the head's wiring:
 
     e  = fc_embedding(pre_fc_norm_embedding(embed(t_{i+1})))                         mtp.py:293-294
@@ -174,13 +174,13 @@ class MtpHead:
             raise RuntimeError(f"position {pos} fed to a head cache of {past} entries")
         x = self.fuse(R, tok)[None]
         pid = torch.arange(pos, pos + T)
-        mask = m.create_causal_mask(config=self.hc, inputs_embeds=x, attention_mask=None, past_key_values=cache,
+        mask = m.create_causal_mask(config=self.hc, inputs_embeds=x, attention_mask=None, cache=cache,
                                     position_ids=pid[None], allow_is_causal_skip=False)
         full = torch.arange(0, pos + T).view(1, 1, -1).expand(3, 1, -1)
         pe = self.rotary(x, full)
         self.indexer._q4_force = sel
         try:
-            M = self.layer(x, position_embeddings=pe, attention_mask=mask, past_key_values=cache)[0]
+            M = self.layer(x, position_embeddings=pe, attention_mask=mask, cache=cache)[0]
         finally:
             self.indexer._q4_force = None
         logits = F.linear(self.mixer(M[None])[0], self.lm_head)
@@ -345,8 +345,8 @@ def greedy_continuation(model, ids, n: int, chunk: int = 2048) -> list:
     for _ in range(n):
         nxt = int(torch.argmax(row).item())
         out.append(nxt)
-        o = model(input_ids=torch.tensor([[nxt]]), past_key_values=cache, use_cache=True)
-        cache = o.past_key_values
+        o = model(input_ids=torch.tensor([[nxt]]), cache=cache, use_cache=True)
+        cache = o.cache
         row = o.logits[0, -1].float()
     return out
 

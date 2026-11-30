@@ -167,8 +167,9 @@ class Walk {
     if (loader::q4_device_has_qsa(d_, b_.placement, part_.device, false))
       require(part_.rope && part_.rope->size() >= d_.rope_table_bytes(b_.max_len), "the RoPE table is shorter than max_len");
     if (b_.holds_ple())
-      require(m_.ple_device == part_.device && m_.ple.ptrs && m_.ple.q.size() == d_.ple_heads,
-              "the PLE layer's device holds no PLE pointer table");
+      require(m_.ple_device == part_.device && m_.ple.ptrs && m_.ple.s.size() == d_.ple_heads &&
+                  (m_.ple.q.size() == d_.ple_heads || b_.ple_stage),
+              "the PLE layer's device holds no PLE pointer table (or, its q rows on the drive, no staging rows)");
     const PersistentSizes ps = persistent_sizes(d_, b_.placement, b_.device, b_.max_len);
     require(b_.kv.size() == ps.kv && b_.idx_keys.size() == ps.idx_keys && b_.idx_tail.size() == ps.idx_tail &&
                 b_.gdn_state.size() == ps.gdn_state && b_.ple.size() == ps.ple,
@@ -520,11 +521,12 @@ class Walk {
       require(src_ == HcSrc::Y, "the PLE prologue follows a MoE block");
       combine(HcSrc::Y, false, nullptr);   // _Y_NN
     }
-    const bool bf16s = m_.ple.scale == loader::Q4PleScale::Bf16;
+    const bool bf16s = m_.ple.scale == loader::Q4PleScale::Bf16, staged = b_.ple_stage != nullptr;
     {
       // q4_ple_gather(ctrl, ids_ring, ptrs, consts, e, ids_out), grid (16 heads, M); the 16-row list's is the prefill
-      // form (+ ids: Control::wide_cur; no id-ring write - the commit list writes the accepted rows')
-      l0::Kernel& k = kernel(wide() ? kq::pf_ple_gather_variant(bf16s, M_) : kq::ple_gather_variant(M_, bf16s),
+      // form (+ ids: Control::wide_cur; no id-ring write - the commit list writes the accepted rows'). --ple-table ssd:
+      // the staged form (+ the rows the engine staged before the submit)
+      l0::Kernel& k = kernel(wide() ? kq::pf_ple_gather_variant(bf16s, M_, staged) : kq::ple_gather_variant(M_, bf16s, staged),
                              "q4_ple_gather", kq::kPleWg);
       k.indirect_host();   // the PLE table's host-USM ranges are reached through m_.ple.ptrs
       k.arg_ptr(0, ctrl_);
@@ -534,6 +536,8 @@ class Walk {
       k.arg_ptr(4, b_.ple_e.ptr());
       k.arg_ptr(5, b_.ple_ids.ptr());
       if (wide()) k.arg_ptr(6, at(b_.control, offsetof(Control, wide_cur)));
+      if (staged) k.arg_ptr(wide() ? 7 : 6, b_.ple_stage);
+      if (staged && b_.ple_ready) step_.list.wait_event(b_.ple_ready);   // the step's rows have landed
       launch(k, d_.ple_heads, M_);
     }
     const loader::Q4PleOffsets o = loader::q4_ple_offsets(d_);

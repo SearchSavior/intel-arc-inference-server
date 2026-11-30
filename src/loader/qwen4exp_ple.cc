@@ -9,6 +9,7 @@
 #include <stdexcept>
 
 #include "common/bf16.h"
+#include "loader/qwen4exp_ple_reader.h"   // kQ4PleCacheRows
 #include "loader/quant.h"
 
 // The host half of the PLE table (no Level Zero): the file, its checks, the host-memory rule, the
@@ -100,8 +101,14 @@ size_t Q4PleHost::bytes() const {
   return b;
 }
 
+size_t Q4PleHost::scale_bytes() const {
+  size_t b = 0;
+  for (uint32_t h = 0; h < heads(); ++h) b += s_bytes(h);
+  return b;
+}
+
 void Q4PleHost::read(uint32_t h, void* q_dst, void* s_dst, unsigned readers) const {
-  set_->read_into(qt_.at(h), q_dst, readers);
+  if (q_dst) set_->read_into(qt_.at(h), q_dst, readers);
   set_->read_into(st_.at(h), s_dst, readers);
 }
 
@@ -156,6 +163,10 @@ void check_q4_ple_host_fit(size_t table_bytes, size_t mem_available) {
                              "but MemAvailable is " + std::to_string(mem_available) + " B (" +
                              std::to_string(mem_available / 1000000000.0).substr(0, 6) +
                              " GB) and the rule keeps a 16 GiB margin (the measured pinned cap) - free host memory first");
+}
+
+size_t q4_ple_pinned_bytes(const Q4PleHost& h, bool ssd) {
+  return ssd ? h.scale_bytes() + kQ4PleCacheRows * h.dim() : h.bytes();
 }
 
 bool q4_host_fits(size_t pinned_bytes, size_t mem_available) {

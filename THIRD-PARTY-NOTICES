@@ -1,0 +1,55 @@
+THIRD-PARTY NOTICES
+
+The engine's own code is under AGPL-3.0-only OR LicenseRef-Commercial (see LICENSING.md). The components below
+come from other projects and keep their own licenses. This list is what the released Docker image and Linux
+tarball (version 1.2.3) bundle or load, as inspected on the build machine. It is not legal advice.
+
+Where a license is marked "unverified", the author has not checked it against the shipped package.
+
+1. Linked into b70-serve and b70-decode
+
+   glibc (libc, libm, ld-linux), from Ubuntu 26.04. Docker image only, not in the tarball.
+     License: LGPL-2.1-or-later (the GNU C Library).
+     Source: the Ubuntu source package "glibc" (apt source glibc), upstream https://www.gnu.org/software/libc/
+
+   Level Zero loader libze_loader.so.1, package libze1 1.34.0, from Intel's graphics PPA. Docker image only.
+     License: MIT.
+     Source: the PPA's source package "level-zero", upstream https://github.com/oneapi-src/level-zero
+
+   GCC 16.2.0 runtime libraries libstdc++.so.6 and libgcc_s.so.1. In the Docker image and the tarball.
+     License: GPL-3.0-or-later with the GCC Runtime Library Exception, version 3.1.
+     Source: https://ftp.gnu.org/gnu/gcc/gcc-16.2.0/ (the Dockerfile builds from this tarball), upstream https://gcc.gnu.org/
+
+2. Loaded at run time through Level Zero (Docker image only)
+
+   Intel GPU driver libze-intel-gpu1 26.40.40196.15 (Intel compute-runtime).
+     License of compute-runtime: MIT.
+     It depends on the Intel Graphics Compiler (IGC) and gmmlib libraries, shipped as their own packages.
+     License of IGC: unverified (believed MIT).
+     License of gmmlib: unverified (believed MIT).
+     Any other library these packages pull in: unverified.
+     Source: the source packages in Intel's graphics PPA (ppa:kobuk-team/intel-graphics), upstream
+     https://github.com/intel/compute-runtime, https://github.com/intel/intel-graphics-compiler,
+     https://github.com/intel/gmmlib
+
+   The tarball does not bring these. The host provides them (see README.md in the tarball).
+
+3. Ubuntu 26.04 base (Docker image only)
+
+   The runtime image holds 126 Ubuntu packages. Each keeps its own license text in the image, at
+   /usr/share/doc/<package>/copyright. Their source is available through Ubuntu (apt source <package>).
+
+4. Compiled into the binaries (third_party/ in the repository)
+
+   cpp-httplib   MIT   https://github.com/yhirose/cpp-httplib
+   nlohmann/json MIT   https://github.com/nlohmann/json
+   minja         MIT   https://github.com/google/minja (with local patches, listed in third_party/VERSIONS)
+
+   Each keeps its copyright and license notice in its source header under third_party/.
+
+5. The project's own code
+
+   The compiled device kernels in kernels/ are built from this project's own OpenCL C sources and carry the
+   project's license, not a third-party one.
+
+Model weights are not part of the image or the tarball and carry the licenses of their publishers.

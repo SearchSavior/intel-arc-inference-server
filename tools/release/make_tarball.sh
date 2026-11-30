@@ -31,7 +31,8 @@ cxx=${CXX:-/usr/local/bin/g++-16.2}
 libdir=$(dirname "$("$cxx" -print-file-name=libstdc++.so)")
 cp -a "$libdir"/libstdc++.so.6* "$libdir/libgcc_s.so.1" "$stage/$name/lib/"
 cp "$root/tools/release/README.md" "$stage/$name/README.md"
-cp "$root/LICENSE" "$root/LICENSING.md" "$stage/$name/"
+cp "$root/LICENSE" "$root/LICENSING.md" "$root/ADDITIONAL-PERMISSIONS.md" "$root/THIRD-PARTY-NOTICES" "$stage/$name/"
+printf 'Source code: https://github.com/urakozz/intel-arc-inference-server\nTag: v%s\n' "$version" > "$stage/$name/SOURCE"
 
 mkdir -p "$out"
 tar -czf "$out/$name-linux-x86_64.tar.gz" -C "$stage" "$name"

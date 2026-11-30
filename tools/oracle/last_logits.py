@@ -79,8 +79,8 @@ def main() -> None:
     for end in cuts:
         x = torch.tensor([ids[start:end]], dtype=torch.long)
         with torch.no_grad():
-            out = model(input_ids=x, past_key_values=cache, use_cache=True, logits_to_keep=1)
-        cache = out.past_key_values
+            out = model(input_ids=x, cache=cache, use_cache=True, logits_to_keep=1)
+        cache = out.cache
         if end in at:
             r = out.logits[0, -1].to(torch.float32).clone()
             if not torch.isfinite(r).all():

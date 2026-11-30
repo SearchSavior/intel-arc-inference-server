@@ -58,6 +58,12 @@ struct Qwen4ExpBuffers {
   model::Q4Placement placement;
   uint32_t device, max_len;
   uint32_t rows;        // kM, or `mtp_rows` with the MTP head (kWideRows with the 16-row list)
+  // --ple-table ssd, the PLE layer's device: the request's staged q rows, int8 [rows][16][160] in host memory (the
+  // engine's; it reads them from the drive before each submit) - null: the rows are in the pinned table.
+  void* ple_stage = nullptr;
+  // and the event its lists wait on right before the gather (the host signals it once the step's rows have landed, so
+  // the embedding and layer 0 run while the last reads finish); null: no wait.
+  ze_event_handle_t ple_ready = nullptr;
 
   bool holds(uint32_t layer) const { return layer >= placement.first(device) && layer < placement.end(device); }
   bool holds_ple() const { return holds(desc.ple_layer); }

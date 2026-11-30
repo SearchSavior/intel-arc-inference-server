@@ -213,6 +213,17 @@ inline void require_two_devices_for_replica(uint32_t gpus) {
 // odd one), one card its slots; at most kSlotsPerCard slots a card. Several slots a card are Qwen3.8's and
 // Ornith's (b70_serve.cc refuses the others by config.json).
 inline constexpr uint32_t kSlotsPerCard = runtime::SlotDims::kMaxSeqs;
+inline void check_slot_limit(const PipelineArgs& a, uint32_t n, uint32_t cards) {
+  const uint32_t limit = a.replica() ? 2 * kSlotsPerCard : kSlotsPerCard;
+  if (n > limit)
+    throw std::runtime_error("--max-num-seqs " + std::to_string(n) + ": " +
+                             (a.replica() ? std::string("two cards run") : std::string("one card runs")) + " at most " +
+                             std::to_string(limit) + " requests at once (" + std::to_string(kSlotsPerCard) +
+                             " slots a card)" +
+                             (!a.replica() && cards >= 2 ? "; --parallel replica runs up to " +
+                                                               std::to_string(2 * kSlotsPerCard) + " on two"
+                                                         : std::string()));
+}
 // Before the device: --parallel tp keeps one slot (TP + slots was ruled out, 2026-11-11) and pp runs one request;
 // replica runs a request on each card, so N is 2 to 8 there and 2 (one slot a card) when not given. Returns N.
 inline uint32_t check_max_num_seqs(const PipelineArgs& a, uint32_t n, bool given) {
@@ -222,6 +233,7 @@ inline uint32_t check_max_num_seqs(const PipelineArgs& a, uint32_t n, bool given
       throw std::runtime_error("--parallel replica runs a request on each card: --max-num-seqs 2 to " +
                                std::to_string(2 * kSlotsPerCard) +
                                " (2: one full-context slot a card); one request at a time is --parallel auto");
+    check_slot_limit(a, n, 2);
   }
   if (n <= 1) return n;
   if (a.tp())
@@ -242,15 +254,7 @@ inline void resolve_max_num_seqs(PipelineArgs& a, uint32_t n, uint32_t cards) {
     a.mode = cards >= 2 ? Parallel::Replica : Parallel::One;
     a.devices = 1;
   }
-  const uint32_t limit = a.replica() ? 2 * kSlotsPerCard : kSlotsPerCard;
-  if (n > limit)
-    throw std::runtime_error("--max-num-seqs " + std::to_string(n) + ": " +
-                             (a.replica() ? std::string("two cards run") : std::string("one card runs")) + " at most " +
-                             std::to_string(limit) + " requests at once (" + std::to_string(kSlotsPerCard) +
-                             " slots a card)" +
-                             (!a.replica() && cards >= 2 ? "; --parallel replica runs up to " +
-                                                               std::to_string(2 * kSlotsPerCard) + " on two"
-                                                         : std::string()));
+  check_slot_limit(a, n, cards);
 }
 
 // The device count the driver shows (l0::Context::gpu_count), held to two before anything

@@ -157,11 +157,11 @@ def greedy(model, ids, gen):
     with torch.no_grad():
         out = model(input_ids=torch.tensor([ids]), use_cache=True)
         rows.append(out.logits[0].float())
-        cache = out.past_key_values
+        cache = out.cache
         for _ in range(gen):
             nxt = int(rows[-1][-1].argmax())
-            out = model(input_ids=torch.tensor([[nxt]]), past_key_values=cache, use_cache=True)
-            cache = out.past_key_values
+            out = model(input_ids=torch.tensor([[nxt]]), cache=cache, use_cache=True)
+            cache = out.cache
             rows.append(out.logits[0].float())
     return torch.cat(rows, 0)
 

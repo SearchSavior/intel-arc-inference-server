@@ -9,7 +9,7 @@ This project is dual-licensed. You pick one of two licenses:
 2. **A commercial license**, for companies that cannot or do not want to meet the AGPL's obligations.
    [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md) is the template such an agreement starts from.
 
-Copyright (C) Jürgen Kozyrev.
+Copyright (C) 2026 Jürgen Kozyrev.
 
 This page is a plain-language summary, not legal advice. Where it and the license text disagree, the license text
 wins.
@@ -26,7 +26,15 @@ wins.
 - **What you build on it follows the same license.** A work that includes or is derived from this code is covered by
   the AGPL as a whole.
 
-Programs that only talk to the server over its HTTP API are separate programs and are not affected.
+Programs that only talk to the server over its network API are covered by an additional permission, see
+[ADDITIONAL-PERMISSIONS.md](ADDITIONAL-PERMISSIONS.md).
+
+## Use inside one organization
+
+If the employees of one organization use a modified version over its network, the author reads them as users
+interacting with it remotely (AGPL section 13). The organization then offers those employees the source of the
+modified version. It does not need to publish it to anyone else. This is the author's reading, not a ruling. If you
+are unsure, a commercial license is available.
 
 ## Who needs the commercial license
 
@@ -64,5 +72,11 @@ Code from other projects keeps its own license. Neither the AGPL nor the commerc
 
 A file that names another license in its own `SPDX-License-Identifier` header stays under that license. Today these are
 `tools/oracle/dflash_ref.py` and `tools/oracle/kolibri_ref.py`, which follow Apache-2.0 reference code closely.
+
+### In the Docker image and tarball
+
+The released Docker image and Linux tarball also carry GCC's runtime libraries, and the image carries glibc, Intel's
+Level Zero loader and GPU driver, and Ubuntu base packages. They keep their own licenses. [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES)
+lists them with their licenses and where to get their source; both the image (in `/opt/b70/`) and the tarball ship it.
 
 Model weights are not part of this repository and carry the licenses of their publishers.

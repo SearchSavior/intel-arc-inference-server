@@ -227,13 +227,34 @@ void check_hardware_rule() {
     g.device_id = 0xE223;
     g.name = "Intel(R) Graphics [0xe223]";
     g.xe_cores = 32;
+    g.eus = 256;
+    g.max_clock_mhz = 2800;
     g.memory_bytes = bytes;
     return g;
   };
+  l0::GpuInfo b65 = b70(32000000000ull);
+  b65.device_id = 0xE222;
+  b65.name = "Intel(R) Graphics [0xe222]";
+  b65.xe_cores = 20;
+  b65.eus = 160;
+  b65.max_clock_mhz = 2400;
   cli::Hardware hw = cli::check_hardware({b70()}, false);
-  CHECK(hw.cards == 1 && hw.card_bytes == 32530000000ull);
+  CHECK(hw.cards == 1 && hw.card_bytes == 32530000000ull && !hw.untested);
   hw = cli::check_hardware({b70(32530000000ull), b70(32000000000ull)}, true);
-  CHECK(hw.cards == 2 && hw.card_bytes == 32000000000ull);
+  CHECK(hw.cards == 2 && hw.card_bytes == 32000000000ull && !hw.untested);
+  hw = cli::check_hardware({b65}, false);
+  CHECK(hw.cards == 1 && hw.card_bytes == 32000000000ull && hw.untested);
+  auto smaller_b65 = b65;
+  smaller_b65.memory_bytes = 31900000000ull;
+  hw = cli::check_hardware({b65, smaller_b65}, true);
+  CHECK(hw.cards == 2 && hw.card_bytes == 31900000000ull && hw.untested);
+  CHECK(says([&] { cli::check_hardware({b65, b65}, false); }, "cannot access each other's memory"));
+  CHECK(says([&] { cli::check_hardware({b70(), b65}, false); },
+             "Intel Arc Pro B70 with an Intel Arc Pro B65: use one visible card"));
+  CHECK(says([&] { cli::check_hardware({b65, b70()}, true); },
+             "Intel Arc Pro B65 with an Intel Arc Pro B70: use one visible card"));
+  CHECK_EQ(cli::card_line(b65, 0), "card 0: Intel Arc Pro B65 (0xE222), 20 Xe-cores, 160 EUs, 2400 MHz, 32.0 GB");
+  CHECK_EQ(cli::card_line(b70(), 1), "card 1: Intel Arc Pro B70 (0xE223), 32 Xe-cores, 256 EUs, 2800 MHz, 32.5 GB");
   CHECK(says([] { cli::check_hardware({}, false); }, "no GPU"));
   CHECK(says([&] { cli::check_hardware({b70(), b70(), b70()}, true); }, "3 GPUs visible"));
   CHECK(says([&] { cli::check_hardware({b70(), b70()}, false); }, "cannot access each other's memory"));
@@ -243,16 +264,13 @@ void check_hardware_rule() {
   g = b70();
   g.device_id = 0xE211;
   CHECK(says([&] { cli::check_hardware({g}, false); }, "Intel Arc Pro B60: not yet tested on this machine"));
-  g.device_id = 0xE222;
-  CHECK(says([&] { cli::check_hardware({g}, false); }, "Intel Arc Pro B65: not yet tested on this machine"));
   g.device_id = 0x56A0;
   CHECK(says([&] { cli::check_hardware({g}, false); }, "device id 0x56A0) is not a supported card"));
   g = b70();
   g.xe_cores = 20;
-  CHECK(says([&] { cli::check_hardware({g}, false); }, "shows 20 Xe-cores"));
-  CHECK(says([&] { cli::check_hardware({b70(), g}, true); }, "GPU 1 ("));
-  std::printf("hardware gate: one or two B70s pass; no GPU, three, no peer access, another vendor, the B60 / B65, "
-              "another device id and another Xe-core count refused by name\n");
+  CHECK_EQ(cli::check_hardware({g}, false).cards, 1u);
+  CHECK_EQ(cli::check_hardware({b70(), g}, true).cards, 2u);
+  std::printf("hardware gate: B70 and B65 pass with matching cards, B65 is untested, mixed pairs and B60 are refused\n");
 }
 }  // namespace
 
@@ -273,6 +291,7 @@ void check_max_num_seqs() {
   cli::parse_parallel("replica", rep);
   CHECK_EQ(cli::check_max_num_seqs(rep, 1, false), 2u);
   CHECK_EQ(cli::check_max_num_seqs(rep, 8, true), 8u);
+  CHECK(says([&] { cli::check_max_num_seqs(rep, 9, true); }, "two cards run at most 8 requests"));
   CHECK(says([&] { cli::check_max_num_seqs(rep, 1, true); }, "--parallel replica runs a request on each card"));
   // After the hardware gate.
   cli::PipelineArgs two;

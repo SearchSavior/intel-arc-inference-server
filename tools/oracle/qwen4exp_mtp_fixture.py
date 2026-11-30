@@ -2,7 +2,7 @@
 """the M1 data for qwen4exp_mtp_test - MTP port (qwen4exp_mtp.py MtpHead, vLLM's form) on the
 engine-format head, both pre_fc_norm_hidden forms.
 
-    PYTHONPATH=<5.19.0 site> python3 tools/oracle/qwen4exp_mtp_fixture.py <checkpoint> <out dir>
+    python3 tools/oracle/qwen4exp_mtp_fixture.py <checkpoint> <out dir>
         [--samples 8] [--ids prompt.ids] [--R model|random] [--layers N] [--ple int8:<dir>|bf16] [--seed 7]
 
 Per sample i: R_i (bf16 [10240], the main model's pre-mixer 4-stream H of prompt row i under --R model - the
@@ -23,7 +23,7 @@ Writes <out dir>/mtp_single.safetensors and mtp_per_stream.safetensors:
   logits  F32  [S][3][V]      each step's logits (the model dtype's values widened)
   draft   I32  [S][3]         each step's argmax (the reference's chain)
   M       BF16 [S][10240]     the last step's pre-mixer H
-Run in agnes-ref-img with the 5.19.0 site (memory capped: the head's layer is resident, its experts lazy).
+Run in the oracle image (b70-oracle; memory capped: the head's layer is resident, its experts lazy).
 """
 import argparse
 import os

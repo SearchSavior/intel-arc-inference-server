@@ -3,7 +3,7 @@
 """Checks for offload_curve.py. CPU, seconds (the tiny-model test:
 a minute).
 
-    test_offload_curve.py [test_name ...]          in agnes-ref-img; PYTHONPATH=<the 5.19.0 site> for the tiny test
+    test_offload_curve.py [test_name ...]          in the oracle image (the tiny test needs its transformers 5.24)
 
 Synthetic traces built here with known answers (TRACE_FORMAT, written with safetensors):
 - h(f) analytic: layer l routes only experts [0, 10 + l), every one equally often -> the uniform fill holds [0, n)
@@ -249,10 +249,10 @@ def test_tiny_model_traces():
     q4exp_agentic and code (at most 512 ids each), then every subcommand; counts sum to T x L x k; the profile round-trips."""
     try:
         import transformers
-        if transformers.__version__ != "5.19.0":
+        if not transformers.__version__.startswith("5.24."):
             raise ImportError(transformers.__version__)
     except ImportError as e:
-        raise Skip(f"transformers 5.19.0 is not on PYTHONPATH ({e}): tools/oracle/qwen4exp_env.sh")
+        raise Skip(f"transformers 5.24 is not installed ({e}): run it in the oracle image")
     mk = _load("qwen4exp_make_tiny")
     snap = os.path.join(TMP, "tiny16")
     mk.make(snap, hidden=128, layer_types="lllq", experts=16, topk=4, form="tiny", mtp=True, seed=11)

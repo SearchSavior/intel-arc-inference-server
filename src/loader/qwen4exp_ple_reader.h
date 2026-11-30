@@ -37,6 +37,12 @@ inline constexpr size_t kQ4PleCacheRows = size_t(1) << 20;   // the recorded ses
 // does not say (not Linux).
 bool q4_ple_rotational(const std::string& path, std::string* dev);
 
+class Q4PleReader;
+// --ple-table ssd at load: refuses a table on a rotational disk (naming the file, the device and both remedies), opens
+// the reader and reads 64 random positions' rows as a probe; `line` the start-up line (the drive, the probe's rows/s,
+// the row cache).
+std::unique_ptr<Q4PleReader> q4_ple_open_reader(const Q4PleHost& h, std::string* line);
+
 class Q4PleReader {
  public:
   // Opens `h`'s q shards (h may go after). Throws naming the shard when one cannot be opened O_DIRECT.

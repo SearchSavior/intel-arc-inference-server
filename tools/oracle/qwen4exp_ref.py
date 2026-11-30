@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """the CPU reference of Qwen3.8-Flash-Next (`qwen4_exp`), F1.
 
-The model is transformers 5.19.0's own `Qwen4ExpForCausalLM` (refused on any other
+The model is transformers 5.24's own `Qwen4ExpForCausalLM` (refused on any other
 version) built on `meta` from the checkpoint's text config and LAYER-STREAMED (stream.py: the
 embedding, lm_head and final mixer resident, each decoder layer materialised by a forward pre-hook
 and dropped after). Three pieces Ornith's reference did not need:
@@ -12,7 +12,7 @@ and dropped after). Three pieces Ornith's reference did not need:
      reference). transformers' own hash computes the row ids (the buffers come from the checkpoint);
      a gather has no rounding, so the forward is the materialised model's.
   2. the QSA indexer caches each complete block's compressed key (fp32 mean of its 4 raw keys ->
-     bf16 -> k_layernorm -> RoPE at the block's first position, M:733-742) once per cache instead of
+     bf16 -> k_layernorm -> RoPE at the block's first position, M:757-766) once per cache instead of
      recomputing every block for every query (transformers' per-query loop, O(T^2) per layer). The ops
      per block are the same ops, and the per-query scores are the same matmul at the same shapes, so
      the selection and the attention are transformers' bit for bit (test_qwen4exp_ref.py).
@@ -91,8 +91,8 @@ cpu_bf16 = _ilu.module_from_spec(_spec)
 _spec.loader.exec_module(cpu_bf16)
 import torch.nn.functional as F  # noqa: E402
 
-PINNED_TRANSFORMERS = "5.19.0"
-DEFAULT_EXPERTS = "grouped_mm"       # 5.19.0's default for Qwen4ExpTextExperts (qwen4exp_tiny_check.py)
+PINNED_TRANSFORMERS = "5.24."        # the release line this restates (the oracle image's transformers)
+DEFAULT_EXPERTS = "grouped_mm"       # 5.24's default for Qwen4ExpTextExperts (qwen4exp_tiny_check.py)
 ROUTE_TOP = 16                       # route.top.*: the fp32 softmax's top 16 a row (the gates' routing judge)
 QSA_DENSE_ROWS = 2051                # rows p <= 2050 see <= 2051 positions: QSA selects all of them
 
@@ -115,10 +115,15 @@ def die(msg: str) -> None:
 
 def require_version() -> None:
     import transformers
-    if transformers.__version__ != PINNED_TRANSFORMERS:
-        raise RuntimeError(f"qwen4exp_ref restates transformers {PINNED_TRANSFORMERS}'s qwen4_exp; this is "
-                           f"{transformers.__version__} ({os.path.dirname(transformers.__file__)}) - put the 5.19.0 "
-                           f"site first on PYTHONPATH (tools/oracle/qwen4exp_env.sh)")
+    if not transformers.__version__.startswith(PINNED_TRANSFORMERS):
+        raise RuntimeError(f"qwen4exp_ref restates transformers {PINNED_TRANSFORMERS}x's qwen4_exp; this is "
+                           f"{transformers.__version__} ({os.path.dirname(transformers.__file__)}) - run it in the "
+                           f"oracle image (tools/oracle/run_in_container.sh)")
+
+
+def transformers_version() -> str:
+    import transformers
+    return transformers.__version__
 
 
 def mq():
@@ -146,7 +151,7 @@ def text_config(snapshot: str, layers: int | None = None, experts: str = DEFAULT
     """config.json's text_config (or the tiny's top level) -> the Qwen4ExpTextConfig the reference builds.
 
     layers=N truncates num_hidden_layers and layer_types[:N] (--layers N: the engine loads
-    layers [0, N), then the final mixer and the head). ple_layer_ids are ONE-indexed (M:1260), so N must
+    layers [0, N), then the final mixer and the head). ple_layer_ids are ONE-indexed (M:1284), so N must
     keep them inside: N >= max(ple_layer_ids) (C:239-245)."""
     require_version()
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
@@ -175,11 +180,11 @@ def text_config(snapshot: str, layers: int | None = None, experts: str = DEFAULT
 
 def require_cacheable(tc) -> None:
     """A cached run (run / ppl / hfcheck / trace) needs an indexed_attention layer among the first N:
-    transformers 5.19.0's DynamicCache takes the sequence length from an attention layer
-    (cache_utils.py:1566), so --layers N < 4 can only be run uncached."""
+    transformers 5.24's DynamicCache takes the sequence length from an attention layer
+    (cache_utils.py:1756), so --layers N < 4 can only be run uncached."""
     if "indexed_attention" not in tc.layer_types:
         die(f"--layers {tc.num_hidden_layers}: no indexed_attention layer among them - transformers' DynamicCache "
-            f"needs one for the sequence length (cache_utils.py:1566); a cached run needs N past the first QSA "
+            f"needs one for the sequence length (cache_utils.py:1756); a cached run needs N past the first QSA "
             f"layer (N >= 4 on this model)")
 
 
@@ -407,7 +412,7 @@ class LazyExperts:
         """(gate_up [2I][H] gate rows first, down [H][I]) of expert e, in the model's dtype."""
         b = f"{self.prefix}{layer}.mlp.experts."
         ck, I = self.ck, self.I
-        if b + "gate_up_proj" in ck:                      # the original: fused, gate then up (M:943)
+        if b + "gate_up_proj" in ck:                      # the original: fused, gate then up (M:965)
             gu = ck.get_rows(b + "gate_up_proj", e, e + 1)[0]
             dn = ck.get_rows(b + "down_proj", e, e + 1)[0]
             return _cast(gu, self.dtype), _cast(dn, self.dtype)
@@ -442,13 +447,13 @@ class LazyExperts:
 def ple_hash_ids(tokens: torch.Tensor, multipliers, sizes, offsets, eos: int, ngram: int = 3,
                  heads_per_ngram: int = 8, prev: torch.Tensor | None = None,
                  mask: torch.Tensor | None = None) -> torch.Tensor:
-    """The 16 n-gram row ids of each of `tokens` (int64 [T] -> [T, 16]), restated from M:1107-1166.
+    """The 16 n-gram row ids of each of `tokens` (int64 [T] -> [T, 16]), restated from M:1129-1189.
 
     History: token t's predecessor at distance s (1, 2) is used only if it exists and lies AFTER the last
-    EOS strictly before t; otherwise it reads as EOS (M:1107-1121). `prev` are the ids before `tokens`
+    EOS strictly before t; otherwise it reads as EOS (M:1129-1143). `prev` are the ids before `tokens`
     (a cached decode passes them; transformers keeps the last 2, which is equivalent: an EOS further back
     can only hide predecessors that are themselves further back). `mask` [T] (0 = padding) maps padded
-    ids to EOS first, as Qwen4ExpTextModel does (M:1464-1468). mixed = (t0 m0) XOR (t1 m1) [XOR (t2 m2)]
+    ids to EOS first, as Qwen4ExpTextModel does (M:1471-1475). mixed = (t0 m0) XOR (t1 m1) [XOR (t2 m2)]
     in int64 (no overflow: m <= (2^63 - 1) // vocab), id = mixed mod prime_h + offset_h."""
     tokens = tokens.long()
     if mask is not None:
@@ -556,7 +561,7 @@ class PleTable:
 
 class PleLookup(torch.nn.Module):
     """Stands in for `ngram_embedding` (nn.Embedding [320001536, 160]): rows from a PleTable, cast to
-    the model's dtype. `weight` is a plain attribute (not a parameter), read by M:1169 for its device."""
+    the model's dtype. `weight` is a plain attribute (not a parameter), read by M:1192 for its device."""
 
     def __init__(self, table: PleTable, dtype: torch.dtype):
         super().__init__()
@@ -576,7 +581,7 @@ def _causal_visible(q_len: int, kv: int) -> torch.Tensor:
 
 
 def block_keys(indexer, raw: torch.Tensor, starts_cos: torch.Tensor, starts_sin: torch.Tensor) -> torch.Tensor:
-    """Complete blocks' compressed keys, M:733-742: raw [n*C, D] -> mean of C in fp32 -> raw dtype ->
+    """Complete blocks' compressed keys, M:757-766: raw [n*C, D] -> mean of C in fp32 -> raw dtype ->
     k_layernorm -> RoPE at each block's first position (cos / sin [n, rot] already gathered)."""
     m = mq()
     C, D = indexer.compress_ratio, indexer.index_head_dim
@@ -586,8 +591,9 @@ def block_keys(indexer, raw: torch.Tensor, starts_cos: torch.Tensor, starts_sin:
     return m.apply_rotary_pos_emb(pooled.unsqueeze(1), cos=starts_cos, sin=starts_sin).squeeze(1)
 
 
-def cached_indexer_forward(self, hidden_states, position_embeddings, attention_mask, past_key_values):
-    """Qwen4ExpTextQSAIndexer.forward (M:685-771) for batch 1 with causal visibility, each complete
+def cached_indexer_forward(self, hidden_states, position_embeddings, attention_mask, cache):
+    """Qwen4ExpTextQSAIndexer.forward (5.24: it returns the boolean selection mask alone; the attention combines it
+    with the causal mask) for batch 1 with causal visibility, each complete
     block's compressed key computed once and kept beside the cache. Optional per-instance attributes:
     `_q4_rec(layer_idx, pos, blocks, gap, scores)` records each row (scores: the fp32 block scores [n] of a row
     past the cut, else None); `_q4_force` (int32 [q][W] token lists)
@@ -604,9 +610,9 @@ def cached_indexer_forward(self, hidden_states, position_embeddings, attention_m
     q, raw_keys = q.reshape(B, q_len, -1, D), token_k.reshape(B, q_len, -1, D).squeeze(2)
     q = self.q_layernorm(q)
     q = m.apply_rotary_pos_emb(q, cos=cur_cos, sin=cur_sin, unsqueeze_dim=2)
-    if past_key_values is not None:
-        raw_keys = past_key_values.update_indexer(raw_keys, self.layer_idx)
-        store = past_key_values.layers[self.layer_idx]
+    if cache is not None:
+        raw_keys = cache.update_indexer(raw_keys, self.layer_idx)
+        store = cache.layers[self.layer_idx]
     else:
         store = types.SimpleNamespace()
     vis = attention_mask if attention_mask.dtype == torch.bool else attention_mask == 0
@@ -658,11 +664,7 @@ def cached_indexer_forward(self, hidden_states, position_embeddings, attention_m
     kv_length = attention_mask.shape[-1]
     mask = torch.zeros((*selected.shape[:-1], kv_length + 1), device=attention_mask.device, dtype=torch.bool)
     scatter = torch.where(selected >= 0, selected, kv_length)
-    mask = mask.scatter(-1, scatter.long(), True)[..., :kv_length].unsqueeze(1)
-    if attention_mask.is_floating_point():
-        min_dtype = torch.finfo(attention_mask.dtype).min
-        mask = torch.where(mask, attention_mask.new_zeros(()), min_dtype)
-    return mask
+    return mask.scatter(-1, scatter.long(), True)[..., :kv_length].unsqueeze(1)
 
 
 def patch_indexers(model_or_layers) -> list:
@@ -750,7 +752,7 @@ def hf_reference(snapshot: str, dtype: torch.dtype, num_layers: int | None = Non
 # the restated ops (the rounding chain the facts sheet pins; fixture imports these)
 
 def rms_norm(x: torch.Tensor, w: torch.Tensor, eps: float, group: int | None = None) -> torch.Tensor:
-    """M:144-169: fp32, x * rsqrt(mean(x^2) + eps), times (1 + w) in fp32, ONE cast to x's dtype."""
+    """M:160-185: fp32, x * rsqrt(mean(x^2) + eps), times (1 + w) in fp32, ONE cast to x's dtype."""
     xf = x.float()
     if group is not None:
         xf = xf.reshape(*xf.shape[:-1], -1, group)
@@ -761,7 +763,7 @@ def rms_norm(x: torch.Tensor, w: torch.Tensor, eps: float, group: int | None = N
 
 
 def gated_residual(H: torch.Tensor, norm_w, down_w, up_w, inject_w, hc: int, hidden: int, eps: float):
-    """M:1006-1023 restated: xn = grouped (1 + w) norm (group = hidden); g = sigmoid(up(silu(down(xn) / hc)))
+    """M:1028-1045 restated: xn = grouped (1 + w) norm (group = hidden); g = sigmoid(up(silu(down(xn) / hc)))
     with a rounding after the linear, the division and each activation; mixed = mean_s(g * xn) (the
     product rounded, the mean in fp32 rounded once); inj = 2 * sigmoid(inject(xn) / hc). Returns mixed,
     or (mixed, H, inj) with the inject rows."""
@@ -775,13 +777,13 @@ def gated_residual(H: torch.Tensor, norm_w, down_w, up_w, inject_w, hc: int, hid
 
 
 def hc_combine(H0: torch.Tensor, y: torch.Tensor, inj: torch.Tensor) -> torch.Tensor:
-    """M:1294-1301: H0 + y (x) inj - the product rounded to the dtype, then the add."""
+    """M:1315-1322: H0 + y (x) inj - the product rounded to the dtype, then the add."""
     return H0 + (y.unsqueeze(-2) * inj.unsqueeze(-1)).flatten(-2)
 
 
 def gdn_gated_norm(x: torch.Tensor, z: torch.Tensor, w: torch.Tensor, eps: float, act: str = "sigmoid"):
-    """M:179-188: x-hat in fp32, cast to x's dtype, times w in that dtype (rounded), times act(z) in fp32,
-    one cast. act = config.output_gate_type (sigmoid for this model, M:492)."""
+    """M:195-204: x-hat in fp32, cast to x's dtype, times w in that dtype (rounded), times act(z) in fp32,
+    one cast. act = config.output_gate_type (sigmoid for this model, M:518)."""
     dt = x.dtype
     xf = x.float()
     xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
@@ -791,7 +793,7 @@ def gdn_gated_norm(x: torch.Tensor, z: torch.Tensor, w: torch.Tensor, eps: float
 
 
 def router(x: torch.Tensor, w: torch.Tensor, k: int, norm_topk: bool = True):
-    """M:961-970: logits = x W^T (dtype), softmax over E in fp32, topk, renormalised in fp32, cast."""
+    """M:983-992: logits = x W^T (dtype), softmax over E in fp32, topk, renormalised in fp32, cast."""
     logits = F.linear(x, w)
     p = F.softmax(logits, dtype=torch.float, dim=-1)
     v, i = torch.topk(p, k, dim=-1)
@@ -856,7 +858,7 @@ class Recorder:
     def _router(self, i):
         def fn(_m, _a, out):
             logits, scores, idx = out
-            full = F.softmax(logits.detach(), dtype=torch.float, dim=-1)          # M:964
+            full = F.softmax(logits.detach(), dtype=torch.float, dim=-1)          # M:986
             p = full.sort(-1, descending=True).values
             self._put(f"route.ids.L{i}", idx.detach().to(torch.int32).clone())
             self._put(f"route.w.L{i}", scores.detach().float().clone())
@@ -866,7 +868,7 @@ class Recorder:
                 self._put(f"route.top.ids.L{i}", top.indices.to(torch.int32).clone())
                 self._put(f"route.top.p.L{i}", top.values.clone())
                 self._put(f"route.top.logit.L{i}", logits.detach().float().gather(-1, top.indices).clone())
-            if self.want_p:                                                        # M:965-967 before the cast
+            if self.want_p:                                                        # M:987-989 before the cast
                 top = full.gather(-1, idx.detach())
                 if self.tc.norm_topk_prob:
                     top /= top.sum(dim=-1, keepdim=True)
@@ -928,16 +930,16 @@ def gap_summary(t: dict, tc) -> list[str]:
 # ------------------------------------------------------------------------------------------------
 # layer-major batches (oracle_generate --batch's shape; trace's engine)
 
-LAYER_MAJOR_TRANSFORMERS = "5.19.0"
+LAYER_MAJOR_TRANSFORMERS = "5.24."     # the version layer_major's prologue was checked against
 
 
 def layer_major(model, pf, rec: "Recorder | None" = None, tap=None):
     """-> step_many(items) for build_streamed's model: items = [(ids, pos, state)], state a dict whose
     "cache" is None before the first chunk. Returns per item the pre-mixer 4-stream hidden [T, hc*H]
     (the last layer's materialised output) - logits via `final_logits`. BITWISE what
-    `model(input_ids=[ids], past_key_values=cache, use_cache=True)` computes: Qwen4ExpTextModel.forward's
-    prologue (M:1408-1472) restated with the module's own functions, each decoder layer called with the
-    arguments its loop passes (M:1474-1483). Layer-major: every item through layer 0, then layer 1, ...
+    `model(input_ids=[ids], cache=cache, use_cache=True)` computes: Qwen4ExpTextModel.forward's
+    prologue (5.24: M:1417-1479) restated with the module's own functions, each decoder layer called with the
+    arguments its loop passes (M:1481-1492). Layer-major: every item through layer 0, then layer 1, ...
     with stream.py's hold mode, so one pass reads each layer's weights once for all items. `rec.key` (and
     `tap.key`) is set to the item's key - keys[j], default j - before each of its calls."""
     m = mq()
@@ -959,10 +961,12 @@ def layer_major(model, pf, rec: "Recorder | None" = None, tap=None):
         position_ids = torch.arange(h.shape[1], device=h.device) + past
         position_ids = position_ids.view(1, 1, -1).expand(4, h.shape[0], -1)
         text_position_ids, position_ids = position_ids[0], position_ids[1:]
-        if hasattr(cache, "position_ids"):
-            position_ids = torch.cat([cache.position_ids, position_ids], dim=-1)
-        cache.position_ids = position_ids
-        mk = {"config": cfg, "inputs_embeds": h, "attention_mask": None, "past_key_values": cache,
+        if "indexed_attention" in cfg.layer_types:
+            indexer_cache = cache.layers[cfg.layer_types.index("indexed_attention")]
+            if indexer_cache.indexer_position_ids is not None:
+                position_ids = torch.cat([indexer_cache.indexer_position_ids, position_ids], dim=-1)
+            indexer_cache.indexer_position_ids = position_ids
+        mk = {"config": cfg, "inputs_embeds": h, "attention_mask": None, "cache": cache,
               "position_ids": text_position_ids, "allow_is_causal_skip": False}
         masks = {"indexed_attention": m.create_causal_mask(**mk),
                  "linear_attention": m.create_recurrent_attention_mask(**mk)}
@@ -983,8 +987,8 @@ def layer_major(model, pf, rec: "Recorder | None" = None, tap=None):
     @torch.no_grad()
     def step_many(items, keys=None):
         import transformers
-        if transformers.__version__ != LAYER_MAJOR_TRANSFORMERS:
-            raise RuntimeError(f"layer_major restates transformers {LAYER_MAJOR_TRANSFORMERS}'s Qwen4ExpTextModel."
+        if not transformers.__version__.startswith(LAYER_MAJOR_TRANSFORMERS):
+            raise RuntimeError(f"layer_major restates transformers {LAYER_MAJOR_TRANSFORMERS}x's Qwen4ExpTextModel."
                                f"forward; this is {transformers.__version__}")
         keys = list(range(len(items))) if keys is None else list(keys)
         ps = []
@@ -997,7 +1001,7 @@ def layer_major(model, pf, rec: "Recorder | None" = None, tap=None):
                 for j, p in enumerate(ps):
                     select(keys[j], p["past"])
                     p["h"] = layer(p["h"], position_embeddings=p["pe"], attention_mask=p["masks"]["indexed_attention"],
-                                   conv_mask=p["conv"], past_key_values=p["cache"], ple_input_ids=p["ple"])
+                                   conv_mask=p["conv"], cache=p["cache"], ple_input_ids=p["ple"])
                 pf.release()
         finally:
             pf.hold = False
@@ -1012,7 +1016,7 @@ def layer_major(model, pf, rec: "Recorder | None" = None, tap=None):
 
 @torch.no_grad()
 def final_logits(model, R: torch.Tensor) -> torch.Tensor:
-    """The final mixer (no inject) and lm_head over pre-mixer rows R [T, hc*H] (M:1485, M:1656)."""
+    """The final mixer (no inject) and lm_head over pre-mixer rows R [T, hc*H] (M:1492, M:1665)."""
     return model.lm_head(model.model.hyper_connection_mixer(R[None]))[0]
 
 
@@ -1027,7 +1031,7 @@ def read_ids(path: str) -> list[int]:
 def forward_chunks(model, ids: list[int], chunk: int, cache=None, rec: "Recorder | None" = None,
                    on_logits=None, logits_to_keep: int = 0, route_replay=None, pos0: int | None = None,
                    after_chunk=None):
-    """model(input_ids=chunk, past_key_values=cache) over `ids` in chunks (whole when chunk <= 0): the
+    """model(input_ids=chunk, cache=cache) over `ids` in chunks (whole when chunk <= 0): the
     reference's prefill. on_logits(row0, logits bf16 [c][V]) sees every chunk's logits. Returns the cache.
     pos0: the absolute position of ids[0] when it is not the cache's length (a run resumed from a checkpoint);
     after_chunk(cache, next position) runs after each chunk."""
@@ -1039,9 +1043,9 @@ def forward_chunks(model, ids: list[int], chunk: int, cache=None, rec: "Recorder
             rec.base[rec.key] = pos + a
         if route_replay is not None:
             route_replay.row0 = pos + a
-        out = model(input_ids=torch.tensor([part]), past_key_values=cache, use_cache=True,
+        out = model(input_ids=torch.tensor([part]), cache=cache, use_cache=True,
                     logits_to_keep=logits_to_keep)
-        cache = out.past_key_values
+        cache = out.cache
         if on_logits is not None:
             on_logits(pos + a + len(part) - out.logits.shape[1], out.logits[0])
         if after_chunk is not None:
@@ -1107,7 +1111,7 @@ def cmd_run(a) -> None:
     from safetensors.torch import save_file
     t0 = time.time()
     torch.manual_seed(0)
-    print(f"torch {torch.__version__}, transformers {PINNED_TRANSFORMERS}, intra-op threads {torch.get_num_threads()} "
+    print(f"torch {torch.__version__}, transformers {transformers_version()}, intra-op threads {torch.get_num_threads()} "
           f"(OMP_NUM_THREADS={os.environ.get('OMP_NUM_THREADS', 'unset')})")
     dtype = {"bf16": torch.bfloat16, "fp32": torch.float32}[a.dtype]
     tc = text_config(a.snapshot, a.layers, a.experts, dtype=dtype)
@@ -1218,8 +1222,8 @@ def cmd_run(a) -> None:
         if replay is not None:
             replay.row0 = T + step
         with torch.no_grad():
-            out = model(input_ids=torch.tensor([[nxt]]), past_key_values=cache, use_cache=True)
-        cache = out.past_key_values
+            out = model(input_ids=torch.tensor([[nxt]]), cache=cache, use_cache=True)
+        cache = out.cache
         last = out.logits[0, -1].float()
         rows.append(out.logits[0].float())
         if step == 0:
@@ -1281,7 +1285,7 @@ def cmd_run(a) -> None:
             "route_row0": str(row0),
             "act_row0": str(act_from), "logits_row0": str(log_from), "qsa_row0": str(QSA_DENSE_ROWS),
             "attn_implementation": "eager", "experts_implementation": tc._experts_implementation,
-            "transformers": PINNED_TRANSFORMERS, "torch": torch.__version__,
+            "transformers": transformers_version(), "torch": torch.__version__,
             "ppl": f"{math.exp(float(nll.double().mean())) if T > 1 else float('nan'):.6g}",
             "model": "Qwen3.8-Flash-Next (Qwen4ExpForCausalLM, tools/oracle/qwen4exp_ref.py, layer-streamed)"}
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
@@ -1484,8 +1488,8 @@ def cmd_hfcheck(a) -> None:
             nxt = int(rows[-1][-1].float().argmax())
             toks.append(nxt)
             rec.base[0] = len(ids) + step
-            out = model(input_ids=torch.tensor([[nxt]]), past_key_values=cache, use_cache=True)
-            cache = out.past_key_values
+            out = model(input_ids=torch.tensor([[nxt]]), cache=cache, use_cache=True)
+            cache = out.cache
             rows.append(out.logits[0])
         rec.remove()
         t = {k: v for k, v in rec.tensors().items() if k.startswith(("H.", "mixer.", "moe.", "route."))}
@@ -1634,7 +1638,7 @@ def cmd_trace(a) -> None:
             o = res[name]
             meta = {"model": "Qwen3.8-Flash-Next", "checkpoint": os.path.abspath(a.snapshot),
                     "checkpoint_revision": os.path.basename(os.path.normpath(a.snapshot)),
-                    "transformers": PINNED_TRANSFORMERS, "source": name, "T": str(len(ids)), "layers": str(L),
+                    "transformers": transformers_version(), "source": name, "T": str(len(ids)), "layers": str(L),
                     "top_k": str(k), "experts": str(tc.num_experts), "chunk": str(a.chunk),
                     "format": TRACE_FORMAT}
             save_file(o, os.path.join(a.out, f"{name}.routes.safetensors"), metadata=meta)
@@ -1657,7 +1661,7 @@ TRACE_FORMAT = ("ids i32 [T][L][k]: each row's top-k per layer, ascending expert
 
 def topk_ties() -> list[str]:
     """Which index torch.topk returns on planted exact ties at the cut: fp32 [600] at 512 / 513 (the QSA
-    selection, M:749) and fp32 softmax [512] at 10 / 11 (the router, M:965)."""
+    selection, M:773) and fp32 softmax [512] at 10 / 11 (the router, M:987)."""
     out = []
     g = torch.Generator().manual_seed(0)
     for n, k, what in ((600, 512, "QSA top-512 of 600 blocks"), (512, 10, "router top-10 of 512")):

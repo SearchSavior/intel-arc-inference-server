@@ -1,0 +1,7 @@
+Commercial license
+
+Files marked SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial may also be used under a commercial
+license, by written agreement with the copyright holder, Jürgen Kozyrev.
+
+The template such an agreement starts from is COMMERCIAL-LICENSE.md in the repository root. How to ask is in
+LICENSING.md.

@@ -49,7 +49,7 @@
 # (AR_RESUME_DIR), the vectorised QSA indexer (#2579, the 12 QSA blocks) and routed MoE forward (#2615);
 # both commits pin Qwen4's ngram table on the CPU and export the MTP head (tools/quantize/README.md,
 # "Qwen3.8-Flash-Next: our AutoRound export"). Installed by tools/quantize/ar_pin.sh beside VENVPY
-# (~/auto-round/.venv: torch 2.14 + XPU), with transformers 5.19.0 (the reference's pin,
+# (~/auto-round/.venv: torch 2.14 + XPU), with transformers 5.19.0 (the quantize run's pin,
 # tools/oracle/qwen4exp_requirements.txt) in SITE first on PYTHONPATH.
 #
 # Overridables (environment): MODEL (Qwen/Qwen3.8-Flash-Next or a snapshot dir), QUANT_ROOT

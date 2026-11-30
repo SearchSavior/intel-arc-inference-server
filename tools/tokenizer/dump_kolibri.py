@@ -20,10 +20,11 @@ written from; Kolibri's int4 export copies these files unchanged. Writes, under 
                                10 chunks, and the ids of three apply_chat_template(tokenize=True)
                                renders.
 
-Run in the oracle image (transformers 5.15, tokenizers 0.22.2 = the Rust crate's pin), small
-files only:
+Run in the oracle image (b70-oracle:latest: transformers 5.24.1, tokenizers 0.23.3 - a dump on those
+versions is byte-identical to the committed fixtures; the engine's Rust crate stays pinned at =0.22.2),
+small files only:
   docker run --rm --memory 8g --cpus 2 -v "$PWD:/ws" -v <snapshot>:/kol:ro -w /ws \
-      --entrypoint python3 agnes-ref-img:latest tools/tokenizer/dump_kolibri.py /kol
+      --entrypoint python3 b70-oracle:latest tools/tokenizer/dump_kolibri.py /kol
 """
 import hashlib
 import json

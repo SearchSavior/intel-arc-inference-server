@@ -35,6 +35,12 @@ use it.
 
 The maximum core clock is 2.8 GHz over 32 Xe-cores. The matrix-engine section below computes its peak from that pair.
 
+## Arc Pro B65
+
+The Arc Pro B65 runs the B70's kernel binaries with the same grid sizes. This engine has yet to be tested
+on a B65. Two visible cards must be the same model and have peer access in both directions. To use a single
+card in a mixed system, select it with `ZE_AFFINITY_MASK`.
+
 ## Memory bandwidth
 
 Bandwidth matters more than anything else here, because generating one token means reading every weight once

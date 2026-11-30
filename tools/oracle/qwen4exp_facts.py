@@ -43,7 +43,7 @@ QWEN38_TEMPLATE_SHA = "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d
 
 
 # ------------------------------------------------------------------------------------------------
-# the PLE hash constants, restated from modeling_qwen4_exp.py M:1026-1069 in pure Python integers
+# the PLE hash constants, restated from modeling_qwen4_exp.py M:1048-1091 in pure Python integers
 
 _MASK64 = (1 << 64) - 1
 _GAMMA, _M1, _M2, _PRIME_1 = 0x9E3779B97F4A7C15, 0xBF58476D1CE4E5B9, 0x94D049BB133111EB, 10007
@@ -57,7 +57,7 @@ def splitmix64(v: int) -> int:
 
 
 def layer_multipliers(vocab: int, ngram: int, ple_index: int, seed: int) -> list[int]:
-    """M:1040-1049: odd, at most (2^63 - 1) // vocab, so t * m never overflows int64."""
+    """M:1062-1071: odd, at most (2^63 - 1) // vocab, so t * m never overflows int64."""
     mmax = ((1 << 63) - 1) // max(vocab, 1)
     half = max(1, mmax // 2)
     base = seed + _PRIME_1 * ple_index
@@ -85,7 +85,7 @@ def nth_prime_after(start: int, count: int) -> int:
 
 
 def head_table(tc: dict, ple_index: int = 0):
-    """(sizes, offsets, total, padded) for one PLE layer: M:1088-1105."""
+    """(sizes, offsets, total, padded) for one PLE layer: M:1110-1127."""
     heads = (tc["ngram_size"] - 1) * tc["heads_per_ngram"]
     sizes, offsets, total = [], [], 0
     p = tc["ngram_vocab_size_base"] - 1

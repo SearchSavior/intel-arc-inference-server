@@ -35,11 +35,13 @@
 #include <string>
 #include <vector>
 
+#include "cli/hardware_gate.h"
 #include "cli/max_len.h"
 #include "cli/pipeline_args.h"
 #include "l0/context.h"
 #include "loader/kolibri1_layout.h"
 #include "loader/kolibri1_loader.h"
+#include "loader/safetensors.h"
 #include "loader/lm_head_int8.h"
 #include "loader/snapshot.h"
 #include "loader/trained_context.h"
@@ -119,18 +121,13 @@ inline void check_args(const DecodeArgs& a, const model::Kolibri1Desc& d) {
   if (a.profile)
     throw std::runtime_error("--profile is not built for Kolibri-1; "
                              "--bench times it");
+  if (!a.max_len.is_auto && a.max_len.value > d.trained_max_len)
+    throw std::runtime_error("--max-len " + std::to_string(a.max_len.value) + " exceeds Kolibri-1's trained context " +
+                             std::to_string(d.trained_max_len) + " - a longer context is not supported");
   const uint32_t devs = devices_of(a);
-  const bool int8 = a.lm_head == loader::LmHeadForm::Int8;
   if (devs == 1) {
     if (a.pipe.have_split)
       throw std::runtime_error("--pipeline-split belongs to --parallel pp (the layer device 1 starts at)");
-    if (!runtime::kolibri::fits_one_card(d, int8, a.card_bytes, a.reserve, a.prefills(), a.spec)) {
-      const size_t w = loader::kol_device_weight_bytes(d, model::KolPlacement::one(d), 0, int8);
-      throw std::runtime_error(std::format(
-          "--parallel 1: Kolibri-1 holds ~{:.1f} GB of weights at int4 ({:d} layers, {} attention, {} head), one card "
-          "{:.1f} GB: run it with --parallel pp (the default), or load fewer layers with --layers N (development "
-          "mode)", w / 1e9, d.layers, model::kol_attn_form_name(d.attn), int8 ? "int8" : "bf16", a.card_bytes / 1e9));
-    }
     return;
   }
   if (d.layers < 2) throw std::runtime_error("--parallel pp needs at least two layers to split (--layers " +
@@ -138,6 +135,22 @@ inline void check_args(const DecodeArgs& a, const model::Kolibri1Desc& d) {
   if (!a.pipe.split_auto && (a.pipe.split < 1 || a.pipe.split >= d.layers))
     throw std::runtime_error("--pipeline-split " + std::to_string(a.pipe.split) + " leaves a device no layer: it is "
                              "the first layer of device 1, in [1, " + std::to_string(d.layers - 1) + "]");
+}
+
+inline void check_checkpoint_files(const std::string& snapshot_dir) {
+  (void)loader::QuantConfig::parse(loader::read_json(snapshot_dir + "config.json"));
+  const loader::SafetensorsSet set(snapshot_dir);
+}
+
+inline void check_one_card_fit(const DecodeArgs& a, const model::Kolibri1Desc& d) {
+  const bool int8 = a.lm_head == loader::LmHeadForm::Int8;
+  if (!runtime::kolibri::fits_one_card(d, int8, a.card_bytes, a.reserve, a.prefills(), a.spec)) {
+    const size_t w = loader::kol_device_weight_bytes(d, model::KolPlacement::one(d), 0, int8);
+    throw std::runtime_error(std::format(
+        "--parallel 1: Kolibri-1 holds ~{:.1f} GB of weights at int4 ({:d} layers, {} attention, {} head), one card "
+        "{:.1f} GB: run it with --parallel pp (the default), or load fewer layers with --layers N (development "
+        "mode)", w / 1e9, d.layers, model::kol_attn_form_name(d.attn), int8 ? "int8" : "bf16", a.card_bytes / 1e9));
+  }
 }
 
 inline std::vector<uint32_t> read_ids(const std::string& path, uint32_t vocab) {
@@ -218,7 +231,7 @@ inline std::pair<model::KolPlacement, uint32_t> settle(const model::Kolibri1Desc
 // The loader prints its report to stdout (its convention); `Redirect` is the caller's StdoutToStderr so
 // the report joins the diagnostics on stderr.
 template <class Redirect>
-int run_decode(const DecodeArgs& a) {
+int run_decode(DecodeArgs a) {
   const model::Kolibri1Desc pre = loader::kolibri1_checkpoint_desc(a.path, a.layers);
   check_args(a, pre);
   const uint32_t devs = devices_of(a);
@@ -234,7 +247,11 @@ int run_decode(const DecodeArgs& a) {
   if (!a.max_len.is_auto && need > a.max_len.value)
     throw std::runtime_error("the prompt / --depth plus " + std::to_string(after) + " generated ids exceeds --max-len " +
                              std::to_string(a.max_len.value));
-  if (devs == 2) require_two_devices(l0::Context::gpu_count());
+  check_checkpoint_files(loader::resolve_snapshot(a.path));
+  const Hardware hw = hardware_gate();
+  a.card_bytes = hw.card_bytes;
+  if (devs == 2) require_two_devices(hw.cards);
+  else check_one_card_fit(a, pre);
 
   // The contexts: one card (GPU 0), or GPUs 0 and 1 (device 1 a view of 0's).
   std::unique_ptr<l0::Context> c0 = std::make_unique<l0::Context>(0u);
@@ -242,10 +259,6 @@ int run_decode(const DecodeArgs& a) {
   std::vector<l0::Context*> ctx = {c0.get()};
   if (c1) ctx.push_back(c1.get());
   std::array<size_t, runtime::kPpDevices> dev{c0->memory_bytes(), c1 ? c1->memory_bytes() : 0};
-  if (devs == 1)
-    std::print(stderr, "device: {} ({:d} EUs)\n", c0->name().c_str(), c0->eu_count());
-  else
-    std::print(stderr, "devices: {} + {} (--parallel pp)\n", c0->name().c_str(), c1->name().c_str());
   if (devs == 2 && !c0->can_access_peer(*c1))
     throw std::runtime_error("--parallel pp: device 0 cannot access device 1's memory (zeDeviceCanAccessPeer is false), and "
                              "the hand-off writes it (docs/01-hardware.md)");

@@ -205,8 +205,8 @@ def test_model_check_qwen4exp():
 
 def test_qwen4exp_tiny_one_scenario():
     """the tiny model (Q4EXP_TINY_SNAP: a snapshot directory with a tokenizer.json - the original's - beside
-    the tiny's weights; transformers 5.19.0 first on PYTHONPATH) runs one scenario to its .bf16.{ids,txt,gap}.
-    Skipped (printed) without the environment: run it in agnes-ref-img with the qwen4exp site."""
+    the tiny's weights; transformers 5.24) runs one scenario to its .bf16.{ids,txt,gap}.
+    Skipped (printed) without the environment: run it in the oracle image."""
     snap = os.environ.get("Q4EXP_TINY_SNAP")
     if not snap:
         print("    skipped: Q4EXP_TINY_SNAP is unset")

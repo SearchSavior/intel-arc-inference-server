@@ -158,6 +158,11 @@ struct Flags {
                           "startup measurement (default), gpu reads them over PCIe into the card, cpu\n"
                           "computes them on the CPU.")]]
   std::string host_experts = "auto";   // (runtime/qwen4exp/qwen4exp_cpu_experts.h)
+  [[=Help("auto|ram|ssd", "Qwen3.8-Flash-Next's PLE table (51.8 GB): ram pins it in host memory, ssd\n"
+                          "reads its rows from the model's int8 folder on the SSD as each step needs\n"
+                          "them (the same output; ~51 GB less host memory, a slower first prompt\n"
+                          "chunk). auto (default): ram when host memory holds it, else ssd.")]]
+  std::string ple_table = "auto";
   [[=Section("\n  Still being measured (they go when their numbers decide):\n"),
     =Help("bf16|int8", "the KV cache's form; int8 halves it.", "bf16")]]
   std::string kv_cache;   // empty: runtime::default_kv_cache()
@@ -194,8 +199,8 @@ void usage() {
              "  (the repo id, or the directory's). Everything else - the device memory the plan leaves free,\n"
              "  the int8 lm_head, the drafter's form, the speculative cost tables, the tokenizer, the chat\n"
              "  template and the generation defaults (the snapshot's) - the engine decides; what does not fit\n"
-             "  is refused at startup, naming why. Cards: Intel Arc Pro B70, one or two (peer access between\n"
-             "  them); ZE_AFFINITY_MASK picks which the driver shows.\n"
+             "  is refused at startup, naming why. Cards: Intel Arc Pro B70 or B65. Two cards must be\n"
+             "  the same model with peer access. ZE_AFFINITY_MASK picks which the driver shows.\n"
              "\n"
              "{}",
              cli::flags::help<Flags>(18));
@@ -335,11 +340,6 @@ int serve_kolibri(const KolibriServe& a, server::Options options) {
   cli::kolibri::DecodeArgs da = a.args;
   da.spec = cli::kolibri::spec_reserve(a.spec, pre, da.max_len.is_auto ? pre.trained_max_len : da.max_len.value);
   cli::kolibri::check_args(da, pre);
-  // the served context is capped at the trained 262144 - refused here, before the device
-  // (settle() refuses it too, after the cards are open).
-  if (!da.max_len.is_auto && da.max_len.value > pre.trained_max_len)
-    throw std::runtime_error("--max-len " + std::to_string(da.max_len.value) + " exceeds Kolibri-1's trained context " +
-                             std::to_string(pre.trained_max_len) + " - a longer context is not supported");
   const std::vector<uint32_t> eos = eos_ids(a.snapshot_dir);
   server::Sampling defaults;
   {
@@ -353,18 +353,19 @@ int serve_kolibri(const KolibriServe& a, server::Options options) {
       throw std::runtime_error(error.what());
     }
   }
+  TokAdapter tokenizer(a.snapshot_dir + "tokenizer.json");
+  TemplateAdapter chat_template(a.snapshot_dir);
+  cli::kolibri::check_checkpoint_files(a.snapshot_dir);
+  const cli::Hardware hw = cli::hardware_gate();
+  da.card_bytes = hw.card_bytes;
   const uint32_t devs = cli::kolibri::devices_of(da);
-  if (devs == 2) cli::require_two_devices(l0::Context::gpu_count());
+  if (devs == 2) cli::require_two_devices(hw.cards);
+  else cli::kolibri::check_one_card_fit(da, pre);
   std::unique_ptr<l0::Context> c0 = std::make_unique<l0::Context>(0u);
   std::unique_ptr<l0::Context> c1 = devs == 2 ? std::make_unique<l0::Context>(*c0, 1u) : nullptr;
   std::vector<l0::Context*> ctx = {c0.get()};
   if (c1) ctx.push_back(c1.get());
   const std::array<size_t, runtime::kPpDevices> dev{c0->memory_bytes(), c1 ? c1->memory_bytes() : 0};
-  if (devs == 1)
-    std::print(stderr, "device: {} ({:d} EUs)\n", c0->name().c_str(), c0->eu_count());
-  else
-    std::print(stderr, "devices: 0 {} ({:d} EUs), 1 {} ({:d} EUs) [--parallel pp: one context]\n", c0->name().c_str(),
-               c0->eu_count(), c1->name().c_str(), c1->eu_count());
   if (devs == 2 && !c0->can_access_peer(*c1))
     throw std::runtime_error("--parallel pp: device 0 cannot access device 1's memory (zeDeviceCanAccessPeer is false), "
                              "and the hand-off writes it (docs/01-hardware.md)");
@@ -395,12 +396,10 @@ int serve_kolibri(const KolibriServe& a, server::Options options) {
                a.spec.max_k, (unsigned long long)engine.drafter_key(), drafter.drafter->bytes(), drafter.replica->size(),
                engine.devices() - 1);
   }
-  TokAdapter tokenizer(a.snapshot_dir + "tokenizer.json");
   if (tokenizer.vocab_used() != engine.vocab())
     std::print(stderr, "note: tokenizer.json defines {:d} ids, Kolibri-1's head has {:d} rows; sampling masks from "
                        "{:d}, and a greedy argmax on a row without a token takes the masked row's argmax\n",
                tokenizer.vocab_used(), engine.vocab(), tokenizer.vocab_used());
-  TemplateAdapter chat_template(a.snapshot_dir);
   cli::kolibri::KolibriEngineAdapterT<runtime::kolibri::KolibriEngine> engine_adapter(
       engine, tokenizer.vocab_used(), a.spec.on ? a.spec.max_k : 0,
       drafter.drafter ? cli::kolibri::draft_hooks(engine, *drafter.drafter) : cli::kolibri::KolibriDraftHooks{});
@@ -471,19 +470,9 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
                              "copy on each card, two requests at once), pp (the model split over two cards, for a "
                              "longer context) or tp (every layer split over two cards, one request faster)");
   const uint32_t seqs = f.max_num_seqs.value;
-  const cli::Hardware hw = cli::hardware_gate();
-  const bool replica = f.parallel == "replica" || (f.parallel == "auto" && seqs == 2 && hw.cards >= 2);
-  if (seqs == 0) throw std::runtime_error("--max-num-seqs 0 would serve no request");
-  if (replica && seqs > 2)
+  if (f.parallel == "replica" && seqs > 2)
     throw std::runtime_error("--max-num-seqs " + std::to_string(seqs) + ": Inkling 2 Mini serves one request a card "
                              "(--parallel replica: --max-num-seqs 2)");
-  if (!replica && seqs > 1)
-    throw std::runtime_error("--max-num-seqs " + std::to_string(seqs) + ": Inkling 2 Mini serves one request at a time "
-                             "on a card" + (hw.cards >= 2 ? " - with two cards, --max-num-seqs 2 runs one on each" : ""));
-  if (replica) cli::require_two_devices_for_replica(hw.cards);
-  bool pp = f.parallel == "pp";
-  const bool tp = f.parallel == "tp";
-  if (replica && f.parallel == "auto") std::print(stderr, "parallel: auto -> replica (two B70s, one request a card)\n");
 
   const std::string snapshot_dir = loader::resolve_snapshot(path);
   // The DFlash 2 drafter: --draft-model, else the Hugging Face cache's copy - our packed int4 export when it is
@@ -532,6 +521,21 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
       throw std::runtime_error(error.what());
     }
   }
+  TokAdapter tokenizer(snapshot_dir + "tokenizer.json");
+  if (tokenizer.vocab_used() != D::vocab_used)
+    throw std::runtime_error("tokenizer.json defines " + std::to_string(tokenizer.vocab_used()) + " ids; Inkling 2 Mini's "
+                             "head has " + std::to_string(D::vocab_used) + " live rows - not this model's tokenizer");
+  TemplateAdapter chat_template(snapshot_dir);
+  const cli::Hardware hw = cli::hardware_gate();
+  const bool replica = f.parallel == "replica" || (f.parallel == "auto" && seqs == 2 && hw.cards >= 2);
+  if (!replica && seqs > 1)
+    throw std::runtime_error("--max-num-seqs " + std::to_string(seqs) + ": Inkling 2 Mini serves one request at a time "
+                             "on a card" + (hw.cards >= 2 ? " - with two cards, --max-num-seqs 2 runs one on each" : ""));
+  if (replica) cli::require_two_devices_for_replica(hw.cards);
+  bool pp = f.parallel == "pp";
+  const bool tp = f.parallel == "tp";
+  if (replica && f.parallel == "auto") std::print(stderr, "parallel: auto -> replica (two cards, one request a card)\n");
+
   options.chat_format = server::ChatFormat::inkling();
   options.eos_ids = eos;
   options.sampling_defaults = defaults;
@@ -621,12 +625,6 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
     if (draft)
       std::print(stderr, "spec: {} {}, up to {:d} drafts a step (the K a request's acceptance picks); prompt lookup "
                  "inside it on\n", drafter, is_tp ? "on both cards" : "on card 1", spec_max);
-    TokAdapter tokenizer(snapshot_dir + "tokenizer.json");
-    if (tokenizer.vocab_used() != D::vocab_used)
-      throw std::runtime_error("tokenizer.json defines " + std::to_string(tokenizer.vocab_used()) + " ids; Inkling 2 "
-                               "Mini's head has " + std::to_string(D::vocab_used) + " live rows - not this model's "
-                               "tokenizer");
-    TemplateAdapter chat_template(snapshot_dir);
     ci::Inkling2EngineAdapterT<E> adapter(engine, D::vocab_used, pp_chunk, draft ? spec_max : 0,
                                           options.spec_dflash_lookup);
     std::optional<server::LiveCost> live;
@@ -663,7 +661,6 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
   const auto t_load = std::chrono::steady_clock::now();
   for (uint32_t i = 0; i < ctx.size(); ++i) {
     l0::Context& c = *ctx[i];
-    std::print(stderr, "{}device {:d}: {} ({:d} EUs)\n", replica ? "card " : "", i, c.name().c_str(), c.eu_count());
     const uint32_t len = plan(c.memory_bytes());
     engines.push_back(std::make_unique<ri::Engine>(c, checkpoint, len, draft, chunk, kv8, int8_pass));
     lens.push_back(len);
@@ -686,11 +683,6 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
                    ? std::format(", {:d} positions of context ({:d} without it)", lens[0], without)
                    : std::string());
   }
-  TokAdapter tokenizer(snapshot_dir + "tokenizer.json");
-  if (tokenizer.vocab_used() != D::vocab_used)
-    throw std::runtime_error("tokenizer.json defines " + std::to_string(tokenizer.vocab_used()) + " ids; Inkling 2 Mini's "
-                             "head has " + std::to_string(D::vocab_used) + " live rows - not this model's tokenizer");
-  TemplateAdapter chat_template(snapshot_dir);
   using Adapter = ci::Inkling2EngineAdapterT<ri::Engine>;
   std::vector<std::unique_ptr<Adapter>> adapters;
   for (auto& e : engines)
@@ -805,13 +797,33 @@ std::unique_ptr<loader::DeviceWeight> whole_int8_head(l0::Context& ctx, const lo
   return w;
 }
 
-int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options) {
+struct Qwen4ExpFiles {
+  Qwen4ExpFiles(const std::string& snapshot, const cli::qwen4exp::DecodeArgs& a)
+      : eos(eos_ids(snapshot)), full(cli::qwen4exp::checkpoint_desc(snapshot, a.kv8)),
+        tokenizer(snapshot + "tokenizer.json"), chat_template(snapshot) {
+    cli::qwen4exp::check_checkpoint_args(a, full);
+    ple.emplace(loader::q4_ple_dir(snapshot));
+  }
+
+  std::vector<uint32_t> eos;
+  model::Qwen4ExpDesc full;
+  TokAdapter tokenizer;
+  TemplateAdapter chat_template;
+  std::optional<loader::Q4PleHost> ple;
+};
+
+int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
+                   std::optional<cli::Hardware> hardware, std::optional<Qwen4ExpFiles>& files,
+                   bool explain_auto_without_drafter) {
   namespace cq = cli::qwen4exp;
   cq::check_serve(a);
-  const std::vector<uint32_t> eos = eos_ids(a.snapshot_dir);
-  const std::string tok_path = a.snapshot_dir + "tokenizer.json";   // check_tokenizer ran in run(), before the gate
+  const std::string tok_path = a.snapshot_dir + "tokenizer.json";
   cq::DecodeArgs da = a.args;
-  const model::Qwen4ExpDesc full = loader::qwen4exp_checkpoint_desc(a.snapshot_dir, 0, da.kv8);
+  if (!files) files.emplace(a.snapshot_dir, da);
+  const auto& full = files->full;
+  const auto& eos = files->eos;
+  auto& tokenizer = files->tokenizer;
+  auto& chat_template = files->chat_template;
   // --spec dflash: the drafter's descriptor and load form, held to its kernels and to Flash-Next before the plan
   const model::DFlashTargetShape df_target{full.name, full.layers, full.hidden, full.vocab};
   if (a.dflash.on) {
@@ -821,30 +833,37 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options) {
     da.dflash = ck.desc();
     da.df_format = f;
   }
-  if (!da.max_len.is_auto && da.max_len.value > full.trained_max_len)
-    throw std::runtime_error("--max-len " + std::to_string(da.max_len.value) +
-                             " exceeds Qwen3.8-Flash-Next's trained context " + std::to_string(full.trained_max_len));
+  if (!hardware) hardware = cli::hardware_gate();
+  da.cards = hardware->cards;
+  if (da.pipe.mode == cli::Parallel::Auto && da.seqs > 1) {
+    da.pipe.mode = cli::Parallel::Pp;
+    da.pipe.devices = 2;
+    std::print(stderr, "parallel: auto -> pp (--max-num-seqs {:d}: each card runs one request's half of the layers "
+               "while the other card runs the other's)\n", da.seqs);
+  } else if (da.pipe.mode == cli::Parallel::Auto && da.cards == 2 && da.layers == 0 && !da.layers_auto) {
+    da.pipe.mode = cli::Parallel::Tp;
+    std::print(stderr, "parallel: auto -> tp (one request at a time: every layer split over both cards, the fastest "
+               "session)\n");
+  }
+  if (explain_auto_without_drafter)
+    std::print(stderr, "spec: auto -> mtp ({})\n", cq::auto_keeps_head("", da.pipe.mode, da.seqs));
   const uint32_t devs = cq::devices_of(da);
-  if (devs == 2) cli::require_two_devices(l0::Context::gpu_count());
+  if (devs == 2) cli::require_two_devices(da.cards);
   std::unique_ptr<l0::Context> c0 = std::make_unique<l0::Context>(0u);
   std::unique_ptr<l0::Context> c1 = devs == 2 ? std::make_unique<l0::Context>(*c0, 1u) : nullptr;
   std::vector<l0::Context*> ctx = {c0.get()};
   if (c1) ctx.push_back(c1.get());
   const std::array<size_t, runtime::kPpDevices> dev{c0->memory_bytes(), c1 ? c1->memory_bytes() : c0->memory_bytes()};
-  if (devs == 1)
-    std::print(stderr, "device: {} ({:d} EUs)\n", c0->name().c_str(), c0->eu_count());
-  else
-    std::print(stderr, "devices: 0 {} ({:d} EUs), 1 {} ({:d} EUs) [--parallel {}: one context]\n", c0->name().c_str(),
-               c0->eu_count(), c1->name().c_str(), c1->eu_count(), da.pipe.tp() ? "tp" : "pp");
   if (devs == 2 && !da.pipe.tp() && !c0->can_access_peer(*c1))
     throw std::runtime_error("--parallel pp: device 0 cannot access device 1's memory (zeDeviceCanAccessPeer is false), "
                              "and the hand-off writes it (docs/01-hardware.md)");
-  const cq::Settled s = cq::settle(full, da, dev, a.snapshot_dir);
+  const cq::Settled s = cq::settle(full, da, dev, a.snapshot_dir, *files->ple);
   loader::Q4LoadedModel model = [&] {
     StdoutToStderr redirect;
     return loader::load_qwen4exp(ctx, a.snapshot_dir, s.max_len, s.placement, da.lm_head,
                                  s.desc.layers == full.layers ? 0 : s.desc.layers, a.loads_head(),
-                                 s.tier ? &*s.tier : nullptr, s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, da.kv8);
+                                 s.tier ? &*s.tier : nullptr, s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, da.kv8,
+                                 s.ple_ssd);
   }();
   model.desc.seqs = s.desc.seqs;   // --max-num-seqs: the requests' state the plan counted
   // the DFlash 2 drafter on the last card beside the output head: its weights (the target's embedding row 248077 is
@@ -882,8 +901,6 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options) {
                                                drafter ? &*drafter : nullptr);
     if (drafter) attach(engine.model(), engine.control_block(1));
     engine.prepare_prefill();   // both cards' prefill scratch and the binaries' check at load, not in a request
-    TokAdapter tokenizer(tok_path);
-    TemplateAdapter chat_template(a.snapshot_dir);
     cli::pp::PipelineEngineAdapterT<runtime::qwen4exp::Qwen4ExpTpEngine> engine_adapter(
         engine, tokenizer.vocab_used(), engine.vocab(),
         a.dflash.on ? std::min(a.dflash.max_k, engine.max_draft()) : a.mtp_k, false, a.dflash.on);
@@ -900,7 +917,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options) {
         make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/true);
     cli::InPlace in = g_in_place;
     host_experts_switch(in, engine.cpu_experts(), da.host_experts);
-    reconfigure_in_place(options, engine_adapter, false, false, in);
+    reconfigure_in_place(options, engine_adapter, a.dflash.on, false, in);
     // After every pinned allocation (the prefix cache's too): the first request does not pay the mirrors' first reads.
     std::print(stderr, "experts: the host-memory experts read once on both cards in {:.0f} ms\n",
                engine.read_host_experts());
@@ -935,11 +952,9 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options) {
   if (drafter) attach(engine.model(), engine.control_block(engine.devices() - 1));
   engine.prepare_prefill();   // every card's prefill scratch and the binaries' check at load, not in a request
   std::print(stderr, "{}\n", engine.memory_line().c_str());
-  TokAdapter tokenizer(tok_path);
   if (tokenizer.vocab_used() != engine.model().desc.vocab_used)
     std::print(stderr, "note: {} defines {:d} ids, the greedy argmax masks from {:d}; sampling masks from {:d}\n",
                tok_path.c_str(), tokenizer.vocab_used(), engine.model().desc.vocab_used, tokenizer.vocab_used());
-  TemplateAdapter chat_template(a.snapshot_dir);
   using Q4Adapter = cli::pp::PipelineEngineAdapterT<runtime::qwen4exp::Qwen4ExpEngine>;
   if (engine.seqs() > 1) {   // several requests in flight: an adapter a request, its calls on its own thread
     std::vector<std::unique_ptr<Q4Adapter>> adapters;
@@ -991,7 +1006,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options) {
       make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, c1 != nullptr);
   cli::InPlace in = g_in_place;
   host_experts_switch(in, engine.cpu_experts(), da.host_experts);
-  reconfigure_in_place(options, engine_adapter, false, false, in);
+  reconfigure_in_place(options, engine_adapter, a.dflash.on, false, in);
   server::Server server({tokenizer, chat_template, engine_adapter}, options);
   const std::string placement =
       devs == 2 ? std::string("--parallel pp (split ") +
@@ -1071,11 +1086,10 @@ struct PipeServe {
   cli::dflash::Args dflash;   // --spec dflash --parallel pp (the drafter on device 1)
 };
 
-int serve_pipeline(l0::Context& d0, const PipeServe& a, server::Options options) {
+int serve_pipeline(l0::Context& d0, const PipeServe& a, server::Options options, TokAdapter& tokenizer,
+                   TemplateAdapter& chat_template) {
   cli::require_two_devices(l0::Context::gpu_count());
   l0::Context d1(d0, 1u);
-  std::print(stderr, "devices: 0 {} ({:d} EUs), 1 {} ({:d} EUs) [--parallel pp: one context]\n",
-             d0.name().c_str(), d0.eu_count(), d1.name().c_str(), d1.eu_count());
   if (!d0.can_access_peer(d1))
     throw std::runtime_error(
         "--parallel pp: device 0 cannot access device 1's memory (zeDeviceCanAccessPeer 0 -> 1 is false), "
@@ -1129,14 +1143,12 @@ int serve_pipeline(l0::Context& d0, const PipeServe& a, server::Options options)
   engine.prepare_prefill();
   for (uint32_t i = 0; i < runtime::kPpDevices; ++i)
     std::print(stderr, "{}\n", engine.memory_line(i).c_str());
-  TokAdapter tokenizer(a.snapshot_dir + "tokenizer.json");
   const model::ModelDesc& served = *engine.model(0).desc;
   if (tokenizer.vocab_used() != served.vocab_used)
     std::print(stderr,
                "note: tokenizer.json defines {:d} ids, {}'s greedy argmax masks from {:d}; sampling "
                "masks from {:d}\n",
                tokenizer.vocab_used(), served.name.c_str(), served.vocab_used, tokenizer.vocab_used());
-  TemplateAdapter chat_template(a.snapshot_dir);
   cli::pp::PipelineEngineAdapterT<runtime::PipelineEngine> engine_adapter(
       engine, tokenizer.vocab_used(), model::Qwen35::kVocab, a.dflash.on ? a.dflash.max_k : a.mtp_k, false,
       a.dflash.on);
@@ -1198,12 +1210,11 @@ struct TpServe {
   bool dflash_lookup = false;   // lookup inside DFlash (policy under TP)
 };
 
-int serve_tp(const TpServe& a, server::Options options) {
+int serve_tp(const TpServe& a, server::Options options, TokAdapter& tokenizer,
+             TemplateAdapter& chat_template) {
   cli::require_two_devices_for_tp(l0::Context::gpu_count());
   l0::Context d0(0u);
   l0::Context d1(d0, 1u);
-  std::print(stderr, "devices: 0 {} ({:d} EUs), 1 {} ({:d} EUs) [--parallel tp: one context]\n", d0.name().c_str(),
-             d0.eu_count(), d1.name().c_str(), d1.eu_count());
   if (!d0.can_access_peer(d1) || !d1.can_access_peer(d0))
     throw std::runtime_error(
         "--parallel tp: the cards cannot access each other's memory (zeDeviceCanAccessPeer 0 -> 1 and 1 -> 0), and "
@@ -1273,12 +1284,10 @@ int serve_tp(const TpServe& a, server::Options options) {
   engine.set_prefill_chunk_cap(path.chunk_cap);
   engine.prepare_prefill();   // the two cards' prefill scratch, crossings and head rows at load, not in a request
   for (uint32_t r = 0; r < 2; ++r) std::print(stderr, "{}\n", engine.memory_line(r).c_str());
-  TokAdapter tokenizer(a.snapshot_dir + "tokenizer.json");
   if (tokenizer.vocab_used() != card.vocab_used)
     std::print(stderr, "note: tokenizer.json defines {:d} ids, Qwen3.8's greedy argmax masks from {:d}; sampling masks "
                        "from {:d}\n",
                tokenizer.vocab_used(), card.vocab_used, tokenizer.vocab_used());
-  TemplateAdapter chat_template(a.snapshot_dir);
   cli::pp::PipelineEngineAdapterT<runtime::TpEngine> engine_adapter(
       engine, tokenizer.vocab_used(), model::Qwen35::kVocab, a.dflash.on ? a.dflash.max_k : a.mtp_k, false,
       a.dflash.on, a.dflash_lookup);
@@ -1342,13 +1351,11 @@ struct ReplicaServe {
   bool dflash_lookup = false;   // lookup inside each card's DFlash drafter (one request a card)
 };
 
-int serve_replica(const ReplicaServe& a, server::Options options) {
+int serve_replica(const ReplicaServe& a, server::Options options, TokAdapter& tokenizer,
+                  TemplateAdapter& chat_template) {
   cli::require_two_devices_for_replica(l0::Context::gpu_count());
   l0::Context d0(0u);
   l0::Context d1(d0, 1u);
-  std::print(stderr, "devices: 0 {} ({:d} EUs), 1 {} ({:d} EUs) [--parallel replica: one engine per card, one "
-                     "context; no peer access used]\n",
-             d0.name().c_str(), d0.eu_count(), d1.name().c_str(), d1.eu_count());
   std::array<l0::Context*, 2> ctx{&d0, &d1};
   std::vector<std::unique_ptr<runtime::dflash::DFlashDrafter>> drafters;   // outlive the engines, as on one card
   std::vector<std::unique_ptr<runtime::Engine>> engines;
@@ -1416,8 +1423,6 @@ int serve_replica(const ReplicaServe& a, server::Options options) {
     drafters.push_back(std::move(drafter));
     engines.push_back(std::move(engine));
   }
-  TokAdapter tokenizer(a.snapshot_dir + "tokenizer.json");
-  TemplateAdapter chat_template(a.snapshot_dir);
   options.eos_ids = a.eos;
   // The prefix store: one pinned allocation in the shared context, sized after both loads.
   const std::unique_ptr<PinnedAlloc> prefix_alloc =
@@ -1551,7 +1556,8 @@ int run(int argc, char** argv) {
     throw std::runtime_error("--pipeline-split belongs to --parallel pp (the layer device 1 starts at)");
   // Flash-Next's several requests: two in flight on pp (each card runs one request's half of the layers while the other
   // card runs the other's); its own rule, before the Qwen family's.
-  const bool q4_seqs = max_num_seqs > 1 && cli::qwen4exp::is_qwen4exp(path);
+  const bool is_q4 = cli::qwen4exp::is_qwen4exp(path);
+  const bool q4_seqs = max_num_seqs > 1 && is_q4;
   if (q4_seqs) cli::qwen4exp::check_seqs(pipe, max_num_seqs);
   else max_num_seqs = cli::check_max_num_seqs(pipe, max_num_seqs, have_max_num_seqs);
   // --max-num-seqs above 1: Qwen3.8 and Ornith only (tp: Qwen3.8), by name, before any device or
@@ -1582,14 +1588,14 @@ int run(int argc, char** argv) {
     if (pipe.replica())
       cli::check_replica_model(architecture, name);
     else if (pipe.tp()) {
-      if (!cli::qwen4exp::is_qwen4exp(path)) cli::check_tp_model(architecture, name);   // Flash-Next's tp: its own flow
+      if (!is_q4) cli::check_tp_model(architecture, name);   // Flash-Next's tp: its own flow
     } else if (!cli::slots_architecture(architecture))
       throw std::runtime_error("--max-num-seqs above 1 is built for Qwen3.8 and Ornith (their sequence slots); " +
                                (name.empty() ? std::string("this checkpoint (no readable config.json)") : name) +
                                " serves one request at a time - drop --max-num-seqs");
   }
   const bool pp_given = pipe.given();
-  if (have_q4_layers && !cli::qwen4exp::is_qwen4exp(path))
+  if (have_q4_layers && !is_q4)
     throw std::runtime_error("--layers belongs to Qwen3.8-Flash-Next (model_type qwen4_exp); this checkpoint "
                              "is not one");
   runtime::PrefillBackend pp_backend{};
@@ -1601,7 +1607,7 @@ int run(int argc, char** argv) {
   if (have_pp_backend) kv_cache = cli::int8_pass_kv(pp_backend, int8_dense, f.kv_cache, kv_cache);
   // Qwen3.8-Flash-Next's device-free refusals and its tokenizer hold (a file read) run before the hardware gate, in
   // serve_qwen4exp's order (cli/qwen4exp_serve.h), so a plain run sees them first.
-  if (cli::qwen4exp::is_qwen4exp(path)) {
+  if (is_q4) {
     cli::qwen4exp::DecodeArgs q4a{};
     q4a.pipe = pipe;
     q4a.lm_head = lm_head;
@@ -1613,19 +1619,17 @@ int run(int argc, char** argv) {
     cli::qwen4exp::check_tokenizer(loader::resolve_snapshot(path) + "tokenizer.json");
   }
   if (!options.log_requests_dir.empty()) std::filesystem::create_directories(options.log_requests_dir);
-  // The hardware gate (cli/hardware_gate.h): one or two Intel Arc Pro B70s, peer access between two - before
-  // any model file is read. Its card memory is what the fit checks before a device opens plan against.
-  const cli::Hardware hw = cli::hardware_gate();
-  if (pipe.mode == cli::Parallel::Auto && max_num_seqs > 1 && !q4_seqs)
-    std::print(stderr, "parallel: auto -> {} (--max-num-seqs {:d})\n",
-               hw.cards >= 2 ? "replica (two B70s: each card its slots)" : "1 (one card: its slots)", max_num_seqs);
-  if (!q4_seqs) cli::resolve_max_num_seqs(pipe, max_num_seqs, hw.cards);
-  if (pipe.replica()) cli::require_two_devices_for_replica(hw.cards);   // one engine per card
+  std::optional<cli::Hardware> hardware;
+  std::optional<Qwen4ExpFiles> q4_files;
+  const auto get_hardware = [&]() -> const cli::Hardware& {
+    if (!hardware) hardware = cli::hardware_gate();
+    return *hardware;
+  };
 
-  // The model family decides what `--spec auto` is and which proposers exist (cli/spec_args.h).
-  const bool is_q4 = cli::qwen4exp::is_qwen4exp(path);
   const auto host_experts = cli::qwen4exp::host_experts_mode(f.host_experts);
   if (f.host_experts != "auto" && !is_q4) throw std::runtime_error(cli::qwen4exp::host_experts_refusal(f.host_experts));
+  const auto ple_table = cli::qwen4exp::ple_table_mode(f.ple_table);
+  if (f.ple_table != "auto" && !is_q4) throw std::runtime_error(cli::qwen4exp::ple_table_refusal(f.ple_table));
   const bool is_kol = !is_q4 && cli::kolibri::is_kolibri(path);
   // A path that does not resolve is the Qwen family here: every flag refusal below keeps its order, and the
   // snapshot's own error comes after them.
@@ -1645,14 +1649,38 @@ int run(int argc, char** argv) {
         q_arch = cj.at("architectures").at(0).get<std::string>();
     }
   }
+  struct QwenFiles {
+    std::string snapshot_dir;
+    std::vector<uint32_t> eos;
+    uint32_t trained;
+    const model::ModelDesc& desc;
+    TokAdapter tokenizer;
+    TemplateAdapter chat_template;
+
+    QwenFiles(const std::string& snap, std::vector<uint32_t> ids, uint32_t cap, const model::ModelDesc& model)
+        : snapshot_dir(snap), eos(std::move(ids)), trained(cap), desc(model), tokenizer(snap + "tokenizer.json"),
+          chat_template(snap) {}
+  };
+  std::optional<QwenFiles> qwen_files;
+  const auto prepare_qwen = [&] {
+    if (qwen_files) return;
+    const std::string snap = loader::resolve_snapshot(path);
+    auto eos = eos_ids(snap);
+    const uint32_t trained = loader::trained_context(snap);
+    cli::check_before_load(max_len_arg, trained, /*require_quantum=*/true);
+    const auto& desc = loader::check_checkpoint(snap, cli::load_len(max_len_arg, trained), true, pipe.tp());
+    if (pipe.on() && !pipe.split_auto) runtime::require_split(desc, pipe.split);
+    qwen_files.emplace(snap, std::move(eos), trained, desc);
+  };
   const cli::SpecFamily family = is_q4 ? cli::SpecFamily::Qwen4Exp
                                  : is_kol ? cli::SpecFamily::Kolibri
                                          : cli::SpecFamily::Qwen;
   const std::string model_name = is_q4 ? "Qwen3.8-Flash-Next" : is_kol ? "Kolibri-1" : "this model";
   // --spec auto = the MTP head; on Qwen3.8 the DFlash 2 drafter instead when its snapshot is in the HF cache (the
   // packed int4 export, else the bf16 release) and a card serves at most kDflashSlots requests, as Inkling's auto.
-  const uint32_t per_card = pipe.replica() ? (max_num_seqs + 1) / 2 : max_num_seqs;
+  uint32_t per_card = pipe.replica() ? max_num_seqs / 2 + max_num_seqs % 2 : max_num_seqs;
   bool auto_dflash = false;
+  bool explain_q4_auto = false;
   if (spec_arg == "auto" && family == cli::SpecFamily::Qwen && q_arch == "Qwen3_5ForConditionalGeneration" &&
       !dflash.have_model) {
     std::string drafter;
@@ -1664,6 +1692,11 @@ int run(int argc, char** argv) {
       } catch (const std::runtime_error&) {
       }
     }
+    if (!drafter.empty() && pipe.mode == cli::Parallel::Auto && max_num_seqs > cli::dflash::kDflashSlots &&
+        max_num_seqs <= 2 * cli::dflash::kDflashSlots) {
+      prepare_qwen();
+      if (get_hardware().cards == 2) per_card = (max_num_seqs + 1) / 2;
+    }
     const std::string why = cli::auto_keeps_mtp(drafter, per_card, cli::dflash::kDflashSlots);
     auto_dflash = why.empty();
     if (auto_dflash) {
@@ -1674,20 +1707,26 @@ int run(int argc, char** argv) {
       std::print(stderr, "spec: auto -> mtp ({})\n", why);
     }
   }
-  // Qwen3.8-Flash-Next's parallel mode (--parallel auto resolved as below): several requests run pp, the whole model
-  // on two cards tp. --spec auto takes its DFlash 2 drafter in the modes where it served faster than the head.
-  const cli::Parallel q4_mode = !is_q4 || pipe.mode != cli::Parallel::Auto ? pipe.mode
-                                : q4_seqs                                    ? cli::Parallel::Pp
-                                : !pp_given && hw.cards == 2 && !have_q4_layers ? cli::Parallel::Tp
-                                                                                : cli::Parallel::Auto;
   if (spec_arg == "auto" && is_q4 && !dflash.have_model) {
     const std::string drafter = cli::qwen4exp::cached_drafter();
+    cli::Parallel q4_mode = pipe.mode;
+    if (pipe.mode == cli::Parallel::Auto && q4_seqs) {
+      q4_mode = cli::Parallel::Pp;
+    } else if (pipe.mode == cli::Parallel::Auto && !have_q4_layers && !drafter.empty()) {
+      cli::qwen4exp::DecodeArgs qa;
+      qa.max_len = max_len_arg;
+      qa.kv8 = kv_cache == runtime::KvCache::Int8;
+      q4_files.emplace(loader::resolve_snapshot(path), qa);
+      if (get_hardware().cards == 2) q4_mode = cli::Parallel::Tp;
+    }
     const std::string why = cli::qwen4exp::auto_keeps_head(drafter, q4_mode, max_num_seqs);
     auto_dflash = why.empty();
     if (auto_dflash) {
       dflash.model = drafter;
       dflash.have_model = true;
       std::print(stderr, "spec: auto -> dflash (the DFlash 2 drafter {} from the HF cache)\n", drafter);
+    } else if (pipe.mode == cli::Parallel::Auto && !q4_seqs && !have_q4_layers && drafter.empty()) {
+      explain_q4_auto = true;   // the explanation differs when auto picks TP
     } else {
       std::print(stderr, "spec: auto -> mtp ({})\n", why);
     }
@@ -1728,7 +1767,8 @@ int run(int argc, char** argv) {
   // bf16 KV, attention v2; pipeline parallel.
   cli::dflash::check_engine(dflash, pipe.on(), kv_cache, /*pipeline_served=*/true);
   // --spec dflash serves up to kDflashSlots requests a card (above it MTP is faster).
-  if (dflash.on && per_card > cli::dflash::kDflashSlots)
+  if (dflash.on && per_card > cli::dflash::kDflashSlots &&
+      !(pipe.mode == cli::Parallel::Auto && !is_q4 && !is_kol && max_num_seqs <= 2 * cli::dflash::kDflashSlots))
     throw std::runtime_error("--max-num-seqs " + std::to_string(max_num_seqs) + " gives a card " +
                              std::to_string(per_card) + " requests at once; --spec dflash serves up to " +
                              std::to_string(cli::dflash::kDflashSlots) +
@@ -1765,29 +1805,16 @@ int run(int argc, char** argv) {
     qa.path = qs.snapshot_dir;
     qa.max_len = max_len_arg;
     qa.reserve = mem_reserve;
-    qa.card_bytes = hw.card_bytes;
-    qa.cards = hw.cards;
     qa.lm_head = lm_head;   // int8, as every served model
     qa.layers = q4_layers;
     qa.layers_auto = q4_layers_auto;
     qa.pipe = pipe;
-    // --parallel auto: several requests run pp (a request's half on each card at once), the whole model on two cards tp
-    if (pipe.mode == cli::Parallel::Auto && q4_mode == cli::Parallel::Pp) {
-      cli::require_two_devices(hw.cards);
-      qa.pipe.mode = cli::Parallel::Pp;
-      qa.pipe.devices = 2;
-      std::print(stderr, "parallel: auto -> pp (--max-num-seqs {:d}: each card runs one request's half of the layers "
-                 "while the other card runs the other's)\n", max_num_seqs);
-    } else if (pipe.mode == cli::Parallel::Auto && q4_mode == cli::Parallel::Tp) {
-      qa.pipe.mode = cli::Parallel::Tp;
-      std::print(stderr, "parallel: auto -> tp (one request at a time: every layer split over both cards, the fastest "
-                 "session)\n");
-    }
     qa.pp_given = pp_given || q4_seqs;
     qa.seqs = max_num_seqs;
     qa.prefill = true;      // every request prefills: the plan carries the prefill scratch
     qa.host_experts = host_experts;
     qa.host_experts_given = f.host_experts != "auto";
+    qa.ple_table = ple_table;
     qa.pp_backend_given = have_pp_backend;
     qa.pp_backend = pp_backend;
     qa.kv8 = kv_cache == runtime::KvCache::Int8;
@@ -1797,7 +1824,7 @@ int run(int argc, char** argv) {
     qs.prefix_auto = prefix_auto;
     qs.prefix_cache_gb = prefix_cache_gb;
     qa.prefix_bytes = prefix_auto ? 0 : size_t(prefix_cache_gb) << 30;   // settle counts an explicit cache
-    return serve_qwen4exp(qs, options);
+    return serve_qwen4exp(qs, options, hardware, q4_files, explain_q4_auto);
   }
   // Kolibri-1 (model_type kolibri1) runs runtime::kolibri::KolibriEngine on two cards by default -
   // dispatched here, before the Qwen family's kv-cache and parallel rules (its own, cli::kolibri::check_args,
@@ -1810,7 +1837,6 @@ int run(int argc, char** argv) {
     ka.path = ks.snapshot_dir;
     ka.max_len = max_len_arg;
     ka.reserve = mem_reserve;
-    ka.card_bytes = hw.card_bytes;
     ka.lm_head = lm_head;   // int8, as every served model
     ka.pipe = pipe;
     ka.pp_given = pp_given;
@@ -1839,16 +1865,20 @@ int run(int argc, char** argv) {
     const char* profile = std::getenv("B70_PREFILL_PROFILE");
     pipe_ctx.prefill_profile = profile != nullptr && std::string(profile) == "1";
   }
-  const std::string snapshot_dir = loader::resolve_snapshot(path);
-  // The chat format (template variables, reasoning tags, tool-call syntax) follows config.json's model_type
-  // (server/chat_format.h).
+  // The chat format (template variables, reasoning tags, tool-call syntax) follows config.json's model_type.
   options.chat_format = server::ChatFormat::for_model_type(model_type);
-  // the model's parallel refusals, before the device.
   pipe_ctx.model_type = model_type;
   cli::check_serve_pipeline(pipe, pipe_ctx);
-  const std::vector<uint32_t> eos = eos_ids(snapshot_dir);
-  const uint32_t trained = loader::trained_context(snapshot_dir);
-  cli::check_before_load(max_len_arg, trained, /*require_quantum=*/true);   //
+  prepare_qwen();
+  auto& [snapshot_dir, eos, trained, desc, tokenizer, chat_template] = *qwen_files;
+  if (dflash.on) cli::dflash::resolve_format(dflash, &desc);
+  const cli::Hardware& hw = get_hardware();
+  if (pipe.mode == cli::Parallel::Auto && max_num_seqs > 1 && !q4_seqs)
+    std::print(stderr, "parallel: auto -> {} (--max-num-seqs {:d})\n",
+               hw.cards >= 2 ? "replica (two cards: each card its slots)" : "1 (one card: its slots)", max_num_seqs);
+  if (!q4_seqs) cli::resolve_max_num_seqs(pipe, max_num_seqs, hw.cards);
+  if (pipe.replica()) cli::require_two_devices_for_replica(hw.cards);   // one engine per card
+
   // --parallel auto on two B70s serves Qwen3.8 under tensor parallel (cli::tp_auto,
   // on since the twin count, cli::kTpAuto) - one request at a time, faster; --max-num-seqs above 1 chose replica
   // (or one card's slots) above, cli::resolve_max_num_seqs.
@@ -1857,8 +1887,8 @@ int run(int argc, char** argv) {
       cli::tp_auto(snapshot_dir, max_len_arg, hw.cards,
                    have_pp_backend && pp_backend != runtime::PrefillBackend::L0)) {
     pipe.mode = cli::Parallel::Tp;
-    tp_why = " (auto: two B70s with peer access, Qwen3.8)";
-    std::print(stderr, "parallel: auto -> tp (two B70s with peer access, Qwen3.8: every layer split over both)\n");
+    tp_why = " (auto: two cards with peer access, Qwen3.8)";
+    std::print(stderr, "parallel: auto -> tp (two cards with peer access, Qwen3.8: every layer split over both)\n");
     if (mtp_on && spec.adaptive) options.mtp_adaptive.cost = server::MtpCost::tp_int8_head();
   }
   if (pipe.tp()) {   // tensor parallel, serve_tp's own flow
@@ -1879,7 +1909,7 @@ int run(int argc, char** argv) {
     ts.eos = eos;
     ts.dflash = dflash;
     ts.dflash_lookup = spec.kind == cli::SpecKind::DFlash;
-    return serve_tp(ts, options);
+    return serve_tp(ts, options, tokenizer, chat_template);
   }
   if (pipe.replica()) {   // one engine per card behind the scheduler
     ReplicaServe rs;
@@ -1901,7 +1931,7 @@ int run(int argc, char** argv) {
     rs.dflash = dflash;
     rs.mtp_lookup = mtp_on;   // the cards' one-slot engines; serve_replica checks
     rs.dflash_lookup = spec.kind == cli::SpecKind::DFlash;   // --spec dflash folds lookup in on each card, as on one card
-    return serve_replica(rs, options);
+    return serve_replica(rs, options, tokenizer, chat_template);
   }
   // --parallel auto (the zero-config cleanup): one card when the model and the asked context fit it, else
   // pipeline parallel (cli::parallel_auto, from the checkpoint's descriptor before the load).
@@ -1936,10 +1966,9 @@ int run(int argc, char** argv) {
     ps.pipe = pipe;
     ps.eos = eos;
     ps.dflash = dflash;
-    return serve_pipeline(*d0, ps, options);
+    return serve_pipeline(*d0, ps, options, tokenizer, chat_template);
   }
   l0::Context& context = *d0;
-  std::print(stderr, "device: {} ({:d} EUs)\n", context.name().c_str(), context.eu_count());
   loader::LoadedModel model = [&] {
     StdoutToStderr redirect;
     return loader::load(context, snapshot_dir, cli::load_len(max_len_arg, trained),
@@ -1950,14 +1979,6 @@ int run(int argc, char** argv) {
   // slots and prefill taps for it, come out of what auto can give the context).
   std::unique_ptr<cli::dflash::Loaded> drafter_load;
   if (dflash.on) drafter_load = std::make_unique<cli::dflash::Loaded>(cli::dflash::load(context, dflash, model));
-  // the server prefills every request; a model whose prefill is not built is
-  // refused here by name. Ornith (a MoE model) is served: its chat template is the
-  // checkpoint's (chat::Template, tests/tokenizer/ornith_*), its tool calls the Qwen XML
-  // format src/server/toolcall.cc parses, its EOS ids generation_config.json's, and the
-  // prefix cache, --max-len auto and MTP run on the descriptor like every model's.
-  model::require_prefill(*model.desc);
-  // auto plans the largest max_len that fits and re-tables the model; an
-  // explicit N is held to the same plan. Both print the plan's breakdown.
   // the prefill chunk cap - 2048, or 4096 when the plan has room (cli/settle_chunk_cap) -
   // planned with max_len and given to the engine; auto on the bf16 pass plans at 4096 (cli::planned_chunk_cap).
   pp_path.chunk_cap = cli::planned_chunk_cap(0, *model.desc, max_len_arg, pp_path.backend);
@@ -2001,7 +2022,6 @@ int run(int argc, char** argv) {
   // one-time rotated column-scale pass.
   engine.prepare_prefill();
   std::print(stderr, "{}\n", engine.memory_line().c_str());
-  TokAdapter tokenizer(snapshot_dir + "tokenizer.json");
   // the sampler masks at the tokenizer's count, the greedy argmax at the
   // descriptor's vocab_used (argmax.cl VOCAB_USED). They agree on every model served:
   // Qwen3.8 248077 and Ornith 248077 - the int4 checkpoint's tokenizer.json
@@ -2016,7 +2036,6 @@ int run(int argc, char** argv) {
                "masks from {:d}\n",
                tokenizer.vocab_used(), served.name.c_str(), served.vocab_used,
                tokenizer.vocab_used());
-  TemplateAdapter chat_template(snapshot_dir);
   const bool lookup_inside = spec.kind == cli::SpecKind::DFlash && engine.slots() == 1;   // folded into dflash
   options.spec_dflash_lookup = lookup_inside;
   options.spec_mtp_lookup = mtp_on;   // (beside slots too)

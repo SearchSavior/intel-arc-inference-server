@@ -40,8 +40,7 @@ The model follows config.json's model_type:
                     export runs: `--device` cuda / xpu where there is one) or the int4 export
                     (dequantised) - greedy through its own cache, the head's 128000 rows.
   qwen4_exp         Qwen3.8-Flash-Next (`--model qwen4exp` says so and checks it):
-                    tools/oracle/qwen4exp_ref.py's layer-streamed model (transformers 5.19.0: the
-                    qwen4exp site first on PYTHONPATH) on the checkpoint given - its int4 g64
+                    tools/oracle/qwen4exp_ref.py's layer-streamed model (transformers 5.24) on the checkpoint given - its int4 g64
                     linears dequantised, the PLE rows from <snapshot>-ple-int8
                     when present (the engine's format; Q4_PLE overrides) - greedy through its own
                     cache; Q4_LAYERS=N truncates as the engine's --layers N does.
@@ -355,8 +354,7 @@ def moe_runner(snap: str, mtype: str, device: str = "cpu", keep: tuple[int, int]
                                step_many=ref.forward_many, ref=ref)
 
     if mtype in Q4_TYPES:
-        # Qwen3.8-Flash-Next - tools/oracle/qwen4exp_ref.py's layer-streamed model (transformers 5.19.0 from
-        # the qwen4exp site first on PYTHONPATH), the checkpoint's linears as stored (int4 g64 dequantised), the
+        # Qwen3.8-Flash-Next - tools/oracle/qwen4exp_ref.py's layer-streamed model (transformers 5.24), the checkpoint's linears as stored (int4 g64 dequantised), the
         # PLE rows from the engine's int8 file when it sits in the snapshot (<snapshot>/ple-int8) or beside it (<snapshot>-ple-int8: the engine-
         # format reference) - Q4_PLE overrides (bf16 | int8:<dir>) - greedy through its own cache. The
         # batched path: layer_major's pre-mixer rows -> final_logits of each sequence's LAST row (the sequential step
@@ -378,9 +376,9 @@ def moe_runner(snap: str, mtype: str, device: str = "cpu", keep: tuple[int, int]
 
             def step(chunk, pos):
                 with torch.no_grad():
-                    o = model(input_ids=torch.tensor([chunk]), past_key_values=state["cache"], use_cache=True,
+                    o = model(input_ids=torch.tensor([chunk]), cache=state["cache"], use_cache=True,
                               logits_to_keep=1)
-                state["cache"] = o.past_key_values
+                state["cache"] = o.cache
                 return o.logits[0, -1].float()
             return greedy(step, ids, n, eos, watch(argmax, on_row))
 
@@ -402,8 +400,8 @@ def moe_runner(snap: str, mtype: str, device: str = "cpu", keep: tuple[int, int]
 
         def step(chunk, pos):
             with torch.no_grad():
-                o = model(input_ids=torch.tensor([chunk]), past_key_values=state["cache"], use_cache=True)
-            state["cache"] = o.past_key_values
+                o = model(input_ids=torch.tensor([chunk]), cache=state["cache"], use_cache=True)
+            state["cache"] = o.cache
             return o.logits[0, -1].float()
         return greedy(step, ids, n, eos, watch(argmax, on_row))
     return SimpleNamespace(generate=generate, new_state=lambda: {"cache": None}, argmax=argmax,

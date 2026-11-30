@@ -16,9 +16,8 @@ ids AND every logits row the greedy loop read, torch.equal. The streamed weight 
 generated id are counted both ways (what batching saves).
 
 test_qwen4exp does the same on a tiny Qwen3.8-Flash-Next in our export's form (int4 g64 experts and
-dense rows, 3 GDN layers and a QSA layer, the PLE in bf16): qwen4exp_ref.py needs transformers 5.19.0 - run it alone with the qwen4exp
-site first on PYTHONPATH (`PYTHONPATH=<site> python3 tools/toolcall/test_oracle_batched.py test_qwen4exp`); it says
-SKIP under another version, and the others need 5.24 (Ornith's layer_major refuses another).
+dense rows, 3 GDN layers and a QSA layer, the PLE in bf16): qwen4exp_ref.py and Ornith's layer_major both need transformers 5.24 (each refuses another); test_qwen4exp says
+SKIP under another version.
 
 test_cli_resume runs oracle_generate.py's main on a tiny Ornith set: --batch 1 into one directory,
 --batch 3 into another with one scenario already present (skipped, untouched), the .ids / .txt
@@ -238,9 +237,8 @@ def test_kolibri():
 
 def test_qwen4exp():
     import transformers
-    if transformers.__version__ != "5.19.0":
-        print(f"  SKIP: transformers {transformers.__version__} (qwen4exp_ref.py needs 5.19.0: the qwen4exp site first "
-              "on PYTHONPATH)")
+    if not transformers.__version__.startswith("5.24."):
+        print(f"  SKIP: transformers {transformers.__version__} (qwen4exp_ref.py needs 5.24)")
         return
     os.environ.pop("Q4_LAYERS", None)
     os.environ["Q4_PLE"] = "bf16"

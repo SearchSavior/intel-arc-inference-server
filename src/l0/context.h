@@ -62,6 +62,7 @@ class Context {
   uint32_t eu_count() const {
     return props_.numSlices * props_.numSubslicesPerSlice * props_.numEUsPerSubslice;
   }
+  uint32_t ip_version() const;
   uint32_t xe_cores() const { return props_.numSlices * props_.numSubslicesPerSlice; }
   // The device's total memory (zeDeviceGetMemoryProperties' totalSize, summed): the
   // "of <GB>" of Engine::memory_line() and the budget --max-len auto plans against.

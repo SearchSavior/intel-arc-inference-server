@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""F1 for qwen4exp_ref.py: the streamed port against transformers 5.19.0 un-streamed.
+"""F1 for qwen4exp_ref.py: the streamed port against transformers 5.24 un-streamed.
 
-    PYTHONPATH=<5.19.0 site> python3 tools/oracle/test_qwen4exp_ref.py [test_name ...]   (pytest collects it too)
+    python3 tools/oracle/test_qwen4exp_ref.py [test_name ...]   (pytest collects it too)
 
 The tiny model is qikp/tiny-random-Qwen4-Exp_Qwen3.8-Flash-Next: $Q4EXP_TINY, else $B70_DATA/oracle-out/flash-next/tiny,
 else the HF cache (`$HF_HOME/hub/models--qikp--...`); every test that needs it SKIPs when it is absent.
@@ -108,13 +108,13 @@ def drive(model, ids, steps, chunk=0, keep=48):
     rows, cache = [], None
     c = chunk or len(ids)
     for a in range(0, len(ids), c):
-        out = model(input_ids=torch.tensor([ids[a:a + c]]), past_key_values=cache, use_cache=True,
+        out = model(input_ids=torch.tensor([ids[a:a + c]]), cache=cache, use_cache=True,
                     logits_to_keep=keep)
-        cache = out.past_key_values
+        cache = out.cache
         rows.append(out.logits[0])
     for t in steps:
-        out = model(input_ids=torch.tensor([[t]]), past_key_values=cache, use_cache=True)
-        cache = out.past_key_values
+        out = model(input_ids=torch.tensor([[t]]), cache=cache, use_cache=True)
+        cache = out.cache
         rows.append(out.logits[0])
     return torch.cat(rows), cache
 
@@ -135,8 +135,8 @@ def compare_runs(hf, port, ids, gen=8, chunk=0, what=""):
         for _ in range(gen):
             t = int(last.float().argmax())
             steps.append(t)
-            out = hf(input_ids=torch.tensor([[t]]), past_key_values=cache, use_cache=True)
-            cache = out.past_key_values
+            out = hf(input_ids=torch.tensor([[t]]), cache=cache, use_cache=True)
+            cache = out.cache
             last = out.logits[0, -1]
             rows.append(out.logits[0])
     for h in hooks:
@@ -219,8 +219,7 @@ def test_indexer_cache_bitwise():
                 masks = [m[0] for m in st["mask"][1:]]
                 attn = torch.cat(st["attn"][1:])
                 width = max(m.shape[0] for m in masks)
-                masks = torch.stack([torch.cat([m, m.new_full((width - m.shape[0],), torch.finfo(m.dtype).min)])
-                                     for m in masks])
+                masks = torch.stack([torch.cat([m, m.new_zeros(width - m.shape[0])]) for m in masks])
                 masks = torch.cat([torch.zeros(2045, width, dtype=masks.dtype), masks])
                 attn = torch.cat([torch.zeros(2045, attn.shape[-1], dtype=attn.dtype), attn])
             res[name] = (masks, attn)
@@ -232,7 +231,7 @@ def test_indexer_cache_bitwise():
         for r in rows:
             assert torch.equal(mp[r, : r + 1], mh[r, : r + 1]), f"{mode}: row {r}'s selection differs"
             assert torch.equal(ap[r], ah[r]), f"{mode}: row {r}'s attention output differs"
-        sel_rows = (mh[:, :2061] == 0).sum(-1)
+        sel_rows = mh[:, :2061].sum(-1)
         assert int(sel_rows[2050]) == 2051 and int(sel_rows[2051]) == 2048, (int(sel_rows[2050]), int(sel_rows[2051]))
         gap = res["gap"]
         g_rows = gap[-(2061 - 2045):] if mode == "decode" else gap
@@ -244,7 +243,7 @@ def test_indexer_cache_bitwise():
             sel = res["sel"]
             assert sel.shape == (2061 - 2051, 512)
             for j, r in enumerate(range(2051, 2061)):
-                chosen = sorted(set((mh[r, : r + 1] == 0).nonzero().flatten().tolist()) - set(range(4 * ((r + 1) // 4), r + 1)))
+                chosen = sorted(set(mh[r, : r + 1].nonzero().flatten().tolist()) - set(range(4 * ((r + 1) // 4), r + 1)))
                 blocks = sorted({c // 4 for c in chosen})
                 assert sel[j].tolist() == blocks, f"row {r}: recorded blocks differ from the mask's"
         print(f"  {mode}: rows 2047..2060 selections and attention bitwise; row 2050 sees 2051, row 2051 2048; "
@@ -252,7 +251,7 @@ def test_indexer_cache_bitwise():
 
 
 def _gaps_from_transformers(ix, x, pe, rows):
-    """The 512th - 513th block score per row, computed the way M:723-747 computes scores (per query, every
+    """The 512th - 513th block score per row, computed the way M:747-771 computes scores (per query, every
     block from the raw keys) on transformers' own indexer inputs - an independent restatement of the gap
     the port records."""
     m = ref.mq()
@@ -302,7 +301,7 @@ def test_hc_chain():
                                                  tc.rms_norm_eps)), "the final mixer differs"
     layer = hf.model.layers[0]            # GDN, no PLE
     with torch.no_grad():
-        want = layer(H[None], position_embeddings=None, attention_mask=None, past_key_values=None)
+        want = layer(H[None], position_embeddings=None, attention_mask=None, cache=None)
         x, H0, inj = ref.gated_residual(H[None], *_hcw(layer.attn_hyper_connection), tc.hc_count, tc.hidden_size,
                                         tc.rms_norm_eps)
         Hn = ref.hc_combine(H0, layer.linear_attn(x), inj)
@@ -364,7 +363,7 @@ def test_ple_ids():
 
 
 def test_sigmoid_gate():
-    """output_gate_type sigmoid (M:492) is live: the GDN layer's output differs under silu; the restated
+    """output_gate_type sigmoid (M:518) is live: the GDN layer's output differs under silu; the restated
     gated norm equals the module for both activations."""
     hf = hf_model(BF)
     tc = hf.config
@@ -387,7 +386,7 @@ def test_sigmoid_gate():
 
 
 def test_v_head_map():
-    """v head h reads k head h // 3 (repeat_interleave, M:575-576): zeroing k head kh's projection rows
+    """v head h reads k head h // 3 (repeat_interleave in torch_chunk_gated_delta_rule, M:307-311): zeroing k head kh's projection rows
     silences exactly v heads 3kh..3kh+2 of the core attention output."""
     hf = hf_model(F32)
     gdn = hf.model.layers[0].linear_attn
@@ -479,8 +478,8 @@ def test_indexer_gaps_small_budget():
 def test_layers_truncation():
     """--layers N (development mode): on an 8-layer tiny (lllqlllq), text_config(layers=4) equals
     transformers built with num_hidden_layers=4 bitwise (prompt + cached decode); layers=2 equals it on an
-    uncached forward (transformers 5.19.0's DynamicCache needs an indexed_attention layer for the sequence
-    length - cache_utils.py:1566 - so a cached run needs N >= 4, which run / hfcheck / trace require); layers=1
+    uncached forward (transformers 5.24's DynamicCache needs an indexed_attention layer for the sequence
+    length - cache_utils.py:1756 - so a cached run needs N >= 4, which run / hfcheck / trace require); layers=1
     is refused naming ple_layer_ids (one-indexed 2 = layer_idx 1 must stay inside)."""
     d, twin = os.path.join(TMP, "l8"), os.path.join(TMP, "l8-hf")
     if not os.path.exists(d):

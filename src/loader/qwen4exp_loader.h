@@ -11,6 +11,7 @@
 #include "loader/loader.h"   // DeviceWeight - reused, not re-declared
 #include "loader/qwen4exp_layout.h"
 #include "loader/qwen4exp_ple.h"
+#include "loader/qwen4exp_ple_reader.h"
 #include "model/qwen4exp.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"   // ExpertTier
 
@@ -79,6 +80,7 @@ struct Q4LoadedModel {
   model::Q4Placement placement;
   std::vector<Q4DevicePart> parts;                 // one per device
   Q4PleTable ple;                                  // host USM, device-visible from every device of the context
+  std::unique_ptr<Q4PleReader> ple_reader;         // --ple-table ssd: the q rows' reader (null: they are in `ple`)
   uint32_t ple_device = 0;                         // whose context allocated it and holds its pointer table
   uint32_t max_len = 0, checkpoint_layers = 0;
   uint32_t pf_rows = runtime::qwen4exp::kPfC;      // the engines' prefill chunk rows (the planner's, settle / pf_rows)
@@ -124,13 +126,15 @@ model::Qwen4ExpDesc qwen4exp_checkpoint_desc(const std::string& snapshot_or_repo
 // + 124160), quantised per row: one card's rows' bytes) on both cards, the embedding where placement.holds_embed, the
 // PLE table pinned once with a pointer table on each card. Each part's bytes are the card plan's (runtime::qwen4exp::
 // tp_plan). The MTP head under tp is not built yet (refused by name). `kv8` (`--kv-cache int8`): the
-// descriptor's KV form (Qwen4ExpDesc::kv8), which every KV byte of the plan counts.
+// descriptor's KV form (Qwen4ExpDesc::kv8), which every KV byte of the plan counts. `ple_ssd` (`--ple-table ssd`): the
+// PLE table's scales pinned, its q rows left in the snapshot's int8 folder and read on demand (ple_reader, opened
+// and probed here; a rotational disk refused) - the host fit counts the scales and the reader's row cache.
 Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std::string& snapshot_or_repo,
                             uint32_t max_len, const model::Q4Placement& placement,
                             LmHeadForm lm_head = LmHeadForm::Int8, uint32_t layers_limit = 0, bool mtp = false,
                             const runtime::qwen4exp::ExpertTier* tier = nullptr,
                             const runtime::qwen4exp::ExpertTier* tier1 = nullptr,
-                            uint32_t pf_rows = runtime::qwen4exp::kPfC, bool kv8 = false);
+                            uint32_t pf_rows = runtime::qwen4exp::kPfC, bool kv8 = false, bool ple_ssd = false);
 
 // The routing profile (`<snapshot>/expert-profile.safetensors`, shipped in our model repo, else
 // `<snapshot>-expert-profile.safetensors` beside the checkpoint: offload_curve.py profile's

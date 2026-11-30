@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""the tiny qwen4_exp model end to end in the pinned transformers (5.19.0).
+"""the tiny qwen4_exp model end to end in the pinned transformers (5.24).
 
-    PYTHONPATH=<5.19.0 site> python3 tools/oracle/qwen4exp_tiny_check.py <tiny snapshot>
+    python3 tools/oracle/qwen4exp_tiny_check.py <tiny snapshot>
 
 The snapshot is `qikp/tiny-random-Qwen4-Exp_Qwen3.8-Flash-Next` (fp32, 4 layers: 3 GDN + 1 QSA, 4
 experts top-2, hidden 16, model_type qwen4_exp_text, saved by transformers 5.16.1, layer type
 `qwen_sparse_attention`). What it checks and prints (the facts sheet records the lines):
-  - the transformers version (refused unless 5.19.0) and `layer_types` as the config remapped them;
+  - the transformers version (refused unless 5.24.x) and `layer_types` as the config remapped them;
   - Qwen4ExpForCausalLM.from_pretrained in bf16 and fp32, attn eager; the experts implementation
-    5.19.0 picks for this class by default; that the tiny's per-expert mlp.experts.N.{gate,up,down}_proj
+    5.24 picks for this class by default; that the tiny's per-expert mlp.experts.N.{gate,up,down}_proj
     and its 128 ngram_embedding.shard_N were fused / concatenated on load (conversion_mapping.py);
   - a 24-id prompt: generate(max_new_tokens=8, greedy) with the cache, then the same 32 ids as ONE
     uncached forward: the last 8 rows' logits against the cached steps' (max |diff| printed per dtype;
@@ -28,7 +28,7 @@ import json  # noqa: E402
 
 import torch  # noqa: E402
 
-PINNED = "5.19.0"
+PINNED = "5.24."
 
 
 def main() -> int:
@@ -40,7 +40,7 @@ def main() -> int:
     from transformers import AutoConfig
     from transformers.models.qwen4_exp import modeling_qwen4_exp as m
     print(f"torch {torch.__version__}, transformers {transformers.__version__} ({os.path.dirname(transformers.__file__)})")
-    if transformers.__version__ != PINNED:
+    if not transformers.__version__.startswith(PINNED):
         print(f"FAIL: transformers {transformers.__version__}, the reference is {PINNED}")
         return 1
     ok = True
@@ -100,10 +100,10 @@ def main() -> int:
     with torch.no_grad():
         logits = mdl(input_ids=ids, use_cache=False).logits
     hook.remove()
-    sel = cap["sel"][0, 0]                                            # [T, T] 0 = selected, min = not
+    sel = cap["sel"][0, 0]                                            # [T, T] True = selected
     T = sel.shape[0]
     causal = torch.ones(T, T, dtype=torch.bool).tril()
-    chosen = sel == 0
+    chosen = sel
     differs = (chosen != causal).any(-1)
     rows = differs.nonzero().flatten()
     n_sel = chosen.sum(-1)

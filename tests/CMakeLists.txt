@@ -1391,9 +1391,9 @@ then
   echo "b70_cli_reject: expected exit 1, got $rc" >&2
   exit 1
 fi
-if printf '%s\n' "$out" | grep -q '^device:'
+if printf '%s\n' "$out" | grep -qF 'this machine requires a GPU lock before a device opens'
 then
-  echo "b70_cli_reject: the rejection happened after l0::Context was built" >&2
+  echo "b70_cli_reject: the rejection reached device enumeration" >&2
   exit 1
 fi
 if ! printf '%s\n' "$out" | grep -qF -- "$expect"
@@ -1402,12 +1402,12 @@ then
   exit 1
 fi
 ]==] b70_cli_reject "${R_EXPECT}" $<TARGET_FILE:b70-decode> ${R_UNPARSED_ARGUMENTS})
-  set_tests_properties(${name} PROPERTIES TIMEOUT 60)
+  set_tests_properties(${name} PROPERTIES TIMEOUT 60
+    ENVIRONMENT "B70_REQUIRE_GPU_LOCK=1" ENVIRONMENT_MODIFICATION "B70_GPU_LOCK_HELD=unset:")
 endfunction()
 
 # The model argument is a path that does not exist, on purpose: every case below
-# must reject before anything tries to open it, and if one stops doing so the
-# `device:` grep above turns that into a failure rather than a false pass.
+# must reject before anything tries to open it. The lock guard makes reaching the device a failure.
 set(B70_NO_MODEL /nonexistent/b70-model)
 # tests/cli/ok.ids is three ids from the bench prompt, all in vocabulary. Cases
 # that are not about the file's contents use it deliberately, so that a pass
@@ -1497,9 +1497,13 @@ b70_cli_reject(cli_reject_no_model --bench)
 # "--ids needs --n" - the mode is chosen but not sized.
 b70_cli_reject(cli_reject_ids_without_n ${B70_NO_MODEL} --ids ${B70_OK_IDS})
 # "cannot open --ids file" - a typo'd prompt path must not cost a 13-second load.
-b70_cli_reject(cli_reject_missing_ids_file ${B70_NO_MODEL} --ids /nonexistent/prompt.ids --n 4)
+b70_cli_reject(cli_reject_missing_ids_file ${B70_NO_MODEL} --ids /nonexistent/prompt.ids --n 4
+  EXPECT "cannot open --ids file")
+b70_cli_reject(cli_reject_missing_snapshot ${B70_NO_MODEL} --ids ${B70_OK_IDS} --n 4
+  EXPECT "not a directory and not an <org>/<name> repo id")
 # "id 248320 is outside the vocabulary" - read_ids' bound, from the fixture.
-b70_cli_reject(cli_reject_oov_id ${B70_NO_MODEL} --ids ${B70_OOV_IDS} --n 4)
+b70_cli_reject(cli_reject_oov_id ${B70_NO_MODEL} --ids ${B70_OOV_IDS} --n 4
+  EXPECT "outside the vocabulary")
 # --profile is a third mode, exclusive with the other two: it replays an
 # INSTRUMENTED list (774 host-scope event signals per step), so it can never
 # produce a bench row, and it sizes its own run with --depth and --steps rather
@@ -2473,9 +2477,9 @@ then
   echo "b70_serve_reject: expected exit 1, got $rc" >&2
   exit 1
 fi
-if printf '%s\n' "$out" | grep -q '^device:'
+if printf '%s\n' "$out" | grep -qF 'this machine requires a GPU lock before a device opens'
 then
-  echo "b70_serve_reject: the rejection happened after l0::Context was built" >&2
+  echo "b70_serve_reject: the rejection reached device enumeration" >&2
   exit 1
 fi
 if ! printf '%s\n' "$out" | grep -qF -- "$expect"
@@ -2484,7 +2488,8 @@ then
   exit 1
 fi
 ]==] b70_serve_reject "${R_EXPECT}" $<TARGET_FILE:b70-serve> ${R_UNPARSED_ARGUMENTS})
-    set_tests_properties(${name} PROPERTIES TIMEOUT 60)
+    set_tests_properties(${name} PROPERTIES TIMEOUT 60
+      ENVIRONMENT "B70_REQUIRE_GPU_LOCK=1" ENVIRONMENT_MODIFICATION "B70_GPU_LOCK_HELD=unset:")
   endfunction()
   # The flag parser's own refusals, and every flag accepted (pinned before the flags became one struct, src/cli/flags.h).
   b70_serve_reject(cli_reject_serve_flag_needs_value ${B70_NO_MODEL} --port EXPECT "--port needs a value")
@@ -2498,6 +2503,8 @@ fi
   b70_serve_reject(cli_reject_serve_flag_unknown ${B70_NO_MODEL} --bogus EXPECT "unknown option '--bogus'")
   b70_serve_reject(cli_reject_serve_flag_extra ${B70_NO_MODEL} extra EXPECT "unexpected extra argument 'extra'")
   b70_serve_reject(cli_reject_serve_flag_no_model --port 1 EXPECT "a snapshot directory or HF repo id is required")
+  b70_serve_reject(cli_reject_serve_missing_snapshot ${B70_NO_MODEL} --port 0
+    EXPECT "not a directory and not an <org>/<name> repo id")
   b70_serve_reject(cli_accept_serve_flags ${B70_NO_MODEL} --host 127.0.0.1 --port 8001 --max-len 8192 --max-num-seqs 1
     --log-requests /nonexistent/log --prefix-cache-gb 0 --prefix-split-last --spec mtp --spec-max 2 --prefill-backend l0
     --kv-cache bf16 --parallel 1 EXPECT "cannot create directories: Permission denied [/nonexistent/log]")
@@ -2585,18 +2592,6 @@ b70_cli_reject(cli_reject_pipeline_split_alone ${B70_NO_MODEL} --ids ${B70_OK_ID
 # --pipeline-handoff went 2026-11-13 (the peer hand-off measured no gain): an unknown option now.
 b70_cli_reject(cli_reject_pipeline_handoff_removed ${B70_NO_MODEL} --ids ${B70_OK_IDS} --n 4 --parallel pp
   --pipeline-handoff copy EXPECT "unknown option '--pipeline-handoff'")
-add_test(NAME cli_reject_pipeline_one_gpu COMMAND sh -c [==[
-out=$(ZE_AFFINITY_MASK=0 "$@" 2>&1)
-rc=$?
-printf '%s\n' "$out" >&2
-[ "$rc" -eq 1 ] || { echo "expected exit 1, got $rc" >&2; exit 1; }
-printf '%s\n' "$out" | grep -qF 'needs two GPUs and Level Zero shows 1' ||
-  { echo "the refusal does not name the device count" >&2; exit 1; }
-if printf '%s\n' "$out" | grep -q '^devices:'; then echo "a device was opened" >&2; exit 1; fi
-exit 0
-]==] cli_reject_pipeline_one_gpu $<TARGET_FILE:b70-decode> ${B70_NO_MODEL} --ids ${B70_OK_IDS}
-  --n 4 --parallel pp)
-set_tests_properties(cli_reject_pipeline_one_gpu PROPERTIES LABELS pp TIMEOUT 60)
 # ==== pipeline parallel decode across two B70s ==== (end) ====
 
 # ==== tensor parallel decode across two B70s (`--parallel tp`) ================================
@@ -2773,16 +2768,6 @@ b70_cli_reject(cli_reject_tp_split ${B70_NO_MODEL} --ids ${B70_OK_IDS} --n 4 --p
   EXPECT "--pipeline-split belongs to --parallel pp")
 b70_cli_reject(cli_reject_tp_profile ${B70_NO_MODEL} --profile --parallel tp
   EXPECT "it has no --parallel tp")
-add_test(NAME cli_reject_tp_one_gpu COMMAND sh -c [==[
-out=$(ZE_AFFINITY_MASK=0 "$@" 2>&1)
-rc=$?
-printf '%s\n' "$out" >&2
-[ "$rc" -eq 1 ] || { echo "expected exit 1, got $rc" >&2; exit 1; }
-printf '%s\n' "$out" | grep -qF -- '--parallel tp needs two GPUs and Level Zero shows 1' ||
-  { echo "the refusal does not name the device count" >&2; exit 1; }
-exit 0
-]==] cli_reject_tp_one_gpu $<TARGET_FILE:b70-decode> ${B70_NO_MODEL} --ids ${B70_OK_IDS} --n 4 --parallel tp)
-set_tests_properties(cli_reject_tp_one_gpu PROPERTIES LABELS tp TIMEOUT 60)
 # ==== tensor parallel decode across two B70s (`--parallel tp`) ==== (end) ====
 
 # ==== pipeline parallel PREFILL across two B70s (the chunk pipeline) ==========
@@ -3063,9 +3048,8 @@ if(B70_KOLIBRI)
     kolibri_decode_test PROPERTIES LABELS "checkpoint;golden;kolibri;pp" SKIP_RETURN_CODE 77 TIMEOUT 3600)
 endif()
 # b70-decode's model_type dispatch and Kolibri's refusals, before the device: tests/model/kolibri1/ holds
-# only the checkpoint's config.json, which is all the dispatch and the --parallel 1 fit check read.
+# only the checkpoint's config.json. The one-card fit is covered by kolibri_plan_test.
 set(_kol_cfg ${CMAKE_CURRENT_SOURCE_DIR}/model/kolibri1)
-b70_cli_reject(cli_reject_kolibri_one_card ${_kol_cfg} --ids ${B70_OK_IDS} --n 4 --parallel 1 EXPECT "--parallel pp")
 b70_cli_reject(cli_reject_kolibri_mtp ${_kol_cfg} --ids ${B70_OK_IDS} --n 4 --spec mtp EXPECT "no MTP head")
 b70_cli_reject(cli_reject_kolibri_kv8 ${_kol_cfg} --ids ${B70_OK_IDS} --n 4 --kv-cache int8 EXPECT "bf16 only")
 b70_cli_reject(cli_reject_kolibri_layers_qwen ${B70_NO_MODEL} --ids ${B70_OK_IDS} --n 4 --layers 3
@@ -3248,18 +3232,16 @@ if(B70_KOLIBRI)
   set_tests_properties(kolibri_snapshot_gpu_synth_test kolibri_snapshot_gpu_synth_pp_test kolibri_snapshot_gpu_cross_test
     kolibri_snapshot_gpu_test PROPERTIES LABELS "checkpoint;kolibri" SKIP_RETURN_CODE 77 TIMEOUT 3600)
 endif()
-# b70-serve's Kolibri refusals, before the device (tests/model/kolibri1: config.json only - all the dispatch,
-# cli::kolibri::check_args and the --parallel 1 fit check read).
+# b70-serve's device-free Kolibri refusals (tests/model/kolibri1 contains the checkpoint's config.json).
 if(TARGET b70-serve AND COMMAND b70_serve_reject)
   set(_kol_cfg ${CMAKE_CURRENT_SOURCE_DIR}/model/kolibri1)
   b70_serve_reject(cli_reject_serve_kolibri_spec_mtp ${_kol_cfg} --spec mtp EXPECT "no MTP head")
   b70_serve_reject(cli_reject_serve_kolibri_kv8 ${_kol_cfg} --kv-cache int8 EXPECT "bf16 only")
   b70_serve_reject(cli_reject_serve_kolibri_prefill_int8 ${_kol_cfg} --prefill-backend l0-int8
     EXPECT "1024-k Hadamard blocks")
-  b70_serve_reject(cli_reject_serve_kolibri_one_card ${_kol_cfg} --parallel 1 EXPECT "run it with --parallel pp")
   b70_serve_reject(cli_reject_serve_kolibri_max_len ${_kol_cfg} --max-len 524288 EXPECT "a longer context is not supported")
   set_tests_properties(cli_reject_serve_kolibri_spec_mtp
-    cli_reject_serve_kolibri_kv8 cli_reject_serve_kolibri_prefill_int8 cli_reject_serve_kolibri_one_card
+    cli_reject_serve_kolibri_kv8 cli_reject_serve_kolibri_prefill_int8
     cli_reject_serve_kolibri_max_len PROPERTIES LABELS kolibri)
 endif()
 # ==== Kolibri-1 served ==== (end) ====
@@ -3358,6 +3340,7 @@ if(B70_Q4EXP)
     kernel_q4_moe_M1_E512_T10_D2560_I640_SH4
     kernel_q4_moe_M1_E512_T10_D2560_I640_SH4_TBL kernel_q4_expert_check
     kernel_q4_ple_gather_M1_BF16
+    kernel_q4_ple_gather_M1_BF16_ST
     kernel_q4_ple_gather_M1_F32 kernel_q4_ple_block_M1 kernel_gemv_bf16_M1_K2560_N12800
     kernel_gemv_bf16_M1_K2560_N248320 kernel_gemv_i8w_M1_K2560_N248320 kernel_argmax_stage1_M1 kernel_argmax_stage2)
   # Host: the names the capture binds (kernels::qwen4exp::decode_variants) are exactly this list.
@@ -3373,7 +3356,7 @@ if(B70_Q4EXP)
   target_include_directories(qwen4exp_kernels_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
   target_link_libraries(qwen4exp_kernels_test PRIVATE b70_l0 b70_qwen4exp_loader)
   b70_target_kernel_dir(qwen4exp_kernels_test)
-  add_dependencies(qwen4exp_kernels_test ${B70_Q4EXP_DECODE_KERNELS} kernel_attn_v2_M1_T${ATTN_V2_TGT}_Q24KV2
+  add_dependencies(qwen4exp_kernels_test ${B70_Q4EXP_DECODE_KERNELS} kernel_q4_ple_gather_M4_BF16 kernel_q4_ple_gather_M4_BF16_ST kernel_attn_v2_M1_T${ATTN_V2_TGT}_Q24KV2
     kernel_q4_moe_M1_E512_T10_D2560_I640_SHB kernel_q4_hc_combine_norm_M1_S1   # the MTP head's bf16 shared expert, S 1
     kernel_q4_hc_up_mix_M2048_I_D512_R4C64_Q8 kernel_q4_hc_slab_i8_N336    # prefill forms (test 8)
     kernel_q4_qsa_M1_T512_W1024 kernel_q4_qsa_M2048_T512_W1024_PF)   # test 9, --bench-qsa-i4: the bf16 reference forms

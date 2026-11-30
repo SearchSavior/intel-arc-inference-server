@@ -82,8 +82,15 @@ inline void check_engine(const Args& a, bool pipeline, runtime::KvCache, bool pi
 
 // The drafter's form from its checkpoint: an AutoRound int4 export (loader::DFlashCheckpoint::packed) loads its own
 // packed linears as int4 g64; a bf16 drafter keeps Args::format. Before cost() and the planner read the format.
-inline void resolve_format(Args& a) {
-  if (a.on && loader::DFlashCheckpoint(a.model).packed()) a.format = loader::DraftFormat::Int4G64;
+inline void resolve_format(Args& a, const model::ModelDesc* target = nullptr) {
+  if (!a.on) return;
+  const loader::DFlashCheckpoint ck(a.model);
+  if (ck.packed()) a.format = loader::DraftFormat::Int4G64;
+  if (!target) return;
+  ck.check_target(*target, target->shape(model::LinearId::LmHead).N);
+  if (a.max_k > ck.desc().max_k())
+    throw std::runtime_error("--spec-max " + std::to_string(a.max_k) + " exceeds the drafter's block (" +
+                             std::to_string(ck.desc().max_k()) + " drafts)");
 }
 
 // int8 heads use the 2-bit candidate head with exact rescore.

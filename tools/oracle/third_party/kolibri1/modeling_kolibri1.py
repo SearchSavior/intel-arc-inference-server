@@ -167,7 +167,7 @@ class Kolibri1Attention(nn.Module):
             ok = ok & am[:, k_idx][:, None, None, :]
         return ok
 
-    def forward(self, hidden_states, position_embeddings, attention_mask=None, past_key_values=None, **kwargs):
+    def forward(self, hidden_states, position_embeddings, attention_mask=None, cache=None, **kwargs):
         B, T, _ = hidden_states.shape
         d = self.head_dim
         q = self.q_norm(self.q_proj(hidden_states).view(B, T, -1, d)).transpose(1, 2)
@@ -179,9 +179,9 @@ class Kolibri1Attention(nn.Module):
             q = (q * cos) + (rotate_half(q) * sin)
             k = (k * cos) + (rotate_half(k) * sin)
         past = 0
-        if past_key_values is not None:
-            past = past_key_values.get_seq_length(self.layer_idx)
-            k, v = past_key_values.update(k, v, self.layer_idx)
+        if cache is not None:
+            past = cache.get_seq_length(self.layer_idx)
+            k, v = cache.update(k, v, self.layer_idx)
         ok = self.allowed(attention_mask, T, k.shape[2], past, hidden_states.device)
         kk = repeat_kv(k, self.num_key_value_groups)
         vv = repeat_kv(v, self.num_key_value_groups)
@@ -282,10 +282,10 @@ class Kolibri1DecoderLayer(GradientCheckpointingLayer):
         self.post_attention_layernorm = Kolibri1RMSNorm(H, eps)
         self.post_ffn_norm = Kolibri1RMSNorm(H, eps)
 
-    def forward(self, hidden_states, attention_mask=None, position_ids=None, past_key_values=None,
+    def forward(self, hidden_states, attention_mask=None, position_ids=None, cache=None,
                 use_cache=False, position_embeddings=None, **kwargs):
         a = self.self_attn(self.input_layernorm(hidden_states), position_embeddings,
-                           attention_mask=attention_mask, past_key_values=past_key_values)
+                           attention_mask=attention_mask, cache=cache)
         hidden_states = hidden_states + self.post_attn_norm(a)
         m = self.mlp(self.post_attention_layernorm(hidden_states), self.moe.router.expert_bias)
         return hidden_states + self.post_ffn_norm(m)
@@ -297,7 +297,7 @@ class Kolibri1PreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
     _no_split_modules = ["Kolibri1DecoderLayer"]
-    _skip_keys_device_placement = ["past_key_values"]
+    _skip_keys_device_placement = ["cache"]
     _supports_sdpa = True
     _supports_flash_attn = False
     _supports_flex_attn = False
@@ -330,24 +330,24 @@ class Kolibri1Model(Kolibri1PreTrainedModel):
 
     def forward(self, input_ids=None, attention_mask=None, position_ids=None, past_key_values=None,
                 inputs_embeds=None, use_cache=None, cache=None, **kwargs):
-        past_key_values = cache if cache is not None else past_key_values   # generate() of transformers >= 5.2x says `cache`
+        cache = cache if cache is not None else past_key_values   # generate() says `cache` on transformers >= 5.2x, `past_key_values` before
         if (input_ids is None) == (inputs_embeds is None):
             raise ValueError("pass exactly one of input_ids / inputs_embeds")
         use_cache = self.config.use_cache if use_cache is None else use_cache
-        if use_cache and past_key_values is None:
-            past_key_values = DynamicCache(config=self.config)
+        if use_cache and cache is None:
+            cache = DynamicCache(config=self.config)
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
         if position_ids is None:
-            past = past_key_values.get_seq_length() if past_key_values is not None else 0
+            past = cache.get_seq_length() if cache is not None else 0
             position_ids = (torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past)[None]
         h = inputs_embeds
         pe = self.rotary_emb(h, position_ids)
         for layer in self.layers[: self.config.num_hidden_layers]:
             h = layer(h, attention_mask=attention_mask, position_ids=position_ids,
-                      past_key_values=past_key_values, use_cache=use_cache, position_embeddings=pe)
+                      cache=cache, use_cache=use_cache, position_embeddings=pe)
         return BaseModelOutputWithPast(last_hidden_state=self.norm(h),
-                                       past_key_values=past_key_values if use_cache else None)
+                                       cache=cache if use_cache else None)
 
 
 class Kolibri1ForCausalLM(Kolibri1PreTrainedModel, GenerationMixin):
@@ -368,16 +368,17 @@ class Kolibri1ForCausalLM(Kolibri1PreTrainedModel, GenerationMixin):
 
     def forward(self, input_ids=None, attention_mask=None, position_ids=None, past_key_values=None,
                 inputs_embeds=None, labels=None, use_cache=None, logits_to_keep=0, cache=None, **kwargs):
-        past_key_values = cache if cache is not None else past_key_values
+        cache = cache if cache is not None else past_key_values   # generate() says `cache` on transformers >= 5.2x, `past_key_values` before
         out = self.model(input_ids=input_ids, attention_mask=attention_mask, position_ids=position_ids,
-                         past_key_values=past_key_values, inputs_embeds=inputs_embeds, use_cache=use_cache)
+                         cache=cache, inputs_embeds=inputs_embeds, use_cache=use_cache)
         h = out.last_hidden_state
         sl = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         logits = self.head(h[:, sl, :])
         loss = None
         if labels is not None:
             loss = self.loss_function(logits, labels, self.vocab_size, **kwargs)
-        return CausalLMOutputWithPast(loss=loss, logits=logits, past_key_values=out.past_key_values)
+        # transformers >= 5.2x renames this kwarg to `cache` itself; before that generate() reads `past_key_values`
+        return CausalLMOutputWithPast(loss=loss, logits=logits, past_key_values=out.cache)
 
 
 __all__ = ["Kolibri1ForCausalLM", "Kolibri1Model", "Kolibri1PreTrainedModel"]

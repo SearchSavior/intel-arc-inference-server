@@ -14,7 +14,7 @@ target_link_libraries(b70_qwen4exp_plan PUBLIC b70_qwen4exp_model b70_plan b70_d
 # Zero). It links b70_runtime for pieces (runtime::PipelineLink, StageLink) and
 # the loader (load_qwen4exp's parts, the PLE table in host USM).
 add_library(b70_qwen4exp_runtime STATIC qwen4exp_buffers.cc qwen4exp_capture.cc qwen4exp_cpu_experts.cc qwen4exp_engine.cc
-            qwen4exp_tp_engine.cc)
+            qwen4exp_tp_engine.cc qwen4exp_ple_stage.cc)
 target_include_directories(b70_qwen4exp_runtime PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(b70_qwen4exp_runtime PUBLIC b70_l0 b70_qwen4exp_loader b70_qwen4exp_plan b70_runtime b70_cpu)
 b70_target_kernel_dir(b70_qwen4exp_runtime)

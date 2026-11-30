@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <format>
 #include <fstream>
 #include <stdexcept>
@@ -110,6 +111,13 @@ Qwen4ExpEngine::Qwen4ExpEngine(std::vector<l0::Context*> devices, loader::Q4Load
     for (uint32_t i = 0; i < p.devices; ++i)
       q().st.push_back(std::make_unique<Stage>(*devices[i], d, p, i, max_len, spec, spec_rows));
     q().pending.assign(p.devices, false);
+    if (model_.ple_reader) {   // --ple-table ssd: the request's staging rows, bound by its lists' gathers
+      const uint32_t pd = p.device_of(d.ple_layer);
+      q().ple = std::make_unique<Q4PleStage>(*devices[pd], *model_.ple_reader, d, st(pd).buffers.rows);
+      q().ple_ready = std::make_unique<l0::SyncEvent>(*devices[pd], std::vector<const l0::Context*>{devices[pd]});
+      st(pd).buffers.ple_stage = q().ple->rows();
+      st(pd).buffers.ple_ready = q().ple_ready->handle();
+    }
     if (p.devices == 2) {
       q().link = std::make_unique<PipelineLink>(*devices[0], *devices[1], landing_layout_rows(d, spec ? spec_rows : kM));
       q().binding = q().link->binding();
@@ -294,14 +302,15 @@ void Qwen4ExpEngine::ple_init() {
                              std::to_string(model_.ple_device) + " but the PLE layer lives on device " + std::to_string(dev));
   Stage& s = st(dev);
   ple_consts();
-  // q4_ple_check: one lane per 2 MiB page of every range (q[0..15], s[0..15]), the loader's order
+  // q4_ple_check: one lane per 2 MiB page of every range (q[0..15], s[0..15]), the loader's order; --ple-table ssd
+  // pins no q range (none of its pages, ptrs' q entries 0)
   const loader::Q4PleTable& t = model_.ple;
-  const uint32_t ranges = uint32_t(t.q.size() + t.s.size());
+  const uint32_t H = uint32_t(t.s.size()), ranges = 2 * H;
   std::vector<uint32_t> first(ranges + 1, 0);
   for (uint32_t r = 0; r < ranges; ++r) {
-    const l0::Mem& m = r < t.q.size() ? *t.q[r] : *t.s[r - t.q.size()];
+    const l0::Mem* m = r < H ? (t.q.empty() ? nullptr : t.q[r].get()) : t.s[r - H].get();
     uint64_t pages = 0;
-    while (pages * loader::kQ4PlePage + 8 <= m.size()) ++pages;
+    while (m && pages * loader::kQ4PlePage + 8 <= m->size()) ++pages;
     first[r + 1] = first[r] + uint32_t(pages);
   }
   const uint32_t pages = first[ranges];
@@ -333,7 +342,7 @@ void Qwen4ExpEngine::ple_init() {
       uint32_t r = 0;
       while (r + 1 < ranges && first[r + 1] <= g) ++r;
       throw std::runtime_error("runtime::qwen4exp::Qwen4ExpEngine: the device reads PLE host range " + std::to_string(r) +
-                               " (" + (r < t.q.size() ? "q" : "s") + "[" + std::to_string(r % t.q.size()) + "]) page " +
+                               " (" + (r < H ? "q" : "s") + "[" + std::to_string(r % H) + "]) page " +
                                std::to_string(g - first[r]) + " as a different word than the loader wrote - an aliased "
                                "or unmapped pinned page (the xe hazard)");
     }
@@ -460,8 +469,37 @@ void Qwen4ExpEngine::step_once() {
   submit(lists);
 }
 
-void Qwen4ExpEngine::submit(const std::vector<CapturedStep*>& lists) {
+void Qwen4ExpEngine::submit(const std::vector<CapturedStep*>& lists, bool wide) {
   if (q().broken) throw std::runtime_error("pipeline: a hand-off failed earlier in this session; reset() first");
+  Stage& pl = st(model_.placement.device_of(model_.desc.ple_layer));
+  // --ple-table ssd: the step's reads start here; right after the lists' submit the host waits for them and releases
+  // the lists' wait before the gather (also when a read failed: the step drains, then the error is thrown)
+  std::exception_ptr ple_err;
+  if (q().ple) {
+    q().ple_ready->host_reset();
+    q().ple->begin(pl.ctl->pos, wide ? pl.ctl->wide_cur : pl.ctl->cur_token, pl.ctl->n_active);
+  }
+  const auto ple_release = [&] {
+    if (!q().ple) return;
+    try {
+      q().ple->finish();
+    } catch (...) {
+      ple_err = std::current_exception();
+    }
+    q().ple_ready->host_signal();
+  };
+  const struct Checked {   // check_ple_ids: after the step, the card's ids against the host's
+    Qwen4ExpEngine& e;
+    Stage& s;
+    uint32_t n;
+    ~Checked() {
+      if (!e.ple_check_ || !e.q().ple || std::uncaught_exceptions()) return;
+      std::vector<uint64_t> got(size_t(n) * Q4PleStage::kHeads);
+      s.imm.copy(got.data(), s.buffers.ple_ids.ptr(), got.size() * 8);
+      ++e.ple_checked_;
+      if (std::memcmp(got.data(), e.q().ple->staged_ids(0), got.size() * 8) != 0) ++e.ple_mismatched_;
+    }
+  } checked{*this, pl, pl.ctl->n_active};
   // the table rows may change: no step of any request runs then
   if (pf_lend_ && pf_lend_(false)) {
     const std::unique_lock alone(run_mu_);
@@ -476,7 +514,9 @@ void Qwen4ExpEngine::submit(const std::vector<CapturedStep*>& lists) {
                              " - the KV, the indexer keys and the RoPE table stop there");
   if (q().st.size() == 1) {
     st(0).queue.execute(lists[0]->list, &st(0).fence);
+    ple_release();
     st(0).fence.wait();
+    if (ple_err) std::rethrow_exception(ple_err);
     return;
   }
   q().link->event->host_reset();
@@ -488,6 +528,7 @@ void Qwen4ExpEngine::submit(const std::vector<CapturedStep*>& lists) {
   }
   st(1).queue.execute(lists[1]->list, &st(1).fence);
   q().pending[1] = true;
+  ple_release();
   if (!settle(1)) {
     q().link->event->host_signal();
     const bool drained = settle(1);
@@ -501,6 +542,7 @@ void Qwen4ExpEngine::submit(const std::vector<CapturedStep*>& lists) {
   if (!settle(0)) fail("device 0's step did not finish within " + std::to_string(opt_.timeout_ms) + " ms");
   // The token's way back: device 1's argmax advanced pos and wrote the id; device 0 reads both from its own block.
   std::memcpy(st(0).ctl, st(1).ctl, sizeof(Control));
+  if (ple_err) std::rethrow_exception(ple_err);
 }
 
 void Qwen4ExpEngine::set_token(uint32_t id) {
@@ -863,6 +905,12 @@ void Qwen4ExpEngine::load_state(const void* host, uint32_t p) {
     s->ctl->pos = p;
     s->ctl->n_active = 0;
   }
+  if (q().ple) {   // the history the restored ring holds
+    Stage& pl = st(model_.placement.device_of(model_.desc.ple_layer));
+    uint32_t ring[Q4PleStage::kRing];
+    pl.imm.copy(ring, pl.buffers.ple_ids_ring(), sizeof(ring));
+    q().ple->set_ring(ring);
+  }
 }
 
 void Qwen4ExpEngine::save_kv(uint32_t begin, uint32_t end, void* host) {
@@ -952,6 +1000,8 @@ const dflash::DFlashDraftOut& Qwen4ExpEngine::draft_tap(uint32_t k, float temper
   // the draft list wrote the last device's cur_token[1..k]; every other device's verify list reads its own block
   for (auto& s : q().st)
     for (uint32_t i = 1; i <= k; ++i) s->ctl->cur_token[i] = L.ctl->cur_token[i];
+  if (q().ple)
+    for (uint32_t i = 1; i <= k; ++i) q().ple->ahead(pos(), L.ctl->cur_token, i);
   return o;
 }
 
@@ -1000,6 +1050,7 @@ void Qwen4ExpEngine::draft(uint32_t k, const std::function<uint32_t(uint32_t)>& 
     }
     q().draft_ids.push_back(d);
     for (auto& s : q().st) s->ctl->cur_token[1 + i] = d;
+    if (q().ple) q().ple->ahead(p, L.ctl->cur_token, i + 1);   // the verify's row 1 + i, read while the next step runs
     if (more) {   // the head's probability at its argmax, 1 / sum exp(l - max) (draft_prob.cl)
       float norm;
       std::memcpy(&norm, &h->draft_stat[1], 4);
@@ -1081,7 +1132,7 @@ void Qwen4ExpEngine::verify_wide(uint32_t M, const std::vector<CapturedStep*>* g
     lists.push_back(given    ? (*given)[i]
                     : sixteen ? (cpu ? &*st(i).wide_cpu : &*st(i).wide)
                               : &(cpu ? st(i).eight_cpu : st(i).eight)[M - kVerifyRows - 1]);
-  submit(lists);
+  submit(lists, true);
   for (auto& s : q().st) s->ctl->gdn_pend &= ~0xFFu;   // the list replayed the committed rows
 }
 
@@ -1203,6 +1254,7 @@ void Qwen4ExpEngine::commit(uint32_t j, uint32_t next_token, bool defer_projecti
     s->ctl->n_active = 1;
     s->ctl->cur_token[0] = next_token;
   }
+  if (q().ple) q().ple->ahead(q().verify_pos + j + 1, &next_token, 0);   // the next list's row 0
   const size_t row = size_t(model_.desc.hc_n()) * 2;
   if (q().mtp) st(uint32_t(q().st.size()) - 1).imm.copy(q().mtp->hh_row(0), q().mtp->hh_row(1 + j), row);
   if (q().rings) {

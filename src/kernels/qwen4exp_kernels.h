@@ -118,9 +118,10 @@ inline std::string hc_down_i8_variant(unsigned M, bool inject, bool act = false)
   return "q4_hc_down_i8" + m_(M) + "_N" + std::to_string(inject ? kHcDownN : kHcLow) + "_KS" +
          std::to_string(kHcDownI8Ks) + (act ? "_A" : "");
 }
-// q4_ple.cl: the gather by the table's scale dtype (bf16 the default file), the block, the check.
-inline std::string ple_gather_variant(unsigned M, bool bf16_scale) {
-  return "q4_ple_gather" + m_(M) + (bf16_scale ? "_BF16" : "_F32");
+// q4_ple.cl: the gather by the table's scale dtype (bf16 the default file), the block, the check. `staged`: the q
+// rows the host staged (--ple-table ssd, _ST; bf16 scales only).
+inline std::string ple_gather_variant(unsigned M, bool bf16_scale, bool staged = false) {
+  return "q4_ple_gather" + m_(M) + (bf16_scale ? "_BF16" : "_F32") + (staged ? "_ST" : "");
 }
 inline std::string ple_block_variant(unsigned M) { return "q4_ple_block" + m_(M); }
 // q4_ple_check lives in every q4_ple binary; the engine binds the gather's.
@@ -293,6 +294,7 @@ inline std::vector<std::string> decode_variants(bool int8_head, bool ple_bf16_sc
       moe_variant(1, false, true),         // the expert tier's table form
       expert_check_variant(),              // its load check (engine construction, not the list)
       ple_gather_variant(1, ple_bf16_scale),
+      ple_gather_variant(1, true, true),   // --ple-table ssd: the host-staged rows (bf16 scales only)
       ple_block_variant(1),
       ple_kv_variant(),
       lm_head_variant(int8_head),
@@ -388,8 +390,8 @@ inline std::string pf_qsa_variant(unsigned C = kPfC, bool bf16 = false) {
 // Its q4_qsa_score: SCORE_R rows a work-group (src/kernels/CMakeLists.txt), grid (ceil(n / kScoreWg), pf_score_groups).
 inline constexpr unsigned kPfScoreRows = 4;
 inline unsigned pf_score_groups(unsigned C) { return (C + kPfScoreRows - 1) / kPfScoreRows; }
-inline std::string pf_ple_gather_variant(bool bf16_scale, unsigned C = kPfC) {
-  return ple_gather_variant(C, bf16_scale) + "_PF";
+inline std::string pf_ple_gather_variant(bool bf16_scale, unsigned C = kPfC, bool staged = false) {
+  return ple_gather_variant(C, bf16_scale) + "_PF" + (staged ? "_ST" : "");
 }
 // The reused prefill binaries at this family's shapes.
 inline std::string pf_embed_variant() { return pf_embed_gather_variant(kHidden); }          // pf_embed_gather_D2560

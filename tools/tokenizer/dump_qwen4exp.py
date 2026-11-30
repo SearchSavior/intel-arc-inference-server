@@ -20,9 +20,11 @@ Writes tests/tokenizer/qwen4exp_tokenizer.json, the facts qwen4exp_tokenizer_tes
   encode / decode in 10 chunks; three chat renders' ids (agnes_template_cases.json's plain, thinking,
   tool_call_history - the template is Agnes's, byte for byte) through transformers' apply_chat_template.
 
-Run in the oracle image (tokenizers 0.22.2 = the Rust crate's pin), small files only:
+Run in the oracle image (b70-oracle:latest: tokenizers 0.23.3 - check before relying on it: a dump on
+those versions was not re-run against the committed fixture; the engine's Rust crate stays pinned at
+=0.22.2), small files only:
   docker run --rm --memory 8g --cpus 4 -v "$PWD:/ws" -v <snapshot>:/q4:ro -w /ws \\
-      --entrypoint python3 agnes-ref-img:latest tools/tokenizer/dump_qwen4exp.py /q4 [/ws/<q38 tokenizer.json>]
+      --entrypoint python3 b70-oracle:latest tools/tokenizer/dump_qwen4exp.py /q4 [/ws/<q38 tokenizer.json>]
 """
 import hashlib
 import json

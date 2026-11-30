@@ -26,6 +26,7 @@ The usual flags:
 | `--max-len L\|auto`, `--parallel auto\|1\|pp\|tp`, `--kv-cache`, `--prefill-backend` | `16384`, ... | as for `b70-serve` ([17-running-models.md](17-running-models.md#b70-serve-flags)) |
 | `--layers N\|auto` | - | load only the first N layers (Kolibri-1, Qwen3.8-Flash-Next) |
 | `--host-experts auto\|gpu\|cpu` | `auto` | as for `b70-serve` ([17-running-models.md](17-running-models.md#b70-serve-flags)) |
+| `--ple-table auto\|ram\|ssd` | `auto` | as for `b70-serve`; with `ssd`, `--ids` also checks every step's PLE row ids against the card's |
 
 Developer flags:
 

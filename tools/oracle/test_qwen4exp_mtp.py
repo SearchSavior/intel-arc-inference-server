@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 """the MTP head port (qwen4exp_mtp.py) held to an independent build and to vLLM's points.
 
-    PYTHONPATH=<5.19.0 site> python3 tools/oracle/test_qwen4exp_mtp.py [test_name ...]
+    python3 tools/oracle/test_qwen4exp_mtp.py [test_name ...]
 
 The downloaded tiny has no `mtp.*`; qwen4exp_make_tiny.py writes a tiny with a head (hidden 128, 8 experts
 top-2, indexer budget 16 tokens = 4 blocks so the QSA selection is active from position 19 - the head's
@@ -117,11 +117,11 @@ class Independent:
         h = F.linear(self.pre_h(R).view(T, self.hcn, self.H), self.fc_h).flatten(-2)       # mtp.py:299-306
         Hs = h + e.unsqueeze(-2).expand(T, self.hcn, self.H).flatten(-2)                   # unit injection
         Hs = Hs[None]
-        mask = m.create_causal_mask(config=self.hc, inputs_embeds=Hs, attention_mask=None, past_key_values=cache,
+        mask = m.create_causal_mask(config=self.hc, inputs_embeds=Hs, attention_mask=None, cache=cache,
                                     position_ids=torch.arange(pos, pos + T)[None], allow_is_causal_skip=False)
         pe = self.rotary(Hs, torch.arange(0, pos + T).view(1, 1, -1).expand(3, 1, -1))
         x, H0, inj = self.attn_hc(Hs)
-        y, _ = self.attn(x, pe, attention_mask=mask, past_key_values=cache)
+        y, _ = self.attn(x, pe, attention_mask=mask, cache=cache)
         Hs = H0 + (y.unsqueeze(-2) * inj.unsqueeze(-1)).flatten(-2)
         x, H0, inj = self.mlp_hc(Hs)
         y = self.moe(x)
@@ -292,12 +292,12 @@ def test_accept_and_trace_routes():
     seq, cache = list(ctx), None
     with torch.no_grad():
         out = model(input_ids=torch.tensor([seq]), use_cache=True)
-        cache = out.past_key_values
+        cache = out.cache
         for _ in range(8):
             t = int(out.logits[0, -1].float().argmax())
             seq.append(t)
-            out = model(input_ids=torch.tensor([[t]]), past_key_values=cache, use_cache=True)
-            cache = out.past_key_values
+            out = model(input_ids=torch.tensor([[t]]), cache=cache, use_cache=True)
+            cache = out.cache
     R = premixer(seq)
     acc = mtp.accept(R, head, ctx, seq[20:], 3)
     assert acc["rows"] > 0 and all(0 <= x <= 1 for x in acc["accept_by_depth"])

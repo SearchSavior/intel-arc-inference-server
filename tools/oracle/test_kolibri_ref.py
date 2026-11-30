@@ -398,10 +398,10 @@ def test_determinism():
 def _port_steps(model, ids, split):
     with torch.no_grad():
         out = model(torch.tensor([ids[:split]]), use_cache=True)
-        cache, rows = out.past_key_values, [out.logits[0].float()]
+        cache, rows = out.cache, [out.logits[0].float()]
         for t in ids[split:]:
-            out = model(torch.tensor([[t]]), past_key_values=cache, use_cache=True)
-            cache = out.past_key_values
+            out = model(torch.tensor([[t]]), cache=cache, use_cache=True)
+            cache = out.cache
             rows.append(out.logits[0].float())
     return torch.cat(rows)
 

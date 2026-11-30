@@ -6,22 +6,22 @@ issue first so the approach can be agreed before you spend time on it.
 ## Contributor license grant
 
 The project is offered under the AGPL-3.0-only and under a commercial license (see [LICENSING.md](LICENSING.md)).
-That only works if the author may license every part of the code both ways, so each contribution needs this grant:
+That only works if the author may license every part of the code both ways, so each contribution needs a grant.
+The full text is in [CLA.md](CLA.md). In short:
 
-> I wrote this contribution myself, or I otherwise have the right to submit it. If I made it as part of my job, my
-> employer allows me to contribute it.
->
-> I keep the copyright in my contribution. I grant Jürgen Kozyrev a perpetual, worldwide, non-exclusive,
-> royalty-free, irrevocable license to use, modify and distribute it, and to license it to others, under the
-> AGPL-3.0-only and under commercial license terms as part of this project.
+- You keep your copyright. Under German law it cannot be assigned, so this is a grant of rights of use.
+- You grant Jürgen Kozyrev a non-exclusive, worldwide, perpetual, irrevocable, royalty-free, sublicensable right to
+  use your contribution in all known types of use, including to license it under AGPL-3.0-only and under
+  commercial licenses.
+- You confirm you wrote it or have the right to submit it, and that no employer or other party claims rights in it.
 
-To sign off, add this line to the description of your pull request:
+No outside pull request is merged before the grant is accepted.
 
-```
-I agree to the contributor license grant in CONTRIBUTING.md.
-```
+### How to accept it
 
-A pull request without that line cannot be merged.
+When you open a pull request, the CLA Assistant bot comments with a link to [CLA.md](CLA.md). Sign it with one
+click; the signature is recorded and covers your later pull requests too. A pull request without the signed grant
+cannot be merged.
 
 ## Third-party code
 

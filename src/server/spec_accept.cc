@@ -27,11 +27,32 @@ FilteredProbs filter_probs(const float* logits, uint32_t vocab_used, const Sampl
   const uint32_t k = std::min(s.top_k == 0 ? vocab_used : s.top_k, vocab_used);
   FilteredProbs f;
   std::vector<uint32_t>& idx = f.ids;
-  idx.resize(vocab_used);
-  for (uint32_t i = 0; i < vocab_used; ++i) idx[i] = i;
-  std::partial_sort(idx.begin(), idx.begin() + k, idx.end(),
-                    [logits](uint32_t a, uint32_t b) { return logits[a] > logits[b]; });
-  idx.resize(k);
+  // descending logit, equal logits by id: one order whatever the pass
+  const auto before = [logits](uint32_t a, uint32_t b) { return logits[a] > logits[b] || (logits[a] == logits[b] && a < b); };
+  if (uint64_t(k) * 64 <= vocab_used) {
+    // a small k (the models' 20-50 of 248k): one pass keeping the best 4k seen, cut to k whenever full - an id at or
+    // below the k-th kept logit cannot enter (a later id loses the tie), so nearly every id costs one compare
+    idx.reserve(4 * size_t(k));
+    bool cut = false;
+    float worst = 0.0f;
+    for (uint32_t i = 0; i < vocab_used; ++i) {
+      if (cut && !(logits[i] > worst)) continue;
+      idx.push_back(i);
+      if (idx.size() == 4 * size_t(k)) {
+        std::nth_element(idx.begin(), idx.begin() + (k - 1), idx.end(), before);
+        idx.resize(k);
+        worst = logits[*std::min_element(idx.begin(), idx.end(), [&](uint32_t a, uint32_t b) { return before(b, a); })];
+        cut = true;
+      }
+    }
+    std::sort(idx.begin(), idx.end(), before);
+    if (idx.size() > k) idx.resize(k);
+  } else {
+    idx.resize(vocab_used);
+    for (uint32_t i = 0; i < vocab_used; ++i) idx[i] = i;
+    std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), before);
+    idx.resize(k);
+  }
 
   const float temperature = s.temperature > 0.0f ? s.temperature : 1.0f;
   // the model's logit transform (Sampling's multiplier and softcap, fp32) on the k candidates only - it

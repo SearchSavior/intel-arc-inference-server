@@ -315,7 +315,7 @@ What the script does about the rest (`autoround_run.py`, `head_rtn.py`):
   because the first lookups are millions of small random reads (an hour-scale stall on the HDD, estimated). The
   `bf16` stage proves the exported table bitwise the source's (tiny runs: 255 tensors).
 
-Other settings: transformers **5.19.0** (the reference's pin; `SITE`, installed `--no-deps` beside the venv), the
+Other settings: transformers **5.19.0** (AutoRound's pin, `tools/oracle/qwen4exp_requirements.txt`; `SITE`, installed `--no-deps` beside the venv), the
 venv `~/auto-round/.venv` (python 3.12, torch 2.14.0+xpu), `TORCHINDUCTOR_COMPILE_THREADS=4`, offline hub and
 datasets (the network can drop). **Calibration data:** `DATASET` = `nvidia/OpenCodeInstruct:apply_chat_template`
 (AutoRound's registered loader `get_opencode_instruct_dataset`: 128 x 100 rows drawn, each a user turn + the
@@ -391,8 +391,7 @@ block far above ~60 min, or RAM in `status` near 115 GB, is the moment to `stop`
 ## Qwen3.8-Flash-Next: synthetic checkpoints, the PLE int8 file, the export check
 
 `tools/quantize/qwen4exp/` holds what the engine needs before (and beside) our own AutoRound run.
-Every script runs in `agnes-ref-img` with the reference's transformers 5.19.0 site first on `PYTHONPATH`
-(`tools/oracle/qwen4exp_env.sh`; default `$B70_DATA/oracle-out/flash-next/python-site`):
+Every script runs in the oracle image (`b70-oracle`, transformers 5.24):
 
 - `make_synth.py <out> --form ours --tokenizer <the original's small files> [--layers 4]
   [--ple-base 1000] [--mtp] [--seed 0]` - a checkpoint at the REAL widths with random weights, every tensor
@@ -422,8 +421,8 @@ Every script runs in `agnes-ref-img` with the reference's transformers 5.19.0 si
   builders. Small fixtures (16 experts, a 1024-row vocabulary): ~3-4 min in an 8 GB / 4-CPU container.
 
 ```sh
-docker run --rm --memory 8g --cpus 4 -v "$B70_DATA/oracle-out:$B70_DATA/oracle-out" -e PYTHONPATH=$B70_DATA/oracle-out/flash-next/python-site \
-  -e TORCH_EXTENSIONS_DIR=$B70_DATA/oracle-out/flash-next/torch-ext -v "$PWD":/ws -w /ws agnes-ref-img:latest \
+docker run --rm --memory 8g --cpus 4 -v "$B70_DATA/oracle-out:$B70_DATA/oracle-out" \
+  -e TORCH_EXTENSIONS_DIR=$B70_DATA/oracle-out/flash-next/torch-ext -v "$PWD":/ws -w /ws b70-oracle:latest \
   python3 tools/quantize/qwen4exp/test_qwen4exp_quant.py
 # a synthetic checkpoint, its PLE file beside it and the check - the layout qwen4exp_load_synth_*_test reads
 # (validation: r31.synth writes $B70_DATA/oracle-out/flash-next/synth/ours/ckpt and ckpt-ple-int8 under $DATA)

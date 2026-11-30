@@ -1,6 +1,9 @@
 #include "l0/module.h"
+#include <filesystem>
+#include <format>
 #include <fstream>
 #include <iterator>
+#include <string_view>
 #include <vector>
 #include "l0/error.h"
 #include "l0/kernel.h"
@@ -26,6 +29,18 @@ Module::Module(Context& ctx, const std::string& bin_path) {
       text.resize(n);
       zeModuleBuildLogGetString(log, &n, text.data());
       zeModuleBuildLogDestroy(log);
+    }
+    if (r == ZE_RESULT_ERROR_INVALID_NATIVE_BINARY) {
+      std::ifstream stamp(std::filesystem::path(bin_path).parent_path() / ".ocloc-toolchain");
+      constexpr std::string_view key = "B70_OCLOC_DEVICE=";
+      std::string target = "unknown";
+      for (std::string line; std::getline(stamp, line);)
+        if (line.starts_with(key)) target = line.substr(key.size());
+      const uint32_t ip = ctx.ip_version();
+      throw std::runtime_error(std::format("zeModuleCreate({}) -> {}: {} (device ID 0x{:04X}, IP version {}), "
+                                           "kernel build target {}\n{}", bin_path, result_name(r), ctx.name(),
+                                           ctx.props().deviceId,
+                                           ip ? std::format("0x{:08X}", ip) : "unavailable", target, text));
     }
     throw std::runtime_error("zeModuleCreate(" + bin_path + ") -> " + result_name(r) + "\n" + text);
   }

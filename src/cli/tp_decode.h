@@ -63,8 +63,6 @@ int run_tp_decode(const TpDecodeArgs& a) {
   require_two_devices_for_tp(l0::Context::gpu_count());
   l0::Context d0(0u);
   l0::Context d1(d0, 1u);
-  std::print(stderr, "devices: 0 {} ({:d} EUs), 1 {} ({:d} EUs) [--parallel tp: one context]\n", d0.name().c_str(),
-             d0.eu_count(), d1.name().c_str(), d1.eu_count());
   if (!d0.can_access_peer(d1) || !d1.can_access_peer(d0))
     throw std::runtime_error(
         "--parallel tp: the cards cannot access each other's memory (zeDeviceCanAccessPeer 0 -> 1 and 1 -> 0), and "

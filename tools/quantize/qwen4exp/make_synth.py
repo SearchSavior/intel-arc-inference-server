@@ -74,7 +74,7 @@ _ref = None
 
 
 def ref():
-    """tools/oracle/qwen4exp_ref.py (needs transformers 5.19.0 for text_config; imported on use)."""
+    """tools/oracle/qwen4exp_ref.py (needs transformers 5.24 for text_config; imported on use)."""
     global _ref
     if _ref is None:
         _ref = _load(os.path.join(ORACLE, "qwen4exp_ref.py"), "q4synth_ref")
@@ -370,7 +370,7 @@ def make(out: str, form: str, tokenizer: str | None = None, config: str | None =
 
 
 def check_names(out: str, mtp: bool) -> None:
-    """The written names against qwen4exp_ref.expected_names, both ways (needs transformers 5.19.0)."""
+    """The written names against qwen4exp_ref.expected_names, both ways (needs transformers 5.24)."""
     r = ref()
     with open(os.path.join(out, "config.json"), encoding="utf-8") as f:
         raw = json.load(f)

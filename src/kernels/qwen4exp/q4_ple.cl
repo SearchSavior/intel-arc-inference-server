@@ -3,7 +3,7 @@
 // row); the device reads it zero-copy by an index it computes itself - no host doorbell, no per-token copy: the
 // list stays fixed under replay. Two families, each compiled only when its define is given:
 //
-//   PLE_GATHER  q4_ple_gather(ctrl, ids_ring, ptrs, consts, e, ids_out)   grid (16 heads, M), WG 160
+//   PLE_GATHER  q4_ple_gather(ctrl, ids_ring, ptrs, consts, e, ids_out[, ids][, staged])   grid (16 heads, M), WG 160
 //               q4_ple_check(ptrs, first_page, out, pages)                 grid (ceil(pages / 64)), WG 64
 //   PLE_BLOCK   q4_ple_block(ctrl, H, kv, pw, conv_ring)                   grid (4 streams, M), WG 256
 //
@@ -106,6 +106,15 @@ inline uint n_rows(__global const uint* restrict ctrl) {
 #else
 #define PLE_TOK(r) ctrl[CTRL_CUR + r]
 #endif
+// -DPLE_STAGED (--ple-table ssd): the q rows are not in host memory as a table but staged by the host for this
+// launch - row m's head h at staged[(m x 16 + h) x 160] (the host read them from the drive for the same ids; the last
+// argument). Everything else as the table form: the ids computed here (ring, ids_out), the scale from ptrs[16 + h], the
+// same dequant - the same bytes into the same arithmetic.
+#ifdef PLE_STAGED
+#define PLE_Q(h, m, r, i) staged[((size_t)(m) * HEADS + (h)) * DIM + (i)]
+#else
+#define PLE_Q(h, m, r, i) ((__global const char*)(intptr_t)ptrs[h])[(r) * DIM + (i)]
+#endif
 __attribute__((reqd_work_group_size(WG_GATHER, 1, 1)))
 __kernel void q4_ple_gather(__global const uint* restrict ctrl, __global uint* restrict ids_ring,
                             __global const ulong* restrict ptrs,
@@ -113,6 +122,9 @@ __kernel void q4_ple_gather(__global const uint* restrict ctrl, __global uint* r
                             __global ulong* restrict ids_out
 #ifdef PLE_PF
                             , __global const uint* restrict ids
+#endif
+#ifdef PLE_STAGED
+                            , __global const char* restrict staged
 #endif
                             ) {
   const uint h = get_group_id(0);
@@ -130,7 +142,7 @@ __kernel void q4_ple_gather(__global const uint* restrict ctrl, __global uint* r
   const ulong mixed = h < 8 ? mixed2 : mixed2 ^ ((ulong)t2 * consts[2]);
   const ulong r = mixed % consts[3 + h];
   if (i == 0) ids_out[(size_t)m * HEADS + h] = r + consts[3 + HEADS + h];
-  const char qv = ((__global const char*)(intptr_t)ptrs[h])[r * DIM + i];
+  const char qv = PLE_Q(h, m, r, i);
 #if PLE_SCALE_BF16
   const float sc = bf16f(((__global const ushort*)(intptr_t)ptrs[HEADS + h])[r]);
 #else

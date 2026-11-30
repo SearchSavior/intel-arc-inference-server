@@ -99,8 +99,8 @@ def main():
     for row, token in enumerate(ids):
         base = out + f"/r{row}"
         rec.base[0] = row
-        result = model(input_ids=torch.tensor([[token]]), past_key_values=cache, use_cache=True)
-        cache = result.past_key_values
+        result = model(input_ids=torch.tensor([[token]]), cache=cache, use_cache=True)
+        cache = result.cache
         for l, layer in enumerate(cache.layers):
             if m["qsa"][l] and not hasattr(layer, "_q4_blocks"):
                 layer._q4_blocks = torch.empty(0, m["idx"], dtype=dtype)

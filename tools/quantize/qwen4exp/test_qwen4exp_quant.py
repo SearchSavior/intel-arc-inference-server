@@ -4,8 +4,7 @@
 
     test_qwen4exp_quant.py [test_name ...]
 
-Run in agnes-ref-img with transformers 5.19.0 site first on PYTHONPATH (qwen4exp_ref.text_config
-needs it); the original's small files (config.json, tokenizer files) at Q4EXP_ORIG (default
+Run in the oracle image (qwen4exp_ref.text_config needs its transformers 5.24); the original's small files (config.json, tokenizer files) at Q4EXP_ORIG (default
 $B70_DATA/oracle-out/flash-next/orig-small). The synthetic checkpoints here are the REAL widths with 16 experts and a
 1024-row vocabulary (make_synth's test-only knobs) so a test writes ~0.4 GB, not 6:
 
@@ -21,7 +20,7 @@ $B70_DATA/oracle-out/flash-next/orig-small). The synthetic checkpoints here are 
                         rounds the scale once; the file equals qwen4exp_make_tiny.write_ple_int8's; the
                         reference's int8 reader dequantises it; check.py --ple ACCEPTS it
   test_hash_tensors     the I64 tensors equal the formula (qwen4exp_facts) for the reduced base and for
-                        20,000,000 (facts-sheet values), and transformers 5.19.0's own builders
+                        20,000,000 (facts-sheet values), and transformers 5.24's own builders
 """
 import json
 import os

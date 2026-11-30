@@ -19,6 +19,7 @@
 #include "runtime/buffer_sizes.h"   // KvCache
 #include "runtime/qwen4exp/qwen4exp_buffers.h"
 #include "runtime/qwen4exp/qwen4exp_capture.h"   // MtpBinding
+#include "runtime/qwen4exp/qwen4exp_ple_stage.h"
 #include "runtime/qwen4exp/qwen4exp_cpu_experts.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"   // SnapRun, kMaxDraft
 #include "runtime/tap_drafter.h"
@@ -130,6 +131,9 @@ class Qwen4ExpTpEngine {
   std::vector<double> profile_verify(uint32_t card, uint32_t k, uint32_t replays, std::vector<std::string>* labels);
   // The expert tier's device read-back at construction: block words read through each card's table.
   size_t expert_words_checked() const { return words_checked_; }
+  // --ple-table ssd: Qwen4ExpEngine's (one staging both cards read, card 0's ids compared).
+  void check_ple_ids(bool on) { ple_check_ = on; }
+  std::pair<uint64_t, uint64_t> ple_id_checks() const { return {ple_checked_, ple_mismatched_}; }
   // The host-memory experts on the CPU (null: not asked for, or none in host memory) - b70-serve's in-place switch.
   CpuExperts* cpu_experts() { return cpu_.get(); }
 
@@ -220,7 +224,7 @@ class Qwen4ExpTpEngine {
 
  private:
   struct Card;
-  void submit(CapturedStep* l0, CapturedStep* l1);
+  void submit(CapturedStep* l0, CapturedStep* l1, bool wide = false);   // wide: the rows' ids in Control::wide_cur
   void merge_heads();   // the two cards' head halves into both Controls, each row (the larger value, ties to card 0)
   void require_mtp(const char* what) const;
   void require_spec(const char* what) const;   // the head or the drafter
@@ -235,6 +239,8 @@ class Qwen4ExpTpEngine {
   // a wide-form list at M rows (16, or 5..8); null: the cards' own lists
   void verify_wide(uint32_t M, CapturedStep* l0 = nullptr, CapturedStep* l1 = nullptr);
   [[noreturn]] void fail(const std::string& what);
+  // Both cards' crossing state words after `what` finished: a failed wait throws (fail) naming it.
+  void check_crossings(const std::string& what);
   void ple_init();
   void expert_check();
   CapturedStep build_card(uint32_t r, ProfileEvents* prof, const CpuExperts* cpu = nullptr);
@@ -244,6 +250,14 @@ class Qwen4ExpTpEngine {
   Q4TpOptions opt_;
   // before cards_ - their lists wait on its events and read its host buffers, so it is destroyed after them.
   std::unique_ptr<CpuExperts> cpu_;
+  // --ple-table ssd: the staged PLE rows both cards' gathers read (before cards_: destroyed after their lists), the
+  // prompt chunks' slots (host; lazy)
+  std::unique_ptr<Q4PleStage> ple_;
+  std::unique_ptr<l0::SyncEvent> ple_ready_;   // the event both cards' lists wait on before the gather
+  [[=gs::Outside("--ple-table ssd: the prompt chunks' staged PLE rows, host memory outside the device plan")]]
+  std::vector<std::unique_ptr<l0::Mem>> ple_chunks_;
+  bool ple_check_ = false;
+  uint64_t ple_checked_ = 0, ple_mismatched_ = 0;
   std::array<std::unique_ptr<Card>, 2> cards_;
   bool broken_ = false;
   size_t words_checked_ = 0;

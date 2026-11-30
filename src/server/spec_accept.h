@@ -15,8 +15,8 @@ namespace server {
 // `sample()` (src/cli/serve_adapters.h) and the acceptance rule so that p and q
 // are filtered exactly as a plain sampled step filters its row:
 //
-// - top-k: `std::partial_sort` picks the k highest-logit ids among the first
-//   `vocab_used` (k = min(top_k, vocab_used); top_k == 0 means no cap). Ids >=
+// - top-k: the k highest-logit ids among the first `vocab_used` (k = min(top_k, vocab_used); top_k == 0 means no
+//   cap), in descending logit order, equal logits by id (a small k in one pass, else `std::partial_sort`). Ids >=
 //   vocab_used are never candidates -- that is the vocabulary mask.
 // - softmax over exactly those k, at `temperature` (<= 0 treated as 1.0) - of the model's transformed
 //   logits when Sampling::logit_mult / softcap say so (e.g.

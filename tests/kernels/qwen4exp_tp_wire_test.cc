@@ -13,6 +13,11 @@
 // `--bench` (M 1): the fused step (both sides' send-folded gemv and wired tp_sum) at S2 against S4, and one card's
 // out_proj gemv at S4 (Kolibri's build, when present) against S8, interleaved pairs after a warm-up pair.
 // Arguments: the M values to run (1 always built; 2..4 with B70_MTP). Needs a B70, no checkpoint; exit 77 without one.
+// `--stress <seconds>` (two cards): the fused crossing between the cards as the tp verify lists run it - a list a card
+// of 64 send-folded gemv + wired tp_sum pairs, M cycling through the built 1..4 (a send work-group stamps M rows),
+// replayed on both cards beside 32 MiB copies on each, until `seconds` pass. Each failed list is printed with its
+// state words and its chunk's row, and both sides reset. Exit 1 on any failed list (a stamp line that reached the
+// reader after its flag: the rows a work-group's other sub-groups stamped); exit 77 with one card.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -318,9 +323,151 @@ void bench(Dev& d) {
   }
   std::printf("  one card's out_proj gemv 6144 x 2560: S4 %.2f us, S8 %.2f us, ratio %.3f\n", a, b, b / a);
 }
+struct StressCard {
+  StressCard(l0::Context& c, uint32_t rank, const tp::Layout& L)
+      : ctx(c),
+        q(c),
+        f(q),
+        lq(c),
+        lf(lq),
+        imm(l0::CmdList::immediate(c)),
+        part(c, l0::MemKind::Device, size_t(kS) * 4 * kN * 4),
+        land(c, l0::MemKind::Device, L.total_bytes(), 4096),
+        sctr(c, l0::MemKind::Device, L.counter_bytes()),
+        fctr(c, l0::MemKind::Device, L.counter_bytes()),
+        state(c, l0::MemKind::Shared, tp::kStateWords * 4),
+        load_src(c, l0::MemKind::Device, size_t(32) << 20),
+        load_dst(c, l0::MemKind::Device, size_t(32) << 20) {
+    const common::Int4Gptq g = common::Int4Gptq::random(kK, kN, 300 + rank);
+    std::vector<uint16_t> x(size_t(4) * kK);
+    std::mt19937 rng(400 + rank);
+    std::uniform_real_distribution<float> xd(-1.f, 1.f);
+    for (auto& v : x) v = common::f32_to_bf16(xd(rng));
+    w = std::make_unique<l0::Mem>(c, l0::MemKind::Device, g.qweight.size() * sizeof(g.qweight[0]));
+    sc = std::make_unique<l0::Mem>(c, l0::MemKind::Device, g.scales.size() * sizeof(g.scales[0]));
+    xm = std::make_unique<l0::Mem>(c, l0::MemKind::Device, x.size() * 2);
+    imm.copy(w->ptr(), g.qweight.data(), w->size());
+    imm.copy(sc->ptr(), g.scales.data(), sc->size());
+    imm.copy(xm->ptr(), x.data(), xm->size());
+    reset();
+  }
+  void reset() {
+    imm.fill(land.ptr(), 0u, land.size());
+    imm.fill(sctr.ptr(), 0u, sctr.size());
+    imm.fill(fctr.ptr(), 0u, fctr.size());
+    std::memset(state.ptr(), 0, state.size());
+  }
+  l0::Context& ctx;
+  l0::Queue q;
+  l0::Fence f;
+  l0::Queue lq;
+  l0::Fence lf;
+  l0::CmdList imm;
+  l0::Mem part, land, sctr, fctr, state, load_src, load_dst;
+  std::unique_ptr<l0::Mem> w, sc, xm;
+  std::vector<std::unique_ptr<l0::Module>> mods;
+  std::vector<std::unique_ptr<l0::Kernel>> ks;
+  std::unique_ptr<l0::CmdList> list, load;
+};
+
+int stress(double seconds) {
+  if (l0::Context::gpu_count() < 2) {
+    std::printf("SKIP: two GPUs needed\n");
+    return 77;
+  }
+  l0::Context d0(0u);
+  l0::Context d1(d0, 1u);
+  if (!d0.can_access_peer(d1) || !d1.can_access_peer(d0)) {
+    std::printf("SKIP: no peer access both ways\n");
+    return 77;
+  }
+  std::vector<uint32_t> ms;
+  for (uint32_t M = 1; M <= 4; ++M)
+    if (std::ifstream(kernels::path(qk::tp_out_gemv_variant(M, kK))).good()) ms.push_back(M);
+  const tp::Layout lf{kN, kS, qk::kTpOutFoldG};
+  std::unique_ptr<StressCard> c[2] = {std::make_unique<StressCard>(d0, 0u, lf), std::make_unique<StressCard>(d1, 1u, lf)};
+  constexpr uint32_t kPairs = 64;
+  for (uint32_t r = 0; r < 2; ++r) {
+    StressCard& me = *c[r];
+    std::vector<l0::Kernel*> g, t;
+    for (uint32_t M : ms) {
+      me.mods.push_back(std::make_unique<l0::Module>(me.ctx, kernels::path(qk::tp_out_gemv_variant(M, kK))));
+      me.ks.push_back(std::make_unique<l0::Kernel>(*me.mods.back(), "gemv"));
+      l0::Kernel& k = *me.ks.back();
+      k.group_size(64);
+      k.arg_ptr(0, me.w->ptr());
+      k.arg_ptr(1, me.sc->ptr());
+      k.arg_ptr(2, me.xm->ptr());
+      k.arg_ptr(3, me.part.ptr());
+      k.arg_ptr(4, c[1 - r]->land.ptr());
+      k.arg_ptr(5, me.sctr.ptr());
+      g.push_back(&k);
+      me.mods.push_back(std::make_unique<l0::Module>(me.ctx, kernels::path(qk::tp_sum_variant(r, M, true))));
+      me.ks.push_back(std::make_unique<l0::Kernel>(*me.mods.back(), "tp_sum"));
+      l0::Kernel& s = *me.ks.back();
+      s.group_size(qk::kTpWg);
+      s.arg_ptr(0, me.part.ptr());
+      s.arg_ptr(1, me.land.ptr());
+      s.arg_ptr(2, me.part.ptr());
+      s.arg_ptr(3, me.fctr.ptr());
+      s.arg_ptr(4, me.state.ptr());
+      s.arg<uint32_t>(5, kSpin);
+      t.push_back(&s);
+    }
+    me.list = std::make_unique<l0::CmdList>(l0::CmdList::regular(me.ctx));
+    for (uint32_t i = 0; i < kPairs; ++i) {   // M in a fixed mixed order: the verify lists of every K
+      const uint32_t j = (i * 7 + i / ms.size()) % ms.size();
+      me.list->launch(*g[j], kN / 64, kS);
+      me.list->launch(*t[j], qk::kTpFoldG, ms[j]);
+    }
+    me.list->close();
+    me.load = std::make_unique<l0::CmdList>(l0::CmdList::regular(me.ctx));
+    for (uint32_t i = 0; i < 16; ++i) me.load->copy(me.load_dst.ptr(), me.load_src.ptr(), me.load_src.size());
+    me.load->close();
+  }
+  uint64_t lists = 0, fails = 0, at_row[8] = {};
+  const auto t0 = std::chrono::steady_clock::now();
+  while (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < seconds) {
+    for (auto& s : c) s->lq.execute(*s->load, &s->lf);
+    for (auto& s : c) s->q.execute(*s->list, &s->f);
+    for (auto& s : c)
+      if (!s->f.wait_for(uint64_t(60) * 1000000000ull) || !s->lf.wait_for(uint64_t(60) * 1000000000ull)) {
+        std::printf("FAIL list %llu: a card's lists did not finish within 60 s\n", (unsigned long long)lists);
+        return 1;
+      }
+    bool ok = true;
+    for (uint32_t r = 0; r < 2; ++r) {
+      const uint32_t* st = c[r]->state.as<uint32_t>();
+      if (st[tp::kStatus] == 0u) continue;
+      ok = false;
+      ++at_row[st[tp::kChunk] % 8];
+      const std::string late = st[tp::kLate] == 0u    ? "-"
+                               : st[tp::kLate] == ~0u ? "never (lost)"
+                                                       : std::to_string(st[tp::kLate] - 1u) + " loads";
+      std::printf("FAIL list %llu card %u: status %u (1 timeout, 2 stale), call %u, chunk %u (row %u), flag %u, "
+                  "trailer %u, %u failed chunk(s), trailer arrived late: %s\n",
+                  (unsigned long long)lists, r, st[tp::kStatus], st[tp::kWant], st[tp::kChunk], st[tp::kChunk] % 8,
+                  st[tp::kFlag], st[tp::kStamp], st[tp::kFailed], late.c_str());
+    }
+    if (!ok) {
+      ++fails;
+      for (auto& s : c) s->reset();
+    }
+    ++lists;
+  }
+  std::printf("STRESS %llu of %llu lists failed (%llu crossings, %u a list, M", (unsigned long long)fails,
+              (unsigned long long)lists, (unsigned long long)(lists * kPairs), kPairs);
+  for (uint32_t M : ms) std::printf(" %u", M);
+  std::printf("); failed chunks by row:");
+  for (uint32_t m = 0; m < 4; ++m) std::printf(" %llu", (unsigned long long)at_row[m]);
+  std::printf("; stamps read late and then the call (since the last reset): %u / %u\n",
+              c[0]->state.as<uint32_t>()[tp::kLateRead], c[1]->state.as<uint32_t>()[tp::kLateRead]);
+  return fails ? 1 : 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc > 2 && std::string(argv[1]) == "--stress") return stress(std::atof(argv[2]));
   if (l0::Context::gpu_count() < 1) {
     std::printf("SKIP: no GPU\n");
     return 77;

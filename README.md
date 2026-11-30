@@ -19,8 +19,8 @@ coding-agent sessions (opencode and similar).
 
 ## Performance
 
-One session, greedy, served, tokens a second. All setups, more context lengths and several requests:
-[docs/benchmarks.md](docs/benchmarks.md).
+One session, greedy, served, tokens a second. All setups, more context lengths, several requests, sampled speeds and
+first-token times: [docs/benchmarks.md](docs/benchmarks.md).
 
 | model | setup | prefill | code | prose | tool calls |
 |---|---|---:|---:|---:|---:|
@@ -56,7 +56,7 @@ The host needs Linux with the `xe` kernel driver (the container uses the host's 
 from kernel 7.4). The image brings the rest:
 
 ```sh
-docker pull urakozz/intel-arc-inference-server:1.2.3
+docker pull urakozz/intel-arc-inference-server:1.2.4
 
 # the engine never downloads; fetch the model into the Hugging Face cache once
 # Qwen3.8-Flash-Next, about 133 GB: skips 96 GB of the bf16 n-gram table, which only other engines read
@@ -83,8 +83,8 @@ from Intel's graphics PPA `ppa:kobuk-team/intel-graphics` or the distro) and the
 1.34.0 or newer); glibc 2.43 or newer. See the tarball's own README.md for details.
 
 ```sh
-tar -xzf intel-inference-server-1.2.3-linux-x86_64.tar.gz
-./intel-inference-server-1.2.3/bin/b70-serve urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ \
+tar -xzf intel-inference-server-1.2.4-linux-x86_64.tar.gz
+./intel-inference-server-1.2.4/bin/b70-serve urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ \
     --prefix-split-last --kv-cache int8
 ```
 
@@ -104,13 +104,14 @@ ctest --test-dir build
 # an OpenAI-compatible server on port 8000 (built from source: ./build/src/cli/b70-serve in place of $B70);
 # GET /health answers 503 while the model loads, 200 once it serves
 B70="docker run --rm --device /dev/dri --group-add $(getent group render | cut -d: -f3) \
-    -v $HOME/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 urakozz/intel-arc-inference-server:1.2.3"
+    -v $HOME/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 urakozz/intel-arc-inference-server:1.2.4"
 
 # Qwen3.8-Flash-Next on two cards: every layer split over both, the experts in host RAM computed on the CPU (the
 # defaults: the fastest session), MTP on
 $B70 urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ \
     --prefix-split-last
 # context: 65,536 by default; --max-len 131072 or 262144 for longer, with fewer experts kept in VRAM
+# --ple-table auto|ram|ssd: its n-gram table in RAM when it fits (the default, auto), else read from the SSD
 
 # Qwen3.8-27B
 # Fastest: the DFlash drafter (the default once downloaded) + the int8 prompt pass (opt-in)

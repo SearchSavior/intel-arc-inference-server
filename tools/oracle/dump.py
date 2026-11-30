@@ -308,7 +308,7 @@ def dump_cache_layout(cache) -> None:
 
 
 def read_state(layer, attr: str, name: str):
-    """cache.layers[i].{conv,recurrent}_states is dict[int, Tensor] in transformers 5.15."""
+    """cache.layers[i].{conv,recurrent}_states is dict[int, Tensor] in transformers 5.24."""
     states = getattr(layer, attr, None)
     if states is None:
         raise AttributeError(f"{name}: cache layer has no `{attr}`")
@@ -437,7 +437,7 @@ def main() -> None:
           + (f" (dequant wait {pf.seconds:.1f}s)" if pf else ""))
 
     # 4. GDN cache state, read straight after the prompt (decode mutates it in place)
-    cache = out.past_key_values
+    cache = out.cache
     states: dict[str, torch.Tensor] = {}
     try:
         layers = cache.layers
@@ -447,7 +447,7 @@ def main() -> None:
             states[f"gdn_state.L{i}"] = rec.detach()[0].to(torch.float32).clone()
             states[f"conv_state.L{i}"] = conv.detach()[0].clone()
     except (AttributeError, TypeError, IndexError) as exc:
-        print(f"FATAL: cache layout is not what transformers 5.15 had: {exc}", file=sys.stderr)
+        print(f"FATAL: cache layout is not what transformers 5.24 had: {exc}", file=sys.stderr)
         dump_cache_layout(cache)
         sys.exit(3)
 
@@ -461,8 +461,8 @@ def main() -> None:
         tokens.append(nxt)
         with torch.no_grad():
             out = model(input_ids=torch.tensor([[nxt]], dtype=torch.long),
-                        past_key_values=cache, use_cache=True)
-        cache = out.past_key_values
+                        cache=cache, use_cache=True)
+        cache = out.cache
         rows.append(out.logits[0].to(torch.float32))
         cur = rows[-1][-1]
         if pf and step == 0:

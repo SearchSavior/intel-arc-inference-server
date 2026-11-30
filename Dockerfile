@@ -4,7 +4,11 @@
 # toolchain, CMake and Rust, and a slim runtime with the Level Zero runtime libraries, GCC 16.2's libstdc++, the
 # binaries and the compiled device kernels.
 #
-#   docker build -t urakozz/intel-arc-inference-server .
+#   docker build -t urakozz/intel-arc-inference-server \
+#       --build-arg VCS_REF=$(git rev-parse HEAD) --build-arg VERSION=1.2.3 .
+#
+#   VCS_REF and VERSION only fill the image's OCI labels (source revision and release version); both default to
+#   "unknown".
 #
 #   docker run --rm --device /dev/dri --group-add "$(getent group render | cut -d: -f3)" \
 #       -v ~/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 \
@@ -82,6 +86,13 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 COPY --from=gcc /gcc-root/usr/local/lib64/libstdc++.so.6* /gcc-root/usr/local/lib64/libgcc_s.so.1 /usr/local/lib64/
 COPY --from=builder /opt/b70/build/src/cli/b70-serve /opt/b70/build/src/cli/b70-decode /opt/b70/build/src/cli/
 COPY --from=builder /opt/b70/build/kernels /opt/b70/build/kernels
+COPY --from=builder /opt/b70/LICENSE /opt/b70/LICENSING.md /opt/b70/ADDITIONAL-PERMISSIONS.md /opt/b70/THIRD-PARTY-NOTICES /opt/b70/
+ARG VCS_REF=unknown
+ARG VERSION=unknown
+LABEL org.opencontainers.image.source="https://github.com/urakozz/intel-arc-inference-server" \
+      org.opencontainers.image.revision="${VCS_REF}" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.licenses="AGPL-3.0-only OR LicenseRef-Commercial"
 ENV HF_HOME=/root/.cache/huggingface
 EXPOSE 8000
 ENTRYPOINT ["/opt/b70/build/src/cli/b70-serve"]

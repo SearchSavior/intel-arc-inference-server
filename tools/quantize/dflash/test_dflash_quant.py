@@ -9,7 +9,7 @@
 - finalize.py + check_gptq_export.py --dflash on a hand-packed raw export: VERIFIED, then each refusal.
 `--make-tiny DIR` only writes the tiny drafter / target / taps (quantize_dflash.sh selftest).
 
-    docker run --rm -v "$PWD":/ws -w /ws agnes-ref-img:latest python3 tools/quantize/dflash/test_dflash_quant.py
+    docker run --rm -v "$PWD":/ws -w /ws b70-oracle:latest python3 tools/quantize/dflash/test_dflash_quant.py
 """
 import importlib.util
 import json

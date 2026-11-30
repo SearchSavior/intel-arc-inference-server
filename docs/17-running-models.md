@@ -42,6 +42,7 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | `--log-requests DIR` | off | one JSON file per request: timings, body, ids, text |
 | `--layers N\|auto` | - | Qwen3.8-Flash-Next only: serve its first N layers |
 | `--host-experts auto\|gpu\|cpu` | `auto` | Qwen3.8-Flash-Next: how experts held in host RAM are served. `auto` picks per step from a startup measurement, `gpu` reads them over PCIe into the card, `cpu` computes them on the CPU. Same output either way |
+| `--ple-table auto\|ram\|ssd` | `auto` | Qwen3.8-Flash-Next: where its 51.8 GB PLE table is kept. `ram` pins it in host memory; `ssd` leaves it in the model's `ple-int8/` folder and pins only its scales; each step reads the rows it needs from the SSD, so its speed follows the drive's random-read rate. `auto` takes `ram` when host memory holds the table, the experts and a 16 GiB margin, else `ssd`. Same output either way. A rotational disk is refused |
 
 `b70-decode` (benchmarks, profiles, decoding from token ids) and the environment variables: [docs/18-development.md](18-development.md).
 
@@ -528,7 +529,7 @@ Our export, two cards, at about 1-4k context:
 |---|---:|---:|
 | prefill, 32k-token prompt | 3,415 t/s | 2,234 t/s |
 | prefill, 128k-token prompt | 2,918 t/s | 1,980 t/s |
-| first token, 43-token prompt | 0.29 s | 0.19 s |
+| first token, 38-61-token prompt (cold) | 0.23-0.31 s | 0.15-0.19 s |
 | decode, MTP off (code / prose / tool calls) | 54-59 / 48-49 / 52-63 t/s | 59-66 / 49-55 / 54-70 t/s |
 | decode, MTP (code / prose / tool calls) | - | 109 / 76 / 98-121 t/s |
 | decode, DFlash 2 (code / prose / tool calls) | 128 / 76 / 98-172 t/s | - |
@@ -707,7 +708,9 @@ ZE_AFFINITY_MASK=0,1 ./build/src/cli/b70-serve $O --layers 37 --parallel pp --sp
 - Each layer's experts that live in host memory are copied onto the card on the copy engine while the layers before
   it compute. A short chunk (under 1,280 rows under `pp`, any chunk that runs alone under `tp`) reads them in place
   instead.
-- Between prefills the idle prefill scratch is lent to the expert cache, so decode keeps more experts resident.
+- Between prefills the idle prefill scratch is lent to the expert cache, so decode keeps more experts resident. A
+  prompt under 1,280 tokens does not use the copy buffers, so the most-routed of the lent experts (about 200 a card,
+  in those buffers) stay resident through it.
 
 ### Limits
 

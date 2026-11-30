@@ -46,7 +46,8 @@ def file_id(path: str) -> str:
 
 def toolchain(stamp: str, ocloc: str) -> bytes:
     with open(stamp, "rb") as f:
-        text = f.read()
+        # The target is already part of the ocloc arguments in the key.
+        text = f.read().partition(b"\nB70_OCLOC_DEVICE=")[0]
     ids = [file_id(shutil.which(ocloc) or ocloc)]
     # The stamp names libigc / libigdfcl by real path; libocloc is what the ocloc binary loads.
     paths = re.findall(rb": (/\S+)", text)

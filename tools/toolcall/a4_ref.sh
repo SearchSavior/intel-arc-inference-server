@@ -28,7 +28,7 @@
 #                                                   tokenizer.json, chat_template.jinja - Qwen3.8's
 #                                                   tokenizer.json lacks the original's \p{M} split)
 #                                                   with
-#                                                   transformers 5.19.0; the template is byte-identical
+#                                                   transformers 5.24; the template is byte-identical
 #                                                   to Qwen3.8's, so a scenario's ids differ only where
 #                                                   the split does - the log (and $OUT/set/SAME) says
 #                                                   how many of the 36 are Qwen3.8's ids exactly
@@ -59,8 +59,7 @@
 #   qwen4exp tools/oracle/qwen4exp_ref.py's layer-streamed model on our W4A16 g64
 #           AutoRound export (urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ: its int4 linears
 #           dequantised, the PLE table from <snapshot>/ple-int8/ or <snapshot>-ple-int8/ when present - the engine's format),
-#           384 new ids, transformers 5.19.0 from the qwen4exp site first on PYTHONPATH (SITE, default
-#           $B70_DATA/oracle-out/flash-next/python-site - tools/oracle/qwen4exp_env.sh makes it in the container once). Q4_LAYERS=N truncates as the engine's --layers N (a test run;
+#           384 new ids, in the oracle image's transformers 5.24. Q4_LAYERS=N truncates as the engine's --layers N (a test run;
 #           the A4 reference is the whole model). Prepared for the engine's A4 run on the
 #           whole model waits for it (validation row 34's r34.a4_ref makes the reference).
 #           Score with `score.py` (Qwen XML; 0 parse failures of the reference).
@@ -99,7 +98,7 @@
 # So for Ornith (ESTIMATED): batching alone ~5%; with RESIDENT=auto at MEM=60g (26 of 40 expert
 # layers resident) ~1.25x - ~14 h for 36, ~11.5 h for the 29 left. Each scenario's seconds,
 # and every prompt pass's (and every 25th pass's) seconds, are in $OUT/ref.log. Ornith batched
-# needs transformers 5.15 (agnes-ref-img; ornith_ref.layer_major refuses another version).
+# needs transformers 5.24 (b70-oracle:latest; ornith_ref.layer_major refuses another version).
 # Qwen3.8 (qwen, ESTIMATED from the test machine's fp32 rate and memory bandwidth, not measured): a prompt pass
 # (960-2990 ids, mean ~1900) ~2-4 min, a decode step ~5-8 s (10 of 64 layers re-read, every bf16
 # weight upcast to fp32 per call), up to 384 steps a scenario - ~10-16 h the set, one scenario at a
@@ -110,7 +109,7 @@
 # directory instead of the HF cache's), NEW_TOKENS, KWARGS (the template variables, JSON;
 # default make_set.py's), IMAGE, MEM,
 # ORACLE_THREADS (12), INK_THREADS, PYTHON (inkling only), HF_CACHE, FORCE, BATCH (auto; qwen: ignored), RESIDENT (auto), ONLY, NAME, FOREGROUND; qwen4exp only:
-# TOK_DIR (the original's small files for `set`), SITE, Q4_LAYERS, Q4_PLE.
+# TOK_DIR (the original's small files for `set`), Q4_LAYERS, Q4_PLE.
 set -eu
 cd "$(dirname "$0")/../.."
 m=${1:-}
@@ -213,15 +212,10 @@ else
 fi
 done_file=DONE
 
-# qwen4exp: transformers 5.19.0 from the site directory first on PYTHONPATH (made in the container
-# once by tools/oracle/qwen4exp_env.sh - pip --no-deps --target, the image never changed), the
-# reference's knobs passed through.
+# qwen4exp: the reference's knobs passed through.
 pre=""
 q4env=()
 if [ "$m" = qwen4exp ]; then
-  SITE=${SITE:-${B70_DATA:?set B70_DATA, the data root}/oracle-out/flash-next/python-site}
-  [[ "$SITE" =~ ^[A-Za-z0-9_./-]+$ ]] || { echo "a4_ref: SITE=$SITE" >&2; exit 2; }
-  pre="tools/oracle/qwen4exp_env.sh $SITE > /dev/null && export PYTHONPATH=$SITE && "
   for v in Q4_LAYERS Q4_PLE; do
     x=${!v:-}
     [ -n "$x" ] || continue

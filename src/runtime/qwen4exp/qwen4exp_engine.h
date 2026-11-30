@@ -15,6 +15,7 @@
 #include "l0/fence.h"
 #include "l0/memory.h"
 #include "l0/queue.h"
+#include "l0/sync_event.h"
 #include "loader/qwen4exp_loader.h"
 #include "runtime/buffer_sizes.h"   // KvCache (device-free)
 #include "runtime/capture.h"
@@ -23,6 +24,7 @@
 #include "runtime/pipeline_engine.h"   // PipelineOptions, PipelineLink (unchanged)
 #include "runtime/qwen4exp/qwen4exp_buffers.h"
 #include "runtime/qwen4exp/qwen4exp_capture.h"   // ListSpec, MtpBinding
+#include "runtime/qwen4exp/qwen4exp_ple_stage.h"
 #include "runtime/tap_drafter.h"
 
 // Qwen3.8-Flash-Next's decode loop - runtime::Engine's contract (KolibriEngine's arrangement) on one
@@ -183,6 +185,13 @@ class Qwen4ExpEngine {
   void drop_next_handoff() { drop_next_ = true; }
   // The PLE table's device read-back at construction: pages checked (q4_ple_check).
   size_t ple_pages_checked() const { return ple_pages_checked_; }
+  // --ple-table ssd (the model loaded with its PLE reader): every step's PLE q rows are read from the drive right before
+  // its submit (the request's Q4PleStage; the rows whose ids exist earlier - the next token at commit, each draft as it
+  // is made - are read ahead), and each prompt chunk's before its walk. On: after every step the card's ids_out rows
+  // are read back and compared with the ids the host read (b70-decode's check; one small copy a step) - steps
+  // compared and those that differed.
+  void check_ple_ids(bool on) { ple_check_ = on; }
+  std::pair<uint64_t, uint64_t> ple_id_checks() const { return {ple_checked_, ple_mismatched_}; }
   // The expert tier's device read-back at construction (the table form): block words read through each device's
   // table and held to the checkpoint's (q4_expert_check over loader::Q4DevicePart::check_*); 0 in the direct form.
   size_t expert_words_checked() const { return expert_words_checked_; }
@@ -375,7 +384,8 @@ class Qwen4ExpEngine {
   CapturedStep& active(uint32_t dev) const;
   // One step over every device's list `lists[dev]` (the hand-off, the bounds, the Control mirror) - step_once's
   // body; the plain step, the verify lists.
-  void submit(const std::vector<CapturedStep*>& lists);
+  // `wide`: a wide-form list (its rows' ids in Control::wide_cur; --ple-table ssd stages them from there).
+  void submit(const std::vector<CapturedStep*>& lists, bool wide = false);
   // a snapshot run's device bytes (the GDN state's live slot with the MTP head).
   uint8_t* snap_ptr(const SnapRun& r) const;
   void settle_all(const char* what);
@@ -418,6 +428,8 @@ class Qwen4ExpEngine {
     bool rings = false;       // the last verify was a wide-form list: its commit runs the commit list
     std::vector<uint32_t> draft_ids;
     [[=gs::Outside("pinned host memory: outside the device plan")]] std::unique_ptr<l0::Mem> host_rows;
+    std::unique_ptr<Q4PleStage> ple;   // --ple-table ssd: the request's staged PLE rows (null: the table in host memory)
+    std::unique_ptr<l0::SyncEvent> ple_ready;   // and the event its lists wait on before the gather (the host signals it)
   };
   std::vector<std::unique_ptr<Seq>> seqs_;
   uint32_t seq_ = 0;   // the selected request
@@ -439,6 +451,11 @@ class Qwen4ExpEngine {
   std::vector<std::unique_ptr<l0::Mem>> inj_rows_;
   bool drop_next_ = false, injected_ = false;
   size_t ple_pages_checked_ = 0, expert_words_checked_ = 0;
+  bool ple_check_ = false;
+  uint64_t ple_checked_ = 0, ple_mismatched_ = 0;
+  // --ple-table ssd: the prompt chunks' staged PLE rows, a slot each (host [C][16][160]; lazy)
+  [[=gs::Outside("--ple-table ssd: the prompt chunks' staged PLE rows, host memory outside the device plan")]]
+  std::vector<std::unique_ptr<l0::Mem>> ple_chunks_;
   double last_tok_per_s_ = 0.0, last_gen_ms_ = 0.0, last_fence_ms_ = 0.0;
   BlockHook block_hook_;           // empty = no hook (uniform chunks)
   PrefillInjector pf_inject_;      // the injected run's lists on prefill

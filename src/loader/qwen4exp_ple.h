@@ -41,8 +41,9 @@ struct Q4PleHost {
   size_t q_bytes(uint32_t h) const { return size_t(rows(h)) * dim_; }
   size_t s_bytes(uint32_t h) const { return size_t(rows(h)) * q4_ple_scale_bytes(scale_); }
   size_t bytes() const;   // every head's q + s
+  size_t scale_bytes() const;   // every head's s (--ple-table ssd pins only these)
   // Head h's q and s rows from the disk into `q_dst` / `s_dst` (SafetensorsSet::read_into, `readers` threads).
-  void read(uint32_t h, void* q_dst, void* s_dst, unsigned readers) const;
+  void read(uint32_t h, void* q_dst, void* s_dst, unsigned readers) const;   // q_dst null: the scales only
   // Row r of head h's q and s bytes, one pread each (the load's sampled comparison).
   void read_row(uint32_t h, uint64_t r, int8_t* q_dst, void* s_dst) const;
   // Row r of head h as bf16(float(q) x float(s)) - the reference's dequant (the test's and check).
@@ -77,6 +78,8 @@ void check_q4_ple_host_fit(size_t table_bytes, size_t mem_available);
 // prefix cache, together within MemAvailable less the same 16 GiB margin. q4_host_fits is the rule (`mem_available`
 // 0 = unknown: fits); check_q4_host_fit throws naming each part, the sum and MemAvailable.
 bool q4_host_fits(size_t pinned_bytes, size_t mem_available);
+// The PLE table's pinned host bytes: the whole table, or under --ple-table ssd its scales and the reader's row cache.
+size_t q4_ple_pinned_bytes(const Q4PleHost& h, bool ssd);
 void check_q4_host_fit(size_t ple_bytes, size_t mirror_bytes, size_t prefix_bytes, size_t mem_available);
 // MemAvailable from /proc/meminfo in bytes; 0 when unreadable (not Linux).
 size_t q4_mem_available();
@@ -94,8 +97,8 @@ inline uint64_t q4_ple_tag(uint32_t range, uint64_t page) {
 }
 
 struct Q4PleTable {                        // 16 host-USM ranges (q) + 16 (scales); device-visible
-  std::vector<std::unique_ptr<l0::Mem>> q, s;
-  std::unique_ptr<l0::Mem> ptrs;           // device u64 [32]: q[0..15], s[0..15] - the kernel's table
+  std::vector<std::unique_ptr<l0::Mem>> q, s;   // q empty under --ple-table ssd (the rows stay on the drive)
+  std::unique_ptr<l0::Mem> ptrs;           // device u64 [32]: q[0..15] (0 without them), s[0..15] - the kernel's table
   size_t bytes = 0;
   Q4PleScale scale = Q4PleScale::F32;
   uint64_t tag_checksum = 0;               // host-side: the sum of the tags written and read back
@@ -116,7 +119,9 @@ Q4PleTable load_q4_ple(l0::Context& ctx, const model::Qwen4ExpDesc& d, const std
 // load_q4_ple in two halves, so that the file's 52 GB are read while the layers load: q4_ple_alloc checks `h` and
 // allocates the ranges and the device pointer table (Level Zero, the loader's thread); q4_ple_fill tags, reads the
 // rows from the disk, compares and records (no Level Zero: any thread). `h` outlives both.
-Q4PleTable q4_ple_alloc(l0::Context& ctx, const model::Qwen4ExpDesc& d, const Q4PleHost& h);
+// `ssd` (--ple-table ssd): the scale ranges only - the q rows are read from the drive at each step
+// (loader/qwen4exp_ple_reader.h) - and the host fit counts them alone.
+Q4PleTable q4_ple_alloc(l0::Context& ctx, const model::Qwen4ExpDesc& d, const Q4PleHost& h, bool ssd = false);
 void q4_ple_fill(Q4PleTable& t, const Q4PleHost& h);
 
 }  // namespace loader

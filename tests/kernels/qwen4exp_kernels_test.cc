@@ -688,6 +688,39 @@ void ple_tests(Dev& d) {
       report(name + " rows", de);
       report(name + " the id ring", dr);
     }
+    // --ple-table ssd's staged form: the same ids, the q rows staged by the host at [m][16][160] (the reader's
+    // layout), the scales through the same table - e, ids_out and the ring bitwise the table form's, M = 1 and 4
+    for (uint32_t M : {1u, 4u}) {
+      if (!bf16_scale) break;   // the staged binaries are bf16-scale only (the shipped table's)
+      const std::string tn = qk::ple_gather_variant(M, true), sn = qk::ple_gather_variant(M, true, true);
+      l0::Module tm(d.ctx, kernels::path(tn)), sm(d.ctx, kernels::path(sn));
+      Ctl ct(d.ctx), cs(d.ctx);
+      l0::Mem rt = d.filled(16 * 4, 0xDEADBEEFu), rs = d.filled(16 * 4, 0xDEADBEEFu);
+      l0::Mem et = d.zeros(size_t(M) * D * 2), es = d.zeros(size_t(M) * D * 2);
+      l0::Mem it = d.zeros(size_t(M) * 16 * 8), is = d.zeros(size_t(M) * 16 * 8);
+      l0::Mem staged(d.ctx, l0::MemKind::Host, size_t(M) * 16 * qk::kPleDim);
+      Diff de2, di2, dr2;
+      for (uint32_t pos = 0; pos + M <= 21; pos += M) {
+        ct.at(pos, M);
+        cs.at(pos, M);
+        for (uint32_t m = 0; m < M; ++m) ct.c->cur_token[m] = cs.c->cur_token[m] = seq[pos + m];
+        for (uint32_t m = 0; m < M; ++m) {   // the host's ids of row m (the kernel's history rule) and its rows
+          const loader::Q4PleHistory hh = qr::ple_history(pos + m, [&](uint32_t t) { return seq[t]; });
+          const std::array<uint64_t, 16> id = loader::q4_ple_ids(hh.t0, hh.t1, hh.t2, mult, sizes, offs);
+          for (uint32_t h = 0; h < 16; ++h)
+            std::memcpy(staged.as<int8_t>() + (size_t(m) * 16 + h) * qk::kPleDim,
+                        q[h]->as<int8_t>() + (id[h] - offs[h]) * qk::kPleDim, qk::kPleDim);
+        }
+        launch(d, tm, "q4_ple_gather", qk::kPleWg, {qk::kPleHeads, M, 1}, {ct.m, rt, pb, kcb, et, it});
+        launch(d, sm, "q4_ple_gather", qk::kPleWg, {qk::kPleHeads, M, 1}, {cs.m, rs, pb, kcb, es, is, staged});
+        de2.all(d.read<uint16_t>(es, size_t(M) * D), d.read<uint16_t>(et, size_t(M) * D), size_t(pos) * D);
+        di2.all(d.read<uint64_t>(is, size_t(M) * 16), d.read<uint64_t>(it, size_t(M) * 16), size_t(pos) * 16);
+        dr2.all(d.read<uint32_t>(rs, 16), d.read<uint32_t>(rt, 16));
+      }
+      report(sn + " rows against " + tn + "'s (positions 0..20, staged q rows)", de2);
+      report(sn + " ids", di2);
+      report(sn + " the id ring", dr2);
+    }
     // q4_ple_check: the tags, then the data's first words, through the pointer table
     {
       std::vector<uint32_t> first(33, 0);

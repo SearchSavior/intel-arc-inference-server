@@ -58,10 +58,12 @@ class Walk {
   Walk(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefillScratch& s, const loader::Q4LoadedModel& m,
        const loader::Q4DevicePart& part, Qwen4ExpBuffers& b, uint32_t pos, uint32_t C, const l0::Mem* injected,
        bool two_cards, const Qwen4ExpMtpPrefill* mtp, const Control* ctl, const uint32_t* ids, const Q4TpPrefill* tp,
-       const Q4PfRing* ring, const Q4PfOwnRows* own = nullptr, const Q4PfTaps* taps = nullptr)
+       const Q4PfRing* ring, const Q4PfOwnRows* own = nullptr, const Q4PfTaps* taps = nullptr,
+       const void* ple_stage = nullptr)
       : cx_(cx), kc_(kc), s_(s), m_(m), part_(part), d_(m.desc), c_(tp ? *tp->card : m.desc), b_(b), pos_(pos), C_(C),
         injected_(injected), two_(two_cards), dense_(pf_dense_rows(pos, C)), mtp_(mtp), ctl_(ctl),
-        ids_(ids), tp_(tp), ring_(ring), own_(own), taps_(taps), split_(tp && tp_split_rows(pos, C)), ctrl_(ctl), rows_(C),
+        ids_(ids), tp_(tp), ring_(ring), own_(own), taps_(taps), ple_stage_(ple_stage), split_(tp && tp_split_rows(pos, C)),
+        ctrl_(ctl), rows_(C),
         R_(s.rows), wide_(C > kPfC) {}
 
   void run() {
@@ -341,13 +343,20 @@ class Walk {
       combine(src_, false, nullptr);   // _Y_NN (tp: _S2_NN)
     }
     const bool bf16s = m_.ple.scale == loader::Q4PleScale::Bf16;
-    // q4_ple_gather(ctrl, ids_ring, ptrs, consts, e, ids_out, ids) _PF, grid (16 heads, C): e into x
-    l0::Kernel& pg = kc_(kq::pf_ple_gather_variant(bf16s, R_), "q4_ple_gather");
+    require(!m_.ple.q.empty() || ple_stage_, "the PLE table's q rows are on the drive but the chunk has no staged rows");
+    // q4_ple_gather(ctrl, ids_ring, ptrs, consts, e, ids_out, ids) _PF, grid (16 heads, C): e into x; --ple-table ssd:
+    // the staged form (+ the chunk's rows the engine read from the drive)
+    l0::Kernel& pg = kc_(kq::pf_ple_gather_variant(bf16s, R_, ple_stage_ != nullptr), "q4_ple_gather");
     pg.indirect_host();   // the PLE table's host-USM ranges are reached through m_.ple.ptrs
-    launch(pg, d_.ple_heads, C_, 1,
-           {PtrArg(ctrl()), PtrArg(b_.ple_ids_ring()), PtrArg(tp_ ? tp_->ple_ptrs : m_.ple.ptrs->ptr()),
-            PtrArg(b_.ple_consts.ptr()),
-            PtrArg(s_.x.ptr()), PtrArg(s_.ple_ids.ptr()), PtrArg(ids_)});
+    const void* ptrs = tp_ ? tp_->ple_ptrs : m_.ple.ptrs->ptr();
+    if (ple_stage_)
+      launch(pg, d_.ple_heads, C_, 1,
+             {PtrArg(ctrl()), PtrArg(b_.ple_ids_ring()), PtrArg(ptrs), PtrArg(b_.ple_consts.ptr()), PtrArg(s_.x.ptr()),
+              PtrArg(s_.ple_ids.ptr()), PtrArg(ids_), PtrArg(ple_stage_)});
+    else
+      launch(pg, d_.ple_heads, C_, 1,
+             {PtrArg(ctrl()), PtrArg(b_.ple_ids_ring()), PtrArg(ptrs), PtrArg(b_.ple_consts.ptr()), PtrArg(s_.x.ptr()),
+              PtrArg(s_.ple_ids.ptr()), PtrArg(ids_)});
     const loader::Q4PleOffsets o = loader::q4_ple_offsets(d_);
     require(o.norm_query == o.norm_key + size_t(d_.hc_n()) * 4 && o.norm_conv == o.norm_query + size_t(d_.hc_n()) * 4 &&
                 o.conv == o.norm_conv + size_t(d_.hc_n()) * 4,
@@ -794,6 +803,7 @@ class Walk {
   const Q4PfRing* ring_;            // the host-memory experts read ahead, or null (read in place)
   const Q4PfOwnRows* own_;          // the pp pair's first chunk's own rows, or null (the scratch's)
   const Q4PfTaps* taps_;            // the drafter's taps of this chunk, or null
+  const void* ple_stage_;           // --ple-table ssd: the chunk's staged PLE q rows ([C][16][160], host), or null
   int pending_layer_ = -1;          // the layer whose output the next combine of a MoE's y materialises
   const bool split_;                // tp: the indexer split by rows on this chunk (tp_split_rows)
   bool attend_ = false;             // tp: the unit's QSA layer attends in tp_rest, after the peer's selection rows
@@ -851,8 +861,8 @@ size_t Qwen4ExpPrefillScratch::bytes() const { return gs::buffer_bytes<l0::Mem, 
 void prefill_chunk(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefillScratch& s, const loader::Q4LoadedModel& m,
                    const loader::Q4DevicePart& part, Qwen4ExpBuffers& b, uint32_t pos, uint32_t C,
                    const l0::Mem* injected, bool two_cards, const Qwen4ExpMtpPrefill* mtp, const Control* ctl,
-                   const uint32_t* ids, const Q4PfRing* ring, const Q4PfTaps* taps) {
-  Walk(cx, kc, s, m, part, b, pos, C, injected, two_cards, mtp, ctl, ids, nullptr, ring, nullptr, taps).run();
+                   const uint32_t* ids, const Q4PfRing* ring, const Q4PfTaps* taps, const void* ple_stage) {
+  Walk(cx, kc, s, m, part, b, pos, C, injected, two_cards, mtp, ctl, ids, nullptr, ring, nullptr, taps, ple_stage).run();
 }
 
 void prefill_pair_pp(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefillScratch& s,
@@ -866,7 +876,7 @@ void prefill_pair_pp(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPre
   for (uint32_t h = 0; h < n; ++h) {
     const Q4PfChunk& c = chunks[h];
     w[h].emplace(cx, kc, s, m, part, b, c.pos, c.C, c.injected, two_cards, c.mtp, c.ctl, c.ids, nullptr, c.ring,
-                 c.own, c.taps);
+                 c.own, c.taps, c.ple_stage);
   }
   for (uint32_t l = part.first; l < part.end; ++l)
     for (uint32_t h = 0; h < n; ++h) {
@@ -887,7 +897,7 @@ void prefill_pair_tp(const loader::Q4LoadedModel& m, const std::array<std::array
         throw std::runtime_error("runtime::qwen4exp::prefill_pair_tp: chunk " + std::to_string(h) + ", card " +
                                  std::to_string(r));
       w[h][r].emplace(*k.cx, *k.kc, *k.s, m, *k.part, *k.b, pos[h], C[h], nullptr, false, k.mtp, k.ctl, k.ids, k.tp,
-                      k.ring, nullptr, k.taps);
+                      k.ring, nullptr, k.taps, k.ple_stage);
     }
   // From one host thread, a unit at a time (Q4TpChunk's rule): for unit u, chunk A then chunk B on each card,
   // each preceded by its wait for the chunk's crossing of unit u - 1 (appended after the peer's copy that signals it).
@@ -1083,6 +1093,7 @@ Q4LendState::Q4LendState(l0::Context& c, const loader::Q4DevicePart& part, const
   if (tier.rank.empty()) return;
   const size_t gu = loader::q4_gate_up_block_bytes(card), dn = loader::q4_down_block_bytes(card);
   size_t r = 0, off = 0;   // the region and the offset in it the next block goes to
+  bool keep = true;        // the expert's blocks so far all in kept regions
   const auto place = [&](size_t bytes) -> void* {
     while (r < regions.size() && off + bytes > regions[r].bytes) {
       ++r;
@@ -1091,9 +1102,11 @@ Q4LendState::Q4LendState(l0::Context& c, const loader::Q4DevicePart& part, const
     if (r == regions.size()) return nullptr;
     void* p = static_cast<uint8_t*>(regions[r].ptr) + off;
     off += (bytes + 255) / 256 * 256;
+    keep = keep && regions[r].keep;
     return p;
   };
   std::vector<uint32_t> next(n, 0);   // each layer's position in its rank
+  std::vector<size_t> kept_rows;      // the rows of the experts in kept regions
   for (bool any = true; any;) {
     any = false;
     for (uint32_t i = 0; i < n; ++i) {
@@ -1102,43 +1115,86 @@ Q4LendState::Q4LendState(l0::Context& c, const loader::Q4DevicePart& part, const
       if (next[i] == E) continue;
       const uint32_t e = rk[next[i]++];
       const size_t a = size_t(i) * 2 * E + e, b = a + E;   // its gate||up and down rows
+      keep = true;
       void* pg = place(gu);
       void* pd = pg ? place(dn) : nullptr;
-      if (!pd) return;   // the scratch is full
-      copies.push_back({pg, reinterpret_cast<const void*>(orig[a]), gu});
-      copies.push_back({pd, reinterpret_cast<const void*>(orig[b]), dn});
+      if (!pd) {   // the scratch is full
+        any = false;
+        break;
+      }
+      copies.push_back({pg, reinterpret_cast<const void*>(orig[a]), gu, keep});
+      copies.push_back({pd, reinterpret_cast<const void*>(orig[b]), dn, keep});
       lent[a] = reinterpret_cast<uint64_t>(pg);
       lent[b] = reinterpret_cast<uint64_t>(pd);
+      if (keep) kept_rows.push_back(a), kept_rows.push_back(b);
       ++n_;
       any = true;
     }
   }
+  kept = orig;
+  for (size_t x : kept_rows) kept[x] = lent[x];
+  k_ = uint32_t(kept_rows.size() / 2);
+}
+void Q4LendState::append_batch() {
+  ev->host_reset(0);
+  size_t bytes = 0;
+  for (; next_ < copies.size() && bytes < kLendBatchBytes; ++next_) {
+    const Copy& c = copies[next_];
+    if (filling_from_ == State::Kept && c.kept) continue;   // in place
+    ZE_CHECK(zeCommandListAppendMemoryCopy(list, c.dst, c.src, c.bytes, nullptr, 0, nullptr));
+    bytes += c.bytes;
+  }
+  ZE_CHECK(zeCommandListAppendBarrier(list, ev->handle(0), 0, nullptr));
 }
 void Q4LendState::fill() {
-  if (copies.empty() || state != State::Idle) return;
-  ev->host_reset(0);
-  for (const Copy& c : copies) ZE_CHECK(zeCommandListAppendMemoryCopy(list, c.dst, c.src, c.bytes, nullptr, 0, nullptr));
-  ZE_CHECK(zeCommandListAppendBarrier(list, ev->handle(0), 0, nullptr));
+  if (copies.empty() || (state != State::Idle && state != State::Kept)) return;
+  filling_from_ = state;
+  next_ = 0;
+  append_batch();
   state = State::Filling;
 }
+bool Q4LendState::ready() const { return state == State::Filling && ev->signalled(0); }
 void Q4LendState::lend() {
-  if (state != State::Filling || !ev->signalled(0)) return;
+  if (!ready()) return;
+  if (next_ < copies.size()) {
+    append_batch();
+    return;
+  }
   l0::CmdList::immediate(ctx).copy(table, lent.data(), lent.size() * 8);
   state = State::Lent;
 }
-void Q4LendState::reclaim() {
-  if (state == State::Filling) ZE_CHECK(zeCommandListHostSynchronize(list, UINT64_MAX));
-  if (state == State::Lent) l0::CmdList::immediate(ctx).copy(table, orig.data(), orig.size() * 8);
-  state = State::Idle;
+void Q4LendState::reclaim(bool staged) {
+  if (state == State::Filling) {   // the batch in flight lands first: the table still holds what it held before the fill
+    ZE_CHECK(zeCommandListHostSynchronize(list, UINT64_MAX));
+    state = filling_from_;
+    // the kept regions' copies are the first 2 k_ (the lend places them first): in place once the fill passed them
+    if (!staged && state == State::Idle && next_ >= 2 * size_t(k_)) {
+      l0::CmdList::immediate(ctx).copy(table, kept.data(), kept.size() * 8);
+      state = State::Kept;
+    }
+  }
+  if (state == State::Idle) return;
+  if (staged) {
+    l0::CmdList::immediate(ctx).copy(table, orig.data(), orig.size() * 8);
+    state = State::Idle;
+  } else if (state == State::Lent) {
+    l0::CmdList::immediate(ctx).copy(table, kept.data(), kept.size() * 8);
+    state = State::Kept;
+  }
+}
+const std::vector<uint64_t>& Q4LendState::rows() const {
+  const State held = state == State::Filling ? filling_from_ : state;   // a running fill has not flipped the rows yet
+  return held == State::Lent ? lent : held == State::Kept ? kept : orig;
 }
 
 std::vector<Q4LendState::Region> lend_regions(const Qwen4ExpPrefillScratch& s, const Q4PfRingState* ring) {
   std::vector<Q4LendState::Region> r;
-  for (const l0::Mem* m : {&s.xg, &s.w, &s.h, &s.partials, &s.slab, &s.gdn, &s.o, &s.q16, &s.attn_out, &s.idx_f32,
-                           &s.xn, &s.x, &s.down_f32, &s.y})
-    r.push_back({m->ptr(), m->size()});
   if (ring)
-    for (const auto& b : ring->stage) r.push_back({b->ptr(), b->size()});
+    for (const auto& b : ring->stage) r.push_back({b->ptr(), b->size(), true});
+  r.push_back({s.w.ptr(), s.w.size(), true});
+  for (const l0::Mem* m : {&s.xg, &s.h, &s.partials, &s.slab, &s.gdn, &s.o, &s.q16, &s.attn_out, &s.idx_f32, &s.xn,
+                           &s.x, &s.down_f32, &s.y})
+    r.push_back({m->ptr(), m->size()});
   return r;
 }
 

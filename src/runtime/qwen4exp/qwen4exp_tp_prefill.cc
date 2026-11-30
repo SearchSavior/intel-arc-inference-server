@@ -207,8 +207,8 @@ void Qwen4ExpTpEngine::prepare_prefill() {
       for (uint32_t l = 0; l < d.layers; ++l) res += t.n_vram(l);
       const double all = double(d.layers) * d.experts;
       std::fprintf(stderr, "experts: card %u lends its idle prefill scratch to %u more experts' halves between prefills "
-                   "(resident f %.3f -> %.3f while decoding)\n", r, D.lend->experts(), res / all,
-                   (res + D.lend->experts()) / all);
+                   "(resident f %.3f -> %.3f while decoding; %u of them stay through a prompt under %u ids)\n", r,
+                   D.lend->experts(), res / all, (res + D.lend->experts()) / all, D.lend->kept_experts(), kPfRingMinRows);
     }
   }
   pf_lend_ = [this, ps] {
@@ -272,11 +272,14 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
   flush_projection();   // the ring takes the prompt's rows after a commit's
   prepare_prefill();
   Q4TpPrefillState& P = *pf_;
-  for (uint32_t r = 0; r < 2; ++r)   // the lent experts' rows back: this prefill overwrites the scratch
+  // the lent experts' rows back: this prefill overwrites the scratch - a prompt too short for the read ahead (no pair
+  // reaches kPfRingMinRows) not its buffers, whose experts stay lent
+  const bool staged = ids.size() >= kPfRingMinRows;
+  for (uint32_t r = 0; r < 2; ++r)
     if (Q4LendState* L = P.dev[r]->lend.get()) {
-      const bool was = L->state == Q4LendState::State::Lent;
-      L->reclaim();
-      if (cpu_ && was) cpu_->set_rows(r, L->orig);   // the CPU's copy of the rows
+      const std::vector<uint64_t>* was = &L->rows();
+      L->reclaim(staged);
+      if (cpu_ && was != &L->rows()) cpu_->set_rows(r, L->rows());   // the CPU's copy of the rows
     }
   std::array<Qwen4ExpMtpPrefill, kTpPfChunks> mp;   // the head's pass on card 1, a chunk each (qwen4exp_prefill.h)
   if (mtp_)
@@ -356,6 +359,37 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
                                : 0;
   const size_t tap_row = drafter_ ? drafter_->tap_layers().size() * size_t(d.hidden) * 2 : 0;
   uint32_t last_C = 0, last_h = 0;
+  // --ple-table ssd: chunk j's PLE q rows read from the drive into slot j % 4 (host; both cards read it), the next pair's
+  // while the cards run the current one (its slots are the pair before's, drained).
+  constexpr uint32_t kPleSlots = 2 * kTpPfChunks;
+  std::vector<uint32_t> ple_pos;   // every chunk's position (the loop's own chunking, ahead of it)
+  for (size_t o = 0; ple_ && o < ids.size();) {
+    ple_pos.push_back(base + uint32_t(o));
+    o += prefill_chunk_rows(ple_pos.back(), ids.size() - o, chunk, hooked, kBlock, /*wide_stride=*/true, kPrefillTail);
+  }
+  if (ple_ && ple_chunks_.empty())
+    for (uint32_t k = 0; k < kPleSlots; ++k)
+      ple_chunks_.push_back(std::make_unique<l0::Mem>(cards_[0]->ctx, l0::MemKind::Host,
+                                                      size_t(model_.pf_rows) * Q4PleStage::kHeads * Q4PleStage::kDim));
+  std::vector<uint64_t> ple_ticket(ple_pos.size(), 0);
+  const auto ple_issue = [&](uint32_t j) {
+    if (j >= ple_pos.size() || ple_ticket[j]) return;
+    const uint32_t end = j + 1 < ple_pos.size() ? ple_pos[j + 1] : base + uint32_t(ids.size());
+    ple_ticket[j] = ple_->chunk(base, ids.data(), ple_pos[j], end - ple_pos[j], ple_chunks_[j % kPleSlots]->as<uint8_t>());
+  };
+  const struct PleDrain {   // every issued read collected, also when a pair throws
+    Q4PleStage* ple;
+    std::vector<uint64_t>& t;
+    ~PleDrain() {
+      for (uint64_t& k : t)
+        if (k && k != ~0ull) try {
+            ple->collect(k);
+          } catch (...) {
+          }
+    }
+  } ple_drain{ple_.get(), ple_ticket};
+  for (uint32_t j = 0; j < std::min<size_t>(kPleSlots, ple_pos.size()); ++j) ple_issue(j);
+  uint32_t ple_j = 0;   // the pair's first chunk
   for (size_t off = 0; off < ids.size();) {
     uint32_t pos[kTpPfChunks], C[kTpPfChunks], n = 0;
     for (size_t o = off; n < kTpPfChunks && o < ids.size(); ++n) {
@@ -380,6 +414,15 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
     for (uint32_t h = 0; h < n; ++h)
       for (uint32_t r = 0; r < 2; ++r)
         if (P.dev[r]->ring && ring) rv[h][r] = P.dev[r]->ring->view(h == 0, h + 1 == n);
+    const void* ple_rows[kTpPfChunks] = {};
+    for (uint32_t h = 0; ple_ && h < n; ++h) {
+      const uint32_t j = ple_j + h;
+      if (ple_pos[j] != pos[h]) throw std::logic_error("runtime::qwen4exp::Qwen4ExpTpEngine::prefill: the PLE chunks moved");
+      ple_issue(j);
+      ple_->collect(ple_ticket[j]);
+      ple_ticket[j] = ~0ull;   // collected
+      ple_rows[h] = ple_chunks_[j % kPleSlots]->ptr();
+    }
     for (uint32_t h = 0; h < n; ++h) {
       for (uint32_t r = 0; r < 2; ++r) {
         Q4TpPrefillState::Dev& D = *P.dev[r];
@@ -394,7 +437,7 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
         rc->n_active = r == 1 ? C[h] - tp_rows_cut(C[h]) : tp_rows_cut(C[h]);
         k[h][r] = {&D.cx, &D.kc, &D.s, &model_.parts[r], &cards_[r]->buffers, c, D.ids_at(h), &D.tp[h],
                    mtp_ && r == 1 ? &mp[h] : nullptr, D.ring && ring ? &rv[h][r] : nullptr,
-                   drafter_ && r == 1 ? &taps[h] : nullptr};
+                   drafter_ && r == 1 ? &taps[h] : nullptr, ple_rows[h]};
       }
       if (mtp_) {   // the head's pass covers positions pos - 1 .. pos + C - 2 (from 0 at pos 0)
         Control* hc = P.dev[1]->hctl->as<Control>() + h;
@@ -411,6 +454,11 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
       broken_ = true;
       throw;
     }
+    if (ple_) {   // the next pair's rows while the cards run this one
+      ple_issue(ple_j + n);
+      ple_issue(ple_j + n + 1);
+    }
+    ple_j += n;
     drain(pos[0], n == 2 ? "pair" : "chunk");
     for (uint32_t h = 0; drafter_ && h < n; ++h)   // the chunks' tapped rows into the drafter's ring
       if (taps[h].r0 < C[h]) drafter_project(taps[h].dst, pos[h] + taps[h].r0, C[h] - taps[h].r0);
@@ -426,6 +474,7 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
       block_hook_(end, true);
     }
   }
+  if (ple_) ple_->note(base, ids.data(), uint32_t(ids.size()));
   if (mtp_) {   // the head's Control as the last chunk left it
     const Control& h = *(P.dev[1]->hctl->as<Control>() + last_h);
     mtp_->hctl.as<Control>()->pos = h.pos;

@@ -207,7 +207,8 @@ int main(int argc, char** argv) {
   l0::Context c1(c0, 1u);
   std::vector<l0::Context*> ctx = {&c0, &c1};
   const std::array<size_t, runtime::kPpDevices> dev{c0.memory_bytes(), c1.memory_bytes()};
-  const cq::Settled s = cq::settle(full, a, dev, a.path);
+  const loader::Q4PleHost ple(loader::q4_ple_dir(loader::resolve_snapshot(a.path)));
+  const cq::Settled s = cq::settle(full, a, dev, a.path, ple);
   loader::Q4LoadedModel model = [&] {
     cli::StdoutToStderr redirect;
     return loader::load_qwen4exp(ctx, a.path, s.max_len, s.placement, a.lm_head, 0, true, s.tier ? &*s.tier : nullptr,

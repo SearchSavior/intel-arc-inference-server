@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """the Qwen3.8-Flash-Next golden prompts - short (QSA dense) and four past the QSA cut.
 
-    PYTHONPATH=<5.19.0 site> python3 tools/oracle/qwen4exp_prompts.py <tokenizer dir> [--out tests/golden/prompts]
+    python3 tools/oracle/qwen4exp_prompts.py <tokenizer dir> [--out tests/golden/prompts]
                                                                        [--check]
 
 <tokenizer dir> holds the ORIGINAL checkpoint's tokenizer.json, tokenizer_config.json and chat_template.jinja

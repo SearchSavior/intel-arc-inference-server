@@ -27,13 +27,25 @@ inline void tp_record(__global uint* state, uint status, uint got, uint stamp, u
   }
 }
 
-// After a stale trailer: the loads until it reads `want` after all (a late stamp), ~0u if never within the bound (a
-// lost one), in state[6] for the first stale chunk.
+// After a stale trailer (tp_stamp's re-reads exhausted): the loads until it reads `want` after all, ~0u if never
+// within the bound (a lost one), in state[6] for the first stale chunk.
 inline void tp_late(__global uint* state, __global const uint* trailer, uint want, uint spin_limit) {
   uint i = 0u;
   while (SYS_LOAD(trailer, memory_order_acquire) != want && ++i < spin_limit) {
   }
   atomic_cmpxchg((volatile __global uint*)(state + 6), 0u, i < spin_limit ? i + 1u : ~0u);
+}
+
+// The chunk's stamp once its flag reads the call: a stale stamp is read again, up to `spin_limit` loads, before the wait
+// fails - the reader can see the flag before the stamp line it follows (two-card stress, qwen4exp_tp_wire_test
+// --stress: 1 list in ~55,000, at row 1, the stamp right on the next load; served tp MTP failed a request so). state[7]
+// counts the stamps read late this way. Returns the last stamp read.
+inline uint tp_stamp(__global uint* state, __global const uint* trailer, uint want, uint spin_limit) {
+  uint stamp = SYS_LOAD(trailer, memory_order_acquire);
+  if (stamp == want) return stamp;
+  for (uint i = 0u; stamp != want && i < spin_limit; ++i) stamp = SYS_LOAD(trailer, memory_order_acquire);
+  if (stamp == want) atomic_inc((volatile __global uint*)(state + 7));
+  return stamp;
 }
 
 // This chunk's next call number, and the counters of the rows this list does not run kept level with it.

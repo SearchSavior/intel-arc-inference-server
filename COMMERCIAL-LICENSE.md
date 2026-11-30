@@ -4,8 +4,8 @@
 terms in square brackets are filled in per agreement, and any clause may change in negotiation. Have a lawyer read
 the final text before signing.
 
-Without a signed agreement, the software is available only under the AGPL-3.0-only (see [LICENSE](LICENSE) and
-[LICENSING.md](LICENSING.md)).
+Without a signed agreement, the software is available only under the AGPL-3.0-only, except for earlier versions and
+third-party components, as described in [LICENSING.md](LICENSING.md) (see also [LICENSE](LICENSE)).
 
 ---
 
@@ -72,8 +72,18 @@ merger.]
 
 ## 9. Warranty
 
-The Software is provided as is. The Licensor does not warrant that it is free of errors, fit for a particular
-purpose, or uninterrupted in operation, to the extent the law allows such an exclusion.
+The Licensor's warranty follows the statutory law, with these limits:
+
+- The Licensor is responsible only for defects that are reproducible and that the Licensee reports in writing.
+- The Licensor cures a reported defect by a patch or a workaround within a reasonable time.
+- Performance figures (for example tokens per second) and compatibility with particular models, drivers or hardware
+  are not warranted.
+
+This section does not limit section 10.
+
+<!-- This clause is the one most worth a lawyer's review when a real deal appears. -->
+
+
 
 ## 10. Liability
 

@@ -16,7 +16,7 @@ namespace {
 
 // Rows of a head compared with the file after the copy: the first, the last and every 4096th, each read by its own
 // pread, 16 in flight (one at a time, ~156k random reads of a few bytes took 95 s of disk latency).
-size_t compare_rows(const Q4PleHost& h, uint32_t head, const int8_t* q, const uint8_t* s) {
+size_t compare_rows(const Q4PleHost& h, uint32_t head, const int8_t* q, const uint8_t* s) {   // q null: scales only
   const uint64_t n = h.rows(head);
   const size_t sb = q4_ple_scale_bytes(h.scale());
   std::vector<uint64_t> rows;
@@ -27,7 +27,7 @@ size_t compare_rows(const Q4PleHost& h, uint32_t head, const int8_t* q, const ui
     std::vector<int8_t> fq(h.dim());
     std::vector<uint8_t> fs(sb);
     h.read_row(head, r, fq.data(), fs.data());
-    if (std::memcmp(q + r * h.dim(), fq.data(), h.dim()) != 0 || std::memcmp(s + r * sb, fs.data(), sb) != 0)
+    if ((q && std::memcmp(q + r * h.dim(), fq.data(), h.dim()) != 0) || std::memcmp(s + r * sb, fs.data(), sb) != 0)
       throw std::runtime_error("load_q4_ple: head " + std::to_string(head) + " row " + std::to_string(r) +
                                " reads back different from the file after the copy into host USM");
   });
@@ -40,24 +40,24 @@ constexpr unsigned kQ4PleReaders = 4;
 
 }  // namespace
 
-Q4PleTable q4_ple_alloc(l0::Context& ctx, const model::Qwen4ExpDesc& d, const Q4PleHost& h) {
+Q4PleTable q4_ple_alloc(l0::Context& ctx, const model::Qwen4ExpDesc& d, const Q4PleHost& h, bool ssd) {
   const auto t0 = std::chrono::steady_clock::now();
   check_q4_ple(d, h);
   Q4PleTable t;
   t.scale = h.scale();
-  t.bytes = h.bytes();
+  t.bytes = ssd ? h.scale_bytes() : h.bytes();
   t.mem_before = q4_mem_available();
   check_q4_ple_host_fit(t.bytes, t.mem_before);
   const uint32_t H = h.heads();
   // Plain Host, not HostLocked, as the expert mirrors: locking waits for the two-card startup fix.
   for (uint32_t i = 0; i < H; ++i) {
-    t.q.push_back(std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, h.q_bytes(i), kQ4PlePage));
+    if (!ssd) t.q.push_back(std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, h.q_bytes(i), kQ4PlePage));
     t.s.push_back(std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, h.s_bytes(i), kQ4PlePage));
   }
   // The device pointer table: q[0..H), s[0..H) as u64 - what q4_ple_gather indexes by head.
   std::vector<uint64_t> ptrs(2 * H);
   for (uint32_t i = 0; i < H; ++i) {
-    ptrs[i] = reinterpret_cast<uint64_t>(t.q[i]->ptr());
+    ptrs[i] = ssd ? 0 : reinterpret_cast<uint64_t>(t.q[i]->ptr());
     ptrs[H + i] = reinterpret_cast<uint64_t>(t.s[i]->ptr());
   }
   t.ptrs = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, ptrs.size() * 8);
@@ -71,17 +71,19 @@ Q4PleTable q4_ple_alloc(l0::Context& ctx, const model::Qwen4ExpDesc& d, const Q4
 void q4_ple_fill(Q4PleTable& t, const Q4PleHost& h) {
   const auto t0 = std::chrono::steady_clock::now();
   const uint32_t H = h.heads();
-  const auto range = [&](uint32_t r) -> l0::Mem& { return r < H ? *t.q[r] : *t.s[r - H]; };
+  // the ranges in the pointer table's order: q[0..H) (none under --ple-table ssd), then s[0..H)
+  const uint32_t Q = uint32_t(t.q.size());
+  const auto range = [&](uint32_t r) -> l0::Mem& { return r < Q ? *t.q[r] : *t.s[r - Q]; };
   // 1. A tag at the start of every 2 MiB page of every range, then every tag read back: an allocation that aliased
   //    another's pages shows the later range's tag.
-  for (uint32_t r = 0; r < 2 * H; ++r) {
+  for (uint32_t r = 0; r < Q + H; ++r) {
     l0::Mem& m = range(r);
     for (uint64_t p = 0; p * kQ4PlePage + 8 <= m.size(); ++p) {
       const uint64_t tag = q4_ple_tag(r, p);
       std::memcpy(static_cast<uint8_t*>(m.ptr()) + p * kQ4PlePage, &tag, 8);
     }
   }
-  for (uint32_t r = 0; r < 2 * H; ++r) {
+  for (uint32_t r = 0; r < Q + H; ++r) {
     l0::Mem& m = range(r);
     for (uint64_t p = 0; p * kQ4PlePage + 8 <= m.size(); ++p) {
       uint64_t got = 0;
@@ -97,11 +99,11 @@ void q4_ple_fill(Q4PleTable& t, const Q4PleHost& h) {
   //    first word recorded.
   for (uint32_t i = 0; i < H; ++i) {
     const auto c0 = std::chrono::steady_clock::now();
-    h.read(i, t.q[i]->ptr(), t.s[i]->ptr(), kQ4PleReaders);
+    h.read(i, Q ? t.q[i]->ptr() : nullptr, t.s[i]->ptr(), kQ4PleReaders);
     t.copy_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count();
-    t.rows_checked += compare_rows(h, i, t.q[i]->as<int8_t>(), t.s[i]->as<uint8_t>());
+    t.rows_checked += compare_rows(h, i, Q ? t.q[i]->as<int8_t>() : nullptr, t.s[i]->as<uint8_t>());
   }
-  for (uint32_t r = 0; r < 2 * H; ++r) {
+  for (uint32_t r = 0; r < Q + H; ++r) {
     l0::Mem& m = range(r);
     for (uint64_t p = 0; p * kQ4PlePage + 8 <= m.size(); ++p) {
       uint64_t w = 0;

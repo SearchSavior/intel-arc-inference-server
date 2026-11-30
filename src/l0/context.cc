@@ -119,6 +119,15 @@ size_t device_memory(ze_device_handle_t dev) {
   return total;
 }
 
+uint32_t device_ip_version(ze_device_handle_t dev) {
+  ze_device_ip_version_ext_t ip{};
+  ip.stype = ZE_STRUCTURE_TYPE_DEVICE_IP_VERSION_EXT;
+  ze_device_properties_t props{};
+  props.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+  props.pNext = &ip;
+  return zeDeviceGetProperties(dev, &props) == ZE_RESULT_SUCCESS ? ip.ipVersion : 0;
+}
+
 std::vector<ze_device_handle_t> visible_gpus() {
   // A host without the Level Zero loader or Intel's GPU driver gets one plain sentence here, not a raw
   // ze_result: the release tarball ships neither, they come from the host's packages.
@@ -138,16 +147,12 @@ std::vector<ze_device_handle_t> visible_gpus() {
                              "installed on the host (or ZE_AFFINITY_MASK is hiding the cards)");
   return gpus;
 }
-}  // namespace
-
-size_t Context::memory_bytes() const { return device_memory(dev_); }
-
-std::vector<CopyEngine> Context::copy_engines() const {
+std::vector<CopyEngine> copy_engines_of(ze_device_handle_t dev) {
   uint32_t n = 0;
-  ZE_CHECK(zeDeviceGetCommandQueueGroupProperties(dev_, &n, nullptr));
+  ZE_CHECK(zeDeviceGetCommandQueueGroupProperties(dev, &n, nullptr));
   std::vector<ze_command_queue_group_properties_t> p(n);
   for (auto& q : p) q.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES;
-  ZE_CHECK(zeDeviceGetCommandQueueGroupProperties(dev_, &n, p.data()));
+  ZE_CHECK(zeDeviceGetCommandQueueGroupProperties(dev, &n, p.data()));
   std::vector<CopyEngine> e;
   for (uint32_t i = 0; i < n; ++i)
     if ((p[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY) &&
@@ -155,6 +160,13 @@ std::vector<CopyEngine> Context::copy_engines() const {
       for (uint32_t q = 0; q < p[i].numQueues; ++q) e.push_back({i, q});
   return e;
 }
+}  // namespace
+
+size_t Context::memory_bytes() const { return device_memory(dev_); }
+
+uint32_t Context::ip_version() const { return device_ip_version(dev_); }
+
+std::vector<CopyEngine> Context::copy_engines() const { return copy_engines_of(dev_); }
 
 std::vector<GpuInfo> Context::gpu_infos() {
   std::vector<GpuInfo> out;
@@ -167,6 +179,10 @@ std::vector<GpuInfo> Context::gpu_infos() {
     g.device_id = p.deviceId;
     g.name = p.name;
     g.xe_cores = p.numSlices * p.numSubslicesPerSlice;
+    g.eus = g.xe_cores * p.numEUsPerSubslice;
+    g.max_clock_mhz = p.coreClockRate;
+    g.ip_version = device_ip_version(d);
+    g.copy_engines = static_cast<uint32_t>(copy_engines_of(d).size());
     g.memory_bytes = device_memory(d);
     out.push_back(std::move(g));
   }
