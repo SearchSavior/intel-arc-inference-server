@@ -103,7 +103,10 @@ class SafetensorsSet {
 class LayerReadAhead {
  public:
   static constexpr unsigned kReaders = 4;
-  LayerReadAhead(const SafetensorsSet& set, const std::string& prefix, uint32_t layers);
+  // `skip` (optional): tensors left unread - their bytes come from elsewhere (a kept file); the repack does not read
+  // them.
+  LayerReadAhead(const SafetensorsSet& set, const std::string& prefix, uint32_t layers,
+                 const std::function<bool(const std::string& name)>& skip = {});
   ~LayerReadAhead();
   // Before layer l's repack (layer l - 1's is done): waits for its read (started here when it was not), gives layer
   // l - 1's memory back, then starts layer l + 1's.

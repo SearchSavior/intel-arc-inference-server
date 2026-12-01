@@ -582,6 +582,11 @@ class Walk {
   }
   void launch(l0::Kernel& k, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1) {
     require(!pending_entry_.empty(), "launch() without a preceding kernel()");
+    if (!copied_in_) {   // the host's control blocks in, before the list's first launch
+      for (const DFlashBuffers::Session& x : list_sessions())
+        if (x.dctl_host) step_.list.copy(x.dctl->ptr(), x.dctl_host->ptr(), x.dctl->size());
+      copied_in_ = true;
+    }
     l0::Event* event = nullptr;
     if (opt_.profile) {
       require(step_.kernel_count < opt_.profile->pool.capacity(), "the profile event pool is full");
@@ -600,8 +605,22 @@ class Walk {
                                             std::to_string(want) + " runtime::dflash's formula gives");
     require(step_.kernels.size() == step_.kernel_count && step_.labels.size() == step_.kernel_count,
             "a kernel went unlaunched or unlabelled");
+    for (const DFlashBuffers::Session& x : list_sessions())   // and the blocks back, after its last
+      if (x.dctl_host) {
+        step_.list.copy(x.dctl_host->ptr(), x.dctl->ptr(), x.dctl->size());
+        step_.list.copy(x.out_host->ptr(), x.out->ptr(), x.out->size());
+      }
     step_.list.close();
     return std::move(step_);
+  }
+
+  // the sessions whose control block and readback the list reads or writes: the batched lists' slots, else its own
+  std::vector<DFlashBuffers::Session> list_sessions() const {
+    const uint32_t n = ctrls_ ? uint32_t(ctrls_->size()) : rows_;
+    if (n == 0) return {s_};
+    std::vector<DFlashBuffers::Session> v;
+    for (uint32_t z = 0; z < n; ++z) v.push_back(b_.session(z));
+    return v;
   }
 
   l0::Context& ctx_;
@@ -622,6 +641,7 @@ class Walk {
   const float scale_ = float(1.0 / std::sqrt(double(d_.head_dim)));
   int layer_ = -1;
   std::string pending_entry_, pending_variant_;
+  bool copied_in_ = false;
 };
 
 }  // namespace

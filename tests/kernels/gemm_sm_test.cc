@@ -44,6 +44,7 @@
 #include "gemm_sm_ref.h"
 #include "gemv_ref.h"
 #include "kernels/kernels.h"
+#include "kernels/inkling2_kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/fence.h"
@@ -146,7 +147,8 @@ Bound bind_gemv(Dev& d, const kernels::SmallMTuning& t, uint32_t M) {
                                       : kernels::gemv_variant(M, t.K, t.N, t.S, t.layout);
   b.mod = std::make_unique<l0::Module>(d.ctx, kernels::path(v));
   b.k = std::make_unique<l0::Kernel>(*b.mod, t.layout == 2 ? "gemv_i8w" : "gemv");
-  b.k->group_size(64);
+  // Inkling's tap projections (K 2304, N 64) split K over the work-group: 64 columns x kTapKSplit lanes
+  b.k->group_size(t.layout == 2 && t.K == 2304 && t.N == 64 ? 64 * kernels::inkling2::kTapKSplit : 64);
   b.gx = t.N / 64;
   b.gy = t.layout == 2 ? 1 : t.S;
   b.S = t.layout == 2 ? 1 : t.S;

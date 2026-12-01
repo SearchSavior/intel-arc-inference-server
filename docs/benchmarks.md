@@ -12,8 +12,11 @@ Prefill, t/s:
 
 | setup | 32k-token prompt | 128k-token prompt |
 |---|---:|---:|
-| two cards `pp` | **3,415** | **2,918** |
-| two cards `tp` | 2,234 | 1,980 |
+| two cards `pp` | 5,524 | 5,213 |
+| two cards `pp`, int8 prompt pass + int8 KV (`--prefill-backend l0-int8 --kv-cache int8`) | **5,988** | **5,965** |
+| two cards `tp` | 5,450 | 4,777 |
+| two cards `tp`, int8 prompt pass + int8 KV | 5,806 | 5,091 |
+| two cards `pp`, PCIe 5.0 x16 + DDR5 (projected) | ~5,800-6,050 (~6,400-6,850 `l0-int8`) | ~5,450-5,700 (~6,200-6,500 `l0-int8`) |
 
 A short prompt (38-61 tokens, cold) gets its first token in 0.23-0.31 s on `pp` and 0.15-0.19 s on `tp`
 
@@ -22,11 +25,9 @@ Generation, t/s:
 | setup | code | prose | tool calls |
 |---|---:|---:|---:|
 | MTP, two cards `tp` | 109 | 76 | 98-121 |
-| DFlash 2, two cards `pp` (`--spec auto`) | 128 | 76 | 98-172 |
-| DFlash 2, two cards `tp` (`--spec auto`) | **136** | **87** | **113-190** |
-| DFlash 2, two cards `pp`, PCIe 5.0 x16 + DDR5 (projected) | ~137-147 | ~81-87 | ~105-198 |
-| DFlash 2, two cards `tp`, PCIe 5.0 x16 + DDR5 (projected) | ~143-148 | ~91-95 | ~119-207 |
-| MTP, two cards `tp`, PCIe 5.0 x16 + DDR5 (projected) | ~116-119 | ~81-83 | ~104-132 |
+| DFlash 2, two cards `pp` (`--spec auto`) | 126 | 85 | 101-170 |
+| DFlash 2, two cards `tp` (`--spec auto`) | **143** | **99** | **115-199** |
+| DFlash 2, two cards `pp`, PCIe 5.0 x16 + DDR5 (projected) | ~133-141 | ~89-94 | ~107-190 |
 
 Sampled at the model's own settings (each model's generation_config.json: temperature 1.0, top_p 0.95, top_k 20; 8 seeds a prompt, 256 tokens): DFlash 2, two cards `pp` code 98 / prose 64 / tool calls 88-122 t/s, two cards `tp` 102 / 67 / 95-141.
 
@@ -56,22 +57,22 @@ PCIe 5.0 x16, DDR5 and an AVX-512 CPU; prefill on `pp` gains up to ~1.25x
 
 | setup | code | prose | tool calls |
 |---|---:|---:|---:|
-| one card | 231.7 | 282.3 | 179.3 |
+| one card | 230.2 | 138.7 | 184.2 |
 | two cards `pp` | 221.6 | 286.0 | 181.7 |
-| two cards `tp` | 274.8 | 395.4 | 244.4 |
+| two cards `tp` | 297.8 | 155.0 | 247.4 |
 | 2 requests, two cards `replica` (total) | 351 | 452 | 286 |
 
 Sampled at the model's own settings (generation_config.json names temperature 1.0; top_p 0.95, top_k 50; 8 seeds a prompt, 256 tokens): DFlash 2, one card code 138 / prose 93 / tool calls 114-135 t/s, two cards `tp` 164 / 99 / 137-160.
 
 | prefill (`l0-int8`, int8 cache), t/s | 16k | 32k | 64k |
 |---|---:|---:|---:|
-| one card | 4,680 | 4,015 | 3,227 |
-| two cards `pp` | **7,332** | **7,036** | **5,941** |
-| two cards `tp` | 6,697 | 6,041 | 5,003 |
+| one card | 5,109 | 4,698 | 3,982 |
+| two cards `pp` | **7,892** | **7,923** | **7,213** |
+| two cards `tp` | 7,100 | 6,725 | 5,987 |
 
 | prefill (default `l0` pass, bf16 cache), t/s | 4k | 16k | 64k |
 |---|---:|---:|---:|
-| one card | 5,037 | 4,522 | 3,183 |
+| one card | 5,194 | 4,901 | 3,922 |
 
 ### Qwen3.8-27B
 
@@ -95,8 +96,8 @@ Generation, t/s (several requests: the total; llama-benchy tg128 after 4k / 32k 
 | MTP, 2 requests, two cards `replica` | 168 | 99 | 144 | |
 | MTP, 4 requests, two cards `replica` | 283 | 172 | 168 | |
 | MTP, 8 requests, two cards `replica` | 435 | 268 | 206 | |
-| DFlash, 1 request, one card | **168** | 68 | 120 | 94 / 83 / 55 (`--kv-cache int8`) |
-| DFlash, 1 request, two cards `tp` | 181 | 87 | 130 | **119** / **107** / 68 |
+| DFlash, 1 request, one card | 138 | 73 | 121 | 94 / 83 / 55 (`--kv-cache int8`) |
+| DFlash, 1 request, two cards `tp` | 220 | 99 | 134 | **119** / **107** / 68 |
 | DFlash, 2 requests, one card | 233 | 98 | 114 | |
 | DFlash, 4 requests, one card | **343** | 156 | 128 | |
 | DFlash, 2 requests, two cards `replica` | 304 | 126 | 151 | |
@@ -120,7 +121,7 @@ Generation with MTP, t/s (llama-benchy as above):
 
 | setup | code | prose | tool calls | llama-benchy |
 |---|---:|---:|---:|---:|
-| 1 request, one card | 320 | 341 | 287 | **196** / 126 / 62 |
+| 1 request, one card | 234 | 537 | 284 | **196** / 126 / 62 |
 | 2 requests, two cards `replica` (total) | **581** | **605** | **453** | |
 | 4 requests, one card | ~430 | | | |
 

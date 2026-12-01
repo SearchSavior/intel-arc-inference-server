@@ -266,6 +266,15 @@ class SlotsEngine : public server::BatchEngineIface {
     // Lookup inside MTP: a row the proposer answers verifies the lookup drafts whatever K its MTP policy chose (as the
     // lone row's EngineAdapter::lookup_run), within the rows the step's budget leaves - its K, then the rows the
     // scheduler's deal left unused.
+    const auto confirmed_store = [&](size_t i, std::vector<uint32_t> candidate, const std::vector<uint32_t>& head) {
+      if (candidate[0] != head[0] || candidate[1] != head[1]) return false;
+      rows[i].confirm->confirmed();
+      looked[i] = true;
+      ks[i] = static_cast<uint32_t>(candidate.size());
+      drafts[i] = std::move(candidate);
+      std::copy(drafts[i].begin(), drafts[i].end(), e_.control()->cur_token + 1);
+      return true;
+    };
     uint32_t spare = runtime::Engine::kMaxRows;
     for (const SpecRow& r : rows) spare = spare > r.k + 1 ? spare - (r.k + 1) : 0;
     for (size_t i = 0; i < rows.size(); ++i) {
@@ -289,6 +298,14 @@ class SlotsEngine : public server::BatchEngineIface {
       } else if (a.mtp_k() > 0) {
         ks[i] = std::min({r.k, a.mtp_k(), e_.max_verify_k()});
         if (ks[i] > 0) {
+          if (!r.sampling->greedy && ks[i] >= 2 && r.confirm && r.confirm->store_candidate) {
+            auto candidate = r.confirm->store_candidate(ks[i]);
+            if (!candidate.empty()) {
+              // Select the proposal before drawing from q, so the sampled head's fallback still uses all q draws.
+              e_.draft(2);
+              if (confirmed_store(i, std::move(candidate), e_.draft_ids())) continue;
+            }
+          }
           mtp.push_back(i);
           if (!r.sampling->greedy) {
             a.seed_rng(*r.sampling);
@@ -342,6 +359,11 @@ class SlotsEngine : public server::BatchEngineIface {
     for (size_t i : mtp) {
       e_.select(rows[i].slot);
       drafts[i] = e_.draft_ids();
+      const SpecRow& r = rows[i];
+      if (r.sampling->greedy && ks[i] >= 2 && r.confirm && r.confirm->store_candidate) {
+        auto candidate = r.confirm->store_candidate(ks[i]);
+        if (!candidate.empty()) confirmed_store(i, std::move(candidate), drafts[i]);
+      }
     }
     for (const auto& [row, k] : std::views::zip(rows, ks)) {
       ++adapters_.at(row.slot)->mtp_iters_at_k[k];

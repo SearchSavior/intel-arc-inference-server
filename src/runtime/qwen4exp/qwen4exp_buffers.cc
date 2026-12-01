@@ -23,8 +23,8 @@ size_t kv_rows_bytes(const model::Qwen4ExpDesc& d, uint32_t max_len) { return si
 #define Q4_SS scratch_sizes(scratch ? *scratch : d, len, mtp ? mtp_rows : kM)
 Qwen4ExpBuffers::Qwen4ExpBuffers(l0::Context& ctx, const model::Qwen4ExpDesc& d, const model::Q4Placement& p,
                                  uint32_t dev, uint32_t len, bool mtp, const model::Qwen4ExpDesc* scratch,
-                                 uint32_t mtp_rows)
-    : control(ctx, l0::MemKind::Shared, Q4_PS.control),
+                                 uint32_t mtp_rows, l0::MemKind control_kind)
+    : control(ctx, control_kind, Q4_PS.control),
       kv(ctx, l0::MemKind::Device, Q4_PS.kv),
       kv_scale(ctx, l0::MemKind::Device, Q4_PS.kv_scale),
       idx_keys(ctx, l0::MemKind::Device, Q4_PS.idx_keys),

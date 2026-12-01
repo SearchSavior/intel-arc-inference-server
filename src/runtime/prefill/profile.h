@@ -79,7 +79,8 @@ bool profile_enabled();
 // `cx.wait()`, timed into `p` when profiling is on and a bare wait otherwise.
 void timed_wait(Context& cx, Phase p);
 // A wait the walk pays ONLY to close a phase for the instrument. A no-op when
-// profiling is off, so the unprofiled walk is exactly the walk A24 describes.
+// profiling is off, so the unprofiled walk is exactly the walk A24 describes, and on a
+// list whose phase waits are off (Context::set_phase_waits: a tp wavefront).
 void profile_wait(Context& cx, Phase p);
 
 // Zero the accumulators (the CLI does this before the run it reports).

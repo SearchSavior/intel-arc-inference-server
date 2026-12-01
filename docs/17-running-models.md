@@ -40,6 +40,8 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | `--prefix-split-last` | off | for chat clients that drop the reasoning (opencode): the next turn is a prefix cache hit exactly where it diverges. On for agentic sessions, off for benchmarks |
 | `--host H`, `--port P` | `0.0.0.0`, `8000` | where it listens |
 | `--log-requests DIR` | off | one JSON file per request: timings, body, ids, text |
+| `--session-record` | off | record each request's token ids under `~/.cache/b70/session-lookup` (at most 256 MiB per vocabulary, oldest first); nothing leaves the machine. For a server one person uses: on a shared server one user's speed can reveal whether a text was in another's sessions |
+| `--session-lookup` | off | draft repeats from earlier recordings and tracked files named with `b70-lookup add-tree`, wherever the drafter supports prompt lookup. Works independently of `--session-record`. The server builds and refreshes the store while idle. |
 | `--layers N\|auto` | - | Qwen3.8-Flash-Next only: serve its first N layers |
 | `--host-experts auto\|gpu\|cpu` | `auto` | Qwen3.8-Flash-Next: how experts held in host RAM are served. `auto` picks per step from a startup measurement, `gpu` reads them over PCIe into the card, `cpu` computes them on the CPU. Same output either way |
 | `--ple-table auto\|ram\|ssd` | `auto` | Qwen3.8-Flash-Next: where its 51.8 GB PLE table is kept. `ram` pins it in host memory; `ssd` leaves it in the model's `ple-int8/` folder and pins only its scales; each step reads the rows it needs from the SSD, so its speed follows the drive's random-read rate. `auto` takes `ram` when host memory holds the table, the experts and a 16 GiB margin, else `ssd`. Same output either way. A rotational disk is refused |
@@ -115,6 +117,11 @@ Every other flag (`--kv-cache`, `--max-len`, `--max-num-seqs`, `--parallel`, `--
 refused with the reason it needs a restart; the other keys of the same request still apply. The route answers
 clients on the same machine only (a loopback address; 403 otherwise), and 409 on a server that switches nothing in place:
 several requests at once (`--max-num-seqs` above 1, `--parallel replica`) and Kolibri-1.
+
+`POST /v1/control/reset` puts the server back to the state the load left: the session reset, the prefix cache and
+prompt lookup's history emptied, and on Qwen3.8-Flash-Next the experts lent to the idle prefill scratch as at load -
+a timed run starts cold without a reload. It answers 409 while a request runs and on a server of several requests at
+once, and 403 to other machines.
 
 ### `--prefix-split-last` for agentic sessions
 
@@ -387,7 +394,7 @@ validation (golden sets, serving, prefix cache, speculative decoding) runs on `m
 | MTP head (`--spec mtp`; `--spec auto` = adaptive MTP) | yes | yes (an MoE head) | none (`auto` = off) | `b70-serve`: adaptive MTP by default, `--spec-max` 1 to 3; `b70-decode` decodes plain |
 | `--spec dflash` | yes: one card (with prompt lookup inside), up to 4 requests per card, `replica`, `tp` or `pp`, bf16 or int8 KV; `b70-serve --spec auto` takes it when the drafter is downloaded | no | `b70-serve`: the DSpark drafter (below); `b70-decode` refuses | refused |
 | `--kv-cache int8` | yes | one card and `replica`; `pp` and `l0-int8` refuse it | refused | yes, `pp` and `tp`: decode and prefill within 2 % of bf16, 12.84 KiB a position |
-| prefill backends | `l0` (default), `l0-int8` | `l0` (default; use it); `l0-int8` opt-in and slower | `l0` only | `l0` only |
+| prefill backends | `l0` (default), `l0-int8` | `l0` (default; use it); `l0-int8` opt-in and slower | `l0` only | `l0` (default), `l0-int8` opt-in (`pp` and `tp`; not with `--kv-cache int8`) |
 | KV cache per position (bf16) | 64 KiB | 20 KiB | 20 KiB (+ 335.5 MB of sliding-window rings) | 24.21 KiB (12 QSA layers: K + V 2 KiB + 18 B of indexer keys each) |
 | `--max-len auto`, one card, int8 head | 146,944 with MTP (the default; the context is sized for 4096-row prompt chunks); about 190k with `--spec off` (computed) | 262,144, with or without MTP (27.3 GB planned of 32.5, bf16 KV) | 262,144 on two cards (split at layer 25) | not served whole on one card; see below |
 | with `--kv-cache int8` | 262,144, with or without MTP | - | - | - |
@@ -521,18 +528,23 @@ Two files have to sit beside the weights before the engine will load Flash-Next.
 
 The stop ids come from the snapshot's `generation_config.json` (`<|im_end|>` and `<|endoftext|>`).
 
+The first load of a PLE table compares sampled rows with its files after reading them (about 28 s on a slow drive),
+then writes a small record (the engine version and each file's path, size, modification time and inode) to
+`~/.cache/b70/ple-checked-<hash>` (`$XDG_CACHE_HOME/b70/` when that is set). Later loads whose files match the record
+skip the comparison; a re-download or a new file runs it again. The load line says whether it ran.
+
 ### Speed
 
 Our export, two cards, at about 1-4k context:
 
 | | `pp` | `tp` |
 |---|---:|---:|
-| prefill, 32k-token prompt | 3,415 t/s | 2,234 t/s |
-| prefill, 128k-token prompt | 2,918 t/s | 1,980 t/s |
+| prefill, 32k-token prompt | 5,524 t/s (5,988 with `l0-int8`) | 5,450 t/s (5,806 with `l0-int8`) |
+| prefill, 128k-token prompt | 5,213 t/s (5,965 with `l0-int8`) | 4,777 t/s (5,091 with `l0-int8`) |
 | first token, 38-61-token prompt (cold) | 0.23-0.31 s | 0.15-0.19 s |
 | decode, MTP off (code / prose / tool calls) | 54-59 / 48-49 / 52-63 t/s | 59-66 / 49-55 / 54-70 t/s |
 | decode, MTP (code / prose / tool calls) | - | 109 / 76 / 98-121 t/s |
-| decode, DFlash 2 (code / prose / tool calls) | 128 / 76 / 98-172 t/s | - |
+| decode, DFlash 2 (code / prose / tool calls) | 126 / 85 / 101-170 t/s | 143 / 99 / 115-199 t/s |
 
 `--max-len auto` gives 65,536. Passkey retrieval is 3 of 3 at 61,955 ids, and a prefix cache hit's output is identical
 to the cold run.
@@ -682,6 +694,8 @@ O=<our export>   # the whole model; experts that do not fit VRAM in pinned host 
 ./build/src/cli/b70-serve $O --parallel pp --kv-cache int8 --max-len 131072   # twice the context in the same memory
 ./build/src/cli/b70-decode $O --parallel pp --bench --depth 4096 --tg 256
 ./build/src/cli/b70-decode $O --parallel tp --bench --prefill-length 4096 --tg 32
+./build/src/cli/b70-decode $O --parallel tp --bench --prefill-length 2048,8192,32768,65536 --tg 64 --max-len 65792
+#   every length on one load, each from the loaded state (a load is ~2.5-3 min)
 
 # truncated (development mode)
 ./build/src/cli/b70-decode $O --layers 18 --ids tests/golden/prompts/q4exp_short.ids --n 32
@@ -698,8 +712,12 @@ ZE_AFFINITY_MASK=0,1 ./build/src/cli/b70-serve $O --layers 37 --parallel pp --sp
 
 ### Prefill on two cards
 
-- Prefill runs on `l0` only. `--prefill-backend l0-int8` is refused, because its int8 linears rotate activations in
-  whole 1024-wide Hadamard blocks and this model's hidden size is 2560. Under `pp` the prompt runs in 4096-row chunks
+- Prefill runs on `l0` by default. `--prefill-backend l0-int8` is opt-in, under `pp` and `tp`: the four int4 dense
+  linears (GDN qkv||z and out_proj, attention q||gate||k||v and o_proj) run on the rotated int8 walk (K 2560
+  zero-padded to three 1024-wide Hadamard blocks); the experts, hyper-connections, PLE and indexer stay bf16. It is
+  lossy (against `l0` the last logits' cosine about 0.993 on 18 layers) and measured 0.5-1.4 % faster, since most of
+  this model's prompt time is in the experts and hyper-connections. Not with `--kv-cache int8` (the pair is refused
+  until it is checked). Under `pp` the prompt runs in 4096-row chunks
   (4k prompts 4.7 % faster than in 2048-row chunks, decode after them as fast); `tp` keeps 2048-row chunks (a 4k
   prompt in one 4096-row chunk has nothing to overlap with). `--prefill-chunk` is at most 4096.
 - Under `pp` each chunk crosses between the cards by copy, with card 0 running the next chunk while card 1 finishes
@@ -790,7 +808,7 @@ What it supports:
   order than one card's), and both cards' ids are checked equal every step. It holds the trained 1,048,576 positions
   with the drafter, in bf16 and with `--kv-cache int8`. Decoding is 1.16x one card
   (4k, drafter off) and 1.2-1.5x served with the drafter (code, prose, tool calls); a 4k prompt reads 1.25x one
-  card's and a little ahead of `pp`, but from 16k `pp` is faster (16k: 6,384 against 7,194 t/s): the walk's glue runs
+  card's and a little ahead of `pp`, but from 16k `pp` is faster (16k: 7,100 against 7,892 t/s): the walk's glue runs
   whole on both cards under `tp`.
 - `--kv-cache int8` is opt-in, and so is the int8 prompt pass, `--prefill-backend l0-int8` (it runs on the int8 cache).
 - The prefix cache keeps each snapshot's window rows (the last 1,023 positions of the 40 window visits), the

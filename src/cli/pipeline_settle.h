@@ -51,7 +51,7 @@ inline runtime::PpExtras pp_extras(const loader::LoadedModel& full, bool hook) {
 // whether l0-int8 on the checkpoint at `path` runs on the int8 context (cli::int8_pass_kv) - a dense model.
 // Read before any device from config.json's architectures[0]; a path or config that does not read counts as dense
 // (the load reports it by name), an architecture the Qwen family does not know (Flash-Next, Kolibri: their own flows
-// refuse l0-int8) as not.
+// decide l0-int8) as not.
 inline bool int8_context_model(const std::string& path) {
   std::string snap;
   try {

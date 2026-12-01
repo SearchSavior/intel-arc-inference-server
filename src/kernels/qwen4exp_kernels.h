@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -330,7 +331,7 @@ inline std::vector<std::string> decode_variants(const model::Qwen4ExpDesc& d, bo
 // tp's fold) are also built at kPfCWide; a variant's `C` is the scratch's chunk rows (runtime::qwen4exp::kPfC or
 // kPfCWide), never a chunk's own (the fold's slots are M rows apart). In these sources M only bounds n_active, so a
 // row's bits are the same at either build.
-inline constexpr unsigned kPfC = 2048, kPfCWide = 4096, kPfTm = 32, kPfSlab = 1024;
+inline constexpr unsigned kPfC = 2048, kPfCWide = 4096, kPfCMax = 16384, kPfTm = 32, kPfSlab = 1024;
 inline constexpr size_t kPfBatchBytes = size_t(512) << 20;   // gate||up: 513 blocks of 6,553,600 B, 81 a batch, 7
                                                              // batches; down: 3,276,800 B, 163 a batch, 4 (derived)
 inline constexpr unsigned kPfSortWg = 256, kPfGatherWg = 64, kPfDequantWg = 16;
@@ -383,6 +384,11 @@ inline std::string pf_hc_up_mix_variant(unsigned C = kPfC, bool hc8 = true) {
   return "q4_hc_up_mix" + m_(C) + "_I_D" + std::to_string(kPfHcDownLd) + "_R" + std::to_string(kPfHcUpRows) + "C" +
          std::to_string(kPfHcUpCols) + (hc8 ? "_Q8" : "");
 }
+// "q4_hc_up_gemm_M2048_D512": the chunk walk's up-mix on the matrix engine (q4_hc.cl UP_GEMM: q4_hc_up_act,
+// q4_hc_up_slab_i8, q4_hc_up_fin around pf_gemm); the head's pass keeps pf_hc_up_mix_variant
+inline std::string pf_hc_up_gemm_variant(unsigned C = kPfC) {
+  return "q4_hc_up_gemm" + m_(C) + "_D" + std::to_string(kPfHcDownLd);
+}
 // "q4_qsa_M2048_T512_W1024_PF_I4H" (bf16: the reference form without the suffix)
 inline std::string pf_qsa_variant(unsigned C = kPfC, bool bf16 = false) {
   return qsa_variant(C, true) + "_PF" + (bf16 ? "" : "_I4H");
@@ -431,7 +437,8 @@ inline std::vector<std::string> prefill_variants(bool ple_bf16_scale = true, uns
       pf_hc_slab_variant(),
       pf_gemm_variant(false),
       pf_gemm_variant(false, wide),
-      pf_hc_up_mix_variant(C),
+      pf_hc_up_gemm_variant(C),
+      kernels::pf_gemm_hcfin_variant(wide),
       pf_ab_variant(),
       pf_gdn_conv_variant(),
       pf_gdn_intra_variant(),       // A / solve / W-U / A2 in one launch (Qwen3.8's binary)
@@ -470,6 +477,25 @@ inline std::vector<std::string> prefill_variants(bool ple_bf16_scale = true, uns
   return v;
 }
 
+// The int8 walk's binaries (desc.pf_int8) for `card`'s four int4 dense linears (one card's descriptor, or a tp
+// card's: model::q4_tp_card) - the rotating quantiser at each K, the requant (_PAD where K is not whole 1024 blocks),
+// pf_gemm_i8 and its bf16-output form.
+inline std::vector<std::string> pf_int8_variants(const model::Qwen4ExpDesc& card) {
+  std::vector<std::string> v = {pf_gemm_i8_variant(false), "pf_gemm_i8_B16"};
+  for (model::Q4LinearId id : {model::Q4LinearId::GdnQkvz, model::Q4LinearId::GdnOut, model::Q4LinearId::QsaQkvg,
+                               model::Q4LinearId::QsaO}) {
+    const unsigned K = card.linear(id).shape.K;
+    for (const std::string& b : {pf_quant_had_variant(K), pf_requant_rot_variant(0, K % 1024 != 0)})
+      if (std::find(v.begin(), v.end(), b) == v.end()) v.push_back(b);
+  }
+  if (card.kv8) {   // over the int8 cache: the writer's int8 q and the sparse rows' int8 scores
+    const std::string tag = "Q" + std::to_string(card.q_heads) + "KV" + std::to_string(card.kv_heads);
+    v.push_back("pf_attn_prep_kv8_" + tag + "_I8S");
+    v.push_back("q4_pf_sparse_attn_" + tag + "_KV8_I8S");
+  }
+  return v;
+}
+
 // a tensor-parallel card's prefill binaries (src/kernels/CMakeLists.txt's tensor-parallel prefill block;
 // the walk: runtime/qwen4exp/qwen4exp_prefill.cc, tp). The card's linears, GDN at 8 / 24 heads, the attention at 12 q /
 // 1 kv heads, the MoE at the half width 320 with the down's fp32 rows and the fp32 combine, the fold of the two cards'
@@ -492,7 +518,7 @@ inline std::vector<std::string> tp_prefill_variants(const model::Qwen4ExpDesc& o
   std::vector<std::string> v = {
       pf_embed_variant(), pf_hc_combine_norm_variant(HcSrc::Embed, true, C), pf_hc_combine_norm_variant(HcSrc::None, true, C),
       tp_pf_fold_variant(true, C), tp_pf_fold_variant(false, C), tp_head_fold_variant(), pf_hc_slab_variant(),
-      pf_gemm_variant(false), pf_gemm_variant(false, wide), pf_hc_up_mix_variant(C),
+      pf_gemm_variant(false), pf_gemm_variant(false, wide), pf_hc_up_gemm_variant(C), kernels::pf_gemm_hcfin_variant(wide),
       pf_gdn_conv_variant(kTpGdnK, kTpGdnV),
       pf_gdn_intra_variant(kTpGdnK, kTpGdnV), pf_gdn_scan_variant(kTpGdnK, kTpGdnV) + "_OB",
       pf_gdn_front_variant(kTpGdnK, kTpGdnV) + "_PL", pf_gdn_front_variant(kTpGdnK, kTpGdnV) + "_PL_PB",

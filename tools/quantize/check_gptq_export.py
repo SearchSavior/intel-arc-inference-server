@@ -28,6 +28,10 @@ matter (every .qzeros word, every .scales f16, every .g_idx):
            the engine never loads, e.g. model.visual. of Flash-Next). Also
            WARNs (not fatal) for every unpacked tensor whose dtype differs from
            the source's: AutoRound on a CPU without bf16 writes them as F32.
+  int3     --bits 3 [--expert-group 64|128] (tools/quantize/quantize_qwen4exp.sh BITS=3): the routed
+           experts (`.mlp.experts.<e>.{gate,up,down}_proj`) are 3-bit at that group - qweight I32
+           [K*3/32][N] (GPTQ's bit stream along K), qzeros [K/g][N*3/32] every value 3 (zero point
+           4), extra_config / its regex at bits 3 - every other linear as above (int4 g64).
   dflash   --dflash --source DRAFTER (tools/quantize/quantize_dflash.sh's export): the packed set is
            exactly the drafter's linears (every 2-D .weight of the source: fc, q/k/v/o, gate/up/down,
            both convs' kernel_projection, candidate_selector.hidden_projection), nothing excluded;
@@ -58,6 +62,22 @@ import sys
 import numpy as np
 
 PACKING = "auto_round:auto_gptq"
+EXPERT = re.compile(r"\.mlp\.experts\.\d+\.(gate|up|down)_proj$")
+
+
+def zero_words(bits, n):
+    """GPTQ v1 qzeros of a symmetric row of n values: each value 2^(bits-1) - 1, packed as one bit stream."""
+    v, words, acc, used = (1 << (bits - 1)) - 1, [], 0, 0
+    for _ in range(n):
+        acc |= v << used
+        used += bits
+        while used >= 32:
+            words.append(acc & 0xFFFFFFFF)
+            acc >>= 32
+            used -= 32
+    if used:
+        words.append(acc)
+    return np.array(words, dtype="<u4")
 
 
 def read_header(path):
@@ -183,6 +203,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("out", help="the export directory (config.json is searched recursively)")
     ap.add_argument("--group", type=int, default=64, help="the group size the recipe asked for (64)")
+    ap.add_argument("--bits", type=int, choices=[3, 4], default=4, help="the routed experts' width")
+    ap.add_argument("--expert-group", type=int, choices=[64, 128], help="the routed experts' group (default --group)")
     ap.add_argument("--lm-head", choices=["quant", "keep"], default="quant")
     ap.add_argument("--source", help="the unquantised model directory, for the coverage check")
     ap.add_argument("--skip-prefix", action="append", default=[],
@@ -194,6 +216,7 @@ def main():
         ap.error("--dflash needs --source (the unquantised drafter)")
 
     fails = []
+    eg = a.expert_group or a.group
     cfg_path = find_config(a.out)
     d = os.path.dirname(cfg_path)
     qc = json.load(open(cfg_path))["quantization_config"]
@@ -220,6 +243,8 @@ def main():
         if mb == 16:
             continue
         mg, ms = rule.get("group_size", qc.get("group_size")), rule.get("sym", qc.get("sym"))
+        if a.bits != 4 and mb == a.bits and mg == eg and ms is True:
+            continue
         if mb != 4 or mg not in (64, 128) or ms is not True:
             fails.append(f"config: extra_config[{mod!r}] bits={mb} group_size={mg} sym={ms}")
 
@@ -246,17 +271,17 @@ def main():
         if len(qw["shape"]) != 2 or len(sc["shape"]) != 2 or len(qz["shape"]) != 2:
             fails.append(f"{p}: non rank-2 qweight/scales/qzeros")
             continue
-        K, N = qw["shape"][0] * 8, qw["shape"][1]
-        g = a.group
-        if sc["shape"] != [K // g, N] or qz["shape"] != [K // g, N // 8] or K % g:
+        b, g = (a.bits, eg) if EXPERT.search(p) else (4, a.group)
+        K, N = qw["shape"][0] * 32 // b, qw["shape"][1]
+        if sc["shape"] != [K // g, N] or qz["shape"] != [K // g, N * b // 32] or K % g:
             fails.append(f"{p}: K={K} N={N}: scales {sc['shape']} qzeros {qz['shape']}, "
-                         f"need [{K // g}, {N}] / [{K // g}, {N // 8}] (group {g})")
+                         f"need [{K // g}, {N}] / [{K // g}, {N * b // 32}] (int{b} group {g})")
             continue
-        z = np.frombuffer(tensor_bytes(qz_file, qz_start, qz), dtype="<u4")
-        bad = np.nonzero(z != 0x77777777)[0]
+        z = np.frombuffer(tensor_bytes(qz_file, qz_start, qz), dtype="<u4").reshape(K // g, -1)
+        bad = np.nonzero((z != zero_words(b, N)).any(1))[0]
         if bad.size:
-            fails.append(f"{p}.qzeros[{bad[0]}] = {hex(int(z[bad[0]]))}, need 0x77777777 "
-                         f"({bad.size} of {z.size} words differ)")
+            fails.append(f"{p}.qzeros row {bad[0]} = {[hex(int(x)) for x in z[bad[0], :3]]}, need the "
+                         f"symmetric int{b} zero point ({bad.size} of {z.shape[0]} rows differ)")
         zeros_words += z.size
         s = np.frombuffer(tensor_bytes(sc_file, sc_start, sc), dtype="<f2")
         if not np.isfinite(s).all():
@@ -313,7 +338,7 @@ def main():
               f"{zeros_words} qzeros words all 0x77777777, AutoRound {commit} and the recipe recorded -> {d}")
         return
     excl = sum(1 for r in ec.values() if isinstance(r, dict) and r.get("bits") == 16)
-    print(f"VERIFIED B70-READY: int4 g{a.group} sym, {qc.get('quant_method')} / {qc.get('packing_format')}, "
+    print(f"VERIFIED B70-READY: int4 g{a.group} sym{f', routed experts int{a.bits} g{eg}' if a.bits != 4 else ''}, {qc.get('quant_method')} / {qc.get('packing_format')}, "
           f"{len(prefixes)} packed linears{f' (all {covered} source linears accounted for)' if covered is not None else ''}, "
           f"{zeros_words} qzeros words all 0x77777777, lm_head "
           f"{'int4' if a.lm_head == 'quant' else 'fp'}, {excl} extra_config fp exclusions, "

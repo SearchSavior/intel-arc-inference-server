@@ -31,6 +31,13 @@
 #          declared bf16; the vision tower, which the engine never loads, not counted); provenance appended to
 #          the export's README.md; the last line is "FLASH-NEXT QUANT: OK <export>" or "FLASH-NEXT QUANT: FAIL ..." (also in $OUT/RESULT)
 #
+# int3 experts (opt-in, lossy; the engine's `--experts int3`): BITS=3 tunes the routed experts at 3 bits, group GROUP
+# (64, or 128), with the same recipe as above - the block's dense linears int4 g64 in the same loop, symmetric,
+# auto_round:auto_gptq, the same dataset and iterations. The run's stages are quant, scales and check (the head, the
+# PLE table and the MTP head come from the int4 export); the export is the folder that ships as `experts-int3/`.
+# BLOCKS=3,23,44 tunes and writes only those decoder blocks (a sample: the others run forward only and are not
+# written). OUT defaults to QUANT_ROOT/Qwen3.8-Flash-Next-experts-int3-g<GROUP>-<date> (+ -blocks-<list>).
+#
 # Disks: QUANT_ROOT (the 8 TB disk: the export grows ~1.4 GB a layer, +102 GB of bf16 PLE table after layer 1,
 # ~172 GB at the end, + the int8 PLE file 51.8 GB + resume/ 21.5 GB = ~250 GB) and PLE_DIR (NVMe, 102 GB while
 # `quant` runs; move it to $B70_DATA/trash afterwards).
@@ -55,7 +62,8 @@
 # Overridables (environment): MODEL (Qwen/Qwen3.8-Flash-Next or a snapshot dir), QUANT_ROOT
 # ($B70_DATA/quant), OUT (default: the run `current` points at, else QUANT_ROOT/Qwen3.8-Flash-Next-
 # W4A16-g64-<date>), PLE_DIR ($B70_DATA/scratch/flash-next-ple), CARD (1), ITERS, NSAMPLES, SEQLEN, BATCH (8), GRAD_ACCUM (1: BATCH x GRAD_ACCUM rows a tuning step), RAM_CAP_GB, RAM_MIN_GB,
-# DISK_MIN_GB, DATASET, VENVPY, SITE, AR_REPO, AR_REF, LOGDIR ($B70_DATA/logs/flash-next-quant).
+# DISK_MIN_GB, DATASET, VENVPY, SITE, AR_REPO, AR_REF, LOGDIR ($B70_DATA/logs/flash-next-quant), BITS (4), GROUP (64),
+# BLOCKS (all).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"         # tools/
@@ -77,13 +85,22 @@ PLE_DIR="${PLE_DIR:-${B70_DATA:?set B70_DATA, the data root}/scratch/flash-next-
 VENVPY="${VENVPY:-$HOME/auto-round/.venv/bin/python}"
 SITE="${SITE:-$HOME/.cache/q4exp-site-py312}"
 DATASET="${DATASET:-nvidia/OpenCodeInstruct:apply_chat_template}"
+BITS="${BITS:-4}"
+GROUP="${GROUP:-64}"
+BLOCKS="${BLOCKS:-}"
 . "$HERE/quantize/ar_latest.sh"     # AR_COMMIT = the latest AutoRound (branch AR_REF of AR_REPO), see there
 CURRENT="$QUANT_ROOT/flash-next-current"
+RUN_NAME="Qwen3.8-Flash-Next-W4A16-g64"
+if [ "$BITS" != 4 ]; then
+  CURRENT="$QUANT_ROOT/flash-next-int${BITS}-current"
+  RUN_NAME="Qwen3.8-Flash-Next-experts-int${BITS}-g${GROUP}${BLOCKS:+-blocks-${BLOCKS//,/-}}"
+fi
 # HEAD=bf16 (default): lm_head stays bf16 in the export and the engine builds its int8 head at load,
 # as for Qwen3.8 - no RTN int4 head; HEAD=int4 runs the head stage (RTN g64, head_rtn.py) instead.
 HEAD=${HEAD:-bf16}
 STAGES=(quant scales bf16 head ple check)
 [ "$HEAD" = bf16 ] && STAGES=(quant scales bf16 ple check)
+[ "$BITS" != 4 ] && STAGES=(quant scales check)
 
 die() { echo "quantize_qwen4exp: $*" >&2; exit 2; }
 
@@ -124,7 +141,8 @@ stage_quant() {
   mkdir -p "$OUT/work" "$OUT/resume"
   AR_WORK_SPACE="$OUT/work" AR_RESUME_DIR="$OUT/resume" locked "$VENVPY" "$Q/autoround_run.py" \
     --model "$SNAP" --out "$OUT/export" --iters "$ITERS" --nsamples "$NSAMPLES" \
-    --seqlen "$SEQLEN" --batch-size "$BATCH" --grad-accum "$GRAD_ACCUM" --ple-dir "$PLE_DIR" --dataset "$DATASET"
+    --seqlen "$SEQLEN" --batch-size "$BATCH" --grad-accum "$GRAD_ACCUM" --ple-dir "$PLE_DIR" --dataset "$DATASET" \
+    --bits "$BITS" --group "$GROUP" --blocks "$BLOCKS"
 }
 
 stage_scales() {
@@ -146,6 +164,15 @@ stage_ple() {
 
 stage_check() {
   local ex ok=1; ex=$(export_dir)
+  if [ "$BITS" != 4 ]; then
+    if "$VENVPY" "$HERE/quantize/check_gptq_export.py" "$ex" --bits "$BITS" --expert-group "$GROUP" --lm-head keep; then
+      echo "FLASH-NEXT QUANT: OK $ex (routed experts int$BITS g$GROUP, blocks ${BLOCKS:-all})" | tee "$OUT/RESULT"
+    else
+      echo "FLASH-NEXT QUANT: FAIL - a check refused $ex (the lines above say what)" | tee "$OUT/RESULT"
+      return 1
+    fi
+    return 0
+  fi
   "$VENVPY" "$Q/check.py" "$ex" --ple "$ex-ple-int8" || ok=0
   local lmh=keep; [ "$HEAD" = int4 ] && lmh=quant
   "$VENVPY" "$HERE/quantize/check_gptq_export.py" "$ex" --group 64 --lm-head "$lmh" --source "$SNAP" \
@@ -185,7 +212,7 @@ run_stages() {
   env_py
   ar_run_guard "$OUT" || exit 2
   echo "quantize_qwen4exp: $(date -u +%FT%TZ) MODEL=$MODEL ($SNAP) OUT=$OUT CARD=$CARD ITERS=$ITERS" \
-       "NSAMPLES=$NSAMPLES SEQLEN=$SEQLEN BATCH=$BATCH GRAD_ACCUM=$GRAD_ACCUM DATASET=$DATASET auto-round $AR_COMMIT (base ${AR_BASE:0:8}, $AR_REF)"
+       "NSAMPLES=$NSAMPLES SEQLEN=$SEQLEN BATCH=$BATCH GRAD_ACCUM=$GRAD_ACCUM DATASET=$DATASET BITS=$BITS GROUP=$GROUP BLOCKS=${BLOCKS:-all} auto-round $AR_COMMIT (base ${AR_BASE:0:8}, $AR_REF)"
   for s in "${STAGES[@]}"; do
     [ "$s" = "$from" ] && hit=1
     if [ -n "$only" ] && [ "$s" != "$only" ]; then continue; fi
@@ -226,7 +253,7 @@ case "${1:-}" in
       d=$(disk_free_gb "$PLE_DIR"); [ "$d" -ge 110 ] || die "$PLE_DIR has ${d} GB free < 110 (the 102 GB PLE file)"
     fi
     if [ -z "$OUT" ]; then
-      OUT="$QUANT_ROOT/Qwen3.8-Flash-Next-W4A16-g64-$(date +%F)"
+      OUT="$QUANT_ROOT/$RUN_NAME-$(date +%F)"
       mkdir -p "$OUT"; ln -sfn "$OUT" "$CURRENT"
       echo "new run: $OUT"
     else

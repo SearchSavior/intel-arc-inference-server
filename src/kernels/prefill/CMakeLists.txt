@@ -162,6 +162,14 @@ if(B70_ORNITH OR B70_Q4EXP)
   add_ocloc_kernel(pf_gemm_T0_B16_R SOURCE ${PF_GEMM_CL} DEFINES TRANSB=0 C_BF16=1 RASTER=1
                    OPTIONS -cl-intel-256-GRF-per-thread)
 endif()
+# Qwen3.8-Flash-Next's hyper-connection up-mix with q4_hc_up_fin in the epilogue (HC_FIN = the hidden width), and its
+# raster form, at 128 rows a work-group (WG_M 128: two work-groups a core, one's fin beside the other's DPAS). Additive.
+if(B70_Q4EXP)
+  add_ocloc_kernel(pf_gemm_T0_HCFIN SOURCE ${PF_GEMM_CL} DEFINES TRANSB=0 HC_FIN=2560 WG_M=128
+                   OPTIONS -cl-intel-256-GRF-per-thread)
+  add_ocloc_kernel(pf_gemm_T0_HCFIN_R SOURCE ${PF_GEMM_CL} DEFINES TRANSB=0 HC_FIN=2560 RASTER=1 WG_M=128
+                   OPTIONS -cl-intel-256-GRF-per-thread)
+endif()
 
 # pf_gemm for a short chunk (pf_gemm_small.cl), bit-identical to the two above:
 # NA 8-row blocks x NB 16-column atoms a sub-group, SN sub-groups a work-group - the two tiles
@@ -312,6 +320,9 @@ foreach(K IN LISTS PF_HAD_K)
 endforeach()
 add_ocloc_kernel(pf_quant_had_K8704 SOURCE ${PF_INT8_CL}
                  DEFINES PF_QUANT_HAD=1 NBLK=9 PAD_K=1 FWHT_FMA=1)
+# Qwen3.8-Flash-Next's K 2560 (hidden) zero-extended to three 1024 blocks
+add_ocloc_kernel(pf_quant_had_K2560 SOURCE ${PF_INT8_CL}
+                 DEFINES PF_QUANT_HAD=1 NBLK=3 PAD_K=1 FWHT_FMA=1)
 foreach(L 0 1)
   add_ocloc_kernel(pf_requant_rot_L${L}_PAD SOURCE ${PF_INT8_CL}
                    DEFINES PF_REQUANT_ROT=1 LAYOUT=${L} PAD_K=1 FWHT_FMA=1)
@@ -325,6 +336,9 @@ add_ocloc_kernel(pf_gemm_i8_SILU SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8=1 SILU_
                  OPTIONS -cl-intel-256-GRF-per-thread)
 # out_proj / o_proj / down folding their scaled sums into the bf16 residual in the store (RESID_EPI).
 add_ocloc_kernel(pf_gemm_i8_RES SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8=1 RESID_EPI=1 I8_WIDE=1 I8_RASTER=1
+                 OPTIONS -cl-intel-256-GRF-per-thread)
+# Qwen3.8-Flash-Next's qkv||z rows past 1024 as bf16 (B16_EPI, pf_gemm_T0_B16's contract).
+add_ocloc_kernel(pf_gemm_i8_B16 SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8=1 B16_EPI=1 I8_WIDE=1 I8_RASTER=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
 
 # the fused flash attention, winner pfa_KT64_R16_H6_Q0;

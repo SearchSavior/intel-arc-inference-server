@@ -1,5 +1,6 @@
 #include "runtime/prefill/context.h"
 
+#include <array>
 #include <cstdio>
 #include <chrono>
 #include <cstdlib>
@@ -43,13 +44,16 @@ struct LaunchProfiler {
   double cycles_per_ms;
   uint64_t mask;
   Context::LaunchMetrics metrics;
-  // B70_PREFILL_PROFILE=2: the kernel of every pending event, named in collect().
-  bool named;
+  // B70_PREFILL_PROFILE=2: the kernel of every pending event, named in collect(); =3 adds its grid to the name, so
+  // one entry's shapes are told apart.
+  bool named, gridded;
   std::vector<ze_kernel_handle_t> kernels;
+  std::vector<std::array<uint32_t, 3>> grids;
 
   LaunchProfiler(ze_context_handle_t c, ze_device_handle_t d) : ctx(c), dev(d) {
     const char* v = std::getenv("B70_PREFILL_PROFILE");
-    named = v != nullptr && std::strcmp(v, "2") == 0;
+    named = v != nullptr && (std::strcmp(v, "2") == 0 || std::strcmp(v, "3") == 0);
+    gridded = v != nullptr && std::strcmp(v, "3") == 0;
     ze_device_properties_t prop{};
     prop.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2;
     zc(zeDeviceGetProperties(dev, &prop), "profile device properties");
@@ -93,11 +97,18 @@ struct LaunchProfiler {
       const uint64_t end = ts.global.kernelEnd & mask;
       const double ms = double((end - start) & mask) / cycles_per_ms;
       metrics.gpu_ms += ms;
-      if (named) metrics.each.emplace_back(kernel_name(kernels[i]), ms);
+      if (named) {
+        const auto& g = grids[i];
+        metrics.each.emplace_back(gridded ? std::format("{} [{} x {} x {}]", kernel_name(kernels[i]), g[0], g[1], g[2])
+                                          : kernel_name(kernels[i]),
+                                  ms);
+        metrics.span.emplace_back(double(start) / cycles_per_ms, double(end) / cycles_per_ms);
+      }
       zc(zeEventHostReset(events[i]), "profile event reset");
     }
     pending = 0;
     kernels.clear();
+    grids.clear();
   }
 };
 }  // namespace
@@ -108,6 +119,7 @@ struct Context::Impl {
   ze_command_list_handle_t list;
   size_t launches = 0;
   std::unique_ptr<LaunchProfiler> profiler;
+  bool phase_waits = true;
   // timestamp()'s clock, read on first use (0 = not yet).
   mutable double ts_hz = 0;
   mutable uint64_t ts_mask = 0;
@@ -124,7 +136,7 @@ Context::Context(ze_context_handle_t ze_ctx, ze_device_handle_t ze_dev) {
   zc(zeCommandListCreateImmediate(ze_ctx, ze_dev, &qd, &list), "zeCommandListCreateImmediate");
   p_ = new Impl{ze_ctx, ze_dev, list, 0, nullptr};
   const char* profile = std::getenv("B70_PREFILL_PROFILE");
-  if (profile && (std::strcmp(profile, "1") == 0 || std::strcmp(profile, "2") == 0)) {
+  if (profile && (std::strcmp(profile, "1") == 0 || std::strcmp(profile, "2") == 0 || std::strcmp(profile, "3") == 0)) {
     try {
       p_->profiler = std::make_unique<LaunchProfiler>(ze_ctx, ze_dev);
     } catch (...) {
@@ -183,7 +195,10 @@ void Context::launch(ze_kernel_handle_t k, uint32_t gx, uint32_t gy, uint32_t gz
      "zeCommandListAppendLaunchKernel");
   if (p_->profiler) {
     ++p_->profiler->pending;
-    if (p_->profiler->named) p_->profiler->kernels.push_back(k);
+    if (p_->profiler->named) {
+      p_->profiler->kernels.push_back(k);
+      p_->profiler->grids.push_back({gx, gy, gz});
+    }
     ++p_->profiler->metrics.launches;
     p_->profiler->metrics.host_submit_ms +=
         std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
@@ -263,6 +278,9 @@ void Context::set_profiling(bool enabled) {
     p_->profiler = std::make_unique<LaunchProfiler>(p_->ctx, p_->dev);
   if (!enabled) p_->profiler.reset();
 }
+
+void Context::set_phase_waits(bool on) { p_->phase_waits = on; }
+bool Context::phase_waits() const { return p_->phase_waits; }
 
 Context::LaunchMetrics Context::take_launch_metrics() {
   if (!p_->profiler) return {};

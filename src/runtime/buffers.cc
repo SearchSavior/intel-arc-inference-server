@@ -14,9 +14,9 @@ namespace runtime {
 // --- PersistentBuffers -------------------------------------------------------
 
 PersistentBuffers::PersistentBuffers(l0::Context& ctx, uint32_t max_len,
-                                     const model::ModelDesc& desc, KvCache kv)
+                                     const model::ModelDesc& desc, KvCache kv, l0::MemKind control_kind)
     : PersistentBuffers(ctx, max_len, sizes(max_len, desc, kv),
-                        kv_layout(max_len, desc, desc.fa_layers, kv)) {}
+                        kv_layout(max_len, desc, desc.fa_layers, kv), control_kind) {}
 
 PersistentBuffers::PersistentBuffers(l0::Context& ctx, uint32_t max_len,
                                      const model::ModelDesc& desc, KvCache kv,
@@ -25,8 +25,8 @@ PersistentBuffers::PersistentBuffers(l0::Context& ctx, uint32_t max_len,
                         kv_layout(max_len, desc, fa_layers, kv)) {}
 
 PersistentBuffers::PersistentBuffers(l0::Context& ctx, uint32_t max_len, const PersistentSizes& s,
-                                     const KvLayout& kv)
-    : control(ctx, l0::MemKind::Shared, s.control),
+                                     const KvLayout& kv, l0::MemKind control_kind)
+    : control(ctx, control_kind, s.control),
       gdn_state(ctx, l0::MemKind::Device, s.gdn_state),
       conv_ring(ctx, l0::MemKind::Device, s.conv_ring),
       kv_k(ctx, l0::MemKind::Device, s.kv_k),

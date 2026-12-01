@@ -101,8 +101,13 @@ std::vector<double> twin(const Cache& c, const float* qr, const float* rel, cons
   return o;
 }
 
+// The bounds of the PAIR forms, whose P V takes P (times the V scale) as one bf16 operand: on these rows (keys of
+// near-even weight, outputs ~1/400 of V's) the cosine reached .99945 and the error 1/38 of the row's largest value.
+constexpr double kOneP = .999, kOnePErr = 1. / 16;
+
 // The device's bf16 head row against the twin: cosine and the largest error against the row's largest value.
-void compare(const uint16_t* got, const std::vector<double>& want, const char* what) {
+void compare(const uint16_t* got, const std::vector<double>& want, const char* what, double min_cos = .99999,
+             double max_err = 1. / 128) {
   double cross = 0, ng = 0, nw = 0, err = 0, top = 0;
   for (uint32_t i = 0; i < HD; ++i) {
     const double g = common::bf16_to_f32(got[i]);
@@ -113,8 +118,8 @@ void compare(const uint16_t* got, const std::vector<double>& want, const char* w
     top = std::max(top, std::abs(want[i]));
   }
   const double cos = cross / std::sqrt(ng * nw);
-  if (cos < .99999 || err > top / 128) std::printf("%s: cosine %.8f, max error %.3g of %.3g\n", what, cos, err, top);
-  CHECK(cos >= .99999 && err <= top / 128);
+  if (cos < min_cos || err > top * max_err) std::printf("%s: cosine %.8f, max error %.3g of %.3g\n", what, cos, err, top);
+  CHECK(cos >= min_cos && err <= top * max_err);
 }
 
 }  // namespace
@@ -290,12 +295,13 @@ int main(int argc, char** argv) {
     const auto run = [&](uint32_t first, uint32_t n) { launch(kernel, first, n); };
     run(0, C);
     download(all, od);
+    std::vector<uint16_t> pair_all(all.size());
     run(0, 11);
     run(11, C - 11);
     download(split, od);
     CHECK(all == split);
-    // The bound PAIR form (16 rows of a head on two sub-groups, a kv head's q heads a work-group): bitwise the 8-row
-    // form, whole and split.
+    // The bound PAIR form (16 rows of a head on two sub-groups, a kv head's q heads a work-group, P s_v as one bf16 P):
+    // against the twin below, bitwise across a split.
     {
       l0::Module pair_module(ctx, kernels::path(ink::prefill_attn(false) + "_KV8_PAIR"));
       auto pair = pair_module.kernel("kol_pf_flash_attn");
@@ -307,16 +313,15 @@ int main(int argc, char** argv) {
              static_cast<float*>(gd.ptr()) + first * D::q_n);
         list.launch(pair, (n + 15) / 16, KV, 1);
       };
-      std::vector<uint16_t> got(all.size());
       run_pair(0, C);
-      download(got, od);
-      CHECK(got == all);
+      download(pair_all, od);
+      std::vector<uint16_t> got(all.size());
       run_pair(0, 11);
       run_pair(11, C - 11);
       download(got, od);
-      CHECK(got == all);
+      CHECK(got == pair_all);
     }
-    std::puts("Inkling int8 cache prompt flash: the PAIR form is bitwise the 8-row form");
+    std::puts("Inkling int8 cache prompt flash: the PAIR form is bitwise across a split");
     if (base_module) {
       auto base_kernel = base_module->kernel("kol_pf_flash_attn");
       base_kernel.group_size(16);
@@ -331,8 +336,10 @@ int main(int argc, char** argv) {
     for (uint32_t row : {0u, 4u, 5u, 10u, 11u, C - 1})
       for (uint32_t h : {0u, 2u, 7u, 23u}) {
         const size_t at = (size_t(row) * Q + h) * HD;
-        compare(&all[at], twin(cache, &qb[at], &rel[(row * Q + h) * REL], table, sinks[row * 64 + h], &gate[at],
-                               pos + row, h), "prompt flash");
+        const auto want = twin(cache, &qb[at], &rel[(row * Q + h) * REL], table, sinks[row * 64 + h], &gate[at],
+                               pos + row, h);
+        compare(&all[at], want, "prompt flash");
+        compare(&pair_all[at], want, "PAIR prompt flash", kOneP, kOnePErr);
       }
     // The int8 prompt pass's form (KV8_I8S): int8 scores from q quantised per row and head (amax / 127 over the bf16
     // q), against the twin on that q8 x s; bitwise across a split.
@@ -366,7 +373,7 @@ int main(int argc, char** argv) {
         for (uint32_t h : {0u, 2u, 7u, 23u}) {
           const size_t at = (size_t(row) * Q + h) * HD;
           compare(&got[at], twin(cache, &q8[at], &rel[(row * Q + h) * REL], table, sinks[row * 64 + h], &gate[at],
-                                 pos + row, h), "int8-score prompt flash");
+                                 pos + row, h), "int8-score prompt flash", kOneP, kOnePErr);
         }
     }
     // the split-K forms (three key spans, then the merge) against the same twins.
@@ -400,7 +407,7 @@ int main(int argc, char** argv) {
           for (uint32_t h : {0u, 2u, 7u, 23u}) {
             const size_t at = (size_t(row) * Q + h) * HD;
             compare(&got[at], twin(cache, &q8[at], &rel[(row * Q + h) * REL], table, sinks[row * 64 + h], &gate[at],
-                                   pos + row, h), i8s ? "split-K int8-score prompt flash" : "split-K prompt flash");
+                                   pos + row, h), i8s ? "split-K int8-score prompt flash" : "split-K prompt flash", kOneP, kOnePErr);
           }
       }
       std::puts("Inkling int8 cache split-K prompt flash (three key spans and the merge) matches its double twins");

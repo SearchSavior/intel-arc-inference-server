@@ -193,6 +193,10 @@ size_t decode_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p
 // (pf_chunk_choice), and every [kPfC] term below is [rows]. A 4096-row chunk reads each missed expert once a chunk, not
 // twice, and its slab GEMMs run the N-fastest order (each activation block read once a slab, not once a wave).
 inline constexpr uint32_t kPfC = 2048, kPfCWide = 4096;
+// The widest scratch a planner may take (8192 or 16384 rows, kPfCMax): pf_wide_rows rounds an asked chunk past kPfC up to
+// the scratch widths the kernels that bake M are built at (4096, 8192, 16384).
+inline constexpr uint32_t kPfCMax = 16384;
+inline uint32_t pf_wide_rows(uint32_t C) { return C <= kPfC ? kPfC : C <= kPfCWide ? kPfCWide : C <= 8192 ? 8192 : kPfCMax; }
 // Two cards overlap consecutive chunks (qwen4exp_prefill_engine.cc): every per-chunk input the host writes (the ids,
 // the Controls, the injected rows) and the hand-off's landing buffer are doubled, chunk j's at slot j % kPfDepth
 // (the two chunks of a pair, which each device walks together).
@@ -255,7 +259,7 @@ uint32_t pf_batches_gu(const model::Qwen4ExpDesc& d);
 uint32_t pf_batches_dn(const model::Qwen4ExpDesc& d);
 // Qwen4ExpPrefillScratch's allocations on one device (kPfC rows each; every device holds the whole set - the walk is
 // per device, the per-layer rows are indexed by absolute layer / QSA index):
-//   ids        u32  [kPfDepth][kPfC]             host memory: two chunks' ids (the embedding, the PLE gather and ring)
+//   ids        u32  [max(kPfDepth, kTpPfChunks)][kPfC]  host memory: the chunks' ids (the embedding, the PLE gather and ring)
 //   H, xn      bf16 [kPfC][10240]                the 4-stream residual (materialised by the combines), the HC norm
 //   x          bf16 [kPfC][2560]                 a block's input (up_mix's), the embedding rows, the PLE's e rows
 //   down_f32   fp32 [kPfC][512]                  the HC down||inject GEMM (pitch pf_ld(336))
@@ -375,14 +379,22 @@ size_t pf_pair_bytes(const model::Qwen4ExpDesc& d, uint32_t rows = kPfC);
 //                key||value 13 slabs x 2, q4_pf_ple_gate / _conv / _ring                                    31 (30)
 //   two cards    device 0 ends with combine_norm _Y_NN (the materialised H crosses)                          + 1
 // The last chunk's head on the last device: kPrefillHeadLaunches (decode's final mixer, lm_head, argmax x 2).
-// C in (0, kPfCWide].
+// C in (0, kPfCMax].
 size_t prefill_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, uint32_t pos,
                                uint32_t C, bool injected = false, bool mtp = false);
 size_t prefill_chunk_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t pos, uint32_t C,
                               bool injected = false, bool mtp = false);
 inline constexpr size_t kPrefillHeadLaunches = 6;
-// A device's prefill scratch + its prefill link and the pair's rows (two devices): what `prefill` plans into
-// DevicePlan::prefill_scratch.
+// `--prefill-backend l0-int8` (desc.pf_int8): the four int4 dense linears (GDN qkv||z and out_proj,
+// QSA q||gate||k||v and o_proj) on the rotated int8 walk. pf_int8_max_k: the widest rotated K among them (a tp card's
+// at the card's shapes) - prefill::Int8State's max_k. pf_int8_bytes: what a prefilling device holds for it at `rows` chunk
+// rows - Int8State's int8 rows, row scales and rotated weight slab, the signs at each rotated K and every layer's
+// per-column scales (ws and its inverse, fp32; all of the descriptor's layers: on two pp cards an upper bound); 0
+// without desc.pf_int8. The walk's launches a linear: one quantiser, then a requant + pf_gemm_i8 a 1024-column slab.
+uint32_t pf_int8_max_k(const model::Qwen4ExpDesc& d);
+size_t pf_int8_bytes(const model::Qwen4ExpDesc& d, uint32_t rows);
+// A device's prefill scratch + its prefill link and the pair's rows (two devices) + the int8 walk's (pf_int8_bytes):
+// what `prefill` plans into DevicePlan::prefill_scratch.
 size_t prefill_state(const model::Qwen4ExpDesc& d, uint32_t devices, uint32_t dev, uint32_t max_len, uint32_t rows = kPfC);
 // The read ahead's two buffers and its staged rows (every layer's at most) on a prefilling device (Q4PfRingState).
 size_t pf_ring_bytes(const model::Qwen4ExpDesc& d);
@@ -766,9 +778,22 @@ size_t tp_crossing_bytes(const model::Qwen4ExpDesc& one, bool mtp = false, bool 
 // [2][2][kPfC][hidden] (a slot's slice r is card r's partial of a row-parallel unit), and the down GEMM's fp32 rows
 // [tmax x 32][hidden] (qwen4exp_prefill.h, Q4TpPrefill). kTpPfChunks chunks in flight
 // (prefill_pair_tp), each its fold slots, every chunk past the first its residual rows bf16 [kPfC][10240] and inject
-// weights fp32 [kPfC][4] - 603 MB at hidden 2560 (derived); and its selection rows of one QSA layer, u32
-// [kPfC][kListRow] (the indexer split by rows, below).
-inline constexpr uint32_t kTpPfChunks = 2;
+// weights fp32 [kPfC][4]; and its selection rows of one QSA layer, u32 [kPfC][kListRow] (the indexer split by rows,
+// below). Four, not two: the read ahead copies a layer's host experts once for all the chunks in flight, and the one
+// copy engine carries those copies and every crossing - with two 2048-row chunks it was busy the whole pass and the
+// crossings waited 3.1 s of a 12.7 s 32k pass a card; with four each copy serves 8192 rows. ~130 MB a chunk a card.
+inline constexpr uint32_t kTpPfChunks = 4;
+// tp's wide scratch: 8192 rows (a host-expert copy serves 4 x 8192 ids; the 16384-row walk's growth was not worth its
+// moved experts), taken when host memory holds the experts it moves off the cards, else kPfCWide. Measured on our
+// export (b70-decode, tp, l0): 32k 4,882 -> 5,247 t/s, 64k 4,932 -> 5,242 against the 4096-row scratch.
+inline constexpr uint32_t kTpPfCWide = 8192;
+// up to this context: at max_len 131072 the 8192-row scratch takes 5.50 GB a card from the experts (the score grid
+// grows with max_len; 5.10 at 65536), f 0.691 -> 0.576 at prefill, and tp 32k / 128k measured 5,062 -> 4,911 / 4,802
+// -> 4,731 t/s against the 4096-row plan (at 65536: 32k 5,116 -> 5,450, 64k 4,986 -> 5,324); 98304 between the two
+inline constexpr uint32_t kTpPfCWideMaxLen = 98304;
+// the prompts (the uncached suffix) that walk tp's widest scratch; shorter ones walk kPfC / kPfCWide rows as on a
+// kPfCWide scratch, with its residents (the far tails' experts stay lent)
+inline constexpr uint32_t kTpPfLongFrom = 32768;
 size_t tp_prefill_bytes(const model::Qwen4ExpDesc& one, uint32_t rows = kPfC);
 // a tp card's prefill allocations beside its scratch (qwen4exp_tp_prefill.cc's Q4TpPrefillState::Dev), one of
 // each name - in device memory both chunks' fold slots, the down GEMM's fp32 rows, the pair's second chunk's residual
@@ -794,16 +819,21 @@ static_assert(gs::sizes_problem<TpPfDevSizes, SnapTensor>().empty(), gs::sizes_p
 static_assert(gs::sizes_problem<TpPfHostSizes, SnapTensor>().empty(), gs::sizes_problem<TpPfHostSizes, SnapTensor>());
 // `head`: the card that holds the MTP head.
 TpPfDevSizes tp_pf_dev_sizes(const model::Qwen4ExpDesc& one, uint32_t rows, bool head);
-// The indexer split by rows (qwen4exp_prefill.h, Q4TpPrefill::rctl): on a chunk with sparse rows and at least
-// kTpSplitMin rows, card 0 scores and selects rows [0, tp_rows_cut(C)), card 1 the rest, and each copies its
-// selection rows to the peer - the same kernels on fewer rows, so the lists are bitwise the replicated walk's.
-inline constexpr uint32_t kTpSplitMin = 64;
-inline bool tp_split_rows(uint32_t pos, uint32_t C) { return C >= kTpSplitMin && pf_dense_rows(pos, C) < C; }
+// The indexer split by rows (qwen4exp_prefill.h, Q4TpPrefill::rctl): on a chunk from kTpSplitFrom positions on with
+// sparse rows and at least kTpSplitMin rows, card 0 scores and selects rows [0, tp_rows_cut(C)), card 1 the rest, and
+// each copies its selection rows to the peer - the same kernels on fewer rows, so the lists are bitwise the replicated
+// walk's. A row's selection costs with its depth, the crossing of the selection rows (on the copy engine behind the
+// host experts' copies) about the same at every depth: measured on tp (4096-row chunks), every chunk split against
+// none, 8k 4,053 against 3,813 t/s unsplit, 32k 5,012 against 4,932, 64k 4,818 against 4,884 - even near 33k
+// positions (a 32k pass: +185 ms of selection a card, ~380 ms of waits gone).
+inline constexpr uint32_t kTpSplitMin = 64, kTpSplitFrom = 32768;
+inline bool tp_split_rows(uint32_t pos, uint32_t C) {
+  return pos >= kTpSplitFrom && C >= kTpSplitMin && pf_dense_rows(pos, C) < C;
+}
 inline uint32_t tp_rows_cut(uint32_t C) { return C / 2; }
 // A card's plan under `p.tp` (one DevicePlan per card): plan() over model::q4_tp_card(one, rank) at one card's
 // placement - its halves of every layer, its halves of the KV (1 kv head) and of the GDN state (24 heads), the indexer
-// keys and the PLE state whole, the decode (and prefill) scratch at the card's shapes - with the embedding whole where
-// p.holds_embed, the final mixer and lm_head's vocabulary half on both, and with `mtp` the verify rows and GDN pending
+// keys and the PLE state whole, the decode (and prefill) scratch at the card's shapes - the embedding in host RAM, the final mixer and lm_head's vocabulary half on both, and with `mtp` the verify rows and GDN pending
 // rows on both and the head whole where p.holds_mtp (its buffers, and the decode scratch at one card's widths there: the
 // head's layer runs at one card's shapes); `link` the crossing. With `dflash` (the drafter in place of the head) the
 // verify rows on both cards as with the head, and on card 1 the drafter (dflash_plan_bytes) and the full-vocabulary
@@ -850,14 +880,13 @@ double tp_card_f(const ExpertBudget& b, uint32_t rank);
 // buffers, tp's fold slots and down rows - pf_lend_bytes), so DECODE loses only the rest: the score, selection, route
 // and diagnostic rows, H, the ids, the pp hand-off's landing slots and the pair's own rows (+52.5 MB a card at
 // 4096) and the head pass's R rows - 0.38-0.52 GB a card at 32768 (145-197 experts), 0.40-0.57 under tp, more with the
-// context (the score rows). The rule (no flag): under pp the wide chunk whenever the wide plan leaves every card an
-// expert cache (measured on our export 2026-11-27: 4k +4.7 %, 32k flat, decode not slower); else the wide chunk when
-// the projected decode (tier_decode_ms over the
+// context (the score rows). The rule (no flag): on two cards (pp, tp) the wide chunk whenever the wide plan leaves every
+// card an expert cache (measured on our export: pp 4k +4.7 %, 32k flat, decode not slower; tp 32k +30 %); on one card
+// the wide chunk when the projected decode (tier_decode_ms over the
 // residents decode sees - the budget's cache plus the lent bytes, filled in the profile's rank) is at most
 // kPfWideDecodeBar slower than at kPfC, and the wide plan leaves every card an expert cache; else kPfC. Every expert
-// resident at both: the wide chunk costs decode nothing. With uniform routes (no profile) it keeps 2048 under pp and tp
-// at 32768 (+5.4 / +3.5 %) and takes 4096 on one card (+0.8 %); the routing profile beside the checkpoint decides at
-// load. The prompt pass itself loses the whole growth's residents (more misses a chunk, each read once a chunk instead
+// resident at both: the wide chunk costs decode nothing. With uniform routes (no profile) it takes 4096 on one card
+// (+0.8 %); the routing profile beside the checkpoint decides at load. The prompt pass itself loses the whole growth's residents (more misses a chunk, each read once a chunk instead
 // of once a 2048 rows): measured after the tuned quant, not derived here.
 inline constexpr double kPfWideDecodeBar = 0.01;
 // The bytes of a device's prefill the tier borrows between prefills at `rows` (lend_regions, + the read ahead's two
@@ -865,11 +894,12 @@ inline constexpr double kPfWideDecodeBar = 0.01;
 size_t pf_lend_bytes(const model::Qwen4ExpDesc& c, uint32_t max_len, uint32_t rows, const model::Qwen4ExpDesc* tp_one);
 struct PfChunkChoice {
   uint32_t rows = kPfC;
-  double ms_narrow = 0, ms_wide = 0;             // the decode projection at kPfC / kPfCWide (ms a token)
+  uint32_t wide = kPfCWide;                      // the wide budget's rows
+  double ms_narrow = 0, ms_wide = 0;             // the decode projection at kPfC / the wide rows (ms a token)
   std::array<size_t, kPpDevices> grow{};         // per card: the plan's bytes the wide chunk adds (the prompt pass's cost)
   std::array<size_t, kPpDevices> held{};         // per card: of those, what decode keeps out of the experts' reach
 };
-// `narrow` / `wide`: the budgets at kPfC / kPfCWide (expert_budget or tp_expert_budget - `tp_one` set - at the same
+// `narrow` / `wide`: the budgets at kPfC / a wide scratch's rows (4096, 8192 or 16384: pf_wide_rows; expert_budget or tp_expert_budget - `tp_one` set - at the same
 // length and placement form); `counts` the routing profile or null (id order, every expert alike).
 PfChunkChoice pf_chunk_choice(const model::Qwen4ExpDesc& d, const ExpertBudget& narrow, const ExpertBudget& wide,
                               const std::vector<uint32_t>* counts, bool tp, bool cpu = false);

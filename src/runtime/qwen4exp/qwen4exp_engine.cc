@@ -148,7 +148,7 @@ Qwen4ExpEngine::Qwen4ExpEngine(std::vector<l0::Context*> devices, loader::Q4Load
       const uint32_t last = p.devices - 1;
       q().mtp = std::make_unique<Qwen4ExpMtpBuffers>(st(last).ctx, d, max_len, kWideRows);
       q().mtp_bind.bufs = q().mtp.get();
-      q().mtp_bind.embed = model_.parts[0].embed->ptr();   // device 0's table: the head reads it over peer access
+      q().mtp_bind.embed = model_.parts[0].embed->ptr();   // the table in host RAM
       for (uint32_t i = 0; i < p.devices; ++i)
         for (uint32_t M = 1; M <= kVerifyRows; ++M) {
           ListSpec ls;
@@ -428,6 +428,11 @@ l0::Context& Qwen4ExpEngine::stage_ctx(uint32_t dev) const { return st(dev).ctx;
 Qwen4ExpBuffers& Qwen4ExpEngine::stage_buffers(uint32_t dev) const { return st(dev).buffers; }
 Control* Qwen4ExpEngine::stage_control(uint32_t dev) const { return st(dev).ctl; }
 l0::CmdList& Qwen4ExpEngine::stage_imm(uint32_t dev) const { return st(dev).imm; }
+
+void Qwen4ExpEngine::reset_to_load() {
+  reset();
+  if (pf_unlend_) pf_unlend_();
+}
 
 void Qwen4ExpEngine::reset() {
   const std::shared_lock running(run_mu_);   // not under another request's prefill

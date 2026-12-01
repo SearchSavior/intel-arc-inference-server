@@ -468,6 +468,8 @@ void Scheduler::grant(const std::shared_ptr<Job>& job, uint32_t slot) {
     o.wide_k = impl_->dflash_lookup ? 0 : engine_.lookup_wide_k(slot);   // MTP's wide verify list
     o.deep_k = impl_->dflash_lookup ? 0 : engine_.lookup_deep_k(slot);   // and its 32- and 64-row lists
     job->inside = std::make_unique<LookupInDFlash>(o);
+    if (job->req.session_store)
+      job->inside->reset(job->req.session_store->client(), impl_->mtp_lookup);
     Job* raw = job.get();
     job->propose = [this, raw](uint32_t pending) {
       if (raw->head_indexed) throw std::logic_error("BatchEngineIface::step_spec: propose twice");
@@ -483,6 +485,12 @@ void Scheduler::grant(const std::shared_ptr<Job>& job, uint32_t slot) {
       raw->cand = raw->inside->candidate(*impl_->matchers[static_cast<uint32_t>(raw->slot)]);
       return raw->cand;
     };
+    if (job->req.session_store) {
+      raw->confirm.store_candidate = [raw](uint32_t cap) {
+        raw->cand = raw->inside->store_candidate(std::min(cap, raw->lookup_cap));
+        return raw->cand;
+      };
+    }
     raw->confirm.confirmed = [raw]() {
       raw->inside->confirmed();
       raw->proposed = static_cast<uint32_t>(raw->cand.size());
@@ -518,6 +526,8 @@ void Scheduler::grant(const std::shared_ptr<Job>& job, uint32_t slot) {
 // Never throws: a request ends here whatever its callbacks or the cache do.
 void Scheduler::finish(const std::shared_ptr<Job>& job, Finish::Reason reason, std::string error) {
   if (job->finished_) return;
+  if (job->inside) job->fin.session_lookup = job->inside->session_counts;
+  job->req.session_store.reset();
   job->fin.reason = reason;
   job->fin.error = std::move(error);
   if (job->slot >= 0) {

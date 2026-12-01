@@ -75,6 +75,7 @@ constexpr const char* kDetokenizeRoute = "/detokenize";
 constexpr const char* kHealthRoute = "/health";
 constexpr const char* kVersionRoute = "/version";
 constexpr const char* kReconfigureRoute = "/v1/control/reconfigure";
+constexpr const char* kResetRoute = "/v1/control/reset";
 
 // GET /version: the project's version (CMake's project(VERSION)), the same before and after the load.
 void version_route(httplib::Server& svr) {
@@ -106,6 +107,7 @@ LoadingListener::LoadingListener(const Options& opts) : impl_(std::make_unique<I
   impl_->svr.Post(kTokenizeRoute, loading);
   impl_->svr.Post(kDetokenizeRoute, loading);
   impl_->svr.Post(kReconfigureRoute, loading);
+  impl_->svr.Post(kResetRoute, loading);
   impl_->svr.Get(kModelsRoute, loading);
   impl_->svr.Get(kHealthRoute, [](const httplib::Request&, httplib::Response& response) {
     response.status = 503;
@@ -169,6 +171,18 @@ Server::Server(Deps deps, Options opts, BatchEngineIface* batch)
       throw std::invalid_argument("prompt lookup inside MTP needs the MTP head on every card's engine");
   }
   configure_spec();
+  if (opts_.session_lookup) {
+    const auto& lookup = *opts_.session_lookup;
+    const auto& recorder = opts_.session_recorder;
+    const std::string target = recorder
+        ? std::format("recording to {} ({:d} sessions, {:.1f} MB)", recorder->dir(), recorder->sessions(),
+                      recorder->recording_bytes() / 1e6)
+        : lookup.dir();
+    std::print(stderr, "session lookup: {}; {}{}\n", target, lookup.description(),
+               opts_.spec_mtp_lookup || opts_.spec_dflash_lookup ? "" :
+               "; the current configuration has no lookup drafter");
+    opts_.session_lookup->start();
+  }
   // under the scheduler the cache is per slot (PrefixSlots) and deps_.engine is never hooked or driven.
   impl_->prefix = std::make_unique<PrefixSession>(deps_.engine, impl_->batch ? 0 : opts_.prefix_cache_bytes,
                                                   opts_.prefix_alloc);
@@ -219,6 +233,9 @@ Server::Server(Deps deps, Options opts, BatchEngineIface* batch)
   });
   impl_->svr.Post(kReconfigureRoute, [this](const httplib::Request& request, httplib::Response& response) {
     reconfigure(request, response);
+  });
+  impl_->svr.Post(kResetRoute, [this](const httplib::Request& request, httplib::Response& response) {
+    reset_to_load(request, response);
   });
   version_route(impl_->svr);
 }
@@ -392,7 +409,7 @@ std::string Server::render_prompt(const Request& r) {
   return prompt;
 }
 
-Server::Outcome Server::generate(const Request& r,
+Server::Outcome Server::generate(const Request& r, const std::shared_ptr<SessionStore>& store,
                                  const std::function<void(const Delta&)>& emit,
                                  const std::function<bool()>& gone) {
   Outcome outcome;
@@ -422,7 +439,7 @@ Server::Outcome Server::generate(const Request& r,
   outcome.usage.cached_tokens = outcome.prefix.restart;
   outcome.t_begun = steady_seconds();
   try {
-    generate_tail(r, prompt, max_tokens, outcome, emit, gone);
+    generate_tail(r, prompt, max_tokens, store, outcome, emit, gone);
   } catch (...) {
     session.fail();
     throw;
@@ -513,7 +530,7 @@ struct Server::TextRouter {
 };
 
 void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t max_tokens,
-                           Outcome& outcome, const std::function<void(const Delta&)>& emit,
+                           const std::shared_ptr<SessionStore>& store, Outcome& outcome, const std::function<void(const Delta&)>& emit,
                            const std::function<bool()>& gone) {
   PrefixSession& session = *impl_->prefix;
   // A request with a repetition penalty carries the distinct ids of its prompt and of every id consumed so far, for the
@@ -554,7 +571,8 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
   const bool mtp_lookup = opts_.spec_mtp_lookup;
   if (dflash_lookup || mtp_lookup) {
     lookup_begin(impl_->lookup, impl_->lookup_history, opts_.lookup_history, outcome.prompt_ids);
-    impl_->lookup_in_dflash->reset();
+    impl_->lookup_in_dflash->reset(store ? store->client() : SessionStore::Client{},
+                                   mtp_lookup);
   }
   bool burst_head_indexed = false;   // burst[0] went into the matcher in the proposer
   // --spec mtp keeps one policy per request, fed only by this request's own
@@ -641,6 +659,12 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
           cand = lid.candidate(matcher);
           return cand;
         };
+        if (store) {
+          confirm.store_candidate = [&](uint32_t cap) {
+            cand = lid.store_candidate(std::min(cap, deps_.engine.lookup_cap(sampling)));
+            return cand;
+          };
+        }
         confirm.confirmed = [&]() {
           lid.confirmed();
           proposed = static_cast<uint32_t>(cand.size());
@@ -741,6 +765,7 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
     }
     if (take(id)) break;
   }
+  if (dflash_lookup || mtp_lookup) outcome.session_lookup = impl_->lookup_in_dflash->session_counts;
   if (burst_at < burst.size())
     deps_.engine.truncate_to(deps_.engine.pos() - static_cast<uint32_t>(burst.size() - burst_at));
   if (outcome.cancelled) {   // as the scheduler's cancel: no end-of-text rules, no lookup history
@@ -752,6 +777,19 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
   text.finish(eos_stop);
   outcome.usage.completion_tokens = static_cast<uint32_t>(outcome.out_ids.size());
   if (lookup) lookup_end(impl_->lookup_history, opts_.lookup_history, outcome.out_ids);
+}
+
+void Server::record_session(const Outcome& outcome) {
+  const auto rec = opts_.session_recorder;
+  if (!rec) return;
+  std::thread([rec, prompt = outcome.prompt_ids, out = outcome.out_ids]() mutable {
+    try {
+      rec->record(prompt, out);
+    } catch (const std::exception& error) {
+      std::print(stderr, "b70-serve: session record failed: {}\n", error.what());
+      std::fflush(stderr);
+    }
+  }).detach();
 }
 
 void Server::finish_request() {
@@ -783,12 +821,19 @@ void Server::log_request(bool chat, const std::string& body, double t_start,
     const size_t used = prompt + out;
     const size_t capacity = impl_->batch ? impl_->batch->slot_max_len(static_cast<uint32_t>(std::max(outcome.slot, 0)))
                                          : deps_.engine.max_len();
+    std::string lookup_stats;
+    if (opts_.session_lookup) {
+      const auto& c = outcome.session_lookup;
+      lookup_stats = std::format("; session lookup: {:d} entries, {:d} drafts, {:d} accepted",
+                                 c.entries, c.drafted, c.accepted);
+    }
     std::print(stderr,
                "request: prompt {:d} ids ({:d} cached, {:d} read), first token after {:.2f} s = {:.0f} t/s read;"
-               " {:d} ids generated in {:.2f} s = {:.1f} t/s; context {:d} of {:d} ({:.0f} %){}\n",
+               " {:d} ids generated in {:.2f} s = {:.1f} t/s; context {:d} of {:d} ({:.0f} %){}{}\n",
                prompt, cached, prompt - cached, first_s, read_tps, out, decode_s, gen_tps, used, capacity,
                capacity ? 100.0 * double(used) / double(capacity) : 0.0,
-               outcome.slot >= 0 ? (std::string(", slot ") + std::to_string(outcome.slot)).c_str() : "");
+               outcome.slot >= 0 ? (std::string(", slot ") + std::to_string(outcome.slot)).c_str() : "",
+               lookup_stats);
     // The serial path's host stages to the first id, in ms from arrival.
     if (outcome.t_begun > 0 && outcome.t_first_token > 0) {
       const auto ms = [](double a, double b) { return 1e3 * (b - a); };
@@ -938,6 +983,43 @@ void Server::reconfigure(const httplib::Request& request, httplib::Response& res
   release();
 }
 
+// POST /v1/control/reset: the server as just loaded - the engine's reset_to_load (its sequence, its load plan), the
+// prefix cache emptied, prompt lookup's history and the drafter's calibration cleared - so a timed run starts cold
+// without a reload. Refused while a request runs or waits (it would lose its state), and on a server of several
+// requests at once.
+void Server::reset_to_load(const httplib::Request& request, httplib::Response& response) {
+  const auto refuse = [&response](int status, const std::string& message, const char* type) {
+    response.status = status;
+    response.set_content(error_body(message, type), "application/json");
+  };
+  if (!is_loopback(request.remote_addr))
+    return refuse(403, "reset answers clients on this machine only (a loopback address)", "permission_error");
+  if (impl_->batch)
+    return refuse(409, "a server of several requests at once resets only by a restart", "invalid_request_error");
+  {
+    std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    if (impl_->next_ticket != impl_->serving)
+      return refuse(409, "a request is running; reset once it has finished", "invalid_request_error");
+    ++impl_->next_ticket;   // this call's turn: a request arriving now waits for it
+  }
+  wait_stored();
+  try {
+    deps_.engine.reset_to_load();
+    configure_spec();
+    impl_->lookup.clear();
+    impl_->lookup_history.clear();
+    impl_->draft_calib = DraftCalib{};
+    impl_->prefix.reset();
+    impl_->prefix = std::make_unique<PrefixSession>(deps_.engine, opts_.prefix_cache_bytes, opts_.prefix_alloc);
+    std::print(stderr, "b70-serve: reset to the loaded state (the prefix cache starts empty)\n");
+    std::fflush(stderr);
+    response.set_content(R"({"status":"reset"})", "application/json");
+  } catch (const std::exception& error) {
+    refuse(500, error.what(), "server_error");
+  }
+  release();
+}
+
 void Server::handle(const httplib::Request& request, httplib::Response& response, bool chat) {
   const double t_start = steady_seconds();
   Request parsed;
@@ -967,8 +1049,10 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
 
   if (!parsed.stream) {
     try {
-      const Outcome outcome = generate(parsed, [](const Delta&) {}, request.is_connection_closed);
+      SessionLookup::Request store_request(opts_.session_lookup.get());
+      const Outcome outcome = generate(parsed, store_request.store(), [](const Delta&) {}, request.is_connection_closed);
       log_request(parsed.chat, request.body, t_start, outcome);
+      record_session(outcome);
       const auto* prompt_ids = parsed.return_token_ids ? &outcome.prompt_ids : nullptr;
       const auto* out_ids = parsed.return_token_ids ? &outcome.out_ids : nullptr;
       const std::string id = request_id(parsed.chat, ++impl_->next_id);
@@ -1013,8 +1097,9 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
           role_sent = true;
           (void)write(stream_frame_role(parsed, id, created));
         };
+        SessionLookup::Request store_request(opts_.session_lookup.get());
         try {
-          const Outcome outcome = generate(parsed, [&](const Delta& d) {
+          const Outcome outcome = generate(parsed, store_request.store(), [&](const Delta& d) {
             send_role();
             if (d.kind == Delta::Call) {
               (void)write(stream_frame_tool_call(parsed, id, created, d.call, d.index));
@@ -1029,6 +1114,7 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
           (void)write(stream_frame_finish(parsed, id, created, outcome.finish_reason));
           if (parsed.include_usage) (void)write(stream_frame_usage(parsed, id, created, outcome.usage));
           log_request(parsed.chat, body, t_start, outcome);
+          record_session(outcome);
           ok = true;
         } catch (const BadRequest& error) {
           (void)write(std::string("data: ") +
@@ -1075,6 +1161,9 @@ struct Server::BatchedRun {
 
 std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
   using Run = BatchedRun;
+  std::shared_ptr<SessionLookup::Request> store_request;
+  if (opts_.session_lookup)
+    store_request = std::make_shared<SessionLookup::Request>(opts_.session_lookup.get());
   auto run = std::make_shared<Run>();
   Outcome& outcome = run->out;
   std::string prompt;
@@ -1108,6 +1197,7 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
   sr.ignore_eos = r.ignore_eos;
   sr.split_last = r.chat && opts_.prefix_split_last;
   sr.sampling = r.sampling;
+  if (store_request) sr.session_store = store_request->store();
   const bool penalised = sr.sampling.repetition_penalty != 1.0f;
   if (penalised) {
     for (uint32_t id : outcome.prompt_ids) run->seen.add(id);
@@ -1125,7 +1215,7 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
     return !rp->stopped;
   };
   PrefixSlots* const slot_cache = impl_->slot_cache.get();
-  sr.on_done = [rp, slot_cache](const Finish& fin) {
+  sr.on_done = [rp, slot_cache, store_request = std::move(store_request)](const Finish& fin) mutable {
     Outcome& o = rp->out;
     rp->fin = fin;
     // done is set whatever the text rules below throw - the HTTP thread waits for it.
@@ -1141,11 +1231,13 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
       }
       o.usage.completion_tokens = static_cast<uint32_t>(o.out_ids.size());
       o.usage.cached_tokens = fin.cached_tokens;
+      o.session_lookup = fin.session_lookup;
     } catch (const std::exception& e) {
       rp->error = e.what();
     } catch (...) {
       rp->error = "the request's end failed";
     }
+    store_request.reset();
     std::lock_guard<std::mutex> lock(rp->mu);
     rp->done = true;
     rp->cv.notify_all();
@@ -1229,6 +1321,7 @@ void Server::handle_batched(const httplib::Request& request, httplib::Response& 
     try {
       const Outcome outcome = wait_batched(*run, [](const Delta&) { return true; }, request.is_connection_closed);
       log_request(parsed.chat, request.body, t_start, outcome);
+      record_session(outcome);
       const auto* prompt_ids = parsed.return_token_ids ? &outcome.prompt_ids : nullptr;
       const auto* out_ids = parsed.return_token_ids ? &outcome.out_ids : nullptr;
       const std::string id = request_id(parsed.chat, ++impl_->next_id);
@@ -1278,6 +1371,7 @@ void Server::handle_batched(const httplib::Request& request, httplib::Response& 
             (void)write(stream_frame_finish(parsed, id, created, outcome.finish_reason));
             if (parsed.include_usage) (void)write(stream_frame_usage(parsed, id, created, outcome.usage));
             log_request(parsed.chat, body, t_start, outcome);
+            record_session(outcome);
           } catch (const std::exception& error) {
             (void)write(std::string("data: ") + server_error(error) + "\n\n");
           }

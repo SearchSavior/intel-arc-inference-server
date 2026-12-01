@@ -50,6 +50,7 @@
 #include "kernels/qwen4exp_kernels.h"
 #include "runtime/control.h"
 #include "runtime/prefill/context.h"
+#include "runtime/prefill/int8.h"
 #include "runtime/prefill/kernels.h"
 #include "runtime/prefill_chunks.h"
 #include "runtime/qwen4exp/qwen4exp_engine.h"
@@ -63,6 +64,7 @@ struct Qwen4ExpPrefillState {
     prefill::Context cx;
     prefill::KernelCache kc;
     Qwen4ExpPrefillScratch s;
+    std::unique_ptr<prefill::Int8State> i8;   // desc.pf_int8: the int8 walk's state (s.i8)
     std::unique_ptr<l0::Mem> inj[kPfDepth];   // host USM [qsa layers][rows][kListRow] a slot: the injected rows (lazy)
     std::unique_ptr<l0::Mem> mtp_R;   // the last device with the MTP head: the head pass's R rows
     l0::Mem ctl;                      // host [kPfDepth] Control: the chunks' Controls
@@ -134,6 +136,9 @@ void Qwen4ExpEngine::prepare_prefill() {
            kernels::qwen4exp::prefill_variants(model_.ple.scale == loader::Q4PleScale::Bf16, rows), d.kv8))
     require(std::ifstream(kernels::path(v)).good(),
             v + " is not compiled (" + kernels::path(v) + "): build with B70_Q4EXP=ON");
+  if (d.pf_int8)   // the int8 walk
+    for (const std::string& v : kernels::qwen4exp::pf_int8_variants(d))
+      require(std::ifstream(kernels::path(v)).good(), v + " is not compiled (" + kernels::path(v) + ")");
   if (q().mtp)   // the head's pass per chunk
     for (const std::string& v : kernels::qwen4exp::kv8_variants(
              kernels::qwen4exp::mtp_prefill_variants(rows), d.kv8))
@@ -161,6 +166,10 @@ void Qwen4ExpEngine::prepare_prefill() {
       D.y1 = std::make_unique<l0::Mem>(stage_ctx(i), l0::MemKind::Device, ds.y1);
       D.own = {D.H1->ptr(), D.inj1->ptr(), D.y1->ptr()};
     }
+    if (d.pf_int8) {
+      D.i8 = prepare_pf_int8(stage_ctx(i), D.cx, D.kc, model_.parts[i], d, rows);
+      D.s.i8 = D.i8.get();
+    }
     D.ring = make_pf_ring(stage_ctx(i), model_.parts[i], d);
     if (D.ring)
       D.lend = std::make_unique<Q4LendState>(stage_ctx(i), model_.parts[i], d, model_.tier, lend_regions(D.s, D.ring.get()),
@@ -181,13 +190,21 @@ void Qwen4ExpEngine::prepare_prefill() {
       if (Q4LendState* L = ps->dev[i]->lend.get()) {
         due = due || L->ready();
         if (!apply) continue;
-        const bool was = L->state == Q4LendState::State::Lent;
+        const bool was = L->all_lent();
         L->lend();
-        if (!was && L->state == Q4LendState::State::Lent)
+        if (!was && L->all_lent())
           for (const std::unique_ptr<Seq>& r : seqs_)   // every request's CPU copy of the rows
-            if (r->cpu) r->cpu->set_rows(i, L->lent);
+            if (r->cpu) r->cpu->set_rows(i, L->rows());
       }
     return due;
+  };
+  pf_unlend_ = [this, ps] {   // the load lends nothing: every lent expert's row back
+    for (uint32_t i = 0; i < ps->dev.size(); ++i)
+      if (Q4LendState* L = ps->dev[i]->lend.get()) {
+        L->reclaim(true, kPfCMax);
+        for (const std::unique_ptr<Seq>& r : seqs_)   // every request's CPU copy of the rows
+          if (r->cpu) r->cpu->set_rows(i, L->rows());
+      }
   };
   pf_dev_bytes_.assign(devices(), 0);
   pf_bytes_ = 0;
@@ -198,11 +215,12 @@ void Qwen4ExpEngine::prepare_prefill() {
     // the device's own allocations beside the scratch (PfDevDeviceSizes: the pair's rows, the head's R rows).
     const size_t pair = D.H1 ? D.H1->size() + D.inj1->size() + D.y1->size() : 0;
     pf_dev_bytes_[i] = D.s.bytes() + link + gs::buffer_bytes<l0::Mem, PfDevDeviceSizes>(D) +
-                       (D.ring ? pf_ring_bytes(d) : 0);
+                       (D.ring ? pf_ring_bytes(d) : 0) + (D.i8 ? D.i8->bytes() : 0);
     pf_bytes_ += pf_dev_bytes_[i];
     contract_assert(ps->dev[i]->s.bytes() == prefill_sizes(d, max_len_, rows).total());   // prefill_sizes()'s scratch
     contract_assert(!ps->link[0] || link == pf_link_bytes(d, i, rows));                  // pf_link_bytes()'s link
     contract_assert(!D.H1 || pair == pf_pair_bytes(d, rows));                            // pf_pair_bytes()'s rows
+    contract_assert(!D.i8 || D.i8->bytes() <= pf_int8_bytes(d, rows));                   // within pf_int8_bytes()
   }
   pf_settle_ = [ps] { return ps->settle(); };
 }

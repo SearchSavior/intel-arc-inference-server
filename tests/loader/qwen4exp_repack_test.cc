@@ -705,7 +705,7 @@ int main() {
   size_t sum = 0;
   for (uint32_t l = 0; l < d.layers; ++l) sum += loader::q4_layer_bytes(d, l).total();
   CHECK_EQ(loader::q4_device_weight_bytes(d, one, 0, true, true),
-           sum + loader::q4_embed_bytes(d) + loader::q4_final_mixer_bytes(d) + loader::q4_lm_head_bytes(d, true) +
+           sum + loader::q4_final_mixer_bytes(d) + loader::q4_lm_head_bytes(d, true) +
                loader::q4_mtp_bytes(d));
   const model::Q4Placement two = model::Q4Placement::two(d, 24);
   CHECK_EQ(loader::q4_device_weight_bytes(d, two, 0, true, false) + loader::q4_device_weight_bytes(d, two, 1, true, false),

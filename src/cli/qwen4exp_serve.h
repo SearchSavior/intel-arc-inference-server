@@ -36,7 +36,7 @@
 //                          compressed-key blocks; with the head its tail, R, KV and keys)
 // Refused before the device, each by name (the adaptive K waits for full-model cost numbers: cli::resolve_spec
 // gives this family a fixed K),
-// --prefill-backend l0-int8 (b70-decode's message), --pipeline-split on one card.
+// --prefill-backend l0-int8 with --kv-cache int8 (b70-decode's message), --pipeline-split on one card.
 #include <cstdint>
 #include <fstream>
 #include <functional>

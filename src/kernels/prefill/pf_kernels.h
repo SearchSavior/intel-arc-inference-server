@@ -249,6 +249,12 @@ inline std::string pf_gemm_silu_variant(bool raster = false) {
 inline std::string pf_gemm_bf16c_variant(bool raster = false) {
   return raster ? "pf_gemm_T0_B16_R" : "pf_gemm_T0_B16";
 }
+// The same GEMM with Qwen3.8-Flash-Next's up-mix fin in the epilogue (HC_FIN): bf16 x out, the sums never stored.
+// Its work-group is 128 rows (WG_M 128): the grid's M is rows / kPfGemmHcFinM.
+inline constexpr unsigned kPfGemmHcFinM = 128;
+inline std::string pf_gemm_hcfin_variant(bool raster = false) {
+  return raster ? "pf_gemm_T0_HCFIN_R" : "pf_gemm_T0_HCFIN";
+}
 // pf_gemm for a chunk of few rows (pf_gemm_small.cl) - NA 8-row blocks x NB 16-column
 // atoms a sub-group, SN sub-groups a work-group; bit-identical to pf_gemm_T0 / pf_gemm_T0_SILU.
 inline std::string pf_gemm_small_variant(unsigned NA, unsigned NB, unsigned SN, bool silu) {

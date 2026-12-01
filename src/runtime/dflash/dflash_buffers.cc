@@ -19,15 +19,19 @@ void fill(l0::CmdList& imm, l0::Mem& m) {
 }  // namespace
 
 DFlashBuffers::DFlashBuffers(l0::Context& ctx, const model::DFlashDesc& d, uint32_t th, uint32_t rows, uint32_t ml,
-                             loader::DraftFormat format, bool candidate_head, bool host_candidates, uint32_t dr)
+                             loader::DraftFormat format, bool candidate_head, bool host_candidates, uint32_t dr,
+                             bool hc)
     : desc(d),
       target_hidden(th),
       head_rows(rows),
       max_len(ml),
       draft_rows(dr),
       sz(sizes(d, th, rows, ml, format, candidate_head, dr)),
-      dctl(ctx, l0::MemKind::Shared, sz.dctl),
-      out(ctx, l0::MemKind::Shared, sz.out),
+      dctl(ctx, hc ? l0::MemKind::Device : l0::MemKind::Shared, sz.dctl),
+      out(ctx, hc ? l0::MemKind::Device : l0::MemKind::Shared, sz.out),
+      host_copies(hc),
+      dctl_host(hc ? std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, sz.dctl) : nullptr),
+      out_host(hc ? std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, sz.out) : nullptr),
       rope(dev(ctx, sz.rope)),
       ring_k(dev(ctx, sz.ring_k)),
       ring_v(dev(ctx, sz.ring_v)),
@@ -55,12 +59,14 @@ DFlashBuffers::DFlashBuffers(l0::Context& ctx, const model::DFlashDesc& d, uint3
   imm.copy(rope.ptr(), t.data(), t.size() * 4);
 }
 
-DFlashSession::DFlashSession(l0::Context& ctx, const DFlashSizes& sz)
-    : dctl(ctx, l0::MemKind::Shared, sz.dctl),
-      out(ctx, l0::MemKind::Shared, sz.out),
+DFlashSession::DFlashSession(l0::Context& ctx, const DFlashSizes& sz, bool hc)
+    : dctl(ctx, hc ? l0::MemKind::Device : l0::MemKind::Shared, sz.dctl),
+      out(ctx, hc ? l0::MemKind::Device : l0::MemKind::Shared, sz.out),
       ring_k(dev(ctx, sz.ring_k)),
       ring_v(dev(ctx, sz.ring_v)),
-      taps(dev(ctx, sz.taps)) {
+      taps(dev(ctx, sz.taps)),
+      dctl_host(hc ? std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, sz.dctl) : nullptr),
+      out_host(hc ? std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, sz.out) : nullptr) {
   l0::CmdList imm = l0::CmdList::immediate(ctx);
   zero(imm);
 }
@@ -69,10 +75,12 @@ size_t DFlashSession::bytes() const { return gs::buffer_bytes<l0::Mem, SessionSi
 
 void DFlashSession::zero(l0::CmdList& imm) {
   gs::zero<l0::Mem, SessionSizes>(*this, [&](l0::Mem& m) { fill(imm, m); });
+  for (l0::Mem* m : {dctl_host.get(), out_host.get()})
+    if (m) std::memset(m->ptr(), 0, m->size());
 }
 
 void DFlashBuffers::add_sessions(l0::Context& ctx, uint32_t n) {
-  while (sessions.size() + 1 < n) sessions.push_back(std::make_unique<DFlashSession>(ctx, sz));
+  while (sessions.size() + 1 < n) sessions.push_back(std::make_unique<DFlashSession>(ctx, sz, host_copies));
   if (n > 1 && !seqs) {
     const RowsSizes r = rows_sizes(sz, n);
     seqs = std::make_unique<l0::Mem>(ctx, l0::MemKind::Shared, r.seqs);
@@ -86,15 +94,17 @@ void DFlashBuffers::add_sessions(l0::Context& ctx, uint32_t n) {
 }
 
 DFlashBuffers::Session DFlashBuffers::session(uint32_t s) {
-  if (s == 0) return {&dctl, &out, &ring_k, &ring_v, &taps};
+  if (s == 0) return {&dctl, &out, &ring_k, &ring_v, &taps, dctl_host.get(), out_host.get()};
   DFlashSession& x = *sessions.at(s - 1);
-  return {&x.dctl, &x.out, &x.ring_k, &x.ring_v, &x.taps};
+  return {&x.dctl, &x.out, &x.ring_k, &x.ring_v, &x.taps, x.dctl_host.get(), x.out_host.get()};
 }
 
 void DFlashBuffers::zero_session(l0::CmdList& imm, uint32_t s) {
-  if (s == 0)
+  if (s == 0) {
     gs::zero<l0::Mem, SessionSizes>(*this, [&](l0::Mem& m) { fill(imm, m); });
-  else
+    for (l0::Mem* m : {dctl_host.get(), out_host.get()})
+      if (m) std::memset(m->ptr(), 0, m->size());
+  } else
     sessions.at(s - 1)->zero(imm);
 }
 
@@ -107,6 +117,8 @@ size_t DFlashBuffers::bytes() const {
 // Every zero_on_reset buffer: the first session's and the draft list's scratch (not the RoPE table, a constant).
 void DFlashBuffers::zero(l0::CmdList& imm) {
   gs::zero<l0::Mem, SessionSizes, DFlashSizes, RowsSizes>(*this, [&](l0::Mem& m) { fill(imm, m); });
+  for (l0::Mem* m : {dctl_host.get(), out_host.get()})
+    if (m) std::memset(m->ptr(), 0, m->size());
 }
 
 }  // namespace runtime::dflash

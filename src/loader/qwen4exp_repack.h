@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "loader/qwen4exp_layout.h"
@@ -95,6 +96,9 @@ class Q4Checkpoint {
   void check_names(bool mtp) const;
   void repack_layer(uint32_t layer, Q4HostLayer& out);
   void repack_mtp(Q4HostLayer& out);                 // bf16 experts -> rtn_int4_g64 (rule)
+  // [layers][experts], 1 = the expert's blocks are left zero by repack_layer (its tensors still consumed): an attached
+  // --keep-ple-experts-in-ram-between-runs file holds them for every device that keeps them in host memory.
+  void skip_experts(std::vector<uint8_t> skip) { skip_ = std::move(skip); }
   const uint16_t* embed();                           // bf16 [vocab][hidden], marks it consumed
   const uint16_t* lm_head();                         // bf16 [vocab][hidden] row-major
   std::vector<uint8_t> final_mixer();                // Q4HcOffsets(inject = false)
@@ -117,12 +121,14 @@ class Q4Checkpoint {
   void dense(const model::Qwen4ExpDesc& d, const std::string& lp, model::Q4LinearId id, Q4HostWeight& out,
              Q4HostLayer& L);
   void hc(const std::string& base, bool inject, std::vector<uint8_t>& out, Q4HostLayer& L);
-  void moe(const model::Qwen4ExpDesc& d, const std::string& lp, bool mtp, Q4HostLayer& L);
+  void moe(const model::Qwen4ExpDesc& d, const std::string& lp, bool mtp, Q4HostLayer& L,
+           const uint8_t* skip = nullptr);
   void qsa(const model::Qwen4ExpDesc& d, const std::string& lp, Q4HostLayer& L);
 
   model::Qwen4ExpDesc d_;
   const SafetensorsSet& set_;
   std::set<std::string> consumed_;
+  std::vector<uint8_t> skip_;
 };
 
 // The checks load_qwen4exp runs on config.json before any tensor is read: QuantConfig::parse.

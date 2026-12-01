@@ -1,9 +1,11 @@
 // b70-serve's reconfigure in place (POST /v1/control/reconfigure, cli/serve_reconfigure.h), host only: the route's
 // refusals (a non-object body, a server that switches nothing), each key applied or refused with its reason, the
 // proposer switched off and back on through the adapter, and every arm's reply the same bytes as before the switch.
+// POST /v1/control/reset: the engine's reset_to_load, the next reply the same bytes, refused while a request runs.
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <httplib.h>
@@ -201,6 +203,32 @@ void switch_spec_inkling() {
               "proposer refused with their reasons\n");
 }
 
+void reset_to_load() {
+  MockTok tok;
+  MockTemplate tmpl;
+  MockEngine engine;
+  engine.script = tok.encode("w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12");
+  server::Server s({tok, tmpl, engine}, base());
+  CHECK(s.start());
+  const std::string first = complete(s);
+  const auto r = post(s, "/v1/control/reset", "");
+  CHECK(r);
+  CHECK_EQ(r->status, 200);
+  CHECK_EQ(engine.load_resets, size_t(1));
+  CHECK(complete(s) == first);
+  engine.step_ms = 40;   // a request of 12 steps runs ~0.5 s
+  std::thread running([&] { (void)complete(s); });
+  while (engine.active.load() == 0) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  const auto busy = post(s, "/v1/control/reset", "");
+  CHECK(busy);
+  CHECK_EQ(busy->status, 409);
+  CHECK(busy->body.find("a request is running") != std::string::npos);
+  running.join();
+  CHECK_EQ(engine.load_resets, size_t(1));
+  s.stop();
+  std::printf("reset: the engine's reset_to_load, the next reply the same bytes; refused (409) while a request runs\n");
+}
+
 }  // namespace
 
 int main() {
@@ -208,5 +236,6 @@ int main() {
   nothing_in_place();
   switch_spec();
   switch_spec_inkling();
+  reset_to_load();
   return 0;
 }

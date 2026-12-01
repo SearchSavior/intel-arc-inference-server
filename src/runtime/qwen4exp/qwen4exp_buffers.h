@@ -33,10 +33,10 @@ namespace runtime::qwen4exp {
 struct Qwen4ExpBuffers {
   Qwen4ExpBuffers(l0::Context& ctx, const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t device,
                   uint32_t max_len, bool mtp = false, const model::Qwen4ExpDesc* scratch = nullptr,
-                  uint32_t mtp_rows = kVerifyRows);
+                  uint32_t mtp_rows = kVerifyRows, l0::MemKind control_kind = l0::MemKind::Shared);
 
   // --- persistent: zeroed by zero() (Qwen4ExpEngine::reset) -------------------------------------------------
-  l0::Mem control;      // runtime::Control, shared memory
+  l0::Mem control;      // runtime::Control: shared memory (tp: device memory with a host mirror, the card's)
   l0::Mem kv;           // bf16 [its QSA layers][K | V][max_len][2][256] (int8 codes with desc.kv8)
   l0::Mem kv_scale;     // desc.kv8: fp16 [its QSA layers][K | V][max_len][2] (one line without)
   l0::Mem idx_keys;     // packed int4 [its QSA layers][max_len / 4][idx_key_slot_bytes]

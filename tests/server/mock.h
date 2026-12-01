@@ -113,7 +113,12 @@ struct MockEngine : server::EngineIface {
   std::atomic<int> active{0};
   std::atomic<int> max_active{0};
 
+  size_t load_resets = 0;   // reset_to_load calls
   void reset() override { at = 0; }
+  void reset_to_load() override {
+    ++load_resets;
+    reset();
+  }
   void prefill(const std::vector<uint32_t>& ids) override {
     last_prompt = ids;
     ring = ids;   // mock drafter: the prompt's positions projected at prefill

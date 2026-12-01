@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace server {
 
@@ -35,6 +36,21 @@ std::vector<uint32_t> LookupInDFlash::propose(const PromptLookup& m, uint32_t ca
   } else if (source_before > 0) {
     d = m.propose(k, min_n, nullptr, source_before);
   }
+  const bool was_store = store_active_;
+  bool continued = false;
+  store_candidate_ = store_active_ = false;
+  if (store_.enabled()) {
+    continued = step_store(m, source_before);
+    if (d.empty() && (!confirm_store_ || (lookup_ && was_store && continued))) {
+      const auto ids = store_drafts();
+      const uint32_t width = lookup_ && hot_ && ids.size() >= o_.wide_keep ? std::max(k, width_) : k;
+      const auto draft = ids.first(std::min<size_t>(width, ids.size()));
+      d.assign(draft.begin(), draft.end());
+      store_active_ = !d.empty();
+    }
+  } else {
+    store_run_.reset();
+  }
   if (!d.empty() && head != nullptr && head->cost > 0) {
     // the narrow verify (up to k drafts) or, past k, the wide one (wide_k + 1 rows whatever the source holds), the
     // better of them against the head's round
@@ -56,11 +72,13 @@ std::vector<uint32_t> LookupInDFlash::propose(const PromptLookup& m, uint32_t ca
     }
   }
   if (d.empty()) {
+    store_active_ = false;
     if (lookup_) ++exits;   // the match is gone (or the head's round wins): back to DFlash
     lookup_ = false;
     return d;
   }
   if (!lookup_) ++enters;
+  if (store_active_ && !(was_store && continued)) ++session_counts.entries;
   lookup_ = true;
   return d;
 }
@@ -69,6 +87,10 @@ void LookupInDFlash::observe(uint32_t proposed, uint32_t kept) {
   if (proposed == 0 || kept > proposed)
     throw std::invalid_argument("LookupInDFlash::observe: " + std::to_string(kept) + " kept of " +
                                 std::to_string(proposed) + " lookup drafts");
+  if (store_active_) {
+    session_counts.drafted += proposed;
+    session_counts.accepted += kept;
+  }
   ++iterations;
   drafted += proposed;
   accepted += kept;
@@ -96,7 +118,7 @@ void LookupInDFlash::observe(uint32_t proposed, uint32_t kept) {
            : 2 * kept >= proposed                 ? std::max((w - 1) / 2, o_.wide_k)
                                                   : o_.wide_k;
   if (kept < std::min(kStayAccepted, proposed)) {
-    lookup_ = hot_ = false;
+    lookup_ = hot_ = store_active_ = false;
     width_ = o_.wide_k;
     streak_ = 0;
     ++exits;
@@ -110,13 +132,66 @@ void LookupInDFlash::observe_head(uint32_t made, uint32_t kept) {
   look_.fade(kLookFade, kLookPrior);
 }
 
-std::vector<uint32_t> LookupInDFlash::candidate(const PromptLookup& m) const {
+bool LookupInDFlash::step_store(const PromptLookup& m, uint32_t source_before) {
+  auto answer = store_.take();
+  const size_t previous = std::exchange(previous_size_, m.size());
+  if (source_before && m.match(std::min(kEnterMatch, m.options().max_match), source_before).end !=
+                           PromptLookup::kNone) {
+    store_run_.reset();
+    return false;
+  }
+  const auto tail = std::span(m.ids());
+  const auto follows = [tail](const SessionStore::Answer& a) {
+    if (a.step >= tail.size() || tail.size() - a.step >= a.ids.size()) return false;
+    const auto committed = tail.subspan(a.step);
+    return std::equal(committed.begin(), committed.end(), a.ids.begin());
+  };
+  const bool continued = store_run_ && follows(*store_run_);
+  if (!continued) {
+    store_run_.reset();
+    if (answer && answer->step == previous && follows(*answer)) store_run_ = std::move(answer);
+    store_ahead_ = false;
+  }
+  if (store_run_) {
+    store_cursor_ = tail.size() - store_run_->step;
+    if (!store_ahead_ && store_cursor_ >= store_run_->ids.size() / 2) {
+      store_.read_ahead(uint64_t(store_run_->position) + store_run_->ids.size());
+      store_ahead_ = true;
+    }
+  }
+  const auto boundary = std::find_if(tail.rbegin(), tail.rbegin() + std::min<size_t>(64, tail.size()),
+                                    [](uint32_t id) { return id >= PromptLookup::kBoundaryFloor; });
+  store_.submit(tail.last(boundary - tail.rbegin()), tail.size());
+  return continued;
+}
+
+std::span<const uint32_t> LookupInDFlash::store_drafts() const {
+  if (!store_run_) return {};
+  return std::span(store_run_->ids).subspan(store_cursor_);
+}
+
+std::vector<uint32_t> LookupInDFlash::candidate(const PromptLookup& m) {
   const uint32_t pos = m.size() > 0 ? static_cast<uint32_t>(m.size()) - 1 : 0;
   const uint32_t source_before = pos > o_.window ? pos - o_.window : 0;
-  if (lookup_ || o_.wide_k == 0 || source_before == 0) return {};
-  std::vector<uint32_t> d = m.propose(o_.wide_k, kConfirmMatch, nullptr, source_before);
-  if (d.size() < kWideMin) d.clear();
-  return d;
+  if (lookup_ || o_.wide_k == 0) return {};
+  if (source_before) {
+    auto d = m.propose(o_.wide_k, kConfirmMatch, nullptr, source_before);
+    if (d.size() >= kWideMin) return d;
+  }
+  return store_candidate(o_.wide_k);
+}
+
+std::vector<uint32_t> LookupInDFlash::store_candidate(uint32_t cap) {
+  if (o_.wide_k) cap = std::min(cap, o_.wide_k);
+  if (lookup_ || !confirm_store_ || cap < 2 || !store_.enabled()) return {};
+  const auto ids = store_drafts();
+  if (ids.size() < std::min(kWideMin, cap)) return {};
+  size_t width = std::min<size_t>(cap, ids.size());
+  if (width > o_.max_k && width < o_.wide_keep) width = o_.max_k;
+  if (width < 2) return {};
+  const auto draft = ids.first(width);
+  store_candidate_ = true;
+  return {draft.begin(), draft.end()};
 }
 
 void LookupInDFlash::confirmed() {
@@ -125,6 +200,8 @@ void LookupInDFlash::confirmed() {
   width_ = o_.wide_k;
   ++enters;
   ++confirms;
+  store_active_ = store_candidate_;
+  if (store_active_) ++session_counts.entries;
 }
 
 }  // namespace server

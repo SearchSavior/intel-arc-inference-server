@@ -46,14 +46,15 @@ struct PersistentBuffers : PersistentDims {
   // fa_layers); there is no default - a caller has to say which model.
   // `kv` is the KV cache's form (`--kv-cache`); kv_k / kv_v are laid out by
   // `kv_lay` (runtime/buffer_sizes.h KvLayout) - at bf16 exactly today's allocation.
+  // `control_kind`: the Control's memory (shared; tensor parallel: device memory with a host copy, TpEngine::Card)
   PersistentBuffers(l0::Context& ctx, uint32_t max_len, const model::ModelDesc& desc,
-                    KvCache kv = default_kv_cache());
+                    KvCache kv = default_kv_cache(), l0::MemKind control_kind = l0::MemKind::Shared);
   // pipeline parallel: one stage's state - `gdn_layers` GDN and `fa_layers` FA
   // slices (PersistentDims::stage_sizes), in the same layout and allocation order.
   PersistentBuffers(l0::Context& ctx, uint32_t max_len, const model::ModelDesc& desc, KvCache kv,
                     uint32_t gdn_layers, uint32_t fa_layers);
 
-  l0::Mem control;        // shared, sizeof(Control)
+  l0::Mem control;        // shared (tp: device), sizeof(Control)
   // the widths are the descriptor's; the brackets give Qwen3.8's.
   l0::Mem gdn_state;      // fp32 [gdn_layers][v-heads 48][128 k][128 v] = 150.99 MB (Qwen3.8: 48)
   l0::Mem conv_ring;      // bf16 [gdn_layers][16][conv dim 10240]       = 15.73 MB (Qwen3.8)
@@ -74,7 +75,7 @@ struct PersistentBuffers : PersistentDims {
  private:
   // The public constructor delegates here with sizes(max_len, desc, kv).
   PersistentBuffers(l0::Context& ctx, uint32_t max_len, const PersistentSizes& s,
-                    const KvLayout& kv);
+                    const KvLayout& kv, l0::MemKind control_kind = l0::MemKind::Shared);
 };
 
 // Decode's per-step scratch. Field names, sizes and allocation order unchanged.

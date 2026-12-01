@@ -60,6 +60,8 @@ class Context {
     size_t launches = 0;
     // B70_PREFILL_PROFILE=2 only: every launch's entry name and device ms, in launch order.
     std::vector<std::pair<std::string, double>> each;
+    // with `each`: every launch's device start and end (ms of the device's kernel timer, which wraps), in launch order
+    std::vector<std::pair<double, double>> span;
   };
   Context(ze_context_handle_t ze_ctx, ze_device_handle_t ze_dev);
   explicit Context(l0::Context& c) : Context(c.handle(), c.device()) {}
@@ -114,6 +116,11 @@ class Context {
   // the counters after the caller has waited; it does not synchronize itself.
   void set_profiling(bool enabled);
   LaunchMetrics take_launch_metrics();
+  // profile_wait's phase waits on this list (on by default). A list that waits on another card's events (a tp
+  // wavefront) turns them off: a host wait there would wait for launches the host has not appended yet. Its
+  // launches are still timed; the caller reads them with take_launch_metrics().
+  void set_phase_waits(bool on);
+  bool phase_waits() const;
 
  private:
   struct Impl;

@@ -141,6 +141,13 @@ struct Flags {
   [[=Help("H", "the address to listen on.")]] std::string host = "0.0.0.0";
   [[=Help("P", "the port to listen on.")]] uint32_t port = 8000;
   [[=Help("DIR", "write DIR/NNNNNN.json per request (timings, ids, text).")]] std::string log_requests;
+  [[=Help("", "record each request's token ids under ~/.cache/b70/session-lookup (at most 256 MiB per\n"
+              "vocabulary, oldest first); nothing leaves the machine. For a server one person uses: on a\n"
+              "shared server one user's speed can reveal whether a text was in another's sessions.")]]
+  bool session_record = false;
+  [[=Help("", "draft repeated text from earlier recordings and tracked files added with b70-lookup.\n"
+              "Works with or without --session-record, where the drafter supports prompt lookup.")]]
+  bool session_lookup = false;
   [[=Help("auto|N", "the prefix cache in SYSTEM RAM (pinned host memory), GiB. auto:\n"
                     "min(32, half the RAM, available - 8), off below 4; 0 = off.")]]
   std::string prefix_cache_gb = "auto";   // (cli/prefix_cache_size.h)
@@ -172,6 +179,16 @@ struct Flags {
           "Qwen3.8-27B; the most likely next token differs at 3 of 585 positions, 0 of 12 long\n"
           "exact-copy tool calls changed.",
           "l0")]] Arg<std::string> prefill_backend;
+  [[=Section("\n  Developer:\n"),
+    =Help("", "Qwen3.8-Flash-Next: keep the PLE table and the experts held in host RAM in RAM\n"
+              "after the server stops (files under /dev/shm, ~69 GB under tp, held until\n"
+              "removed), so the next start attaches to them instead of reading and repacking them\n"
+              "from the disk. rm /dev/shm/b70-* gives the memory back.")]]
+  bool keep_ple_experts_in_ram_between_runs = false;
+  [[=Help("", "Draft --spec-max ids every round and verify them all (MTP, DFlash), instead of the\n"
+              "count the measured round costs pick, so two builds write the same text in an A/B.\n"
+              "For A/B ratios only: the served numbers users get come from the adaptive count.")]]
+  bool spec_fixed_k = false;
 };
 
 // POST /v1/control/reconfigure (cli/serve_reconfigure.h): what run() resolved - the proposer, --host-experts - for the
@@ -455,6 +472,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
                              "the flag");
   if (f.host_experts != "auto")
     throw std::runtime_error("--host-experts: Inkling 2 Mini keeps every expert on the card; drop the flag");
+  if (f.keep_ple_experts_in_ram_between_runs) throw std::runtime_error(cli::qwen4exp::keep_in_ram_refusal());
   runtime::PrefillBackend backend = runtime::PrefillBackend::L0;
   if (f.prefill_backend.given && !runtime::parse_prefill_backend(f.prefill_backend.value, backend))
     throw std::runtime_error("--prefill-backend expects l0 or l0-int8, got '" + f.prefill_backend.value + "'");
@@ -799,7 +817,7 @@ std::unique_ptr<loader::DeviceWeight> whole_int8_head(l0::Context& ctx, const lo
 
 struct Qwen4ExpFiles {
   Qwen4ExpFiles(const std::string& snapshot, const cli::qwen4exp::DecodeArgs& a)
-      : eos(eos_ids(snapshot)), full(cli::qwen4exp::checkpoint_desc(snapshot, a.kv8)),
+      : eos(eos_ids(snapshot)), full(cli::qwen4exp::checkpoint_desc(snapshot, a.kv8, a.pf_int8())),
         tokenizer(snapshot + "tokenizer.json"), chat_template(snapshot) {
     cli::qwen4exp::check_checkpoint_args(a, full);
     ple.emplace(loader::q4_ple_dir(snapshot));
@@ -863,7 +881,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     return loader::load_qwen4exp(ctx, a.snapshot_dir, s.max_len, s.placement, da.lm_head,
                                  s.desc.layers == full.layers ? 0 : s.desc.layers, a.loads_head(),
                                  s.tier ? &*s.tier : nullptr, s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, da.kv8,
-                                 s.ple_ssd);
+                                 s.ple_ssd, da.pf_int8(), da.keep_in_ram);
   }();
   model.desc.seqs = s.desc.seqs;   // --max-num-seqs: the requests' state the plan counted
   // the DFlash 2 drafter on the last card beside the output head: its weights (the target's embedding row 248077 is
@@ -887,7 +905,8 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
                w.candidates, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     drafter.emplace(dc, std::move(w), full.vocab, s.max_len, a.dflash.max_k);
   }
-  // its draft list over the last card's Control, card 0's embedding and the int8 head (tp: card 1's whole copy)
+  // its draft list over the last card's Control, the target's embedding (tp: in host RAM) and the int8 head (tp: card
+  // 1's whole copy)
   const auto attach = [&](const loader::Q4LoadedModel& m, const l0::Mem& control) {
     runtime::dflash::DFlashTarget t;
     t.embed = m.parts[0].embed.get();
@@ -905,7 +924,8 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
         engine, tokenizer.vocab_used(), engine.vocab(),
         a.dflash.on ? std::min(a.dflash.max_k, engine.max_draft()) : a.mtp_k, false, a.dflash.on);
     // DFlash: the drafter drafts its deepest block and a round verifies the count with the most expected ids per cost
-    engine_adapter.set_draft_stop(a.dflash.on);
+    // (--spec-fixed-k: all of them)
+    engine_adapter.set_draft_stop(a.dflash.on && !options.mtp_adaptive.fixed);
     std::optional<server::LiveCost> live;   // the server measures its own round costs (the table is the prior)
     // the 16-row list's prior until a lookup verify times it: its measured cost, 3.8 plain steps (the list 3.84 / 3.67
     // at 4k / 32k)
@@ -927,12 +947,12 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     print_eos(eos);
     std::print(stderr,
                ", Qwen3.8-Flash-Next {} ({} chat format), --parallel tp ({:d} launches a token a card), prefill "
-               "backend l0 (chunk {:d}), attention flash, {}{}, lm_head {}, kv cache {}, sampling defaults: "
+               "backend {} (chunk {:d}), attention flash, {}{}, lm_head {}, kv cache {}, sampling defaults: "
                "greedy unless the request samples, prefix snapshots: state {:d} B, blocks {:d} B a position\n",
                engine.model().desc.layers < engine.model().checkpoint_layers
                    ? "--layers " + std::to_string(engine.model().desc.layers)
                    : std::string("whole"),
-               options.chat_format.name(), engine.launches(0), engine.model().pf_rows,
+               options.chat_format.name(), engine.launches(0), da.pf_int8() ? "l0-int8" : "l0", engine.model().pf_rows,
                a.dflash.on ? "dflash " + std::to_string(engine.max_draft())
                            : "mtp " + std::to_string(engine.mtp() ? a.mtp_k : 0),
                engine.mtp()  ? " (the head whole on card 1)"
@@ -994,7 +1014,8 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
   Q4Adapter engine_adapter(engine, tokenizer.vocab_used(), engine.vocab(), a.dflash.on ? a.dflash.max_k : a.mtp_k,
                            false, a.dflash.on);
   // DFlash: the drafter drafts its deepest block and a round verifies the count with the most expected ids per cost
-  engine_adapter.set_draft_stop(a.dflash.on);
+  // (--spec-fixed-k: all of them)
+  engine_adapter.set_draft_stop(a.dflash.on && !options.mtp_adaptive.fixed);
   std::optional<server::LiveCost> live;   // the server measures its own round costs (the table is the prior)
   // the 16-row list's prior until a lookup verify times it: 4.0 / 4.4 plain steps at 4k / 32k (pp)
   if (a.mtp_k > 0 || a.dflash.on)
@@ -1016,14 +1037,14 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
              options.host.c_str(), options.port, s.max_len);
   print_eos(eos);
   std::print(stderr,
-             ", Qwen3.8-Flash-Next {} ({} chat format), {}, prefill backend l0 (chunk {:d}), flash attention, "
+             ", Qwen3.8-Flash-Next {} ({} chat format), {}, prefill backend {} (chunk {:d}), flash attention, "
              "{}{}, lm_head {}, kv cache {}, sampling defaults: greedy unless the request "
              "samples, prefix snapshots: state {:d} B (GDN, PLE, indexer tails{}), blocks {:d} B a "
              "position\n",
              engine.model().desc.layers < engine.model().checkpoint_layers
                  ? "--layers " + std::to_string(engine.model().desc.layers)
                  : std::string("whole"),
-             options.chat_format.name(), placement.c_str(), engine.model().pf_rows,
+             options.chat_format.name(), placement.c_str(), da.pf_int8() ? "l0-int8" : "l0", engine.model().pf_rows,
              a.dflash.on ? "dflash " + std::to_string(a.dflash.max_k) : "mtp " + std::to_string(a.mtp_k),
              engine.mtp()  ? " (the head: reuse selection)"
              : a.dflash.on ? std::string(" (the DFlash 2 drafter, ") + loader::draft_format_name(da.df_format) +
@@ -1510,6 +1531,7 @@ int run(int argc, char** argv) {
   options.port = static_cast<int>(f.port);
   options.log_requests_dir = f.log_requests;
   options.prefix_split_last = f.prefix_split_last;
+  options.mtp_adaptive.fixed = f.spec_fixed_k;
   cli::MaxLenArg max_len_arg = cli::parse_max_len(f.max_len);
   runtime::KvCache kv_cache = f.kv_cache.empty() ? runtime::default_kv_cache() : cli::parse_kv_cache_arg(f.kv_cache);
   // The zero-config cleanup: the engine decides these - the device memory the plan
@@ -1547,6 +1569,32 @@ int run(int argc, char** argv) {
     if (!loading.start())
       throw std::runtime_error("failed to bind http://" + options.host + ":" + std::to_string(options.port));
     g_loading = &loading;
+  }
+  // --session-record: set the recorder up before the device (the directory and its refusals first, as the
+  // device-free refusals above), then one startup line.
+  if (f.session_record || f.session_lookup) {
+    if (cli::kolibri::is_kolibri(path)) {
+      if (f.session_lookup)
+        throw std::runtime_error("Kolibri-1 has no lookup drafter, so a session store cannot speed it up; drop "
+                                 "--session-lookup");
+      throw std::runtime_error("Kolibri-1 has no lookup drafter, so recorded sessions cannot speed it up; drop "
+                               "--session-record");
+    }
+    const std::string snap = loader::resolve_snapshot(path);
+    const std::string vocab = server::SessionRecord::vocab_id(snap + "tokenizer.json");
+    if (f.session_record)
+      options.session_recorder = std::make_shared<server::SessionRecord>(vocab, path);
+    if (f.session_lookup) {
+      options.session_lookup = std::make_shared<server::SessionLookup>(vocab,
+          [tok = std::shared_ptr<tok::Tokenizer>{}, path = snap + "tokenizer.json"](const std::string& text) mutable {
+            if (!tok) tok = std::make_shared<tok::Tokenizer>(path);
+            return tok->encode(text, false, /*replace_invalid_utf8=*/true);
+          });
+    } else {
+      const auto& recorder = *options.session_recorder;
+      std::print(stderr, "session record: recording to {} ({:d} sessions, {:.1f} MB)\n", recorder.dir(),
+                 recorder.sessions(), recorder.recording_bytes() / 1e6);
+    }
   }
   // Inkling 2 Mini (model_type inkling2_loop) has its own flags' rules, its engine and its modes (one card,
   // replica) - dispatched before the Qwen family's.
@@ -1630,6 +1678,8 @@ int run(int argc, char** argv) {
   if (f.host_experts != "auto" && !is_q4) throw std::runtime_error(cli::qwen4exp::host_experts_refusal(f.host_experts));
   const auto ple_table = cli::qwen4exp::ple_table_mode(f.ple_table);
   if (f.ple_table != "auto" && !is_q4) throw std::runtime_error(cli::qwen4exp::ple_table_refusal(f.ple_table));
+  if (f.keep_ple_experts_in_ram_between_runs && !is_q4)
+    throw std::runtime_error(cli::qwen4exp::keep_in_ram_refusal());
   const bool is_kol = !is_q4 && cli::kolibri::is_kolibri(path);
   // A path that does not resolve is the Qwen family here: every flag refusal below keeps its order, and the
   // snapshot's own error comes after them.
@@ -1815,6 +1865,7 @@ int run(int argc, char** argv) {
     qa.host_experts = host_experts;
     qa.host_experts_given = f.host_experts != "auto";
     qa.ple_table = ple_table;
+    qa.keep_in_ram = f.keep_ple_experts_in_ram_between_runs;
     qa.pp_backend_given = have_pp_backend;
     qa.pp_backend = pp_backend;
     qa.kv8 = kv_cache == runtime::KvCache::Int8;

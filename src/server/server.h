@@ -13,6 +13,8 @@
 #include "server/deps.h"
 #include "server/openai.h"
 #include "server/prefix_cache.h"
+#include "server/session_lookup.h"
+#include "server/session_record.h"
 #include "server/toolcall.h"
 
 namespace httplib {
@@ -65,6 +67,10 @@ struct Options {
   // Non-empty: write DIR/NNNNNN.json per served request: timings, the
   // request body, prompt and generated ids, the generated text.
   std::string log_requests_dir;
+  // --session-record: append each finished request's new token ids to the recording file under the store
+  // directory (server::SessionRecord). Null (the default): nothing is recorded.
+  std::shared_ptr<SessionRecord> session_recorder;
+  std::shared_ptr<SessionLookup> session_lookup;
   // the prefix cache's byte budget (0 = off: reset() and a full prefill per
   // request, exactly the server before it) and the pinned host allocator it draws from.
   size_t prefix_cache_bytes = 0;
@@ -163,6 +169,7 @@ class Server {
     double t_generate = 0, t_rendered = 0, t_encoded = 0, t_stored = 0, t_begun = 0;
     PrefixSession::Report prefix;
     int slot = -1;         // the slot (card) that served it under the scheduler; -1 on the serial path
+    SessionLookupCounts session_lookup;
     bool cancelled = false;   // the client hung up: generation stopped early
   };
   struct Impl;
@@ -170,7 +177,8 @@ class Server {
 
   // `gone` is true once the client has hung up: checked before the prefill (ClientGone) and before every id (the
   // request then stops as the scheduler's cancel does, its state kept for the prefix cache).
-  Outcome generate(const Request& r, const std::function<void(const Delta&)>& emit,
+  Outcome generate(const Request& r, const std::shared_ptr<SessionStore>& store,
+                   const std::function<void(const Delta&)>& emit,
                    const std::function<bool()>& gone);
   std::string render_prompt(const Request& r);
   // the scheduler path - submit (throws BadRequest, or Busy when the queue is full), then wait for the
@@ -184,7 +192,7 @@ class Server {
   void handle_batched(const httplib::Request& request, httplib::Response& response, const Request& parsed,
                       double t_start);
   void generate_tail(const Request& r, const std::string& prompt, uint32_t max_tokens,
-                     Outcome& outcome, const std::function<void(const Delta&)>& emit,
+                     const std::shared_ptr<SessionStore>& store, Outcome& outcome, const std::function<void(const Delta&)>& emit,
                      const std::function<bool()>& gone);
   // `queue`: refused (false) when the queue is full; the reconfigure route waits its turn whatever the queue holds.
   bool acquire(uint64_t& ticket, bool queue = true);
@@ -195,10 +203,13 @@ class Server {
   void tokenize(const httplib::Request& request, httplib::Response& response);
   void detokenize(const httplib::Request& request, httplib::Response& response);
   void reconfigure(const httplib::Request& request, httplib::Response& response);
+  void reset_to_load(const httplib::Request& request, httplib::Response& response);
   // The speculative state the options and the engine decide (the constructor's checks, lookup inside DFlash / MTP,
   // the per-step draft choice) - at construction and after a reconfigure.
   void configure_spec();
   void log_request(bool chat, const std::string& body, double t_start, const Outcome& outcome);
+  // --session-record: the request's record on its own thread, after the response (beside log_request).
+  void record_session(const Outcome& outcome);
   void finish_request();   // the request-end snapshot, after the last frame
 
   Deps deps_;

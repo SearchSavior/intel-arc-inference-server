@@ -1,7 +1,9 @@
 #pragma once
 #include <cstring>
 #include <memory>
+#include <initializer_list>
 #include <optional>
+#include <vector>
 
 #include "l0/cmdlist.h"
 #include "l0/context.h"
@@ -31,11 +33,13 @@ struct Qwen4ExpTpEngine::Card {
        bool head = false)
       : ctx(c),
         desc(model::q4_tp_card(one, rank)),
-        buffers(c, desc, model::Q4Placement::one(desc), 0, max_len, mtp, head ? &one : nullptr, kWideRows),
+        buffers(c, desc, model::Q4Placement::one(desc), 0, max_len, mtp, head ? &one : nullptr, kWideRows,
+                l0::MemKind::Device),
         queue(c),
         fence(queue),
         imm(l0::CmdList::immediate(c)),
-        ctl(buffers.control.as<Control>()),
+        ctl_host(c, l0::MemKind::Host, sizeof(Control)),
+        ctl(ctl_host.as<Control>()),
         lo{one.hidden, kTpOutSlices, kernels::qwen4exp::kTpOutFoldG},
         lm{one.hidden, one.top_k + 1, kernels::qwen4exp::kTpMoeFoldG},
         land_o(c, l0::MemKind::Device, tp_card_sizes(one, mtp, false).land_o, 4096),
@@ -45,7 +49,16 @@ struct Qwen4ExpTpEngine::Card {
         ctr_sm(c, l0::MemKind::Device, tp_card_sizes(one, mtp, false).ctr_sm),
         ctr_fm(c, l0::MemKind::Device, tp_card_sizes(one, mtp, false).ctr_fm),
         slots(c, l0::MemKind::Device, tp_card_sizes(one, mtp, false).slots),
-        state(c, l0::MemKind::Shared, tp_card_sizes(one, mtp, false).state) {
+        state(c, l0::MemKind::Device, tp_card_sizes(one, mtp, false).state),
+        state_host(c, l0::MemKind::Host, tp_card_sizes(one, mtp, false).state),
+        ctl_in(l0::CmdList::regular(c)),
+        ctl_out(l0::CmdList::regular(c)) {
+    // every list runs between these two: the host's Control in, then the device's Control and crossing state out
+    ctl_in.copy(buffers.control.ptr(), ctl_host.ptr(), sizeof(Control));
+    ctl_in.close();
+    ctl_out.copy(ctl_host.ptr(), buffers.control.ptr(), sizeof(Control));
+    ctl_out.copy(state_host.ptr(), state.ptr(), state.size());
+    ctl_out.close();
     if (mtp) {
       const TpCardSizes s = tp_card_sizes(one, mtp, false);
       land_ow = std::make_unique<l0::Mem>(c, l0::MemKind::Device, s.land_ow, 4096);
@@ -62,9 +75,15 @@ struct Qwen4ExpTpEngine::Card {
   l0::Queue queue;
   l0::Fence fence;
   mutable l0::CmdList imm;
+  // The Control the host reads and writes: host memory, copied into buffers.control (device memory) at the start of
+  // every list this card runs and back at its end (run()) - the host never touches a page the device holds, so no
+  // Shared page migrates between a step's lists (0.24 ms of host reads and ~0.37 ms of executes a tp step).
+  [[=gs::Outside("host memory: the host's copy of the card's Control")]] l0::Mem ctl_host;
   Control* ctl;
   tp::Layout lo, lm;   // out_proj / o_proj's crossing, the MoE's
   l0::Mem land_o, land_m, ctr_so, ctr_fo, ctr_sm, ctr_fm, slots, state;
+  [[=gs::Outside("host memory: the crossing state words as the last list left them")]] l0::Mem state_host;
+  l0::CmdList ctl_in, ctl_out;   // the two copies run() puts around a list
   // the wide-form lists' crossings (mtp: the head or the drafter)
   std::unique_ptr<l0::Mem> land_ow, land_mw, ctr_sow, ctr_fow, ctr_smw, ctr_fmw;
   TpLink link, moe;
@@ -97,6 +116,15 @@ struct Qwen4ExpTpEngine::Card {
       else
         imm.fill(m.ptr(), 0u, m.size());
     });
+    std::memset(ctl_host.ptr(), 0, ctl_host.size());   // buffers.zero zeroed the device's
+    std::memset(state_host.ptr(), 0, state_host.size());
+  }
+  // `lists` on the card's queue between ctl_in and ctl_out, one submission (signals fence).
+  void run(std::initializer_list<ze_command_list_handle_t> lists) {
+    std::vector<ze_command_list_handle_t> h{ctl_in.handle()};
+    h.insert(h.end(), lists);
+    h.push_back(ctl_out.handle());
+    queue.execute(uint32_t(h.size()), h.data(), &fence);
   }
 };
 

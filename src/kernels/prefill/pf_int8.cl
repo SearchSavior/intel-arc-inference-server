@@ -292,6 +292,11 @@ __kernel void pf_colmax_rot(__global const uint* restrict qw, __global const hal
 #ifndef RES_AHEAD
 #define RES_AHEAD 4
 #endif
+// B16_EPI (Qwen3.8-Flash-Next's qkv||z past 1024 rows, pf_gemm_T0_B16's contract): the plain epilogue's value, stored
+// as rne_bf16 at bf16 pitch ldc.
+#ifndef B16_EPI
+#define B16_EPI 0
+#endif
 // pw8_gemm (tools/probe/probe_w8a8.cl), the gsweep tile: WG 256 x 128, 32
 // sub-groups 8 (m) x 4 (n), per sub-group 32 m x 32 n, B int8 VNNI-4, int32
 // accumulation over the whole K. Mainloop and plain epilogue copied verbatim
@@ -495,6 +500,21 @@ __kernel void pf_gemm_i8(__global const ushort* restrict xq16, __global const fl
     }
   }
 #undef PF_RES_ROW_I8
+#elif B16_EPI
+  __global ushort* restrict Cb = (__global ushort*)C;
+  const int o_w = (int)(N * 2u), o_h = (int)M, o_p = (int)(ldc * 2u);
+  #pragma unroll
+  for (int b = 0; b < NB; ++b) {
+    const float wsc = as_float(intel_sub_group_block_read((__global const uint*)(ws + nb + 16u * (uint)b)));
+    #pragma unroll
+    for (int a = 0; a < NA; ++a) {
+      ushort ov[8];
+      #pragma unroll
+      for (int r = 0; r < 8; ++r) ov[r] = rne_bf16((float)acc[a][b][r] * (wsc * xs[mb + 8u * (uint)a + (uint)r]));
+      intel_sub_group_2d_block_write_16b_8r16x1c((__global void*)Cb, o_w, o_h, o_p,
+                                                 (int2)((int)(nb + 16u * (uint)b), (int)(mb + 8u * (uint)a)), ov);
+    }
+  }
 #else
   // pw8_gemm's epilogue, unchanged.
   // epilogue: out = (float)acc * (ws[n] * xs[m]); the column is the lane

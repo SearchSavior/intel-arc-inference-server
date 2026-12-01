@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "server/prompt_lookup.h"
+#include "server/session_store.h"
 
 namespace server {
 
@@ -68,6 +69,10 @@ struct HeadRound {
   std::function<double(uint32_t rows)> verify;   // a lookup verify of `rows` rows (its drafts free)
 };
 
+struct SessionLookupCounts {
+  uint64_t entries = 0, drafted = 0, accepted = 0;
+};
+
 class LookupInDFlash {
  public:
   static constexpr uint32_t kEnterMatch = 8;     // ENTER: a match of >= 8 ids beyond the window
@@ -79,12 +84,18 @@ class LookupInDFlash {
   explicit LookupInDFlash(const LookupInDFlashOptions& o = {});
 
   // A request starts in DFlash (the counters are kept: they are the server's whole run).
-  void reset() {
+  void reset(SessionStore::Client store = {}, bool confirm_store = false) {
     lookup_ = hot_ = narrow_ = false;
     width_ = o_.wide_k;
     misses_ = streak_ = 0;
     head_ = Rate{kHeadPrior};
     look_ = Rate{kLookPrior};
+    store_ = std::move(store);
+    confirm_store_ = confirm_store;
+    store_run_.reset();
+    previous_size_ = store_cursor_ = 0;
+    store_active_ = store_candidate_ = store_ahead_ = false;
+    session_counts = {};
   }
 
   // This iteration's lookup drafts, or none (a DFlash iteration). `m` holds every id consumed so far and the pending
@@ -100,11 +111,14 @@ class LookupInDFlash {
   void observe_head(uint32_t made, uint32_t accepted);
   // outside lookup, the continuation a drafter may confirm (empty below kWideMin drafts or without
   // wide_k); confirmed() enters lookup hot - the iteration's observe() follows as for any lookup verify.
-  std::vector<uint32_t> candidate(const PromptLookup& m) const;
+  std::vector<uint32_t> candidate(const PromptLookup& m);
+  std::vector<uint32_t> store_candidate(uint32_t cap);
   void confirmed();
 
   bool in_lookup() const { return lookup_; }
   const LookupInDFlashOptions& options() const { return o_; }
+
+  SessionLookupCounts session_counts;  // this request
 
   // Counters since construction.
   uint64_t enters = 0, exits = 0, iterations = 0, drafted = 0, accepted = 0;
@@ -114,7 +128,14 @@ class LookupInDFlash {
   uint64_t yielded = 0;              // lookup verifies not taken: the head's round expected more ids a plain step
 
  private:
+  bool step_store(const PromptLookup& m, uint32_t source_before);
+  std::span<const uint32_t> store_drafts() const;
+
   LookupInDFlashOptions o_;
+  SessionStore::Client store_;
+  std::optional<SessionStore::Answer> store_run_;
+  size_t previous_size_ = 0, store_cursor_ = 0;
+  bool confirm_store_ = false, store_active_ = false, store_candidate_ = false, store_ahead_ = false;
   bool lookup_ = false;
   bool hot_ = false;
   uint32_t width_ = 0;   // the drafts a hot run's next wide verify may ask for (wide_k .. deep_k)

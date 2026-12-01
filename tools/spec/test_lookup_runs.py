@@ -41,7 +41,63 @@ def test_no_copy_is_mtp_alone():
         assert abs(ms - 10 * 10 * 1.48) < 1e-9
 
 
+def test_store_view_answers_as_the_reference_query():
+    if lr.np is None:
+        return
+    import random
+    import session_store as ss
+    rng = random.Random(3)
+    docs = [[rng.randrange(6) for _ in range(rng.randrange(20, 80))] for _ in range(12)]
+    for k in (4, 8):
+        blob, _ = ss.build(docs, 'a' * 16, k)
+        path = os.path.join(os.environ.get('TMPDIR', '/tmp'), f'lr_test_store_{os.getpid()}.ngs')
+        with open(path, 'wb') as f:
+            f.write(blob)
+        try:
+            ref = ss.load_store(path)
+            view = lr.StoreView.from_file(path)
+        finally:
+            os.remove(path)
+        for _ in range(300):
+            tail = [rng.randrange(6) for _ in range(rng.randrange(1, 70))]
+            a, b = ss.query(ref, tail), view.answer(tail)
+            assert (a is None) == (b is None)
+            if a:
+                assert a['match'] == b['match'] and a['continuation'] == b['cont']
+
+
+def test_store_is_the_second_source():
+    if lr.np is None:
+        return
+    # the request holds nothing to copy; the store holds a 60-id text. The first iteration has no answer yet
+    # (queried one step late), then the confirmed entry on the store's continuation follows it.
+    text = list(range(1000, 1060))
+    prompt = list(range(300))
+    out = text[:40]
+    view = lr.StoreView([list(range(500, 530)), text], 8)
+    ms0, _, n0 = lr.price(prompt, out, FLAT, 64, 'earn')
+    ms1, _, n1 = lr.price(prompt, out, FLAT, 64, 'earn', store=view)
+    assert n0['kept_prompt'] == 0 and n0['kept_store'] == 0 and ms0 == 10 * 10 * 1.48
+    assert n1['store_entry'] == 1 and n1['kept_store'] > 20 and ms1 < 0.7 * ms0
+    # a store with another text answers nothing: the walk is the one without it
+    other = lr.StoreView([list(range(2000, 2060))], 8)
+    ms2, _, n2 = lr.price(prompt, out, FLAT, 64, 'earn', store=other)
+    assert ms2 == ms0 and n2['store_cand'] == 0
+    # a shared prompt index gives the same walk, again and again
+    ix = lr.Index()
+    for x in prompt:
+        ix.append(x)
+    for _ in range(2):
+        assert lr.price(prompt, out, FLAT, 64, 'earn', store=view, ix=ix)[0] == ms1
+    assert len(ix.s) == len(prompt)
+    # the head's confirmation at probability 0 never enters
+    _, _, n3 = lr.price(prompt, out, FLAT, 64, 'earn', store=view, head=0.0)
+    assert n3['store_entry'] == 0 and n3['store_miss'] > 0
+
+
 if __name__ == '__main__':
     test_copy_walks_each_ladder()
     test_no_copy_is_mtp_alone()
+    test_store_view_answers_as_the_reference_query()
+    test_store_is_the_second_source()
     print('ok')

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::{c_char, CStr, CString};
@@ -86,15 +87,20 @@ pub extern "C" fn b70_tok_encode(
     text: *const c_char,
     len: usize,
     add_special: i32,
+    replace_invalid_utf8: i32,
     out_ids: *mut *mut u32,
     out_n: *mut usize,
 ) -> i32 {
     let bytes = unsafe { slice::from_raw_parts(text as *const u8, len) };
-    let text = match std::str::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(error) => return set_err(error),
+    let text = if replace_invalid_utf8 != 0 {
+        String::from_utf8_lossy(bytes)
+    } else {
+        match std::str::from_utf8(bytes) {
+            Ok(text) => Cow::Borrowed(text),
+            Err(error) => return set_err(error),
+        }
     };
-    match unsafe { &*tokenizer }.0.encode(text, add_special != 0) {
+    match unsafe { &*tokenizer }.0.encode(text.as_ref(), add_special != 0) {
         Ok(encoding) => {
             let mut ids = encoding.get_ids().to_vec();
             ids.shrink_to_fit();

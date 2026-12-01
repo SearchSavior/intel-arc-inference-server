@@ -42,7 +42,7 @@ std::mutex g_acc_mu;
 bool profile_enabled() {
   static const bool on = [] {
     const char* v = std::getenv("B70_PREFILL_PROFILE");
-    return v != nullptr && (std::strcmp(v, "1") == 0 || std::strcmp(v, "2") == 0);
+    return v != nullptr && (std::strcmp(v, "1") == 0 || std::strcmp(v, "2") == 0 || std::strcmp(v, "3") == 0);
   }();
   return on;
 }
@@ -71,7 +71,7 @@ void timed_wait(Context& cx, Phase p) {
 }
 
 void profile_wait(Context& cx, Phase p) {
-  if (!profile_enabled()) return;
+  if (!profile_enabled() || !cx.phase_waits()) return;
   timed_wait(cx, p);
 }
 

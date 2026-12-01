@@ -1,10 +1,12 @@
 #include "loader/qwen4exp_ple.h"
 
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 
@@ -48,7 +50,89 @@ std::string show(const A& v, const B& w) {
   return s + (w.size() > 4 ? ", ...]" : "]");
 }
 
+// The kept file's stamp starts with this word ("B70PLEK1").
+constexpr uint64_t kKeptMagic = 0x314B454C50303742ull;
+
+// The int8 table's files: the index and every head's q and scale files.
+std::vector<FileId> ple_files(const Q4PleHost& h) {
+  std::set<std::string> files = {h.dir + "model.safetensors.index.json"};
+  for (uint32_t i = 0; i < h.heads(); ++i) files.insert({h.q_path(i), h.s_path(i)});
+  std::vector<FileId> out;
+  for (const std::string& f : files) out.push_back(file_id(f));
+  return out;
+}
+
+// The sampled row check's record: the engine version, then each file's path, size, mtime (ns) and inode, a line each.
+std::string checked_text(const Q4PleHost& h) {
+  std::string t = std::string("b70 ") + B70_VERSION + "\n";
+  for (const FileId& f : ple_files(h))
+    t += f.path + " " + std::to_string(f.size) + " " + std::to_string(f.mtime_ns) + " " + std::to_string(f.inode) + "\n";
+  return t;
+}
+
+// Heads, width, scale dtype, every range's bytes (the layout), then each int8 file's path hash, size, mtime and inode.
+std::vector<uint64_t> kept_stamp(const Q4PleHost& h) {
+  std::vector<uint64_t> st = {kKeptMagic, h.heads(), h.dim(), uint64_t(h.scale())};
+  for (uint32_t i = 0; i < h.heads(); ++i) st.push_back(h.q_bytes(i));
+  for (uint32_t i = 0; i < h.heads(); ++i) st.push_back(h.s_bytes(i));
+  for (const FileId& f : ple_files(h)) st.insert(st.end(), {fnv1a(f.path), f.size, f.mtime_ns, f.inode});
+  return st;
+}
+
+// The ranges in the pointer table's order: q[0..H), then s[0..H).
+std::vector<size_t> kept_ranges(const Q4PleHost& h) {
+  std::vector<size_t> r;
+  for (uint32_t i = 0; i < h.heads(); ++i) r.push_back(h.q_bytes(i));
+  for (uint32_t i = 0; i < h.heads(); ++i) r.push_back(h.s_bytes(i));
+  return r;
+}
+
+std::string kept_family(const Q4PleHost& h) { return "b70-ple-" + hex64(fnv1a(h.dir)) + "-"; }
+std::string kept_name(const Q4PleHost& h) { return kept_family(h) + std::to_string(h.bytes()); }
+
 }  // namespace
+
+std::unique_ptr<Q4PleKept> q4_ple_keep(const Q4PleHost& h, const std::string& dir, std::string* why) {
+  return shm_keep(dir, kept_name(h), kept_family(h), kept_stamp(h), kept_ranges(h), why);
+}
+
+std::string q4_ple_checked_path(const Q4PleHost& h) {
+  const char* xdg = std::getenv("XDG_CACHE_HOME");
+  const char* home = std::getenv("HOME");
+  const std::string cache = xdg && *xdg ? xdg : std::string(home ? home : "") + "/.cache";
+  return cache + "/b70/ple-checked-" + hex64(fnv1a(h.dir));
+}
+
+bool q4_ple_checked(const Q4PleHost& h, size_t* rows) {
+  std::ifstream f(q4_ple_checked_path(h));
+  if (!f) return false;
+  std::stringstream ss;
+  ss << f.rdbuf();
+  const std::string got = ss.str(), want = checked_text(h);
+  if (got.compare(0, want.size(), want) != 0 || got.compare(want.size(), 5, "rows ") != 0) return false;
+  if (rows) *rows = std::strtoull(got.c_str() + want.size() + 5, nullptr, 10);
+  return true;
+}
+
+void q4_ple_mark_checked(const Q4PleHost& h, size_t rows) {
+  const std::string path = q4_ple_checked_path(h), dir = path.substr(0, path.rfind('/'));
+  ::mkdir(dir.substr(0, dir.rfind('/')).c_str(), 0755);   // the cache directory, then its b70 folder
+  ::mkdir(dir.c_str(), 0755);
+  const std::string tmp = path + "." + std::to_string(::getpid());
+  {
+    std::ofstream f(tmp);
+    f << checked_text(h) << "rows " << rows << "\n";
+    if (!f) {
+      ::unlink(tmp.c_str());
+      return;   // no record: the next load checks again
+    }
+  }
+  if (::rename(tmp.c_str(), path.c_str()) != 0) ::unlink(tmp.c_str());
+}
+
+size_t q4_ple_kept_bytes(const Q4PleHost& h, const std::string& dir) {
+  return shm_kept_bytes(dir, kept_name(h), kept_stamp(h), kept_ranges(h));
+}
 
 Q4PleHost::Q4PleHost(const std::string& d) : dir(with_slash(d)) {
   set_ = std::make_unique<SafetensorsSet>(dir);

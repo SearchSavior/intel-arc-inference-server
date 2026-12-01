@@ -46,7 +46,15 @@ TpEngine::TpEngine(l0::Context& card0, l0::Context& card1, const loader::Inkling
     cards_[r]->spin_limit_ = tp::kDefaultSpinLimit;
   }
   for (auto& e : cards_) e->loaded();
-  for (uint32_t r = 0; r < 2; ++r) fences_[r] = std::make_unique<l0::Fence>(cards_[r]->queue_);
+  for (uint32_t r = 0; r < 2; ++r) {
+    fences_[r] = std::make_unique<l0::Fence>(cards_[r]->queue_);
+    const l0::Mem& s = *cards_[r]->buffers_.tp.tp_state;
+    state_host_[r] = std::make_unique<l0::Mem>(*ctx[r], l0::MemKind::Host, s.size());
+    std::memset(state_host_[r]->ptr(), 0, s.size());
+    state_out_[r] = std::make_unique<l0::CmdList>(l0::CmdList::regular(*ctx[r]));
+    state_out_[r]->copy(state_host_[r]->ptr(), s.ptr(), s.size());
+    state_out_[r]->close();
+  }
 }
 
 TpEngine::~TpEngine() {   // never free buffers under a running list (a crossing's waits are bounded)
@@ -65,6 +73,7 @@ MemoryComponents TpEngine::memory(uint32_t i) const {
 
 void TpEngine::reset() {
   for (auto& e : cards_) e->reset();   // both idle: the crossing's counters and landings restart together
+  for (auto& s : state_host_) std::memset(s->ptr(), 0, s->size());
   prefill_logits_ = broken_ = false;
 }
 
@@ -76,15 +85,20 @@ void TpEngine::fail(const std::string& what) {
 void TpEngine::set_position(uint32_t committed, uint32_t pending) {
   for (auto& e : cards_) {
     e->committed_ = committed;
-    e->pending_ = pending;
-    e->ctrl_->pos = committed;
+    e->pending_ = pending;   // Control's pos is written by the list that next reads it (StepIo or the caller)
+  }
+}
+
+void TpEngine::pull_state() {
+  for (uint32_t r = 0; r < 2; ++r) {
+    const l0::Mem& s = *cards_[r]->buffers_.tp.tp_state;
+    l0::CmdList::immediate(cards_[r]->ctx_).copy(state_host_[r]->ptr(), s.ptr(), s.size());
   }
 }
 
 void TpEngine::check_crossings(const char* what) {
   for (uint32_t r = 0; r < 2; ++r) {
-    // the crossing's state words (shared memory, read after the fences)
-    const auto* w = static_cast<const uint32_t*>(cards_[r]->buffers_.tp.tp_state->ptr());
+    const auto* w = static_cast<const uint32_t*>(state_host_[r]->ptr());
     if (w[tp::kStatus] == tp::kOk) continue;
     fail(std::string(what) + ": card " + std::to_string(r) + "'s all-reduce " +
          (w[tp::kStatus] == tp::kTimeout ? "waited out its bound" : "read a chunk without its data") + " (chunk " +
@@ -95,7 +109,18 @@ void TpEngine::check_crossings(const char* what) {
 
 void TpEngine::run(std::array<l0::CmdList*, 2> lists, const char* what) {
   if (broken_) throw std::runtime_error("Inkling tp: an all-reduce failed earlier in this session; reset first");
-  for (uint32_t r = 0; r < 2; ++r) cards_[r]->queue_.execute(*lists[r], fences_[r].get());
+  const auto submit = [&](uint32_t r) {
+    ze_command_list_handle_t h[2] = {lists[r]->handle(), state_out_[r]->handle()};
+    cards_[r]->queue_.execute(2, h, fences_[r].get());
+  };
+  side_.start([&] { submit(1); });
+  try {
+    submit(0);
+  } catch (...) {
+    side_.join();   // its task reads this frame's references
+    throw;
+  }
+  side_.join();
   for (uint32_t r = 0; r < 2; ++r)
     if (!fences_[r]->wait_for(timeout_ns_))
       fail(std::string(what) + " on card " + std::to_string(r) + " did not finish within " +
@@ -204,6 +229,7 @@ void TpEngine::profile_target(std::span<const uint32_t> ids) {
   e1.queue_.execute(list, fences_[1].get());
   lead().profile_target(ids);
   if (!fences_[1]->wait_for(timeout_ns_)) fail("card 1's profiled target step did not finish");
+  pull_state();
   check_crossings("a profiled target step");
 }
 
@@ -222,6 +248,7 @@ void TpEngine::profile_draft(uint32_t anchor) {
   e1.queue_.execute(*e1.draft_list_, fences_[1].get());
   e0.profile_draft(anchor);
   if (!fences_[1]->wait_for(timeout_ns_)) fail("card 1's draft pass did not finish");
+  pull_state();
   check_crossings("a profiled draft pass");
 }
 
@@ -383,6 +410,7 @@ void TpEngine::load_state(const void* host, uint32_t pos) {
   for (auto& l : lists) l.host_synchronize();
   set_position(pos, 0);
   for (auto& e : cards_) {
+    e->ctrl_->pos = pos;   // a restore is not a step: whatever runs next may read pos before writing it
     e->ctrl_->n_active = 0;
     e->written_ = std::max(e->written_, pos);
   }

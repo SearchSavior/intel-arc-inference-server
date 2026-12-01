@@ -10,6 +10,7 @@
 #include "l0/sync_event.h"
 #include "runtime/inkling2/inkling2_engine.h"
 #include "runtime/inkling2/inkling2_tp_split.h"
+#include "runtime/side_thread.h"
 
 namespace runtime::inkling2 {
 
@@ -89,8 +90,11 @@ class TpEngine {
 
  private:
   Engine& lead() const { return *cards_[0]; }
-  // Both cards' lists, card 0's first, each with its fence; bounded; the crossing's state words checked.
+  // Both cards' lists (card 1's submitted on side_ beside card 0's), each with its fence and the copy of its crossing
+  // state words to the host after it; bounded; the state words checked.
   void run(std::array<l0::CmdList*, 2> lists, const char* what);
+  // the state words (device memory) as state_host holds them: run() copies them there, other callers pull() first
+  void pull_state();
   void check_crossings(const char* what);
   [[noreturn]] void fail(const std::string& what);
   void set_position(uint32_t committed, uint32_t pending);
@@ -104,6 +108,11 @@ class TpEngine {
   const uint32_t prefill_rows_;
   const uint64_t timeout_ns_, prefill_timeout_ns_;
   std::array<std::unique_ptr<l0::Fence>, 2> fences_;
+  // each card's crossing state words in host memory and the one-copy list that puts them there after a run (the
+  // host reading Shared state words cost ~0.15 ms a step in page migrations)
+  std::array<std::unique_ptr<l0::Mem>, 2> state_host_;
+  std::array<std::unique_ptr<l0::CmdList>, 2> state_out_;
+  SideThread side_;   // card 1's submits
   std::array<std::array<std::unique_ptr<l0::CmdList>, kRows>, 2> target_;
   std::array<std::array<std::array<std::unique_ptr<l0::CmdList>, kRows>, kRows>, 2> commits_;
   std::array<std::array<std::unique_ptr<l0::CmdList>, kRows - 1>, 2> rounds_;

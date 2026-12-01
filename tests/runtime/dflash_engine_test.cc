@@ -304,7 +304,8 @@ M8 m8_reference(Ctx& c, const Snap& s0, const Ref& ref) {
   return m;
 }
 
-// Do the M = k + 1 verify and the M = 8 one bind the same attention kernel at S0's depth (runtime/verify_attn.h:
+// Do the M = k + 1 verify and the M = 8 one bind the same attention kernel over as many key blocks at S0's depth
+// (runtime/verify_attn.h: verify_attn_blocks gives M = 8 eight, every other M 32; the
 // table puts M = 2..5 on v2 below 4096 keys and M = 6..8 on attn_verify_dpas from the first key)? Where
 // they do, a row's taps and its projection are bitwise the M = 8 verify's (N3, unchanged). Where they do not (a judged comparison, not a weakened bitwise check), the rows are judged like every other two-kernel
 // pair in (spec_judge.h's N4 row rule, golden::kCosSlack): the logits and ids by the f32 judge as before,
@@ -313,7 +314,8 @@ M8 m8_reference(Ctx& c, const Snap& s0, const Ref& ref) {
 bool same_attn_as_m8(Ctx& c, const Snap& s0, uint32_t k) {
   const model::ModelDesc& d = *c.e.model().desc;
   return runtime::verify_attn_kind(k + 1, s0.pos + 1, false, d.fa_q_heads, d.fa_kv_heads) ==
-         runtime::verify_attn_kind(kK + 1, s0.pos + 1, false, d.fa_q_heads, d.fa_kv_heads);
+             runtime::verify_attn_kind(kK + 1, s0.pos + 1, false, d.fa_q_heads, d.fa_kv_heads) &&
+         runtime::verify_attn_blocks(k + 1) == runtime::verify_attn_blocks(kK + 1);   // the blocks set the sum order
 }
 // The two-kernel judgement: `cos` (this path vs plain) against `cos8` (the M = 8 verify vs plain). The distance to
 // plain is the bar only where the f32 judge cannot decide: where it judged the verify's logits rows and passed them

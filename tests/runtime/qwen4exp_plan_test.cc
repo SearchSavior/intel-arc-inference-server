@@ -22,13 +22,17 @@
 //   8. The tensor-parallel form (q4_tp_card, tp_plan, tp_expert_budget) - each card's layer bytes
 //      the one-card layer's with every split part halved (the hyper-connections, router, indexer, small blocks and PLE
 //      whole), a token's reads a card (D, R) against the derivation (2.53 / 0.627 GB), and for both replication forms
-//      (the embedding and the MTP head on both cards; the embedding on card 0, the head on card 1) at the bench's and
+//      (the MTP head on both cards; the head on card 1 - the embedding in host RAM either way) at the bench's and
 //      the server's configurations: each card's plan, cache, resident count a layer and f, the pinned total.
 //   9. The 4096-row prefill scratch's cost (pf_chunk_choice) - one card, pp, tp at the default settings.
 //   10. The DFlash drafter's rows under --spec dflash - one card and pp: the plan carries
 //       the drafter's weights and buffers (not the MTP head's) and the 8-row lists' verify rows, the total is the sum
 //       of the parts it lists, and the
 //       expert budget's cache on the drafter's card drops by them (f and the experts that fit before / after).
+//   11. Startup's planning at every prompt-pass scratch: tp and pp, --prefill-backend l0 and l0-int8 crossed with
+//       --kv-cache bf16 and int8, max_len 65536 / 98304 / 131072, plain and with the MTP head - b70-decode / b70-serve's
+//       chunk choice (pf_chunk_choice over the narrow and each wide budget) and the plan and budget at the rows it
+//       picks, and at every wide scratch a --prefill-chunk can ask for; none may throw.
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -222,7 +226,7 @@ int main(int argc, char** argv) {
     CHECK_EQ(lb[3], loader::q4_layer_bytes(t, 3).total() + size_t(L) * 2048 + size_t(L / 4) * 72 + 8 * 256);   // 8 tail slots
     const size_t ctl = sizeof(runtime::Control), rope = t.rope_table_bytes(L);
     const runtime::PpBalance direct = runtime::pp_balance(
-        lb, loader::q4_embed_bytes(t) + rope + ctl, loader::q4_final_mixer_bytes(t) + loader::q4_lm_head_bytes(t, true) + rope + ctl);
+        lb, rope + ctl, loader::q4_final_mixer_bytes(t) + loader::q4_lm_head_bytes(t, true) + rope + ctl);
     CHECK(direct.split == b.split && direct.dev0 == b.dev0 && direct.dev1 == b.dev1);
     // the plan's totals add up the same terms
     const std::vector<rq::DevicePlan> p = rq::plan(t, Q4Placement::two(t, b.split), L, true, false);
@@ -296,11 +300,15 @@ int main(int argc, char** argv) {
     // route, the sort's three launches, gather, one fused GEMM a projection, combine; our int4 shared expert);
     // the router and a||b are a slab re-lay + pf_gemm each - the MoE 10, a||b 2
     const size_t moe = 10;
-    const size_t gdn = 2 * 4 + 32 + 2 + rq::gdn_chunk_q4_launches() + 6 + moe,
-                 qsa = 2 * 4 + 26 + 2 + 3 + 1 + 6 + moe, ple = 1 + 1 + 26 + 3;
+    // a gated residual: combine, the down slab + pf_gemm, q4_hc_up_act, then past 1024 rows the up linear in one slab
+    // + pf_gemm with the fin in its epilogue, at most 1024 rows (hc_short) its 10 slabs + pf_gemm and q4_hc_up_fin
+    const size_t hc = 1 + 2 + 1 + 2, hc_short = 1 + 2 + 1 + 20 + 1;
+    const size_t gdn = 2 * hc + 32 + 2 + rq::gdn_chunk_q4_launches() + 6 + moe,
+                 qsa = 2 * hc + 26 + 2 + 3 + 1 + 6 + moe, ple = 1 + 1 + 26 + 3;
+    const size_t gdn_short = gdn + 2 * (hc_short - hc), qsa_short = qsa + 2 * (hc_short - hc);
     CHECK_EQ(rq::gdn_chunk_q4_launches(), size_t(6));
-    CHECK_EQ(gdn, size_t(58) + rq::gdn_chunk_q4_launches());
-    CHECK_EQ(qsa, size_t(56));
+    CHECK_EQ(gdn, size_t(62) + rq::gdn_chunk_q4_launches());
+    CHECK_EQ(qsa, size_t(60));
     CHECK_EQ(rq::pf_batches_gu(ours), 7u);
     CHECK_EQ(rq::pf_batches_dn(ours), 4u);
     CHECK_EQ(rq::pf_batch_blocks_gu(ours), 81u);
@@ -318,7 +326,7 @@ int main(int argc, char** argv) {
     for (const Case c : {Case{0, 2048, 1 + 3 * gdn + qsa + 1 + ple, "pos 0 (all dense)"},
                          Case{2048, 2048, 1 + 3 * gdn + qsa + 4 + ple, "pos 2048 (3 dense, 2045 sparse)"},
                          Case{4096, 2048, 1 + 3 * gdn + qsa + 3 + ple, "pos 4096 (all sparse)"},
-                         Case{2000, 300, 1 + 3 * gdn + qsa + 4 + ple, "pos 2000 (51 dense of 300)"}}) {
+                         Case{2000, 300, 1 + 3 * gdn_short + qsa_short + 4 + ple, "pos 2000 (51 dense of 300)"}}) {
       const size_t n = rq::prefill_chunk_launches(t4, one4, c.pos, c.C);
       CHECK_EQ(n, c.want);
       std::printf("prefill: --layers 4 chunk at %s: %zu launches\n", c.what, n);
@@ -526,7 +534,7 @@ int main(int argc, char** argv) {
   }
   // --- 9. The prompt pass's chunk rows (pf_chunk_choice) ----------------------------------------------------
   // The 4096-row scratch against the 2048-row one at the default settings (the int8 head, the MTP head, the 1.5 GB
-  // reserve, 32.53 GB cards) - the whole model one card, pp (the split chosen at 2048) and tp (the embedding on card 0):
+  // reserve, 32.53 GB cards) - the whole model one card, pp (the split chosen at 2048) and tp (the embedding in host RAM):
   // what it adds to each card's plan (the prompt pass's experts), what of that decode keeps out of the experts' reach,
   // the projected decode either way and the rule's pick, with the routes uniform (no profile here: the test machine's profile,
   // beside the checkpoint, decides at load). --layers 18 on one card (every expert resident): the wide chunk.
@@ -563,7 +571,7 @@ int main(int argc, char** argv) {
         }
         std::printf("wide scratch: %s at %u: projected decode %.3f -> %.3f ms a token (%+.2f %%, uniform routes): %u rows\n",
                     f.what, L, c.ms_narrow, c.ms_wide, 100 * (c.ms_wide / c.ms_narrow - 1), c.rows);
-        if (!f.tp && bn.devices == 2) CHECK_EQ(c.rows, rq::kPfCWide);   // pp: the wide chunk at every length (2026-11-27)
+        if (bn.devices == 2) CHECK_EQ(c.rows, rq::kPfCWide);   // two cards: the wide chunk at every length
       }
     }
     const Qwen4ExpDesc i18 = rq::truncated(ours, 18);
@@ -641,6 +649,53 @@ int main(int argc, char** argv) {
                 "pp device 1 experts that fit %zu -> %zu (f %.4f -> %.4f); one card total %.3f GB\n",
                 weights / 1e9, (want - weights) / 1e9, want / 1e9, b0.cache[1] / b0.expert_bytes,
                 bd.cache[1] / bd.expert_bytes, b0.f(), bd.f(), pd[0].total() / 1e9);
+  }
+  // --- 11. Startup's planning at every prompt-pass scratch ------------------------------------------------
+  // the calls cli/qwen4exp_decode.h makes before a load (host memory and the routing profile aside: every wide
+  // candidate is tried), then the plan and budget at every scratch width
+  {
+    const Q4Placement tp = Q4Placement::tp2(ours, model::Q4TpEnds::Split);
+    size_t cases = 0;
+    for (const bool pf_int8 : {false, true})
+      for (const bool kv8 : {false, true})
+        for (const uint32_t L : {65536u, 98304u, 131072u})
+          for (const bool mtp : {false, true}) {
+            Qwen4ExpDesc d = ours;
+            d.pf_int8 = pf_int8;
+            d.kv8 = kv8;
+            const std::string what = std::string(pf_int8 ? "l0-int8" : "l0") + (kv8 ? ", kv int8" : ", kv bf16") +
+                                     " at " + std::to_string(L) + (mtp ? ", MTP" : "");
+            const auto tp_at = [&](uint32_t rows) {
+              return rq::tp_expert_budget(d, tp, L, true, mtp, true, caps, kReserve, rows);
+            };
+            const Q4Placement pp = Q4Placement::two(d, rq::pp_split(d, L, true, mtp, true).split);
+            const auto pp_at = [&](uint32_t rows) {
+              return rq::expert_budget(d, pp, L, true, mtp, true, caps, kReserve, rows);
+            };
+            try {
+              for (const uint32_t w : {rq::kTpPfCWide, rq::kPfCWide}) {   // tp's chunk choice
+                if (w == rq::kTpPfCWide && L > rq::kTpPfCWideMaxLen) continue;
+                const rq::PfChunkChoice c = rq::pf_chunk_choice(d, tp_at(rq::kPfC), tp_at(w), nullptr, true);
+                (void)rq::tp_plan(d, tp, L, true, mtp, false, true, c.rows);
+                (void)tp_at(c.rows);
+              }
+              const rq::PfChunkChoice c = rq::pf_chunk_choice(d, pp_at(rq::kPfC), pp_at(rq::kPfCWide), nullptr, false);
+              (void)rq::plan(d, pp, L, true, mtp, false, true, c.rows);
+              for (const uint32_t rows : {rq::kPfC, rq::kPfCWide, 8192u, rq::kPfCMax}) {   // every --prefill-chunk width
+                CHECK_EQ(rq::pf_wide_rows(rows), rows);
+                (void)rq::tp_plan(d, tp, L, true, mtp, false, true, rows);
+                (void)tp_at(rows);
+                (void)rq::plan(d, pp, L, true, mtp, false, true, rows);
+                (void)pp_at(rows);
+              }
+              ++cases;
+            } catch (const std::exception& e) {
+              std::fprintf(stderr, "startup planning refused (%s): %s\n", what.c_str(), e.what());
+              CHECK(false);
+            }
+          }
+    std::printf("startup planning: %zu configurations (tp and pp, l0 / l0-int8, kv bf16 / int8, 65536-131072, MTP off / on) "
+                "plan at every scratch width\n", cases);
   }
   std::printf("qwen4exp_plan_test OK: N at 32768 = %u on one card, %u on two; the host PLE table "
               "%zu B (%.2f GB, bf16 scales) / %zu B (%.2f GB, f32); the full model refused without the expert tier\n",

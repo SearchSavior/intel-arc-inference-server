@@ -35,6 +35,13 @@ function(add_gemv_variant M K N S L)
   # Qwen3.8-Flash-Next's M = 1 linears, one card's (pp) and a tp card's halves - few work-groups
   # with long K chains, latency bound; two k-groups in flight (probe_gemv --variants' pgv_da2 cells, byte-identical:
   # qkv||z 75.1 -> 29.8 us at the tp half, 83.1 -> 41.1 at one card's width).
+  # a tp card's qkv||z at one row: five k-groups in flight (byte-identical; 24.7 -> 22.5 us in situ; q||gate||k||v
+  # at five 19.4 -> 20.7 us, kept at two)
+  elseif(L EQUAL 0 AND M EQUAL 1 AND K EQUAL 2560 AND N EQUAL 8192 AND S EQUAL 1)
+    list(APPEND extra_defs GEMV_BLOCK2D=8 GEMV_DEQ_SHIFT=1 GEMV_AHEAD=5)
+  # Qwen3.8 tp's qkv||z (layout 1, the K split over 4 sub-groups): the same five k-groups in flight (byte-identical)
+  elseif(L EQUAL 1 AND M EQUAL 1 AND K EQUAL 5120 AND N EQUAL 8192 AND S EQUAL 1)
+    list(APPEND extra_defs GEMV_AHEAD=5)
   elseif(L EQUAL 0 AND M EQUAL 1 AND ((K EQUAL 2560 AND (N EQUAL 8192 OR N EQUAL 16384) AND S EQUAL 1) OR
                                       (K EQUAL 2560 AND (N EQUAL 6656 OR N EQUAL 13312) AND S EQUAL 2) OR
                                       (K EQUAL 3072 AND N EQUAL 2560 AND (S EQUAL 2 OR S EQUAL 4)) OR
@@ -1505,9 +1512,9 @@ function(add_q4_decode_rows MM)
   add_ocloc_kernel(q4_hc_up_mix_M${MM}_B SOURCE ${Q4_CL}/q4_hc.cl
                    DEFINES ${CTRL_DEFINES} M=${MM} UP_DOWN=320 UP_INJECT=0 UP_BLK=1)
   add_ocloc_kernel(q4_hc_up_mix_M${MM}_I_Q8_B SOURCE ${Q4_CL}/q4_hc.cl
-                   DEFINES ${CTRL_DEFINES} M=${MM} UP_DOWN=336 UP_INJECT=1 UP_I8=1 UP_BLK=1)
+                   DEFINES ${CTRL_DEFINES} M=${MM} UP_DOWN=336 UP_INJECT=1 UP_I8=1 UP_BLK=1 UP_PF=3)
   add_ocloc_kernel(q4_hc_up_mix_M${MM}_Q8_B SOURCE ${Q4_CL}/q4_hc.cl
-                   DEFINES ${CTRL_DEFINES} M=${MM} UP_DOWN=320 UP_INJECT=0 UP_I8=1 UP_BLK=1)
+                   DEFINES ${CTRL_DEFINES} M=${MM} UP_DOWN=320 UP_INJECT=0 UP_I8=1 UP_BLK=1 UP_PF=3)
   foreach(N 336 320)
     add_ocloc_kernel(q4_hc_down_i8_M${MM}_N${N}_KS32 SOURCE ${Q4_CL}/q4_hc.cl
                      DEFINES ${CTRL_DEFINES} M=${MM} HC_DOWN_I8=${N} DN_KS=32)
@@ -1766,6 +1773,10 @@ if(B70_Q4EXP)
   add_ocloc_kernel(q4_hc_up_mix_M2048_I_D512_R4C64_Q8 SOURCE ${Q4_CL}/q4_hc.cl
                    DEFINES ${CTRL_DEFINES} M=2048 UP_DOWN=512 UP_INJECT=1 UP_ROWS=4 UP_COLS=64 UP_I8=1)
   add_ocloc_kernel(q4_hc_slab_i8_N336 SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} HC_SLAB_I8=336)
+  # the up-mix on the matrix engine: q4_hc_up_act / q4_hc_up_slab_i8 / q4_hc_up_fin around the walk's pf_gemm
+  foreach(MM 2048 4096 8192 16384)
+    add_ocloc_kernel(q4_hc_up_gemm_M${MM}_D512 SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} M=${MM} UP_GEMM=512)
+  endforeach()
   add_ocloc_kernel(q4_qsa_M2048_T512_W1024_PF SOURCE ${Q4_CL}/q4_qsa.cl
                    DEFINES ${CTRL_DEFINES} M=2048 TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4)
   add_ocloc_kernel(q4_qsa_M2048_T512_W1024_PF_I4H SOURCE ${Q4_CL}/q4_qsa.cl
@@ -1776,27 +1787,30 @@ if(B70_Q4EXP)
                    DEFINES ${CTRL_DEFINES} M=2048 PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=1 PLE_PF=1 PLE_STAGED=1)
   add_ocloc_kernel(q4_ple_gather_M2048_F32_PF SOURCE ${Q4_CL}/q4_ple.cl
                    DEFINES ${CTRL_DEFINES} M=2048 PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=0 PLE_PF=1)
-  # the binaries above that bake M, again at M = 4096 (kernels::qwen4exp::kPfCWide, the 4096-row chunk) - M only
-  # bounds a launch's rows, so a row's arithmetic is the M = 2048 build's - and the whole int4 slabs' block-store form
-  # for the wide chunk's N-fastest walk (Qwen3.8's wide-chunk pair with pf_gemm_T0_R, bit-identical to the plain one)
-  add_ocloc_kernel(q4_hc_combine_norm_M4096_E SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} M=4096 HC_SRC=0 HC_NORM=1)
-  add_ocloc_kernel(q4_hc_combine_norm_M4096_S1 SOURCE ${Q4_CL}/q4_hc.cl
-                   DEFINES ${CTRL_DEFINES} M=4096 HC_SRC=1 SRC_S=1 HC_NORM=1)
-  add_ocloc_kernel(q4_hc_combine_norm_M4096_Y SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} M=4096 HC_SRC=2 HC_NORM=1)
-  add_ocloc_kernel(q4_hc_combine_norm_M4096_Y_NN SOURCE ${Q4_CL}/q4_hc.cl
-                   DEFINES ${CTRL_DEFINES} M=4096 HC_SRC=2 HC_NORM=0)
-  add_ocloc_kernel(q4_hc_combine_norm_M4096_X SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} M=4096 HC_SRC=3 HC_NORM=1)
-  add_ocloc_kernel(q4_hc_up_mix_M4096_I_D512_R4C64_Q8 SOURCE ${Q4_CL}/q4_hc.cl   # int8 form
-                   DEFINES ${CTRL_DEFINES} M=4096 UP_DOWN=512 UP_INJECT=1 UP_ROWS=4 UP_COLS=64 UP_I8=1)
-  add_ocloc_kernel(q4_qsa_M4096_T512_W1024_PF_I4H SOURCE ${Q4_CL}/q4_qsa.cl
-                   DEFINES ${CTRL_DEFINES} M=4096 TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1)
-  add_ocloc_kernel(q4_ple_gather_M4096_BF16_PF SOURCE ${Q4_CL}/q4_ple.cl
-                   DEFINES ${CTRL_DEFINES} M=4096 PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=1 PLE_PF=1)
-  add_ocloc_kernel(q4_ple_gather_M4096_BF16_PF_ST SOURCE ${Q4_CL}/q4_ple.cl
-                   DEFINES ${CTRL_DEFINES} M=4096 PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=1 PLE_PF=1 PLE_STAGED=1)
-  add_ocloc_kernel(q4_ple_gather_M4096_F32_PF SOURCE ${Q4_CL}/q4_ple.cl
-                   DEFINES ${CTRL_DEFINES} M=4096 PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=0 PLE_PF=1)
-  add_ocloc_kernel(q4_pf_ple_C4096 SOURCE ${Q4_CL}/q4_pf_ple.cl DEFINES ${CTRL_DEFINES} PF_C=4096)
+  # the binaries above that bake M, again at M = 4096, 8192 and 16384 (up to kernels::qwen4exp::kPfCMax, the wide
+  # chunks) - M only bounds a launch's rows, so a row's arithmetic is the M = 2048 build's - and the whole int4 slabs'
+  # block-store form for the wide chunk's N-fastest walk (Qwen3.8's wide-chunk pair with pf_gemm_T0_R, bit-identical
+  # to the plain one)
+  foreach(MM 4096 8192 16384)
+    add_ocloc_kernel(q4_hc_combine_norm_M${MM}_E SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} M=${MM} HC_SRC=0 HC_NORM=1)
+    add_ocloc_kernel(q4_hc_combine_norm_M${MM}_S1 SOURCE ${Q4_CL}/q4_hc.cl
+                     DEFINES ${CTRL_DEFINES} M=${MM} HC_SRC=1 SRC_S=1 HC_NORM=1)
+    add_ocloc_kernel(q4_hc_combine_norm_M${MM}_Y SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} M=${MM} HC_SRC=2 HC_NORM=1)
+    add_ocloc_kernel(q4_hc_combine_norm_M${MM}_Y_NN SOURCE ${Q4_CL}/q4_hc.cl
+                     DEFINES ${CTRL_DEFINES} M=${MM} HC_SRC=2 HC_NORM=0)
+    add_ocloc_kernel(q4_hc_combine_norm_M${MM}_X SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} M=${MM} HC_SRC=3 HC_NORM=1)
+    add_ocloc_kernel(q4_hc_up_mix_M${MM}_I_D512_R4C64_Q8 SOURCE ${Q4_CL}/q4_hc.cl   # int8 form
+                     DEFINES ${CTRL_DEFINES} M=${MM} UP_DOWN=512 UP_INJECT=1 UP_ROWS=4 UP_COLS=64 UP_I8=1)
+    add_ocloc_kernel(q4_qsa_M${MM}_T512_W1024_PF_I4H SOURCE ${Q4_CL}/q4_qsa.cl
+                     DEFINES ${CTRL_DEFINES} M=${MM} TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1)
+    add_ocloc_kernel(q4_ple_gather_M${MM}_BF16_PF SOURCE ${Q4_CL}/q4_ple.cl
+                     DEFINES ${CTRL_DEFINES} M=${MM} PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=1 PLE_PF=1)
+    add_ocloc_kernel(q4_ple_gather_M${MM}_BF16_PF_ST SOURCE ${Q4_CL}/q4_ple.cl
+                     DEFINES ${CTRL_DEFINES} M=${MM} PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=1 PLE_PF=1 PLE_STAGED=1)
+    add_ocloc_kernel(q4_ple_gather_M${MM}_F32_PF SOURCE ${Q4_CL}/q4_ple.cl
+                     DEFINES ${CTRL_DEFINES} M=${MM} PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=0 PLE_PF=1)
+    add_ocloc_kernel(q4_pf_ple_C${MM} SOURCE ${Q4_CL}/q4_pf_ple.cl DEFINES ${CTRL_DEFINES} PF_C=${MM})
+  endforeach()
   foreach(N 16384 13312)
     add_ocloc_kernel(pf_dequant_slab_K2560_N${N}_L0_BS SOURCE ${Q4_PF_REUSE}/pf_dequant_slab.cl
                      DEFINES K=2560 N=${N} LAYOUT=0 BLOCK_STORE=1)
@@ -1809,7 +1823,7 @@ if(B70_Q4EXP)
   add_ocloc_kernel(pf_attn_Q24KV2 SOURCE ${Q4_PF_REUSE}/pf_attn.cl DEFINES ${Q4_PF_FA})
   add_ocloc_kernel(pf_flash_attn_Q24KV2 SOURCE ${Q4_PF_REUSE}/pf_flash_attn.cl
                    DEFINES KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 ${Q4_PF_FA} OPTIONS -cl-intel-256-GRF-per-thread)
-  add_ocloc_kernel(q4_pf_sparse_attn_Q24KV2 SOURCE ${Q4_CL}/q4_pf_attn.cl DEFINES KT=32 EAGER=0 ${Q4_LIST_DEFINES}
+  add_ocloc_kernel(q4_pf_sparse_attn_Q24KV2 SOURCE ${Q4_CL}/q4_pf_attn.cl DEFINES KT=32 EAGER=0 PV_T=1 ${Q4_LIST_DEFINES}
                    OPTIONS -cl-intel-256-GRF-per-thread)
   # the MoE: the sort / gather / dequant / combine (TM and KC: kernels::qwen4exp::kPfTm / kPfC), the grouped GEMMs
   add_ocloc_kernel(q4_pf_moe_E512_T10_D2560_I640_L256 SOURCE ${Q4_CL}/q4_pf_moe.cl
@@ -1831,10 +1845,11 @@ if(B70_Q4EXP)
   # spill-free register plan (prefill/CMakeLists.txt's E1: no register double buffer, the weights two groups and A
   # one step ahead prefetched into L1, A read per k16 half - the same DPAS chain, bitwise; 0.70-0.80x at C 2048).
   # Each one's _DB twin keeps the register double buffer it replaced, for qwen4exp_pf_glue_test's comparison only.
-  # The _TBL binaries keep the double buffer: with a fifth of the experts in host memory the plan ran 1.19-2.08x, and
-  # without the weight prefetch (PF_W 0) still 1.01x.
+  # The _TBL binaries take the plan too: a long prompt's host experts are staged into VRAM by the read ahead before
+  # the GEMM reads them (when they were read from host memory in place, the plan ran 1.19-2.08x).
   set(Q4_PF_E1 NODB=1 PF_W=2 PF_A=1 AK16=1)
-  set(Q4_PF_E1_0 ${Q4_PF_E1})   # by Q4_EXPERT_TABLE: direct on the plan, _TBL (Q4_PF_E1_1, unset) not
+  set(Q4_PF_E1_0 ${Q4_PF_E1})   # by Q4_EXPERT_TABLE: direct and _TBL alike
+  set(Q4_PF_E1_1 ${Q4_PF_E1})
   add_ocloc_kernel(pf_moe_q4gemm_K640_N2560 SOURCE ${Q4_PF_REUSE}/pf_moe_q4gemm.cl
                    DEFINES K=640 N=2560 EXPERTS=512 ${Q4_PF_E1} OPTIONS -cl-intel-256-GRF-per-thread)
   add_ocloc_kernel(pf_moe_q4gemm_K640_N2560_DB SOURCE ${Q4_PF_REUSE}/pf_moe_q4gemm.cl
@@ -1844,6 +1859,16 @@ if(B70_Q4EXP)
                    DEFINES K=2560 N=1280 EXPERTS=512 SILU_EPI=1 Q4_EXPERT_TABLE=1 OPTIONS -cl-intel-256-GRF-per-thread)
   add_ocloc_kernel(pf_moe_q4gemm_K640_N2560_TBL SOURCE ${Q4_PF_REUSE}/pf_moe_q4gemm.cl
                    DEFINES K=640 N=2560 EXPERTS=512 Q4_EXPERT_TABLE=1 OPTIONS -cl-intel-256-GRF-per-thread)
+  # l0-int8: the routed experts' gate||up as W4A8 (Ornith's pf_moe_w4a8.cl at one card's 2560 x 1280; _TBL through
+  # the expert tier's table row), the shared expert bf16 on the _SHX binary below
+  foreach(TB 0 1)
+    set(_t "")
+    if(TB)
+      set(_t _TBL)
+    endif()
+    add_ocloc_kernel(pf_moe_w4a8_K2560_N1280${_t} SOURCE ${Q4_PF_REUSE}/pf_moe_w4a8.cl
+                     DEFINES K=2560 N=1280 EXPERTS=512 Q4_EXPERT_TABLE=${TB} OPTIONS -cl-intel-256-GRF-per-thread)
+  endforeach()
   # the walk's gate||up - the shared expert's rows read from x itself (SH_X), q4_pf_gather_routed skipping
   # them; direct and _TBL. The two plain gate||up above stay for the kernel test's comparison.
   foreach(TB 0 1)
@@ -1915,7 +1940,7 @@ if(B70_Q4EXP AND B70_TP)
   add_ocloc_kernel(pf_flash_attn_Q12KV1 SOURCE ${Q4_PF_REUSE}/pf_flash_attn.cl
                    DEFINES KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 ${Q4_TP_PF_FA} OPTIONS -cl-intel-256-GRF-per-thread)
   add_ocloc_kernel(q4_pf_sparse_attn_Q12KV1 SOURCE ${Q4_CL}/q4_pf_attn.cl
-                   DEFINES KT=32 EAGER=0 ${Q4_LIST_DEFINES} Q4_Q_HEADS=12 Q4_KV_HEADS=1
+                   DEFINES KT=32 EAGER=0 PV_T=1 ${Q4_LIST_DEFINES} Q4_Q_HEADS=12 Q4_KV_HEADS=1
                    OPTIONS -cl-intel-256-GRF-per-thread)
   foreach(TB 0 1)
     set(_t "")
@@ -1926,7 +1951,7 @@ if(B70_Q4EXP AND B70_TP)
                      DEFINES K=2560 N=640 EXPERTS=512 SILU_EPI=1 WGN=4 Q4_EXPERT_TABLE=${TB}
                      OPTIONS -cl-intel-256-GRF-per-thread)
     # the walk's (the shared expert's rows from x, SH_X); the one above stays for the kernel test
-    # the two bound ones as one card's - direct on Q4_PF_E1 (their _DB twins test-only), _TBL as before
+    # the two bound ones as one card's - direct and _TBL on Q4_PF_E1 (their _DB twins test-only)
     add_ocloc_kernel(pf_moe_q4gemm_K2560_N640_SILU${_t}_SHX SOURCE ${Q4_PF_REUSE}/pf_moe_q4gemm.cl
                      DEFINES K=2560 N=640 EXPERTS=512 SILU_EPI=1 WGN=4 Q4_EXPERT_TABLE=${TB} SH_X=1 ${Q4_PF_E1_${TB}}
                      OPTIONS -cl-intel-256-GRF-per-thread)
@@ -1942,6 +1967,16 @@ if(B70_Q4EXP AND B70_TP)
                        OPTIONS -cl-intel-256-GRF-per-thread)
     endif()
   endforeach()
+  # l0-int8: the routed experts' gate||up as W4A8 (Ornith's pf_moe_w4a8.cl at the card's 2560 x 640, 128 columns a
+  # work-group; _TBL through the expert tier's table row), the shared expert bf16 on the _SHX binary above
+  foreach(TB 0 1)
+    set(_t "")
+    if(TB)
+      set(_t _TBL)
+    endif()
+    add_ocloc_kernel(pf_moe_w4a8_K2560_N640${_t} SOURCE ${Q4_PF_REUSE}/pf_moe_w4a8.cl
+                     DEFINES K=2560 N=640 EXPERTS=512 WGN=4 Q4_EXPERT_TABLE=${TB} OPTIONS -cl-intel-256-GRF-per-thread)
+  endforeach()
   add_ocloc_kernel(q4_pf_moe_combine_f32_E512_T10_D2560 SOURCE ${Q4_CL}/q4_pf_moe.cl
                    DEFINES PF_E=512 PF_K=10 PF_WG=256 PF_EPL=2 PF_D=2560 PF_INTER=640 TM=32 KC=2048 PF_COMBINE_F32=1)
   # test-only (qwen4exp_pf_glue_test): the fp32 combine one column a lane
@@ -1953,12 +1988,14 @@ if(B70_Q4EXP AND B70_TP)
   add_ocloc_kernel(q4_hc_combine_norm_M2048_S2_NN SOURCE ${Q4_CL}/q4_hc.cl
                    DEFINES ${CTRL_DEFINES} M=2048 HC_SRC=1 SRC_S=2 HC_NORM=0)
   add_ocloc_kernel(q4_hc_combine_norm_M1_S2 SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} M=1 HC_SRC=1 SRC_S=2 HC_NORM=1)
-  # the fold at M = 4096 (its two slices sit M rows apart: the 4096-row chunk's slots) and the card's whole
-  # qkv||z slabs' block-store form
-  add_ocloc_kernel(q4_hc_combine_norm_M4096_S2 SOURCE ${Q4_CL}/q4_hc.cl
-                   DEFINES ${CTRL_DEFINES} M=4096 HC_SRC=1 SRC_S=2 HC_NORM=1)
-  add_ocloc_kernel(q4_hc_combine_norm_M4096_S2_NN SOURCE ${Q4_CL}/q4_hc.cl
-                   DEFINES ${CTRL_DEFINES} M=4096 HC_SRC=1 SRC_S=2 HC_NORM=0)
+  # the fold at M = 4096, 8192 and 16384 (its two slices sit M rows apart: the wide chunks' slots) and the card's
+  # whole qkv||z slabs' block-store form
+  foreach(MM 4096 8192 16384)
+    add_ocloc_kernel(q4_hc_combine_norm_M${MM}_S2 SOURCE ${Q4_CL}/q4_hc.cl
+                     DEFINES ${CTRL_DEFINES} M=${MM} HC_SRC=1 SRC_S=2 HC_NORM=1)
+    add_ocloc_kernel(q4_hc_combine_norm_M${MM}_S2_NN SOURCE ${Q4_CL}/q4_hc.cl
+                     DEFINES ${CTRL_DEFINES} M=${MM} HC_SRC=1 SRC_S=2 HC_NORM=0)
+  endforeach()
   add_ocloc_kernel(pf_dequant_slab_K2560_N8192_L0_BS SOURCE ${Q4_PF_REUSE}/pf_dequant_slab.cl
                    DEFINES K=2560 N=8192 LAYOUT=0 BLOCK_STORE=1)
 endif()
@@ -2014,9 +2051,11 @@ if(B70_Q4EXP AND B70_MTP)
                    DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 Q_BF16=1 ${Q4_PF_FA} KV_ONLY=1)
   add_ocloc_kernel(q4_mtp_M2048_SINGLE_PF SOURCE ${Q4_CL}/q4_mtp.cl
                    DEFINES ${CTRL_DEFINES} M=2048 MTP_NORM_SINGLE=1 MTP_PF=1)
-  # the head pass at the 4096-row chunk (M only bounds the rows)
-  add_ocloc_kernel(q4_mtp_M4096_SINGLE_PF SOURCE ${Q4_CL}/q4_mtp.cl
-                   DEFINES ${CTRL_DEFINES} M=4096 MTP_NORM_SINGLE=1 MTP_PF=1)
+  # the head pass at the wide chunks (M only bounds the rows)
+  foreach(MM 4096 8192 16384)
+    add_ocloc_kernel(q4_mtp_M${MM}_SINGLE_PF SOURCE ${Q4_CL}/q4_mtp.cl
+                     DEFINES ${CTRL_DEFINES} M=${MM} MTP_NORM_SINGLE=1 MTP_PF=1)
+  endforeach()
   add_ocloc_kernel(q4_pf_bf16_slab_K2560_N2560 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/prefill/slab_bf16.cl
                    DEFINES K=2560 N=2560)
 endif()
@@ -2044,9 +2083,9 @@ if(B70_Q4EXP AND B70_MTP AND B70_VERIFY_M8)
   add_ocloc_kernel(q4_hc_combine_norm_M16_Y_NN SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${_wc} M=16 HC_SRC=2 HC_NORM=0)
   add_ocloc_kernel(q4_hc_combine_norm_M16_X SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${_wc} M=16 HC_SRC=3 HC_NORM=1)
   add_ocloc_kernel(q4_hc_up_mix_M16_I_Q8_B SOURCE ${Q4_CL}/q4_hc.cl
-                   DEFINES ${_wc} M=16 UP_DOWN=336 UP_INJECT=1 UP_I8=1 UP_BLK=1)
+                   DEFINES ${_wc} M=16 UP_DOWN=336 UP_INJECT=1 UP_I8=1 UP_BLK=1 UP_PF=3)
   add_ocloc_kernel(q4_hc_up_mix_M16_Q8_B SOURCE ${Q4_CL}/q4_hc.cl
-                   DEFINES ${_wc} M=16 UP_DOWN=320 UP_INJECT=0 UP_I8=1 UP_BLK=1)
+                   DEFINES ${_wc} M=16 UP_DOWN=320 UP_INJECT=0 UP_I8=1 UP_BLK=1 UP_PF=3)
   foreach(N 336 320)
     add_ocloc_kernel(q4_hc_down_i8_M16_N${N}_KS32 SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${_wc} M=16 HC_DOWN_I8=${N} DN_KS=32)
   endforeach()
@@ -2136,9 +2175,9 @@ if(B70_Q4EXP AND B70_MTP AND B70_VERIFY_M8)
     _q4e_add(q4_hc_combine_norm_M${MM}_Y_NN SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} M=${MM} HC_SRC=2 HC_NORM=0)
     _q4e_add(q4_hc_combine_norm_M${MM}_X SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} M=${MM} HC_SRC=3 HC_NORM=1)
     _q4e_add(q4_hc_up_mix_M${MM}_I_Q8_B SOURCE ${Q4_CL}/q4_hc.cl
-             DEFINES ${CTRL_DEFINES} M=${MM} UP_DOWN=336 UP_INJECT=1 UP_I8=1 UP_BLK=1)
+             DEFINES ${CTRL_DEFINES} M=${MM} UP_DOWN=336 UP_INJECT=1 UP_I8=1 UP_BLK=1 UP_PF=3)
     _q4e_add(q4_hc_up_mix_M${MM}_Q8_B SOURCE ${Q4_CL}/q4_hc.cl
-             DEFINES ${CTRL_DEFINES} M=${MM} UP_DOWN=320 UP_INJECT=0 UP_I8=1 UP_BLK=1)
+             DEFINES ${CTRL_DEFINES} M=${MM} UP_DOWN=320 UP_INJECT=0 UP_I8=1 UP_BLK=1 UP_PF=3)
     foreach(N 336 320)
       _q4e_add(q4_hc_down_i8_M${MM}_N${N}_KS32 SOURCE ${Q4_CL}/q4_hc.cl
                DEFINES ${CTRL_DEFINES} M=${MM} HC_DOWN_I8=${N} DN_KS=32)
@@ -2397,7 +2436,13 @@ if(B70_Q4EXP AND B70_KV8)
                      DEFINES KV8_FLASH=1 KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 ${_fa} OPTIONS -cl-intel-256-GRF-per-thread)
     add_ocloc_kernel(pf_attn_gate_kv8_${TAG} SOURCE ${_kv8} DEFINES KV8_GATE=1 ${_fa})
     add_ocloc_kernel(q4_pf_sparse_attn_${TAG}_KV8 SOURCE ${Q4_CL}/q4_pf_attn.cl
-                     DEFINES KT=32 EAGER=0 ${Q4_LIST_DEFINES} ${_q4} KV8=1 OPTIONS -cl-intel-256-GRF-per-thread)
+                     DEFINES KT=32 EAGER=0 PV_T=1 ${Q4_LIST_DEFINES} ${_q4} KV8=1 OPTIONS -cl-intel-256-GRF-per-thread)
+    # the int8 prompt pass (`--prefill-backend l0-int8`) on a chunk without dense rows: the writer's int8 q and the
+    # sparse rows' int8 scores (kv8.cl KV8_I8S, q4_pf_attn.cl KV8_I8S)
+    add_ocloc_kernel(pf_attn_prep_kv8_${TAG}_I8S SOURCE ${_kv8} DEFINES ${_kv8_prep} PF=1 KV8_I8S=1 ${_fa})
+    add_ocloc_kernel(q4_pf_sparse_attn_${TAG}_KV8_I8S SOURCE ${Q4_CL}/q4_pf_attn.cl
+                     DEFINES KT=32 EAGER=0 PV_T=1 ${Q4_LIST_DEFINES} ${_q4} KV8=1 KV8_I8S=1
+                     OPTIONS -cl-intel-256-GRF-per-thread)
   endforeach()
 endif()
 # ==== Qwen3.8-Flash-Next's int8 KV cache (`--kv-cache int8`) ==== (end) ====
@@ -3396,30 +3441,31 @@ b70_variant(inkling2_prefill NAME kol_pf_flash_attn_Q24KV8_REL16_SINK_GATE_F_KV8
 # form above (inkling2_pf_attn_test, inkling2_kv8_test). Card 0, profiled: 64k full 10.11 -> 9.54 s bf16, 13.46 ->
 # 11.44 s int8; 4k window 144 -> 134 ms. HPW 1 was flat at 64k int8 (13.60 s).
 # KV8_SHARE (int8 cache only): the three heads share one widened K / V tile in SLM; 64k full 11.43 -> 10.26 s.
-foreach(window "W1024_R4096;1024;4096" "F;0;0")
+foreach(window "W1024_R4096;1024;4096;0" "F;0;0;1")
   list(GET window 0 tag)
   list(GET window 1 w)
   list(GET window 2 ring)
+  list(GET window 3 exp2)   # the log2 domain where the relative bias is rare (full visits)
   b70_variant(inkling2_prefill NAME kol_pf_flash_attn_Q24KV8_REL16_SINK_GATE_${tag}_PAIR
               SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_pf_attn.cl
-              DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=24 KV_HEADS=8 EXP2=0 EAGER=0 WINDOW=${w} RING=${ring}
-                           INK_PREFILL=1 PAIR=1 PAIR_K2D=1 PAIR_V2D=1
+              DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=24 KV_HEADS=8 EXP2=${exp2} EAGER=0 WINDOW=${w} RING=${ring}
+                           INK_PREFILL=1 PAIR=1 PAIR_K2D=1 PAIR_V2D=1 PV_ONE=1
                    OPTIONS -cl-intel-256-GRF-per-thread)
 endforeach()
 b70_variant(inkling2_prefill NAME kol_pf_flash_attn_Q24KV8_REL16_SINK_GATE_F_KV8_PAIR
             SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_pf_attn.cl
-            DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=24 KV_HEADS=8 EXP2=0 EAGER=0 WINDOW=0 RING=0 INK_PREFILL=1 KV8=1
-                         PAIR=1 KV8_SHARE=1
+            DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=24 KV_HEADS=8 EXP2=1 EAGER=0 WINDOW=0 RING=0 INK_PREFILL=1 KV8=1
+                         PAIR=1 KV8_SHARE=1 PV_ONE=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
 # the int8 prompt pass, `--prefill-backend l0-int8`: the same form with int8 scores (KV8_I8S).
 b70_variant(inkling2_prefill NAME kol_pf_flash_attn_Q24KV8_REL16_SINK_GATE_F_KV8_I8S_PAIR
             SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_pf_attn.cl
-            DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=24 KV_HEADS=8 EXP2=0 EAGER=0 WINDOW=0 RING=0 INK_PREFILL=1 KV8=1
-                         PAIR=1 KV8_SHARE=1 KV8_I8S=1
+            DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=24 KV_HEADS=8 EXP2=1 EAGER=0 WINDOW=0 RING=0 INK_PREFILL=1 KV8=1
+                         PAIR=1 KV8_SHARE=1 KV8_I8S=1 PV_ONE=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
 # the split-K form of the three full-visit PAIR builds above, for a short chunk deep in the cache
 # (runtime::inkling2::attention_spans), with its merge kernel.
-foreach(v "F_PAIR|PAIR=1;PAIR_K2D=1;PAIR_V2D=1" "F_KV8_PAIR|KV8=1;PAIR=1;KV8_SHARE=1" "F_KV8_I8S_PAIR|KV8=1;PAIR=1;KV8_SHARE=1;KV8_I8S=1")
+foreach(v "F_PAIR|PAIR=1;PAIR_K2D=1;PAIR_V2D=1;PV_ONE=1" "F_KV8_PAIR|KV8=1;PAIR=1;KV8_SHARE=1;PV_ONE=1" "F_KV8_I8S_PAIR|KV8=1;PAIR=1;KV8_SHARE=1;KV8_I8S=1;PV_ONE=1")
   string(REPLACE "|" ";" v "${v}")
   list(GET v 0 tag)
   list(REMOVE_AT v 0)
@@ -3755,25 +3801,26 @@ b70_variant(inkling2_prefill ROLE tp_prefill_prep NAME ink_prep_Q12KV4_D128_REL1
 b70_variant(inkling2_prefill NAME ink_prep_Q12KV4_D128_REL16_PREFILL_KV8
             SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/ink_prep.cl
             DEFINES INK_FUSED_PREP=1 INK_PREFILL=1 INK_KV8=1 INK_TP=1)
-foreach(window "W1024_R4096;1024;4096" "F;0;0")   # tp_prefill_attn(local) + "_PAIR"
+foreach(window "W1024_R4096;1024;4096;0" "F;0;0;1")   # tp_prefill_attn(local) + "_PAIR"
   list(GET window 0 tag)
   list(GET window 1 w)
   list(GET window 2 ring)
+  list(GET window 3 exp2)   # the log2 domain where the relative bias is rare (full visits)
   b70_variant(inkling2_prefill NAME kol_pf_flash_attn_Q12KV4_REL16_SINK_GATE_${tag}_PAIR
               SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_pf_attn.cl
-              DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=12 KV_HEADS=4 EXP2=0 EAGER=0 WINDOW=${w} RING=${ring}
-                      INK_PREFILL=1 PAIR=1 PAIR_K2D=1 PAIR_V2D=1
+              DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=12 KV_HEADS=4 EXP2=${exp2} EAGER=0 WINDOW=${w} RING=${ring}
+                      INK_PREFILL=1 PAIR=1 PAIR_K2D=1 PAIR_V2D=1 PV_ONE=1
               OPTIONS -cl-intel-256-GRF-per-thread)
 endforeach()
 b70_variant(inkling2_prefill NAME kol_pf_flash_attn_Q12KV4_REL16_SINK_GATE_F_KV8_PAIR
             SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_pf_attn.cl
-            DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=12 KV_HEADS=4 EXP2=0 EAGER=0 WINDOW=0 RING=0 INK_PREFILL=1 KV8=1
-                    PAIR=1 KV8_SHARE=1
+            DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=12 KV_HEADS=4 EXP2=1 EAGER=0 WINDOW=0 RING=0 INK_PREFILL=1 KV8=1
+                    PAIR=1 KV8_SHARE=1 PV_ONE=1
             OPTIONS -cl-intel-256-GRF-per-thread)
 b70_variant(inkling2_prefill NAME kol_pf_flash_attn_Q12KV4_REL16_SINK_GATE_F_KV8_I8S_PAIR
             SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_pf_attn.cl
-            DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=12 KV_HEADS=4 EXP2=0 EAGER=0 WINDOW=0 RING=0 INK_PREFILL=1 KV8=1
-                    PAIR=1 KV8_SHARE=1 KV8_I8S=1
+            DEFINES KT=64 RPW=16 HPW=3 Q_HEADS=12 KV_HEADS=4 EXP2=1 EAGER=0 WINDOW=0 RING=0 INK_PREFILL=1 KV8=1
+                    PAIR=1 KV8_SHARE=1 KV8_I8S=1 PV_ONE=1
             OPTIONS -cl-intel-256-GRF-per-thread)
 foreach(fmt NVFP4 MXFP8)
   if(fmt STREQUAL "NVFP4")

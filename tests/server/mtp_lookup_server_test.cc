@@ -10,6 +10,7 @@
 //   - no repeat: every iteration is MTP's; the constructor's refusals; off, the engine is never asked.
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -24,6 +25,7 @@
 #include "server/normalise.h"
 #include "server/prompt_lookup.h"
 #include "server/server.h"
+#include "server/session_record.h"
 
 namespace {
 
@@ -238,6 +240,110 @@ void no_repeat_is_mtp() {
   std::printf("no repeat: %zu MTP iterations, no lookup\n", lk.mtp_iterations);
 }
 
+// A prefix-aware target whose continuation depends on both the state and restored KV.
+struct StoreEngine : StateMockEngine {
+  size_t confirmed = 0;
+  uint32_t mtp_k() override { return 3; }
+  uint32_t lookup_wide_k() override { return 15; }
+  bool mtp_lookup() override { return true; }
+  std::vector<uint32_t> step_drafts_or_confirmed(const server::Sampling& s, uint32_t, const Proposer& propose,
+                                                 const DraftChoice&, const LookupConfirm& confirm) override {
+    auto drafts = propose(cur);
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    std::vector<uint32_t> out{step(s)};
+    if (drafts.empty() && confirm.store_candidate) {
+      auto d = confirm.store_candidate(15);
+      // These are the mock head's two greedy drafts from the pending id.
+      const uint32_t first = cur;
+      const uint64_t saved_state = state;
+      step(s);
+      const uint32_t second = cur;
+      --p;
+      state = saved_state;
+      cur = first;
+      if (!d.empty() && d[0] == first && d[1] == second) {
+        confirm.confirmed();
+        ++confirmed;
+        drafts = std::move(d);
+      }
+    }
+    for (uint32_t id : drafts) {
+      if (id != cur) break;
+      out.push_back(step(s));
+    }
+    return out;
+  }
+  void truncate_to(uint32_t n) override {
+    p = n;
+    state = 0;
+    for (uint32_t i = 0; i < p; ++i) state = mix(state, kv[i]);
+    cur = next();
+  }
+};
+
+struct StoreAlloc : server::HostAlloc {
+  void* alloc(size_t bytes) override { return std::malloc(bytes); }
+  void free(void* p, size_t) override { std::free(p); }
+};
+
+void store_keeps_ids_on_cold_and_prefix_hit() {
+  auto base = (std::filesystem::temp_directory_path() / "mtp_lookup_store_test-XXXXXX").string();
+  CHECK(mkdtemp(base.data()) != nullptr);
+  setenv("XDG_CACHE_HOME", base.c_str(), 1);
+  const std::string vocab = "ba4baead3835e2e8";
+  const auto dir = server::SessionRecord::store_dir(vocab);
+  MockTok tok;
+  MockTemplate tmpl;
+  StoreEngine engine;
+  std::string prompt;
+  for (int i = 0; i < 24; ++i) {
+    prompt += "p" + std::to_string(i) + " ";
+    engine.words.push_back(tok.id_of("w" + std::to_string(i)));
+  }
+  const json body = {{"model", "mock-model"}, {"messages", {{{"role", "user"}, {"content", prompt}}}},
+                     {"max_tokens", 42}, {"return_token_ids", true}, {"temperature", 0.0}};
+  auto o = options(Mode::MtpLookup);
+  auto run = [&](server::Server& s) {
+    httplib::Client c(o.host, s.bound_port());
+    auto reply = c.Post("/v1/chat/completions", body.dump(), "application/json");
+    CHECK(reply && reply->status == 200);
+    return json::parse(reply->body);
+  };
+  auto ids = [](const json& j) {
+    return j.at("choices").at(0).at("token_ids").get<std::vector<uint32_t>>();
+  };
+  json plain;
+  {
+    server::Server without({tok, tmpl, engine}, o);
+    CHECK(without.start());
+    plain = run(without);
+    CHECK_EQ(engine.confirmed, 0u);
+  }
+  {
+    server::SessionRecord rec(vocab, "test");
+    rec.record(plain.at("prompt_token_ids").get<std::vector<uint32_t>>(), ids(plain));
+  }
+  server::session_store_build(dir, 12, {});
+  o.session_lookup = std::make_shared<server::SessionLookup>(vocab, server::SessionEncode{});
+  StoreAlloc alloc;
+  o.prefix_cache_bytes = 1 << 20;
+  o.prefix_alloc = &alloc;
+  {
+    server::Server with({tok, tmpl, engine}, o);
+    CHECK(with.start());
+    const auto cold = run(with);
+    const auto count = engine.confirmed;
+    CHECK(count > 0);
+    const auto hit = run(with);
+    CHECK(engine.confirmed > count);
+    CHECK(hit.at("usage").at("prompt_tokens_details").at("cached_tokens").get<uint32_t>() > 0);
+    CHECK(ids(cold) == ids(plain));
+    CHECK(ids(hit) == ids(cold));
+  }
+  o.session_lookup.reset();
+  std::filesystem::remove_all(base);
+}
+
 void refusals() {
   MockTok tok;
   MockTemplate tmpl;
@@ -278,6 +384,7 @@ int main() {
   sampled_uses_adaptive_k();
   no_repeat_is_mtp();
   refusals();
+  store_keeps_ids_on_cold_and_prefix_hit();
   std::printf("mtp_lookup_server_test: ok\n");
   return 0;
 }

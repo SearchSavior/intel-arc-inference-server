@@ -2,13 +2,17 @@
 // the window filter (a match whose source is inside the drafter's window never enters), the full-depth K and its caps
 // (max_k, the engine's cap, a boundary); wide runs (HOT) and confirmed candidates; earned
 // width; the head's round as the price of a lookup verify (lookup inside MTP). Host only.
+#include <chrono>
 #include <cstdint>
+#include <filesystem>
+#include <thread>
 #include <cstdio>
 #include <vector>
 
 #include "check.h"
 #include "server/lookup_in_dflash.h"
 #include "server/prompt_lookup.h"
+#include "server/session_record.h"
 
 namespace {
 
@@ -31,6 +35,88 @@ LookupInDFlashOptions opts(uint32_t window, uint32_t max_k) {
   o.window = window;
   o.max_k = max_k;
   return o;
+}
+
+void store_is_second_and_one_step_late() {
+  using namespace std::chrono_literals;
+  auto base = (std::filesystem::temp_directory_path() / "lookup_policy_test-XXXXXX").string();
+  CHECK(mkdtemp(base.data()) != nullptr);
+  setenv("XDG_CACHE_HOME", base.c_str(), 1);
+  const std::string vocab = "ba4baead3835e2e8";
+  const std::string dir = server::SessionRecord::store_dir(vocab);
+  std::vector<uint32_t> repeat;
+  for (uint32_t i = 1000; i < 1025; ++i) repeat.push_back(i);
+  std::vector<uint32_t> stored(repeat.begin(), repeat.begin() + 8);
+  stored.push_back(1008);
+  for (uint32_t i = 2000; i < 2020; ++i) stored.push_back(i);
+  {
+    server::SessionRecord rec(vocab, "test");
+    rec.record(stored, {});
+    std::vector<uint32_t> changed{1002, 1003, 1004, 1005, 1006, 1007, 1008, 2000, 2001, 2002, 42};
+    for (uint32_t i = 2200; i < 2220; ++i) changed.push_back(i);
+    rec.record(changed, {});
+  }
+  server::session_store_build(dir, 7, {});
+  auto store = server::SessionStore::open(dir + "store.ngs", vocab);
+  auto wait = [](const server::SessionStore::Client& client) {
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!client.ready() && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::sleep_for(1ms);
+    CHECK(client.ready());
+  };
+
+  auto client = store->client();
+  LookupInDFlash p(opts(16, 3));
+  p.reset(client);
+  PromptLookup m;
+  m.append(std::vector<uint32_t>(repeat.begin(), repeat.begin() + 8));
+  CHECK(p.propose(m).empty());
+  wait(client);
+  m.append(1008);
+  CHECK(p.propose(m) == (std::vector<uint32_t>{2000, 2001, 2002}));
+  p.observe(3, 3);
+  CHECK_EQ(p.session_counts.entries, 1u);
+  CHECK_EQ(p.session_counts.accepted, 3u);
+  wait(client);
+  m.append(42);  // the committed ids diverged from the earlier answer
+  CHECK(p.propose(m).empty());
+
+  LookupInDFlashOptions mtp = opts(0, 3);
+  mtp.wide_k = 15;
+  LookupInDFlash head(mtp);
+  head.reset(client = store->client(), true);
+  m.clear();
+  m.append(std::vector<uint32_t>(repeat.begin(), repeat.begin() + 8));
+  CHECK(head.propose(m).empty());
+  wait(client);
+  m.append(1008);
+  CHECK(head.propose(m).empty());
+  const auto candidate = head.candidate(m);
+  CHECK_EQ(candidate.size(), 15u);
+  CHECK_EQ(candidate.front(), 2000u);
+  CHECK_EQ(head.session_counts.entries, 0u);
+  head.confirmed();
+  head.observe(15, 3);
+  CHECK_EQ(head.session_counts.entries, 1u);
+  CHECK_EQ(head.session_counts.drafted, 15u);
+  wait(client);
+  m.append(std::vector<uint32_t>{2000, 2001, 2002, 42});
+  CHECK(head.propose(m).empty());
+  // A different store occurrence after a correction must earn its own confirmation.
+  const auto replacement = head.candidate(m);
+  CHECK_EQ(replacement.size(), 15u);
+  CHECK_EQ(replacement.front(), 2200u);
+  CHECK_EQ(head.session_counts.entries, 1u);
+
+  // Earlier answers do not override an ENTER match from the request.
+  p.reset(client = store->client());
+  PromptLookup local = context(17, 64, 7);
+  CHECK(p.propose(local).empty());
+  wait(client);
+  local.append(1007);
+  CHECK(p.propose(local) == (std::vector<uint32_t>{1008, 1009, 1010}));
+  CHECK_EQ(p.session_counts.entries, 0u);
+  std::filesystem::remove_all(base);
 }
 
 void enter_needs_eight_beyond_the_window() {
@@ -338,6 +424,7 @@ void head_round() {
 }  // namespace
 
 int main() {
+  store_is_second_and_one_step_late();
   enter_needs_eight_beyond_the_window();
   stay_and_exit();
   k_caps();

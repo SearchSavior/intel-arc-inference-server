@@ -26,7 +26,7 @@ The page has four parts:
 |---|---|---|---|
 | `B70_SPEC_LOOKUP_ROWS` | one card, MTP with prompt lookup | `64` | `16`, `32` or `64`: the widest verify list a long copied run may use. Any other value is refused |
 | `B70_KV_CACHE` | both CLIs | `bf16` | the default of `--kv-cache` (`bf16` or `int8`); any other value is refused. The tests use it to run the same binaries over the int8 cache |
-| `B70_PREFILL_PROFILE` | the prompt pass | off | `1` times every phase of the prompt pass, and `b70-decode --bench --prefill-length` prints the table on stderr; `2` also names the kernel of every launch. It adds a host wait per phase, so never use it for a recorded speed |
+| `B70_PREFILL_PROFILE` | the prompt pass | off | `1` times every phase of the prompt pass, and `b70-decode --bench --prefill-length` prints the table on stderr; `2` also names the kernel of every launch, `3` adds each launch's grid to the name. It adds a host wait per phase, so never use it for a recorded speed |
 | `B70_PF_GDN_DUMP` | the prompt pass | unset | a directory: the inputs of three delta-net calls are written there for debugging. It waits on the host, so never use it in a timed run |
 | `B70_GIT_SHA` | `b70-decode --bench` | `unknown` | the commit printed in the bench row. A tree copied without `.git` cannot know it, so whoever runs the bench sets it |
 | `B70_REQUIRE_GPU_LOCK` | both CLIs | unset | set on a machine whose card jobs must hold a lock: opening a card then fails unless `B70_GPU_LOCK_HELD` is also set (the lock helper sets it for the command it runs) |

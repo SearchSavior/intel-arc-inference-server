@@ -25,11 +25,18 @@ reference data root where a test or tool reads from it (docs/environment-variabl
   build it as a define in the shared kernel source (not a model-only copy), and in the same step either queue each
   other model's byte test and one timing, or note it in that model's board item or plan with the measured
   numbers, or say in one line why it does not apply. Closed negatives are carried the same way.
+- A change to a model's planner, scratch sizes or prompt walk is carried to every pass and mode it reaches
+  (`--prefill-backend l0` / `l0-int8`, `--kv-cache bf16` / `int8`, one card / `pp` / `tp`) in the same change, and
+  the host-only plan test covers every such combination at the default and the largest context: a combination that
+  refuses to start is a regression, even on an opt-in flag.
 
 ## Git
 
 - Commits are signed and carry no trailers (no Signed-off-by, Co-authored-by or similar):
   `git -c gpg.program=$(brew --prefix)/bin/gpg commit -S -m "..."`.
-- Never push. Never `git branch -D`, `git checkout --`, `git restore`, `git reset --hard` or a bare `git stash`;
-  the owner deletes branches.
+- Never push. Never `git checkout --`, `git restore`, `git reset --hard` or a bare `git stash`.
+- Worktrees live under `.claude/worktrees/<name>` of the repo they belong to, never beside the repos. Experiments
+  (probes, A/B arms, anything that may be rejected) are detached worktrees (`git worktree add --detach`), merged with
+  `git merge <commit>` and dropped with `git worktree remove`; a named branch only for work that will be merged, and
+  `git branch -d` once it is. Remove a worktree as soon as its work is merged or rejected with its numbers recorded.
 - Agents work in their own worktree under `.claude/worktrees/<branch>`, never in the main checkout.

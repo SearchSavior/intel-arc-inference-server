@@ -28,6 +28,7 @@ not part of the text model (the MTP head is qwen4exp_mtp.py).
     qwen4exp_ref.py run <snapshot> --prompt <ids> --out <p>.golden.safetensors [--gen 32] [--layers N]
                         [--ple bf16|bf16:<snapshot>|int8:<dir>] [--chunk C] [--logits-tail L] [--act-tail A]
                         [--force <ids>]   (the continuation teacher-forced on these ids; `tokens` = them)
+                        [--expert-override <file> ...]   (chosen layers' routed experts from these files, below)
         `run` writes <out>.ckpt after each prompt chunk; the same command run again continues from it (same arguments),
         and the file is deleted when <out> is written.
     qwen4exp_ref.py ppl <snapshot> [--text NAME=FILE ...] [--ids NAME=FILE ...] [--layers N] [--max-tokens T]
@@ -56,6 +57,11 @@ not part of the text model (the MTP head is qwen4exp_mtp.py).
     ple.ids       i64  [T+gen][16] the 16 n-gram rows each token read
     logits        f32  [Lr][V]     rows logits_row0 .. T+gen-1
     tokens        i32  [gen]       greedy;   nll f32 [T-1] the prompt's teacher-forced NLL
+
+--expert-override: a safetensors file holding, for each layer l it names, `layers.<l>.gate_up_proj` f32 [E][2I][H]
+(gate rows first) and `layers.<l>.down_proj` f32 [E][H][I] - dequantised, un-rotated weights of another expert form
+(expert_forms.py --overrides writes them). Those layers' routed experts are read from it instead of the checkpoint;
+every other tensor is the checkpoint's. A layer in two files is refused.
 
 With --state-dump --engine-routes, the f32 judge replays the captured set/order only for exact sets or
 actual swaps within one bf16 ulp of the f32 router cut. Weights are recomputed from the f32 softmax.
@@ -375,7 +381,8 @@ class LazyExperts:
     implementation reads an expert no token routes to, so the result is the materialised model's.
     Forms per layer: fused bf16 (sliced), per-expert int4 (dequant_t), per-expert `.weight` (the tiny)."""
 
-    def __init__(self, ck: Ckpt, tc, prefix: str, keep=(), dtype=None):
+    def __init__(self, ck: Ckpt, tc, prefix: str, keep=(), dtype=None, override=()):
+        from safetensors import safe_open
         self.ck, self.tc, self.prefix = ck, tc, prefix
         self.dtype = dtype or tc.dtype
         E, I, H = tc.num_experts, tc.moe_intermediate_size, tc.hidden_size
@@ -390,6 +397,24 @@ class LazyExperts:
         self.checked: set[str] = set()
         self.layer: int | None = None
         self.have: set[int] = set()
+        self.override: dict[int, object] = {}             # layer -> the safe_open handle holding its experts
+        for path in override:
+            h = safe_open(path, framework="pt", device="cpu")
+            for k in h.keys():
+                mm = re.fullmatch(r"layers\.(\d+)\.(gate_up_proj|down_proj)", k)
+                if not mm:
+                    die(f"--expert-override {path}: unexpected tensor {k}")
+                l = int(mm.group(1))
+                shape = tuple(h.get_slice(k).get_shape())
+                want = self.shape[0] if mm.group(2) == "gate_up_proj" else self.shape[1]
+                if shape != want:
+                    die(f"--expert-override {path}: {k} is {list(shape)}, expected {list(want)}")
+                if self.override.get(l, h) is not h:
+                    die(f"--expert-override: layer {l} is in two files")
+                self.override[l] = h
+        for l, h in self.override.items():
+            if f"layers.{l}.gate_up_proj" not in h.keys() or f"layers.{l}.down_proj" not in h.keys():
+                die(f"--expert-override: layer {l} needs both gate_up_proj and down_proj")
 
     def tensors(self, layer: int):
         if layer not in self.keep:
@@ -410,6 +435,10 @@ class LazyExperts:
 
     def expert(self, layer: int, e: int) -> tuple[torch.Tensor, torch.Tensor]:
         """(gate_up [2I][H] gate rows first, down [H][I]) of expert e, in the model's dtype."""
+        if layer in self.override:
+            h = self.override[layer]
+            return (_cast(h.get_slice(f"layers.{layer}.gate_up_proj")[e:e + 1][0], self.dtype),
+                    _cast(h.get_slice(f"layers.{layer}.down_proj")[e:e + 1][0], self.dtype))
         b = f"{self.prefix}{layer}.mlp.experts."
         ck, I = self.ck, self.I
         if b + "gate_up_proj" in ck:                      # the original: fused, gate then up (M:965)
@@ -682,7 +711,7 @@ def patch_indexers(model_or_layers) -> list:
 # the streamed model
 
 def build_streamed(snapshot: str, tc, ple: "PleTable | None" = None, keep_dense=(), keep_experts=(),
-                   own_indexer: bool = False):
+                   own_indexer: bool = False, expert_override=()):
     """Qwen4ExpForCausalLM on meta; embed / lm_head / final mixer resident; decoder layers streamed;
     routed experts lazy; the PLE table by mmap; QSA indexers cached (own_indexer: transformers' own
     per-query recomputation instead - hfcheck's other arm). Returns (model, prefetcher, lazy experts)."""
@@ -713,7 +742,9 @@ def build_streamed(snapshot: str, tc, ple: "PleTable | None" = None, keep_dense=
             rest.append(key)
     checked: set = set()
     resident = layer_state(ck, rest, tc.dtype, checked)
-    lazy = LazyExperts(ck, tc, pre + "layers.", keep_experts)
+    lazy = LazyExperts(ck, tc, pre + "layers.", keep_experts, override=expert_override)
+    if lazy.override:
+        print(f"routed experts of layers {sorted(lazy.override)} from --expert-override", flush=True)
 
     def layer_sd(i: int) -> dict[str, torch.Tensor]:
         sd = layer_state(ck, per[i], tc.dtype, checked)
@@ -1151,7 +1182,7 @@ def cmd_run(a) -> None:
         force = trace["tokens"].tolist()
         replay = route_module.RouteReplay(trace, tc.num_hidden_layers, tc.num_experts_per_tok,
                                                     tc.norm_topk_prob)
-    model, pf, lazy = build_streamed(a.snapshot, tc, ple)
+    model, pf, lazy = build_streamed(a.snapshot, tc, ple, expert_override=a.expert_override)
     if a.lm_head == "int8":
         with torch.no_grad():
             model.lm_head.weight = torch.nn.Parameter(_load("int8_sim").int8_head_weight(model.lm_head.weight),
@@ -1731,6 +1762,8 @@ def main() -> None:
     r.add_argument("--state-dump", action="store_true", help="save prompt-boundary state and last-chunk decisions")
     r.add_argument("--engine-routes", help="engine route trace: replay only f32-judged bf16-ulp boundary ties")
     r.add_argument("--force", help="teacher-force the continuation on these ids instead of greedy (the bf16 twin)")
+    r.add_argument("--expert-override", action="append", default=[],
+                   help="a file of chosen layers' routed experts (f32, dequantised) replacing the checkpoint's")
     p = sub.add_parser("ppl")
     common(p)
     p.add_argument("--text", action="append", default=[], help="NAME=FILE (tokenized by the snapshot's tokenizer.json)")

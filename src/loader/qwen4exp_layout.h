@@ -214,13 +214,12 @@ inline size_t q4_mtp_bytes(const model::Qwen4ExpDesc& d) {
   return q4_mtp_layer_bytes(d).total() + q4_mtp_fc_offsets(d).total + q4_final_mixer_bytes(d);
 }
 
-// A device's weights under a placement (the RoPE table excluded): its layers, the embedding on device 0,
-// the final mixer, lm_head and (mtp) the MTP head on the last device.
+// A device's weights under a placement (the RoPE table excluded): its layers, the final mixer, lm_head and (mtp)
+// the MTP head on the last device. The embedding is host memory (one 5 KB row a token, a prompt chunk's rows).
 inline size_t q4_device_weight_bytes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev,
                                      bool int8_head, bool mtp) {
   size_t b = 0;
   for (uint32_t l = p.first(dev); l < p.end(dev); ++l) b += q4_layer_bytes(d, l).total();
-  if (dev == 0) b += q4_embed_bytes(d);
   if (dev + 1 == p.devices) {
     b += q4_final_mixer_bytes(d) + q4_lm_head_bytes(d, int8_head);
     if (mtp) b += q4_mtp_bytes(d);

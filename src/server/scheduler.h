@@ -125,6 +125,7 @@ struct Finish {
   int slot = -1;                    // -1: never granted
   // speculative iterations, drafts asked for, drafts kept (consumed ids only).
   uint32_t spec_iters = 0, spec_drafted = 0, spec_accepted = 0;
+  SessionLookupCounts session_lookup;
 };
 
 struct SchedRequest {
@@ -136,6 +137,7 @@ struct SchedRequest {
   // decode replay, so the prompt-end snapshot sits at len - 1. Only with a cache.
   bool split_last = false;
   Sampling sampling;
+  std::shared_ptr<SessionStore> session_store;
   // Tick thread, in order: every id the request keeps (an EOS that ends it is not passed).
   // Return false to end the request with Stop (a stop string found in the text).
   std::function<bool(uint32_t)> on_token;

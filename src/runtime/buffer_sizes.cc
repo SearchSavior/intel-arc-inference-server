@@ -455,9 +455,10 @@ bool l0_int8_bf16_linear(const model::ModelDesc& desc, model::LinearId id) {
 }
 
 Int8ScratchSizes int8_scratch_sizes(uint32_t max_k, uint32_t chunk_cap) {
-  if (chunk_cap != PrefillScratchDims::kCDefault && chunk_cap != PrefillScratchDims::kCMax)
+  // 2048 / 4096: the dense and MoE models' chunk caps; 8192 / 16384: Flash-Next's wide prompt-pass scratches
+  if (chunk_cap != 2048 && chunk_cap != 4096 && chunk_cap != 8192 && chunk_cap != 16384)
     throw std::invalid_argument("int8_scratch_sizes: chunk cap " + std::to_string(chunk_cap) +
-                                " is neither 2048 nor 4096");
+                                " is not 2048, 4096, 8192 or 16384");
   Int8ScratchSizes s{};
   s.xq = size_t{chunk_cap} * max_k;                             // int8 [chunk_cap][max_k]
   s.xs = size_t{chunk_cap} * kFp32;                             // fp32 [chunk_cap]

@@ -343,11 +343,12 @@ int main(int argc, char** argv) {
   //   l0       logits 0.999882 / 0.999911, fa0-3 0.999764 / 0.999810, median 0.99994 /
   //            0.99993, p01 0.99579 / 0.99552, GDN L0 state 0.9999974 / 0.9999923
   //   l0-int8  logits 0.999513 / 0.999443, fa0-3 0.998538 / 0.997932, median 0.99961 /
-  //            0.99953, p01 0.97736 / 0.97998, GDN L0 state 0.9999972 / 0.9999763
+  //            0.99953, p01 0.97736 / 0.97998, GDN L0 state 0.9999831 / 0.9999763 (every linear int8,
+  //            on the int8 context and scores; 0.9999972 when only the MLP was int8)
   // Each bar sits a few times the measured distance below it; a lost conv seed at the
   // split (the fault injected when this test was written) fails the GDN L0 and fa0-3 bars
   // by orders of magnitude (docs/08-decode-vs-prefill.md ("How prefill got here")).
-  Bars split_bars = int8 ? Bars{0.998, 0.996, 0.999, 0.95, 0.99999}
+  Bars split_bars = int8 ? Bars{0.998, 0.996, 0.999, 0.95, 0.99995}
                          : Bars{0.9995, 0.999, 0.9998, 0.99, 0.99999};
   Bars decode_bars = int8 ? Bars{0.998, 0.995, 0.999, 0.95, 0.9999}
                           : Bars{0.9995, 0.999, 0.9998, 0.99, 0.99995};

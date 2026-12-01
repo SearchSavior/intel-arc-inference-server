@@ -33,7 +33,8 @@
 //   list (u32 words [M][LIST_ROW]): positions [0, count), count at word COUNT_W = 2048 + (p + 1 - 4n) (or p + 1);
 //   diag [M][2] = {the 512th score, the 513th} ({+INF, -INF} without a cut) - the near-tie diagnostic (gate S).
 //
-// Plain OpenCL C (no sub-group functions).
+// Plain OpenCL C, but q4_qsa_select's prefix sums (the radix digit's walk, the ties' and the taken blocks' offsets):
+// sub-group scans (sel_scan) in place of one lane's serial walks - integer counts, the same results.
 //
 // -DQSA_I4H=1 (`_I4H`, the engine's form) scores in int4 x int4 on DPAS after the 128-point Hadamard; the selection rule and
 // the exact attention after it are unchanged. Unset, the bf16 form (the kernel test's and bench's reference), the source
@@ -73,8 +74,8 @@
 // j + 1), so a rejected row never overwrites a raw key the next step reads. Unset (every other binary), IDX_LD is IDX_N and the tail write is the prep's, token for token
 // (commit 6499948's rule: the preprocessed source of every existing binary is unchanged).
 #ifdef QSA_PF
-#if M < 1 || M > 4096
-#error "q4_qsa: the prefill form is M = 1..4096 (kernels::qwen4exp::kPfCWide)"
+#if M < 1 || M > 16384
+#error "q4_qsa: the prefill form is M = 1..16384 (kernels::qwen4exp::kPfCWide)"
 #endif
 #ifndef SCORE_R
 #error "q4_qsa: the prefill form's SCORE_R (kernels::qwen4exp::kPfScoreRows) must be defined"
@@ -371,6 +372,34 @@ __kernel void q4_qsa_score(__global const uint* restrict ctrl, __global const fl
 #if (SEL_WG & (SEL_WG - 1)) != 0 || SEL_WG < 256
 #error "q4_qsa_select: SEL_WG is a power of two >= 256 (the 256-bin histogram)"
 #endif
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+// The exclusive prefix sum of v over the work-group's lanes (lane order), and the total: sub-group scans, then
+// sub-group 0 scans the SEL_WG / 16 sub-group totals - integer counts, exact in any order. sgt: SEL_WG / 16 words.
+inline uint sel_scan(uint v, __local uint* sgt, uint* total) {
+  const uint sg = get_sub_group_id(), lane = get_sub_group_local_id();
+  const uint ex = sub_group_scan_exclusive_add(v);
+  if (lane == 15) sgt[sg] = ex + v;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (sg == 0) {
+    uint t[SEL_WG / 256], sum = 0u;
+    for (uint i = 0; i < SEL_WG / 256; ++i) {
+      t[i] = sgt[lane * (SEL_WG / 256) + i];
+      sum += t[i];
+    }
+    uint run = sub_group_scan_exclusive_add(sum);
+    for (uint i = 0; i < SEL_WG / 256; ++i) {
+      sgt[lane * (SEL_WG / 256) + i] = run;
+      run += t[i];
+    }
+    if (lane == 15) sgt[SEL_WG / 16] = run;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  *total = sgt[SEL_WG / 16];
+  const uint r = sgt[sg] + ex;
+  barrier(CLK_LOCAL_MEM_FENCE);   // sgt is the next scan's
+  return r;
+}
+__attribute__((intel_reqd_sub_group_size(16)))
 __attribute__((reqd_work_group_size(SEL_WG, 1, 1)))
 __kernel void q4_qsa_select(__global const uint* restrict ctrl, __global const float* restrict scores, uint stride,
                             __global uint* restrict list, __global float* restrict diag) {
@@ -393,6 +422,7 @@ __kernel void q4_qsa_select(__global const uint* restrict ctrl, __global const f
   __local uint hist[256];
   __local uint sh[4];   // [0] prefix, [1] need, [2] the 513th's bits, [3] spare
   __local uint cnt[SEL_WG];
+  __local uint sgt[SEL_WG / 16 + 1];
   // 1. the 512th largest key T and `need` - how many keys equal to T are taken - by MSB-first radix select
   uint prefix = 0u, mask = 0u, need = TOPB;
   for (int shift = 24; shift >= 0; shift -= 8) {
@@ -403,17 +433,19 @@ __kernel void q4_qsa_select(__global const uint* restrict ctrl, __global const f
       if ((k & mask) == prefix) atomic_inc(&hist[(k >> shift) & 255u]);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
+    // the digit: the highest d whose count from 255 down to d reaches `need` (lane j holds digit 255 - j), and what
+    // the digits above it held; no such digit (never with n > TOPB) leaves 255 and need - all, as a top-down walk does
+    const uint hv = lid < 256 ? hist[255 - lid] : 0u;
+    uint all = 0u;
+    const uint above = sel_scan(hv, sgt, &all);
     if (lid == 0) {
-      uint cum = 0u, dg = 255u;
-      for (int d = 255; d >= 0; --d) {
-        if (cum + hist[d] >= need) {
-          dg = (uint)d;
-          break;
-        }
-        cum += hist[d];
-      }
-      sh[0] = prefix | (dg << shift);
-      sh[1] = need - cum;
+      sh[0] = prefix | (255u << shift);
+      sh[1] = need - all;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 256 && above < need && above + hv >= need) {
+      sh[0] = prefix | ((255u - lid) << shift);
+      sh[1] = need - above;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     prefix = sh[0];
@@ -427,19 +459,8 @@ __kernel void q4_qsa_select(__global const uint* restrict ctrl, __global const f
   const uint b0 = min(lid * chunk, n), b1 = min(b0 + chunk, n);
   uint ties = 0u;
   for (uint b = b0; b < b1; ++b) ties += key[b] == T ? 1u : 0u;
-  cnt[lid] = ties;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  if (lid == 0) {
-    uint run = 0u;
-    for (uint l = 0; l < SEL_WG; ++l) {
-      const uint t = cnt[l];
-      cnt[l] = run;
-      run += t;
-    }
-    sh[2] = run;   // every key equal to T
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-  const uint tie_before = cnt[lid], all_ties = sh[2];
+  uint all_ties = 0u;   // every key equal to T
+  const uint tie_before = sel_scan(ties, sgt, &all_ties);
   // 3. the lane's selected blocks: key > T, or a tie among the `need` lowest-index ones
   uint sel = 0u, t_seen = tie_before;
   for (uint b = b0; b < b1; ++b) {
@@ -447,19 +468,9 @@ __kernel void q4_qsa_select(__global const uint* restrict ctrl, __global const f
     if (k > T) ++sel;
     else if (k == T && t_seen++ < need) ++sel;
   }
-  barrier(CLK_LOCAL_MEM_FENCE);
-  cnt[lid] = sel;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  if (lid == 0) {
-    uint run = 0u;
-    for (uint l = 0; l < SEL_WG; ++l) {
-      const uint t = cnt[l];
-      cnt[l] = run;
-      run += t;
-    }
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-  uint at = cnt[lid] * BLK;
+  uint n_sel = 0u;
+  uint at = sel_scan(sel, sgt, &n_sel) * BLK;
+  (void)n_sel;
   t_seen = tie_before;
   for (uint b = b0; b < b1; ++b) {
     const uint k = key[b];

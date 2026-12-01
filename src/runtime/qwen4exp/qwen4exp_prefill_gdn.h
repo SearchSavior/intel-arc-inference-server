@@ -46,7 +46,7 @@ struct GdnChunkBuffers {
        *u = nullptr, *o = nullptr;
 };
 
-// gdn_chunk_q4_launches() (6) launches on cx, in order; C in (0, kPfCWide]; throws otherwise or on a missing buffer.
+// gdn_chunk_q4_launches() (6) launches on cx, in order; C in (0, kPfCMax]; throws otherwise or on a missing buffer.
 void gdn_chunk_q4(prefill::Context& cx, prefill::KernelCache& kc, const GdnChunkBuffers& b, uint32_t pos, uint32_t C);
 
 }  // namespace runtime::qwen4exp

@@ -579,7 +579,7 @@ struct Int8ScratchSizes {
   size_t xq, xs, w8;
   size_t total() const { return xq + xs + w8; }
 };
-Int8ScratchSizes int8_scratch_sizes(uint32_t max_k, uint32_t chunk_cap);   // xq / xs: chunk_cap rows
+Int8ScratchSizes int8_scratch_sizes(uint32_t max_k, uint32_t chunk_cap);   // xq / xs: chunk_cap rows (2048 to 16384)
 size_t int8_scale_bytes(const model::ModelDesc& desc);
 // the same for layers [first, last) only - one pipeline stage's linears, which is
 // what that device's Int8State holds (int8_scale_bytes(desc) is the whole range).

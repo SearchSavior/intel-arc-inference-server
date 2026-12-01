@@ -120,7 +120,7 @@ struct ListSpec {
 // The head's pieces the Verify / Draft lists bind (the last device).
 struct MtpBinding {
   Qwen4ExpMtpBuffers* bufs = nullptr;
-  const void* embed = nullptr;   // the embedding table: device 0's (read by the last device over peer access)
+  const void* embed = nullptr;   // the embedding table (host RAM)
 };
 
 // a tensor-parallel card's decode list (`tp` non-null; Decode, M = 1, flash attention). The buffers are
@@ -134,8 +134,7 @@ struct MtpBinding {
 // q4_moe_finish waits for the peer's, adds them slot by slot and runs the down's epilogue into y. So every
 // value is one card's, bit for bit. Everything
 // replicated (the hyper-connections, router and route, the indexer and selection, the PLE) runs on both cards on the
-// same bits, so both cards hold the same H. `embed`: the table card 1 gathers from (card 0's, over peer access) or
-// card 0's own. The head: the card's vocabulary half and tp_argmax's two stages (Control::out_token / out_value; the
+// same bits, so both cards hold the same H. `embed`: the table both cards gather from (in host RAM). The head: the card's vocabulary half and tp_argmax's two stages (Control::out_token / out_value; the
 // host merges). Launches: tp_device_launches.
 // MTP under tp (`spec.kind` Verify / Draft with `mtp`): the verify list at M rows is the decode list's
 // walk at M (the GDN slots build, the PLE layer's q4_pf_ple at M > 1, the crossings at M rows, the gemv linears: every

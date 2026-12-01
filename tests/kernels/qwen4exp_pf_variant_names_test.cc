@@ -47,6 +47,7 @@ int main(int argc, char** argv) {
   CHECK_EQ(kq::pf_ple_gather_variant(true), std::string("q4_ple_gather_M2048_BF16_PF"));
   CHECK_EQ(kq::pf_hc_up_mix_variant(), std::string("q4_hc_up_mix_M2048_I_D512_R4C64_Q8"));
   CHECK_EQ(kq::pf_hc_up_mix_variant(kq::kPfC, false), std::string("q4_hc_up_mix_M2048_I_D512_R4C64"));
+  CHECK_EQ(kq::pf_hc_up_gemm_variant(), std::string("q4_hc_up_gemm_M2048_D512"));
   CHECK_EQ(kq::pf_hc_slab_variant(), std::string("q4_hc_slab_i8_N336"));
   CHECK_EQ(kq::pf_hc_combine_norm_variant(kq::HcSrc::Slices, true), std::string("q4_hc_combine_norm_M2048_S1"));
   CHECK_EQ(kq::pf_embed_variant(), std::string("pf_embed_gather_D2560"));

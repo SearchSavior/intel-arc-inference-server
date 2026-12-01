@@ -88,6 +88,18 @@
 #if COL_SCALE && (SILU_EPI || TRANSB || C_BF16)
 #error "pf_gemm: the column scale is the plain fp32 epilogue's"
 #endif
+// HC_FIN = the hidden width (Qwen3.8-Flash-Next's hyper-connection up-mix, 2560): q4_hc_up_fin (q4_hc.cl) in the
+// epilogue. The up linear's slab (q4_hc_up_slab_i8 _P) lays its 4 x hidden columns so that slab column j holds stream
+// (j % 64) / 16 of output column 16 (j / 64) + j % 16: a sub-group's four 16-wide atoms are the four streams of the
+// same 16 columns, one lane a column, so the gate, the product with xn and the 4-stream mean run on the registers and
+// the fp32 [M][4 x hidden] sums are never written. `C_base` carries x (bf16, offset by the slab's n0 / 4), `ldc` its
+// pitch; `xn` bf16 [M][4][hidden], offset the same. The fin's arithmetic, in its order: bitwise.
+#ifndef HC_FIN
+#define HC_FIN 0
+#endif
+#if HC_FIN && (SILU_EPI || TRANSB || C_BF16 || COL_SCALE)
+#error "pf_gemm: the up-mix's fin is the untransposed slab GEMM's own epilogue"
+#endif
 //
 // **Storing `rne_bf16(acc)` for the OTHER linears was measured and rejected**
 // (parity program S2(b)). Every
@@ -105,7 +117,14 @@
 // the residual 8 k-tiles ahead, or both reads before the first store, did not recover it); the slab walk's
 // 64-work-group launches end on the reads. pf_gemm_i8 (pf_int8.cl RESID_EPI) carries it.
 #define SG 16
+// WG_M 128 (the up-mix's _HCFIN builds): 16 sub-groups a work-group, so two work-groups share a core and one's
+// epilogue (the fin's four sigmoids an output) runs beside the other's DPAS; the same tiles a sub-group, the same chain.
+#ifndef WG_M
 #define WG_M 256
+#endif
+#if WG_M != 256 && (WG_M != 128 || TRANSB)
+#error "pf_gemm: WG_M is 256, or 128 with B [K][N]"
+#endif
 #define WG_N 256
 #define WG_K 32
 
@@ -121,8 +140,33 @@ inline float silu_f32(float x) { return x / (1.0f + exp(-x)); }
 #if C_BF16
 #include "bf16.h"
 #endif
+#if HC_FIN
+// **Copied verbatim from q4_hc.cl** (rf, exp_torch, sigmoid_t), the numerics contract of q4_hc_up_fin: edit together.
+#pragma OPENCL FP_CONTRACT OFF
+#include "bf16.h"
+inline float rf(float f) { return bf16f(rne_bf16(f)); }
+inline float exp_torch(float d) {
+  const int q = convert_int_rte(d * 1.442695040888963407359924681001892137426645954152985934135449406931f);
+  const float qf = (float)q;
+  float s = fma(qf, -0.693145751953125f, d);
+  s = fma(qf, -1.428606765330187045e-06f, s);
+  float u = 0.000198527617612853646278381f;
+  u = fma(u, s, 0.00139304355252534151077271f);
+  u = fma(u, s, 0.00833336077630519866943359f);
+  u = fma(u, s, 0.0416664853692054748535156f);
+  u = fma(u, s, 0.166666671633720397949219f);
+  u = fma(u, s, 0.5f);
+  const float ss = s * s;
+  u = 1.0f + fma(ss, u, s);
+  if (d < -104.0f) return 0.0f;
+  if (100.0f < d) return INFINITY;
+  u = u * as_float((uint)((q >> 1) + 127) << 23);
+  return u * as_float((uint)((q - (q >> 1)) + 127) << 23);
+}
+inline float sigmoid_t(float x) { return 1.0f / (1.0f + exp_torch(-x)); }
+#endif
 
-__attribute__((reqd_work_group_size(512, 1, 1)))
+__attribute__((reqd_work_group_size(2 * WG_M, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void pf_gemm(__global const ushort* restrict A_base,
                       __global const ushort* restrict B_base,
@@ -130,6 +174,8 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
                       uint M, uint K, uint N, uint lda, uint ldb, uint ldc,
 #if COL_SCALE
                       ulong strideA, ulong strideB, ulong strideC, __global const float* restrict col_scale) {
+#elif HC_FIN
+                      ulong strideA, ulong strideB, ulong strideC, __global const ushort* restrict xn) {
 #else
                       ulong strideA, ulong strideB, ulong strideC) {
 #endif
@@ -152,7 +198,7 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
   // `C_base` carries x (bf16) and `ldc` carries `ldx`; nothing writes fp32 here.
   __global ushort* restrict X = (__global ushort*)C_base + l * strideC;
   const uint ldx = ldc;
-#elif C_BF16
+#elif C_BF16 || HC_FIN
   __global ushort* restrict C = (__global ushort*)C_base + l * strideC;
 #else
   __global float* restrict C = C_base + l * strideC;
@@ -179,6 +225,10 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
   const int x_w = (int)(N * 2u), x_h = (int)M, x_p = (int)(ldx * 2u);
 #elif C_BF16
   const int c_w = (int)(N * 2u), c_h = (int)M, c_p = (int)(ldc * 2u);
+#elif HC_FIN
+  // x: the launch's N / 4 columns; xn: its four streams, the last at 3 x hidden past the first
+  const int c_w = (int)(N / 2u), c_h = (int)M, c_p = (int)(ldc * 2u);
+  const int xn_w = (int)((3u * HC_FIN + N / 4u) * 2u), xn_p = (int)(4u * HC_FIN * 2u);
 #else
   const int c_w = (int)(N * 4u), c_h = (int)M, c_p = (int)(ldc * 4u);
 #endif
@@ -205,6 +255,11 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
     intel_sub_group_2d_block_prefetch_16b_8r16x2c(
         (__global void*)B, b_w, b_h, b_p,
         (int2)((int)(n0 + 32u * (s & 7u)), k_pf + (int)(8u * (s >> 3))));
+#if WG_M == 128
+    intel_sub_group_2d_block_prefetch_16b_8r16x2c(
+        (__global void*)B, b_w, b_h, b_p,
+        (int2)((int)(n0 + 32u * (s & 7u)), k_pf + 16 + (int)(8u * (s >> 3))));
+#endif
 #endif
   }
 
@@ -255,6 +310,11 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
       intel_sub_group_2d_block_prefetch_16b_8r16x2c(
           (__global void*)B, b_w, b_h, b_p,
           (int2)((int)(n0 + 32u * (s & 7u)), k_pf + (int)(8u * (s >> 3))));
+#if WG_M == 128
+      intel_sub_group_2d_block_prefetch_16b_8r16x2c(
+          (__global void*)B, b_w, b_h, b_p,
+          (int2)((int)(n0 + 32u * (s & 7u)), k_pf + 16 + (int)(8u * (s >> 3))));
+#endif
 #endif
     }
 
@@ -344,6 +404,27 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
           (int2)((int)((n0 + 64u * sn + 32u * (uint)p) >> 1), (int)(m0 + 32u * sm + 8u * a)), cv);
     }
 #undef PF_B16_ROW
+#elif HC_FIN
+  // epilogue: acc[a][b].sR is stream b of x column c0 + lane, row m0 + 32 sm + 8 a + R
+  const uint c0 = (n0 + 64u * sn) >> 2;
+#pragma unroll
+  for (int a = 0; a < 4; ++a) {
+    const int row = (int)(m0 + 32u * sm + 8u * (uint)a);
+    ushort xv[4][8];
+#pragma unroll
+    for (int b = 0; b < 4; ++b)
+      intel_sub_group_2d_block_read_16b_8r16x1c((__global void*)xn, xn_w, c_h, xn_p,
+                                                (int2)((int)((uint)b * HC_FIN + c0), row), xv[b]);
+    ushort ov[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      float p[4];
+#pragma unroll
+      for (int b = 0; b < 4; ++b) p[b] = rf(rf(sigmoid_t(rf(acc[a][b][r]))) * bf16f(xv[b][r]));
+      ov[r] = rne_bf16((((p[0] + p[1]) + p[2]) + p[3]) / 4.0f);
+    }
+    intel_sub_group_2d_block_write_16b_8r16x1c((__global void*)C, c_w, c_h, c_p, (int2)((int)c0, row), ov);
+  }
 #else
 #if COL_SCALE
 #pragma unroll

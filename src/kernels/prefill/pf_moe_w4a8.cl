@@ -1,4 +1,4 @@
-// pf_moe_w4a8 - Ornith MoE prefill: l0-int8's routed + shared gate||up as W4A8 (
+// pf_moe_w4a8 - Ornith's (and Flash-Next tp's, Q4_EXPERT_TABLE) MoE prefill: l0-int8's routed + shared gate||up as W4A8 (
 // revised 2026-11-12); a null W_sh skips the shared block's items (l0-int8 runs the shared
 // expert bf16). The chunk's normed rows are quantised to int8 per token AND 64-k group (one fp32
 // scale a row and group, no rotation: the int4 weights are not rotated), gathered into sorted order with their
@@ -37,6 +37,9 @@
 #ifndef WGN
 #define WGN 8
 #endif
+#ifndef Q4_EXPERT_TABLE
+#define Q4_EXPERT_TABLE 0
+#endif
 #define SG 16
 #define NONE 0xFFFFFFFFu
 #define GROUP 64
@@ -55,23 +58,30 @@
 #include "bf16.h"
 inline float silu_f32(float x) { return x / (1.0f + exp(-x)); }
 
-// One sub-group a 64-k group of one token row: 4 values a lane.
-__attribute__((reqd_work_group_size(SG * G, 1, 1)))
+// One sub-group a 64-k group of one token row: 4 values a lane - past 32 groups (Flash-Next's 40: a work-group of 32
+// sub-groups is the 256-GRF limit) each sub-group takes two, g and g + G / 2.
+#define QSG (G > 32 ? G / 2 : G)
+#if G > 32 && G % 2
+#error "pf_quant_g64: past 32 groups an even count"
+#endif
+__attribute__((reqd_work_group_size(SG * QSG, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void pf_quant_g64(__global const ushort* restrict x, __global char* restrict xq, __global float* restrict xs,
                            uint C) {
   const uint t = get_group_id(0);
   if (t >= C) return;
-  const uint g = get_sub_group_id(), lane = get_sub_group_local_id();
-  const size_t base = (size_t)t * K + g * GROUP + 4u * lane;
-  const ushort4 v = vload4(0, x + base);
-  const float4 f = (float4)(bf16f(v.s0), bf16f(v.s1), bf16f(v.s2), bf16f(v.s3));
-  const float m = sub_group_reduce_max(fmax(fmax(fabs(f.s0), fabs(f.s1)), fmax(fabs(f.s2), fabs(f.s3))));
-  const float s = m > 0.0f ? m / 127.0f : 1.0f;
-  const char4 q = (char4)((char)clamp(rint(f.s0 / s), -127.0f, 127.0f), (char)clamp(rint(f.s1 / s), -127.0f, 127.0f),
-                          (char)clamp(rint(f.s2 / s), -127.0f, 127.0f), (char)clamp(rint(f.s3 / s), -127.0f, 127.0f));
-  vstore4(q, 0, xq + base);
-  if (lane == 0) xs[(size_t)t * G + g] = s;
+  const uint lane = get_sub_group_local_id();
+  for (uint g = get_sub_group_id(); g < G; g += QSG) {
+    const size_t base = (size_t)t * K + g * GROUP + 4u * lane;
+    const ushort4 v = vload4(0, x + base);
+    const float4 f = (float4)(bf16f(v.s0), bf16f(v.s1), bf16f(v.s2), bf16f(v.s3));
+    const float m = sub_group_reduce_max(fmax(fmax(fabs(f.s0), fabs(f.s1)), fmax(fabs(f.s2), fabs(f.s3))));
+    const float s = m > 0.0f ? m / 127.0f : 1.0f;
+    const char4 q = (char4)((char)clamp(rint(f.s0 / s), -127.0f, 127.0f), (char)clamp(rint(f.s1 / s), -127.0f, 127.0f),
+                            (char)clamp(rint(f.s2 / s), -127.0f, 127.0f), (char)clamp(rint(f.s3 / s), -127.0f, 127.0f));
+    vstore4(q, 0, xq + base);
+    if (lane == 0) xs[(size_t)t * G + g] = s;
+  }
 }
 
 __attribute__((reqd_work_group_size(64, 1, 1)))
@@ -103,7 +113,14 @@ __kernel void pf_moe_w4a8(__global const uint* restrict items, __global const uc
   if (R * sm >= rows) return;                         // this sub-group's 32 rows are past the item
   const uint mb = row0 + R * sm;
   const uint nb = get_group_id(0) * WG_N + CN * sn;
+#if Q4_EXPERT_TABLE
+  // Flash-Next's expert tier (pf_moe_q4gemm.cl's _TBL): W is the layer's table row, block e at W[e] (u64; VRAM or
+  // pinned host memory)
+  __global const uint* restrict Wb =
+      e == EXPERTS ? W_sh : (__global const uint*)(intptr_t)((__global const ulong*)W)[e];
+#else
   __global const uint* restrict Wb = e == EXPERTS ? W_sh : W + (size_t)e * BLK_U32;
+#endif
   __global const uchar* restrict Ab = A + (size_t)mb * K;
   float8 acc[NA][NB];
 #pragma unroll

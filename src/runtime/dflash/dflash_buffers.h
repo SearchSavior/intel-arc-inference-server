@@ -20,10 +20,13 @@ namespace runtime::dflash {
 // its tap buffer - sized as DFlashSizes' terms of those names. DFlashBuffers' own members are the first sequence's;
 // every further sequence slot of the engine holds one of these (DFlashBuffers::add_sessions).
 struct DFlashSession {
-  DFlashSession(l0::Context& ctx, const DFlashSizes& sz);
+  DFlashSession(l0::Context& ctx, const DFlashSizes& sz, bool host_copies = false);
   l0::Mem dctl, out, ring_k, ring_v, taps;
-  DFlashCtl* ctl() const { return dctl.as<DFlashCtl>(); }
-  const DFlashDraftOut* readback() const { return out.as<DFlashDraftOut>(); }
+  // host_copies: dctl and out in device memory, the host's copies here (see DFlashBuffers)
+  [[=gs::Outside("host memory: the host's copies of the control block and readback")]] std::unique_ptr<l0::Mem> dctl_host;
+  [[=gs::Outside("host memory: the host's copies of the control block and readback")]] std::unique_ptr<l0::Mem> out_host;
+  DFlashCtl* ctl() const { return (dctl_host ? *dctl_host : dctl).as<DFlashCtl>(); }
+  const DFlashDraftOut* readback() const { return (out_host ? *out_host : out).as<DFlashDraftOut>(); }
   size_t bytes() const;
   void zero(l0::CmdList& imm);   // ring and taps zeroed, control and readback reset
 };
@@ -35,12 +38,18 @@ struct DFlashBuffers {
   // the block's kM, or the batched pass's seqs_rows() beside several sequences.
   DFlashBuffers(l0::Context& ctx, const model::DFlashDesc& d, uint32_t target_hidden, uint32_t head_rows,
                 uint32_t max_len, loader::DraftFormat format = loader::DraftFormat::Int8, bool candidate_head = false,
-                bool host_candidates = false, uint32_t draft_rows = kernels::dflash::kM);
+                bool host_candidates = false, uint32_t draft_rows = kernels::dflash::kM, bool host_copies = false);
 
   model::DFlashDesc desc;
   uint32_t target_hidden, head_rows, max_len, draft_rows;
   DFlashSizes sz;
-  l0::Mem dctl, out;   // shared
+  // shared memory; `host_copies`: device memory, and the host reads and writes dctl_host / out_host - every list the
+  // capture builds copies the host's control block in before its first launch and both blocks back after its last,
+  // so no page the host touches migrates between lists (Flash-Next tp: ~0.6 ms a step for the target's Control).
+  l0::Mem dctl, out;
+  bool host_copies = false;
+  [[=gs::Outside("host memory: the host's copies of the control block and readback")]] std::unique_ptr<l0::Mem> dctl_host;
+  [[=gs::Outside("host memory: the host's copies of the control block and readback")]] std::unique_ptr<l0::Mem> out_host;
   l0::Mem rope, ring_k, ring_v, taps, resid, h, x, xa, gout, q, kb, vb, part, kv, logits, tpart, cand, unary;
   std::unique_ptr<l0::Mem> co, hid, candidate;   // DFlash 2 only (hid also Kolibri DSpark's: ones, its Markov walk)
 
@@ -50,8 +59,9 @@ struct DFlashBuffers {
   // Session s's buffers (0: the members above) and its reset - ring and taps zeroed, control and readback reset.
   struct Session {
     l0::Mem *dctl, *out, *ring_k, *ring_v, *taps;
-    DFlashCtl* ctl() const { return dctl->as<DFlashCtl>(); }
-    const DFlashDraftOut* readback() const { return out->as<DFlashDraftOut>(); }
+    l0::Mem *dctl_host = nullptr, *out_host = nullptr;   // host_copies
+    DFlashCtl* ctl() const { return (dctl_host ? dctl_host : dctl)->as<DFlashCtl>(); }
+    const DFlashDraftOut* readback() const { return (out_host ? out_host : out)->as<DFlashDraftOut>(); }
   };
   Session session(uint32_t s);
   void zero_session(l0::CmdList& imm, uint32_t s);
@@ -63,8 +73,8 @@ struct DFlashBuffers {
   // (`seqs`' layout: per slot row0, its committed rows, its first position) - with sessions only.
   std::unique_ptr<l0::Mem> rows_taps, proj_seqs;
 
-  DFlashCtl* ctl() const { return dctl.as<DFlashCtl>(); }
-  const DFlashDraftOut* readback() const { return out.as<DFlashDraftOut>(); }
+  DFlashCtl* ctl() const { return (dctl_host ? *dctl_host : dctl).as<DFlashCtl>(); }
+  const DFlashDraftOut* readback() const { return (out_host ? *out_host : out).as<DFlashDraftOut>(); }
   size_t bytes() const;   // == sz.total() + the further sessions'
   // Zero the ring and every scratch, reset the control block and the readback. The immutable RoPE table is
   // uploaded once at construction; a session reset leaves it alone (the ring then holds no position).

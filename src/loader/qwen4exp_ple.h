@@ -10,6 +10,7 @@
 #include "l0/memory.h"
 #include "loader/qwen4exp_ple_hash.h"   // the hash in exact integers, Q4PleScale (header-only)
 #include "loader/safetensors.h"
+#include "loader/shm_kept.h"
 #include "model/qwen4exp.h"
 
 // Qwen3.8-Flash-Next's PLE n-gram table on the host - the int8 file (tools/quantize/
@@ -51,6 +52,7 @@ struct Q4PleHost {
   // Head h's q rows in the file: its path (the symlink as the snapshot names it) and the byte offset of row 0.
   std::string q_path(uint32_t h) const { return set_->file_path(qt_.at(h)); }
   uint64_t q_offset(uint32_t h) const { return set_->file_offset(qt_.at(h)); }
+  std::string s_path(uint32_t h) const { return set_->file_path(st_.at(h)); }   // its scales' file
   std::array<uint64_t, 3> multipliers{};   // the file's I64 tensors
   std::vector<uint64_t> sizes, offsets;
   std::string dir;
@@ -96,7 +98,32 @@ inline uint64_t q4_ple_tag(uint32_t range, uint64_t page) {
   return 0x5134504C45000000ull ^ (uint64_t(range) << 40) ^ page;   // "Q4PLE" | range | page
 }
 
+// --keep-ple-experts-in-ram-between-runs: the table's ranges in one loader::ShmKept file under /dev/shm, so the next
+// run maps it instead of reading 51.8 GB from the disk and comparing rows again. The ranges in the pointer table's order (q[0..H), then
+// s[0..H)); the name holds a hash of the PLE directory (the snapshot's path, so its commit) and the table's bytes; the
+// stamp: heads, width, scale dtype, every range's bytes, the int8 files' paths, sizes, mtimes and inodes; the count:
+// the rows the publishing run compared.
+using Q4PleKept = ShmKept;
+// The kept file for `h` under `dir`, mapped read-write (the device import binds the pages writable; nothing writes an
+// attached file): the whole one whose name and stamp match (attached), else a new one, allocated in full (null, with
+// the reason in `why`, when the directory cannot hold it: the caller pins the table as without the flag).
+std::unique_ptr<Q4PleKept> q4_ple_keep(const Q4PleHost& h, const std::string& dir = "/dev/shm", std::string* why = nullptr);
+// The bytes of the whole kept file matching `h` under `dir`, 0 when there is none. Those pages are already out of
+// MemAvailable, so the host-memory rule adds them back before counting the table.
+size_t q4_ple_kept_bytes(const Q4PleHost& h, const std::string& dir = "/dev/shm");
+
+// The sampled row check (q4_ple_fill's rows compared with the file after the copy) runs once per table file: after it
+// passes, q4_ple_mark_checked writes a record - the engine version and each int8 file's path, size, mtime and inode -
+// to <XDG_CACHE_HOME or ~/.cache>/b70/ple-checked-<hash of the directory>; a later load whose files match it
+// (q4_ple_checked, `rows`: the rows that run compared) skips the check, and any change (a re-download, a new file)
+// runs it again. A record that cannot be written is left out (the next load checks again).
+std::string q4_ple_checked_path(const Q4PleHost& h);
+bool q4_ple_checked(const Q4PleHost& h, size_t* rows = nullptr);
+void q4_ple_mark_checked(const Q4PleHost& h, size_t rows);
+
 struct Q4PleTable {                        // 16 host-USM ranges (q) + 16 (scales); device-visible
+  std::unique_ptr<Q4PleKept> kept;         // --keep-ple-experts-in-ram-between-runs: the file the ranges map (declared
+                                           // first: freed last)
   std::vector<std::unique_ptr<l0::Mem>> q, s;   // q empty under --ple-table ssd (the rows stay on the drive)
   std::unique_ptr<l0::Mem> ptrs;           // device u64 [32]: q[0..15] (0 without them), s[0..15] - the kernel's table
   size_t bytes = 0;
@@ -106,6 +133,8 @@ struct Q4PleTable {                        // 16 host-USM ranges (q) + 16 (scale
   // q4_ple_check reads through `ptrs` on the device (the loader read them back on the host).
   std::vector<uint64_t> page_words;
   size_t rows_checked = 0;                 // sampled rows compared with the file after the copy
+  bool check_skipped = false;              // the rows were compared by an earlier load (q4_ple_checked, or an attached
+                                           // kept file): rows_checked is that load's count
   size_t mem_before = 0, mem_after = 0;    // MemAvailable around the pinning (0: unknown)
   double seconds = 0;
   double alloc_seconds = 0, tag_seconds = 0, copy_seconds = 0;   // of `seconds`: the ranges and the pointer table
@@ -121,7 +150,11 @@ Q4PleTable load_q4_ple(l0::Context& ctx, const model::Qwen4ExpDesc& d, const std
 // rows from the disk, compares and records (no Level Zero: any thread). `h` outlives both.
 // `ssd` (--ple-table ssd): the scale ranges only - the q rows are read from the drive at each step
 // (loader/qwen4exp_ple_reader.h) - and the host fit counts them alone.
-Q4PleTable q4_ple_alloc(l0::Context& ctx, const model::Qwen4ExpDesc& d, const Q4PleHost& h, bool ssd = false);
+// `keep` (--keep-ple-experts-in-ram-between-runs, not with `ssd`): the ranges map q4_ple_keep's file. Attached,
+// q4_ple_fill reads and compares nothing (the publishing run did) and only records the page words; a new file is filled as the ranges are
+// without the flag, then published.
+Q4PleTable q4_ple_alloc(l0::Context& ctx, const model::Qwen4ExpDesc& d, const Q4PleHost& h, bool ssd = false,
+                        bool keep = false);
 void q4_ple_fill(Q4PleTable& t, const Q4PleHost& h);
 
 }  // namespace loader

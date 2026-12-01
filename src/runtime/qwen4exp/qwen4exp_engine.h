@@ -49,7 +49,7 @@
 //
 // **The DFlash drafter** (`--spec dflash`, in place of the MTP head; one card or pp, one request): the drafter
 // (runtime/tap_drafter.h, borrowed) lives on the last device beside the output head, its draft list bound to that
-// device's Control and the target's embedding (device 0's, over peer access) and head. The verify lists at M = 1..4
+// device's Control and the target's embedding (host RAM) and head. The verify lists at M = 1..4
 // (no head's KV pass) tap layers tap_layers()'s outputs into its taps() rows (device 0's straight into the last
 // device's memory, before its hand-off); commit(j, t) replays its projection of rows 0..j on the last device;
 // draft_tap(k, T, seed) replays its draft list there and copies the drafts into every device's cur_token[1..k]. With
@@ -106,6 +106,9 @@ class Qwen4ExpEngine {
   // Zeroes every device's persistent group (control, KV, indexer keys and tails, GDN state and rings, the PLE
   // rings) and the hand-off buffers; clears a failed hand-off.
   void reset();
+  // reset() and the expert tier back to the load's: the prefill scratch's lent experts as the load left them
+  // (POST /v1/control/reset, b70-decode's --prefill-length list)
+  void reset_to_load();
   // The host-memory experts' CPU route (--host-experts auto or cpu, where some layer has a host mirror) of the
   // selected request (each request has its own: two in flight hand off at once); null without.
   CpuExperts* cpu_experts() { return q().cpu.get(); }
@@ -473,6 +476,8 @@ class Qwen4ExpEngine {
   // once that copy has finished (Q4LendState::lend); pf_lend_(false) says whether some device's copy waits for that.
   // submit() calls it before each step.
   std::function<bool(bool apply)> pf_lend_;
+  // set by prepare_prefill - the lent experts back as the load left them (reset_to_load)
+  std::function<void()> pf_unlend_;
   // Inside a mid-prompt block hook on two cards: device 0's state runs at the block end (host; save_state reads them
   // there, and nothing settles the prefill lists - device 0 may run the next chunk). Null otherwise.
   const uint8_t* pf_shadow_ = nullptr;

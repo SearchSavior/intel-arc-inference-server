@@ -74,10 +74,10 @@ struct Q4Linear {
 
 struct Qwen4ExpDesc;
 
-// where the tensor-parallel form keeps the two parts read once a token, not a layer - the embedding (one
-// row) and the MTP head (a draft step). Both: whole on each card (Qwen3.8's TP). Split: the embedding on card 0 (card
-// 1 gathers its row from card 0's table over peer access, as pp's head already reads device 0's), the head on card 1
-// (it drafts there; both cards hold the same residual) - ~1.3 GB more experts resident a card.
+// where the tensor-parallel form keeps the MTP head (read once a draft step, not a layer). Both: whole on each card
+// (Qwen3.8's TP). Split: on card 1 (it drafts there; both cards hold the same residual). The embedding (one row a
+// token) is in host RAM in every placement (loader::q4_device_weight_bytes): its 1.27 GB of device 0's VRAM hold
+// experts instead (under tp card 0 missed 67.6 expert halves a token to host memory against card 1's 52.5 at 4k).
 enum class Q4TpEnds { Split, Both };
 const char* q4_tp_ends_name(Q4TpEnds e);
 
@@ -93,7 +93,6 @@ struct Q4Placement {
   uint32_t end(uint32_t dev) const { return tp || dev != 0 ? layers : split; }
   uint32_t device_of(uint32_t layer) const { return !tp && devices > 1 && layer >= split ? 1 : 0; }
   uint32_t count(uint32_t dev) const { return end(dev) - first(dev); }
-  bool holds_embed(uint32_t dev) const { return dev == 0 || (tp && ends == Q4TpEnds::Both); }
   bool holds_mtp(uint32_t dev) const { return dev + 1 == devices || (tp && ends == Q4TpEnds::Both); }
   static Q4Placement one(const Qwen4ExpDesc& d);
   static Q4Placement two(const Qwen4ExpDesc& d, uint32_t split);
@@ -137,6 +136,9 @@ struct Qwen4ExpDesc {
   // Not the checkpoint's either: the requests whose state each device holds (`--max-num-seqs`; runtime::qwen4exp::plan
   // counts each one's KV, state, scratch and hand-off at max_len).
   uint32_t seqs = 1;
+  // Not the checkpoint's either: the prompt pass's backend (`--prefill-backend l0-int8`): true = the four int4 dense
+  // linears on the rotated int8 walk (runtime::qwen4exp::pf_int8_bytes), everything else as l0.
+  bool pf_int8 = false;
   // int4 split-K (gemv.cl S, layout 0), PROVISIONAL until sweep - copied from Qwen3.8's measured map
   // at the nearest shapes (q||k||v S2); out_proj / o_proj S8 (a tp card's half at S4 launches 640 sub-groups
   // instead of 320, and a tp slice stays one card's). qkv||z is S 1, fixed: gdn_step and prep_gated_head read S 1

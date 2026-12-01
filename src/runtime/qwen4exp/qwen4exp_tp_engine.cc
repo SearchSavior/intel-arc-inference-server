@@ -46,7 +46,7 @@ Qwen4ExpTpEngine::Qwen4ExpTpEngine(l0::Context& d0, l0::Context& d1, loader::Q4L
                              "kernel and both cards under one root complex (docs/01-hardware.md)");
   if (opt_.timeout_ms == 0 || opt_.spin_limit == 0)
     throw std::invalid_argument("runtime::qwen4exp::Qwen4ExpTpEngine: the waits need non-zero bounds");
-  if (!model_.parts[0].embed) throw std::runtime_error("runtime::qwen4exp::Qwen4ExpTpEngine: card 0 holds no embedding");
+  if (!model_.parts[0].embed) throw std::runtime_error("runtime::qwen4exp::Qwen4ExpTpEngine: no embedding table loaded");
   const bool mtp = model_.mtp;
   if (mtp && (model_.parts[0].mtp || !model_.parts[1].mtp || !model_.parts[1].mtp_fc || !model_.parts[1].mtp_mixer))
     throw std::runtime_error("runtime::qwen4exp::Qwen4ExpTpEngine: the MTP head under tensor parallel is card 1's, whole "
@@ -84,13 +84,12 @@ Qwen4ExpTpEngine::Qwen4ExpTpEngine(l0::Context& d0, l0::Context& d1, loader::Q4L
     c.binding.moe = &c.moe;
     c.binding.slots = c.slots.ptr();
     c.binding.card = &c.desc;
-    // card 1 gathers its embedding row from card 0's table (peer access), unless it holds its own
-    c.binding.embed = (model_.parts[r].embed ? model_.parts[r].embed : model_.parts[0].embed)->ptr();
+    c.binding.embed = model_.parts[0].embed->ptr();   // the table in host RAM: both cards gather the token's row there
   }
   if (mtp) {   // the head's buffers on card 1, the draft steps' event and card 0's draft Control
     mtp_ = std::make_unique<Qwen4ExpMtpBuffers>(d1, d, max_len, kWideRows);
     mtp_bind_.bufs = mtp_.get();
-    mtp_bind_.embed = model_.parts[0].embed->ptr();   // card 0's table: the head reads it over peer access
+    mtp_bind_.embed = model_.parts[0].embed->ptr();   // the table in host RAM
     draft_ev_ = std::make_unique<l0::SyncEvent>(d0, std::vector<const l0::Context*>{&d0, &d1});
     Card& c0 = *cards_[0];
     c0.dctl = std::make_unique<l0::Mem>(d0, l0::MemKind::Shared, tp_card_sizes(d, true, true).dctl);
@@ -314,6 +313,11 @@ void Qwen4ExpTpEngine::ple_init() {
   for (auto& c : cards_) c->imm.copy(c->buffers.ple_consts.ptr(), consts.data(), consts.size() * 8);
 }
 
+void Qwen4ExpTpEngine::reset_to_load() {
+  reset();
+  if (pf_unlend_) pf_unlend_();
+}
+
 void Qwen4ExpTpEngine::reset() {
   // here: Card is private to the engine: the card's own allocations are TpCardSizes', one of each name.
   static_assert(gs::buffers_problem<l0::Mem, Card, TpCardSizes>().empty(), gs::buffers_problem<l0::Mem, Card, TpCardSizes>());
@@ -353,7 +357,7 @@ void Qwen4ExpTpEngine::fail(const std::string& what) {
 
 void Qwen4ExpTpEngine::check_crossings(const std::string& what) {
   for (uint32_t r = 0; r < 2; ++r) {
-    const uint32_t* s = cards_[r]->state.as<uint32_t>();
+    const uint32_t* s = cards_[r]->state_host.as<uint32_t>();
     if (s[tp::kStatus] != tp::kOk)
       fail("card " + std::to_string(r) + "'s all-reduce " + (s[tp::kStatus] == tp::kTimeout ? "timed out" : "read a stale "
            "chunk") + " in the " + what + " (chunk " + std::to_string(s[tp::kChunk]) + ", call " +
@@ -378,11 +382,7 @@ void Qwen4ExpTpEngine::submit(CapturedStep* l0p, CapturedStep* l1p, bool wide) {
   if (size_t(c0.pos) + c0.n_active > max_len_)
     throw std::runtime_error("runtime::qwen4exp::Qwen4ExpTpEngine: pos " + std::to_string(c0.pos) +
                              " exceeds max_len " + std::to_string(max_len_));
-  CapturedStep* lists[2] = {l0p, l1p};
-  for (uint32_t r = 0; r < 2; ++r) {
-    cards_[r]->queue.execute(lists[r]->list, &cards_[r]->fence);
-    cards_[r]->pending = true;
-  }
+  execute_pair(l0p->list, l1p->list);
   std::exception_ptr ple_err;   // a failed PLE read: thrown once the step has drained
   if (ple_) {
     try {
@@ -407,6 +407,19 @@ void Qwen4ExpTpEngine::submit(CapturedStep* l0p, CapturedStep* l1p, bool wide) {
     if (std::memcmp(got.data(), ple_->staged_ids(0), got.size() * 8) != 0) ++ple_mismatched_;
   }
   merge_heads();
+}
+
+void Qwen4ExpTpEngine::execute_pair(l0::CmdList& l0, l0::CmdList& l1) {
+  side_.start([&] { cards_[1]->run({l1.handle()}); });
+  try {
+    cards_[0]->run({l0.handle()});
+  } catch (...) {
+    side_.join();   // its task reads this frame's references
+    throw;
+  }
+  cards_[0]->pending = true;
+  side_.join();
+  cards_[1]->pending = true;
 }
 
 void Qwen4ExpTpEngine::merge_heads() {
@@ -510,7 +523,7 @@ uint32_t Qwen4ExpTpEngine::read_step_misses(uint32_t card) {
 
 std::array<uint32_t, tp::kStateWords> Qwen4ExpTpEngine::state_words(uint32_t card) const {
   std::array<uint32_t, tp::kStateWords> s{};
-  std::memcpy(s.data(), cards_.at(card)->state.ptr(), sizeof(s));
+  std::memcpy(s.data(), cards_.at(card)->state_host.ptr(), sizeof(s));
   return s;
 }
 
@@ -768,11 +781,10 @@ const dflash::DFlashDraftOut& Qwen4ExpTpEngine::draft_tap(uint32_t k, float temp
   Card& c = *cards_[1];
   const dflash::DFlashDraftOut& o = drafter_->draft_with(
       [this, &c](l0::CmdList& list) {   // a deferred projection first, in the same submit
-        ze_command_list_handle_t h[2] = {df_pending_ ? df_pending_->handle() : nullptr, list.handle()};
         if (df_pending_)
-          c.queue.execute(2, h, &c.fence);
+          c.run({df_pending_->handle(), list.handle()});
         else
-          c.queue.execute(list, &c.fence);
+          c.run({list.handle()});
         df_pending_ = nullptr;
         c.fence.wait();
       },
@@ -797,7 +809,7 @@ void Qwen4ExpTpEngine::drafter_project(const void* staging, uint32_t pos, uint32
   for (uint32_t r = 0; r < n; r += 8) {
     const uint32_t g = std::min<uint32_t>(8, n - r);
     c.imm.copy(drafter_->taps().ptr(), static_cast<const uint8_t*>(staging) + size_t(r) * row, size_t(g) * row);
-    c.queue.execute(drafter_->projection(pos + r, g), &c.fence);
+    c.run({drafter_->projection(pos + r, g).handle()});
     c.fence.wait();
   }
 }
@@ -807,7 +819,7 @@ void Qwen4ExpTpEngine::flush_projection() {
   Card& c = *cards_[1];
   l0::CmdList* list = df_pending_;
   df_pending_ = nullptr;
-  c.queue.execute(*list, &c.fence);
+  c.run({list->handle()});
   c.fence.wait();
 }
 
@@ -832,10 +844,7 @@ void Qwen4ExpTpEngine::draft(uint32_t k, const std::function<uint32_t(uint32_t)>
   draft_ids_.clear();
   for (uint32_t i = 0; i < k; ++i) {
     draft_ev_->host_reset();
-    for (uint32_t r : {1u, 0u}) {
-      cards_[r]->queue.execute(cards_[r]->drafts[i].list, &cards_[r]->fence);
-      cards_[r]->pending = true;
-    }
+    execute_pair(cards_[0]->drafts[i].list, cards_[1]->drafts[i].list);
     for (uint32_t r : {1u, 0u}) {
       Card& c = *cards_[r];
       if (!c.fence.wait_for(uint64_t(opt_.timeout_ms) * 1000000ull)) {
@@ -1079,7 +1088,7 @@ void Qwen4ExpTpEngine::commit(uint32_t j, uint32_t next_token, bool defer_projec
         hc->pos = verify_pos_ - 1;
         hc->n_active = j + 1;
       }
-      c->queue.execute(c->wide_commit->list, &c->fence);
+      c->run({c->wide_commit->list.handle()});
       c->pending = true;
     }
     for (uint32_t r = 0; r < 2; ++r) {
@@ -1121,7 +1130,7 @@ void Qwen4ExpTpEngine::flush_gdn() {
   for (auto& c : cards_) {   // no crossing in a flush list: each card on its own
     const uint32_t n = c->ctl->n_active;
     c->ctl->n_active = 0;   // the flush list replays and stores only
-    c->queue.execute(c->flush->list, &c->fence);
+    c->run({c->flush->list.handle()});
     c->fence.wait();
     c->ctl->gdn_pend &= ~0xFFu;
     c->ctl->n_active = n;

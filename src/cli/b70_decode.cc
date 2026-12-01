@@ -147,10 +147,12 @@ struct Flags {
   [[=Help("D", "--bench / --profile: synthetic ids of context before decoding.")]] Arg<uint32_t> depth{4096};
   [[=Help("N", "--bench: ids to generate and time.")]] Arg<uint32_t> tg{256};
   [[=Help("N", "--bench only, exclusive with --depth: prefill N synthetic ids and print\n"
-               "a SECOND row with the device-side prefill time.")]]
-  Arg<uint32_t> prefill_length;
+               "a SECOND row with the device-side prefill time. Qwen3.8-Flash-Next takes a\n"
+               "comma list (2048,8192,32768): each length on one load, from the loaded state.")]]
+  Arg<std::string> prefill_length;
   [[=Help("C", "--prefill-length / --prefill: positions per chunk, at most 4096 (the\n"
-               "session's chunk cap; above 2048 the buffers hold 4096-row chunks, planned).", "2048")]]
+               "session's chunk cap; above 2048 the buffers hold 4096-row chunks, planned;\n"
+               "Qwen3.8-Flash-Next at most 16384: 8192 or 16384-row buffers past 4096).", "2048")]]
   Arg<uint32_t> prefill_chunk;
   [[=Help("", "ingest --depth synthetic ids, then replay --steps INSTRUMENTED steps and print\n"
               "the per-launch anatomy (never a bench row). Inkling times target steps with 1 to 8"
@@ -166,6 +168,11 @@ struct Flags {
                   "of an offline drafter acceptance measurement. Qwen3.8-Flash-Next: --ids and\n"
                   "--dump-taps take comma-separated lists, one output a prompt.")]]
   std::string dump_taps;
+  [[=Help("", "Qwen3.8-Flash-Next: keep the PLE table and the experts held in host RAM in RAM\n"
+              "after the run (files under /dev/shm, ~69 GB under tp, held until removed), so the\n"
+              "next run attaches to them instead of reading and repacking them from the disk.\n"
+              "rm /dev/shm/b70-* gives the memory back.")]]
+  bool keep_ple_experts_in_ram_between_runs = false;
   [[=Section("\nstill being measured (they go when their numbers decide):\n"),
     =Help("bf16|int8", "the KV cache's form; int8 halves it.", "bf16")]]
   std::string kv_cache;   // empty: runtime::default_kv_cache()
@@ -807,6 +814,18 @@ int dump_inkling_taps(runtime::inkling2::Engine& engine, const Flags& f, const s
   return 0;
 }
 
+// --prefill-length N or a,b,...: the lengths, each above 0 (0: not given).
+std::vector<uint32_t> prefill_lengths(const Arg<std::string>& arg) {
+  std::vector<uint32_t> v;
+  if (!arg.given) return v;
+  for (size_t at = 0; at <= arg.value.size();) {
+    const size_t comma = std::min(arg.value.find(',', at), arg.value.size());
+    v.push_back(cli::flags::parse_u32("--prefill-length", arg.value.substr(at, comma - at)));
+    at = comma + 1;
+  }
+  return v;
+}
+
 int run_inkling(const std::string& path, const Flags& f) {
   const auto spec = f.spec.given ? f.spec.value : "auto";
   if (spec != "off" && spec != "auto" && spec != "mtp" && spec != "dflash")
@@ -826,7 +845,9 @@ int run_inkling(const std::string& path, const Flags& f) {
   if (chunk == 0 || chunk > runtime::inkling2::kPrefillRows)
     throw std::runtime_error("Inkling --prefill-chunk must be between 1 and " +
                              std::to_string(runtime::inkling2::kPrefillRows));
-  const uint32_t depth = f.prefill_length.given ? f.prefill_length.value : f.depth.value;
+  const std::vector<uint32_t> lens = prefill_lengths(f.prefill_length);
+  if (lens.size() > 1) throw std::runtime_error("a --prefill-length list is Qwen3.8-Flash-Next's; Inkling takes one length");
+  const uint32_t depth = f.prefill_length.given ? lens[0] : f.depth.value;
   uint32_t planned_chunk = prompt_pass || f.profile ? chunk : 0;   // --profile ingests by the prompt pass
   if (f.layers.given || f.pipeline_split.given ||
       (f.parallel != "auto" && f.parallel != "1" && f.parallel != "pp" && f.parallel != "tp"))
@@ -1135,6 +1156,8 @@ int run(int argc, char** argv) {
   const auto ple_table = cli::qwen4exp::ple_table_mode(f.ple_table);
   if (f.ple_table != "auto" && !cli::qwen4exp::is_qwen4exp(path))
     throw std::runtime_error(cli::qwen4exp::ple_table_refusal(f.ple_table));
+  if (f.keep_ple_experts_in_ram_between_runs && !cli::qwen4exp::is_qwen4exp(path))
+    throw std::runtime_error(cli::qwen4exp::keep_in_ram_refusal());
   if (inkling) return run_inkling(path, f);
   const std::string ids_path = f.ids;
   uint32_t n = f.n.value, depth = f.depth.value, tg = f.tg.value, steps = f.steps.value,
@@ -1146,7 +1169,9 @@ int run(int argc, char** argv) {
   // seam for the checkpoint's bf16 head) and the card (card 0 of what Level Zero shows; two cards: 0 and 1).
   const size_t mem_reserve = size_t(runtime::kDefaultReserveGb * 1e9);
   const loader::LmHeadForm lm_head = loader::LmHeadForm::Int8;
-  const uint32_t prefill_len = f.prefill_length.value, pp_chunk = f.prefill_chunk.value;
+  const std::vector<uint32_t> prefill_lens = prefill_lengths(f.prefill_length);
+  const uint32_t prefill_len = prefill_lens.empty() ? 0 : *std::max_element(prefill_lens.begin(), prefill_lens.end());
+  const uint32_t pp_chunk = f.prefill_chunk.value;
   const bool bench = f.bench, profile = f.profile, have_n = f.n.given, prefill = f.prefill;
   const bool have_depth = f.depth.given, have_tg = f.tg.given, have_steps = f.steps.given,
              have_repeats = f.repeats.given;
@@ -1228,7 +1253,7 @@ int run(int argc, char** argv) {
   if (have_prefill_len && have_depth)
     throw std::runtime_error("--prefill-length and --depth are exclusive: the prefilled ids ARE the"
                              " depth, so naming both would be two answers to one question");
-  if (have_prefill_len && prefill_len == 0)
+  if (have_prefill_len && std::find(prefill_lens.begin(), prefill_lens.end(), 0u) != prefill_lens.end())
     throw std::runtime_error("--prefill-length 0 would prefill nothing");
   if (have_pp_chunk && !have_prefill_len && !prefill)
     throw std::runtime_error("--prefill-chunk belongs to --prefill-length and --prefill; it is the"
@@ -1236,9 +1261,12 @@ int run(int argc, char** argv) {
   if (have_pp_chunk && pp_chunk == 0)
     throw std::runtime_error("--prefill-chunk 0 is not a chunk width; omit it for the default"
                              " (the session's chunk cap)");
-  if (have_pp_chunk && pp_chunk > runtime::PrefillScratchDims::kCMax)
+  // Qwen3.8-Flash-Next plans scratch up to runtime::qwen4exp::kPfCMax rows
+  const uint32_t widest = cli::qwen4exp::is_qwen4exp(path) ? runtime::qwen4exp::kPfCMax
+                                                           : runtime::PrefillScratchDims::kCMax;
+  if (have_pp_chunk && pp_chunk > widest)
     throw std::runtime_error("--prefill-chunk " + std::to_string(pp_chunk) + " exceeds the widest chunk, " +
-                             std::to_string(runtime::PrefillScratchDims::kCMax));
+                             std::to_string(widest));
   if (have_pp_backend && !have_prefill_len && !prefill)
     throw std::runtime_error("--prefill-backend belongs to --prefill-length and --prefill; the"
                              " decode path has no GEMM backend");
@@ -1278,6 +1306,9 @@ int run(int argc, char** argv) {
   // cards - dispatched here, before the Qwen engine's pipeline and kv-cache rules (its own refusals,
   // cli/kolibri_decode.h, replace them: --parallel defaults to 2 there). A path that does not resolve is
   // not Kolibri - the flows below report it, so every rejection keeps its order.
+  if (prefill_lens.size() > 1 && !fam_q4)
+    throw std::runtime_error("a --prefill-length list (each length on one load) is Qwen3.8-Flash-Next's; " + model_name +
+                             " takes one length");
   if (fam_kol) {
     if (dflash.on)
       throw std::runtime_error("--spec dflash is built for Qwen3.8 beside its drafter; Kolibri-1 has none");
@@ -1307,7 +1338,7 @@ int run(int argc, char** argv) {
   }
   // Qwen3.8-Flash-Next (model_type qwen4_exp) runs runtime::qwen4exp::Qwen4ExpEngine on one or two cards -
   // dispatched here, beside Kolibri-1 and before the Qwen engine's pipeline and kv-cache rules (its own refusals,
-  // cli/qwen4exp_decode.h: the prefill's other backends (l0 only), --spec mtp, int8 KV, the whole
+  // cli/qwen4exp_decode.h: l0-int8 beside int8 KV, --spec mtp, the whole
   // model without --layers). A path that does not resolve is not this family - the flows below report it.
   if (fam_q4) {
     if (dflash.on)
@@ -1332,7 +1363,9 @@ int run(int argc, char** argv) {
     qa.host_experts = host_experts;
     qa.host_experts_given = f.host_experts != "auto";
     qa.ple_table = ple_table;
+    qa.keep_in_ram = f.keep_ple_experts_in_ram_between_runs;
     qa.pp = have_prefill_len;       // --prefill-length N already set depth = N above
+    qa.pp_lengths = prefill_lens;
     qa.pp_chunk = pp_chunk;
     qa.pp_backend_given = have_pp_backend;
     qa.pp_backend = pp_backend;

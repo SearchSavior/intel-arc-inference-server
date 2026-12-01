@@ -33,7 +33,7 @@ void allocate(l0::Context& ctx, B& b, const S& s) {
     constexpr auto name = std::meta::identifier_of(member);
     if (s.[:member:])
       b.[:dst:] = std::make_unique<Mem>(ctx,
-          (name == "draft_control" || name == "ids" || name == "tp_state") ? MemKind::Shared
+          (name == "draft_control" || name == "ids") ? MemKind::Shared
           : name == "step_io"                         ? MemKind::Host
                                                       : MemKind::Device,
           s.[:member:]);

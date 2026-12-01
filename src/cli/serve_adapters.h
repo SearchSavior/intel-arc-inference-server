@@ -516,12 +516,29 @@ struct EngineAdapter : server::EngineIface {
     const uint32_t x = eng.control()->cur_token[0];
     const std::vector<uint32_t> d = propose(x);
     if (!d.empty()) return lookup_run(sampling, x, d);
-    if (!choose) return step_many(sampling, k_mtp);
     const uint32_t k = std::min({k_mtp, k_, eng.max_verify_k()});
+    if (!choose && !sampling.greedy) {
+      if (confirm.store_candidate && k > 0 && k_ >= 2 && eng.max_verify_k() >= 2) {
+        const auto cand = confirm.store_candidate(std::max(eng.max_wide_k(), k));
+        if (!cand.empty()) {
+          eng.draft(2);
+          if (eng.draft_ids()[0] == cand[0] && eng.draft_ids()[1] == cand[1]) {
+            ++lk_confirmed_;
+            confirm.confirmed();
+            return lookup_run(sampling, x, cand);
+          }
+        }
+      }
+      return step_many(sampling, k_mtp);
+    }
     std::vector<uint32_t> cand;
-    if (confirm.candidate && k > 0 && k_ >= 2 && eng.max_verify_k() >= 2 && eng.max_wide_k() > 0)
-      cand = confirm.candidate();
-    if (cand.empty()) return step_chosen(sampling, k_mtp, choose);
+    if (k > 0 && k_ >= 2 && eng.max_verify_k() >= 2) {
+      if (choose && confirm.candidate && eng.max_wide_k() > 0) cand = confirm.candidate();
+      if (cand.empty() && confirm.store_candidate)
+        cand = confirm.store_candidate(std::max(eng.max_wide_k(), k));
+    }
+    if (cand.empty())
+      return choose ? step_chosen(sampling, k_mtp, choose) : step_many(sampling, k_mtp);
     // step_chosen with the comparison first: up to max(k, 2) drafts; `choose` answers in order for the drafts it covers
     // (j <= k), deferred past the first while the head agrees with the candidate.
     const uint32_t n = eng.pos();
@@ -538,7 +555,7 @@ struct EngineAdapter : server::EngineIface {
         agree = true;
         return false;
       }
-      for (; asked <= i && asked < k && v < 0; ++asked) v = choose(asked + 1, p[asked]);
+      for (; choose && asked <= i && asked < k && v < 0; ++asked) v = choose(asked + 1, p[asked]);
       return v < 0 && i + 1 < kd;
     });
     if (agree) {

@@ -3,8 +3,11 @@
 // synth-ckpt: 4 layers - 3 GDN incl. the PLE layer, 1 QSA) carry it before our export; the golden gate itself is
 // qwen4exp_golden_test's `prefill` mode.
 //
-//   qwen4exp_prefill_test <checkpoint> <ids> [all | split | pp | wide | gdn] [pp2[:split]] [int8] [kv8] [layers:N] [judge:<file>]
+//   qwen4exp_prefill_test <checkpoint> <ids> [all | split | pp | wide | gdn] [pp2[:split]] [int8] [kv8] [l0-int8] [layers:N]
+//   [judge:<file>]
 //   (`kv8`: the int8 KV cache - every mode's checks the same)
+//   (`l0-int8`: the int8 prompt pass - the bitwise checks the same, its distance to l0 is
+//   qwen4exp_tp_prefill_test's)
 //
 // The prompt: <ids> cycled to kN = 4500 positions - three chunks at the default width: 0..2047 (all dense), 2048..4095
 // (rows 2048..2050 dense, the rest sparse: straddling chunk) and 4096..4499 (all sparse, a 404-row
@@ -23,7 +26,7 @@
 //        GDN's sub-chunks move: not asserted bitwise - "chunk 16 bitwise" assumed no GDN, recorded);
 //     4. prefill against decode's M = 1 fill (ingest, one id per replay) of the same prompt, per
 //        layer: K and V cosine per position (QSA), the compressed keys per block, the GDN state and conv ring, the PLE
-//        conv ring - gated (PROPOSED): every row of the first QSA layer >= 0.999, all rows' median
+//        conv ring - gated: every row of the first QSA layer >= 0.994 (state_ok), all rows' median
 //        >= 0.9998, 1st percentile >= 0.99; the QSA tail rings' raw keys as cosine rows (a linear's output: the GEMM's
 //        and the GEMV's sums round apart), the PLE id ring bitwise; the GDN conv rings' live slots only (pos - 3 ..
 //        pos - 1: prefill writes a chunk's last three, decode every position - the rest is not state); printed per
@@ -55,7 +58,7 @@
 //     lack the complete count audit and cannot be used as a count judge; without a paired dump, A' remains.
 //   mode `split`: the kN ids in ONE prefill against TWO calls split at 64, 2048, 2051, 4097 - every
 //     layer's state, the last logits, the first token. Gated: the multiples of 64 bitwise, the others within the
-//     split test's bars (logits cosine >= 0.9995, state rows: first QSA layer >= 0.999, median >= 0.9998, p01 >= 0.99)
+//     split test's bars (logits cosine >= 0.9995, state rows: first QSA layer >= 0.994, median >= 0.9998, p01 >= 0.99)
 //     - each printed as bitwise or not.
 //   mode `pp` (two GPUs): --pp 2 --pipeline-split <s> (pp2:<s>, default 2) against --pp 1 on the same checkpoint,
 //     BITWISE: one prefill (every layer's state, logits, the first token, both Control blocks equal after the mirror),
@@ -119,7 +122,9 @@ namespace kq = kernels::qwen4exp;
 using Ids = std::vector<uint32_t>;
 constexpr uint32_t kMaxLen = 8192, kN = 4500, kGen = 32;
 constexpr float kTieTol = 1e-3f;   // PROPOSED: decode's p10 - p11 below this: a routing near-tie
-constexpr double kScoreCos = 0.999;   // PROPOSED: a row's block scores, prefill vs decode (the state's row bar)
+// A row's block scores, prefill vs decode. 0.996 since the int4 Hadamard indexer became the only form (fa067c3c,
+// 2026-11-22): measured >= 0.9967 on the ours synthetic (0.999 was the bf16 indexer's bar).
+constexpr double kScoreCos = 0.996;
 constexpr float kSelTol = 1e-3f;   // PROPOSED: decode's 512th - 513th block score below this: a selection near-tie
 
 float bits(uint32_t w) {
@@ -375,7 +380,10 @@ void print_diffs(const model::Qwen4ExpDesc& d, const Snap& a, const Snap& b, uin
                 b.first_token, a.pos, b.pos);
 }
 
-bool state_ok(const StateCmp& c) { return c.first_qsa_worst >= 0.999 && c.median >= 0.9998 && c.p01 >= 0.99; }
+// The first QSA layer's worst row >= 0.994 since the int4 Hadamard indexer (fa067c3c, 2026-11-22): its unpacked keys'
+// code flips put the worst row at 0.995122 against decode's fill and 0.996388 across a split on the ours synthetic
+// (0.999 was the bf16 indexer's bar). Median and 1st percentile unchanged (measured 0.99993 / 0.99727).
+bool state_ok(const StateCmp& c) { return c.first_qsa_worst >= 0.994 && c.median >= 0.9998 && c.p01 >= 0.99; }
 void print_layers(const StateCmp& c) {
   std::printf("   per layer (worst / median):");
   for (size_t l = 0; l < c.layer_worst.size(); ++l) std::printf(" L%zu %.6f/%.7f", l, c.layer_worst[l], c.layer_median[l]);
@@ -1292,7 +1300,7 @@ int run_gdn_pb() {
 
 int main(int argc, char** argv) {
   if (argc < 3) {
-    std::fprintf(stderr, "usage: %s <checkpoint> <ids> [all|split|pp|wide|gdn|gdn-pb] [pp2[:split]] [int8] [kv8] [layers:N] [judge:<file>]\n",
+    std::fprintf(stderr, "usage: %s <checkpoint> <ids> [all|split|pp|wide|gdn|gdn-pb] [pp2[:split]] [int8] [kv8] [l0-int8] [layers:N] [judge:<file>]\n",
                  argv[0]);
     return 2;
   }
@@ -1309,6 +1317,7 @@ int main(int argc, char** argv) {
     else if (a.rfind("pp2:", 0) == 0) { o.devices = 2; o.split = uint32_t(std::strtoul(a.c_str() + 4, nullptr, 10)); }
     else if (a == "int8") o.int8_head = true;
     else if (a == "kv8") o.kv8 = true;
+    else if (a == "l0-int8") o.pf_int8 = true;
     else if (a.rfind("layers:", 0) == 0) o.layers = uint32_t(std::strtoul(a.c_str() + 7, nullptr, 10));
     else if (a.rfind("judge:", 0) == 0) judge_path = a.substr(6);
     else if (a.rfind("dump-routes:", 0) == 0) dump_path = a.substr(12);

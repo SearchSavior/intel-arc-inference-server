@@ -159,6 +159,14 @@ struct PipelineEngineAdapterT : server::EngineIface {
     first_ = false;
     eng.reset();
   }
+  void reset_to_load() override {
+    pending_ = false;
+    first_ = false;
+    if constexpr (requires { eng.reset_to_load(); })
+      eng.reset_to_load();
+    else
+      eng.reset();
+  }
 
   // EngineAdapter's measurement lines: the previous request's, when the next one starts.
   void prefill(const std::vector<uint32_t>& ids) override {
@@ -288,6 +296,11 @@ struct PipelineEngineAdapterT : server::EngineIface {
   }
   std::vector<uint32_t> step_chosen(const server::Sampling& sampling, uint32_t k_req,
                                     const DraftChoice& choose) override {
+    return step_chosen_or_store(sampling, k_req, choose, {}, {});
+  }
+
+  std::vector<uint32_t> step_chosen_or_store(const server::Sampling& sampling, uint32_t k_req,
+      const DraftChoice& choose, const std::vector<uint32_t>& candidate, const std::function<void()>& confirmed) {
     if constexpr (HasDraftProbs<Engine>::value) {
       if (!sampling.greedy) throw std::logic_error("PipelineEngineAdapterT::step_chosen: greedy requests only");
       flush_commit();
@@ -300,12 +313,34 @@ struct PipelineEngineAdapterT : server::EngineIface {
       const uint32_t x = eng.pending();
       int v = -1;
       const auto td = std::chrono::steady_clock::now();
-      eng.draft(k, {}, [&](uint32_t i, float p) {
-        v = choose(i + 1, p);
-        return v < 0;
-      });
+      if (candidate.empty()) {
+        eng.draft(k, {}, [&](uint32_t i, float p) {
+          v = choose(i + 1, p);
+          return v < 0;
+        });
+      } else if constexpr (HasWideList<Engine>::value) {
+        float probs[Engine::kMaxDraft] = {};
+        uint32_t asked = 0;
+        bool agree = false;
+        const uint32_t kd = std::max<uint32_t>(k, 2);
+        eng.draft(kd, {}, [&](uint32_t i, float p) {
+          probs[i] = p;
+          const auto& d = eng.draft_ids();
+          if (i == 0 && d[0] == candidate[0]) return true;
+          if (i == 1 && d[0] == candidate[0] && d[1] == candidate[1]) {
+            agree = true;
+            return false;
+          }
+          for (; choose && asked <= i && asked < k && v < 0; ++asked) v = choose(asked + 1, probs[asked]);
+          return v < 0 && i + 1 < kd;
+        });
+        if (agree) {
+          confirmed();
+          return lookup_run(sampling, x, candidate);
+        }
+      }
       time_draft(n, k, td);
-      const uint32_t kv = v < 0 ? static_cast<uint32_t>(eng.draft_ids().size()) : static_cast<uint32_t>(v);
+      const uint32_t kv = v < 0 ? std::min(k, static_cast<uint32_t>(eng.draft_ids().size())) : static_cast<uint32_t>(v);
       ++mtp_iters_at_k[kv];
       const auto tv = std::chrono::steady_clock::now();
       eng.verify(kv);
@@ -313,9 +348,11 @@ struct PipelineEngineAdapterT : server::EngineIface {
       pending_rows_ = kv + 1;
       pending_pos_ = n;
       const server::AcceptResult a = server::accept_greedy(eng.verify_ids(), eng.draft_ids().data(), kv);
-    return spec_run(n, x, kv, a, eng.draft_ids());
+      return spec_run(n, x, kv, a, eng.draft_ids());
     } else {
       (void)choose;
+      (void)candidate;
+      (void)confirmed;
       return step_many(sampling, k_req);   // chooses_drafts() is false: the server never calls this
     }
   }
@@ -542,11 +579,20 @@ struct PipelineEngineAdapterT : server::EngineIface {
       const uint32_t x = eng.pending();
       const std::vector<uint32_t> d = propose(x);
       if (!d.empty()) return lookup_run(sampling, x, d);
+      // Only store candidates use head confirmation here. Short prompt matches still use the usual head round.
+      if (confirm.store_candidate && k_mtp > 0 && k_ >= 2 && eng.max_verify_k() >= 2) {
+        const uint32_t cap = std::max(eng.max_wide_k(), std::min(k_, eng.max_verify_k()));
+        const auto cand = confirm.store_candidate(cap);
+        if (!cand.empty()) {
+          if (sampling.greedy) return step_chosen_or_store(sampling, k_mtp, choose, cand, confirm.confirmed);
+          eng.draft(2);
+          if (eng.draft_ids()[0] == cand[0] && eng.draft_ids()[1] == cand[1]) {
+            confirm.confirmed();
+            return lookup_run(sampling, x, cand);
+          }
+        }
+      }
       if (!choose) return step_many(sampling, k_mtp);
-      // No lookup entered on a short match the head confirms (`confirm` unused): here a 16-row verify costs ~4.4 plain
-      // steps (Qwen3.8's 1.5), so a confirmed candidate - 4-9 ids on average - loses to the head's own drafts
-      // (2026-11-29, pp, served tool calls x0.76 with it).
-      (void)confirm;
       return step_chosen(sampling, k_mtp, choose);
     } else {
       (void)sampling, (void)k_mtp, (void)propose, (void)choose, (void)confirm;

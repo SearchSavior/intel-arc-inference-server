@@ -21,6 +21,7 @@
 #include "runtime/memory_plan.h"
 #include "runtime/tp_protocol.h"
 #include "runtime/prefill_backend.h"
+#include "runtime/side_thread.h"
 #include "runtime/tap_drafter.h"
 
 // Qwen3.8 decode with tensor parallelism over two B70s (`b70-decode --parallel tp`).
@@ -268,6 +269,7 @@ class TpEngine {
   bool broken_ = false;
   int drop_ = -1;
   std::array<bool, model::kTpSize> pending_{};
+  SideThread side_;   // card 1's submits
   double last_tok_per_s_ = 0.0, last_gen_ms_ = 0.0, last_fence_ms_ = 0.0;
   // MTP's session state (Engine::Seq's for one sequence), the hook, the pinned rows.
   static constexpr uint32_t kNoVerify = 0xFFFFFFFFu;

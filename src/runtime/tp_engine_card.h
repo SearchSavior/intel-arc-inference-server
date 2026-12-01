@@ -1,6 +1,7 @@
 #pragma once
 // TpEngine::Card's definition, shared by runtime/tp_engine.cc (the decode half, b70_runtime) and
 // runtime/prefill/tp_prefill.cc (the prefill half, b70_prefill_host). Internal to the two; nothing else includes it.
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -21,19 +22,32 @@ struct TpEngine::Card {
        bool tap_on)
       : ctx(c),
         model(std::move(m)),
-        persist(c, max_len, *model.desc, kv),
+        persist(c, max_len, *model.desc, kv, l0::MemKind::Device),
         scratch(c, max_len, *model.desc),
         buffers(persist, scratch),
         queue(c),
         fence(queue),
         imm(l0::CmdList::immediate(c)),
-        ctl(buffers.control.as<Control>()),
+        ctl_host(c, l0::MemKind::Host, sizeof(Control)),
+        ctl(ctl_host.as<Control>()),
         land(c, l0::MemKind::Device, sizes(L, folded, tap_on).land, 4096),
         send_ctr(c, l0::MemKind::Device, sizes(L, folded, tap_on).send_ctr),
         fold_ctr(c, l0::MemKind::Device, sizes(L, folded, tap_on).fold_ctr),
-        state(c, l0::MemKind::Shared, sizes(L, folded, tap_on).state),
+        state(c, l0::MemKind::Device, sizes(L, folded, tap_on).state),
+        state_host(c, l0::MemKind::Host, sizes(L, folded, tap_on).state),
         own(folded ? std::make_unique<l0::Mem>(c, l0::MemKind::Device, sizes(L, folded, tap_on).own) : nullptr),
-        tap(tap_on ? std::make_unique<l0::Mem>(c, l0::MemKind::Device, sizes(L, folded, tap_on).tap) : nullptr) {}
+        tap(tap_on ? std::make_unique<l0::Mem>(c, l0::MemKind::Device, sizes(L, folded, tap_on).tap) : nullptr),
+        ctl_in(l0::CmdList::regular(c)),
+        ctl_out(l0::CmdList::regular(c)) {
+    // every list runs between these two: the host's Control in, then the device's Control and crossing state out
+    std::memset(ctl_host.ptr(), 0, ctl_host.size());
+    std::memset(state_host.ptr(), 0, state_host.size());
+    ctl_in.copy(persist.control.ptr(), ctl_host.ptr(), sizeof(Control));
+    ctl_in.close();
+    ctl_out.copy(ctl_host.ptr(), persist.control.ptr(), sizeof(Control));
+    ctl_out.copy(state_host.ptr(), state.ptr(), state.size());
+    ctl_out.close();
+  }
   // the card's own allocations' sizes (TpCardSizes, runtime/tp_plan.h); df_slots is made by TpEngine.
   TpCardSizes sizes(const tp::Layout& L, bool folded, bool tap_on) const {
     return tp_card_sizes(*model.desc, L, folded, tap_on, false);
@@ -47,12 +61,18 @@ struct TpEngine::Card {
   l0::Queue queue;
   l0::Fence fence;
   mutable l0::CmdList imm;
+  // The Control the host reads and writes: host memory, copied into persist.control (device memory) at the start of
+  // every list the card runs and back at its end (run()) - no Shared page migrates between a step's lists (Flash-Next
+  // tp's form; Qwen3.8 tp spent ~0.49 ms of host time a 18.4 ms step). The prompt pass's head writes it directly.
+  [[=gs::Outside("host memory: the host's copy of the card's Control")]] l0::Mem ctl_host;
   Control* ctl;
   l0::Mem land;                    // written by the OTHER card's tp_send, read by this card's tp_res_fold
   l0::Mem send_ctr, fold_ctr;      // this card's call counters (device, advanced by its kernels)
-  l0::Mem state;                   // shared: the first failure, read after the fence
+  l0::Mem state;                   // the first failure (device), read after the fence from state_host
+  [[=gs::Outside("host memory: the crossing state words as the last list left them")]] l0::Mem state_host;
   std::unique_ptr<l0::Mem> own;    // folded: this card's folded row
   std::unique_ptr<l0::Mem> tap;    // debug_resid
+  l0::CmdList ctl_in, ctl_out;     // the two copies run() puts around a submission
   std::optional<CapturedStep> step;
   // the MTP head's buffers and lists (null / empty without the head), and the link the lists were captured
   // with (kept for deep lists).
@@ -87,6 +107,14 @@ struct TpEngine::Card {
       else
         imm.fill(m.ptr(), 0u, m.size());
     });
+    std::memset(state_host.ptr(), 0, state_host.size());
+  }
+  // `lists` on the card's queue between ctl_in and ctl_out, one submission (signals fence).
+  template <class Lists> void run(const Lists& lists) {
+    std::vector<ze_command_list_handle_t> h{ctl_in.handle()};
+    h.insert(h.end(), lists.begin(), lists.end());
+    h.push_back(ctl_out.handle());
+    queue.execute(uint32_t(h.size()), h.data(), &fence);
   }
 };
 

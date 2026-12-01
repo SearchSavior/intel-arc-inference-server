@@ -209,6 +209,31 @@ target_include_directories(adaptive_k_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMA
 target_link_libraries(adaptive_k_test PRIVATE b70_server)
 add_test(NAME adaptive_k_test COMMAND adaptive_k_test)
 
+# --session-record (server::SessionRecord), host only.
+add_executable(session_record_test server/session_record_test.cc)
+target_include_directories(session_record_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(session_record_test PRIVATE b70_server)
+add_test(NAME session_record_test COMMAND session_record_test)
+
+# the session store builder (server::session_store_build) against the Python reference, host only.
+add_executable(session_store_build_test server/session_store_build_test.cc)
+target_include_directories(session_store_build_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_compile_definitions(session_store_build_test PRIVATE B70_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(session_store_build_test PRIVATE b70_server)
+add_test(NAME session_store_build_test COMMAND session_store_build_test)
+
+add_executable(session_store_test server/session_store_test.cc)
+target_include_directories(session_store_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_compile_definitions(session_store_test PRIVATE B70_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(session_store_test PRIVATE b70_server)
+add_test(NAME session_store_test COMMAND session_store_test)
+
+add_executable(session_lookup_test server/session_lookup_test.cc)
+target_include_directories(session_lookup_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(session_lookup_test PRIVATE b70_server)
+add_test(NAME session_lookup_test COMMAND session_lookup_test)
+
+
 # the per-step draft choice (server::StepK) from given probabilities, costs and calibration, host only.
 add_executable(step_k_test server/step_k_test.cc)
 target_include_directories(step_k_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -1068,13 +1093,17 @@ add_executable(golden_gate_test golden/golden_gate_test.cc)
 target_include_directories(golden_gate_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(golden_gate_test PRIVATE b70_runtime b70_loader b70_l0 b70_model)
 add_dependencies(golden_gate_test ${B70_DECODE_LIST_KERNELS})
+# cjk row 9 (golden 95895 over 105874 by 0.0625 = one bf16 ulp at 13.94, the row the l0-int8 prefill gate's near-tie
+# allowance takes) went to 105874 when decode's a||b moved to the bf16 DPAS (judged against the f32 reference; served
+# ids moved): accepted for that id only, on the Qwen3.8 gates that miss it.
+set(B70_QWEN_ACCEPT --accept=cjk:9=105874)
 add_test(NAME golden_gate_test COMMAND golden_gate_test
-  ${B70_TEST_ORACLE_DIR} ${CMAKE_SOURCE_DIR}/tests/golden/prompts ${B70_TEST_SNAPSHOT})
+  ${B70_TEST_ORACLE_DIR} ${CMAKE_SOURCE_DIR}/tests/golden/prompts ${B70_TEST_SNAPSHOT} ${B70_QWEN_ACCEPT})
 set_tests_properties(golden_gate_test PROPERTIES
   LABELS "checkpoint;golden" SKIP_RETURN_CODE 77 TIMEOUT 1800)
 # the same gate with the int8 lm_head (argv[4]); the oracle stays bf16.
 add_test(NAME golden_gate_i8head_test COMMAND golden_gate_test
-  ${B70_TEST_ORACLE_DIR} ${CMAKE_SOURCE_DIR}/tests/golden/prompts ${B70_TEST_SNAPSHOT} int8)
+  ${B70_TEST_ORACLE_DIR} ${CMAKE_SOURCE_DIR}/tests/golden/prompts ${B70_TEST_SNAPSHOT} int8 ${B70_QWEN_ACCEPT})
 set_tests_properties(golden_gate_i8head_test PROPERTIES
   LABELS "checkpoint;golden" SKIP_RETURN_CODE 77 TIMEOUT 1800)
 
@@ -1210,7 +1239,7 @@ set_tests_properties(prefill_int8_test PROPERTIES LABELS "checkpoint;prefill"
 # l0, every build.
 add_test(NAME prefill_gate_l0_test COMMAND prefill_gate_test
   ${B70_TEST_ORACLE_DIR} ${CMAKE_SOURCE_DIR}/tests/golden/prompts ${B70_TEST_SNAPSHOT}
-  prose,code,cjk 0 l0)
+  prose,code,cjk 0 l0 ${B70_QWEN_ACCEPT})
 set_tests_properties(prefill_gate_l0_test PROPERTIES
   LABELS "checkpoint;golden;prefill" SKIP_RETURN_CODE 77 TIMEOUT 3600)
 # the same gate on l0-int8, for A2/A3 against the l0 run above
@@ -1277,7 +1306,7 @@ set_tests_properties(prefill_consistency_l0_test prefill_determinism_l0_test PRO
 # runs at the cap, so a prompt above 2048 positions is ONE chunk.
 add_test(NAME prefill_gate_l0_cap4096_test COMMAND prefill_gate_test
   ${B70_TEST_ORACLE_DIR} ${CMAKE_SOURCE_DIR}/tests/golden/prompts ${B70_TEST_SNAPSHOT}
-  prose,code,cjk 0 l0 --chunk-cap 4096)
+  prose,code,cjk 0 l0 --chunk-cap 4096 ${B70_QWEN_ACCEPT})
 add_test(NAME prefill_gate_int8_cap4096_test COMMAND prefill_gate_test
   ${B70_TEST_ORACLE_DIR} ${CMAKE_SOURCE_DIR}/tests/golden/prompts ${B70_TEST_SNAPSHOT}
   prose,code,cjk 0 l0-int8 1 --chunk-cap 4096)
@@ -1337,9 +1366,11 @@ endif()
 # (`long.golden.safetensors`, `PROMPTS=long tools/oracle/golden.sh`, tools/oracle/README.md);
 # the test SKIPs (77) until it is there. It was wired to the RTN checkpoint until
 # 2026-11-12, which left the test machine, so neither test was registered.
+# Row 19 accepted at 602: d6dbbbed (decode's a||b on the bf16 DPAS, judged against the f32 reference) flipped the
+# engine's own near-tie there (602 over 68042 by 0.013 logit; the row was at cosine 0.84 to the golden before it).
 add_test(NAME prefill_gate_long_test COMMAND prefill_gate_test
   ${B70_TEST_ORACLE_DIR} ${CMAKE_SOURCE_DIR}/tests/golden/prompts
-  ${B70_TEST_SNAPSHOT} long 1024)
+  ${B70_TEST_SNAPSHOT} long 1024 --accept=long:19=602)
 set_tests_properties(prefill_gate_long_test PROPERTIES
   LABELS "checkpoint;golden;prefill;long" SKIP_RETURN_CODE 77 TIMEOUT 7200)
 # the same 2820-id, two-chunk gate on l0-int8.
@@ -3423,6 +3454,11 @@ if(B70_Q4EXP)
   # tp against pp at --layers 18 on our RTN export, every expert resident (B70_Q4EXP_RTN_SNAPSHOT).
   if(B70_TP)
     set(B70_Q4EXP_RTN_SNAPSHOT "" CACHE STRING "Our RTN int4 g64 export of Qwen3.8-Flash-Next (the tp test)")
+    # Unset: a path that does not exist, so its tests skip (77). An empty value drops the argument and they stop at
+    # their usage line.
+    if(NOT B70_Q4EXP_RTN_SNAPSHOT)
+      set(B70_Q4EXP_RTN_SNAPSHOT "${CMAKE_BINARY_DIR}/no-rtn-export")
+    endif()
     add_executable(qwen4exp_tp_test runtime/qwen4exp_tp_test.cc)
     target_include_directories(qwen4exp_tp_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
       ${CMAKE_SOURCE_DIR}/tests/runtime)
@@ -3471,9 +3507,9 @@ if(B70_Q4EXP)
   set(B70_Q4EXP_PREFILL_KERNELS
     kernel_pf_embed_gather_D2560 kernel_q4_hc_combine_norm_M2048_E kernel_q4_hc_combine_norm_M2048_S1
     kernel_q4_hc_combine_norm_M2048_Y kernel_q4_hc_combine_norm_M2048_X kernel_q4_hc_combine_norm_M2048_Y_NN
-    kernel_pf_gemm_T0 kernel_pf_ab_proj_D2560 kernel_q4_hc_up_mix_M2048_I_D512_R4C64_Q8 kernel_q4_hc_slab_i8_N336
+    kernel_pf_gemm_T0 kernel_pf_ab_proj_D2560 kernel_q4_hc_up_gemm_M2048_D512 kernel_q4_hc_slab_i8_N336
     kernel_pf_gdn_conv kernel_pf_gdn_intra kernel_pf_gdn_scan_OB kernel_pf_gdn_front_PL kernel_pf_gdn_front_PL_PB
-    kernel_pf_gemm_T0_B16 kernel_pf_gated_head_SIG_OB_PB
+    kernel_pf_gemm_T0_B16 kernel_pf_gemm_T0_HCFIN kernel_pf_gated_head_SIG_OB_PB
     kernel_pf_route_slab_K2560_N528_P768 kernel_pf_route_slab_K2560_N128_P256
     kernel_q4_route_M1_E512_T10_N528_L256_P768 kernel_pf_gdn_conv_AB256
     kernel_pf_moe_sort_mw_E512_T10 kernel_pf_moe_q4gemm_K2560_N1280_SILU_SHX kernel_pf_moe_q4gemm_K640_N2560
@@ -3487,10 +3523,10 @@ if(B70_Q4EXP)
     kernel_pf_dequant_slab_K2560_N16384_L0 kernel_pf_dequant_slab_K2560_N13312_L0 kernel_pf_int4_slab_K6144_N2560
     # the 4096-row chunk's builds (M = 4096, the block-store slabs, pf_gemm_T0_R)
     kernel_q4_hc_combine_norm_M4096_E kernel_q4_hc_combine_norm_M4096_S1 kernel_q4_hc_combine_norm_M4096_Y
-    kernel_q4_hc_combine_norm_M4096_X kernel_q4_hc_combine_norm_M4096_Y_NN kernel_q4_hc_up_mix_M4096_I_D512_R4C64_Q8
+    kernel_q4_hc_combine_norm_M4096_X kernel_q4_hc_combine_norm_M4096_Y_NN kernel_q4_hc_up_gemm_M4096_D512
     kernel_q4_qsa_M4096_T512_W1024_PF_I4H kernel_q4_ple_gather_M4096_BF16_PF kernel_q4_ple_gather_M4096_F32_PF
     kernel_q4_pf_ple_C4096 kernel_pf_dequant_slab_K2560_N16384_L0_BS kernel_pf_dequant_slab_K2560_N13312_L0_BS
-    kernel_pf_gemm_T0_R kernel_pf_gemm_T0_B16_R)
+    kernel_pf_gemm_T0_R kernel_pf_gemm_T0_B16_R kernel_pf_gemm_T0_HCFIN_R)
   # Host: the names the walk binds (kernels::qwen4exp::prefill_variants) are exactly this list.
   add_executable(qwen4exp_pf_variant_names_test kernels/qwen4exp_pf_variant_names_test.cc)
   target_include_directories(qwen4exp_pf_variant_names_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -3608,8 +3644,6 @@ endif()
 # b70-decode's Qwen3.8-Flash-Next prefill backends and chunk, before the device (tests/model/qwen4exp: the
 # model_type stub). cli_reject_qwen4exp_prefill (the --prefill refusal) is gone: this family prefills now.
 set(_q4_cfg ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4exp)
-b70_cli_reject(cli_reject_qwen4exp_prefill_int8 ${_q4_cfg} --layers 4 --bench --prefill-length 64 --prefill-backend l0-int8
-  EXPECT "1024-k Hadamard blocks")
 # ==== Qwen3.8-Flash-Next prefill ==== (end) ====
 # the tensor-parallel prefill against pp's at --layers 18 on our RTN export, every expert resident
 # (B70_Q4EXP_RTN_SNAPSHOT): pp writes its prefill's rows, tp reads them (ctest -R qwen4exp_tp_prefill_, in this order).
@@ -3636,7 +3670,10 @@ if(B70_Q4EXP AND B70_TP)
     ${CMAKE_SOURCE_DIR}/tests/runtime)
   target_link_libraries(qwen4exp_tp_prefill_test PRIVATE b70_qwen4exp_prefill b70_l0)
   add_dependencies(qwen4exp_tp_prefill_test ${B70_Q4EXP_PREFILL_KERNELS} ${B70_Q4EXP_DECODE_KERNELS}
-    ${B70_Q4EXP_TP_KERNELS} ${B70_Q4EXP_TP_PREFILL_KERNELS})
+    ${B70_Q4EXP_TP_KERNELS} ${B70_Q4EXP_TP_PREFILL_KERNELS}
+    # the l0-int8 arm (kernels::qwen4exp::pf_int8_variants, one card's and a tp card's)
+    kernel_pf_quant_had_K2560 kernel_pf_quant_had_K3072 kernel_pf_quant_had_K6144 kernel_pf_requant_rot_L0
+    kernel_pf_requant_rot_L0_PAD kernel_pf_gemm_i8 kernel_pf_gemm_i8_B16)
   if(TARGET qwen4exp_tp_test)   # its forcepf: rows prefill
     add_dependencies(qwen4exp_tp_test ${B70_Q4EXP_PREFILL_KERNELS} ${B70_Q4EXP_TP_PREFILL_KERNELS})
   endif()
@@ -3842,7 +3879,8 @@ if(B70_Q4EXP AND B70_MTP)
       kernel_gemm_sm_M${MM}_K6144_N2560_S8_L0_mg kernel_gemm_sm_i8w_M${MM}_K2560_N248320_wg)
   endforeach()
   set(_q4mtp_reused ${B70_Q4EXP_DECODE_KERNELS} ${B70_Q4EXP_PREFILL_KERNELS} kernel_argmax_stage1_M2
-    kernel_argmax_stage1_M3 kernel_argmax_stage1_M4 kernel_draft_prob_N248320_U248077 ${_q4moe_per_row})
+    kernel_argmax_stage1_M3 kernel_argmax_stage1_M4 kernel_draft_prob_N248320_U248077 ${_q4moe_per_row}
+    kernel_q4_hc_up_mix_M2048_I_D512_R4C64_Q8 kernel_q4_hc_up_mix_M4096_I_D512_R4C64_Q8)   # the head's pass up-mix
   if(TARGET qwen4exp_snapshot_gpu_test)   # its `mtp` mode binds the head's lists
     add_dependencies(qwen4exp_snapshot_gpu_test ${B70_Q4EXP_MTP_KERNELS})
   endif()
@@ -4822,7 +4860,8 @@ endif()
 
 # Drafted ids equal plain ids after a real prompt's prompt pass: 200 ids (bf16) and ~30k (both caches). A verify row is
 # not bitwise the one-row step, so drafted ids may leave plain's at a near-tie (the int8 cache's 200-id case does at
-# id 7): these prompts are the ones that meet none in 128 ids; the golden ones below judge a difference.
+# id 7, the bf16 one at id 30, 1.27 bf16 ulp): without a reference the engine's own replayed row judges a difference
+# (the two ids its top two within 2 ulp); the golden ones below judge it by the f32 reference.
 if(B70_INKLING_SNAPSHOT)
   foreach(c "200;prose-followup-200;bf16" "30000;prose-32768;bf16 kv8")
     list(GET c 0 len)

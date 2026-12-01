@@ -5,7 +5,7 @@
     autoround_run.py --model <bf16 snapshot> --out <dir> [--iters 200]
                      [--nsamples 128] [--seqlen 2048] [--batch-size 8] [--grad-accum 1]
                      [--dataset nvidia/OpenCodeInstruct:apply_chat_template]
-                     --ple-dir <dir on NVMe> [--print-only]
+                     --ple-dir <dir on NVMe> [--bits 4] [--group 64] [--blocks 3,23,44] [--print-only]
 
 Quantised, int4 g64 symmetric, export `auto_round:auto_gptq`: the routed experts (AutoRound unfuses the
 original's `mlp.experts.gate_up_proj` / `down_proj` into per-expert linears and exports them per expert),
@@ -35,6 +35,12 @@ dataset's cached parquet shards (`_load_cached_parquet_dataset`); its fallback i
 environment turns into an error. Before AutoRound starts, the cache must hold all of the dataset's
 `data/train-*.parquet` shards (OPENCODE_SHARDS), or this refuses - the run can never fall back to pile-10k.
 
+--bits 3 / --group 128: the routed experts (`model.language_model.layers.N.mlp.experts.E.{gate,up,down}_proj`) at
+that width and group, everything else as above (the dense linears int4 g64, tuned in the same loop). --blocks N,M,..:
+only those decoder blocks are tuned and written; every other block is in the ignore list, so AutoRound runs it
+forward only (its calibration rows reach the next block in bf16) and its weights are dropped instead of written (a
+sample of a few blocks costs their tuning plus one forward of the others, not ~50 min a block).
+
 Resumable through AutoRound's per-block checkpoint
 (`AR_RESUME_DIR`, set by the script): a rerun with the same settings skips the blocks already written.
 """
@@ -52,13 +58,21 @@ IGNORE = ["shared_expert_gate", "in_proj_a", "in_proj_b", "indexer", ".ple.", "m
           "mtp.layers.0.mlp.shared_expert"]
 
 
+EXPERTS = r"^model\.language_model\.layers\.\d+\.mlp\.experts\.\d+\.(gate|up|down)_proj$"
+BLOCK = "model.language_model.layers.{}."
+
+
 def settings(a) -> dict:
-    return {
+    ignore = IGNORE + ([BLOCK.format(n) for n in range(a.num_layers) if n not in a.blocks] if a.blocks else [])
+    extra = {}
+    if (a.bits, a.group) != (4, 64):
+        extra["layer_config"] = {EXPERTS: {"bits": a.bits, "group_size": a.group, "sym": True}}
+    return extra | {
         "scheme": "W4A16", "group_size": 64, "sym": True,
         "iters": a.iters, "nsamples": a.nsamples, "seqlen": a.seqlen, "batch_size": a.batch_size,
         "gradient_accumulate_steps": a.grad_accum,
         "dataset": a.dataset, "low_gpu_mem_usage": True, "low_cpu_mem_usage": True, "device_map": "xpu",
-        "ignore_layers": ",".join(IGNORE), "seed": a.seed, "disable_model_free": True,
+        "ignore_layers": ",".join(ignore), "seed": a.seed, "disable_model_free": True,
     }
 
 
@@ -115,6 +129,22 @@ def ple_table_from_file(ple_dir: str) -> None:
     ds._assemble_sharded_tensor = ours
 
 
+def write_only_blocks(blocks: list[int]) -> None:
+    """--blocks: a block outside the sample is dropped (to meta) instead of written - it was only run forward."""
+    import re
+    from auto_round.compressors.shard_writer import ShardWriter
+    orig = ShardWriter.save_module
+
+    def ours(self, m, name=None):
+        prefix = name if name is not None else getattr(m, "global_name", "model")
+        hit = re.fullmatch(r"model\.language_model\.layers\.(\d+)", prefix)
+        if hit and int(hit.group(1)) not in blocks:
+            m.to("meta")
+            return None
+        return orig(self, m, name)
+    ShardWriter.save_module = ours
+
+
 def require_opencode() -> None:
     """The cached OpenCodeInstruct parquet shards, all of them, or exit (no silent fallback)."""
     from huggingface_hub import snapshot_download
@@ -147,8 +177,15 @@ def main() -> None:
     ap.add_argument("--dataset", default=OPENCODE + ":apply_chat_template")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--ple-dir", required=True, help="where the PLE table's raw bf16 file goes (fast disk, ~102 GB)")
+    ap.add_argument("--bits", type=int, default=4, choices=[3, 4], help="the routed experts' width (3: int3)")
+    ap.add_argument("--group", type=int, default=64, choices=[64, 128], help="the routed experts' group")
+    ap.add_argument("--blocks", default="", help="comma list of decoder blocks to tune and write (default: all)")
     ap.add_argument("--print-only", action="store_true")
     a = ap.parse_args()
+    with open(os.path.join(a.model, "config.json"), encoding="utf-8") as f:
+        raw = json.load(f)
+    a.num_layers = raw.get("text_config", raw)["num_hidden_layers"]
+    a.blocks = sorted(int(b) for b in a.blocks.split(",") if b)
     kw = settings(a)
     call = f"AutoRound({a.model!r}, " + ", ".join(f"{k}={v!r}" for k, v in kw.items()) + \
         f").quantize_and_save({a.out!r}, format='auto_round:auto_gptq')"
@@ -161,6 +198,8 @@ def main() -> None:
     from auto_round import AutoRound
     drop_shared_expert_rule()
     ple_table_from_file(a.ple_dir)
+    if a.blocks:
+        write_only_blocks(a.blocks)
     t0 = time.time()
     ar = AutoRound(a.model, **kw)
     ar.quantize_and_save(a.out, format="auto_round:auto_gptq")
@@ -170,6 +209,7 @@ def main() -> None:
     shutil.copyfile(os.path.join(a.model, "generation_config.json"), os.path.join(export, "generation_config.json"))
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
     recipe = {"autoround": autoround_info(), "call": call, "settings": kw, "ignore_layers_ours": IGNORE,
+              "experts": {"bits": a.bits, "group_size": a.group}, "blocks": a.blocks or "all",
               "source": os.path.abspath(a.model), "torch": torch.__version__, "seconds": round(time.time() - t0),
               "peak_rss_gib": round(peak, 1), "made": time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime())}
     with open(os.path.join(export, "qwen4exp_recipe.json"), "w", encoding="utf-8") as f:

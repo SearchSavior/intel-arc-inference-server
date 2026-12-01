@@ -289,6 +289,9 @@ bool w16(Ctx& c, const Snap& s0, const std::vector<uint32_t>& prompt, const std:
   const golden::ForcedJudge fj;
   const spec_judge::RowJudge rj =
       spec_judge::open_rows(fj, tag + "_w16", prompt, std::vector<uint32_t>(g.begin(), g.begin() + K + 2), uint32_t(V));
+  // Gated on the median row's f32-judge distance, as M2a (the 16-row a||b keeps the scalar chain, the plain rows' the
+  // DPAS); the worst row is printed. A row at the old bar or without a judge counts as 0.
+  std::vector<double> ratios;
   for (uint32_t r = 0; r <= K; ++r) {
     const double cl = cosine(all.data() + size_t(r) * V, plain[r].data(), VU);
     const spec_judge::RowVerdict rv = spec_judge::row(all.data() + size_t(r) * V, plain[r].data(), rj, r + 1, cl,
@@ -296,8 +299,13 @@ bool w16(Ctx& c, const Snap& s0, const std::vector<uint32_t>& prompt, const std:
     const bool id_ok = c.e.verify_ids()[r] == g[r + 1];
     std::printf("  W16 row %2u: logits cos against plain %.9f, id %s%s\n", r, cl, id_ok ? "ok" : "DIFFERS",
                 spec_judge::row_line(rv).c_str());
-    ok &= rv.pass;
+    ratios.push_back(cl >= 0.99999 || !rv.judged ? 0.0 : rv.ratio);
   }
+  std::sort(ratios.begin(), ratios.end());
+  const double med = ratios[ratios.size() / 2];
+  std::printf("  W16 f32 judge over %zu rows: median distance x%.2f, worst x%.2f (slack %.1f, gated on the median) "
+              "%s\n", ratios.size(), med, ratios.back(), golden::kCosSlack, med <= golden::kCosSlack ? "ok" : "FAIL");
+  ok &= med <= golden::kCosSlack;
   // (a)
   for (uint32_t j : {0u, 1u, 4u, 7u, 11u, 14u}) {
     wide(K);

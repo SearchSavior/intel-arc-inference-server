@@ -17,6 +17,10 @@ enum class MemKind { Device, Host, Shared, HostLocked };
 class Mem {
  public:
   Mem(Context& ctx, MemKind kind, size_t bytes, size_t align = 64);
+  // Host memory over the caller's own mapping: `bytes` at `sys` (page-aligned; whole pages past `bytes` are mapped
+  // too), made device-visible through zeMemAllocHost's external-system-memory extension. The mapping stays the
+  // caller's: it outlives this allocation and is not unmapped here (loader::ShmKept's file under /dev/shm).
+  Mem(Context& ctx, void* sys, size_t bytes);
   ~Mem();
   Mem(Mem&& o) noexcept;
   Mem& operator=(Mem&&) = delete;

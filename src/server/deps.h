@@ -103,6 +103,10 @@ struct Sampling {
 struct EngineIface {
   virtual ~EngineIface() = default;
   virtual void reset() = 0;
+  // reset() and everything else back to the state the load left (POST /v1/control/reset; b70-decode between the
+  // lengths of a --prefill-length list): an engine whose load plan changes at run time (Qwen3.8-Flash-Next's lend of the
+  // prefill scratch to the expert tier) puts it back; the default is reset().
+  virtual void reset_to_load() { reset(); }
   virtual void prefill(const std::vector<uint32_t>& ids) = 0;
   virtual uint32_t step(const Sampling& s) = 0;
   virtual uint32_t max_len() = 0;
@@ -229,6 +233,8 @@ struct EngineIface {
   struct LookupConfirm {
     std::function<std::vector<uint32_t>()> candidate;
     std::function<void()> confirmed;
+    // Adapters without short prompt confirmation can still confirm store drafts within their row budget.
+    std::function<std::vector<uint32_t>(uint32_t cap)> store_candidate;
   };
   virtual uint32_t lookup_wide_k() { return 0; }
   // The wide verify's bars for this engine (LookupInDFlashOptions::wide_keep / wide_after); the default keeps them.

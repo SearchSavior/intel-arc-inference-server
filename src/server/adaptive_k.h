@@ -141,6 +141,9 @@ struct AdaptiveKOptions {
   // keeps probe_every), not only a timed request's that did not pay - otherwise it probes every probe_every plain
   // steps for good; and with no warm-up the first iteration's K is the prior's best, not the deepest.
   bool probe_backoff = false;
+  // b70-serve --spec-fixed-k (development): K = max_k every iteration, so a served A/B's two sides draft and verify the
+  // same rows and write the same text (the adaptive K follows the measured costs: a faster build picks other Ks).
+  bool fixed = false;
   MtpCost cost;
   // Costs that move with the context (Inkling under pp: its drafter's full layer and the full visits read every
   // position): (depth, table) ascending; next(pos) uses the table interpolated at pos (the ends held) in place of cost.

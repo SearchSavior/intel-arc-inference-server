@@ -78,6 +78,9 @@ struct Q4DevicePart {
 struct Q4LoadedModel {
   model::Qwen4ExpDesc desc;                        // layers = layers_limit when one was given
   model::Q4Placement placement;
+  // --keep-ple-experts-in-ram-between-runs: the file the experts' host mirrors map (declared before `parts`: freed
+  // after them)
+  std::unique_ptr<ShmKept> kept_experts;
   std::vector<Q4DevicePart> parts;                 // one per device
   Q4PleTable ple;                                  // host USM, device-visible from every device of the context
   std::unique_ptr<Q4PleReader> ple_reader;         // --ple-table ssd: the q rows' reader (null: they are in `ple`)
@@ -99,10 +102,11 @@ struct Q4LoadedModel {
 // True when `snapshot_dir`'s config.json says model_type "qwen4_exp" (or "qwen4_exp_text") - the CLIs' dispatch.
 bool is_qwen4exp_checkpoint(const std::string& snapshot_dir);
 
+
 // The descriptor load_qwen4exp would build, from config.json and the tensor names alone (no device, no tensor
 // read): the CLI's planner needs it before the load (--layers auto, --parallel, --max-len auto).
 model::Qwen4ExpDesc qwen4exp_checkpoint_desc(const std::string& snapshot_or_repo, uint32_t layers_limit = 0,
-                                             bool kv8 = false);
+                                             bool kv8 = false, bool pf_int8 = false);
 
 // Loads the checkpoint (resolve_snapshot rules) onto `devices` (devices.size() == placement.devices; device 1 a
 // view of device 0's context). Before a byte is allocated: config.json held to model::qwen4exp() at its layer
@@ -123,18 +127,26 @@ model::Qwen4ExpDesc qwen4exp_checkpoint_desc(const std::string& snapshot_or_repo
 // `placement.tp`: each layer repacked once and cut into its two halves (loader::q4_tp_layer), each half
 // uploaded onto its card with that card's tier (`tier` card 0's, `tier1` card 1's; null: B70_Q4_RESIDENT's placement
 // through tp_fill_tier, else every expert resident); the final mixer and lm_head's vocabulary half (rows [124160 r,
-// + 124160), quantised per row: one card's rows' bytes) on both cards, the embedding where placement.holds_embed, the
+// + 124160), quantised per row: one card's rows' bytes) on both cards, the embedding in host RAM, the
 // PLE table pinned once with a pointer table on each card. Each part's bytes are the card plan's (runtime::qwen4exp::
 // tp_plan). The MTP head under tp is not built yet (refused by name). `kv8` (`--kv-cache int8`): the
 // descriptor's KV form (Qwen4ExpDesc::kv8), which every KV byte of the plan counts. `ple_ssd` (`--ple-table ssd`): the
 // PLE table's scales pinned, its q rows left in the snapshot's int8 folder and read on demand (ple_reader, opened
-// and probed here; a rotational disk refused) - the host fit counts the scales and the reader's row cache.
+// and probed here; a rotational disk refused) - the host fit counts the scales and the reader's row cache. `pf_int8`
+// (`--prefill-backend l0-int8`): Qwen4ExpDesc::pf_int8, which the prefill's plan and launches count. `keep_in_ram`
+// (`--keep-ple-experts-in-ram-between-runs`): the PLE table's ranges (not with `ple_ssd`) map a file under /dev/shm
+// and the experts' host mirrors are copied from or into another (loader::ShmKept) - attached when an earlier run left
+// them with the same stamp (the experts': the files, the engine version and which experts each part keeps in host
+// memory), else written and published for the next run. Attached, the PLE rows are not read and the experts in host
+// memory on every part holding their layer are neither read nor repacked; the host fit adds the PLE file's bytes back
+// (the mirrors are pinned beside the experts' file).
 Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std::string& snapshot_or_repo,
                             uint32_t max_len, const model::Q4Placement& placement,
                             LmHeadForm lm_head = LmHeadForm::Int8, uint32_t layers_limit = 0, bool mtp = false,
                             const runtime::qwen4exp::ExpertTier* tier = nullptr,
                             const runtime::qwen4exp::ExpertTier* tier1 = nullptr,
-                            uint32_t pf_rows = runtime::qwen4exp::kPfC, bool kv8 = false, bool ple_ssd = false);
+                            uint32_t pf_rows = runtime::qwen4exp::kPfC, bool kv8 = false, bool ple_ssd = false,
+                            bool pf_int8 = false, bool keep_in_ram = false);
 
 // The routing profile (`<snapshot>/expert-profile.safetensors`, shipped in our model repo, else
 // `<snapshot>-expert-profile.safetensors` beside the checkpoint: offload_curve.py profile's

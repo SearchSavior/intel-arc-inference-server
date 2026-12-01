@@ -22,6 +22,7 @@
 #include "runtime/qwen4exp/qwen4exp_ple_stage.h"
 #include "runtime/qwen4exp/qwen4exp_cpu_experts.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"   // SnapRun, kMaxDraft
+#include "runtime/side_thread.h"
 #include "runtime/tap_drafter.h"
 #include "runtime/tp_protocol.h"
 
@@ -101,6 +102,9 @@ class Qwen4ExpTpEngine {
   Qwen4ExpTpEngine& operator=(const Qwen4ExpTpEngine&) = delete;
 
   void reset();
+  // reset() and the expert tier back to the load's: the prefill scratch's lent experts as the load left them
+  // (POST /v1/control/reset, b70-decode's --prefill-length list)
+  void reset_to_load();
   void ingest(const std::vector<uint32_t>& ids);
   std::vector<uint32_t> generate(uint32_t n, const std::function<void(uint32_t)>& on_token = {});
   void set_token(uint32_t id);
@@ -138,10 +142,17 @@ class Qwen4ExpTpEngine {
   CpuExperts* cpu_experts() { return cpu_.get(); }
 
   // --- prefill (b70_qwen4exp_prefill) ---------------------------------------------------------------
-  // Runs `ids` from pos in chunks of `chunk` (0 = model().pf_rows) on both cards, then the head on the last row: pos +=
-  // ids.size() on both, the first generated id pending in cur_token. A crossing or a card that does not finish within
-  // the bound releases both lists, throws naming the card and the chunk, and the engine stays failed until reset().
+  // Runs `ids` from pos in chunks of `chunk` (0 = prefill_chunk(ids.size())) on both cards, then the head on the last
+  // row: pos += ids.size() on both, the first generated id pending in cur_token. A crossing or a card that does not
+  // finish within the bound releases both lists, throws naming the card and the chunk, and the engine stays failed
+  // until reset().
   void prefill(const std::vector<uint32_t>& ids, uint32_t chunk = 0);
+  // The chunk rows a prompt of n ids takes: up to kTpPfChunks x kPfC ids (one group in flight) kPfC, whose walk leaves
+  // a wider scratch's lent tails in place; under kTpPfLongFrom ids kPfCWide (at most model().pf_rows), whose walk
+  // leaves the far tails in place; longer prompts a quarter of n rounded up to whole kPfC, at least kPfCWide and at most
+  // model().pf_rows - so a group of kTpPfChunks chunks still fills the pipeline and each host-expert copy serves up to
+  // kTpPfChunks x pf_rows ids.
+  uint32_t prefill_chunk(size_t n) const;
   // Allocates both cards' prefill scratch, fold slots, down rows and the crossing events, and checks every binary the
   // walk binds exists; prefill() calls it. A CLI calls it before timing the first prefill.
   void prepare_prefill();
@@ -225,7 +236,9 @@ class Qwen4ExpTpEngine {
  private:
   struct Card;
   void submit(CapturedStep* l0, CapturedStep* l1, bool wide = false);   // wide: the rows' ids in Control::wide_cur
+  void execute_pair(l0::CmdList& l0, l0::CmdList& l1);   // card 1's execute on side_ beside card 0's
   void merge_heads();   // the two cards' head halves into both Controls, each row (the larger value, ties to card 0)
+  void profile_report_tp(size_t ids, double wall_ms);   // B70_PREFILL_PROFILE: each card's kernel time of a prefill
   void require_mtp(const char* what) const;
   void require_spec(const char* what) const;   // the head or the drafter
   bool spec_on() const { return mtp_ != nullptr || drafter_ != nullptr; }
@@ -259,6 +272,7 @@ class Qwen4ExpTpEngine {
   bool ple_check_ = false;
   uint64_t ple_checked_ = 0, ple_mismatched_ = 0;
   std::array<std::unique_ptr<Card>, 2> cards_;
+  SideThread side_;   // card 1's executes
   bool broken_ = false;
   size_t words_checked_ = 0;
   double last_tok_per_s_ = 0.0, last_gen_ms_ = 0.0;
@@ -294,6 +308,8 @@ class Qwen4ExpTpEngine {
   // set by prepare_prefill - points the table rows at the experts copied into the idle
   // prefill scratch once that copy has finished (Q4LendState::lend); submit() calls it before each step.
   std::function<void()> pf_lend_;
+  // set by prepare_prefill - the lent experts back as the load left them (reset_to_load)
+  std::function<void()> pf_unlend_;
   std::unique_ptr<Q4TpPrefillState, void (*)(Q4TpPrefillState*)> pf_{nullptr, nullptr};
 };
 

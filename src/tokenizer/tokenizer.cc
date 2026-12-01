@@ -24,10 +24,10 @@ Tokenizer::~Tokenizer() { b70_tok_free(h_); }
 
 uint32_t Tokenizer::vocab_size() const { return b70_tok_vocab_size(h_); }
 
-std::vector<uint32_t> Tokenizer::encode(std::string_view text, bool add_special) const {
+std::vector<uint32_t> Tokenizer::encode(std::string_view text, bool add_special, bool replace_invalid_utf8) const {
   uint32_t* ids = nullptr;
   size_t n = 0;
-  if (b70_tok_encode(h_, text.data(), text.size(), add_special ? 1 : 0, &ids, &n) != 0) {
+  if (b70_tok_encode(h_, text.data(), text.size(), add_special, replace_invalid_utf8, &ids, &n) != 0) {
     fail("encode");
   }
   std::vector<uint32_t> out(ids, ids + n);

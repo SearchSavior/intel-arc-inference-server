@@ -259,6 +259,7 @@ MtpCost cost_at_depth(const std::vector<std::pair<uint32_t, MtpCost>>& by_depth,
 }
 
 uint32_t AdaptiveK::next(uint32_t pos) {
+  if (o_.fixed) return max_k_;
   if (o_.live)
     o_.cost = o_.live(pos);
   else if (!o_.by_depth.empty())

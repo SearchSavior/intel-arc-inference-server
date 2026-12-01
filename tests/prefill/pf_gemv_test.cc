@@ -3,11 +3,10 @@
 //
 // Four bars:
 //
-//   1. **M = 1, bit-identical to `gemv_bf16_M1_K5120_N128_C16_S16`**, the
-//      binary `src/runtime/capture.cc` actually binds. The register tile
-//      `acc[MT]` and the SLM tree `red[sg][i][lane]` are per-slot independent,
-//      so slot 0 reduces exactly the terms decode's `M = 1` build reduces, in
-//      exactly that order -- `memcmp`, no tolerance.
+//   1. **M = 1 against `gemv_bf16_M1_K5120_N128_C16_S16`**, the binary
+//      `src/runtime/capture.cc` actually binds, at the reference tolerance (bar 2's).
+//      That build sums on the bf16 DPAS (BF16_DPAS), not in pf_ab_proj's scalar
+//      order, so the two agree to a reordered sum's bar, not bit for bit.
 //   2. **M = 64 against `gemv_bf16_ref`**, at `tol_for(ref)` from
 //      `tests/kernels/gemv_harness.h` (`1e-4 * max|ref| + 1e-5`, quoted rather
 //      than re-invented).
@@ -189,9 +188,10 @@ int main() {
     const std::vector<float> pre = run_pf_ab(d, w, x, 1);
     const std::vector<float> dec = run_decode_ab(d, w, x);
     CHECK_EQ(pre.size(), dec.size());
-    CHECK(std::memcmp(pre.data(), dec.data(), pre.size() * sizeof(float)) == 0);
-    std::printf("pf_ab_proj M=1: %zu fp32 outputs bit-identical to "
-                "gemv_bf16_M1_K%u_N%u_C16_S16\n", pre.size(), kK, kN);
+    const double err = max_abs_err(pre, dec), tol = tol_for(dec);
+    std::printf("pf_ab_proj M=1: %zu fp32 outputs against gemv_bf16_M1_K%u_N%u_C16_S16 (the DPAS build): "
+                "max_abs_err=%.3g tol=%.3g\n", pre.size(), kK, kN, err, tol);
+    CHECK(err <= tol);
   }
 
   // 2/4. M = 64 against the reference, and row independence.

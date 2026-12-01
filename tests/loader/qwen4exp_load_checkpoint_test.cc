@@ -64,8 +64,9 @@ int main(int argc, char** argv) {
   CHECK(P.embed && P.lm_head && P.final_mixer && P.rope && bool(P.mtp) == mtp);
 
   // The edges against a fresh host repack of the same checkpoint.
-  loader::SafetensorsSet set(snap);
+  // without the PLE table's bf16 shards, as the loader: the int8 table replaces them, a download may leave them out
   model::Qwen4ExpDesc full = loader::qwen4exp_checkpoint_desc(snap, 0);
+  loader::SafetensorsSet set(snap, [&](const std::string& name) { return loader::q4_ple_shard(full, name); });
   loader::Q4Checkpoint ck(full, set);
   l0::CmdList imm = l0::CmdList::immediate(ctx);
   const uint32_t last = d.layers - 1, E = d.experts;

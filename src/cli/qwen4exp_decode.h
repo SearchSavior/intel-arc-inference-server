@@ -24,11 +24,11 @@
 //   --prefill-length N (--bench) depth N prefilled and timed (the pp row), then --tg decoded
 //   --prefill-chunk C  the chunk width, <= 4096 (the argument parser's cap; the default: the planner's 2048 or 4096,
 //                      runtime::qwen4exp::pf_chunk_choice; a C past 2048 plans the 4096-row scratch)
-//   --prefill-backend l0  the only backend (the default here)
+//   --prefill-backend l0|l0-int8  l0 (the default); l0-int8 (opt-in): the four int4 dense linears on the rotated
+//                      int8 walk (Qwen4ExpDesc::pf_int8), the experts and the rest as l0
 // A prefilling run plans the prefill scratch (and, on two cards, the prefill hand-off) into --layers auto, --max-len
 // auto and the fit.
-// Refused before the device, each by name: --prefill-backend l0-int8 (h8 linears rotate in whole 1024-k
-// Hadamard blocks; the hidden is 2560), --spec mtp
+// Refused before the device, each by name: --spec mtp
 // (b70-decode runs plain; the head - is b70-serve's and qwen4exp_mtp_test's), --kv-cache int8 (
 // bf16 first; kv8.cl hard-codes 24 q / 4 kv heads) and --profile (times it with --bench).
 #include <algorithm>
@@ -103,8 +103,10 @@ struct DecodeArgs {
   PipelineArgs pipe;            // devices as parsed (1 when --parallel was not given)
   bool pp_given = false;
   // --prefill (--ids), --prefill-length N (--bench at depth N: the pp row), --prefill-chunk C (0 = the planner's),
-  // --prefill-backend as parsed (l0 only).
+  // --prefill-backend as parsed (l0 only). `pp_lengths`: --prefill-length a,b,... (depth = the largest), each length
+  // timed on the one load from the loaded state.
   bool prefill = false, pp = false, pp_backend_given = false;
+  std::vector<uint32_t> pp_lengths;
   uint32_t pp_chunk = 0;
   runtime::PrefillBackend pp_backend = runtime::PrefillBackend::L0;
   // What else was asked for, for the refusals.
@@ -124,11 +126,15 @@ struct DecodeArgs {
   bool host_experts_given = false;
   // --ple-table: where the PLE table's q rows are kept (settle resolves auto).
   enum class PleTable { Auto, Ram, Ssd } ple_table = PleTable::Auto;
+  // --keep-ple-experts-in-ram-between-runs: the PLE table and the experts' host mirrors kept under /dev/shm after the
+  // run, attached by the next (loader::ShmKept).
+  bool keep_in_ram = false;
   // b70-serve --max-num-seqs: the requests whose state each card holds (Qwen4ExpDesc::seqs) - settle plans each one's
   // KV, state and scratch at max_len, so the experts kept resident and --max-len auto are those that leave room for them.
   uint32_t seqs = 1;
   bool int8_head() const { return lm_head == loader::LmHeadForm::Int8; }
   bool prefills() const { return prefill || pp; }
+  bool pf_int8() const { return pp_backend == runtime::PrefillBackend::L0Int8; }
 };
 
 inline uint32_t devices_of(const DecodeArgs& a) {
@@ -156,6 +162,10 @@ inline DecodeArgs::PleTable ple_table_mode(const std::string& v) {
   throw std::runtime_error("--ple-table " + v + ": use auto (ram when host memory holds the table, else ssd), ram (pinned "
                            "in host memory) or ssd (its rows read from the SSD as each step needs them)");
 }
+inline std::string keep_in_ram_refusal() {
+  return "--keep-ple-experts-in-ram-between-runs is for Qwen3.8-Flash-Next, whose PLE table and host-memory experts it "
+         "keeps; this model has neither - drop --keep-ple-experts-in-ram-between-runs";
+}
 inline std::string ple_table_refusal(const std::string& v) {
   return "--ple-table " + v + " is for Qwen3.8-Flash-Next, whose per-layer n-gram table is 51.8 GB; this model has none "
          "- drop --ple-table";
@@ -166,10 +176,6 @@ inline std::string host_experts_refusal(const std::string& v) {
          "memory; this model keeps every weight on the cards - drop --host-experts";
 }
 inline void check_args(const DecodeArgs& a) {
-  if (a.pp_backend_given && a.pp_backend == runtime::PrefillBackend::L0Int8)
-    throw std::runtime_error("Qwen3.8-Flash-Next prefills on the l0 backend only, not l0-int8: its h8 linears "
-                             "rotate in whole 1024-k Hadamard blocks and this model's hidden is 2560 - "
-                             "--prefill-backend l0, or omit it");
   if (a.mtp)
     throw std::runtime_error("b70-decode runs Qwen3.8-Flash-Next plain: its MTP head is served by b70-serve "
                              "--spec mtp and measured by qwen4exp_mtp_test - drop --spec mtp");
@@ -183,10 +189,10 @@ inline void check_args(const DecodeArgs& a) {
     throw std::runtime_error("--parallel tp splits the int8 lm_head by vocabulary between the cards: add --lm-head int8");
 }
 
-inline model::Qwen4ExpDesc checkpoint_desc(const std::string& snapshot, bool kv8) {
+inline model::Qwen4ExpDesc checkpoint_desc(const std::string& snapshot, bool kv8, bool pf_int8) {
   const std::string dir = loader::resolve_snapshot(snapshot);
   (void)loader::check_qwen4exp_checkpoint_config(loader::read_json(dir + "config.json"));
-  return loader::qwen4exp_checkpoint_desc(dir, 0, kv8);
+  return loader::qwen4exp_checkpoint_desc(dir, 0, kv8, pf_int8);
 }
 
 inline void check_checkpoint_args(const DecodeArgs& a, const model::Qwen4ExpDesc& d) {
@@ -250,10 +256,11 @@ inline void print_pf_rows(const runtime::qwen4exp::PfChunkChoice& c) {
     held = std::max(held, c.held[i]);
     grow = std::max(grow, c.grow[i]);
   }
-  std::print(stderr, "prefill chunk: {:d} rows (the 4096-row chunk's scratch takes {:.3f} GB a card from the experts, "
+  std::print(stderr, "prefill chunk: {:d} rows (the {:d}-row chunk's scratch takes {:.3f} GB a card from the experts, "
              "{:.3f} GB of it while decoding - the rest is lent back between prompts; projected decode {:.2f} -> {:.2f} ms "
-             "a token, {} {:.0f}%)\n", c.rows, grow / 1e9, held / 1e9, c.ms_narrow, c.ms_wide,
-             c.rows == runtime::qwen4exp::kPfCWide ? "within" : "over", 100 * runtime::qwen4exp::kPfWideDecodeBar);
+             "a token, {} {:.0f}%{})\n", c.rows, c.wide, grow / 1e9, held / 1e9, c.ms_narrow, c.ms_wide,
+             c.ms_wide <= c.ms_narrow * (1.0 + runtime::qwen4exp::kPfWideDecodeBar) ? "within" : "over",
+             100 * runtime::qwen4exp::kPfWideDecodeBar, c.grow[1] > 0 ? "; two cards take it whenever both keep an expert cache" : "");
 }
 
 // The layer count, placement and max_len for this run, from the planner (before the load: each layer goes straight
@@ -278,15 +285,18 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
   const size_t ple_ram = loader::q4_ple_pinned_bytes(ple_host, false), ple_ssd = loader::q4_ple_pinned_bytes(ple_host, true);
   // the --max-len search counts the table as `ram` pins it (auto keeps ram's plan; ssd its own); host_line decides auto
   size_t ple = a.ple_table == DecodeArgs::PleTable::Ssd ? ple_ssd : ple_ram;
-  const size_t avail = loader::q4_mem_available();
+  // an attached --keep-ple-experts-in-ram-between-runs PLE file is already out of MemAvailable: its bytes are added back
+  // (the experts' mirrors are pinned beside their file)
+  const size_t avail = loader::q4_mem_available() + (a.keep_in_ram ? loader::q4_ple_kept_bytes(ple_host) : 0);
   Settled s;
-  // `note`: what the experts' figure leaves out (the --layers path: a B70_Q4_RESIDENT tier is the loader's).
-  const auto host_line = [&](size_t mirror, const char* note = "") {
+  // `note`: what the experts' figure leaves out (the --layers path: a B70_Q4_RESIDENT tier is the loader's); `embed`:
+  // the embedding table's bytes (host RAM in every placement).
+  const auto host_line = [&](size_t mirror, const char* note = "", size_t embed = 0) {
     std::string why;
     if (a.ple_table == DecodeArgs::PleTable::Auto) {   // ram when host memory holds the table, else its rows off the SSD
       std::string dev;
       const bool rot = loader::q4_ple_rotational(ple_host.q_path(0), &dev);
-      if (loader::q4_host_fits(ple_ram + mirror + a.prefix_bytes, avail)) {
+      if (loader::q4_host_fits(ple_ram + mirror + embed + a.prefix_bytes, avail)) {
         why = " (--ple-table auto -> ram: host memory holds the table)";
       } else if (rot) {
         throw std::runtime_error(std::format(
@@ -302,11 +312,12 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
     } else {
       s.ple_ssd = a.ple_table == DecodeArgs::PleTable::Ssd;
     }
-    loader::check_q4_host_fit(ple, mirror, a.prefix_bytes, avail);
-    std::print(stderr, "host: pinned {:.3f} GB (the PLE table {:.3f}{} + experts {:.3f}{} + the prefix cache {:.3f}) of "
-               "MemAvailable {:.3f} GB, 16 GiB kept{}\n", (ple + mirror + a.prefix_bytes) / 1e9, ple / 1e9,
+    loader::check_q4_host_fit(ple, mirror + embed, a.prefix_bytes, avail);
+    std::print(stderr, "host: pinned {:.3f} GB (the PLE table {:.3f}{} + experts {:.3f}{}{} + the prefix cache {:.3f}) of "
+               "MemAvailable {:.3f} GB, 16 GiB kept{}\n", (ple + mirror + embed + a.prefix_bytes) / 1e9, ple / 1e9,
                s.ple_ssd ? ": its scales and the row cache, the rows on the SSD" : "", mirror / 1e9, note,
-               a.prefix_bytes / 1e9, avail / 1e9, why);
+               embed ? std::format(" + the embedding {:.3f}", embed / 1e9) : std::string(), a.prefix_bytes / 1e9,
+               avail / 1e9, why);
   };
   // The startup chart: one VRAM block per card from the plan, then the host memory pinned (zero parts left out).
   const auto bars = [&](const std::vector<rq::DevicePlan>& pl, size_t experts) {
@@ -315,9 +326,10 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
                                 dev[dp.device]};
       std::print(stderr, "{}", runtime::vram_block(c, dp.device, uint32_t(pl.size()), runtime::vram_utf8()));
     }
-    std::print(stderr, "{}", runtime::vram_host_line({{"experts", experts}, {"PLE table", ple}}));
+    std::print(stderr, "{}", runtime::vram_host_line({{"experts", experts}, {"PLE table", ple},
+                                                      {"embedding", loader::q4_embed_bytes(s.desc)}}));
   };
-  if (a.pipe.tp()) {   // every layer's half on each card, the embedding on card 0 (card 1 reads it)
+  if (a.pipe.tp()) {   // every layer's half on each card, the embedding in host RAM (both cards read it)
     s.desc = a.layers ? rq::truncated(full, a.layers) : full;
     const model::Qwen4ExpDesc& d = s.desc;
     const bool whole = d.layers == full.layers;
@@ -343,7 +355,8 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
         const rq::ExpertBudget b = budget(len);
         if (b.cache[0] == 0 || b.cache[1] == 0) break;
         const rq::ExpertTier ta = tier(b, 0), tb = tier(b, 1);
-        if (!loader::q4_host_fits(ple + ta.host_bytes(card) + tb.host_bytes(card) + a.prefix_bytes, avail)) {
+        if (!loader::q4_host_fits(ple + ta.host_bytes(card) + tb.host_bytes(card) + loader::q4_embed_bytes(d) +
+                                  a.prefix_bytes, avail)) {
           tried += std::format("{}{:d}: host memory", tried.empty() ? "" : ", ", len);
           break;
         }
@@ -358,16 +371,24 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
       s.max_len = runtime::kMinAutoMaxLen;
       std::print(stderr, "max_len: auto -> {:d} (--layers N under --parallel tp)\n", s.max_len);
     }
-    if (pf && (whole || forced)) {   // the 4096-row chunk when decode keeps its residents (pf_chunk_choice)
-      const rq::PfChunkChoice c = rq::pf_chunk_choice(d, budget(s.max_len), budget(s.max_len, rq::kPfCWide),
-                                                      prof.empty() ? nullptr : &prof, true);
-      s.pf_rows = c.rows;
-      print_pf_rows(c);
+    if (pf && (whole || forced)) {   // the wide chunk when decode keeps its residents (pf_chunk_choice) and host memory
+      // holds the experts it moves off the cards (kTpPfCWide, else kPfCWide)
+      for (const uint32_t w : {rq::kTpPfCWide, rq::kPfCWide}) {
+        if (w == rq::kTpPfCWide && s.max_len > rq::kTpPfCWideMaxLen) continue;
+        const rq::ExpertBudget bw = budget(s.max_len, w);
+        if (w != rq::kPfCWide && !loader::q4_host_fits(ple + tier(bw, 0).host_bytes(card) + tier(bw, 1).host_bytes(card) +
+                                                       loader::q4_embed_bytes(d) + a.prefix_bytes, avail))
+          continue;
+        const rq::PfChunkChoice c = rq::pf_chunk_choice(d, budget(s.max_len), bw, prof.empty() ? nullptr : &prof, true);
+        s.pf_rows = c.rows;
+        print_pf_rows(c);
+        break;
+      }
     } else if (pf && rq::fits(rq::tp_plan(d, s.placement, s.max_len, int8, hd, false, pf, rq::kPfCWide, df, dff), dev,
                               a.reserve)) {
       s.pf_rows = rq::kPfCWide;   // every expert resident either way: the wide chunk when its plan fits
     }
-    if (a.pp_chunk > rq::kPfC) s.pf_rows = rq::kPfCWide;   // an asked chunk past 2048 rows is planned
+    if (a.pp_chunk > rq::kPfC) s.pf_rows = rq::pf_wide_rows(a.pp_chunk);   // an asked chunk past 2048 rows is planned
     const rq::ExpertBudget b = budget(s.max_len, s.pf_rows);
     if (whole || forced) {
       s.tier = tier(b, 0);
@@ -382,7 +403,7 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
       std::print(stderr, "experts: {}{}; resident a card: f {:.4f} / {:.4f} (cache {:.3f} / {:.3f} GB)\n",
                  s.tier->source.c_str(), prof.empty() ? "" : (" (" + prof_path + ")").c_str(), rq::tp_card_f(b, 0),
                  rq::tp_card_f(b, 1), b.cache[0] / 1e9, b.cache[1] / 1e9);
-    host_line(mirror);
+    host_line(mirror, "", loader::q4_embed_bytes(d));
     for (const rq::DevicePlan& dp : pl)
       std::print(stderr, "card {:d}: weights {:.3f} GB with every expert half resident, kv {:.3f}, state + scratch + crossings "
                  "{:.3f}, prefill {:.3f}\n", dp.device, dp.weights / 1e9, dp.kv / 1e9, dp.decode_state / 1e9,
@@ -418,7 +439,7 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
         std::vector<rq::DevicePlan> pl = rq::plan(d, place(len), len, int8, hd, false, pf, rq::kPfC, df, dff);
         rq::apply_tier(pl, d, t);
         if (!rq::fits(pl, dev, a.reserve)) break;
-        if (!loader::q4_host_fits(ple + t.host_bytes(d) + a.prefix_bytes, avail)) {
+        if (!loader::q4_host_fits(ple + t.host_bytes(d) + loader::q4_embed_bytes(d) + a.prefix_bytes, avail)) {
           tried += std::format("{}{:d}: host memory", tried.empty() ? "" : ", ", len);
           break;
         }
@@ -444,14 +465,14 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
       s.pf_rows = c.rows;
       print_pf_rows(c);
     }
-    if (a.pp_chunk > rq::kPfC) s.pf_rows = rq::kPfCWide;   // an asked chunk past 2048 rows is planned
+    if (a.pp_chunk > rq::kPfC) s.pf_rows = rq::pf_wide_rows(a.pp_chunk);   // an asked chunk past 2048 rows is planned
     s.tier = tier_at(s.max_len, nullptr, s.pf_rows);
     std::print(stderr, "experts: {}{}\n", s.tier->source.c_str(),
                prof.empty() ? "" : (" (" + prof_path + ")").c_str());
     std::vector<rq::DevicePlan> pl = rq::plan(d, s.placement, s.max_len, int8, hd, false, pf, s.pf_rows, df, dff);
     rq::apply_tier(pl, d, *s.tier);
     rq::require_fits(pl, dev, a.reserve);
-    host_line(s.tier->host_bytes(d));
+    host_line(s.tier->host_bytes(d), "", loader::q4_embed_bytes(d));
     std::print(stderr, "{}\n", rq::describe(pl, s.placement, s.max_len, dev, a.reserve).c_str());
     bars(pl, s.tier->host_bytes(d));
     return s;
@@ -490,12 +511,12 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
     std::print(stderr, "max_len: {:d} (--max-len)\n", len);
   }
   // every expert resident (B70_Q4_RESIDENT aside): the 4096-row chunk when its plan fits
-  if ((pf && rq::fits(rq::plan(d, p, len, int8, hd, false, pf, rq::kPfCWide), dev, a.reserve)) || a.pp_chunk > rq::kPfC)
-    s.pf_rows = rq::kPfCWide;
+  if (pf && rq::fits(rq::plan(d, p, len, int8, hd, false, pf, rq::kPfCWide), dev, a.reserve)) s.pf_rows = rq::kPfCWide;
+  if (a.pp_chunk > rq::kPfC) s.pf_rows = rq::pf_wide_rows(a.pp_chunk);   // an asked chunk past 2048 rows is planned
   const std::vector<rq::DevicePlan> pl = rq::plan(d, p, len, int8, hd, false, pf, s.pf_rows);
   rq::require_fits(pl, dev, a.reserve);
   const char* forced_l = std::getenv("B70_Q4_RESIDENT");
-  host_line(0, forced_l && *forced_l ? " (B70_Q4_RESIDENT's mirrors are checked at load)" : "");
+  host_line(0, forced_l && *forced_l ? " (B70_Q4_RESIDENT's mirrors are checked at load)" : "", loader::q4_embed_bytes(d));
   if (devs == 2)
     std::print(stderr, "split: {}{:d} (layers [0, {:d}) on device 0, [{:d}, {:d}) and the head on device 1)\n",
                a.pipe.split_auto ? "auto -> " : "", p.split, p.split, p.split, d.layers);
@@ -610,7 +631,7 @@ int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full);
 template <class Redirect>
 int run_decode(DecodeArgs a) {
   check_args(a);   // before any tensor is read
-  const model::Qwen4ExpDesc full = checkpoint_desc(a.path, a.kv8);
+  const model::Qwen4ExpDesc full = checkpoint_desc(a.path, a.kv8, a.pf_int8());
   check_checkpoint_args(a, full);
   if (a.pipe.tp()) return run_decode_tp<Redirect>(a, full);
   std::vector<uint32_t> ids;
@@ -651,7 +672,7 @@ int run_decode(DecodeArgs a) {
     Redirect redirect;
     return loader::load_qwen4exp(ctx, a.path, s.max_len, s.placement, a.lm_head,
                                  s.desc.layers == full.layers ? 0 : s.desc.layers, false, s.tier ? &*s.tier : nullptr,
-                                 nullptr, s.pf_rows, a.kv8, s.ple_ssd);
+                                 nullptr, s.pf_rows, a.kv8, s.ple_ssd, a.pf_int8(), a.keep_in_ram);
   }();
   if (model.desc.layers < model.checkpoint_layers)
     std::print(stderr, "layers: {:d} of the checkpoint's {:d} (--layers: development mode; the final mixer reads layer "
@@ -670,79 +691,87 @@ int run_decode(DecodeArgs a) {
   // here, outside the timed window, which is then the whole prefill() call: first launch to the first generated id in
   // cur_token (argmax_stage2 is its last launch).
   const uint32_t chunk = a.pp_chunk ? a.pp_chunk : s.pf_rows;
-  size_t pp_launches0 = 0;
   if (a.prefills()) {
     eng.prepare_prefill();
-    pp_launches0 = eng.prefill_launches();
-    std::print(stderr, "prefill: l0 backend, chunk {:d}, flash attention, {:d} launches for a chunk of {:d} at "
-               "pos 0 ({}; they depend on its dense / sparse rows) + {:d} for the head{}\n", chunk,
+    std::print(stderr, "prefill: {} backend, chunk {:d}, flash attention, {:d} launches for a chunk of {:d} at "
+               "pos 0 ({}; they depend on its dense / sparse rows) + {:d} for the head{}\n", a.pf_int8() ? "l0-int8" : "l0",
+               chunk,
                runtime::qwen4exp::prefill_chunk_launches(eng.model().desc, eng.model().placement, 0, chunk), chunk,
                devs == 2 ? "both cards" : "one card", runtime::qwen4exp::kPrefillHeadLaunches,
                devs == 2 ? "; each chunk crosses by copy, card 0 running the next chunk while card 1 finishes this one" : "");
   }
   std::print(stderr, "{}\n", eng.memory_line().c_str());
   if (!a.dump_taps.empty()) return dump_taps(eng, a, chunk);
-  const auto t0 = std::chrono::steady_clock::now();
-  if (a.prefills())
-    eng.prefill(ids, chunk);
-  else
-    eng.ingest(ids);
-  const double ingest_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-  if (a.prefills())
-    std::print(stderr, "{}: {:d} ids in {:.1f} ms ({:.2f} t/s) - device-side, loader excluded, first prefill launch to the "
-               "first generated id; chunk {:d}, {:d} L0 launches, pos {:d}\n", a.pp ? "pp" : "prefill", ids.size(), ingest_ms,
-               ingest_ms > 0.0 ? double(ids.size()) * 1000.0 / ingest_ms : 0.0, chunk,
-               eng.prefill_launches() - pp_launches0, eng.pos());
-  else
-    std::print(stderr, "ingest: {:d} ids in {:.1f} ms ({:.2f} ms/token, one decode replay per id), pos {:d}\n", ids.size(),
-               ingest_ms, ingest_ms / double(ids.size()), eng.pos());
-  const uint32_t n = a.bench ? a.tg : a.n;
-  eng.generate(n, [&](uint32_t id) {
-    if (a.bench) return;
-    std::print("{:d}\n", id);
-    std::fflush(stdout);
-  });
-  std::print(stderr, "generate: {:d} ids, {:.2f} t/s, {:.2f} ms/token ({:.1f}% of it inside the fence)\n", n,
-             eng.last_tok_per_s(), n ? eng.last_gen_ms() / n : 0.0,
-             eng.last_gen_ms() > 0.0 ? 100.0 * eng.last_fence_ms() / eng.last_gen_ms() : 0.0);
-  ple_report(eng);
-  if (!a.bench) {
+  // --prefill-length a,b,...: every length on this load, each from the loaded state (reset_to_load between them)
+  const std::vector<uint32_t> lens = a.pp_lengths.size() > 1 ? a.pp_lengths : std::vector<uint32_t>{uint32_t(ids.size())};
+  for (size_t li = 0; li < lens.size(); ++li) {
+    const uint32_t len = lens[li];
+    if (li) eng.reset_to_load();
+    const std::vector<uint32_t> run(ids.begin(), ids.begin() + len);
+    const uint32_t run_chunk = a.pp_chunk ? a.pp_chunk : s.pf_rows;
+    const size_t launches0 = eng.prefill_launches();
+    const auto t0 = std::chrono::steady_clock::now();
+    if (a.prefills())
+      eng.prefill(run, run_chunk);
+    else
+      eng.ingest(run);
+    const double ingest_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (a.prefills())
+      std::print(stderr, "{}: {:d} ids in {:.1f} ms ({:.2f} t/s) - device-side, loader excluded, first prefill launch to the "
+                 "first generated id; chunk {:d}, {:d} L0 launches, pos {:d}\n", a.pp ? "pp" : "prefill", run.size(), ingest_ms,
+                 ingest_ms > 0.0 ? double(run.size()) * 1000.0 / ingest_ms : 0.0, run_chunk,
+                 eng.prefill_launches() - launches0, eng.pos());
+    else
+      std::print(stderr, "ingest: {:d} ids in {:.1f} ms ({:.2f} ms/token, one decode replay per id), pos {:d}\n", run.size(),
+                 ingest_ms, ingest_ms / double(run.size()), eng.pos());
+    const uint32_t n = a.bench ? a.tg : a.n;
+    eng.generate(n, [&](uint32_t id) {
+      if (a.bench) return;
+      std::print("{:d}\n", id);
+      std::fflush(stdout);
+    });
+    std::print(stderr, "generate: {:d} ids, {:.2f} t/s, {:.2f} ms/token ({:.1f}% of it inside the fence)\n", n,
+               eng.last_tok_per_s(), n ? eng.last_gen_ms() / n : 0.0,
+               eng.last_gen_ms() > 0.0 ? 100.0 * eng.last_fence_ms() / eng.last_gen_ms() : 0.0);
+    ple_report(eng);
+    if (!a.bench) {
+      print_misses(eng.max_len() - eng.pos(), [&] { eng.generate(1); },
+                   [&] { return std::array{eng.read_step_misses(), 0u}; }, 1);
+      return 0;
+    }
+    // Probes only: B70_Q4_PROFILE=R prints each launch's mean device time over R profiled replays after the bench.
+    if (const char* pr = std::getenv("B70_Q4_PROFILE"); pr != nullptr && *pr != '\0') {
+      const std::vector<double> us = eng.profile_decode(uint32_t(std::stoul(pr)));
+      double sum = 0.0;
+      for (size_t i = 0; i < us.size(); ++i) {
+        std::print(stderr, "prof {:d} {} {:.3f}\n", i, eng.step(0).labels[i], us[i]);
+        sum += us[i];
+      }
+      std::print(stderr, "prof sum {:.3f} us over {:d} launches\n", sum, us.size());
+    }
+    const double ms_per_token = eng.last_gen_ms() / double(a.tg);
+    const double gb = double(eng.model().read_per_token) / 1e9;
+    std::print(stderr, "  MBU: {:.2f} t/s x {:.3f} GB = {:.0f} GB/s (W = this load's derived read/token: both HCs, the "
+               "mixers, the top-10 + shared experts, the routers, the head; the 16 PLE rows from host memory apart); {:d} "
+               "launches/token\n", eng.last_tok_per_s(), gb, eng.last_tok_per_s() * gb, eng.launches());
+    const char* sha = std::getenv("B70_GIT_SHA");
+    if (sha == nullptr || *sha == '\0') sha = "unknown";
+    std::print("| b70-decode {} qwen4exp L{:d}{}{} {}{} | {:d} | {:d} | {:.2f} | {:.2f} |\n", sha, eng.model().desc.layers,
+               a.int8_head() ? " int8-head" : "",
+               eng.model().desc.forms.dense == model::Q4Form::Bf16 ? " bf16-dense" : "",
+               "flash",
+               devs == 2 ? (std::string(" pipeline2-copy-s") + std::to_string(eng.split())).c_str() : "",
+               len, a.tg, eng.last_tok_per_s(), ms_per_token);
+    // the pp row, a second line as the Kolibri / Qwen paths print it (depth, chunk, ms, t/s).
+    if (a.pp)
+      std::print("| b70-decode {} qwen4exp L{:d}{}{} {}{} l0 pp | {:d} | {:d} | {:.1f} | {:.2f} |\n", sha, eng.model().desc.layers,
+                 a.int8_head() ? " int8-head" : "", eng.model().desc.forms.dense == model::Q4Form::Bf16 ? " bf16-dense" : "",
+                 "flash",
+                 devs == 2 ? (std::string(" pipeline2-copy-s") + std::to_string(eng.split())).c_str() : "", len, run_chunk,
+                 ingest_ms, ingest_ms > 0.0 ? double(run.size()) * 1000.0 / ingest_ms : 0.0);
     print_misses(eng.max_len() - eng.pos(), [&] { eng.generate(1); },
                  [&] { return std::array{eng.read_step_misses(), 0u}; }, 1);
-    return 0;
   }
-  // Probes only: B70_Q4_PROFILE=R prints each launch's mean device time over R profiled replays after the bench.
-  if (const char* pr = std::getenv("B70_Q4_PROFILE"); pr != nullptr && *pr != '\0') {
-    const std::vector<double> us = eng.profile_decode(uint32_t(std::stoul(pr)));
-    double sum = 0.0;
-    for (size_t i = 0; i < us.size(); ++i) {
-      std::print(stderr, "prof {:d} {} {:.3f}\n", i, eng.step(0).labels[i], us[i]);
-      sum += us[i];
-    }
-    std::print(stderr, "prof sum {:.3f} us over {:d} launches\n", sum, us.size());
-  }
-  const double ms_per_token = eng.last_gen_ms() / double(a.tg);
-  const double gb = double(eng.model().read_per_token) / 1e9;
-  std::print(stderr, "  MBU: {:.2f} t/s x {:.3f} GB = {:.0f} GB/s (W = this load's derived read/token: both HCs, the "
-             "mixers, the top-10 + shared experts, the routers, the head; the 16 PLE rows from host memory apart); {:d} "
-             "launches/token\n", eng.last_tok_per_s(), gb, eng.last_tok_per_s() * gb, eng.launches());
-  const char* sha = std::getenv("B70_GIT_SHA");
-  if (sha == nullptr || *sha == '\0') sha = "unknown";
-  std::print("| b70-decode {} qwen4exp L{:d}{}{} {}{} | {:d} | {:d} | {:.2f} | {:.2f} |\n", sha, eng.model().desc.layers,
-             a.int8_head() ? " int8-head" : "",
-             eng.model().desc.forms.dense == model::Q4Form::Bf16 ? " bf16-dense" : "",
-             "flash",
-             devs == 2 ? (std::string(" pipeline2-copy-s") + std::to_string(eng.split())).c_str() : "",
-             a.depth, a.tg, eng.last_tok_per_s(), ms_per_token);
-  // the pp row, a second line as the Kolibri / Qwen paths print it (depth, chunk, ms, t/s).
-  if (a.pp)
-    std::print("| b70-decode {} qwen4exp L{:d}{}{} {}{} l0 pp | {:d} | {:d} | {:.1f} | {:.2f} |\n", sha, eng.model().desc.layers,
-               a.int8_head() ? " int8-head" : "", eng.model().desc.forms.dense == model::Q4Form::Bf16 ? " bf16-dense" : "",
-               "flash",
-               devs == 2 ? (std::string(" pipeline2-copy-s") + std::to_string(eng.split())).c_str() : "", a.depth, chunk,
-               ingest_ms, ingest_ms > 0.0 ? double(ids.size()) * 1000.0 / ingest_ms : 0.0);
-  print_misses(eng.max_len() - eng.pos(), [&] { eng.generate(1); }, [&] { return std::array{eng.read_step_misses(), 0u}; },
-               1);
   return 0;
 }
 
@@ -778,59 +807,95 @@ int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full) {
     Redirect redirect;
     return loader::load_qwen4exp(ctx, a.path, s.max_len, s.placement, a.lm_head,
                                  s.desc.layers == full.layers ? 0 : s.desc.layers, false, s.tier ? &*s.tier : nullptr,
-                                 s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, a.kv8, s.ple_ssd);
+                                 s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, a.kv8, s.ple_ssd, a.pf_int8(),
+                                 a.keep_in_ram);
   }();
   runtime::qwen4exp::Qwen4ExpTpEngine eng(*c0, *c1, std::move(model), s.max_len, {}, a.host_experts);
   eng.check_ple_ids(!a.bench);   // a small copy a step: off the timed bench
   std::print(stderr, "engine: Qwen3.8-Flash-Next, --parallel tp, {:d} launches a token a card, max_len {:d}; {:d} expert "
              "block words read back through the tables\n", eng.launches(0), eng.max_len(), eng.expert_words_checked());
-  const uint32_t chunk = a.pp_chunk ? a.pp_chunk : s.pf_rows;
-  size_t pp_launches0 = 0;
+  const uint32_t chunk = a.pp_chunk ? a.pp_chunk : eng.prefill_chunk(ids.size());
   if (a.prefills()) {
     eng.prepare_prefill();
-    pp_launches0 = eng.prefill_launches();
-    std::print(stderr, "prefill: l0 backend, chunk {:d}, each chunk on both cards with two crossings a layer + {:d} "
-               "launches a card for the head\n", chunk, runtime::qwen4exp::kPrefillHeadLaunches);
+    std::print(stderr, "prefill: {} backend, chunk {:d}, each chunk on both cards with two crossings a layer + {:d} "
+               "launches a card for the head\n", a.pf_int8() ? "l0-int8" : "l0", chunk,
+               runtime::qwen4exp::kPrefillHeadLaunches);
   }
-  const auto t0 = std::chrono::steady_clock::now();
-  if (a.prefills())
-    eng.prefill(ids, chunk);
-  else
-    eng.ingest(ids);
-  const double ingest_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-  if (a.prefills())
-    std::print(stderr, "{}: {:d} ids in {:.1f} ms ({:.2f} t/s) - first prefill launch to the first generated id; chunk "
-               "{:d}, {:d} L0 launches, pos {:d}\n", a.pp ? "pp" : "prefill", ids.size(), ingest_ms,
-               ingest_ms > 0.0 ? double(ids.size()) * 1000.0 / ingest_ms : 0.0, chunk,
-               eng.prefill_launches() - pp_launches0, eng.pos());
-  else
-    std::print(stderr, "ingest: {:d} ids in {:.1f} ms ({:.2f} ms/token, one decode replay per id), pos {:d}\n",
-               ids.size(), ingest_ms, ingest_ms / double(ids.size()), eng.pos());
-  const uint32_t n = a.bench ? a.tg : a.n;
-  eng.generate(n, [&](uint32_t id) {
-    if (a.bench) return;
-    std::print("{:d}\n", id);
-    std::fflush(stdout);
-  });
-  std::print(stderr, "generate: {:d} ids, {:.2f} t/s, {:.2f} ms/token\n", n, eng.last_tok_per_s(),
-             n ? eng.last_gen_ms() / n : 0.0);
-  ple_report(eng);
-  if (!a.bench) {
+  // --prefill-length a,b,...: every length on this load, each from the loaded state (reset_to_load between them)
+  const std::vector<uint32_t> lens = a.pp_lengths.size() > 1 ? a.pp_lengths : std::vector<uint32_t>{uint32_t(ids.size())};
+  for (size_t li = 0; li < lens.size(); ++li) {
+    const uint32_t len = lens[li];
+    if (li) eng.reset_to_load();
+    const std::vector<uint32_t> run(ids.begin(), ids.begin() + len);
+    const uint32_t run_chunk = a.pp_chunk ? a.pp_chunk : eng.prefill_chunk(len);
+    const size_t launches0 = eng.prefill_launches();
+    const auto t0 = std::chrono::steady_clock::now();
+    if (a.prefills())
+      eng.prefill(run, run_chunk);
+    else
+      eng.ingest(run);
+    const double ingest_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (a.prefills())
+      std::print(stderr, "{}: {:d} ids in {:.1f} ms ({:.2f} t/s) - first prefill launch to the first generated id; chunk "
+                 "{:d}, {:d} L0 launches, pos {:d}\n", a.pp ? "pp" : "prefill", run.size(), ingest_ms,
+                 ingest_ms > 0.0 ? double(run.size()) * 1000.0 / ingest_ms : 0.0, run_chunk,
+                 eng.prefill_launches() - launches0, eng.pos());
+    else
+      std::print(stderr, "ingest: {:d} ids in {:.1f} ms ({:.2f} ms/token, one decode replay per id), pos {:d}\n",
+                 run.size(), ingest_ms, ingest_ms / double(run.size()), eng.pos());
+    const uint32_t n = a.bench ? a.tg : a.n;
+    eng.generate(n, [&](uint32_t id) {
+      if (a.bench) return;
+      std::print("{:d}\n", id);
+      std::fflush(stdout);
+    });
+    std::print(stderr, "generate: {:d} ids, {:.2f} t/s, {:.2f} ms/token\n", n, eng.last_tok_per_s(),
+               n ? eng.last_gen_ms() / n : 0.0);
+    ple_report(eng);
+    if (!a.bench) {
+      print_misses(eng.max_len() - eng.pos(), [&] { eng.generate(1); },
+                   [&] { return std::array{eng.read_step_misses(0), eng.read_step_misses(1)}; }, 2);
+      return 0;
+    }
+    // Probes only: B70_Q4_PROFILE=R - each card's plain step with a timestamp event a launch, replayed R times; the
+    // device time summed by kernel entry and variant, the largest first, against the measured step.
+    if (const char* pr = std::getenv("B70_Q4_PROFILE"); pr != nullptr && *pr != '\0') {
+      const uint32_t R = uint32_t(std::stoul(pr));
+      for (uint32_t card = 0; card < 2; ++card) {
+        const std::vector<double> us = eng.profile_decode(card, R);
+        const std::vector<std::string>& lab = eng.step(card).labels;
+        std::vector<std::pair<std::string, std::pair<double, uint32_t>>> by;
+        double total = 0.0;
+        for (size_t i = 0; i < us.size(); ++i) {
+          const std::string& l = lab[i];
+          const size_t p = l.find(' ');
+          const std::string key = p == std::string::npos ? l : l.substr(p + 1);
+          auto it = std::find_if(by.begin(), by.end(), [&](const auto& e) { return e.first == key; });
+          if (it == by.end()) by.push_back({key, {0.0, 0u}}), it = by.end() - 1;
+          it->second.first += us[i];
+          ++it->second.second;
+          total += us[i];
+        }
+        std::sort(by.begin(), by.end(), [](const auto& x, const auto& y) { return x.second.first > y.second.first; });
+        std::print(stderr, "prof card {:d}: {:d} launches, device time {:.1f} us of the measured {:.1f} us step ({:.1f} %), "
+                   "{:d} replays\n", card, us.size(), total, 1000.0 * eng.last_gen_ms() / double(a.tg),
+                   100.0 * total / (1000.0 * eng.last_gen_ms() / double(a.tg)), R);
+        for (const auto& e : by)
+          std::print(stderr, "prof card {:d}  {:8.1f} us  {:4d} x  {}\n", card, e.second.first, e.second.second, e.first);
+      }
+    }
+    const char* sha = std::getenv("B70_GIT_SHA");
+    if (sha == nullptr || *sha == '\0') sha = "unknown";
+    std::print("| b70-decode {} qwen4exp L{:d}{} flash tp2 | {:d} | {:d} | {:.2f} | {:.2f} |\n", sha,
+               eng.model().desc.layers, a.int8_head() ? " int8-head" : "", len, a.tg, eng.last_tok_per_s(),
+               eng.last_gen_ms() / double(a.tg));
+    if (a.pp)
+      std::print("| b70-decode {} qwen4exp L{:d}{} flash tp2 l0 pp | {:d} | {:d} | {:.1f} | {:.2f} |\n", sha,
+                 eng.model().desc.layers, a.int8_head() ? " int8-head" : "", len, run_chunk, ingest_ms,
+                 ingest_ms > 0.0 ? double(run.size()) * 1000.0 / ingest_ms : 0.0);
     print_misses(eng.max_len() - eng.pos(), [&] { eng.generate(1); },
                  [&] { return std::array{eng.read_step_misses(0), eng.read_step_misses(1)}; }, 2);
-    return 0;
   }
-  const char* sha = std::getenv("B70_GIT_SHA");
-  if (sha == nullptr || *sha == '\0') sha = "unknown";
-  std::print("| b70-decode {} qwen4exp L{:d}{} flash tp2 | {:d} | {:d} | {:.2f} | {:.2f} |\n", sha,
-             eng.model().desc.layers, a.int8_head() ? " int8-head" : "", a.depth, a.tg, eng.last_tok_per_s(),
-             eng.last_gen_ms() / double(a.tg));
-  if (a.pp)
-    std::print("| b70-decode {} qwen4exp L{:d}{} flash tp2 l0 pp | {:d} | {:d} | {:.1f} | {:.2f} |\n", sha,
-               eng.model().desc.layers, a.int8_head() ? " int8-head" : "", a.depth, chunk, ingest_ms,
-               ingest_ms > 0.0 ? double(ids.size()) * 1000.0 / ingest_ms : 0.0);
-  print_misses(eng.max_len() - eng.pos(), [&] { eng.generate(1); },
-               [&] { return std::array{eng.read_step_misses(0), eng.read_step_misses(1)}; }, 2);
   return 0;
 }
 

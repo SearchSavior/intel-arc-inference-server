@@ -219,18 +219,23 @@ void TpEngine::run_lists(const std::array<l0::CmdList*, model::kTpSize>& lists, 
   if (broken_) throw std::runtime_error("tensor parallel: a crossing failed earlier in this session; reset() first");
   const int drop = drop_;
   drop_ = -1;
-  for (uint32_t r = 0; r < model::kTpSize; ++r) {
-    if (int(r) == drop) continue;
-    if (front[r].empty()) {
-      cd(r).queue.execute(*lists[r], &cd(r).fence);
-    } else {   // the deferred projection / the drafter's tails first, one submit
-      std::inplace_vector<ze_command_list_handle_t, Front::value_type::capacity() + 1> h;
-      for (l0::CmdList* l : front[r]) h.push_back(l->handle());
-      h.push_back(lists[r]->handle());
-      cd(r).queue.execute(uint32_t(h.size()), h.data(), &cd(r).fence);
-    }
-    pending_[r] = true;
+  // the deferred projection / the drafter's tails first, one submit a card; card 1's on side_ beside card 0's
+  const auto submit = [&](uint32_t r) {
+    std::inplace_vector<ze_command_list_handle_t, Front::value_type::capacity() + 1> h;
+    for (l0::CmdList* l : front[r]) h.push_back(l->handle());
+    h.push_back(lists[r]->handle());
+    cd(r).run(h);
+  };
+  if (drop != 1) side_.start([&] { submit(1); });
+  try {
+    if (drop != 0) submit(0);
+  } catch (...) {
+    if (drop != 1) side_.join();   // its task reads this frame's references
+    throw;
   }
+  if (drop != 1) side_.join();
+  for (uint32_t r = 0; r < model::kTpSize; ++r)
+    if (int(r) != drop) pending_[r] = true;
   const std::string dropped =
       drop >= 0 ? " [card " + std::to_string(drop) + "'s list was not submitted: drop_next()]" : std::string();
   for (uint32_t r = 0; r < model::kTpSize; ++r)
@@ -242,7 +247,7 @@ void TpEngine::run_lists(const std::array<l0::CmdList*, model::kTpSize>& lists, 
     return;
   }
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
-    const uint32_t* w = cd(r).state.as<uint32_t>();
+    const uint32_t* w = cd(r).state_host.as<uint32_t>();
     if (w[tp::kStatus] != tp::kOk)
       fail("card " + std::to_string(r) + "'s wait for card " + std::to_string(1 - r) + "'s part " +
            status_name(w[tp::kStatus]) + ": call " + std::to_string(w[tp::kWant]) + ", chunk " +

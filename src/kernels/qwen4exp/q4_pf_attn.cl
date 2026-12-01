@@ -32,6 +32,12 @@
 // scale goes into P before its bf16 rounding (pa = rne(p x sv)), the row sum stays sum p - kv8.cl's flash rule. The
 // work-group holds all 12 q heads of its kv head, so each gathered row is read and widened once.
 //
+// **PV_T** (1: every build): P.V as O^T += V^T P^T - the A operand a gathered key's own 8 dims (lane = key: one
+// 32-byte load serves two 8-dim blocks), the B operand P^T from local memory (each sub-group's heads' P rows written
+// there, VNNI pairs of keys read back as dwords), the accumulators dims x heads (lane = head). Sub-group s then holds
+// dims 128 s .. 128 s + 127 of all 16 (12 live) heads, so each gathered V row is read once a work-group, 32 bytes a
+// lane, where the gather above (PV_T 0) read it in both sub-groups 2 bytes a lane. The same products and sums in the
+// same order (the corrections, then the tile's atoms ascending).
 // tests/kernels/qwen4exp_pf_ref.h sparse_attn_fp64 is the default form's walk in fp64 (the cosine >= 0.99999 bar of
 // qwen4exp_pf_kernels_test on the card); sparse_row_eager the eager chain. Card only: DPAS and sub-group
 // broadcasts / reductions.
@@ -64,10 +70,28 @@
 #ifndef KV8
 #define KV8 0
 #endif
+#ifndef PV_T
+#define PV_T 0
+#endif
+// **KV8_I8S** (the int8 prompt pass over the int8 cache, `--prefill-backend l0-int8`; the `_KV8_I8S` binaries): Q is
+// int8 with QS [C][Q_HEADS] fp32 beside it (kv8.cl's writer under KV8_I8S: each rotated q row and head over its 256
+// dims, s = amax / 127), and the scores are int8 DPAS of Q's and K's codes, 32 dims a step, into an int32 sum, then
+// ((float(dot) x s_q) x s_k) x 1/16 - Qwen3.8's KV8_I8S rule (kv8.cl). Softmax, P and P.V are KV8's, unchanged.
+#ifndef KV8_I8S
+#define KV8_I8S 0
+#endif
+#if KV8_I8S && !KV8
+#error "q4_pf_sparse_attn: KV8_I8S scores the int8 cache (KV8)"
+#endif
 #if KV8
 #include "kv8_scheme.h"
 #define KV_T char
+#if KV8_I8S
+#define Q_T char
+#define KV8_SCALE_ARGS , __global const ushort* restrict Ks, __global const ushort* restrict Vs, __global const float* restrict QS
+#else
 #define KV8_SCALE_ARGS , __global const ushort* restrict Ks, __global const ushort* restrict Vs
+#endif
 // An int8 as its exact bf16 bits; four codes as two bf16 pairs (kv8.cl's kv8_bf / kv8_bf4).
 inline uint kv8_bf(char c) { return as_uint((float)c) >> 16; }
 inline uint2 kv8_bf4(uint w) {
@@ -83,6 +107,23 @@ inline uint8 kv8_atom(__global const char* p) {
 #define KV_T ushort
 #define KV8_SCALE_ARGS
 #endif
+#ifndef Q_T
+#define Q_T ushort
+#endif
+#if KV8
+#define V_ROW8(p, d) kv8_atom8(Vc + ((size_t)(p) * KV_HEADS + j) * HD + (d))
+// 8 codes as 4 bf16 pairs
+inline uint4 kv8_atom8(__global const char* p) {
+  const uint2 w = vload2(0, (__global const uint*)p);
+  return (uint4)(kv8_bf4(w.s0), kv8_bf4(w.s1));
+}
+#else
+#define V_ROW8(p, d) vload4(0, (__global const uint*)(Vc + ((size_t)(p) * KV_HEADS + j) * HD + (d)))
+#endif
+// component i of a float8 (i uniform per lane, not per sub-group)
+inline float comp8(float8 v, uint i) {
+  return i == 0 ? v.s0 : i == 1 ? v.s1 : i == 2 ? v.s2 : i == 3 ? v.s3 : i == 4 ? v.s4 : i == 5 ? v.s5 : i == 6 ? v.s6 : v.s7;
+}
 inline float score_of(float dot) {
   return dot * SSCALE;
 }
@@ -90,7 +131,7 @@ inline float8 m_safe(float8 m) { return select(m, (float8)(0.0f), isequal(m, (fl
 
 __attribute__((reqd_work_group_size(2 * SG, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
-__kernel void q4_pf_sparse_attn(__global const ushort* restrict Q, __global const KV_T* restrict Kc,
+__kernel void q4_pf_sparse_attn(__global const Q_T* restrict Q, __global const KV_T* restrict Kc,
                                 __global const KV_T* restrict Vc, __global const uint* restrict lists,
                                 __global float* restrict O, uint r0, uint rows KV8_SCALE_ARGS) {
   const uint s = get_sub_group_id(), l = get_sub_group_local_id();
@@ -101,9 +142,20 @@ __kernel void q4_pf_sparse_attn(__global const ushort* restrict Q, __global cons
   __global const uint* restrict list = lists + (size_t)m * LIST_ROW;
   const uint count = list[COUNT_W];
 
+#if PV_T
+  // o[mb] component r = dim 128 s + 8 mb + r, lane = head j GQA + lane (lanes past GQA: the zero-padded rows)
+#define NMB (HD / 2 / 8)
+  float8 o[NMB];
+#pragma unroll
+  for (uint mb = 0; mb < NMB; ++mb) o[mb] = (float8)(0.0f);
+  __local ushort Ps[2][16][KT];   // [tile parity][head row 8 s + r][list entry]: P as the B operand's source
+  __local float Cs[2][16];        // [tile parity][head row]: the tile's correction
+  __local float Ls[16];           // the rows' sums at the end
+#else
   float8 o[NDA];
 #pragma unroll
   for (uint dd = 0; dd < NDA; ++dd) o[dd] = (float8)(0.0f);
+#endif
   float8 mrow = (float8)(-INFINITY), lsum = (float8)(0.0f);
 
 #if KV8
@@ -124,13 +176,33 @@ __kernel void q4_pf_sparse_attn(__global const ushort* restrict Q, __global cons
       t_[r] = r < nh ? Q[((size_t)m * Q_HEADS + hb + r) * HD + 16u * (kk) + l] : (ushort)0;  \
     qa = as_short8(vload8(0, t_));                                                           \
   }
-  // The tile's scores: sacc[b] component r = head r, lane = list entry t0 + 16 b + l (its position kp[b]).
-#define SCORES(t0)                                                                           \
-  uint kp[NKA];                                                                              \
-  _Pragma("unroll") for (uint b = 0; b < NKA; ++b)                                           \
-    kp[b] = list[min((t0) + 16u * b + l, count - 1u)];                                       \
-  float8 sacc[NKA];                                                                          \
-  _Pragma("unroll") for (uint b = 0; b < NKA; ++b) sacc[b] = (float8)(0.0f);                 \
+#if KV8_I8S
+  // the sub-group's heads' q scales (component r = head hb + r; 0 past nh, whose rows are never written)
+  float8 qsr;
+  {
+    float t_[8];
+#pragma unroll
+    for (uint r = 0; r < 8; ++r) t_[r] = r < nh ? QS[(size_t)m * Q_HEADS + hb + r] : 0.0f;
+    qsr = vload8(0, t_);
+  }
+  // Q's int8 A operand for dims 32 kk .. 32 kk + 31: component r = head hb + r, lane l = dims 32 kk + 2 l, + 1; K's B
+  // operand a key's 32 codes (lane = key, 8 words of 4 codes, the lowest dim low), one 32-byte load
+#define DOTS()                                                                               \
+  int8 iacc[NKA];                                                                            \
+  _Pragma("unroll") for (uint b = 0; b < NKA; ++b) iacc[b] = (int8)(0);                      \
+  for (uint kk = 0; kk < HD / 32u; ++kk) {                                                   \
+    ushort t_[8];                                                                            \
+    _Pragma("unroll") for (uint r = 0; r < 8; ++r)                                           \
+      t_[r] = r < nh ? ((__global const ushort*)(Q + ((size_t)m * Q_HEADS + hb + r) * HD + 32u * kk))[l] : (ushort)0; \
+    const short8 qa = as_short8(vload8(0, t_));                                              \
+    _Pragma("unroll") for (uint b = 0; b < NKA; ++b) {                                       \
+      const uint8 kb = vload8(0, (__global const uint*)(Kc + ((size_t)kp[b] * KV_HEADS + j) * HD + 32u * kk)); \
+      iacc[b] = intel_sub_group_i8_i8_matrix_mad_k32(qa, as_int8(kb), iacc[b]);              \
+    }                                                                                        \
+  }                                                                                          \
+  _Pragma("unroll") for (uint b = 0; b < NKA; ++b) sacc[b] = convert_float8(iacc[b]) * qsr;
+#else
+#define DOTS()                                                                               \
   for (uint kk = 0; kk < NDA; ++kk) {                                                        \
     short8 qa;                                                                               \
     Q_ATOM(kk, qa)                                                                           \
@@ -138,7 +210,16 @@ __kernel void q4_pf_sparse_attn(__global const ushort* restrict Q, __global cons
       const uint8 kb = K_ATOM(kp[b], kk);                                                    \
       sacc[b] = intel_sub_group_bf16_bf16_matrix_mad_k16(qa, as_int8(kb), sacc[b]);          \
     }                                                                                        \
-  }                                                                                          \
+  }
+#endif
+  // The tile's scores: sacc[b] component r = head r, lane = list entry t0 + 16 b + l (its position kp[b]).
+#define SCORES(t0)                                                                           \
+  uint kp[NKA];                                                                              \
+  _Pragma("unroll") for (uint b = 0; b < NKA; ++b)                                           \
+    kp[b] = list[min((t0) + 16u * b + l, count - 1u)];                                       \
+  float8 sacc[NKA];                                                                          \
+  _Pragma("unroll") for (uint b = 0; b < NKA; ++b) sacc[b] = (float8)(0.0f);                 \
+  DOTS()                                                                                     \
   _Pragma("unroll") for (uint b = 0; b < NKA; ++b) {                                         \
     const bool live = (t0) + 16u * b + l < count;                                            \
     K_SCALE(b)                                                                               \
@@ -192,6 +273,33 @@ __kernel void q4_pf_sparse_attn(__global const ushort* restrict Q, __global cons
     }                                                                                        \
   }
 
+#if PV_T
+  // the tile's P rows of this sub-group's heads into Ps[t] (lane = entry), its corrections into Cs[t]; after the
+  // barrier each sub-group's half of the dims: o *= corr (lane = head), then o += V^T P^T an atom at a time
+#define PV_T_TILE(t)                                                                                    \
+  {                                                                                                     \
+    _Pragma("unroll") for (uint b = 0; b < NKA; ++b) {                                                  \
+      const ushort8 pw = as_ushort8(pa[b]);                                                             \
+      Ps[t][8 * s + 0][16 * b + l] = pw.s0; Ps[t][8 * s + 1][16 * b + l] = pw.s1;                     \
+      Ps[t][8 * s + 2][16 * b + l] = pw.s2; Ps[t][8 * s + 3][16 * b + l] = pw.s3;                     \
+      Ps[t][8 * s + 4][16 * b + l] = pw.s4; Ps[t][8 * s + 5][16 * b + l] = pw.s5;                     \
+      Ps[t][8 * s + 6][16 * b + l] = pw.s6; Ps[t][8 * s + 7][16 * b + l] = pw.s7;                     \
+    }                                                                                                   \
+    if (l < 8) Cs[t][8 * s + l] = comp8(corr, l);                                                       \
+    barrier(CLK_LOCAL_MEM_FENCE);                                                                       \
+    const float cl = Cs[t][l];                                                                          \
+    _Pragma("unroll") for (uint mb = 0; mb < NMB; ++mb) o[mb] *= cl;                                    \
+    _Pragma("unroll") for (uint b = 0; b < NKA; ++b) {                                                  \
+      const int8 pb = as_int8(vload8(0, (__local const uint*)&Ps[t][l][16 * b]));                       \
+      _Pragma("unroll") for (uint q = 0; q < NMB / 2; ++q) {                                            \
+        const uint4 v0 = V_ROW8(kp[b], 128u * s + 16u * q), v1 = V_ROW8(kp[b], 128u * s + 16u * q + 8u); \
+        o[2 * q] = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(v0), pb, o[2 * q]);              \
+        o[2 * q + 1] = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(v1), pb, o[2 * q + 1]);      \
+      }                                                                                                 \
+    }                                                                                                   \
+  }
+  uint tp = 0;
+#endif
   for (uint t0 = 0; t0 < count; t0 += KT) {
     SCORES(t0)
     ROWMAX()
@@ -212,12 +320,18 @@ __kernel void q4_pf_sparse_attn(__global const ushort* restrict Q, __global cons
     ROWSUM(psum, rsum)
     lsum = lsum * corr + rsum;
     mrow = mnew;
+#if PV_T
+    PV_T_TILE(tp)
+    tp ^= 1u;
+#else
 #pragma unroll
     for (uint dd = 0; dd < NDA; ++dd) o[dd] *= corr;
     PV()
+#endif
   }
 #undef Q_ATOM
 #undef SCORES
+#undef DOTS
 #undef ROWMAX
 #undef ROWSUM
 #undef TO_BF16
@@ -226,6 +340,19 @@ __kernel void q4_pf_sparse_attn(__global const ushort* restrict Q, __global cons
 #undef K_SCALE
 #undef V_ELT
 
+#if PV_T
+#undef PV_T_TILE
+  // The epilogue: O[h][m][128 s + 8 mb + r], h = j GQA + lane for the live heads (lane < GQA)
+  if (l < 8) Ls[8 * s + l] = comp8(lsum, l);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const float L = Ls[l];
+  if (l < GQA)
+#pragma unroll
+    for (uint mb = 0; mb < NMB; ++mb) {
+      const float8 w = count != 0u ? o[mb] / L : (float8)(0.0f);
+      vstore8(w, 0, O + ((size_t)(j * GQA + l) * rows + m) * HD + 128u * s + 8u * mb);
+    }
+#else
   // The epilogue: O[h][m][16 dd + lane], h = hb + r for the sub-group's live heads.
 #pragma unroll
   for (uint dd = 0; dd < NDA; ++dd) {
@@ -238,4 +365,5 @@ __kernel void q4_pf_sparse_attn(__global const ushort* restrict Q, __global cons
       O[((size_t)(hb + r) * rows + m) * HD + 16u * dd + l] = v;
     }
   }
+#endif
 }
