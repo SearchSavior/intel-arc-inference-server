@@ -100,7 +100,7 @@ add_dependencies(pf_int8_test kernel_pf_quant_had_K3072 kernel_pf_quant_had_K870
                  kernel_pf_requant_rot_L0_PAD kernel_pf_requant_rot_L1_PAD
                  kernel_pf_quant_had_K5120 kernel_pf_quant_had_K6144
                  kernel_pf_quant_had_K17408 kernel_pf_requant_rot_L0 kernel_pf_requant_rot_L1
-                 kernel_pf_gemm_i8 kernel_pf_gemm_i8_SILU kernel_pf_gemm_i8_RES)
+                 kernel_pf_gemm_i8 kernel_pf_gemm_i8_SILU kernel_pf_gemm_i8_RES kernel_pf_gemm_T0_SILU)
 add_test(NAME pf_int8_test COMMAND pf_int8_test)
 
 # pf_flash_attn against an fp64 reference.
@@ -118,7 +118,7 @@ target_link_libraries(linear_i8_test PRIVATE b70_prefill_host b70_runtime b70_l0
 b70_target_kernel_dir(linear_i8_test)
 add_dependencies(linear_i8_test kernel_pf_quant_had_K5120 kernel_pf_quant_had_K6144
                  kernel_pf_quant_had_K17408 kernel_pf_requant_rot_L0 kernel_pf_requant_rot_L1
-                 kernel_pf_gemm_i8 kernel_pf_gemm_i8_SILU)
+                 kernel_pf_gemm_i8 kernel_pf_gemm_i8_SILU kernel_pf_gemm_T0_SILU)
 add_test(NAME linear_i8_test COMMAND linear_i8_test)
 add_test(NAME linear_i8_cap4096_test COMMAND linear_i8_test --chunk-cap 4096)   # the 4096-row scratch
 
@@ -314,7 +314,7 @@ add_dependencies(pf_prep_test
   kernel_pf_norm_finish_K5120_G20_W20 kernel_pf_silu_mul
   kernel_embed_gather_M1 kernel_prep_res_fold_M1_K5120_SP0_G20
   kernel_prep_res_fold_M1_K5120_SP1_G20 kernel_prep_norm_finish_M1_K5120_G20_W20
-  kernel_prep_silu_mul_M1)
+  kernel_prep_silu_mul_M1 kernel_pf_gemm_T0_SILU)
 add_test(NAME pf_prep_test COMMAND pf_prep_test)
 
 # The residual fold + RMSNorm in one launch against the pair, every byte (Qwen3.8's 5120 here; Ornith's 2048 below).
@@ -1333,22 +1333,6 @@ set_tests_properties(prefill_smoke_test PROPERTIES LABELS "checkpoint;prefill" T
 # the smoke at chunk cap 4096 (the scratch, the Int8State and the chunk walk at 4096 rows).
 add_test(NAME prefill_smoke_cap4096_test COMMAND prefill_smoke_test ${B70_TEST_SNAPSHOT} --chunk-cap 4096)
 set_tests_properties(prefill_smoke_cap4096_test PROPERTIES LABELS "checkpoint;prefill" TIMEOUT 1800)
-
-# The int4-lm_head checkpoint (tools/quantize_qwen38_rtn.sh).
-# It never went through `hf download`, so it is a plain path and not a cache
-# lookup; the same override rule as B70_TEST_SNAPSHOT applies.
-set(B70_RTN_SNAPSHOT "$ENV{HOME}/models/qwen38-27b-w4g64-rtn/Qwen3.8-27B-w4g64"
-  CACHE PATH "The int4-lm_head checkpoint the RTN-labelled gates load")
-
-if(EXISTS "${B70_RTN_SNAPSHOT}/config.json")
-  add_test(NAME prefill_gate_rtn_test COMMAND prefill_gate_test
-    ${B70_ORACLE}/qwen38/golden-rtn ${CMAKE_SOURCE_DIR}/tests/golden/prompts
-    ${B70_RTN_SNAPSHOT})
-  set_tests_properties(prefill_gate_rtn_test PROPERTIES
-    LABELS "checkpoint;golden;prefill" SKIP_RETURN_CODE 77 TIMEOUT 3600)
-else()
-  message(STATUS "b70: RTN checkpoint absent (${B70_RTN_SNAPSHOT}) -- prefill_gate_rtn_test not registered")
-endif()
 
 # the multi-chunk golden gate. ONE oracle prompt of >= 2048 ids
 # (`tools/oracle/make_long_prompt.sh` builds 2820 from the three committed id
@@ -3314,7 +3298,7 @@ set(B70_Q4EXP_SYNTH_DIR "${B70_ORACLE}/flash-next/synth" CACHE PATH
   "The synthetic checkpoint: <dir>/ours/ckpt and ckpt-ple-int8 (validation: r31.synth)")
 set(B70_Q4EXP_SNAPSHOT "urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ" CACHE STRING
   "Our Qwen3.8-Flash-Next W4A16 g64 AutoRound export (its PLE file beside it: <snapshot>-ple-int8/)")
-# the PLE table read from the drive on demand (--ple-table ssd): rows byte-equal to the file, synthetic and real.
+# the PLE table read from the drive on demand (--n-gram-location ssd): rows byte-equal to the file, synthetic and real.
 add_executable(qwen4exp_ple_reader_test loader/qwen4exp_ple_reader_test.cc)
 target_include_directories(qwen4exp_ple_reader_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
   ${CMAKE_SOURCE_DIR}/tests/loader)
@@ -3390,7 +3374,7 @@ if(B70_Q4EXP)
   add_dependencies(qwen4exp_kernels_test ${B70_Q4EXP_DECODE_KERNELS} kernel_q4_ple_gather_M4_BF16 kernel_q4_ple_gather_M4_BF16_ST kernel_attn_v2_M1_T${ATTN_V2_TGT}_Q24KV2
     kernel_q4_moe_M1_E512_T10_D2560_I640_SHB kernel_q4_hc_combine_norm_M1_S1   # the MTP head's bf16 shared expert, S 1
     kernel_q4_hc_up_mix_M2048_I_D512_R4C64_Q8 kernel_q4_hc_slab_i8_N336    # prefill forms (test 8)
-    kernel_q4_qsa_M1_T512_W1024 kernel_q4_qsa_M2048_T512_W1024_PF)   # test 9, --bench-qsa-i4: the bf16 reference forms
+    kernel_q4_qsa_M1_T512_W1024 kernel_q4_qsa_M2048_T512_W256_PF)   # test 9, --bench-qsa-i4: the bf16 reference forms
   foreach(MM 1 2 3 4)   # --bench-hc8: lead 4's pair (the down _A, the up-mix _A; _R<M>C16 at M >= 2)
     # the bf16 mixer form no list binds: test 8's and the bench's comparison for the int8 one, test 7 / 8 (e)'s twins
     add_dependencies(qwen4exp_kernels_test kernel_q4_hc_up_mix_M${MM}_I_B kernel_q4_hc_up_mix_M${MM}_B
@@ -3451,14 +3435,8 @@ if(B70_Q4EXP)
   add_test(NAME qwen4exp_pp_test COMMAND qwen4exp_pp_test ${_q4s}/ours/ckpt ${B70_Q4EXP_SNAPSHOT}
     ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_short.ids)
   set_tests_properties(qwen4exp_pp_test PROPERTIES LABELS "checkpoint;qwen4exp;pp" SKIP_RETURN_CODE 77 TIMEOUT 3600)
-  # tp against pp at --layers 18 on our RTN export, every expert resident (B70_Q4EXP_RTN_SNAPSHOT).
+  # tp against pp at --layers 18 on our export, every expert resident.
   if(B70_TP)
-    set(B70_Q4EXP_RTN_SNAPSHOT "" CACHE STRING "Our RTN int4 g64 export of Qwen3.8-Flash-Next (the tp test)")
-    # Unset: a path that does not exist, so its tests skip (77). An empty value drops the argument and they stop at
-    # their usage line.
-    if(NOT B70_Q4EXP_RTN_SNAPSHOT)
-      set(B70_Q4EXP_RTN_SNAPSHOT "${CMAKE_BINARY_DIR}/no-rtn-export")
-    endif()
     add_executable(qwen4exp_tp_test runtime/qwen4exp_tp_test.cc)
     target_include_directories(qwen4exp_tp_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
       ${CMAKE_SOURCE_DIR}/tests/runtime)
@@ -3472,7 +3450,7 @@ if(B70_Q4EXP)
       kernel_tp_cross_M1_K2560_G20_S4_X_R0_sum_W64 kernel_tp_cross_M1_K2560_G20_S4_X_R1_sum_W64
       kernel_tp_argmax_M1_N124160_U124160_B0 kernel_tp_argmax_M1_N124160_U123917_B124160)
     foreach(mode pp tp)   # pp writes the reference rows tp reads: run in this order (ctest -R qwen4exp_tp_)
-      add_test(NAME qwen4exp_tp_${mode}_test COMMAND qwen4exp_tp_test ${B70_Q4EXP_RTN_SNAPSHOT}
+      add_test(NAME qwen4exp_tp_${mode}_test COMMAND qwen4exp_tp_test ${B70_Q4EXP_SNAPSHOT}
         ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode} ${CMAKE_BINARY_DIR}/qwen4exp_tp_rows.f32)
       set_tests_properties(qwen4exp_tp_${mode}_test PROPERTIES LABELS "checkpoint;qwen4exp;tp" SKIP_RETURN_CODE 77
         TIMEOUT 3600)
@@ -3507,15 +3485,17 @@ if(B70_Q4EXP)
   set(B70_Q4EXP_PREFILL_KERNELS
     kernel_pf_embed_gather_D2560 kernel_q4_hc_combine_norm_M2048_E kernel_q4_hc_combine_norm_M2048_S1
     kernel_q4_hc_combine_norm_M2048_Y kernel_q4_hc_combine_norm_M2048_X kernel_q4_hc_combine_norm_M2048_Y_NN
-    kernel_pf_gemm_T0 kernel_pf_ab_proj_D2560 kernel_q4_hc_up_gemm_M2048_D512 kernel_q4_hc_slab_i8_N336
-    kernel_pf_gdn_conv kernel_pf_gdn_intra kernel_pf_gdn_scan_OB kernel_pf_gdn_front_PL kernel_pf_gdn_front_PL_PB
+    kernel_pf_gemm_T0 kernel_pf_gemm_small_A2_B2_S4 kernel_pf_gemm_small_A4_B2_S4 kernel_pf_ab_proj_D2560 kernel_q4_hc_up_gemm_M2048_D512
+    kernel_q4_hc_slab_i8_N336 kernel_pf_gdn_conv kernel_pf_gdn_intra kernel_pf_gdn_scan_OB kernel_pf_gdn_front_PL
+    kernel_pf_gdn_front_PL_PB
     kernel_pf_gemm_T0_B16 kernel_pf_gemm_T0_HCFIN kernel_pf_gated_head_SIG_OB_PB
     kernel_pf_route_slab_K2560_N528_P768 kernel_pf_route_slab_K2560_N128_P256
     kernel_q4_route_M1_E512_T10_N528_L256_P768 kernel_pf_gdn_conv_AB256
     kernel_pf_moe_sort_mw_E512_T10 kernel_pf_moe_q4gemm_K2560_N1280_SILU_SHX kernel_pf_moe_q4gemm_K640_N2560
+    kernel_pf_gemm_T0_SILU
     kernel_pf_moe_q4gemm_K2560_N1280_SILU_TBL_SHX kernel_pf_moe_q4gemm_K640_N2560_TBL
     kernel_pf_gated_head_SIG_OB kernel_q4_pf_bf16_slab_K2560_N640
-    kernel_pf_attn_prep_q16_Q24KV2 kernel_q4_qsa_M2048_T512_W1024_PF_I4H kernel_pf_flash_attn_Q24KV2
+    kernel_pf_attn_prep_q16_Q24KV2 kernel_q4_qsa_M2048_T512_W256_PF_I4H kernel_pf_flash_attn_Q24KV2
     kernel_q4_pf_sparse_attn_Q24KV2 kernel_pf_attn_Q24KV2
     kernel_pf_moe_router_K2560_N528 kernel_q4_route_M1_E512_T10_N528_L256 kernel_q4_pf_moe_E512_T10_D2560_I640_L256
     kernel_q4_ple_gather_M2048_BF16_PF
@@ -3524,7 +3504,7 @@ if(B70_Q4EXP)
     # the 4096-row chunk's builds (M = 4096, the block-store slabs, pf_gemm_T0_R)
     kernel_q4_hc_combine_norm_M4096_E kernel_q4_hc_combine_norm_M4096_S1 kernel_q4_hc_combine_norm_M4096_Y
     kernel_q4_hc_combine_norm_M4096_X kernel_q4_hc_combine_norm_M4096_Y_NN kernel_q4_hc_up_gemm_M4096_D512
-    kernel_q4_qsa_M4096_T512_W1024_PF_I4H kernel_q4_ple_gather_M4096_BF16_PF kernel_q4_ple_gather_M4096_F32_PF
+    kernel_q4_qsa_M4096_T512_W256_PF_I4H kernel_q4_ple_gather_M4096_BF16_PF kernel_q4_ple_gather_M4096_F32_PF
     kernel_q4_pf_ple_C4096 kernel_pf_dequant_slab_K2560_N16384_L0_BS kernel_pf_dequant_slab_K2560_N13312_L0_BS
     kernel_pf_gemm_T0_R kernel_pf_gemm_T0_B16_R kernel_pf_gemm_T0_HCFIN_R)
   # Host: the names the walk binds (kernels::qwen4exp::prefill_variants) are exactly this list.
@@ -3541,7 +3521,7 @@ if(B70_Q4EXP)
   target_link_libraries(qwen4exp_pf_kernels_test PRIVATE b70_prefill_host b70_qwen4exp_loader b70_l0)
   b70_target_kernel_dir(qwen4exp_pf_kernels_test)
   add_dependencies(qwen4exp_pf_kernels_test ${B70_Q4EXP_PREFILL_KERNELS} ${B70_Q4EXP_DECODE_KERNELS} kernel_pf_gemm_T0_SILU
-    kernel_q4_qsa_M2048_T512_W1024_PF   # the bf16 reference form
+    kernel_q4_qsa_M2048_T512_W256_PF   # the bf16 reference form
     kernel_q4_pf_bf16_slab_K10240_N336 kernel_q4_hc_up_mix_M2048_I_D512_R4C64   # the bf16 mixer form (tests 1, 2)
     kernel_pf_moe_gemm_K2560_N1280_SILU kernel_pf_moe_gemm_K640_N2560)   # the batch walk (test 6's reference)
   add_test(NAME qwen4exp_pf_kernels_test COMMAND qwen4exp_pf_kernels_test)
@@ -3645,8 +3625,8 @@ endif()
 # model_type stub). cli_reject_qwen4exp_prefill (the --prefill refusal) is gone: this family prefills now.
 set(_q4_cfg ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4exp)
 # ==== Qwen3.8-Flash-Next prefill ==== (end) ====
-# the tensor-parallel prefill against pp's at --layers 18 on our RTN export, every expert resident
-# (B70_Q4EXP_RTN_SNAPSHOT): pp writes its prefill's rows, tp reads them (ctest -R qwen4exp_tp_prefill_, in this order).
+# the tensor-parallel prefill against pp's at --layers 18 on our export, every expert resident: pp writes its prefill's
+# rows, tp reads them (ctest -R qwen4exp_tp_prefill_, in this order).
 if(B70_Q4EXP AND B70_TP)
   set(B70_Q4EXP_TP_KERNELS kernel_gemv_M1_K2560_N8192_S1_L0_KS4 kernel_gemv_M1_K2560_N6656_S2_L0
     kernel_gemv_M1_K3072_N2560_S4_L0_TP kernel_gemv_i8w_M1_K2560_N124160 kernel_prep_gated_head_M1_GK8V24_SIG
@@ -3657,13 +3637,15 @@ if(B70_Q4EXP AND B70_TP)
     kernel_tp_argmax_M1_N124160_U124160_B0 kernel_tp_argmax_M1_N124160_U123917_B124160)
   set(B70_Q4EXP_TP_PREFILL_KERNELS kernel_pf_dequant_slab_K2560_N8192_L0 kernel_pf_int4_slab_K2560_N6656
     kernel_pf_int4_slab_K3072_N2560 kernel_pf_gdn_front_GK8V24_PL kernel_pf_gdn_conv_GK8V24_AB256
-    kernel_pf_gated_head_GK8V24_SIG_OB kernel_pf_gdn_conv_GK8V24 kernel_pf_gdn_intra_GK8V24 kernel_pf_gdn_scan_GK8V24_OB
+    kernel_pf_gated_head_GK8V24_SIG_OB kernel_pf_gdn_conv_GK8V24 kernel_pf_gdn_intra_GK8V24 kernel_pf_gdn_scan_GK8V24_OB kernel_pf_gdn_scan_GK8V24_OB_V16
     kernel_pf_gdn_front_GK8V24_PL_PB kernel_pf_gated_head_GK8V24_SIG_OB_PB
     kernel_pf_attn_prep_q16_Q12KV1 kernel_pf_attn_Q12KV1 kernel_pf_flash_attn_Q12KV1 kernel_q4_pf_sparse_attn_Q12KV1
-    kernel_pf_moe_q4gemm_K2560_N640_SILU_SHX kernel_pf_moe_q4gemm_K2560_N640_SILU_TBL_SHX kernel_pf_moe_q4gemm_K320_N2560_F32
-    kernel_pf_moe_q4gemm_K320_N2560_F32_TBL kernel_q4_pf_moe_combine_f32_E512_T10_D2560
-    kernel_q4_hc_combine_norm_M2048_S2 kernel_q4_hc_combine_norm_M2048_S2_NN kernel_q4_hc_combine_norm_M1_S2
-    kernel_q4_hc_combine_norm_M4096_S2 kernel_q4_hc_combine_norm_M4096_S2_NN kernel_pf_dequant_slab_K2560_N8192_L0_BS)
+    kernel_pf_moe_q4gemm_K2560_N640_SILU_SHX kernel_pf_moe_q4gemm_K2560_N640_SILU_TBL_SHX kernel_pf_moe_q4gemm_K320_N2560
+    kernel_pf_moe_q4gemm_K320_N2560_TBL kernel_q4_pf_moe_combine_tp_E512_T10_D2560
+    kernel_q4_hc_combine_norm_M2048_S2 kernel_q4_hc_combine_norm_M2048_S2_NN kernel_q4_hc_combine_norm_M1_B2
+    kernel_q4_hc_combine_norm_M2048_B2 kernel_q4_hc_combine_norm_M2048_B2_NN
+    kernel_q4_hc_combine_norm_M4096_S2 kernel_q4_hc_combine_norm_M4096_S2_NN
+    kernel_q4_hc_combine_norm_M4096_B2 kernel_q4_hc_combine_norm_M4096_B2_NN kernel_pf_dequant_slab_K2560_N8192_L0_BS)
   add_executable(qwen4exp_tp_prefill_test runtime/qwen4exp_tp_prefill_test.cc)
   b70_target_kernel_dir(qwen4exp_tp_prefill_test)
   target_include_directories(qwen4exp_tp_prefill_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
@@ -3678,7 +3660,7 @@ if(B70_Q4EXP AND B70_TP)
     add_dependencies(qwen4exp_tp_test ${B70_Q4EXP_PREFILL_KERNELS} ${B70_Q4EXP_TP_PREFILL_KERNELS})
   endif()
   foreach(mode pp tp)
-    add_test(NAME qwen4exp_tp_prefill_${mode}_test COMMAND qwen4exp_tp_prefill_test ${B70_Q4EXP_RTN_SNAPSHOT}
+    add_test(NAME qwen4exp_tp_prefill_${mode}_test COMMAND qwen4exp_tp_prefill_test ${B70_Q4EXP_SNAPSHOT}
       ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode} ${CMAKE_BINARY_DIR}/qwen4exp_tp_pf_rows.f32)
     set_tests_properties(qwen4exp_tp_prefill_${mode}_test PROPERTIES LABELS "checkpoint;qwen4exp;tp" SKIP_RETURN_CODE 77
       TIMEOUT 3600)
@@ -3696,9 +3678,9 @@ if(B70_Q4EXP AND B70_TP)
   add_dependencies(qwen4exp_pf_glue_test ${B70_Q4EXP_PREFILL_KERNELS} ${B70_Q4EXP_TP_PREFILL_KERNELS}
     kernel_q4_route_M1_E512_T10_N528_L256 kernel_pf_moe_q4gemm_K2560_N1280_SILU kernel_pf_moe_q4gemm_K2560_N1280_SILU_TBL
     kernel_pf_moe_q4gemm_K2560_N640_SILU kernel_pf_moe_q4gemm_K2560_N640_SILU_TBL
-    kernel_q4_pf_moe_E512_T10_D2560_I640_L256_C1 kernel_q4_pf_moe_combine_f32_E512_T10_D2560_C1
+    kernel_q4_pf_moe_E512_T10_D2560_I640_L256_C1 kernel_q4_pf_moe_combine_tp_E512_T10_D2560_C1
     kernel_pf_moe_q4gemm_K2560_N1280_SILU_SHX_DB kernel_pf_moe_q4gemm_K640_N2560_DB
-    kernel_pf_moe_q4gemm_K2560_N640_SILU_SHX_DB kernel_pf_moe_q4gemm_K320_N2560_F32_DB)
+    kernel_pf_moe_q4gemm_K2560_N640_SILU_SHX_DB kernel_pf_moe_q4gemm_K320_N2560_DB kernel_pf_gemm_T0_SILU)
   add_test(NAME qwen4exp_pf_glue_test COMMAND qwen4exp_pf_glue_test)
   set_tests_properties(qwen4exp_pf_glue_test PROPERTIES LABELS "qwen4exp;prefill" SKIP_RETURN_CODE 77 TIMEOUT 1800)
   # the GDN walk (gdn_chunk_q4: front _PL, scan _OB, head _SIG_OB) against the plain forms it
@@ -3765,8 +3747,8 @@ if(B70_TOKENIZER_ENABLED)
     ${B70_Q4EXP_TOKENIZER_JSON})
   # ... and the server over that template (mock engine and tokenizer, cli::qwen4exp::chat_options - b70-serve's
   # dispatch's options): ChatFormat Qwen, the prompt = transformers' render, two parallel Qwen XML calls back as
-  # OpenAI tool calls (buffered and streamed), reasoning on / off, both EOS ids stop, greedy without sampling fields
-  # (interim).
+  # OpenAI tool calls (buffered and streamed), reasoning on / off, both EOS ids stop, generation_config.json's
+  # sampling without sampling fields and greedy at temperature 0.
   add_executable(qwen4exp_server_test server/qwen4exp_server_test.cc)
   target_include_directories(qwen4exp_server_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
   target_link_libraries(qwen4exp_server_test PRIVATE b70_server b70_tokenizer)
@@ -3995,7 +3977,7 @@ if(B70_Q4EXP AND B70_MTP)
     add_test(NAME qwen4exp_moe_union_test COMMAND qwen4exp_moe_union_test)
     set_tests_properties(qwen4exp_moe_union_test PROPERTIES LABELS qwen4exp SKIP_RETURN_CODE 77 TIMEOUT 1800)
   endif()
-  # the MTP head under --parallel tp (GPU only; our RTN export, 18 layers): the plain run's
+  # the MTP head under --parallel tp (GPU only; our export, 18 layers): the plain run's
   # greedy ids, then the head's plain steps, loop at K 1..3 and a restored snapshot against them.
   if(B70_TP AND TARGET qwen4exp_tp_prefill_test)
     set(B70_Q4EXP_TP_MTP_KERNELS kernel_draft_prob_N124160_U124160 kernel_draft_prob_N124160_U123917)
@@ -4019,9 +4001,9 @@ if(B70_Q4EXP AND B70_MTP)
       ${CMAKE_SOURCE_DIR}/tests/runtime)
     target_link_libraries(qwen4exp_tp_mtp_test PRIVATE b70_qwen4exp_prefill b70_l0)
     add_dependencies(qwen4exp_tp_mtp_test ${B70_Q4EXP_TP_MTP_KERNELS} ${B70_Q4EXP_MTP_KERNELS} ${_q4mtp_reused}
-      ${B70_Q4EXP_TP_KERNELS})
+      ${B70_Q4EXP_TP_KERNELS} ${B70_Q4EXP_PREFILL_KERNELS} ${B70_Q4EXP_TP_PREFILL_KERNELS})   # (4): the prompt prefilled
     foreach(mode plain mtp)
-      add_test(NAME qwen4exp_tp_mtp_${mode}_test COMMAND qwen4exp_tp_mtp_test ${B70_Q4EXP_RTN_SNAPSHOT}
+      add_test(NAME qwen4exp_tp_mtp_${mode}_test COMMAND qwen4exp_tp_mtp_test ${B70_Q4EXP_SNAPSHOT}
         ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode} ${CMAKE_BINARY_DIR}/qwen4exp_tp_mtp_ids.u32)
       set_tests_properties(qwen4exp_tp_mtp_${mode}_test PROPERTIES LABELS "checkpoint;qwen4exp;tp" SKIP_RETURN_CODE 77
         TIMEOUT 3600)
@@ -5105,3 +5087,7 @@ target_include_directories(cpu_expert_q4_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${
 target_link_libraries(cpu_expert_q4_test PRIVATE b70_cpu b70_qwen4exp_loader)
 add_test(NAME cpu_expert_q4_test COMMAND cpu_expert_q4_test)
 set_tests_properties(cpu_expert_q4_test PROPERTIES LABELS cpu TIMEOUT 600)
+# tools/bench/served_bench.py (the README's code / prose / tool-call speeds): its stream and server-record timing and
+# its table on canned responses. Host only.
+add_test(NAME served_bench_test COMMAND python3 ${CMAKE_SOURCE_DIR}/tools/bench/test_served_bench.py)
+add_test(NAME readme_cells_test COMMAND python3 ${CMAKE_SOURCE_DIR}/tests/docs/test_readme_cells.py)

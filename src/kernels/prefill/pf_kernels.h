@@ -249,7 +249,8 @@ inline std::string pf_gemm_silu_variant(bool raster = false) {
 inline std::string pf_gemm_bf16c_variant(bool raster = false) {
   return raster ? "pf_gemm_T0_B16_R" : "pf_gemm_T0_B16";
 }
-// The same GEMM with Qwen3.8-Flash-Next's up-mix fin in the epilogue (HC_FIN): bf16 x out, the sums never stored.
+// The same GEMM with Qwen3.8-Flash-Next's up-mix fin in the epilogue (HC_FIN): bf16 x out, the sums never stored, the
+// gate read from a table (HC_SIG: one more argument after xn, loader::q4_hc_sig_table on the device).
 // Its work-group is 128 rows (WG_M 128): the grid's M is rows / kPfGemmHcFinM.
 inline constexpr unsigned kPfGemmHcFinM = 128;
 inline std::string pf_gemm_hcfin_variant(bool raster = false) {

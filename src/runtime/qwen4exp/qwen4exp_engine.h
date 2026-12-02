@@ -188,7 +188,7 @@ class Qwen4ExpEngine {
   void drop_next_handoff() { drop_next_ = true; }
   // The PLE table's device read-back at construction: pages checked (q4_ple_check).
   size_t ple_pages_checked() const { return ple_pages_checked_; }
-  // --ple-table ssd (the model loaded with its PLE reader): every step's PLE q rows are read from the drive right before
+  // --n-gram-location ssd (the model loaded with its PLE reader): every step's PLE q rows are read from the drive right before
   // its submit (the request's Q4PleStage; the rows whose ids exist earlier - the next token at commit, each draft as it
   // is made - are read ahead), and each prompt chunk's before its walk. On: after every step the card's ids_out rows
   // are read back and compared with the ids the host read (b70-decode's check; one small copy a step) - steps
@@ -200,7 +200,7 @@ class Qwen4ExpEngine {
   size_t expert_words_checked() const { return expert_words_checked_; }
 
   // --- prefill (defined in b70_qwen4exp_prefill) --------------------------------------------------------
-  // Runs `ids` from the current pos in chunks of `chunk` (0 = model().pf_rows: 2048 or 4096) through qwen4exp_prefill.h's
+  // Runs `ids` from the current pos in chunks of `chunk` (0 = prefill_chunk(ids.size())) through qwen4exp_prefill.h's
   // walk on every device, then decode's head on the last row: leaves pos += ids.size() on every device and the first
   // generated id pending in cur_token (Engine::prefill's contract). The state it writes (KV, compressed keys and tail
   // rings, GDN state and conv rings, the PLE rings) is decode's to a cosine bar (the GEMMs' sum orders, the chunked GDN,
@@ -211,21 +211,35 @@ class Qwen4ExpEngine {
   // the engine until reset(). With injected() on, the sparse rows read the lists set_prefill_injector's callback writes before
   // each chunk (q4_qsa_score / _select not launched).
   void prefill(const std::vector<uint32_t>& ids, uint32_t chunk = 0);
+  // The chunk rows a prompt of n ids takes: kPfC up to kPfC ids (one chunk either way; its walk leaves a wider scratch's
+  // tails lent) and, on two devices, from 2 x kPfCWide to 4 x kPfCWide ids - two to four pairs the devices overlap where
+  // kPfCWide rows make one or two (measured: pp 8k 3,748 -> 4,234 t/s, 12k 4,412 -> 4,695, 16k 4,845 -> 4,955; at 4k
+  // and 6k one kPfCWide chunk or pair stays faster, 3,719 / 3,554 against 3,217 / 3,474); else pf_long_chunk - at most
+  // kPfCWide under kPfLongFrom ids, whose walk leaves a wider scratch's far tails lent.
+  uint32_t prefill_chunk(size_t n) const {
+    if (n <= kPfC || (devices() == 2 && n >= 2 * size_t(kPfCWide) && n <= 4 * size_t(kPfCWide))) return kPfC;
+    return pf_long_chunk(n, model_.pf_rows);
+  }
   // Allocates every device's prefill scratch, Context and (two devices) the prefill link, and checks every binary the
   // walk binds exists; prefill() calls it. A CLI calls it before timing the first prefill.
   void prepare_prefill();
+  // Every layer's host-memory experts read once on each device's read-ahead copy list, all devices at once, waited
+  // for, then the lend refilled (the read went through the buffers it lends); the ms it took. Without it the first
+  // prefill after a load pays the first reads of the mirrors: b70-serve calls it last at load, as under tp.
+  double read_host_experts();
   // Launches every device's prefill Context has appended since it was made (0 before the first prefill).
   size_t prefill_launches() const;
   size_t prefill_launches(uint32_t dev) const;
   bool prefill_ready() const { return pf_bytes_ != 0; }
-  // u32 [layers][pf_rows][32]: every layer's route rows of the last chunk (rows [0, C) written; pf_route_at), each
+  // u32 [layers][walk rows][32]: every layer's route rows of the last chunk (rows [0, C) written; pf_route_at at the last
+  // prefill's walk rows: at most kPfCWide, or pf_rows under a wider chunk), each
   // layer's from the device holding it. Throws before the first prefill.
   std::vector<uint32_t> read_prefill_routes();
-  // QSA layer `layer`'s selection rows of the last chunk, u32 [pf_rows][kListRow] (positions [0, count), the count at
+  // QSA layer `layer`'s selection rows of the last chunk, u32 [walk rows][kListRow] (positions [0, count), the count at
   // kCountWord; rows [0, C) written, the dense rows' identity lists only when the chunk had sparse rows - or the
   // injected rows when injected() is on).
   std::vector<uint32_t> read_prefill_selection(uint32_t layer);
-  // fp32 [pf_rows][max_len / 4]: the last chunk's rows' block scores in the LAST QSA layer (read_last_qsa_scores' rule;
+  // fp32 [walk rows][max_len / 4]: the last chunk's rows' block scores in the LAST QSA layer (read_last_qsa_scores' rule;
   // rows [0, C) written when the chunk had sparse rows).
   std::vector<float> read_prefill_last_qsa_scores();
   // The injected run on prefill (debug input): with injected() on, before each chunk the engine calls
@@ -234,11 +248,12 @@ class Qwen4ExpEngine {
   using PrefillInjector = std::function<void(uint32_t qsa_index, uint32_t pos, uint32_t rows, uint32_t* lists)>;
   void set_prefill_injector(PrefillInjector f) { pf_inject_ = std::move(f); }
   // block (runtime::Engine::kBlock); prefix cache hooks into the chunk walk: with a hook set every
-  // chunk ends at a block end or at the prompt end (runtime::prefill_chunk_rows), and the hook is called on the host
-  // after each chunk whose end is a multiple of kBlock (pos == end_pos, n_active 0 on every device; on two cards device
-  // 0 may already run the next chunk - save_state / save_kv read the block end's state all the same) and once at the
-  // prompt end (the first generated id in cur_token). On two cards the chunks run in pairs, and only a pair's
-  // end is hooked (a block end inside a pair is not: no moment holds its state), as under tp.
+  // chunk ends at a multiple of its stride, at the prompt's last block end below its end, or at the prompt end, and
+  // the hook runs at each snapshot point (pos == end_pos, n_active 0 on every device) while the devices run the next
+  // chunk (two cards: the next pair) - save_state reads the state the walk copied there, save_kv the rows below it -
+  // and once at the prompt end (the first generated id in cur_token, every device idle). One card hooks each chunk's
+  // end before the prompt's; two cards walk pairs and hook a pair's end, and inside a pair the prompt's last block end
+  // or the last chunk start kPrefillTail positions back, as under tp.
   static constexpr uint32_t kBlock = 2048;
   using BlockHook = std::function<void(uint32_t end_pos, bool is_block_end)>;
   void set_block_hook(BlockHook hook) { block_hook_ = std::move(hook); }
@@ -387,7 +402,7 @@ class Qwen4ExpEngine {
   CapturedStep& active(uint32_t dev) const;
   // One step over every device's list `lists[dev]` (the hand-off, the bounds, the Control mirror) - step_once's
   // body; the plain step, the verify lists.
-  // `wide`: a wide-form list (its rows' ids in Control::wide_cur; --ple-table ssd stages them from there).
+  // `wide`: a wide-form list (its rows' ids in Control::wide_cur; --n-gram-location ssd stages them from there).
   void submit(const std::vector<CapturedStep*>& lists, bool wide = false);
   // a snapshot run's device bytes (the GDN state's live slot with the MTP head).
   uint8_t* snap_ptr(const SnapRun& r) const;
@@ -431,7 +446,7 @@ class Qwen4ExpEngine {
     bool rings = false;       // the last verify was a wide-form list: its commit runs the commit list
     std::vector<uint32_t> draft_ids;
     [[=gs::Outside("pinned host memory: outside the device plan")]] std::unique_ptr<l0::Mem> host_rows;
-    std::unique_ptr<Q4PleStage> ple;   // --ple-table ssd: the request's staged PLE rows (null: the table in host memory)
+    std::unique_ptr<Q4PleStage> ple;   // --n-gram-location ssd: the request's staged PLE rows (null: the table in host memory)
     std::unique_ptr<l0::SyncEvent> ple_ready;   // and the event its lists wait on before the gather (the host signals it)
   };
   std::vector<std::unique_ptr<Seq>> seqs_;
@@ -456,8 +471,8 @@ class Qwen4ExpEngine {
   size_t ple_pages_checked_ = 0, expert_words_checked_ = 0;
   bool ple_check_ = false;
   uint64_t ple_checked_ = 0, ple_mismatched_ = 0;
-  // --ple-table ssd: the prompt chunks' staged PLE rows, a slot each (host [C][16][160]; lazy)
-  [[=gs::Outside("--ple-table ssd: the prompt chunks' staged PLE rows, host memory outside the device plan")]]
+  // --n-gram-location ssd: the prompt chunks' staged PLE rows, a slot each (host [C][16][160]; lazy)
+  [[=gs::Outside("--n-gram-location ssd: the prompt chunks' staged PLE rows, host memory outside the device plan")]]
   std::vector<std::unique_ptr<l0::Mem>> ple_chunks_;
   double last_tok_per_s_ = 0.0, last_gen_ms_ = 0.0, last_fence_ms_ = 0.0;
   BlockHook block_hook_;           // empty = no hook (uniform chunks)
@@ -478,9 +493,22 @@ class Qwen4ExpEngine {
   std::function<bool(bool apply)> pf_lend_;
   // set by prepare_prefill - the lent experts back as the load left them (reset_to_load)
   std::function<void()> pf_unlend_;
-  // Inside a mid-prompt block hook on two cards: device 0's state runs at the block end (host; save_state reads them
-  // there, and nothing settles the prefill lists - device 0 may run the next chunk). Null otherwise.
+  // Inside a mid-prompt block hook: the state at the hook's point, save_state's image with the drafter's ring (host;
+  // save_state copies it from there, and nothing settles the prefill lists - the devices run the next chunks). Null
+  // otherwise.
   const uint8_t* pf_shadow_ = nullptr;
+  // inside such a hook: each device's read ahead list (the copy engine), save_kv's copies appended after the copies on
+  // it and not waited for - the prefill waits for the lists before it returns
+  std::vector<ze_command_list_handle_t> pf_kv_;
+  // The state at `pos` as copies into a host image of save_state's layout (the drafter's ring not among them), each
+  // tagged with the layer whose walk last writes it before a later chunk does (a GDN layer's state and conv rows, a QSA
+  // layer's open block, the PLE layer's ids and ring; the MTP head's: d.layers, the chunk's tail).
+  struct ShadowCopy {
+    uint32_t device, layer;
+    const uint8_t* dev;
+    size_t at, bytes;
+  };
+  std::vector<ShadowCopy> shadow_copies(uint32_t pos) const;
   // the prefill state, lazy; declared LAST so it (its Contexts, kernels, recordings and link) is destroyed
   // before the buffers it points into. The deleter is set where the state is made (b70_qwen4exp_prefill), so this
   // header names no prefill symbol. pf_dev_bytes_: each device's prefill scratch + prefill link, for memory_use().

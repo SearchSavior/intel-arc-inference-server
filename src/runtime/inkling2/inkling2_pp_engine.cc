@@ -41,7 +41,8 @@ PpEngine::PpEngine(l0::Context& card0, l0::Context& card1, const loader::Inkling
   if (prefill_rows)
     prompt_lists_ = {std::make_unique<l0::CmdList>(l0::CmdList::immediate_async(card0)),
                      std::make_unique<l0::CmdList>(l0::CmdList::immediate_copy(card0)),
-                     std::make_unique<l0::CmdList>(l0::CmdList::immediate_async(card1))};
+                     std::make_unique<l0::CmdList>(l0::CmdList::immediate_async(card1)),
+                     std::make_unique<l0::CmdList>(l0::CmdList::immediate_copy(card1))};
 }
 
 PpEngine::~PpEngine() {   // never free buffers under a running list
@@ -290,8 +291,7 @@ void PpEngine::in_host_order(const std::array<Engine*, 2>& cards,
 void PpEngine::save_state(void* host) {
   const std::array<Engine*, 2> cards{cards_[0].get(), cards_[1].get()};
   const uint32_t pos = shadow_ >= 0 ? shadow_pos_ : position();
-  std::array<l0::CmdList, 2> lists{l0::CmdList::immediate_async(cards[0]->ctx_),
-                                   l0::CmdList::immediate_async(cards[1]->ctx_)};
+  const std::array<l0::CmdList*, 2> lists = snapshot_lists();
   auto* h = static_cast<std::byte*>(host);
   in_host_order(cards, {cards[0]->state_runs(pos), cards[1]->state_runs(pos)},
                 [&](uint32_t c, const Engine::SnapRun& r, size_t own) {
@@ -299,14 +299,15 @@ void PpEngine::save_state(void* host) {
                     std::memset(h, 0, r.bytes);
                   } else if (shadow_ >= 0) {
                     const auto& shadow = *cards[c]->buffers_.handoff.snapshot_shadow;
-                    lists[c].copy(h, static_cast<const std::byte*>(shadow.ptr()) + shadow_ * shadow.size() / 2 + own,
-                                  r.bytes);
+                    lists[c]->copy(h, static_cast<const std::byte*>(shadow.ptr()) + shadow_ * shadow.size() / 2 + own,
+                                   r.bytes);
                   } else {
-                    lists[c].copy(h, static_cast<const std::byte*>(r.mem->ptr()) + r.offset, r.bytes);
+                    lists[c]->copy(h, static_cast<const std::byte*>(r.mem->ptr()) + r.offset, r.bytes);
                   }
                   h += r.bytes;
                 });
-  for (auto& l : lists) l.host_synchronize();
+  if (shadow_ < 0)
+    for (auto* l : lists) l->host_synchronize();
 }
 
 void PpEngine::load_state(const void* host, uint32_t pos) {
@@ -330,15 +331,21 @@ void PpEngine::load_state(const void* host, uint32_t pos) {
 
 void PpEngine::save_kv(uint32_t begin, uint32_t end, void* host) {
   const std::array<Engine*, 2> cards{cards_[0].get(), cards_[1].get()};
-  std::array<l0::CmdList, 2> lists{l0::CmdList::immediate_async(cards[0]->ctx_),
-                                   l0::CmdList::immediate_async(cards[1]->ctx_)};
+  const std::array<l0::CmdList*, 2> lists = snapshot_lists();
   auto* h = static_cast<std::byte*>(host);
   in_host_order(cards, {cards[0]->kv_runs(begin, end), cards[1]->kv_runs(begin, end)},
                 [&](uint32_t c, const Engine::SnapRun& r, size_t) {
-                  lists[c].copy(h, static_cast<const std::byte*>(r.mem->ptr()) + r.offset, r.bytes);
+                  lists[c]->copy(h, static_cast<const std::byte*>(r.mem->ptr()) + r.offset, r.bytes);
                   h += r.bytes;
                 });
-  for (auto& l : lists) l.host_synchronize();
+  if (shadow_ < 0)
+    for (auto* l : lists) l->host_synchronize();
+}
+
+std::array<l0::CmdList*, 2> PpEngine::snapshot_lists() {
+  if (shadow_ >= 0) return {prompt_lists_[1].get(), prompt_lists_[3].get()};   // the prompt pass's copy engines
+  for (uint32_t c = 0; c < 2; ++c) snapshot_own_[c].emplace(l0::CmdList::immediate_async(cards_[c]->ctx_));
+  return {&*snapshot_own_[0], &*snapshot_own_[1]};
 }
 
 void PpEngine::load_kv(uint32_t begin, uint32_t end, const void* host) {
@@ -390,8 +397,8 @@ uint32_t PpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
   std::vector<uint32_t> hooked;   // the mid-prompt block ends
   for (const auto& c : chunks)
     if (block_hook_ && c.position + c.rows < end && (c.position + c.rows) % kBlock == 0) hooked.push_back(c.position + c.rows);
-  // Events: ready / sent / taken a chunk, then card 0's and card 1's `shadowed` a hook.
-  const auto n = uint32_t(chunks.size()), events = 3 * n + 2 * uint32_t(hooked.size());
+  // Events: ready / sent / taken a chunk, then card 0's and card 1's `shadowed` and `stored` a hook.
+  const auto n = uint32_t(chunks.size()), events = 3 * n + 4 * uint32_t(hooked.size());
   const uint64_t bound = prefill_timeout_ns_ * n;   // the host waits for up to the whole prompt, a bound a chunk
   if (!chunk_events_ || chunk_events_->size() < events)
     chunk_events_ = std::make_unique<l0::SyncEventPool>(e0.ctx_, std::vector<const l0::Context*>{&e0.ctx_, &e1.ctx_},
@@ -401,7 +408,9 @@ uint32_t PpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
   const auto ready = [&](uint32_t j) { return pool.handle(3 * j); };
   const auto sent = [&](uint32_t j) { return pool.handle(3 * j + 1); };
   const auto taken = [&](uint32_t j) { return pool.handle(3 * j + 2); };
-  const auto shadowed = [&](uint32_t h, uint32_t c) { return 3 * n + 2 * h + c; };
+  const auto shadowed = [&](uint32_t h, uint32_t c) { return 3 * n + 4 * h + c; };
+  const auto stored_on = [&](uint32_t h, uint32_t c) { return pool.handle(3 * n + 4 * h + 2 + c); };
+  auto& copy1 = *prompt_lists_[3];
   // Card c's state at block end h into shadow h % 2. A list never waits on an event the host signals (the driver may
   // resolve such a wait on the host while appending): the host appends block end h's copies only after it stored
   // block end h - 2 out of that shadow.
@@ -409,6 +418,7 @@ uint32_t PpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
     Engine& e = *cards_[c];
     const auto& mem = *e.buffers_.handoff.snapshot_shadow;
     auto* to = static_cast<std::byte*>(mem.ptr()) + (h % 2) * (mem.size() / 2);
+    if (h >= 2) list.wait_event(stored_on(h - 2, c));   // the copies of block end h - 2 out of this shadow
     for (const auto& r : e.state_runs(hooked[h])) {
       if (!r.zero) list.copy(to, static_cast<const std::byte*>(r.mem->ptr()) + r.offset, r.bytes);
       to += r.bytes;
@@ -421,6 +431,7 @@ uint32_t PpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
     cx0.host_synchronize(prefill_timeout_ns_);
     copy.host_synchronize(prefill_timeout_ns_);
     cx1.host_synchronize(prefill_timeout_ns_);
+    copy1.host_synchronize(prefill_timeout_ns_);
   };
   // Mid-prompt hook h, while the next chunks run: save_state reads the shadow, save_kv the final rows.
   uint32_t stored = 0;   // the hooks called
@@ -442,6 +453,8 @@ uint32_t PpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
       throw;
     }
     shadow_ = -1;
+    copy.barrier_signal(stored_on(h, 0));   // shadow h % 2 is free again
+    copy1.barrier_signal(stored_on(h, 1));
     for (auto& e : cards_) e->committed_ = base;
   };
   for (uint32_t j = 0, h = 0; j < n; ++j) {
@@ -465,7 +478,7 @@ uint32_t PpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
   }
   while (stored < hooked.size()) store();
   if (!cx1.host_synchronize(bound) || !copy.host_synchronize(bound) ||
-      !cx0.host_synchronize(bound)) {
+      !cx0.host_synchronize(bound) || !copy1.host_synchronize(bound)) {
     drain();
     fail("the prompt pass did not finish within " + std::to_string(bound / 1000000) + " ms");
   }

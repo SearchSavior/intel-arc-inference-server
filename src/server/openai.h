@@ -47,8 +47,7 @@ struct BadRequest : std::runtime_error {
 
 Request parse_request(const std::string& body, bool chat);
 // with the model's sampling defaults - what a request that names no temperature / top_p /
-// top_k samples with (b70-serve sets them for Kolibri-1 from generation_config.json; every other model
-// keeps Sampling{}: greedy unless the request says otherwise, exactly as before). The two-argument form
+// top_k samples with (b70-serve sets them for every model from its generation_config.json). The two-argument form
 // is this one with Sampling{}.
 Request parse_request(const std::string& body, bool chat, const Sampling& defaults);
 // generation_config.json's sampling fields as defaults: do_sample true -> sampled (greedy when it is
@@ -71,6 +70,9 @@ struct Usage {
   uint32_t prompt_tokens = 0;
   uint32_t completion_tokens = 0;
   uint32_t cached_tokens = 0;  // chat: usage.prompt_tokens_details.cached_tokens
+  // chat: usage.completion_tokens_details.reasoning_tokens - the generated ids up to the last one whose text was
+  // reasoning (0 when none was); the answer is the ids after them.
+  uint32_t reasoning_tokens = 0;
 };
 
 std::string completion_body(const Request& r, const std::string& id, uint64_t created,

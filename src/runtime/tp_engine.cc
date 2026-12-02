@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "l0/error.h"
 #include "model/qwen35.h"
 #include "runtime/pipeline_place.h"
 #include "runtime/tp_engine_card.h"
@@ -388,27 +389,49 @@ size_t TpEngine::kv_bytes(uint32_t n_pos) const {
   return model::kTpSize * 2 * cd(0).persist.kv_lay.pos_bytes() * size_t(cd(0).model.desc->fa_layers) * n_pos + head;
 }
 
+namespace {
+// `rows` rows of `width` bytes from src (rows `src_pitch` apart) to dst (rows `dst_pitch` apart), appended to `l`.
+void copy_rows(l0::CmdList& l, void* dst, size_t dst_pitch, const void* src, size_t src_pitch, size_t width,
+               size_t rows) {
+  const ze_copy_region_t region{0, 0, 0, uint32_t(width), uint32_t(rows), 0};   // depth 0: a 2D copy
+  ZE_CHECK(zeCommandListAppendMemoryCopyRegion(l.handle(), dst, &region, uint32_t(dst_pitch), 0, src, &region,
+                                               uint32_t(src_pitch), 0, nullptr, 0, nullptr));
+}
+}  // namespace
+
+l0::CmdList& TpEngine::snap_copy(uint32_t card) const {
+  if (snap_copy_.empty())
+    for (uint32_t r = 0; r < model::kTpSize; ++r) snap_copy_.push_back(l0::CmdList::immediate_copy(cd(r).ctx));
+  return snap_copy_[card];
+}
+
+// The one-card layout (tp::gather_state's) written straight from each card by 2D copies on its copy engine, both cards
+// at once: each layer's GDN heads and each conv row's q / k / v parts are card 0's then card 1's. Through a pageable
+// staging and the host's gather a snapshot cost 181 ms on Qwen3.8-27B.
 void TpEngine::save_state(void* host) const {
   const_cast<TpEngine*>(this)->flush_projection();   // the logical session is unchanged (Engine::save_state's rule)
-  std::array<std::vector<uint8_t>, 2> gdn, conv;
-  const uint8_t* gp[2];
-  const uint8_t* cp[2];
+  const model::ModelDesc& d = *cd(0).model.desc;
+  constexpr size_t kD = model::Qwen35::kGdnHeadDim;
+  const size_t card_layer = size_t(d.gdn_v_heads) * kD * kD * 4;
+  const size_t kq = size_t(d.gdn_k_heads) * kD * 2, v = size_t(d.gdn_v_heads) * kD * 2;   // bytes, bf16
+  const size_t card_row = 2 * kq + v, rows = size_t(d.gdn_layers) * PersistentDims::kConvRing;
+  auto* h = static_cast<uint8_t*>(host);
+  uint8_t* conv = h + model::kTpSize * d.gdn_layers * card_layer;
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
-    const PersistentBuffers& p = cd(r).persist;
-    gdn[r].resize(p.gdn_state.size());
-    conv[r].resize(p.conv_ring.size());
+    l0::CmdList& l = snap_copy(r);
     // the LIVE GDN slot (after a commit it may be one of the head's speculative slots, Engine's rule).
-    cd(r).imm.copy(gdn[r].data(), cd(r).live_gdn(), p.gdn_state.size());
-    cd(r).imm.copy(conv[r].data(), p.conv_ring.ptr(), p.conv_ring.size());
-    gp[r] = gdn[r].data();
-    cp[r] = conv[r].data();
+    for (uint32_t layer = 0; layer < d.gdn_layers; ++layer)
+      l.copy(h + (2 * size_t(layer) + r) * card_layer, cd(r).live_gdn() + layer * card_layer, card_layer);
+    const uint8_t* ring = cd(r).persist.conv_ring.as<uint8_t>();
+    for (const auto& [off, bytes] : {std::pair<size_t, size_t>{0, kq}, {kq, kq}, {2 * kq, v}})
+      copy_rows(l, conv + 2 * off + r * bytes, 2 * card_row, ring + off, card_row, bytes, rows);
   }
-  tp::gather_state(*cd(0).model.desc, gp, cp, static_cast<uint8_t*>(host));
   if (mtp_) {   // the head's hidden row, card 0's (the cards' are the same bytes)
-    const size_t off = state_bytes() - hid_bytes(*cd(0).model.desc);
-    cd(0).imm.copy(static_cast<uint8_t*>(host) + off, cd(0).mtp->hh.ptr(), hid_bytes(*cd(0).model.desc));
+    const size_t off = state_bytes() - hid_bytes(d);
+    snap_copy(0).copy(h + off, cd(0).mtp->hh.ptr(), hid_bytes(d));
   }
-  if (drafter_) drafter_->save_ring(static_cast<uint8_t*>(host) + state_bytes() - drafter_->ring_bytes());
+  for (uint32_t r = 0; r < model::kTpSize; ++r) snap_copy(r).host_synchronize();
+  if (drafter_) drafter_->save_ring(h + state_bytes() - drafter_->ring_bytes());
 }
 
 void TpEngine::load_state(const void* host, uint32_t pos) {
@@ -479,40 +502,46 @@ std::vector<KvRun> card_kv_runs(const l0::Mem& k, const l0::Mem& v, const KvLayo
 }
 }  // namespace
 
+// The one-card layout (tp::gather_kv's, with MTP tp::splice_head_kv's) written straight from each card by 2D copies:
+// every row (and int8 scale row) of a position is card 0's kv heads then card 1's, so card r's run of `unit`-byte rows
+// at offset `at` of its own save_kv layout lands at 2 x at + r x unit of the gathered tensors.
 void TpEngine::save_kv(uint32_t begin, uint32_t end, void* host) const {
   if (begin > end || end > max_len_)
     throw std::runtime_error("runtime::TpEngine::save_kv: range [" + std::to_string(begin) + ", " +
                              std::to_string(end) + ") is not within [0, max_len " + std::to_string(max_len_) + ")");
   if (begin == end) return;
   const uint32_t n = end - begin;
-  std::array<std::vector<uint8_t>, 2> card;
-  const uint8_t* ptrs[2];
+  const model::ModelDesc& d = *cd(0).model.desc;
+  auto* h = static_cast<uint8_t*>(host);
+  const KvLayout& lay = cd(0).persist.kv_lay;
+  const size_t rows = size_t(lay.layers) * n * lay.row_bytes();   // one tensor's rows on one card
+  const size_t tensor = rows + size_t(lay.layers) * n * (lay.form == KvCache::Int8 ? lay.scale_row_bytes() : 0);
+  // with MTP each gathered tensor is followed by the head's layer, rows after rows and scales after scales
+  tp::KvSplit ks{};
+  if (mtp_) ks = tp::kv_split(d.fa_layers, model::kTpSize * d.fa_kv_heads, cd(0).mtp->kv_lay.kv_heads, kv_, n);
+  const size_t out_tensor = 2 * tensor + ks.head_tensor();
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
     const PersistentBuffers& p = cd(r).persist;
-    card[r].resize(2 * size_t(p.kv_lay.layers) * n * p.kv_lay.pos_bytes());
-    uint8_t* h = card[r].data();
+    size_t at = 0;   // in the card's own layout
     for (const KvRun& run : card_kv_runs(p.kv_k, p.kv_v, p.kv_lay, begin, end)) {
-      cd(r).imm.copy(h, run.dev, run.bytes);
-      h += run.bytes;
+      const size_t t = at / tensor, in = at % tensor;
+      const size_t unit = in < rows ? p.kv_lay.row_bytes() : p.kv_lay.scale_row_bytes();
+      uint8_t* dst = h + t * out_tensor + 2 * in + (in < rows ? 0 : ks.rows_head) + r * unit;
+      copy_rows(snap_copy(r), dst, 2 * unit, run.dev, unit, unit, run.bytes / unit);
+      at += run.bytes;
     }
-    ptrs[r] = card[r].data();
   }
-  const model::ModelDesc& d = *cd(0).model.desc;
-  if (!mtp_) {
-    tp::gather_kv(d, kv_, n, ptrs, static_cast<uint8_t*>(host));
-    return;
+  if (mtp_) {   // the head's layer (card 0's)
+    const MtpBuffers& m = *cd(0).mtp;
+    size_t at = 0;
+    for (const KvRun& run : card_kv_runs(m.kv_k, m.kv_v, m.kv_lay, begin, end)) {
+      const size_t t = at / ks.head_tensor(), in = at % ks.head_tensor();
+      uint8_t* dst = h + t * out_tensor + 2 * rows + (in < ks.rows_head ? in : ks.scales_main + in);
+      snap_copy(0).copy(dst, run.dev, run.bytes);
+      at += run.bytes;
+    }
   }
-  // the FA layers gathered, the head's layer (card 0's) spliced in after them - Engine's MTP layout.
-  const MtpBuffers& m = *cd(0).mtp;
-  const tp::KvSplit ks = tp::kv_split(d.fa_layers, model::kTpSize * d.fa_kv_heads, m.kv_lay.kv_heads, kv_, n);
-  std::vector<uint8_t> main(2 * ks.main_tensor()), head(2 * ks.head_tensor());
-  tp::gather_kv(d, kv_, n, ptrs, main.data());
-  uint8_t* h = head.data();
-  for (const KvRun& run : card_kv_runs(m.kv_k, m.kv_v, m.kv_lay, begin, end)) {
-    cd(0).imm.copy(h, run.dev, run.bytes);
-    h += run.bytes;
-  }
-  tp::splice_head_kv(ks, main.data(), head.data(), static_cast<uint8_t*>(host));
+  for (uint32_t r = 0; r < model::kTpSize; ++r) snap_copy(r).host_synchronize();
 }
 
 void TpEngine::load_kv(uint32_t begin, uint32_t end, const void* host) {

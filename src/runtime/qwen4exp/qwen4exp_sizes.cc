@@ -342,10 +342,15 @@ size_t pf_int8_bytes(const model::Qwen4ExpDesc& d, uint32_t rows) {
 }
 size_t prefill_state(const model::Qwen4ExpDesc& d, uint32_t devices, uint32_t dev, uint32_t max_len, uint32_t rows) {
   return prefill_sizes(d, max_len, rows).total() +
-         (devices > 1 ? pf_link_bytes(d, dev, rows) + pf_pair_bytes(d, rows) : 0) + pf_ring_bytes(d) +
+         (devices > 1 ? pf_link_bytes(d, dev, rows) + pf_pair_bytes(d, rows) : 0) + pf_ring_bytes(d, 0) +
          pf_int8_bytes(d, rows);
 }
-size_t pf_ring_bytes(const model::Qwen4ExpDesc& d) { return 2 * kPfRingBytes + size_t(d.layers) * 2 * d.experts * 8; }
+size_t pf_ring_bytes(const model::Qwen4ExpDesc& d, size_t buffer) {
+  return 2 * buffer + size_t(d.layers) * 2 * d.experts * 8;
+}
+size_t pf_ring_buffer(const model::Qwen4ExpDesc& card, uint32_t resident) {
+  return size_t(card.experts - resident) * (loader::q4_gate_up_block_bytes(card) + loader::q4_down_block_bytes(card));
+}
 
 std::vector<size_t> pp_layer_bytes(const model::Qwen4ExpDesc& d, uint32_t max_len) {
   std::vector<size_t> v(d.layers);
@@ -560,6 +565,20 @@ double ExpertBudget::f() const {
   return std::min(1.0, double(sum) / double(routed_total));
 }
 
+namespace {
+// The prompt pass's read ahead out of device `dev`'s cache: two buffers of one layer's misses (pf_ring_buffer) at the
+// largest count a layer n with layers x n + 2 x (experts - n) experts within it (none left: the cache is 0 and the
+// buffers its whole misses - the plan with the tier does not fit).
+void ring_out_of_cache(ExpertBudget& b, uint32_t dev) {
+  const size_t L = b.end[dev] - b.first[dev], E = b.experts, x = b.expert_bytes;
+  const auto cost = [&](size_t n) { return (L * n + 2 * (E - n)) * x; };
+  size_t n = std::min(E, b.cache[dev] / (L * x));   // the count without the buffers: at least the answer
+  while (n > 0 && cost(n) > b.cache[dev]) --n;
+  b.ring[dev] = (E - n) * x;
+  b.cache[dev] = cost(n) > b.cache[dev] ? 0 : b.cache[dev] - 2 * b.ring[dev];
+}
+}  // namespace
+
 ExpertBudget expert_budget(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t max_len,
                            bool int8_head, bool mtp, bool prefill,
                            const std::array<size_t, kPpDevices>& device_bytes, size_t reserve, uint32_t pf_rows,
@@ -598,6 +617,7 @@ ExpertBudget expert_budget(const model::Qwen4ExpDesc& d, const model::Q4Placemen
     b.non_routed[dev] = total - routed;
     const size_t used = b.non_routed[dev] + reserve;
     b.cache[dev] = used >= device_bytes[dev] ? 0 : device_bytes[dev] - used;
+    if (prefill) ring_out_of_cache(b, dev);
   }
   return b;
 }
@@ -753,6 +773,11 @@ void apply_tier(std::vector<DevicePlan>& p, const model::Qwen4ExpDesc& d, const 
     dp.host_experts = size_t(dp.routed_experts - dp.vram_experts) * eb;
     dp.weights -= dp.host_experts;
     dp.model -= dp.host_experts;
+    if (dp.prefill_scratch > 0) {   // the read ahead's two buffers: the layer with the most misses
+      uint32_t lo = d.experts;
+      for (uint32_t l = dp.first; l < dp.end; ++l) lo = std::min(lo, t.n_vram(l));
+      dp.prefill_scratch += 2 * pf_ring_buffer(d, lo);
+    }
   }
 }
 
@@ -786,13 +811,14 @@ size_t tp_crossing_bytes(const model::Qwen4ExpDesc& one, bool mtp, bool draft_ct
 
 TpPfDevSizes tp_pf_dev_sizes(const model::Qwen4ExpDesc& one, uint32_t rows, bool head) {
   // kTpPfChunks chunks in flight - each its fold slots, every one past the first its residual rows, inject weights and
-  // selection rows of one QSA layer (the indexer split by rows)
+  // selection rows of one QSA layer (the indexer split by rows) and x rows (the gated residuals split by rows)
   TpPfDevSizes s;
   s.fold = size_t(kTpPfChunks) * 2 * 2 * rows * one.hidden * 4;
-  s.yf = size_t(pf_tiles(one, rows)) * kPfTm * one.hidden * 4;
+  s.yf = size_t(pf_tiles(one, rows)) * kPfTm * one.hidden * 2;   // the down's bf16 rows
   s.H1 = size_t(kTpPfChunks - 1) * rows * one.hc_n() * 2;
   s.inj1 = size_t(kTpPfChunks - 1) * rows * one.hc * 4;
   s.lists1 = size_t(kTpPfChunks - 1) * rows * kListRow * 4;
+  s.x1 = size_t(kTpPfChunks - 1) * rows * one.hidden * 2;
   if (head) {   // the head's pass on its card
     s.mtp_R = mtp_prefill_R_bytes(one, rows);
     s.mtp_part = size_t(rows) * pf_ld(one.qkvg_n()) * 4;
@@ -802,7 +828,7 @@ TpPfDevSizes tp_pf_dev_sizes(const model::Qwen4ExpDesc& one, uint32_t rows, bool
 }
 
 size_t tp_prefill_bytes(const model::Qwen4ExpDesc& one, uint32_t rows) {
-  return gs::bytes(tp_pf_dev_sizes(one, rows, false)) + pf_ring_bytes(one);
+  return gs::bytes(tp_pf_dev_sizes(one, rows, false));
 }
 
 size_t tp_drafter_head_bytes(const model::Qwen4ExpDesc& one) { return loader::q4_lm_head_bytes(one, true); }
@@ -887,6 +913,7 @@ ExpertBudget tp_expert_budget(const model::Qwen4ExpDesc& one, const model::Q4Pla
     b.non_routed[r] = dp[r].total() - routed;
     const size_t used = b.non_routed[r] + reserve;
     b.cache[r] = used >= device_bytes[r] ? 0 : device_bytes[r] - used;
+    if (prefill) ring_out_of_cache(b, r);
   }
   return b;
 }
@@ -924,10 +951,11 @@ double tp_card_f(const ExpertBudget& b, uint32_t rank) {
 }
 
 // --- the prompt pass's chunk rows ------------------------------------------------------------------------------
-size_t pf_lend_bytes(const model::Qwen4ExpDesc& c, uint32_t max_len, uint32_t rows, const model::Qwen4ExpDesc* tp_one) {
+size_t pf_lend_bytes(const model::Qwen4ExpDesc& c, uint32_t max_len, uint32_t rows, const model::Qwen4ExpDesc* tp_one,
+                     size_t ring, bool pair) {
   const PrefillSizes s = prefill_sizes(c, max_len, rows);   // lend_regions' list (qwen4exp_prefill.cc)
   size_t b = s.xg + s.w + s.h + s.partials + s.slab + s.gdn + s.o + s.q16 + s.attn_out + s.idx_f32 + s.xn + s.x +
-             s.down_f32 + s.y + 2 * kPfRingBytes;
+             s.down_f32 + s.y + 2 * ring;
   if (tp_one) {   // the chunks' fold slots and the down GEMM's rows (qwen4exp_tp_prefill.cc's lent regions)
     const TpPfDevSizes t = tp_pf_dev_sizes(*tp_one, rows, false);
     b += t.fold + t.yf;
@@ -937,6 +965,10 @@ size_t pf_lend_bytes(const model::Qwen4ExpDesc& c, uint32_t max_len, uint32_t ro
       b += (t.H1 - tn.H1) + (t.lists1 - tn.lists1) + (s.H - n.H) + (s.idx_q - n.idx_q) + (s.scores - n.scores) +
            (s.lists - n.lists) + (s.ab - n.ab) + (s.logits - n.logits);
     }
+  } else if (rows > kPfC) {   // the prompt-only rows past a kPfC-row walk's bytes, and the pair's own rows'
+    const PrefillSizes n = prefill_sizes(c, max_len, kPfC);
+    b += (s.H - n.H) + (s.idx_q - n.idx_q) + (s.ab - n.ab) + (s.logits - n.logits) +
+         (pair ? pf_pair_bytes(c, rows) - pf_pair_bytes(c, kPfC) : 0);
   }
   return b;
 }
@@ -947,24 +979,25 @@ PfChunkChoice pf_chunk_choice(const model::Qwen4ExpDesc& d, const ExpertBudget& 
       narrow.devices != wide.devices || narrow.max_len != wide.max_len)
     throw std::invalid_argument("qwen4exp::pf_chunk_choice: the budgets are not kPfC's and a wide scratch's of one plan");
   const model::Qwen4ExpDesc c = tp ? model::q4_tp_card(d, 0) : d;
+  const bool pair = !tp && narrow.devices == 2;
   const std::vector<uint32_t> none;
   const std::vector<uint32_t>& prof = counts ? *counts : none;
   // decode's residents: the budget's cache plus what the tier borrows between prefills (fill_tier's rank either way)
   const auto decode_ms = [&](const ExpertBudget& b) {
     ExpertBudget dec = b;
     for (uint32_t i = 0; i < b.devices; ++i)
-      if (b.cache[i] > 0) dec.cache[i] += pf_lend_bytes(c, b.max_len, b.pf_rows, tp ? &d : nullptr);
+      if (b.cache[i] > 0) dec.cache[i] += pf_lend_bytes(c, b.max_len, b.pf_rows, tp ? &d : nullptr, b.ring[i], pair);
     return tier_decode_ms(dec, tp ? tp_fill_tier(d, dec, 0, counts) : fill_tier(d, dec, counts), prof, cpu && !tp);
   };
   PfChunkChoice ch;
   ch.wide = wide.pf_rows;
   ch.ms_narrow = decode_ms(narrow);
   ch.ms_wide = decode_ms(wide);
-  const size_t lend_grow = pf_lend_bytes(c, narrow.max_len, wide.pf_rows, tp ? &d : nullptr) -
-                           pf_lend_bytes(c, narrow.max_len, kPfC, tp ? &d : nullptr);
   bool room = true;
   for (uint32_t i = 0; i < narrow.devices; ++i) {
-    ch.grow[i] = wide.non_routed[i] - narrow.non_routed[i];
+    const size_t lend_grow = pf_lend_bytes(c, narrow.max_len, wide.pf_rows, tp ? &d : nullptr, wide.ring[i], pair) -
+                             pf_lend_bytes(c, narrow.max_len, kPfC, tp ? &d : nullptr, narrow.ring[i], pair);
+    ch.grow[i] = wide.non_routed[i] + 2 * wide.ring[i] - narrow.non_routed[i] - 2 * narrow.ring[i];
     ch.held[i] = ch.grow[i] - std::min(ch.grow[i], lend_grow);
     room = room && wide.cache[i] > 0;
   }
@@ -975,6 +1008,16 @@ PfChunkChoice pf_chunk_choice(const model::Qwen4ExpDesc& d, const ExpertBudget& 
   const bool two = narrow.devices == 2;
   ch.rows = room && (two || ch.ms_wide <= ch.ms_narrow * (1.0 + kPfWideDecodeBar)) ? wide.pf_rows : kPfC;
   return ch;
+}
+
+PfChunkChoice tp_chunk_choice(const model::Qwen4ExpDesc& d, uint32_t max_len,
+                              const std::function<ExpertBudget(uint32_t rows)>& at,
+                              const std::function<bool(const ExpertBudget&)>& host_fits,
+                              const std::vector<uint32_t>* counts) {
+  const ExpertBudget narrow = at(kPfC);
+  if (max_len <= kPfCLongMaxLen)
+    if (const ExpertBudget b = at(kPfCLong); host_fits(b)) return pf_chunk_choice(d, narrow, b, counts, true);
+  return pf_chunk_choice(d, narrow, at(kPfCWide), counts, true);
 }
 
 // --- the MTP head, the verify and draft lists ---------------------------------------------------------

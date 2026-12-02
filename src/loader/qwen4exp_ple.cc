@@ -3,6 +3,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -25,17 +27,17 @@ std::string with_slash(const std::string& d) { return d.empty() || d.back() == '
 std::vector<uint64_t> i64s(const SafetensorsSet& set, const std::string& dir, const std::string& name) {
   auto it = set.tensors().find(name);
   if (it == set.tensors().end())
-    throw std::runtime_error("PLE file " + dir + ": no tensor '" + name + "' (tools/quantize/qwen4exp/ple_int8.py "
+    throw std::runtime_error("n-gram table file " + dir + ": no tensor '" + name + "' (tools/quantize/qwen4exp/ple_int8.py "
                              "writes it)");
   const TensorInfo t = it->second;   // a copy (loader.cc's -Wdangling-reference note)
   if (t.dtype != "I64" || t.shape.size() != 1)
-    throw std::runtime_error("PLE file " + dir + ": '" + name + "' is " + t.dtype + " rank " +
+    throw std::runtime_error("n-gram table file " + dir + ": '" + name + "' is " + t.dtype + " rank " +
                              std::to_string(t.shape.size()) + ", expected I64 rank 1");
   check_align(set.data(t), 8, name);
   const int64_t* v = reinterpret_cast<const int64_t*>(set.data(t));
   std::vector<uint64_t> out(t.shape[0]);
   for (size_t i = 0; i < out.size(); ++i) {
-    if (v[i] < 0) throw std::runtime_error("PLE file " + dir + ": '" + name + "'[" + std::to_string(i) + "] < 0");
+    if (v[i] < 0) throw std::runtime_error("n-gram table file " + dir + ": '" + name + "'[" + std::to_string(i) + "] < 0");
     out[i] = uint64_t(v[i]);
   }
   return out;
@@ -50,8 +52,29 @@ std::string show(const A& v, const B& w) {
   return s + (w.size() > 4 ? ", ...]" : "]");
 }
 
-// The kept file's stamp starts with this word ("B70PLEK1").
-constexpr uint64_t kKeptMagic = 0x314B454C50303742ull;
+uint64_t fnv1a(const std::string& s) {   // FNV-1a 64, the record's name hash
+  uint64_t x = 0xcbf29ce484222325ull;
+  for (unsigned char c : s) x = (x ^ c) * 0x100000001b3ull;
+  return x;
+}
+
+std::string hex64(uint64_t x) {
+  char hex[17];
+  std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(x));
+  return hex;
+}
+
+// A file as stat() sees it through the snapshot's symlinks: what a re-download or a new file changes.
+struct FileId {
+  std::string path;
+  uint64_t size, mtime_ns, inode;
+};
+FileId file_id(const std::string& path) {   // throws naming the file when stat() fails
+  struct stat fs {};
+  if (::stat(path.c_str(), &fs) != 0) throw std::runtime_error(path + ": " + std::strerror(errno));
+  return {path, uint64_t(fs.st_size), uint64_t(fs.st_mtim.tv_sec) * 1000000000ull + uint64_t(fs.st_mtim.tv_nsec),
+          uint64_t(fs.st_ino)};
+}
 
 // The int8 table's files: the index and every head's q and scale files.
 std::vector<FileId> ple_files(const Q4PleHost& h) {
@@ -70,31 +93,7 @@ std::string checked_text(const Q4PleHost& h) {
   return t;
 }
 
-// Heads, width, scale dtype, every range's bytes (the layout), then each int8 file's path hash, size, mtime and inode.
-std::vector<uint64_t> kept_stamp(const Q4PleHost& h) {
-  std::vector<uint64_t> st = {kKeptMagic, h.heads(), h.dim(), uint64_t(h.scale())};
-  for (uint32_t i = 0; i < h.heads(); ++i) st.push_back(h.q_bytes(i));
-  for (uint32_t i = 0; i < h.heads(); ++i) st.push_back(h.s_bytes(i));
-  for (const FileId& f : ple_files(h)) st.insert(st.end(), {fnv1a(f.path), f.size, f.mtime_ns, f.inode});
-  return st;
-}
-
-// The ranges in the pointer table's order: q[0..H), then s[0..H).
-std::vector<size_t> kept_ranges(const Q4PleHost& h) {
-  std::vector<size_t> r;
-  for (uint32_t i = 0; i < h.heads(); ++i) r.push_back(h.q_bytes(i));
-  for (uint32_t i = 0; i < h.heads(); ++i) r.push_back(h.s_bytes(i));
-  return r;
-}
-
-std::string kept_family(const Q4PleHost& h) { return "b70-ple-" + hex64(fnv1a(h.dir)) + "-"; }
-std::string kept_name(const Q4PleHost& h) { return kept_family(h) + std::to_string(h.bytes()); }
-
 }  // namespace
-
-std::unique_ptr<Q4PleKept> q4_ple_keep(const Q4PleHost& h, const std::string& dir, std::string* why) {
-  return shm_keep(dir, kept_name(h), kept_family(h), kept_stamp(h), kept_ranges(h), why);
-}
 
 std::string q4_ple_checked_path(const Q4PleHost& h) {
   const char* xdg = std::getenv("XDG_CACHE_HOME");
@@ -130,10 +129,6 @@ void q4_ple_mark_checked(const Q4PleHost& h, size_t rows) {
   if (::rename(tmp.c_str(), path.c_str()) != 0) ::unlink(tmp.c_str());
 }
 
-size_t q4_ple_kept_bytes(const Q4PleHost& h, const std::string& dir) {
-  return shm_kept_bytes(dir, kept_name(h), kept_stamp(h), kept_ranges(h));
-}
-
 Q4PleHost::Q4PleHost(const std::string& d) : dir(with_slash(d)) {
   set_ = std::make_unique<SafetensorsSet>(dir);
   const auto& ts = set_->tensors();
@@ -142,14 +137,14 @@ Q4PleHost::Q4PleHost(const std::string& d) : dir(with_slash(d)) {
     const auto qi = ts.find(qn);
     if (qi == ts.end()) break;
     const auto si = ts.find(sn);
-    if (si == ts.end()) throw std::runtime_error("PLE file " + dir + ": '" + qn + "' without '" + sn + "'");
+    if (si == ts.end()) throw std::runtime_error("n-gram table file " + dir + ": '" + qn + "' without '" + sn + "'");
     const TensorInfo q = qi->second;   // copies (loader.cc's -Wdangling-reference note)
     const TensorInfo s = si->second;
     if (q.dtype != "I8" || q.shape.size() != 2)
-      throw std::runtime_error("PLE file " + dir + ": '" + qn + "' is " + q.dtype + " rank " +
+      throw std::runtime_error("n-gram table file " + dir + ": '" + qn + "' is " + q.dtype + " rank " +
                                std::to_string(q.shape.size()) + ", expected I8 [rows][dim]");
     if ((s.dtype != "F32" && s.dtype != "BF16") || s.shape.size() != 1 || s.shape[0] != q.shape[0])
-      throw std::runtime_error("PLE file " + dir + ": '" + sn + "' is " + s.dtype + " of " +
+      throw std::runtime_error("n-gram table file " + dir + ": '" + sn + "' is " + s.dtype + " of " +
                                std::to_string(s.shape.empty() ? 0 : s.shape[0]) + " rows, expected F32 or BF16 [" +
                                std::to_string(q.shape[0]) + "]");
     const Q4PleScale sc = s.dtype == "BF16" ? Q4PleScale::Bf16 : Q4PleScale::F32;
@@ -157,7 +152,7 @@ Q4PleHost::Q4PleHost(const std::string& d) : dir(with_slash(d)) {
       scale_ = sc;
       dim_ = uint32_t(q.shape[1]);
     } else if (sc != scale_ || q.shape[1] != dim_) {
-      throw std::runtime_error("PLE file " + dir + ": '" + qn + "' / '" + sn + "' (" + s.dtype + ", dim " +
+      throw std::runtime_error("n-gram table file " + dir + ": '" + qn + "' / '" + sn + "' (" + s.dtype + ", dim " +
                                std::to_string(q.shape[1]) + ") differ from head 0's (" + q4_ple_scale_name(scale_) +
                                ", dim " + std::to_string(dim_) + ") - one scale dtype and one width for every head");
     }
@@ -169,10 +164,10 @@ Q4PleHost::Q4PleHost(const std::string& d) : dir(with_slash(d)) {
     s_.push_back(set_->data(s));
   }
   if (rows_.empty())
-    throw std::runtime_error("PLE file " + dir + ": no 'ple.h0.q' - not ple_int8.py's per-head int8 table");
+    throw std::runtime_error("n-gram table file " + dir + ": no 'ple.h0.q' - not ple_int8.py's per-head int8 table");
   const std::vector<uint64_t> m = i64s(*set_, dir, "ple.layer_multipliers");
   if (m.size() != 3)
-    throw std::runtime_error("PLE file " + dir + ": 'ple.layer_multipliers' has " + std::to_string(m.size()) +
+    throw std::runtime_error("n-gram table file " + dir + ": 'ple.layer_multipliers' has " + std::to_string(m.size()) +
                              " entries, expected 3 (bigram + trigram)");
   for (int i = 0; i < 3; ++i) multipliers[i] = m[i];
   sizes = i64s(*set_, dir, "ple.ngram_heads_vocab_sizes");
@@ -213,7 +208,7 @@ void Q4PleHost::dequant_row(uint32_t h, uint64_t r, uint16_t* out) const {
 }
 
 void check_q4_ple(const model::Qwen4ExpDesc& d, const Q4PleHost& h) {
-  const std::string where = "PLE file " + h.dir + ": ";
+  const std::string where = "n-gram table file " + h.dir + ": ";
   if (h.heads() != d.ple_heads)
     throw std::runtime_error(where + std::to_string(h.heads()) + " heads (ple.h0..), " + d.name + " has " +
                              std::to_string(d.ple_heads) + " (ngram_size - 1) x heads_per_ngram");
@@ -242,7 +237,7 @@ void check_q4_ple(const model::Qwen4ExpDesc& d, const Q4PleHost& h) {
 void check_q4_ple_host_fit(size_t table_bytes, size_t mem_available) {
   if (mem_available == 0) return;
   if (table_bytes + kQ4PleHostMargin > mem_available)
-    throw std::runtime_error("the PLE table is " + std::to_string(table_bytes) + " B (" +
+    throw std::runtime_error("the n-gram table is " + std::to_string(table_bytes) + " B (" +
                              std::to_string(table_bytes / 1000000000.0).substr(0, 6) + " GB) of pinned host memory, "
                              "but MemAvailable is " + std::to_string(mem_available) + " B (" +
                              std::to_string(mem_available / 1000000000.0).substr(0, 6) +
@@ -261,7 +256,7 @@ void check_q4_host_fit(size_t ple_bytes, size_t mirror_bytes, size_t prefix_byte
   const size_t sum = ple_bytes + mirror_bytes + prefix_bytes;
   if (q4_host_fits(sum, mem_available)) return;
   const auto gb = [](size_t b) { return std::to_string(b) + " B (" + std::to_string(b / 1000000000.0).substr(0, 6) + " GB)"; };
-  throw std::runtime_error("pinned host memory does not fit: the PLE table " + gb(ple_bytes) +
+  throw std::runtime_error("pinned host memory does not fit: the n-gram table " + gb(ple_bytes) +
                            " + the experts that do not fit the cards " + gb(mirror_bytes) + " + the prefix cache " +
                            gb(prefix_bytes) + " = " + gb(sum) + ", but MemAvailable is " + gb(mem_available) +
                            " and a 16 GiB margin is kept - free host memory first (other jobs), or ask for a smaller "
@@ -286,7 +281,7 @@ std::string q4_ple_dir(const std::string& snapshot_dir) {
   if (::stat((inside + "model.safetensors.index.json").c_str(), &st) == 0) return inside;
   const std::string dir = s + "-ple-int8/";
   if (::stat((dir + "model.safetensors.index.json").c_str(), &st) != 0)
-    throw std::runtime_error("no PLE int8 table at " + inside + " or " + dir + ": the engine reads the n-gram "
+    throw std::runtime_error("no int8 n-gram table at " + inside + " or " + dir + ": the engine reads the n-gram "
                              "table as int8 rows - it ships as ple-int8/ in "
                              "urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ (download that folder too), or make it "
                              "from a checkpoint's bf16 table with: python3 tools/quantize/qwen4exp/ple_int8.py " +

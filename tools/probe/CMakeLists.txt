@@ -1467,6 +1467,34 @@ if(B70_ORNITH AND B70_Q4EXP)
   add_dependencies(probe_moe_prefill ${PMP_TARGETS} ${PCR_PF_KERNELS} ${ALL_KERNELS})
 endif()
 
+# --- probe_fn_tp_moe: Flash-Next's tp card expert GEMMs (gate||up 2560 x 640 _SHX, down 320 x 2560) on real
+# routes, the production binaries against pf_moe_q4gemm.cl at other work-group shapes. PFT_ARMS is "tag gate||up WGN,
+# down WGN" - the same tags as kArms in probe_fn_tp_moe.cc; every arm keeps the production register plan.
+if(B70_Q4EXP AND B70_TP)
+  set(PFT_E1 NODB=1 PF_W=2 PF_A=1 AK16=1)
+  set(PFT_ARMS "w2 2 4" "w5 5 10" "w10 10 16")
+  set(PFT_TARGETS "")
+  foreach(arm ${PFT_ARMS})
+    separate_arguments(a UNIX_COMMAND "${arm}")
+    list(POP_FRONT a tag gwn dwn)
+    set(_e1 ${PFT_E1})
+    add_ocloc_kernel(pft_${tag}_GU SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_moe_q4gemm.cl
+                     DEFINES K=2560 N=640 EXPERTS=512 SILU_EPI=1 SILU_SIG=1 Q4_EXPERT_TABLE=0 SH_X=1 WGN=${gwn} ${_e1}
+                             ${a}
+                     OPTIONS -cl-intel-256-GRF-per-thread)
+    add_ocloc_kernel(pft_${tag}_DN SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_moe_q4gemm.cl
+                     DEFINES K=320 N=2560 EXPERTS=512 Q4_EXPERT_TABLE=0 WGN=${dwn} ${_e1} ${a}
+                     OPTIONS -cl-intel-256-GRF-per-thread)
+    list(APPEND PFT_TARGETS kernel_pft_${tag}_GU kernel_pft_${tag}_DN)
+  endforeach()
+  add_executable(probe_fn_tp_moe probe_fn_tp_moe.cc)
+  target_include_directories(probe_fn_tp_moe PRIVATE ${CMAKE_SOURCE_DIR}/src)
+  target_link_libraries(probe_fn_tp_moe PRIVATE b70_prefill_host b70_l0)
+  b70_target_kernel_dir(probe_fn_tp_moe)
+  add_dependencies(probe_fn_tp_moe ${PFT_TARGETS} kernel_pf_gemm_T0_SILU kernel_pf_moe_sort_mw_E512_T10 kernel_pf_moe_q4gemm_K2560_N640_SILU_SHX
+                   kernel_pf_moe_q4gemm_K320_N2560)
+endif()
+
 # --- probe_gdn_intra: the GDN intra-chunk stages on real inputs (Ornith) ---------
 # Control: today's pf_gdn_wy entries; D-a: pf_gdn_intra (src/kernels/prefill/pf_gdn_intra.cl), and its
 # INTRA_DBG build (A and T written out for the per-stage error). 
@@ -1884,7 +1912,57 @@ if(B70_Q4EXP)
   add_dependencies(probe_fn_wide_step b70-decode)
 endif()
 
-# The PLE table's reads from the drive (--ple-table ssd's reader), no GPU: rows/s and a batch's time at a depth.
+# The PLE table's reads from the drive (--n-gram-location ssd's reader), no GPU: rows/s and a batch's time at a depth.
 add_executable(probe_ple_reads probe_ple_reads.cc)
 target_include_directories(probe_ple_reads PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(probe_ple_reads PRIVATE b70_qwen4exp_loader)
+
+# --- probe_qsa_select: Flash-Next's prompt-pass QSA select at an 8192-row chunk, production against other work-group
+# sizes. PSEL_ARMS is "tag defines", kArms' order.
+if(B70_Q4EXP)
+  set(PSEL_ARMS "w1024 SEL_WG=1024" "w512 SEL_WG=512")
+  set(PSEL_TARGETS "")
+  foreach(arm ${PSEL_ARMS})
+    separate_arguments(a UNIX_COMMAND "${arm}")
+    list(POP_FRONT a tag)
+    add_ocloc_kernel(psel_${tag}_M8192 SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/qwen4exp/q4_qsa.cl
+                     DEFINES CTRL_POS=0 CTRL_NACT=1 CTRL_CUR=2 CTRL_OUT=10 CTRL_DEBUG=18 M=8192 TOPB=512 LIST_ROW=2064
+                             COUNT_W=2052 QSA_PF=1 SCORE_R=4 QSA_I4H=1 ${a})
+    list(APPEND PSEL_TARGETS kernel_psel_${tag}_M8192)
+  endforeach()
+  add_executable(probe_qsa_select probe_qsa_select.cc)
+  target_include_directories(probe_qsa_select PRIVATE ${CMAKE_SOURCE_DIR}/src)
+  target_link_libraries(probe_qsa_select PRIVATE b70_prefill_host b70_l0)
+  b70_target_kernel_dir(probe_qsa_select)
+  add_dependencies(probe_qsa_select ${PSEL_TARGETS} kernel_q4_qsa_M8192_T512_W256_PF_I4H)
+endif()
+
+# --- probe_hc_fin: Flash-Next's prompt up-mix GEMM with the fin in its epilogue (pf_gemm_T0_HCFIN[_R]) against arms
+# built from pf_gemm.cl with other defines (inl: the gate's inline sigmoid). PHF_ARMS is "tag defines", kArms' order in
+# probe_hc_fin.cc.
+if(B70_Q4EXP)
+  set(PHF_ARMS "inl HC_SIG=0" "inl_R HC_SIG=0 RASTER=1")
+  set(PHF_TARGETS "")
+  foreach(arm ${PHF_ARMS})
+    separate_arguments(a UNIX_COMMAND "${arm}")
+    list(POP_FRONT a tag)
+    add_ocloc_kernel(phf_${tag} SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_gemm.cl
+                     DEFINES TRANSB=0 HC_FIN=2560 WG_M=128 ${a} OPTIONS -cl-intel-256-GRF-per-thread)
+    list(APPEND PHF_TARGETS kernel_phf_${tag})
+  endforeach()
+  foreach(r "" "_R")
+    set(_ras "")
+    if(r STREQUAL "_R")
+      set(_ras RASTER=1)
+    endif()
+    add_ocloc_kernel(phf_silu${r} SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_gemm.cl
+                     DEFINES TRANSB=0 SILU_EPI=1 ${_ras} OPTIONS -cl-intel-256-GRF-per-thread)
+    list(APPEND PHF_TARGETS kernel_phf_silu${r})
+  endforeach()
+  add_executable(probe_hc_fin probe_hc_fin.cc)
+  target_include_directories(probe_hc_fin PRIVATE ${CMAKE_SOURCE_DIR}/src)
+  target_link_libraries(probe_hc_fin PRIVATE b70_prefill_host b70_qwen4exp_loader b70_l0)
+  b70_target_kernel_dir(probe_hc_fin)
+  add_dependencies(probe_hc_fin ${PHF_TARGETS} kernel_pf_gemm_T0_HCFIN kernel_pf_gemm_T0_HCFIN_R kernel_pf_gemm_T0_SILU
+                   kernel_pf_gemm_T0_SILU_R)
+endif()

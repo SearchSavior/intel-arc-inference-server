@@ -14,6 +14,7 @@
 
 #include "kernels/kernels.h"
 #include "kernels/qwen4exp_kernels.h"
+#include "l0/error.h"
 #include "l0/kernel.h"
 #include "l0/module.h"
 #include "loader/qwen4exp_layout.h"
@@ -111,7 +112,7 @@ Qwen4ExpEngine::Qwen4ExpEngine(std::vector<l0::Context*> devices, loader::Q4Load
     for (uint32_t i = 0; i < p.devices; ++i)
       q().st.push_back(std::make_unique<Stage>(*devices[i], d, p, i, max_len, spec, spec_rows));
     q().pending.assign(p.devices, false);
-    if (model_.ple_reader) {   // --ple-table ssd: the request's staging rows, bound by its lists' gathers
+    if (model_.ple_reader) {   // --n-gram-location ssd: the request's staging rows, bound by its lists' gathers
       const uint32_t pd = p.device_of(d.ple_layer);
       q().ple = std::make_unique<Q4PleStage>(*devices[pd], *model_.ple_reader, d, st(pd).buffers.rows);
       q().ple_ready = std::make_unique<l0::SyncEvent>(*devices[pd], std::vector<const l0::Context*>{devices[pd]});
@@ -298,11 +299,11 @@ void Qwen4ExpEngine::ple_init() {
   const model::Qwen4ExpDesc& d = model_.desc;
   const uint32_t dev = model_.placement.device_of(d.ple_layer);
   if (dev != model_.ple_device)
-    throw std::runtime_error("runtime::qwen4exp::Qwen4ExpEngine: the PLE table was pinned for device " +
+    throw std::runtime_error("runtime::qwen4exp::Qwen4ExpEngine: the n-gram table was pinned for device " +
                              std::to_string(model_.ple_device) + " but the PLE layer lives on device " + std::to_string(dev));
   Stage& s = st(dev);
   ple_consts();
-  // q4_ple_check: one lane per 2 MiB page of every range (q[0..15], s[0..15]), the loader's order; --ple-table ssd
+  // q4_ple_check: one lane per 2 MiB page of every range (q[0..15], s[0..15]), the loader's order; --n-gram-location ssd
   // pins no q range (none of its pages, ptrs' q entries 0)
   const loader::Q4PleTable& t = model_.ple;
   const uint32_t H = uint32_t(t.s.size()), ranges = 2 * H;
@@ -315,7 +316,7 @@ void Qwen4ExpEngine::ple_init() {
   }
   const uint32_t pages = first[ranges];
   if (pages != t.page_words.size())
-    throw std::runtime_error("runtime::qwen4exp::Qwen4ExpEngine: the PLE table records " +
+    throw std::runtime_error("runtime::qwen4exp::Qwen4ExpEngine: the n-gram table records " +
                              std::to_string(t.page_words.size()) + " page words for " + std::to_string(pages) + " pages");
   l0::Mem fp(s.ctx, l0::MemKind::Device, first.size() * 4), out(s.ctx, l0::MemKind::Device, size_t(pages) * 8 + 8);
   s.imm.copy(fp.ptr(), first.data(), first.size() * 4);
@@ -477,7 +478,7 @@ void Qwen4ExpEngine::step_once() {
 void Qwen4ExpEngine::submit(const std::vector<CapturedStep*>& lists, bool wide) {
   if (q().broken) throw std::runtime_error("pipeline: a hand-off failed earlier in this session; reset() first");
   Stage& pl = st(model_.placement.device_of(model_.desc.ple_layer));
-  // --ple-table ssd: the step's reads start here; right after the lists' submit the host waits for them and releases
+  // --n-gram-location ssd: the step's reads start here; right after the lists' submit the host waits for them and releases
   // the lists' wait before the gather (also when a read failed: the step drains, then the error is thrown)
   std::exception_ptr ple_err;
   if (q().ple) {
@@ -870,17 +871,28 @@ void Qwen4ExpEngine::save_state(void* host) {
   settle_all("save_state");
   if (q().verify_k != kNoVerify)
     throw std::logic_error("runtime::qwen4exp::Qwen4ExpEngine::save_state: a verify is pending its commit");
-  flush_gdn();
   auto* h = static_cast<uint8_t*>(host);
   const uint32_t eos = model_.desc.ple_eos;
-  const uint8_t* shadow = pf_shadow_;   // inside a two-card block hook: device 0's runs, in this order
+  if (pf_shadow_) {   // a hook beside the prefill's next chunks: the image copied at the hook's point
+    const uint8_t* sh = pf_shadow_;
+    for (const SnapRun& r : state_runs(model_.desc, model_.placement, pos(), mtp())) {
+      if (r.pad || r.zero) {
+        std::memset(h, 0, r.bytes);
+        if (r.zero && r.tensor == SnapTensor::PleIds) std::memcpy(h, &eos, 4);
+      } else {
+        std::memcpy(h, sh, r.bytes);
+      }
+      h += r.bytes;
+      sh += r.bytes;
+    }
+    if (drafter_) std::memcpy(h, sh, drafter_->ring_bytes());
+    return;
+  }
+  flush_gdn();
   for (const SnapRun& r : state_runs(model_.desc, model_.placement, pos(), mtp())) {
     if (r.pad || r.zero) {
       std::memset(h, 0, r.bytes);   // positions before 0 / filler: a cold run's history
       if (r.zero && r.tensor == SnapTensor::PleIds) std::memcpy(h, &eos, 4);   // q4_ple_gather reads EOS there
-    } else if (shadow && r.device == 0) {
-      std::memcpy(h, shadow, r.bytes);
-      shadow += r.bytes;
     } else {
       st(r.device).imm.copy(h, snap_ptr(r), r.bytes);
     }
@@ -923,9 +935,38 @@ void Qwen4ExpEngine::save_kv(uint32_t begin, uint32_t end, void* host) {
   settle_all("save_kv");
   auto* h = static_cast<uint8_t*>(host);
   for (const SnapRun& r : kv_runs(model_.desc, model_.placement, max_len_, begin, end, mtp())) {
-    st(r.device).imm.copy(h, snap_ptr(r), r.bytes);
+    if (!pf_kv_.empty())   // inside a hook beside the prefill: on the read ahead's list, waited for by the prefill
+      ZE_CHECK(zeCommandListAppendMemoryCopy(pf_kv_[r.device], h, snap_ptr(r), r.bytes, nullptr, 0, nullptr));
+    else
+      st(r.device).imm.copy(h, snap_ptr(r), r.bytes);
     h += r.bytes;
   }
+}
+
+std::vector<Qwen4ExpEngine::ShadowCopy> Qwen4ExpEngine::shadow_copies(uint32_t pos) const {
+  const model::Qwen4ExpDesc& d = model_.desc;
+  const model::Q4Placement& p = model_.placement;
+  std::vector<std::vector<uint32_t>> gdn(p.devices), qsa(p.devices);   // each device's g-th GDN / QSA layer
+  for (uint32_t l = 0; l < d.layers; ++l) (d.is_qsa(l) ? qsa : gdn)[p.device_of(l)].push_back(l);
+  const size_t tail = size_t(kIdxTail) * d.idx_dim * 2;   // a QSA layer's open-block slots
+  std::vector<ShadowCopy> out;
+  size_t off = 0;
+  for (const SnapRun& r : state_runs(d, p, pos, mtp())) {
+    if (!r.pad && !r.zero) {
+      uint32_t layer = d.layers;   // the head's pass: its open block, R_{pos - 1}
+      switch (r.tensor) {
+        case SnapTensor::GdnState: layer = gdn[r.device][r.offset / gdn_state_bytes_per_layer(d)]; break;
+        case SnapTensor::ConvRing: layer = gdn[r.device][r.offset / conv_ring_bytes_per_layer(d)]; break;
+        case SnapTensor::PleIds:
+        case SnapTensor::PleRing: layer = d.ple_layer; break;
+        case SnapTensor::IdxTail: layer = qsa[r.device][r.offset / tail]; break;
+        default: break;
+      }
+      out.push_back({r.device, layer, snap_ptr(r), off, r.bytes});
+    }
+    off += r.bytes;
+  }
+  return out;
 }
 
 void Qwen4ExpEngine::load_kv(uint32_t begin, uint32_t end, const void* host) {

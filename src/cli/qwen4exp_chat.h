@@ -10,10 +10,8 @@
 //     (ChatFormat::template_kwargs() is false) - exactly as for Qwen3.8 today; forwarding chat_template_kwargs for
 //     the Qwen kind is a server-wide follow-up for both models;
 //   - EOS: generation_config.json's [248046 <|im_end|>, 248044 <|endoftext|>] (b70-serve reads it for every model);
-//   - the sampling defaults are an open decision. Until it is decided the Qwen family's greedy-unless-asked
-//     holds (Options::sampling_defaults unset, server/deps.h's Sampling{}); the decision flips the one line below to
-//     generation_config.json's T 1.0 / top-p 0.95 / top-k 20 (Kolibri's dispatch has the same line), and
-//     qwen4exp_server_test pins whichever is chosen.
+//   - the sampling defaults are generation_config.json's (T 1.0 / top-p 0.95 / top-k 20), which b70-serve reads for
+//     every model and sets beside these (Options::sampling_defaults).
 #include <cstdint>
 #include <vector>
 
@@ -27,7 +25,6 @@ inline constexpr const char* kModelType = "qwen4_exp";
 inline void chat_options(server::Options& options, const std::vector<uint32_t>& eos) {
   options.chat_format = server::ChatFormat::for_model_type(kModelType);
   options.eos_ids = eos;
-  options.sampling_defaults.reset();   // interim: greedy unless the request samples
 }
 
 }  // namespace cli::qwen4exp

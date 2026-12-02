@@ -141,7 +141,8 @@ int main(int argc, char** argv) {
   // walk itself (src/runtime/prefill/step.cc's closing block); one chunk from a fresh engine
   // advances the counter by it + 5 for the head (769 + 5 in Flash mode, 945 + 5 composed, at
   // this C: each int4 linear of a chunk this short as ONE pf_gemm_q4 launch), and by the
-  // a||b GEMM's B slabs the first prepare_prefill builds (make_route_slabs: one pf_route_slab a GDN layer, 48).
+  // a||b GEMM's B slabs the first prepare_prefill builds (make_route_slabs: one pf_route_slab a GDN layer, 48), and
+  // by the SiLU table it writes (one pf_silu_table).
   // If this ever differs, print both and re-derive the arithmetic from the walk.
   const size_t per_chunk =
       runtime::prefill::step_chunk_launches(model::qwen38(), runtime::PrefillBackend::L0, kShort, kv);
@@ -149,9 +150,9 @@ int main(int argc, char** argv) {
   const size_t ab_slabs = model::qwen38().gdn_layers;
   CHECK_EQ(per_chunk, size_t(env_mode == AttnMode::Flash ? 769 : 945) + widen);
   CHECK_EQ(head, size_t(5));
-  CHECK_EQ(eng.prefill_launches(), per_chunk + head + ab_slabs);
-  std::printf("launch arithmetic: %zu L0 per chunk + %zu head + %zu a||b slabs = %zu for one chunk\n", per_chunk,
-              head, ab_slabs, eng.prefill_launches());
+  CHECK_EQ(eng.prefill_launches(), per_chunk + head + ab_slabs + 1);
+  std::printf("launch arithmetic: %zu L0 per chunk + %zu head + %zu a||b slabs + 1 SiLU table = %zu for one chunk\n",
+              per_chunk, head, ab_slabs, eng.prefill_launches());
   // S3: the L0 backend's linears are the slab walk (2 x N/1024 launches each) and its
   // attention's two GEMMs per kv group are pf_gemm launches -- a chunk waits on the host
   // nowhere.

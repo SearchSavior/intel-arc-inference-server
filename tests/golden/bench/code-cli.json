@@ -1,0 +1,11 @@
+{
+ "name": "code-cli",
+ "set": "code",
+ "enable_thinking": false,
+ "messages": [
+  {
+   "role": "user",
+   "content": "Write a Python command-line tool `logstats.py` that reads web server access logs in the common log format (from files given as arguments, or standard input when none are given, including `.gz` files) and prints a report: total requests, requests per status code class, the ten most requested paths, the ten busiest client addresses, the total bytes sent and the busiest hour. Use `argparse` with options `--top N`, `--since DATE` and `--json` for machine-readable output. Skip and count malformed lines instead of crashing. Structure the code into functions with type hints, and add a short usage section at the top of the module docstring."
+  }
+ ]
+}

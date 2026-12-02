@@ -317,6 +317,7 @@ int main(int argc, char** argv) {
       const std::vector<uint32_t> expected_prompt = read_ids(ids_path);
       const json request = {{"prompt", read_text(prompts + "/" + name + ".txt")},
                             {"max_tokens", kGenerated},
+                            {"temperature", 0},
                             {"return_token_ids", true}};
       const auto response = client.Post("/v1/completions", request.dump(), "application/json");
       if (!response) fail(name + " /v1/completions did not return a response");

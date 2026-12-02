@@ -144,14 +144,16 @@ endforeach()
 # `partials` rectangle is never written. A THIRD binary and not a replacement --
 # the two above keep the exact command line and the exact source they had, which
 # is what makes "every other linear is untouched" a build fact.
-add_ocloc_kernel(pf_gemm_T0_SILU SOURCE ${PF_GEMM_CL} DEFINES TRANSB=0 SILU_EPI=1
+# SILU_SIG: the SiLU read from the table pf_silu_table (in this binary) writes on the card, bitwise (0.963-0.966x the
+# launch at Qwen3.8-27B's slab, probe_hc_fin --silu).
+add_ocloc_kernel(pf_gemm_T0_SILU SOURCE ${PF_GEMM_CL} DEFINES TRANSB=0 SILU_EPI=1 SILU_SIG=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
 # the slab GEMM of a chunk wider than 2048 rows with the work-groups numbered
 # N-fastest (RASTER=1: the same tiles and DPAS chain, so bit-identical).
 # Additive: the binaries above keep their command lines.
 add_ocloc_kernel(pf_gemm_T0_R SOURCE ${PF_GEMM_CL} DEFINES TRANSB=0 RASTER=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
-add_ocloc_kernel(pf_gemm_T0_SILU_R SOURCE ${PF_GEMM_CL} DEFINES TRANSB=0 SILU_EPI=1 RASTER=1
+add_ocloc_kernel(pf_gemm_T0_SILU_R SOURCE ${PF_GEMM_CL} DEFINES TRANSB=0 SILU_EPI=1 SILU_SIG=1 RASTER=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
 # The bf16-C form (C_BF16: rne of each fp32 sum) for the qkv||z partials of Ornith and Qwen3.8-Flash-Next, whose
 # readers (pf_gdn_front / pf_gated_head _PB) round them to those words anyway. Additive.
@@ -163,11 +165,12 @@ if(B70_ORNITH OR B70_Q4EXP)
                    OPTIONS -cl-intel-256-GRF-per-thread)
 endif()
 # Qwen3.8-Flash-Next's hyper-connection up-mix with q4_hc_up_fin in the epilogue (HC_FIN = the hidden width), and its
-# raster form, at 128 rows a work-group (WG_M 128: two work-groups a core, one's fin beside the other's DPAS). Additive.
+# raster form, at 128 rows a work-group (WG_M 128: two work-groups a core, one's fin beside the other's DPAS), the gate
+# from the table (HC_SIG: 0.65-0.74x the inline sigmoid's time at 4096-16384 rows, probe_hc_fin). Additive.
 if(B70_Q4EXP)
-  add_ocloc_kernel(pf_gemm_T0_HCFIN SOURCE ${PF_GEMM_CL} DEFINES TRANSB=0 HC_FIN=2560 WG_M=128
+  add_ocloc_kernel(pf_gemm_T0_HCFIN SOURCE ${PF_GEMM_CL} DEFINES TRANSB=0 HC_FIN=2560 HC_SIG=1 WG_M=128
                    OPTIONS -cl-intel-256-GRF-per-thread)
-  add_ocloc_kernel(pf_gemm_T0_HCFIN_R SOURCE ${PF_GEMM_CL} DEFINES TRANSB=0 HC_FIN=2560 RASTER=1 WG_M=128
+  add_ocloc_kernel(pf_gemm_T0_HCFIN_R SOURCE ${PF_GEMM_CL} DEFINES TRANSB=0 HC_FIN=2560 HC_SIG=1 RASTER=1 WG_M=128
                    OPTIONS -cl-intel-256-GRF-per-thread)
 endif()
 
@@ -332,7 +335,7 @@ endforeach()
 # byte are the 256 x 128 tile's): 4k gate||up + down walk 853 -> 731 ms in probe_prefill_split.
 add_ocloc_kernel(pf_gemm_i8 SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8=1 I8_WIDE=1 I8_RASTER=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
-add_ocloc_kernel(pf_gemm_i8_SILU SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8=1 SILU_EPI=1 I8_WIDE=1 I8_RASTER=1
+add_ocloc_kernel(pf_gemm_i8_SILU SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8=1 SILU_EPI=1 SILU_SIG=1 I8_WIDE=1 I8_RASTER=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
 # out_proj / o_proj / down folding their scaled sums into the bf16 residual in the store (RESID_EPI).
 add_ocloc_kernel(pf_gemm_i8_RES SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8=1 RESID_EPI=1 I8_WIDE=1 I8_RASTER=1
@@ -592,14 +595,16 @@ if(B70_ORNITH)
   set(PF_MOE_Q4_E1 NODB=1 PF_W=2 PF_A=1 AK16=1)
   add_ocloc_kernel(pf_moe_q4gemm_K2048_N1024_SILU SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_moe_q4gemm.cl
                    DEFINES K=2048 N=1024 EXPERTS=256 SILU_EPI=1 ${PF_MOE_Q4_E1} OPTIONS -cl-intel-256-GRF-per-thread)
-  # The production gate||up: the shared expert's rows read from x itself (SH_X), the gather skipping them.
+  # The production gate||up: the shared expert's rows read from x itself (SH_X), the gather skipping them; the SiLU
+  # from pf_gemm.cl's table (SILU_SIG).
   add_ocloc_kernel(pf_moe_q4gemm_K2048_N1024_SILU_SHX SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_moe_q4gemm.cl
-                   DEFINES K=2048 N=1024 EXPERTS=256 SILU_EPI=1 SH_X=1 ${PF_MOE_Q4_E1} OPTIONS -cl-intel-256-GRF-per-thread)
+                   DEFINES K=2048 N=1024 EXPERTS=256 SILU_EPI=1 SILU_SIG=1 SH_X=1 ${PF_MOE_Q4_E1}
+                   OPTIONS -cl-intel-256-GRF-per-thread)
   add_ocloc_kernel(pf_moe_q4gemm_K512_N2048 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_moe_q4gemm.cl
                    DEFINES K=512 N=2048 EXPERTS=256 ${PF_MOE_Q4_E1} OPTIONS -cl-intel-256-GRF-per-thread)
   # l0-int8's W4A8 gate||up (per-token-and-group int8 rows x the s4 blocks).
   add_ocloc_kernel(pf_moe_w4a8_K2048_N1024 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_moe_w4a8.cl
-                   DEFINES K=2048 N=1024 EXPERTS=256 OPTIONS -cl-intel-256-GRF-per-thread)
+                   DEFINES K=2048 N=1024 EXPERTS=256 SILU_SIG=1 OPTIONS -cl-intel-256-GRF-per-thread)
 endif()
 
 # ==== Ornith's MTP head KV fill during prefill (runtime/prefill/step.cc) == (begin) ==

@@ -71,6 +71,13 @@
 #ifndef SH_X
 #define SH_X 0
 #endif
+// SILU_SIG 1 (with SILU_EPI): the SiLU read from pf_gemm.cl's table (`sig`, the last argument), bitwise.
+#ifndef SILU_SIG
+#define SILU_SIG 0
+#endif
+#if SILU_SIG && !SILU_EPI
+#error "pf_moe_q4gemm: the SiLU table is the SiLU epilogue's"
+#endif
 // MS > 1 (Inkling's NVFP4 / MXFP8 binaries): MS sub-groups along m (an item of MS x 64 rows) share one decode of the
 // work-group's columns. Each 64-k group, the work-group's (16-column atom, k16 half) units are decoded once, each
 // sub-group taking its share, into local memory as the DPAS B register image, then every sub-group runs its rows'
@@ -166,6 +173,9 @@ __kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const 
                             __global ushort* restrict out
 #if SH_X
                             , __global const ushort* restrict XC, __global const uint* restrict hdr
+#endif
+#if SILU_SIG
+                            , __global const ushort* restrict sig
 #endif
                             ) {
   const uint it = get_group_id(1);
@@ -410,10 +420,15 @@ __kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const 
 #if SILU_EPI
   __global ushort* restrict X = out + (size_t)mb * (N / 2);
   const int x_w = N, x_h = live_rows, x_p = N;
+#if SILU_SIG
+#define PF_SILU(g) sig[g]
+#else
+#define PF_SILU(g) rne_bf16(silu_f32(bf16f(g)))
+#endif
 #define PF_SILU_ROW(r)                                             \
   do {                                                             \
     const ushort g_b = rne_bf16(gv.s##r), u_b = rne_bf16(uv.s##r); \
-    const ushort s_b = rne_bf16(silu_f32(bf16f(g_b)));             \
+    const ushort s_b = PF_SILU(g_b);                               \
     xv[r] = rne_bf16(bf16f(s_b) * bf16f(u_b));                     \
   } while (0)
 #pragma unroll
@@ -428,9 +443,10 @@ __kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const 
       intel_sub_group_2d_block_write_16b_8r16x1c((__global void*)X, x_w, x_h, x_p, (int2)((int)(ng >> 1), 8 * a), xv);
     }
 #undef PF_SILU_ROW
+#undef PF_SILU
 #elif defined(OUT_BF16_LANES)
-  // Inkling's prompt pass: OUT_F32's per-lane stores with each sum rounded once to bf16 (the hardware's
-  // round to nearest even). The 2D block-write epilogue below ran these shapes ~14 % slower than the fp32 stores.
+  // Inkling's prompt pass: per-lane stores with each sum rounded once to bf16 (the hardware's round to nearest even).
+  // The 2D block-write epilogue below ran these shapes ~14 % slower than per-lane fp32 stores.
   __global ushort* restrict Y = out + (size_t)mb * N;
   const uint lane = get_sub_group_local_id();
 #define PF_BF16_ROW(r)                                                                 \
@@ -443,18 +459,6 @@ __kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const 
       PF_BF16_ROW(0) PF_BF16_ROW(1) PF_BF16_ROW(2) PF_BF16_ROW(3) PF_BF16_ROW(4) PF_BF16_ROW(5) PF_BF16_ROW(6) PF_BF16_ROW(7)
     }
 #undef PF_BF16_ROW
-#elif defined(OUT_F32)
-  // a tensor-parallel card's down over its K half: the fp32 sums unrounded, [rows][N] float - the
-  // two cards' partials are added before any rounding. One 2D block write a (row block, atom): 8 rows x 16 columns,
-  // the surface ending at the item's last row as the bf16 form's.
-  __global float* restrict Y = (__global float*)out + (size_t)mb * N;
-  const int y_w = N * 4, y_h = live_rows, y_p = N * 4;
-#pragma unroll
-  for (int a = 0; a < NA; ++a)
-#pragma unroll
-    for (int b = 0; b < NB; ++b)
-      intel_sub_group_2d_block_write_32b_8r16x1c((__global void*)Y, y_w, y_h, y_p,
-                                                 (int2)((int)(nb + 16u * (uint)b), 8 * a), (__private uint*)&acc[a][b]);
 #else
   __global ushort* restrict Y = out + (size_t)mb * N;
   const int y_w = N * 2, y_h = live_rows, y_p = N * 2;

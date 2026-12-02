@@ -101,9 +101,13 @@ struct Choice {
 struct CachedTokens {
   uint32_t cached_tokens;
 };
+struct ReasoningTokens {
+  uint32_t reasoning_tokens;
+};
 struct UsageOut {
   uint32_t prompt_tokens, completion_tokens, total_tokens;
-  std::optional<CachedTokens> prompt_tokens_details{};   // chat
+  std::optional<CachedTokens> prompt_tokens_details{};        // chat
+  std::optional<ReasoningTokens> completion_tokens_details{};   // chat
 };
 struct Body {
   std::string id, object;
@@ -120,7 +124,10 @@ Body base(const Request& r, const std::string& id, uint64_t created, const char*
 
 UsageOut usage_out(const Request& r, Usage u) {
   UsageOut usage{u.prompt_tokens, u.completion_tokens, u.prompt_tokens + u.completion_tokens};
-  if (r.chat) usage.prompt_tokens_details = CachedTokens{u.cached_tokens};
+  if (r.chat) {
+    usage.prompt_tokens_details = CachedTokens{u.cached_tokens};
+    usage.completion_tokens_details = ReasoningTokens{u.reasoning_tokens};
+  }
   return usage;
 }
 

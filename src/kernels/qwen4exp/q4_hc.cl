@@ -14,6 +14,7 @@
 //   HC_SRC 1  _S<S> the mixer's GEMV split-K slices: y = rne(sum_{j < SRC_S} slices[j][m][k]) ascending j
 //   HC_SRC 2  _Y   the MoE block's bf16 output
 //   HC_SRC 3  _X   nothing (H already materialised: the PLE block's output, the two-card hand-off's landing)
+//   HC_SRC 4  _B<S> a tensor-parallel MoE block's bf16 partials: y = rne(sum_{j < SRC_S} f32(slices[j][m][k])) ascending j
 //   HC_NORM 0 _NN  combine only (the PLE layer's prologue, device 0's last launch on two cards): no xn
 // then, unless _NN, per stream s:  xn[m][s][k] = rne(f32(H) x rstd_s x (1 + w)[s x 2560 + k])  with rstd_s over
 // the stream's 2560 values: lane i accumulates fma(h, h, acc) over k = i + 256 j, j ascending, then the pairwise
@@ -113,11 +114,12 @@ inline uint n_rows(__global const uint* restrict ctrl) {
 #ifndef HC_NORM
 #error "q4_hc_combine_norm: HC_NORM must be defined (1, or 0 for _NN)"
 #endif
-#if HC_SRC == 1 && !defined(SRC_S)
+#if (HC_SRC == 1 || HC_SRC == 4) && !defined(SRC_S)
 #error "q4_hc_combine_norm _S: SRC_S (the mixer GEMV's split-K) must be defined"
 #endif
 #define WG_HC 256
-//   src   HC_SRC 0: bf16 [M][2560] (the embedding row); 1: fp32 [SRC_S][M][2560]; 2: bf16 [M][2560]; 3: unread
+//   src   HC_SRC 0: bf16 [M][2560] (the embedding row); 1: fp32 [SRC_S][M][2560]; 2: bf16 [M][2560]; 3: unread;
+//         4: bf16 [SRC_S][M][2560]
 //   inj   fp32 [M][4] (bf16 values, q4_hc_up_mix's)        H bf16 [M][4][2560]        xn bf16 [M][4][2560]
 __attribute__((reqd_work_group_size(WG_HC, 1, 1)))
 __kernel void q4_hc_combine_norm(__global const uint* restrict ctrl, __global ushort* restrict H,
@@ -130,7 +132,7 @@ __kernel void q4_hc_combine_norm(__global const uint* restrict ctrl, __global us
   __global ushort* restrict h = H + (size_t)m * HCN + (size_t)s * HIDDEN;
   float hv[PER_LANE];
   float acc = 0.0f;
-#if HC_SRC == 1 || HC_SRC == 2
+#if HC_SRC == 1 || HC_SRC == 2 || HC_SRC == 4
   const float w_inj = inj[m * HC + s];
 #endif
   for (uint j = 0; j < PER_LANE; ++j) {
@@ -141,6 +143,11 @@ __kernel void q4_hc_combine_norm(__global const uint* restrict ctrl, __global us
 #elif HC_SRC == 1
     float ys = 0.0f;
     for (uint q = 0; q < SRC_S; ++q) ys += ((__global const float*)src)[((size_t)q * M + m) * HIDDEN + k];
+    const ushort hb = rne_bf16(bf16f(h[k]) + rf(rf(ys) * w_inj));
+    h[k] = hb;
+#elif HC_SRC == 4
+    float ys = 0.0f;
+    for (uint q = 0; q < SRC_S; ++q) ys += bf16f(((__global const ushort*)src)[((size_t)q * M + m) * HIDDEN + k]);
     const ushort hb = rne_bf16(bf16f(h[k]) + rf(rf(ys) * w_inj));
     h[k] = hb;
 #elif HC_SRC == 2

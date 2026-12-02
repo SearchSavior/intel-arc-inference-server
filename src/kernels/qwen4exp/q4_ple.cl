@@ -106,7 +106,7 @@ inline uint n_rows(__global const uint* restrict ctrl) {
 #else
 #define PLE_TOK(r) ctrl[CTRL_CUR + r]
 #endif
-// -DPLE_STAGED (--ple-table ssd): the q rows are not in host memory as a table but staged by the host for this
+// -DPLE_STAGED (--n-gram-location ssd): the q rows are not in host memory as a table but staged by the host for this
 // launch - row m's head h at staged[(m x 16 + h) x 160] (the host read them from the drive for the same ids; the last
 // argument). Everything else as the table form: the ids computed here (ring, ids_out), the scale from ptrs[16 + h], the
 // same dequant - the same bytes into the same arithmetic.

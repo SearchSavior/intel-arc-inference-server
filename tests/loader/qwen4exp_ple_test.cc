@@ -23,7 +23,6 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
-#include <memory>
 #include <string>
 #include <vector>
 
@@ -236,35 +235,12 @@ int main() {
   }
   CHECK(loader::q4_ple_tag(0, 0) != loader::q4_ple_tag(1, 0) && loader::q4_ple_tag(0, 1) != loader::q4_ple_tag(0, 0));
 
-  // --- 4b. the kept file (--keep-ple-experts-in-ram-between-runs) and the row check's record ---------------------
+  // --- 4b. the row check's record ----------------------------------------------------------------------------------
   {
-    const fs::path dir = tmpdir("keep"), shm = tmpdir("keep_shm"), cache = tmpdir("keep_cache");
+    const fs::path dir = tmpdir("record"), cache = tmpdir("record_cache");
     write_ple_checkpoint(dir, ple_file(sd, true));
-    fs::create_directories(shm);
     const loader::Q4PleHost h(dir.string());
-    CHECK_EQ(loader::q4_ple_kept_bytes(h, shm.string()), size_t(0));
-    size_t file_bytes = 0;
-    {
-      std::unique_ptr<loader::Q4PleKept> k = loader::q4_ple_keep(h, shm.string());
-      CHECK(k && !k->attached && k->offsets.size() == 4);
-      for (uint32_t i = 0; i < 2; ++i) {   // the ranges as q4_ple_fill reads them
-        std::memcpy(k->range(i), h.q(i), h.q_bytes(i));
-        std::memcpy(k->range(2 + i), h.s(i), h.s_bytes(i));
-      }
-      CHECK_EQ(loader::q4_ple_kept_bytes(h, shm.string()), size_t(0));   // not whole before publish()
-      k->publish(7);
-      file_bytes = k->bytes;
-    }
-    CHECK_EQ(loader::q4_ple_kept_bytes(h, shm.string()), file_bytes);
-    {
-      std::unique_ptr<loader::Q4PleKept> k = loader::q4_ple_keep(h, shm.string());
-      CHECK(k && k->attached && k->count == 7);
-      for (uint32_t i = 0; i < 2; ++i) {
-        CHECK(std::memcmp(k->range(i), h.q(i), h.q_bytes(i)) == 0);
-        CHECK(std::memcmp(k->range(2 + i), h.s(i), h.s_bytes(i)) == 0);
-      }
-    }
-    // the record: none, written, matched; a changed file (another mtime) matches neither it nor the kept file
+    // the record: none, written, matched; a changed file (another mtime) does not match it
     ::setenv("XDG_CACHE_HOME", cache.string().c_str(), 1);
     size_t rows = 0;
     CHECK(!loader::q4_ple_checked(h, &rows));
@@ -274,15 +250,8 @@ int main() {
     const fs::path q0 = h.q_path(0);
     fs::last_write_time(q0, fs::last_write_time(q0) + std::chrono::seconds(5));
     CHECK(!loader::q4_ple_checked(h));
-    CHECK_EQ(loader::q4_ple_kept_bytes(h, shm.string()), size_t(0));
-    {
-      std::unique_ptr<loader::Q4PleKept> k = loader::q4_ple_keep(h, shm.string());   // the stale file replaced
-      CHECK(k && !k->attached);
-    }
-    CHECK(fs::is_empty(shm));   // never published: nothing left
     ::unsetenv("XDG_CACHE_HOME");
     fs::remove_all(dir);
-    fs::remove_all(shm);
     fs::remove_all(cache);
   }
 

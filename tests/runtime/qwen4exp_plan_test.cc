@@ -31,12 +31,18 @@
 //       expert budget's cache on the drafter's card drops by them (f and the experts that fit before / after).
 //   11. Startup's planning at every prompt-pass scratch: tp and pp, --prefill-backend l0 and l0-int8 crossed with
 //       --kv-cache bf16 and int8, max_len 65536 / 98304 / 131072, plain and with the MTP head - b70-decode / b70-serve's
-//       chunk choice (pf_chunk_choice over the narrow and each wide budget) and the plan and budget at the rows it
-//       picks, and at every wide scratch a --prefill-chunk can ask for; none may throw.
+//       chunk choice (tp: tp_chunk_choice, the 8192-row budget up to 98304 when host memory holds its tier, else
+//       the 4096-row one; pp: pf_chunk_choice at 4096) and the plan and budget at the rows it picks, pp's lent bytes
+//       growing with each walk width,
+//       and at every wide scratch a --prefill-chunk can ask for; none may throw.
+//   12. The read ahead: one card, pp and tp, both passes and KV forms, 65536 and 131072, the MTP head or the DFlash
+//       drafter - its two buffers hold each device's misses a layer under the tier at the rows startup picks, and the
+//       plan with that tier fits.
 #include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <format>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -70,6 +76,33 @@ void throws_naming(const std::string& what, F fn) {
   }
   if (!ok) std::fprintf(stderr, "expected a refusal naming '%s'\n", what.c_str());
   CHECK(ok);
+}
+
+// Flash-Next's DFlash 2 drafter (its config.json's shape), held to model::check_flash_next_dflash.
+model::DFlashDesc flash_next_drafter(const Qwen4ExpDesc& d) {
+  model::DFlashDesc dd;
+  dd.version = 2;
+  dd.layers = 5;
+  dd.hidden = d.hidden;
+  dd.q_heads = 32;
+  dd.kv_heads = 8;
+  dd.head_dim = 128;
+  dd.inter = 7680;
+  dd.vocab = d.vocab;
+  dd.block = 8;
+  dd.mask_id = 248077;
+  dd.num_target_layers = d.layers;
+  dd.taps = {5, 15, 25, 35, 45};
+  dd.window.assign(5, 2048);
+  dd.causal.assign(5, false);
+  dd.conv_group = 16;
+  dd.conv_taps = 2;
+  dd.sel_rank = 256;
+  dd.sel_top_k = 16;
+  dd.eps = 1e-6f;
+  dd.theta = 1e4;
+  model::check_flash_next_dflash(dd);
+  return dd;
 }
 
 // Whether N layers fit `devices` cards under ANY placement (the brute force layers_that_fit must agree with).
@@ -358,14 +391,15 @@ int main(int argc, char** argv) {
     CHECK_EQ(rq::pf_landing_layout(ours).sumsq_bytes, size_t(0));
     // the plan with prefill (32768): the prefill scratch is planned; the N that fit
     const std::vector<rq::DevicePlan> pp = rq::plan(i18, Q4Placement::one(i18), 32768, true, false, false, true);
-    CHECK_EQ(pp[0].prefill_scratch, p32.total() + rq::pf_ring_bytes(i18));   // + the read ahead's buffers and rows
+    CHECK_EQ(pp[0].prefill_scratch, p32.total() + rq::pf_ring_bytes(i18, 0));   // + the read ahead's rows (the buffers
+                                                                               // come with the tier: apply_tier)
     // two cards walk the chunks in pairs - each device also holds the pair's first chunk's H, inj and y
     // rows; a pair reads through the read ahead when its rows together reach kPfRingMinRows (a chunk alone: its own)
     CHECK_EQ(rq::pf_pair_bytes(i18), size_t(2048) * (10240 * 2 + 4 * 4 + 2560 * 2));
     for (uint32_t dev = 0; dev < 2; ++dev)
       CHECK_EQ(rq::prefill_state(i18, 2, dev, 32768),
-               p32.total() + rq::pf_link_bytes(i18, dev) + rq::pf_pair_bytes(i18) + rq::pf_ring_bytes(i18));
-    CHECK_EQ(rq::prefill_state(i18, 1, 0, 32768), p32.total() + rq::pf_ring_bytes(i18));
+               p32.total() + rq::pf_link_bytes(i18, dev) + rq::pf_pair_bytes(i18) + rq::pf_ring_bytes(i18, 0));
+    CHECK_EQ(rq::prefill_state(i18, 1, 0, 32768), p32.total() + rq::pf_ring_bytes(i18, 0));
     CHECK(rq::pf_ring_staged(2048, 2048) && rq::pf_ring_staged(2048, 0) && rq::pf_ring_staged(640, 640));
     CHECK(!rq::pf_ring_staged(1279, 0) && !rq::pf_ring_staged(640, 639) && !rq::pf_ring_staged(64, 64));
     const uint32_t n1d = rq::layers_that_fit(ours, 1, 32768, true, false, kCard, kReserve, false);
@@ -421,8 +455,15 @@ int main(int argc, char** argv) {
                 CHECK_EQ(b.first[dev], pl.first(dev));
                 CHECK_EQ(b.end[dev], pl.end(dev));
                 CHECK_EQ(b.non_routed[dev] + routed, p[dev].total());   // byte for byte
-                const size_t used = b.non_routed[dev] + kReserve;
+                const size_t used = b.non_routed[dev] + kReserve + 2 * b.ring[dev];   // with prefill the read ahead
                 CHECK_EQ(b.cache[dev], used >= caps[dev] ? size_t(0) : caps[dev] - used);
+                if (prefill) {   // its buffers: one layer's misses at the count a layer, the largest that leaves room
+                  const size_t x = b.expert_bytes, Lh = pl.count(dev), n = b.cache[dev] / (Lh * x);
+                  CHECK_EQ(b.ring[dev], (d->experts - n) * x);
+                  CHECK(n == d->experts || (Lh * (n + 1) + 2 * (d->experts - n - 1)) * x > b.cache[dev] + 2 * b.ring[dev]);
+                } else {
+                  CHECK_EQ(b.ring[dev], size_t(0));
+                }
                 sum_cache += b.cache[dev];
               }
               for (uint32_t dev = devices; dev < runtime::kPpDevices; ++dev)
@@ -543,9 +584,9 @@ int main(int argc, char** argv) {
     for (uint32_t L : {32768u, 65536u, 131072u}) {
       const rq::PrefillSizes n = rq::prefill_sizes(ours, L), w = rq::prefill_sizes(ours, L, rq::kPfCWide);
       CHECK(w.total() > n.total() && w.slab == n.slab && w.w == n.w && w.scores == 2 * n.scores && w.lists == 2 * n.lists);
-      CHECK_EQ(rq::pf_lend_bytes(ours, L, rq::kPfC, nullptr),
+      CHECK_EQ(rq::pf_lend_bytes(ours, L, rq::kPfC, nullptr, size_t(1) << 28),
                n.xg + n.w + n.h + n.partials + n.slab + n.gdn + n.o + n.q16 + n.attn_out + n.idx_f32 + n.xn + n.x +
-                   n.down_f32 + n.y + 2 * rq::kPfRingBytes);
+                   n.down_f32 + n.y + (size_t(2) << 28));
       struct Form {
         const char* what;
         Q4Placement pl;
@@ -587,28 +628,7 @@ int main(int argc, char** argv) {
   }
   // --- 10. The DFlash drafter's rows (--spec dflash) --------------------------------------
   {
-    model::DFlashDesc dd;
-    dd.version = 2;
-    dd.layers = 5;
-    dd.hidden = ours.hidden;
-    dd.q_heads = 32;
-    dd.kv_heads = 8;
-    dd.head_dim = 128;
-    dd.inter = 7680;
-    dd.vocab = ours.vocab;
-    dd.block = 8;
-    dd.mask_id = 248077;
-    dd.num_target_layers = ours.layers;
-    dd.taps = {5, 15, 25, 35, 45};
-    dd.window.assign(5, 2048);
-    dd.causal.assign(5, false);
-    dd.conv_group = 16;
-    dd.conv_taps = 2;
-    dd.sel_rank = 256;
-    dd.sel_top_k = 16;
-    dd.eps = 1e-6f;
-    dd.theta = 1e4;
-    model::check_flash_next_dflash(dd);   // held to kFlashNext
+    const model::DFlashDesc dd = flash_next_drafter(ours);
     const loader::DraftFormat i8 = loader::DraftFormat::Int8;
     const uint32_t L = 32768;
     // the drafter's weights and the 2-bit copy of the int8 head (runtime::dflash::drafter_plan's candidate term)
@@ -673,14 +693,23 @@ int main(int argc, char** argv) {
               return rq::expert_budget(d, pp, L, true, mtp, true, caps, kReserve, rows);
             };
             try {
-              for (const uint32_t w : {rq::kTpPfCWide, rq::kPfCWide}) {   // tp's chunk choice
-                if (w == rq::kTpPfCWide && L > rq::kTpPfCWideMaxLen) continue;
-                const rq::PfChunkChoice c = rq::pf_chunk_choice(d, tp_at(rq::kPfC), tp_at(w), nullptr, true);
-                (void)rq::tp_plan(d, tp, L, true, mtp, false, true, c.rows);
-                (void)tp_at(c.rows);
+              // tp's chunk choice, host memory holding the long scratch's tier or not
+              for (const bool host : {true, false}) {
+                const auto fits = [&](const rq::ExpertBudget&) { return host; };
+                const rq::PfChunkChoice ct = rq::tp_chunk_choice(d, L, tp_at, fits, nullptr);
+                (void)rq::tp_plan(d, tp, L, true, mtp, false, true, ct.rows);
+                (void)tp_at(ct.rows);
+                CHECK(ct.wide == (host && L <= rq::kPfCLongMaxLen ? rq::kPfCLong : rq::kPfCWide));
               }
-              const rq::PfChunkChoice c = rq::pf_chunk_choice(d, pp_at(rq::kPfC), pp_at(rq::kPfCWide), nullptr, false);
-              (void)rq::plan(d, pp, L, true, mtp, false, true, c.rows);
+              {   // pp: the 4096-row chunk (its 8192 rows measured slower: kPfCLong is tp's)
+                const rq::PfChunkChoice cp = rq::pf_chunk_choice(d, pp_at(rq::kPfC), pp_at(rq::kPfCWide), nullptr, false);
+                (void)rq::plan(d, pp, L, true, mtp, false, true, cp.rows);
+                (void)pp_at(cp.rows);
+                // pp's lent bytes grow with each walk width a scratch adds (the tails past a kPfC walk, the far tails
+                // past a kPfCWide one - a --prefill-chunk 8192 scratch -, the pair's own rows' with them)
+                const auto lent = [&](uint32_t rows) { return rq::pf_lend_bytes(d, L, rows, nullptr, 0, true); };
+                CHECK(lent(rq::kPfC) < lent(rq::kPfCWide) && lent(rq::kPfCWide) < lent(rq::kPfCLong));
+              }
               for (const uint32_t rows : {rq::kPfC, rq::kPfCWide, 8192u, rq::kPfCMax}) {   // every --prefill-chunk width
                 CHECK_EQ(rq::pf_wide_rows(rows), rows);
                 (void)rq::tp_plan(d, tp, L, true, mtp, false, true, rows);
@@ -696,6 +725,77 @@ int main(int argc, char** argv) {
           }
     std::printf("startup planning: %zu configurations (tp and pp, l0 / l0-int8, kv bf16 / int8, 65536-131072, MTP off / on) "
                 "plan at every scratch width\n", cases);
+  }
+  // --- 12. The read ahead holds every miss ----------------------------------------------------------------
+  // one card, pp and tp, l0 / l0-int8, kv bf16 / int8, the default and the largest context, the MTP head or the DFlash
+  // drafter (int4, b70-serve's): at the chunk rows startup picks, the budget's ring is each device's misses a layer
+  // under the tier it fills (no expert read in place by a staged chunk) and the plan with that tier fits
+  {
+    const model::DFlashDesc dd = flash_next_drafter(ours);
+    const loader::DraftFormat i4 = loader::DraftFormat::Int4G64;
+    size_t cases = 0;
+    for (const char* mode : {"one card", "pp", "tp"})
+      for (const bool pf_int8 : {false, true})
+        for (const bool kv8 : {false, true})
+          for (const uint32_t L : {65536u, 131072u})
+            for (const bool dflash : {false, true}) {
+              Qwen4ExpDesc d = ours;
+              d.pf_int8 = pf_int8;
+              d.kv8 = kv8;
+              const bool tp = std::strcmp(mode, "tp") == 0, one = std::strcmp(mode, "one card") == 0;
+              const bool mtp = !dflash;
+              const model::DFlashDesc* df = dflash ? &dd : nullptr;
+              const std::string what = std::string(mode) + (pf_int8 ? ", l0-int8" : ", l0") +
+                                       (kv8 ? ", kv int8" : ", kv bf16") + " at " + std::to_string(L) +
+                                       (dflash ? ", DFlash" : ", MTP");
+              try {
+                const Q4Placement pl = tp    ? Q4Placement::tp2(d, model::Q4TpEnds::Split)
+                                       : one ? Q4Placement::one(d)
+                                             : Q4Placement::two(d, rq::pp_split(d, L, true, mtp, true, df, i4).split);
+                const auto at = [&](uint32_t rows) {
+                  return tp ? rq::tp_expert_budget(d, pl, L, true, mtp, true, caps, kReserve, rows, df, i4)
+                            : rq::expert_budget(d, pl, L, true, mtp, true, caps, kReserve, rows, df, i4);
+                };
+                const uint32_t rows =
+                    !tp ? rq::pf_chunk_choice(d, at(rq::kPfC), at(rq::kPfCWide), nullptr, false).rows
+                        : rq::tp_chunk_choice(d, L, at, [](const rq::ExpertBudget&) { return true; }, nullptr)
+                              .rows;
+                const rq::ExpertBudget b = at(rows);
+                std::string line;
+                if (tp) {
+                  const std::vector<rq::DevicePlan> pd = rq::tp_plan(d, pl, L, true, mtp, false, true, rows, df, i4);
+                  std::vector<rq::DevicePlan> fit;
+                  for (uint32_t r = 0; r < 2; ++r) {
+                    const Qwen4ExpDesc card = model::q4_tp_card(d, r);
+                    const rq::ExpertTier t = rq::tp_fill_tier(d, b, r, nullptr);
+                    CHECK_EQ(b.ring[r], rq::pf_ring_buffer(card, t.n_vram(0)));
+                    std::vector<rq::DevicePlan> c{pd[r]};
+                    rq::apply_tier(c, card, t);
+                    CHECK_EQ(c[0].prefill_scratch, pd[r].prefill_scratch + 2 * b.ring[r]);
+                    fit.push_back(c[0]);
+                    line += std::format(" card {}: {} halves a layer resident, ring {:.0f} MiB;", r, t.n_vram(0),
+                                        b.ring[r] / 1048576.0);
+                  }
+                  CHECK(rq::fits(fit, caps, kReserve));
+                } else {
+                  std::vector<rq::DevicePlan> pd = rq::plan(d, pl, L, true, mtp, false, true, rows, df, i4);
+                  const rq::ExpertTier t = rq::fill_tier(d, b, nullptr);
+                  rq::apply_tier(pd, d, t);
+                  for (uint32_t dev = 0; dev < pl.devices; ++dev) {
+                    CHECK_EQ(b.ring[dev], rq::pf_ring_buffer(d, t.n_vram(pl.first(dev))));
+                    line += std::format(" device {}: {} experts a layer resident, ring {:.0f} MiB;", dev,
+                                        t.n_vram(pl.first(dev)), b.ring[dev] / 1048576.0);
+                  }
+                  CHECK(rq::fits(pd, caps, kReserve));
+                }
+                std::printf("read ahead: %s, %u rows:%s\n", what.c_str(), rows, line.c_str());
+                ++cases;
+              } catch (const std::exception& e) {
+                std::fprintf(stderr, "read ahead planning refused (%s): %s\n", what.c_str(), e.what());
+                CHECK(false);
+              }
+            }
+    std::printf("read ahead: %zu configurations, every staged miss in the read ahead\n", cases);
   }
   std::printf("qwen4exp_plan_test OK: N at 32768 = %u on one card, %u on two; the host PLE table "
               "%zu B (%.2f GB, bf16 scales) / %zu B (%.2f GB, f32); the full model refused without the expert tier\n",

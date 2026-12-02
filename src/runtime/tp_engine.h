@@ -171,10 +171,9 @@ class TpEngine {
   void load_state(const void* host, uint32_t pos);
   void load_kv(uint32_t begin, uint32_t end, const void* host);
   // under TP (runtime/prefill/tp_prefill.cc): called after a pair of chunks that ends on a block end of
-  // the hook's stride (both cards finished it), and after the prompt's end - Engine's contract. The stride is a
-  // pair's rows rounded up to whole blocks (2 x the chunk cap: 4096 at cap 2048 - rule (A) for a chunk
-  // wider than a block), one block over the prompt's last prefill_tail() positions; a pair never
-  // straddles one.
+  // the hook's stride (both cards finished it), at the prompt's last block end below its end, and after the prompt's
+  // end - Engine's contract. The stride is a pair's rows rounded up to whole blocks (2 x the chunk cap: 4096 at cap
+  // 2048 - rule (A) for a chunk wider than a block); a pair never straddles one.
   using BlockHook = std::function<void(uint32_t end_pos, bool is_block_end)>;
   void set_block_hook(BlockHook hook) { block_hook_ = std::move(hook); }
 
@@ -266,6 +265,9 @@ class TpEngine {
   model::TpCrossing crossing_;
   tp::Layout layout_;
   std::array<std::unique_ptr<Card>, model::kTpSize> cards_;
+  // each card's copy-engine list: save_state / save_kv's 2D copies into the one-card host layouts (lazy)
+  mutable std::vector<l0::CmdList> snap_copy_;
+  l0::CmdList& snap_copy(uint32_t card) const;
   bool broken_ = false;
   int drop_ = -1;
   std::array<bool, model::kTpSize> pending_{};

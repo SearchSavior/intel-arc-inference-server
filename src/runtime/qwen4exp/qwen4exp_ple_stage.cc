@@ -20,7 +20,7 @@ Q4PleStage::Q4PleStage(l0::Context& ctx, loader::Q4PleReader& rd, const model::Q
       ahead_(rows),
       last_(size_t(rows) * kHeads, 0) {
   if (d.ple_heads != kHeads || d.ple_dim != kDim || rd.heads() != kHeads || rd.dim() != kDim)
-    throw std::invalid_argument("runtime::qwen4exp::Q4PleStage: the PLE table is not 16 heads of 160");
+    throw std::invalid_argument("runtime::qwen4exp::Q4PleStage: the n-gram table is not 16 heads of 160");
   std::memset(mem_.ptr(), 0, mem_.size());
 }
 

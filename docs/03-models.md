@@ -260,7 +260,7 @@ Served decode speeds, ours and vLLM's alike, are measured with this command:
 ```bash
 uvx llama-benchy --base-url http://<host>:8000/v1 --model "$MODEL" \
   --pp 4096 --tg 256 --concurrency 1 --depth 1 \
-  --no-cache --exact-tg --latency-mode generation
+  --no-cache --exact-tg --latency-mode generation --extra-body temperature=0
 ```
 
 Prefill is measured on the device (`b70-decode --bench --prefill-length`) rather than through `llama-benchy`'s `pp`

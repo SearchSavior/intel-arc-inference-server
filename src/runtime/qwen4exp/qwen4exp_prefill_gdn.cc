@@ -48,7 +48,9 @@ void gdn_chunk_q4(prefill::Context& cx, prefill::KernelCache& kc, const GdnChunk
   const uint32_t conv_groups = kConvDim / kConvWg;
   const void* gated_w = static_cast<const uint8_t*>(b.small) + b.gated_norm_off;
   const std::string conv = kernels::pf_gdn_conv_variant(kKHeads, kVHeads);
-  const std::string scan = kernels::pf_gdn_scan_variant(kKHeads, kVHeads) + "_OB";
+  // a tensor-parallel card's 24 heads: the 16-column scan (_OB_V16, twice the work-groups - 96 left the card part idle)
+  const bool v16 = kVHeads == kq::kTpGdnV;
+  const std::string scan = kernels::pf_gdn_scan_variant(kKHeads, kVHeads) + (v16 ? "_OB_V16" : "_OB");
   const std::string pb = b.qkvz_bf16 ? "_PB" : "";   // the qkv||z partials as bf16 words (gdn.cc's partials_bf16)
   //  1 - lift the ring's three older slots (pos-3..pos-1) into a flat seed.
   cx.launch(kc(conv, "pf_gdn_seed"), conv_groups, 1, 1, {PtrArg(b.ring), PtrArg(b.seed), arg_val(pos)});
@@ -74,7 +76,7 @@ void gdn_chunk_q4(prefill::Context& cx, prefill::KernelCache& kc, const GdnChunk
   prefill::profile_wait(cx, Phase::kGdnWu);
   //  9 - the sequential chunk-to-chunk state scan; the only writer of the state. (_OB): o written as the bf16
   //      word the head rounds it to, q.S beside w.S, two barriers a step - bitwise.
-  cx.launch(kc(scan, scan_entry), kVHeads, kStateColChunks, 1,
+  cx.launch(kc(scan, scan_entry), kVHeads, v16 ? 2 * kStateColChunks : kStateColChunks, 1,
             {PtrArg(b.xb), PtrArg(b.w), PtrArg(b.u), PtrArg(b.A2), PtrArg(b.g), PtrArg(b.state), PtrArg(b.o), arg_val(C)});
   prefill::profile_wait(cx, Phase::kGdnScan);
   // 10 - the gated head with the SIGMOID gate, one sub-group a (position, head), 8 heads a work-group, on the bf16 o

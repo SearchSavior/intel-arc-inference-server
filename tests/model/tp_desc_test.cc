@@ -76,6 +76,8 @@ void check_prefill() {
   CHECK(runtime::tp_prefill_chunks(4096, 1904, 2048, 2048, 6144) == (C{{4096, 960}, {5056, 944}}));   // a restore's rest
   CHECK(runtime::tp_prefill_chunks(0, 6000, 2048, 2048) ==   // no tail: the 4096 stride
         (C{{0, 2048}, {2048, 2048}, {4096, 960}, {5056, 944}}));
+  CHECK(runtime::tp_prefill_chunks(0, 7000, 2048, 2048, 1) ==   // TpEngine's: the stride, then the last block end
+        (C{{0, 2048}, {2048, 2048}, {4096, 1024}, {5120, 1024}, {6144, 448}, {6592, 408}}));
   bool threw = false;
   try {
     runtime::tp_prefill_chunks(0, 10, 1000);

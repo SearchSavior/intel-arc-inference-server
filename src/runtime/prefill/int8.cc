@@ -66,6 +66,7 @@ void walk(Context& cx, KernelCache& kc, Int8State& q, const loader::DeviceWeight
   l0::Kernel& quant = kc(kernels::pf_quant_had_variant(sh.K), "pf_quant_had");
   l0::Kernel& requant = kc(kernels::pf_requant_rot_variant(sh.layout, sh.K != int8_padded_k(sh.K)), "pf_requant_rot");
   l0::Kernel& gemm = kc(kernels::pf_gemm_i8_variant(silu, resid), "pf_gemm_i8");
+  const uint16_t* sig = silu ? kc.silu_table(cx) : nullptr;   // the SiLU epilogue's table (SILU_SIG)
   const void* scales = sh.layout == 0 ? w.scales->ptr() : nullptr;
   const float* ws = sc.first.as<float>();
   l0::Mem& w8 = q.w8_slab();
@@ -82,10 +83,16 @@ void walk(Context& cx, KernelCache& kc, Int8State& q, const loader::DeviceWeight
               {PtrArg(w.mem.ptr()), PtrArg(scales), PtrArg(bits.ptr()), PtrArg(sc.second.ptr()),
                PtrArg(w8.ptr()), arg_val(n0), arg_val(sh.N), arg_val(sh.K), arg_val(wn)});
     profile_wait(cx, Phase::kI8Requant);
-    cx.launch(gemm, Mp / 256, wn / kernels::kPfGemmI8WgN, 1,
-              {PtrArg(q.xq().ptr()), PtrArg(q.xs().ptr()), PtrArg(w8.ptr()), PtrArg(ws + n0),
-               PtrArg(c_at(n0)), arg_val(resid ? M : Mp), arg_val(Kq), arg_val(wn), arg_val(ldxq),
-               arg_val(wn), arg_val(ldc)});
+    if (silu)
+      cx.launch(gemm, Mp / 256, wn / kernels::kPfGemmI8WgN, 1,
+                {PtrArg(q.xq().ptr()), PtrArg(q.xs().ptr()), PtrArg(w8.ptr()), PtrArg(ws + n0),
+                 PtrArg(c_at(n0)), arg_val(Mp), arg_val(Kq), arg_val(wn), arg_val(ldxq), arg_val(wn),
+                 arg_val(ldc), PtrArg(sig)});
+    else
+      cx.launch(gemm, Mp / 256, wn / kernels::kPfGemmI8WgN, 1,
+                {PtrArg(q.xq().ptr()), PtrArg(q.xs().ptr()), PtrArg(w8.ptr()), PtrArg(ws + n0),
+                 PtrArg(c_at(n0)), arg_val(resid ? M : Mp), arg_val(Kq), arg_val(wn), arg_val(ldxq),
+                 arg_val(wn), arg_val(ldc)});
     profile_wait(cx, Phase::kI8Gemm);
   }
 }

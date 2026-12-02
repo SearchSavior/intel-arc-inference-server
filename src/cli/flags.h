@@ -7,6 +7,7 @@
 //   std::string   the value as given (a value with a syntax of its own - auto|N, a mode - the caller reads after)
 //   uint32_t      a non-negative integer: --n expects a non-negative integer, got 'x' / --n is out of range: 1e10
 //   Arg<T>        a std::string or uint32_t, and whether the flag was given
+// A member annotated Hidden is parsed but left out of --help (an old flag name kept for scripts; the caller maps it).
 // The parser's own refusals: --x needs a value; unknown option '--y' and unexpected extra argument 'z' (after `usage`);
 // no positional argument: a snapshot directory or HF repo id is required (after `usage`).
 #include <cstdint>
@@ -31,6 +32,9 @@ struct Section {
   const char* title;
   consteval Section(std::string_view t) : title(std::define_static_string(t)) {}
 };
+
+// The member is parsed but not listed by --help.
+struct Hidden {};
 
 template <class T>
 struct Arg {
@@ -89,18 +93,20 @@ std::string help(size_t column) {
   static const T d{};   // static: GCC 16 flags a local one's strings maybe-uninitialized (a false positive)
   std::string out;
   template for (constexpr std::meta::info m : members<T>()) {
-    constexpr std::optional<Help> h = annotation<Help>(m);
-    static_assert(h.has_value(), "flags: every member has a Help annotation");
-    if constexpr (constexpr std::optional<Section> s = annotation<Section>(m); s.has_value()) out += s->title;
-    std::string left = "  " + flag_name(std::meta::identifier_of(m)) + (*h->value ? " " + std::string(h->value) : "");
-    left += std::string(left.size() + 2 > column ? 2 : column - left.size(), ' ');
-    const std::string def = *h->shown ? std::string(h->shown) : shown(d.[:m:]);
-    const std::string text = std::string(h->text) + (def.empty() ? "" : " (default " + def + ")");
-    size_t at = 0;
-    for (bool first = true; at <= text.size(); first = false) {
-      const size_t nl = std::min(text.find('\n', at), text.size());
-      out += (first ? left : std::string(column, ' ')) + text.substr(at, nl - at) + "\n";
-      at = nl + 1;
+    if constexpr (!annotation<Hidden>(m).has_value()) {
+      constexpr std::optional<Help> h = annotation<Help>(m);
+      static_assert(h.has_value(), "flags: every member has a Help annotation");
+      if constexpr (constexpr std::optional<Section> s = annotation<Section>(m); s.has_value()) out += s->title;
+      std::string left = "  " + flag_name(std::meta::identifier_of(m)) + (*h->value ? " " + std::string(h->value) : "");
+      left += std::string(left.size() + 2 > column ? 2 : column - left.size(), ' ');
+      const std::string def = *h->shown ? std::string(h->shown) : shown(d.[:m:]);
+      const std::string text = std::string(h->text) + (def.empty() ? "" : " (default " + def + ")");
+      size_t at = 0;
+      for (bool first = true; at <= text.size(); first = false) {
+        const size_t nl = std::min(text.find('\n', at), text.size());
+        out += (first ? left : std::string(column, ' ')) + text.substr(at, nl - at) + "\n";
+        at = nl + 1;
+      }
     }
   }
   return out;

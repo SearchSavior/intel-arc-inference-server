@@ -107,22 +107,6 @@ Mem::Mem(Context& ctx, MemKind kind, size_t bytes, size_t align)
   }
 }
 
-Mem::Mem(Context& ctx, void* sys, size_t bytes) : ctx_(&ctx), kind_(MemKind::Host), bytes_(bytes) {
-  const size_t page = size_t(sysconf(_SC_PAGESIZE));
-  ze_host_mem_alloc_desc_t hd{};
-  hd.stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC;
-  ze_relaxed_allocation_limits_exp_desc_t relaxed{};
-  relaxed.stype = ZE_STRUCTURE_TYPE_RELAXED_ALLOCATION_LIMITS_EXP_DESC;
-  relaxed.flags = ZE_RELAXED_ALLOCATION_LIMITS_EXP_FLAG_MAX_SIZE;
-  ze_external_memmap_sysmem_ext_desc_t ext{};
-  ext.stype = ZE_STRUCTURE_TYPE_EXTERNAL_MEMMAP_SYSMEM_EXT_DESC;
-  ext.pNext = bytes > ctx.props().maxMemAllocSize ? &relaxed : nullptr;
-  ext.pSystemMemory = sys;
-  ext.size = (bytes + page - 1) / page * page;
-  hd.pNext = &ext;
-  ZE_CHECK(zeMemAllocHost(ctx.handle(), &hd, ext.size, page, &ptr_));
-}
-
 Mem::~Mem() {
   if (!ptr_) return;
   zeMemFree(ctx_->handle(), ptr_);

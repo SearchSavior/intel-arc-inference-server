@@ -1,0 +1,11 @@
+{
+ "name": "prose-essay",
+ "set": "prose",
+ "enable_thinking": false,
+ "messages": [
+  {
+   "role": "user",
+   "content": "Write an explanatory essay of about 800 words for curious adults with no science background on how ocean tides work. Cover the pull of the Moon and the Sun, why there are two high tides a day in most places, spring and neap tides, why some places such as the Bay of Fundy have enormous tides while the Mediterranean barely has any, and how tides are predicted. Use plain language, everyday comparisons and a short introduction and conclusion; no bullet points or headings."
+  }
+ ]
+}

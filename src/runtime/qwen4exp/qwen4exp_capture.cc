@@ -524,7 +524,7 @@ class Walk {
     const bool bf16s = m_.ple.scale == loader::Q4PleScale::Bf16, staged = b_.ple_stage != nullptr;
     {
       // q4_ple_gather(ctrl, ids_ring, ptrs, consts, e, ids_out), grid (16 heads, M); the 16-row list's is the prefill
-      // form (+ ids: Control::wide_cur; no id-ring write - the commit list writes the accepted rows'). --ple-table ssd:
+      // form (+ ids: Control::wide_cur; no id-ring write - the commit list writes the accepted rows'). --n-gram-location ssd:
       // the staged form (+ the rows the engine staged before the submit)
       l0::Kernel& k = kernel(wide() ? kq::pf_ple_gather_variant(bf16s, M_, staged) : kq::ple_gather_variant(M_, bf16s, staged),
                              "q4_ple_gather", kq::kPleWg);

@@ -2,6 +2,7 @@
 #include <array>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -75,8 +76,11 @@ class PpEngine {
   // tensor, card 0's slots before card 1's. With a hook, the prompt's chunks end at the snapshot points as on one card;
   // at a mid-prompt block end each card copies its state into one of two shadows right after the chunk, and the host
   // calls the hook - save_state reading the shadows, save_kv the final rows - while the next chunks run; the copies of
-  // block end h are appended only after the hook stored block end h - 2. A hook that throws drains both cards and
-  // marks the engine until reset().
+  // block end h are appended only after the hook stored block end h - 2. Inside the hook those copies go on each card's
+  // copy engine (card 0's hand-off list, card 1's own copy list) and are not waited for: the compute list waits for
+  // them before it rewrites the shadow, and the prompt's end joins them (waited for on compute lists of their own, a
+  // 32,768-id prompt took 6.69 s to the first id against 4.29 s without the prefix cache; now 4.29 s). A hook that
+  // throws drains both cards and marks the engine until reset().
   static constexpr uint32_t kBlock = Engine::kBlock;
   using BlockHook = Engine::BlockHook;
   void set_block_hook(BlockHook hook) { block_hook_ = std::move(hook); }
@@ -118,11 +122,12 @@ class PpEngine {
   std::unique_ptr<l0::SyncEvent> drafted_, accepted_;   // a drafted round's crossings from card 1 to card 0
   // The prompt pass's hand-off events, ready / sent / taken a chunk (the class comment); grown to the longest prompt.
   std::unique_ptr<l0::SyncEventPool> chunk_events_;
-  // The prompt pass's lists (card 0's compute and copy engine, card 1's compute), made once: the host resets and
+  // The prompt pass's lists (card 0's compute and copy engine, card 1's compute and copy engine), made once: the host
+  // resets and
   // waits on chunk_events_ only while the lists that signalled them live. On compute-runtime 26.40 a host access to an
   // event after the immediate list that signalled it was destroyed writes into memory the process has reused (a
   // pp test's host vector lost a word, the heap was corrupted; tools/probe/probe_event_pool_check.cc).
-  std::array<std::unique_ptr<l0::CmdList>, 3> prompt_lists_;
+  std::array<std::unique_ptr<l0::CmdList>, 4> prompt_lists_;
   // A verify's lists [candidate head][Engine::deep_verify][card][rows - 1].
   std::array<std::array<std::array<std::array<std::unique_ptr<l0::CmdList>, kRows>, 2>, 2>, 2> target_;
   std::array<std::array<std::array<std::unique_ptr<l0::CmdList>, kRows>, kRows>, 2> commits_;
@@ -135,6 +140,10 @@ class PpEngine {
   // Inside a mid-prompt hook: the shadow save_state reads (0 or 1), and the block end it holds.
   int shadow_ = -1;
   uint32_t shadow_pos_ = 0;
+  // save_state's and save_kv's lists: inside a mid-prompt hook the prompt pass's copy engines (not waited for), else a
+  // compute list a card of their own (waited for).
+  std::array<l0::CmdList*, 2> snapshot_lists();
+  std::array<std::optional<l0::CmdList>, 2> snapshot_own_;
 };
 
 }  // namespace runtime::inkling2

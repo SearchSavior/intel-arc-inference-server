@@ -14,7 +14,7 @@
 
 #include "loader/qwen4exp_ple.h"
 
-// Qwen3.8-Flash-Next's PLE q rows read from the drive on demand (--ple-table ssd) instead of pinned in host RAM: the
+// Qwen3.8-Flash-Next's PLE q rows read from the drive on demand (--n-gram-location ssd) instead of pinned in host RAM: the
 // int8 file's q shards opened O_DIRECT, a pool of threads doing blocking page-aligned preads (the pool is the queue
 // depth), and a bounded row cache. The scales stay in RAM (the loader's ranges), so a row is one 4 KiB read - two
 // pages, read as one 8 KiB request, for a row that straddles a page end (159 of 4,096 byte offsets: the q data starts
@@ -38,7 +38,7 @@ inline constexpr size_t kQ4PleCacheRows = size_t(1) << 20;   // the recorded ses
 bool q4_ple_rotational(const std::string& path, std::string* dev);
 
 class Q4PleReader;
-// --ple-table ssd at load: refuses a table on a rotational disk (naming the file, the device and both remedies), opens
+// --n-gram-location ssd at load: refuses a table on a rotational disk (naming the file, the device and both remedies), opens
 // the reader and reads 64 random positions' rows as a probe; `line` the start-up line (the drive, the probe's rows/s,
 // the row cache).
 std::unique_ptr<Q4PleReader> q4_ple_open_reader(const Q4PleHost& h, std::string* line);

@@ -14,6 +14,7 @@
 
 #include "kernels/kernels.h"
 #include "kernels/qwen4exp_kernels.h"
+#include "l0/error.h"
 #include "l0/kernel.h"
 #include "l0/module.h"
 #include "loader/qwen4exp_ple_hash.h"
@@ -57,7 +58,7 @@ Qwen4ExpTpEngine::Qwen4ExpTpEngine(l0::Context& d0, l0::Context& d1, loader::Q4L
   const bool spec = mtp || drafter_;
   cards_[0] = std::make_unique<Card>(d0, d, 0, max_len, spec, false);
   cards_[1] = std::make_unique<Card>(d1, d, 1, max_len, spec, mtp);
-  if (model_.ple_reader) {   // --ple-table ssd: one staging, both cards' gathers read it (as both read the one table)
+  if (model_.ple_reader) {   // --n-gram-location ssd: one staging, both cards' gathers read it (as both read the one table)
     ple_ = std::make_unique<Q4PleStage>(d0, *model_.ple_reader, d, cards_[0]->buffers.rows);
     ple_ready_ = std::make_unique<l0::SyncEvent>(d0, std::vector<const l0::Context*>{&d0, &d1});
     for (auto& c : cards_) {
@@ -572,8 +573,8 @@ std::vector<double> Qwen4ExpTpEngine::profile_verify(uint32_t card, uint32_t k, 
 // --- the snapshots and the server's calls ------------------------------------------------------
 namespace runtime::qwen4exp {
 namespace {
-// A K / V run: each card's rows are one contiguous range, copied through a host stage and interleaved there (a
-// position's row is card 0's kv head then card 1's).
+// A K / V run: each card's rows are one contiguous range, copied by a 2D copy into every other half-row of the host's
+// rows (a position's row is card 0's kv head then card 1's).
 bool row_split(SnapTensor t) { return t == SnapTensor::Kv || t == SnapTensor::KvScale; }
 }  // namespace
 
@@ -637,24 +638,69 @@ size_t Qwen4ExpTpEngine::state_bytes() const {
 size_t Qwen4ExpTpEngine::kv_bytes(uint32_t n_pos) const { return kv_snapshot_bytes(model_.desc, 0, n_pos, mtp()); }
 
 namespace {
-// A K / V run's pieces (one contiguous range a card, rows of `crow` bytes) into / out of the one-card rows of 2 x crow.
-void interleave(std::vector<uint8_t> (&stage)[2], uint8_t* host, size_t crow, size_t rows) {
-  for (size_t i = 0; i < rows; ++i)
-    for (uint32_t c = 0; c < 2; ++c) std::memcpy(host + (2 * i + c) * crow, stage[c].data() + i * crow, crow);
-}
-void deinterleave(const uint8_t* host, std::vector<uint8_t> (&stage)[2], size_t crow, size_t rows) {
-  for (size_t i = 0; i < rows; ++i)
-    for (uint32_t c = 0; c < 2; ++c) std::memcpy(stage[c].data() + i * crow, host + (2 * i + c) * crow, crow);
+// `rows` rows of `width` bytes from src (rows `src_pitch` apart) to dst (rows `dst_pitch` apart), appended to `l`.
+void copy_rows(ze_command_list_handle_t l, void* dst, size_t dst_pitch, const void* src, size_t src_pitch, size_t width,
+               size_t rows) {
+  const ze_copy_region_t region{0, 0, 0, uint32_t(width), uint32_t(rows), 0};   // depth 0: a 2D copy
+  ZE_CHECK(zeCommandListAppendMemoryCopyRegion(l, dst, &region, uint32_t(dst_pitch), 0, src, &region,
+                                               uint32_t(src_pitch), 0, nullptr, 0, nullptr));
 }
 }  // namespace
+
+l0::CmdList& Qwen4ExpTpEngine::snap_copy(uint32_t card) {
+  if (snap_copy_.empty())
+    for (auto& c : cards_) snap_copy_.push_back(l0::CmdList::immediate_copy(c->ctx));
+  return snap_copy_[card];
+}
+
+std::vector<Qwen4ExpTpEngine::ShadowCopy> Qwen4ExpTpEngine::shadow_copies(uint32_t pos) const {
+  const model::Qwen4ExpDesc& d = model_.desc;
+  std::vector<uint32_t> gdn, qsa;   // the g-th GDN / QSA layer
+  for (uint32_t l = 0; l < d.layers; ++l) (d.is_qsa(l) ? qsa : gdn).push_back(l);
+  const size_t tail = size_t(kIdxTail) * d.idx_dim * 2;   // a QSA layer's open-block slots
+  std::vector<ShadowCopy> out;
+  size_t off = 0;
+  for (const SnapRun& r : state_runs(d, model::Q4Placement::one(d), pos, mtp())) {
+    if (!r.pad && !r.zero) {
+      uint32_t unit = 2 * d.layers;   // the head's pass: its open block, R_{pos - 1}
+      const bool ple = r.tensor == SnapTensor::PleIds || r.tensor == SnapTensor::PleRing;
+      switch (r.tensor) {
+        case SnapTensor::GdnState: unit = 2 * gdn[r.offset / gdn_state_bytes_per_layer(d)]; break;
+        case SnapTensor::ConvRing: unit = 2 * gdn[r.offset / conv_ring_bytes_per_layer(d)]; break;
+        case SnapTensor::PleIds:
+        case SnapTensor::PleRing: unit = 2 * d.ple_layer; break;
+        case SnapTensor::IdxTail: unit = 2 * qsa[r.offset / tail]; break;
+        default: break;
+      }
+      for (const Piece& p : pieces(r, false)) out.push_back({p.card, unit, ple, p.dev, off + p.at, p.bytes});
+    }
+    off += r.bytes;
+  }
+  return out;
+}
 
 void Qwen4ExpTpEngine::save_state(void* host) {
   if (broken_) throw std::runtime_error("tensor parallel: a crossing failed earlier in this session; reset() first");
   if (verify_k_ != kNoVerify)
     throw std::logic_error("runtime::qwen4exp::Qwen4ExpTpEngine::save_state: a verify is pending its commit");
-  flush_gdn();
   auto* h = static_cast<uint8_t*>(host);
   const uint32_t eos = model_.desc.ple_eos;
+  if (pf_shadow_) {   // a hook beside the prefill's next chunks: the image copied at the hook's end
+    const uint8_t* sh = pf_shadow_;
+    for (const SnapRun& r : state_runs(model_.desc, model::Q4Placement::one(model_.desc), pos(), mtp())) {
+      if (r.pad || r.zero) {
+        std::memset(h, 0, r.bytes);
+        if (r.zero && r.tensor == SnapTensor::PleIds) std::memcpy(h, &eos, 4);
+      } else {
+        std::memcpy(h, sh, r.bytes);
+      }
+      h += r.bytes;
+      sh += r.bytes;
+    }
+    if (drafter_) std::memcpy(h, sh, drafter_->ring_bytes());
+    return;
+  }
+  flush_gdn();
   for (const SnapRun& r : state_runs(model_.desc, model::Q4Placement::one(model_.desc), pos(), mtp())) {
     if (r.pad || r.zero) {
       std::memset(h, 0, r.bytes);
@@ -697,39 +743,33 @@ void Qwen4ExpTpEngine::load_state(const void* host, uint32_t p) {
 void Qwen4ExpTpEngine::save_kv(uint32_t begin, uint32_t end, void* host) {
   if (broken_) throw std::runtime_error("tensor parallel: a crossing failed earlier in this session; reset() first");
   auto* h = static_cast<uint8_t*>(host);
-  std::vector<uint8_t> stage[2];
+  const auto list = [&](uint32_t c) { return pf_kv_[c] ? pf_kv_[c] : snap_copy(c).handle(); };
   for (const SnapRun& r : kv_runs(model_.desc, model::Q4Placement::one(model_.desc), max_len_, begin, end, mtp())) {
-    const std::vector<Piece> ps = pieces(r, false);
-    if (row_split(r.tensor)) {
-      for (const Piece& p : ps) {
-        stage[p.card].resize(p.bytes);
-        cards_[p.card]->imm.copy(stage[p.card].data(), p.dev, p.bytes);
-      }
-      const size_t row = r.tensor == SnapTensor::Kv ? kv_row_bytes(model_.desc) : kv_scale_row_bytes(model_.desc);
-      interleave(stage, h, row / 2, r.bytes / row);   // one position's two kv heads
-    } else {
-      for (const Piece& p : ps) cards_[p.card]->imm.copy(h + p.at, p.dev, p.bytes);
-    }
+    const size_t row = r.tensor == SnapTensor::Kv ? kv_row_bytes(model_.desc) : kv_scale_row_bytes(model_.desc);
+    for (const Piece& p : pieces(r, false))
+      if (row_split(r.tensor))   // one position's two kv heads
+        copy_rows(list(p.card), h + p.at, row, p.dev, row / 2, row / 2, r.bytes / row);
+      else
+        ZE_CHECK(zeCommandListAppendMemoryCopy(list(p.card), h + p.at, p.dev, p.bytes, nullptr, 0, nullptr));
     h += r.bytes;
   }
+  if (!pf_kv_[0])
+    for (uint32_t c = 0; c < 2; ++c) snap_copy(c).host_synchronize();
 }
 
 void Qwen4ExpTpEngine::load_kv(uint32_t begin, uint32_t end, const void* host) {
   if (broken_) reset();
   const auto* h = static_cast<const uint8_t*>(host);
-  std::vector<uint8_t> stage[2];
   for (const SnapRun& r : kv_runs(model_.desc, model::Q4Placement::one(model_.desc), max_len_, begin, end, mtp())) {
-    const std::vector<Piece> ps = pieces(r, true);
-    if (row_split(r.tensor)) {
-      for (auto& s : stage) s.resize(r.bytes / 2);
-      const size_t row = r.tensor == SnapTensor::Kv ? kv_row_bytes(model_.desc) : kv_scale_row_bytes(model_.desc);
-      deinterleave(h, stage, row / 2, r.bytes / row);
-      for (const Piece& p : ps) cards_[p.card]->imm.copy(p.dev, stage[p.card].data(), p.bytes);
-    } else {
-      for (const Piece& p : ps) cards_[p.card]->imm.copy(p.dev, h + p.at, p.bytes);
-    }
+    const size_t row = r.tensor == SnapTensor::Kv ? kv_row_bytes(model_.desc) : kv_scale_row_bytes(model_.desc);
+    for (const Piece& p : pieces(r, true))
+      if (row_split(r.tensor))
+        copy_rows(snap_copy(p.card).handle(), p.dev, row / 2, h + p.at, row, row / 2, r.bytes / row);
+      else
+        snap_copy(p.card).copy(p.dev, h + p.at, p.bytes);
     h += r.bytes;
   }
+  for (uint32_t c = 0; c < 2; ++c) snap_copy(c).host_synchronize();
 }
 
 void Qwen4ExpTpEngine::read_logits_into(float* host, uint32_t rows) {

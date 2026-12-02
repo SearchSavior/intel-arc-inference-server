@@ -39,12 +39,12 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | `--prefix-cache-gb auto\|N` | `auto` | the prefix cache in pinned system RAM, locked against swap when `ulimit -l` covers it; `auto` = the smallest of 32 GiB, half the RAM and what is free minus 8 GiB, off below 4 GiB; `0` = off |
 | `--prefix-split-last` | off | for chat clients that drop the reasoning (opencode): the next turn is a prefix cache hit exactly where it diverges. On for agentic sessions, off for benchmarks |
 | `--host H`, `--port P` | `0.0.0.0`, `8000` | where it listens |
-| `--log-requests DIR` | off | one JSON file per request: timings, body, ids, text |
+| `--log-requests DIR` | off | one JSON file per request: timings, body, ids, text (with reasoning: its ids and the time its last id came) |
 | `--session-record` | off | record each request's token ids under `~/.cache/b70/session-lookup` (at most 256 MiB per vocabulary, oldest first); nothing leaves the machine. For a server one person uses: on a shared server one user's speed can reveal whether a text was in another's sessions |
 | `--session-lookup` | off | draft repeats from earlier recordings and tracked files named with `b70-lookup add-tree`, wherever the drafter supports prompt lookup. Works independently of `--session-record`. The server builds and refreshes the store while idle. |
 | `--layers N\|auto` | - | Qwen3.8-Flash-Next only: serve its first N layers |
 | `--host-experts auto\|gpu\|cpu` | `auto` | Qwen3.8-Flash-Next: how experts held in host RAM are served. `auto` picks per step from a startup measurement, `gpu` reads them over PCIe into the card, `cpu` computes them on the CPU. Same output either way |
-| `--ple-table auto\|ram\|ssd` | `auto` | Qwen3.8-Flash-Next: where its 51.8 GB PLE table is kept. `ram` pins it in host memory; `ssd` leaves it in the model's `ple-int8/` folder and pins only its scales; each step reads the rows it needs from the SSD, so its speed follows the drive's random-read rate. `auto` takes `ram` when host memory holds the table, the experts and a 16 GiB margin, else `ssd`. Same output either way. A rotational disk is refused |
+| `--n-gram-location ssd\|ram\|auto` | `ssd` | Qwen3.8-Flash-Next: where its 51.8 GB n-gram table is kept. `ssd` leaves it in the model's `ple-int8/` folder and pins only its scales and a row cache; each step reads the rows it needs from the drive, so it wants a fast NVMe (on a PCIe 3.0 x4 NVMe prompts run within about 1 % of `ram`, decode past 32k about 5 % slower, and 51 GB less host memory is pinned). `ram` pins it in host memory. `auto` takes `ram` when host memory holds the table, the experts and a 16 GiB margin, else `ssd`. Same output either way. A rotational disk is refused under `ssd` |
 
 `b70-decode` (benchmarks, profiles, decoding from token ids) and the environment variables: [docs/18-development.md](18-development.md).
 
@@ -85,6 +85,8 @@ in host memory, so a conversation's next turn does not reprocess its whole histo
 
 Point opencode, or any other OpenAI-compatible client, at `http://<host>:8000/v1`. The server lists the model under its
 repo id (or the snapshot directory's name) and answers to any model name in a request.
+A request without `temperature`, `top_p` or `top_k` samples with the model's `generation_config.json` defaults
+(printed at startup); a request's own fields win, and `"temperature": 0` is greedy.
 
 The port is open from startup: `GET /health` answers 503 `{"status":"loading"}` while the model loads and 200
 `{"status":"ok","model":"<id>"}` once requests are served (the default readiness check of llama-swap and similar);
@@ -163,7 +165,7 @@ It turns `--kv-cache int8` on; an explicit `--kv-cache bf16` beside it is refuse
 
 | recipe | mode | context | speed |
 |---|---|---:|---|
-| one session, fastest (the default) | `tp`: every layer split over both cards; needs peer access | 262,144 (bf16 cache) | 123 / 74 / 115 t/s; prefill 2,931 t/s, 3,217 with `--prefill-backend l0-int8` (measured with the earlier MLP-only int8 pass; the current form - every linear, the int8 context and int8 scores - is not timed on two cards yet) |
+| one session, fastest (the default) | `tp`: every layer split over both cards; needs peer access | 262,144 (bf16 cache) | 123 / 74 / 115 t/s; prefill served with DFlash 2 (4k) 2,500 t/s, 2,564 with `--prefill-backend l0-int8` (2,958 at 32k) |
 | two sessions at full context: `--max-num-seqs 2` | `replica`: a model copy per card, one request each | 146,944 (bf16) or 262,144 (int8) each | 164 / 108 / 144 t/s total |
 | most requests at once: `--max-num-seqs 8` | `replica`, 4 requests per card | a pool per card: 118,784 (bf16) or about 219k (int8, computed) shared by its four | 342 / 300 / 233 t/s total at 8 requests, 282 / 189 / 206 at 4 |
 
@@ -304,7 +306,8 @@ To benchmark a running server with llama-benchy, start it without `--prefix-spli
 
 ```sh
 uvx llama-benchy --base-url http://<host>:8000/v1 --model <repo id> \
-    --pp 4096 --tg 256 --concurrency 1 --depth 1 --no-cache --exact-tg --latency-mode generation
+    --pp 4096 --tg 256 --concurrency 1 --depth 1 --no-cache --exact-tg --latency-mode generation \
+    --extra-body temperature=0
 ```
 
 Its `tg` and `pp` figures read the same way as against vLLM, because the server sends the role frame with the first
@@ -514,7 +517,7 @@ hf download urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ \
 
 Two files have to sit beside the weights before the engine will load Flash-Next.
 
-1. The PLE table in int8. Our model repo ships it as `ple-int8/` inside the snapshot. For another export, convert it
+1. The n-gram table in int8. Our model repo ships it as `ple-int8/` inside the snapshot. For another export, convert it
    once (about 51.8 GB next to the snapshot, so check free disk space first). The engine looks for
    `<snapshot>/ple-int8/`, then `<snapshot>-ple-int8/`, and if both are missing refuses with this command:
 
@@ -528,7 +531,7 @@ Two files have to sit beside the weights before the engine will load Flash-Next.
 
 The stop ids come from the snapshot's `generation_config.json` (`<|im_end|>` and `<|endoftext|>`).
 
-The first load of a PLE table compares sampled rows with its files after reading them (about 28 s on a slow drive),
+The first load of an n-gram table compares sampled rows with its files after reading them (about 28 s on a slow drive),
 then writes a small record (the engine version and each file's path, size, modification time and inode) to
 `~/.cache/b70/ple-checked-<hash>` (`$XDG_CACHE_HOME/b70/` when that is set). Later loads whose files match the record
 skip the comparison; a re-download or a new file runs it again. The load line says whether it ran.
@@ -539,12 +542,14 @@ Our export, two cards, at about 1-4k context:
 
 | | `pp` | `tp` |
 |---|---:|---:|
-| prefill, 32k-token prompt | 5,524 t/s (5,988 with `l0-int8`) | 5,450 t/s (5,806 with `l0-int8`) |
-| prefill, 128k-token prompt | 5,213 t/s (5,965 with `l0-int8`) | 4,777 t/s (5,091 with `l0-int8`) |
+| prefill served (DFlash 2, cold), 32,768-token prompt | 6.13 s to the first token (5,342 t/s; 5.77 s, 5,681 t/s with `l0-int8`) | 5.61 s (5,840 t/s; 5.29 s, 6,198 t/s with `l0-int8`) |
+| prefill served (DFlash 2, cold), 65,545-token prompt | 11.49 s (5,703 t/s) | 11.25 s (5,825 t/s; 10.64 s, 6,163 t/s with `l0-int8`) |
+| the prompt pass alone (`b70-decode`), 32k-token prompt | 5,858 t/s (6,350 with `l0-int8`) | 6,571 t/s (6,865 with `l0-int8`) |
+| the prompt pass alone (`b70-decode`), 128k-token prompt | 6,339 t/s (6,903 with `l0-int8`) | 5,434 t/s (5,815 with `l0-int8`) |
 | first token, 38-61-token prompt (cold) | 0.23-0.31 s | 0.15-0.19 s |
 | decode, MTP off (code / prose / tool calls) | 54-59 / 48-49 / 52-63 t/s | 59-66 / 49-55 / 54-70 t/s |
 | decode, MTP (code / prose / tool calls) | - | 109 / 76 / 98-121 t/s |
-| decode, DFlash 2 (code / prose / tool calls) | 126 / 85 / 101-170 t/s | 143 / 99 / 115-199 t/s |
+| decode, DFlash 2 (code / prose / tool calls) | 154 / 90 / 105-177 t/s | 180 / 89 / 109-207 t/s |
 
 `--max-len auto` gives 65,536. Passkey retrieval is 3 of 3 at 61,955 ids, and a prefix cache hit's output is identical
 to the cold run.
@@ -556,8 +561,8 @@ whole (no `--layers`):
 
 - Each card keeps the most-routed experts its VRAM has room for after the rest of the plan, the same count in every
   layer.
-- The kernels read the rest in place from pinned host memory: one range per layer, about 12.4 GB beside the 51.8 GB
-  PLE table. A miss costs its bytes at about 11.2 GB/s on top of the VRAM time.
+- The kernels read the rest in place from pinned host memory: one range per layer, about 12.4 GB (beside the 51.8 GB
+  n-gram table under `--n-gram-location ram`). A miss costs its bytes at about 11.2 GB/s on top of the VRAM time.
 - Which experts are most routed comes from a routing profile made by `tools/oracle/offload_curve.py profile`. Our model
   repo ships it as `expert-profile.safetensors` inside the snapshot; for another export, put it beside the snapshot as
   `<snapshot>-expert-profile.safetensors`. The engine looks inside first, and the startup line names the file it
@@ -573,8 +578,11 @@ whole (no `--layers`):
   batch. `gpu` reads them over PCIe, `cpu` computes all of them on the CPU. The output is the same either way. The CPU
   is shared: a busy CPU slows decode.
 
-Loading takes about 10 minutes and pins 63.2 GB of host memory. With the prefix cache the server holds about 104 GB,
-so the model needs at least 128 GB of system RAM. Run nothing else memory-hungry beside it: when RAM runs short the
+With the n-gram table on the drive (`--n-gram-location ssd`, the default) the load pins 26.5 GB of host memory under
+`tp` at 65,536 (the experts 24.4 GB, the embedding 1.3 GB, the table's scales and row cache 0.8 GB), and the planner
+refuses a start with less than that plus 16 GiB (43.7 GB) of MemAvailable; the prefix cache then takes what is left
+(`--prefix-cache-gb auto`), so the model needs at least 64 GB of system RAM. With `--n-gram-location ram` the load pins
+77.5 GB and the server holds about 104 GB with the prefix cache, so it needs 128 GB. Run nothing else memory-hungry beside it: when RAM runs short the
 kernel can move the server's host memory to swap, and the experts read from it then come back from disk.
 
 ### Truncated runs: `--layers`
@@ -595,7 +603,7 @@ chunk at `--layers 4` (all dense, straddling position 2050, all sparse) and abou
 `b70-serve <checkpoint>` serves the whole model on two cards, or with `--layers N` a truncated one on one card or two,
 as OpenAI chat through the Qwen chat path. The template is Qwen3.8's (the original's newer revision adds
 `{% generation %}` markers, which render nothing). Tool calls are XML and reasoning is `<think>`, as for Qwen3.8.
-Requests are greedy unless they ask for sampling.
+Sampling defaults are the checkpoint's `generation_config.json` (1.0 / 0.95 / 20); `"temperature": 0` is greedy.
 
 The prefix cache keeps this family's state with each snapshot: 115.7 MB for the 36 GDN states and convolution rows,
 the PLE history and the QSA open block's raw keys, plus 21 KB with the head. Each position takes 24,792 B in its blocks
@@ -734,7 +742,7 @@ ZE_AFFINITY_MASK=0,1 ./build/src/cli/b70-serve $O --layers 37 --parallel pp --sp
 
 - Two requests at once at most, on `pp` (`--max-num-seqs 2`); `tp` and one card serve one at a time, further requests
   wait their turn.
-- At least 128 GB of system RAM.
+- At least 64 GB of system RAM and the model on a fast NVMe (128 GB with `--n-gram-location ram`).
 - MTP in `b70-serve` only: `b70-decode --spec mtp` is refused.
 - `--kv-cache int8` (opt-in) stores the 12 sparse-attention layers' K and V rotated in int8 with one fp16 scale a head
   and position: 13,152 B a position against 25,344 B (the indexer keys stay as they are). Measured served with MTP,
@@ -790,8 +798,9 @@ What it supports:
   `--spec off` decodes one id a step. Greedy output is the drafter-off output where no verify width flips a near-tie.
 - The reasoning effort is the request's `reasoning_effort` (or `chat_template_kwargs.reasoning_effort`): `none`,
   `minimal`, `low`, `medium`, `high` (the default, 0.9), `xhigh`, `max`, or a number from 0 to 0.99. The model has no
-  hard "thinking off": `none` (or `enable_thinking: false`) is effort 0. Its reasoning comes back as
-  `reasoning_content`, its tool calls as OpenAI tool calls (several a turn).
+  hard "thinking off": `none` (or `enable_thinking: false`) is effort 0, and at effort 0 it still opens most answers
+  with a reasoning block (hundreds of ids before code). Its reasoning comes back as `reasoning_content` and its ids are counted in
+  `usage.completion_tokens_details.reasoning_tokens`; its tool calls come back as OpenAI tool calls (several a turn).
 - `--parallel 1`, `replica`, `pp` and `tp`. `--max-num-seqs` is 1 a card (`pp`, `tp`: 1).
 - `--parallel replica` (`--max-num-seqs 2` on two cards): a full engine a card, each with its drafter and prompt lookup
   inside it; each request's ids are the one-card server's.
@@ -801,6 +810,8 @@ What it supports:
   1.7x at 32k; decoding is one card's step plus about 0.3 ms. `--parallel auto` picks `pp` when the asked
   `--max-len` does not fit one card. With the int8 cache a passkey at 10, 50 or 90 % of a 1,039,565-id prompt is
   answered; that prompt reads at 762 t/s (23 minutes) and decoding runs at 15.1 t/s (128k: 3,710 and 47.2 t/s).
+  Served with the prefix cache on, a cold 32,768-id prompt reads at 7,641 t/s with `--prefill-backend l0-int8` and
+  the int8 cache (the prompt pass alone 7,923): the snapshots at its block ends are copied out beside the next chunks.
 - `--parallel tp` gives each card half of every visit's heads (12 q / 4 kv) and half of every expert's width (576 of
   1,152 columns), and the drafter's three layers split the same way; the walk's mixes, controllers and norms, the head
   and the drafter's Markov head run whole on both cards, and two all-reduces a visit (96 a token, six more a draft

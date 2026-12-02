@@ -25,6 +25,7 @@
 //      stride computed from the wrong `m_count` breaks.
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 #include "check.h"
@@ -256,6 +257,35 @@ void case_silu_ref(Dev& d, uint32_t M, bool exact_silu) {
   }
 }
 
+// The SiLU table the SILU_SIG epilogues read (pf_gemm.cl's pf_silu_table, written on the card) against the inline
+// chain (pf_silu_mul, a separate binary) at every bf16 gate value: gate h, up 1.0, so x = the inline SiLU of h. Word for
+// word at every non-NaN h (a NaN result on both sides counts as equal) but -0, which pf_silu_mul's slice fold
+// (0 + -0) turns into +0 before the SiLU: there the table's word is held to silu(-0) = -0 itself.
+void case_silu_table(Dev& d) {
+  const uint32_t FN = prep_ref::kSiluFusedN, N = prep_ref::kSiluN, M = (65536 + N - 1) / N;
+  std::vector<float> partials(size_t(M) * FN, 0.0f);
+  for (uint32_t h = 0; h < 65536; ++h) {
+    const uint32_t m = h / N, k = h % N, g = (k / 16) * 32 + k % 16;
+    const uint32_t bits = h << 16;
+    std::memcpy(&partials[size_t(m) * FN + g], &bits, 4);
+    partials[size_t(m) * FN + g + 16] = 1.0f;
+  }
+  const std::vector<uint16_t> x = run_silu(d, true, M, partials);
+  std::vector<uint16_t> tab(65536);
+  d.imm.copy(tab.data(), d.sig(), tab.size() * 2);
+  const auto nan = [](uint16_t w) { return (w & 0x7F80u) == 0x7F80u && (w & 0x7Fu) != 0; };
+  size_t n = 0, bad = 0;
+  for (uint32_t h = 0; h < 65536; ++h) {
+    if (nan(uint16_t(h)) || h == 0x8000) continue;
+    ++n;
+    if (tab[h] == x[h] || (nan(tab[h]) && nan(x[h]))) continue;
+    if (++bad <= 8) std::printf("  input 0x%04x: table 0x%04x, inline 0x%04x\n", h, tab[h], x[h]);
+  }
+  std::printf("pf_silu_table: %zu of %zu non-NaN bf16 inputs differ from pf_silu_mul's inline SiLU\n", bad, n);
+  CHECK_EQ(bad, size_t(0));
+  CHECK_EQ(tab[0x8000], uint16_t(0x8000));
+}
+
 void case_embed(Dev& d) {
   // A 64-row stand-in for the real [248320][5120] bf16 table (2.54 GB). That is
   // faithful because the kernel's only use of the vocabulary size is the range
@@ -294,6 +324,7 @@ int main() {
   case_silu_identity(d);
   case_silu_ref(d, 64, false);
   case_silu_ref(d, 64, true);
+  case_silu_table(d);
   std::puts("pf_prep_test OK");
   return 0;
 }

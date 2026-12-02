@@ -9,9 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
-#include <functional>
 #include <future>
-#include <set>
 #include <string_view>
 #include <print>
 #include <stdexcept>
@@ -25,7 +23,6 @@
 #include "loader/qwen4exp_tp_split.h"
 #include "loader/quant.h"
 #include "loader/safetensors.h"
-#include "loader/shm_kept.h"
 #include "loader/snapshot.h"
 #include "runtime/memory_plan.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"
@@ -50,12 +47,9 @@ std::unique_ptr<DeviceWeight> upload_w(l0::Context& ctx, l0::CmdList& imm, const
 // a layer's routed experts by the tier's row `res` ([experts], 1 = VRAM): the resident experts'
 // blocks into the layer's VRAM arena (id order), the rest into its pinned host mirror (gate||up blocks, then down
 // blocks, id order); `row` gets the 1024 block addresses (gate||up of expert e at [e], down at [512 + e]). `host_s`
-// adds the mirror's allocation and copy time. `kept` (--keep-ple-experts-in-ram-between-runs): this range of the kept
-// file (`kept_bytes`, the layout's) fills the mirror when `filled` (attached), else receives a copy of it. The mirror
-// itself stays driver memory: tp's copies out of imported host memory fail (ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY).
+// adds the mirror's allocation and copy time.
 void upload_experts(l0::Context& ctx, l0::CmdList& imm, const Q4HostLayer& h, uint32_t experts, const uint8_t* res,
-                    Q4Layer& L, size_t& bytes, size_t& host_bytes, double& host_s, uint64_t* row, uint8_t* kept,
-                    size_t kept_bytes, bool filled) {
+                    Q4Layer& L, size_t& bytes, size_t& host_bytes, double& host_s, uint64_t* row) {
   const size_t gu = h.gate_up.size() * 4 / experts, dn = h.down.size() * 4 / experts;
   const uint8_t* gsrc = reinterpret_cast<const uint8_t*>(h.gate_up.data());
   const uint8_t* dsrc = reinterpret_cast<const uint8_t*>(h.down.data());
@@ -79,19 +73,14 @@ void upload_experts(l0::Context& ctx, l0::CmdList& imm, const Q4HostLayer& h, ui
     // One pinned range a layer, at most experts x 2.6 MB (1.34 GB): under the 4 GiB a range both cards may map.
     // Plain Host, not HostLocked: a locked mirror failed tp's startup copies (OUT_OF_DEVICE_MEMORY); it waits for the
     // two-card startup fix.
-    if (kept && kept_bytes != size_t(nh) * (gu + dn))
-      throw std::logic_error("load_qwen4exp: a kept mirror range of " + std::to_string(kept_bytes) + " B for " +
-                             std::to_string(nh) + " host experts of " + std::to_string(gu + dn) + " B");
     L.mirror = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, size_t(nh) * (gu + dn), size_t(2) << 20);
     uint8_t* m = L.mirror->as<uint8_t>();
-    if (kept && filled) std::memcpy(m, kept, kept_bytes);
-    for (uint32_t e = 0, s = 0; e < experts && !filled; ++e)
+    for (uint32_t e = 0, s = 0; e < experts; ++e)
       if (!res[e]) {
         std::memcpy(m + size_t(s) * gu, gsrc + size_t(e) * gu, gu);
         std::memcpy(m + size_t(nh) * gu + size_t(s) * dn, dsrc + size_t(e) * dn, dn);
         ++s;
       }
-    if (kept && !filled) std::memcpy(kept, m, kept_bytes);
     host_bytes += L.mirror->size();
     host_s += since(h0);
   }
@@ -113,8 +102,7 @@ void upload_experts(l0::Context& ctx, l0::CmdList& imm, const Q4HostLayer& h, ui
 // (upload_experts); null `res`: every expert in one VRAM range, as before the tier.
 Q4Layer upload_layer(l0::Context& ctx, l0::CmdList& imm, const Q4HostLayer& h, size_t& bytes,
                      const uint8_t* res = nullptr, uint32_t experts = 0, size_t* host_bytes = nullptr,
-                     double* host_s = nullptr, uint64_t* row = nullptr, uint8_t* kept = nullptr, size_t kept_bytes = 0,
-                     bool filled = false) {
+                     double* host_s = nullptr, uint64_t* row = nullptr) {
   Q4Layer L;
   const auto blob = [&](const std::vector<uint8_t>& v) {
     bytes += v.size();
@@ -136,7 +124,7 @@ Q4Layer upload_layer(l0::Context& ctx, l0::CmdList& imm, const Q4HostLayer& h, s
   }
   L.router = upload_w(ctx, imm, h.router, bytes);
   if (res) {
-    upload_experts(ctx, imm, h, experts, res, L, bytes, *host_bytes, *host_s, row, kept, kept_bytes, filled);
+    upload_experts(ctx, imm, h, experts, res, L, bytes, *host_bytes, *host_s, row);
   } else {
     L.gate_up = upload_u(ctx, imm, h.gate_up.data(), h.gate_up.size() * 4);
     L.down = upload_u(ctx, imm, h.down.data(), h.down.size() * 4);
@@ -189,11 +177,11 @@ void print_load_hash(const std::vector<l0::Context*>& devices, const Q4LoadedMod
              since(t0));
 }
 
-// --ple-table ssd: the reader over the int8 file's q shards (the bf16-scale file: the staged gather's), its line printed.
+// --n-gram-location ssd: the reader over the int8 file's q shards (the bf16-scale file: the staged gather's), its line printed.
 std::unique_ptr<Q4PleReader> open_reader(const Q4PleHost& h) {
   if (h.scale() != Q4PleScale::Bf16)
-    throw std::runtime_error("--ple-table ssd reads the int8 PLE table with bf16 scales (ple_int8.py's default and the "
-                             "shipped ple-int8/); " + h.dir + " has f32 scales - use --ple-table ram");
+    throw std::runtime_error("--n-gram-location ssd reads the int8 n-gram table with bf16 scales (ple_int8.py's default and the "
+                             "shipped ple-int8/); " + h.dir + " has f32 scales - use --n-gram-location ram");
   std::string line;
   std::unique_ptr<Q4PleReader> r = q4_ple_open_reader(h, &line);
   std::print("{}\n", line);
@@ -234,122 +222,18 @@ SafetensorsSet q4_set(const std::string& snap, const model::Qwen4ExpDesc& pre) {
   return SafetensorsSet(snap, [&](const std::string& name) { return q4_ple_shard(pre, name); });
 }
 
-// --keep-ple-experts-in-ram-between-runs: the experts' host mirrors in one ShmKept file, a range per (part, layer) with
-// experts in host memory, in part then layer order. The stamp: the engine version, the layers and experts, tp, each
-// part's layers, block bytes and tier (which experts sit in host memory: --parallel and --max-len decide it), then the
-// expert files' paths, sizes, mtimes and inodes; the name: the snapshot's hash and the stamp's.
-struct KeptPart {
-  const runtime::qwen4exp::ExpertTier* tier;
-  uint32_t first, end;
-  size_t gu, dn;   // one expert's gate||up and down block bytes on this part
-};
-struct KeptExperts {
-  std::string name;
-  std::vector<uint64_t> stamp;
-  std::vector<size_t> ranges;
-  std::vector<int32_t> range_of;   // [part][layer]: its range, -1 none
-};
-
-std::string experts_family(const std::string& snap) { return "b70-experts-" + hex64(fnv1a(snap)) + "-"; }
-
-KeptExperts kept_experts_layout(const SafetensorsSet& set, const std::string& snap, const model::Qwen4ExpDesc& d,
-                                bool tp, const std::vector<KeptPart>& parts) {
-  KeptExperts k;
-  k.stamp = {0x314B505845303742ull /* "B70EXPK1" */, fnv1a(B70_VERSION), d.layers, d.experts, tp, parts.size()};
-  k.range_of.assign(parts.size() * d.layers, -1);
-  for (size_t p = 0; p < parts.size(); ++p) {
-    const KeptPart& P = parts[p];
-    k.stamp.insert(k.stamp.end(), {P.first, P.end, P.gu, P.dn});
-    uint64_t word = 0, bits = 0;
-    for (uint32_t l = P.first; l < P.end; ++l) {
-      uint32_t nh = 0;
-      for (uint32_t e = 0; e < d.experts; ++e) {
-        const bool host = !P.tier->resident(l, e);
-        nh += host;
-        word |= uint64_t(host) << bits;
-        if (++bits == 64) {
-          k.stamp.push_back(word);
-          word = bits = 0;
-        }
-      }
-      if (nh) {
-        k.range_of[p * d.layers + l] = int32_t(k.ranges.size());
-        k.ranges.push_back(size_t(nh) * (P.gu + P.dn));
-      }
-    }
-    k.stamp.push_back(word);
-  }
-  std::set<std::string> files;
-  for (const auto& [name, t] : set.tensors())
-    if (name.find(".mlp.experts.") != std::string::npos) files.insert(set.file_path(t));
-  for (const std::string& f : files) {
-    const FileId id = file_id(f);
-    k.stamp.insert(k.stamp.end(), {fnv1a(id.path), id.size, id.mtime_ns, id.inode});
-  }
-  std::string bytes(k.stamp.size() * 8, '\0');
-  std::memcpy(bytes.data(), k.stamp.data(), bytes.size());
-  k.name = experts_family(snap) + hex64(fnv1a(bytes));
-  return k;
-}
-
-// The kept file for `k` (null when the directory cannot hold it: the mirrors are pinned as without the flag, a note
-// printed), and, attached, the experts whose tensors are neither read nor repacked: in host memory on every part that
-// holds their layer.
-std::unique_ptr<ShmKept> keep_experts(const KeptExperts& k, const std::string& snap, const model::Qwen4ExpDesc& d,
-                                      const std::vector<KeptPart>& parts, Q4Checkpoint& ck,
-                                      std::vector<uint8_t>& skip) {
-  std::string why;
-  std::unique_ptr<ShmKept> f = shm_keep("/dev/shm", k.name, experts_family(snap), k.stamp, k.ranges, &why);
-  if (!f)
-    std::print(stderr, "--keep-ple-experts-in-ram-between-runs: {} - the experts' mirrors are pinned for this run only\n",
-               why);
-  if (!f || !f->attached) return f;
-  skip.assign(size_t(d.layers) * d.experts, 1);
-  for (const KeptPart& P : parts)
-    for (uint32_t l = P.first; l < P.end; ++l)
-      for (uint32_t e = 0; e < d.experts; ++e)
-        if (P.tier->resident(l, e)) skip[size_t(l) * d.experts + e] = 0;
-  ck.skip_experts(skip);
-  return f;
-}
-
-// The read-ahead's filter over `skip`: layer l's expert e's tensors.
-std::function<bool(const std::string&)> skip_filter(const std::vector<uint8_t>& skip, const model::Qwen4ExpDesc& d) {
-  if (skip.empty()) return {};
-  return [&skip, &d](const std::string& name) {
-    const size_t at = name.find(".mlp.experts.");
-    if (at == std::string::npos) return false;
-    const size_t l = std::stoul(name.substr(d.prefix.size() + 7));   // after "<prefix>layers."
-    const size_t e = std::stoul(name.substr(at + 13));
-    return l < d.layers && skip[l * d.experts + e] != 0;
-  };
-}
-
-// The experts' part of the load lines: what the kept file saved.
-std::string experts_note(const ShmKept* f, const std::vector<uint8_t>& skip) {
-  if (!f) return "";
-  if (!f->attached) return ", kept in RAM as " + f->path;
-  size_t n = 0;
-  for (uint8_t s : skip) n += s;
-  return std::format(", attached to {} ({:d} experts neither read nor repacked)", f->path, n);
-}
-
-// The PLE table's stages for the load lines: the rows read and compared, or what the kept file (--keep-ple-in-ram) and
-// the row check's record (q4_ple_checked) saved.
+// The PLE table's stages for the load lines: the rows read and compared, or what the row check's record
+// (q4_ple_checked) saved.
 std::string ple_stages(const Q4PleTable& t) {
   const double gb = 1e9;
   std::string s = std::format("ranges allocated {:.1f} s", t.alloc_seconds);
-  if (t.kept && t.kept->attached)
-    s += ", attached to " + t.kept->path + " (kept in RAM: no rows read)";
-  else
-    s += std::format(", rows read {:.1f} s = {:.2f} GB/s, page tags {:.1f} s", t.copy_seconds,
-                     t.copy_seconds > 0 ? t.bytes / gb / t.copy_seconds : 0.0, t.tag_seconds);
+  s += std::format(", rows read {:.1f} s = {:.2f} GB/s, page tags {:.1f} s", t.copy_seconds,
+                   t.copy_seconds > 0 ? t.bytes / gb / t.copy_seconds : 0.0, t.tag_seconds);
   if (t.check_skipped)
     s += std::format(", rows compared: skipped ({:d} compared by an earlier load of these files)", t.rows_checked);
   else
     s += std::format(", {:d} rows compared {:.1f} s", t.rows_checked,
                      t.seconds - t.alloc_seconds - t.tag_seconds - t.copy_seconds);
-  if (t.kept && !t.kept->attached) s += ", kept in RAM as " + t.kept->path;
   return s;
 }
 
@@ -369,7 +253,7 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
                       const std::array<size_t, runtime::kPpDevices>& caps, size_t reserve, const char* forced,
                       const runtime::qwen4exp::ExpertTier* tier, const runtime::qwen4exp::ExpertTier* tier1, bool mtp,
                       uint32_t pf_rows, std::chrono::steady_clock::time_point t0, double open_s, double checks_s,
-                      bool ple_ssd, bool keep_in_ram) {
+                      bool ple_ssd) {
   namespace rq = runtime::qwen4exp;
   const bool int8 = lm_form == LmHeadForm::Int8;
   const model::Qwen4ExpDesc card[2] = {model::q4_tp_card(d, 0), model::q4_tp_card(d, 1)};
@@ -414,9 +298,9 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
   const Q4PleHost ple_host(ple_dir);
   check_q4_host_fit(q4_ple_pinned_bytes(ple_host, ple_ssd),
                     T[0].host_bytes(card[0]) + T[1].host_bytes(card[1]) + q4_embed_bytes(d), 0,
-                    q4_mem_available() + (keep_in_ram && !ple_ssd ? q4_ple_kept_bytes(ple_host) : 0));
+                    q4_mem_available());
   m.ple_device = 0;
-  m.ple = q4_ple_alloc(*devices[0], d, ple_host, ple_ssd, keep_in_ram);
+  m.ple = q4_ple_alloc(*devices[0], d, ple_host, ple_ssd);
   if (ple_ssd) m.ple_reader = open_reader(ple_host);
   {
     std::vector<uint64_t> ptrs(m.ple.ptrs->size() / 8);
@@ -429,6 +313,7 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
   m.tier1 = T[1];
 
   const std::vector<float> rope = q4_rope_table(d, max_len);
+  const std::vector<uint16_t> sig = q4_hc_sig_table();
   read_embed_ahead(set, d);
   std::vector<l0::CmdList> imm;
   std::vector<std::vector<uint64_t>> rows(2);
@@ -445,6 +330,7 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
     }
     P.rope = upload_u(*devices[r], imm[r], rope.data(), rope.size() * 4);
     P.rope_bytes = rope.size() * 4;
+    P.hc_sig = upload_u(*devices[r], imm[r], sig.data(), sig.size() * 2);
     rows[r].assign(size_t(d.layers) * 2 * d.experts, 0);
   }
   // Where the layer loop's time goes (the stages line): the repack, then each card's cut into its half, VRAM uploads
@@ -457,18 +343,7 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
   const double before_s = std::chrono::duration<double>(layers0 - t0).count() - checks_s;
   // The table's rows are read from the disk while the layers load (one disk: its time is the two reads' bytes).
   std::future<void> ple_fill = std::async(std::launch::async, [&] { q4_ple_fill(m.ple, ple_host); });
-  const std::vector<KeptPart> kparts = {
-      {&T[0], 0, d.layers, q4_gate_up_block_bytes(card[0]), q4_down_block_bytes(card[0])},
-      {&T[1], 0, d.layers, q4_gate_up_block_bytes(card[1]), q4_down_block_bytes(card[1])}};
-  KeptExperts klayout;
-  std::vector<uint8_t> skip;
-  if (keep_in_ram) {
-    klayout = kept_experts_layout(set, o.snap, d, true, kparts);
-    m.kept_experts = keep_experts(klayout, o.snap, d, kparts, ck, skip);
-  }
-  const ShmKept* kept = m.kept_experts.get();
-  const bool attached = kept && kept->attached;
-  LayerReadAhead ahead(set, d.prefix, d.layers, skip_filter(skip, d));
+  LayerReadAhead ahead(set, d.prefix, d.layers);
   std::future<void> cards[2];
   for (uint32_t l = 0; l < d.layers; ++l) {
     ahead.before(l);
@@ -486,14 +361,11 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
       uint64_t* row = rows[r].empty() ? nullptr : rows[r].data() + size_t(l) * 2 * d.experts;
       const auto u0 = std::chrono::steady_clock::now();
       const double h0 = host_s[r];
-      const int32_t kr = kept ? klayout.range_of[size_t(r) * d.layers + l] : -1;
       if (T[r].n_vram(l) == d.experts && !row)
         P.layers.push_back(upload_layer(*devices[r], imm[r], half, P.bytes));
       else
         P.layers.push_back(upload_layer(*devices[r], imm[r], half, P.bytes, T[r].vram.data() + size_t(l) * d.experts,
-                                        d.experts, &mirror_bytes[r], &host_s[r], row,
-                                        kr >= 0 ? kept->range(uint32_t(kr)) : nullptr,
-                                        kr >= 0 ? klayout.ranges[size_t(kr)] : 0, attached));
+                                        d.experts, &mirror_bytes[r], &host_s[r], row));
       upload_s[r] += since(u0) - (host_s[r] - h0);
       if (!row) return;
       const auto s0 = std::chrono::steady_clock::now();
@@ -502,11 +374,8 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
         const bool up = i < d.experts;
         const size_t B = (up ? half.gate_up.size() : half.down.size()) * 4 / d.experts;
         const uint32_t e = up ? i : i - d.experts;
-        // attached: a host expert's blocks are in the kept mirror (the repack left them zero), at its row's address
-        const uint8_t* src = attached && !T[r].resident(l, e)
-                                 ? reinterpret_cast<const uint8_t*>(uintptr_t(row[i]))
-                                 : reinterpret_cast<const uint8_t*>(up ? half.gate_up.data() : half.down.data()) +
-                                       size_t(e) * B;
+        const uint8_t* src =
+            reinterpret_cast<const uint8_t*>(up ? half.gate_up.data() : half.down.data()) + size_t(e) * B;
         const auto take = [&](size_t off) {
           uint64_t w = 0;
           std::memcpy(&w, src + off, 8);
@@ -523,7 +392,6 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
   }
   for (std::future<void>& c : cards)
     if (c.valid()) c.get();
-  if (m.kept_experts && !attached) m.kept_experts->publish(0);
   m.mirror_bytes = mirror_bytes[0] + mirror_bytes[1];
   m.expert_check_ms = check_ms[0] + check_ms[1];
   const double layers_s = since(layers0);
@@ -591,17 +459,17 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
                "{:d} experts' halves in VRAM (f {:.3f})\n", P.device, P.bytes, P.bytes / gb, int8 ? "int8" : "bf16", P.mtp ? " + the MTP head whole (RTN int4 g64 experts)" : "", nv,
                d.layers * d.experts, double(nv) / (d.layers * d.experts));
   }
-  std::print("  host        the PLE table {:.3f} GB (pointer tables on both cards), the embedding {:.3f} GB, the experts' "
+  std::print("  host        the n-gram table {:.3f} GB (pointer tables on both cards), the embedding {:.3f} GB, the experts' "
              "halves {:.3f} GB pinned; read/token a card {:.3f} GB (derived); load {:.1f} s\n", m.ple.bytes / gb,
              q4_embed_bytes(d) / gb, m.mirror_bytes / gb,
              m.read_per_token / gb, m.seconds);
   std::print("{}", ahead.line());
-  std::print("  stages      the files opened {:.1f} s, checks {:.1f} s, the PLE ranges, the embedding and the tier {:.1f} s; "
+  std::print("  stages      the files opened {:.1f} s, checks {:.1f} s, the n-gram table's ranges, the embedding and the tier {:.1f} s; "
              "the layers {:.1f} s: waited for the disk {:.1f} s, repacked {:.1f} s, then on a thread a card: cut into halves {:.1f} / {:.1f} s, uploaded {:.1f} / {:.1f} s, "
-             "host experts copied {:.1f} / {:.1f} s{}; beside them the PLE table {:.1f} s ({}), waited for after the "
+             "host experts copied {:.1f} / {:.1f} s; beside them the n-gram table {:.1f} s ({}), waited for after the "
              "layers {:.1f} s; final mixer, head and MTP head {:.1f} s\n",
              open_s, checks_s - open_s, before_s, layers_s, ahead.waited(), repack_s, split_s[0], split_s[1], upload_s[0],
-             upload_s[1], host_s[0], host_s[1], experts_note(m.kept_experts.get(), skip), m.ple.seconds,
+             upload_s[1], host_s[0], host_s[1], m.ple.seconds,
              ple_stages(m.ple), ple_wait_s, tail_s);
   print_load_hash(devices, m);
   return m;
@@ -665,7 +533,7 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
                             uint32_t max_len, const model::Q4Placement& placement, LmHeadForm lm_form,
                             uint32_t layers_limit, bool mtp, const runtime::qwen4exp::ExpertTier* tier,
                             const runtime::qwen4exp::ExpertTier* tier1, uint32_t pf_rows, bool kv8, bool ple_ssd,
-                            bool pf_int8, bool keep_in_ram) {
+                            bool pf_int8) {
   const auto t0 = std::chrono::steady_clock::now();
   const Opened o = open(snapshot_or_repo);
   const QuantConfig qc = check_qwen4exp_checkpoint_config(o.cfg);
@@ -721,7 +589,7 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
   const char* forced = std::getenv("B70_Q4_RESIDENT");
   if (placement.tp) {
     return load_tp(devices, o, ck, set, full, d, scan, max_len, placement, lm_form, caps, reserve, forced, tier, tier1, mtp,
-                   pf_rows, t0, open_s, checks_s, ple_ssd, keep_in_ram);
+                   pf_rows, t0, open_s, checks_s, ple_ssd);
   }
   const runtime::qwen4exp::ExpertTier T =
       tier ? *tier
@@ -759,31 +627,21 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
   // The prefix cache is 0 here: settle counted an explicit --prefix-cache-gb, and auto sizes itself after the load.
   const Q4PleHost ple_host(ple_dir);
   check_q4_host_fit(q4_ple_pinned_bytes(ple_host, ple_ssd), T.host_bytes(d) + q4_embed_bytes(d), 0,
-                    q4_mem_available() + (keep_in_ram && !ple_ssd ? q4_ple_kept_bytes(ple_host) : 0));
+                    q4_mem_available());
   // The PLE table, once, through the context of the device holding the PLE layer; its rows are read from the disk
   // while the layers load.
   m.ple_device = placement.device_of(d.ple_layer);
-  m.ple = q4_ple_alloc(*devices[m.ple_device], d, ple_host, ple_ssd, keep_in_ram);
+  m.ple = q4_ple_alloc(*devices[m.ple_device], d, ple_host, ple_ssd);
   if (ple_ssd) m.ple_reader = open_reader(ple_host);
   read_embed_ahead(set, d);
   std::future<void> ple_fill = std::async(std::launch::async, [&] { q4_ple_fill(m.ple, ple_host); });
   m.tier = T;
 
   const std::vector<float> rope = q4_rope_table(d, max_len);
+  const std::vector<uint16_t> sig = q4_hc_sig_table();
   Q4HostLayer hosts[2];
   double repack_s = 0, upload_s = 0, host_s = 0;   // the layer loop's parts (where a load's time goes)
-  std::vector<KeptPart> kparts;
-  for (uint32_t dev = 0; dev < placement.devices; ++dev)
-    kparts.push_back({&T, placement.first(dev), placement.end(dev), q4_gate_up_block_bytes(d), q4_down_block_bytes(d)});
-  KeptExperts klayout;
-  std::vector<uint8_t> skip;
-  if (keep_in_ram) {
-    klayout = kept_experts_layout(set, o.snap, d, false, kparts);
-    m.kept_experts = keep_experts(klayout, o.snap, d, kparts, ck, skip);
-  }
-  const ShmKept* kept = m.kept_experts.get();
-  const bool attached = kept && kept->attached;
-  LayerReadAhead ahead(set, d.prefix, d.layers, skip_filter(skip, d));
+  LayerReadAhead ahead(set, d.prefix, d.layers);
   m.parts.resize(placement.devices);
   for (uint32_t dev = 0; dev < placement.devices; ++dev) {
     l0::Context& ctx = *devices[dev];
@@ -796,6 +654,7 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
       P.embed = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, q4_embed_bytes(d));
       std::memcpy(P.embed->ptr(), ck.embed(), q4_embed_bytes(d));
     }
+    P.hc_sig = upload_u(ctx, imm, sig.data(), sig.size() * 2);
     if (q4_device_has_qsa(d, placement, dev, mtp)) {
       P.rope = upload_u(ctx, imm, rope.data(), rope.size() * 4);
       P.rope_bytes = rope.size() * 4;
@@ -814,13 +673,11 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
         const Q4HostLayer& host = hosts[l % 2];
         const auto u0 = std::chrono::steady_clock::now();
         uint64_t* row = rows.empty() ? nullptr : rows.data() + size_t(l - P.first) * 2 * d.experts;
-        const int32_t kr = kept ? klayout.range_of[size_t(dev) * d.layers + l] : -1;
         if (T.n_vram(l) == d.experts && !row)
           P.layers.push_back(upload_layer(ctx, imm, host, P.bytes));
         else
           P.layers.push_back(upload_layer(ctx, imm, host, P.bytes, T.vram.data() + size_t(l) * d.experts, d.experts,
-                                          &m.mirror_bytes, &host_s, row, kr >= 0 ? kept->range(uint32_t(kr)) : nullptr,
-                                          kr >= 0 ? klayout.ranges[size_t(kr)] : 0, attached));
+                                          &m.mirror_bytes, &host_s, row));
         upload_s += since(u0);
         if (!row) return;
         // The load check's samples of this layer's 1024 blocks, from the checkpoint's bytes (Q4DevicePart::check_*).
@@ -830,11 +687,8 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
           const bool up = i < d.experts;
           const size_t B = (up ? host.gate_up.size() : host.down.size()) * 4 / d.experts;
           const uint32_t e = up ? i : i - d.experts;
-          // attached: a host expert's blocks are in the kept mirror (the repack left them zero), at its row's address
-          const uint8_t* src = attached && !T.resident(l, e)
-                                   ? reinterpret_cast<const uint8_t*>(uintptr_t(row[i]))
-                                   : reinterpret_cast<const uint8_t*>(up ? host.gate_up.data() : host.down.data()) +
-                                         size_t(e) * B;
+          const uint8_t* src =
+              reinterpret_cast<const uint8_t*>(up ? host.gate_up.data() : host.down.data()) + size_t(e) * B;
           const auto take = [&](size_t o) {
             uint64_t w = 0;
             std::memcpy(&w, src + o, 8);
@@ -884,7 +738,6 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
                              " B of weights, loader::q4_device_weight_bytes less the experts in host memory says " +
                              std::to_string(want));
   }
-  if (m.kept_experts && !attached) m.kept_experts->publish(0);
 
   const auto pw0 = std::chrono::steady_clock::now();
   ple_fill.get();
@@ -917,7 +770,7 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
                P.end, P.bytes, P.bytes / gb, P.embed ? " (the embedding in host RAM)" : "",
                P.lm_head ? (int8 ? " + int8 head" : " + bf16 head") : "", P.mtp ? " + MTP head (RTN int4 g64 experts)" : "",
                P.rope_bytes, max_len);
-  std::print("  host PLE    {:d} + {:d} host-USM ranges via device {:d}: {:13d} B {:7.3f} GB ({} scales), pinned in {:.1f} s ({}); "
+  std::print("  host n-gram {:d} + {:d} host-USM ranges via device {:d}: {:13d} B {:7.3f} GB ({} scales), pinned in {:.1f} s ({}); "
              "{:d} page words recorded; MemAvailable {:.1f} GB before, {:.1f} GB after\n",
              d.ple_heads, d.ple_heads, m.ple_device, m.ple.bytes, m.ple.bytes / gb, q4_ple_scale_name(m.ple.scale),
              m.ple.seconds, ple_stages(m.ple), m.ple.page_words.size(), m.ple.mem_before / gb, m.ple.mem_after / gb);
@@ -927,9 +780,9 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
     for (uint32_t l = 0; l < d.layers; ++l) nv += T.n_vram(l);
     for (const Q4DevicePart& P : m.parts) samples += P.check_words.size();
     std::print("  experts     {:d} of {:d} routed experts in VRAM (f {:.3f}; {}), {:d} B {:.3f} GB in pinned host memory "
-               "(one range a layer{}); the kernels read them through {}\n",
+               "(one range a layer); the kernels read them through {}\n",
                nv, d.layers * d.experts, double(nv) / (d.layers * d.experts), T.source.c_str(), m.mirror_bytes,
-               m.mirror_bytes / gb, experts_note(m.kept_experts.get(), skip),
+               m.mirror_bytes / gb,
                std::format("each layer's table of block addresses (read back equal; {:d} block words "
                            "sampled for the device's check)", samples).c_str());
   }
@@ -939,7 +792,7 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
              "uploaded (and mirrored to host memory) in {:.1f} s\n",
              m.read_per_token, m.read_per_token / gb, d.top_k, ahead.line(), m.seconds, checks_s, repack_s, upload_s);
   std::print("  stages      the files opened {:.1f} s; of the uploads, host experts copied {:.1f} s; beside the layers "
-             "the PLE table {:.1f} s (ranges allocated {:.1f} s, rows read {:.1f} s = {:.2f} GB/s, page tags {:.1f} s, rows "
+             "the n-gram table {:.1f} s (ranges allocated {:.1f} s, rows read {:.1f} s = {:.2f} GB/s, page tags {:.1f} s, rows "
              "compared {:.1f} s), waited for after them {:.1f} s\n",
              open_s, host_s, m.ple.seconds, m.ple.alloc_seconds, m.ple.copy_seconds,
              m.ple.copy_seconds > 0 ? m.ple.bytes / gb / m.ple.copy_seconds : 0.0,

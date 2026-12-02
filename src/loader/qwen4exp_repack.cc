@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 #include "common/bf16.h"
+#include "common/exp_torch.h"
 #include "common/parallel_for.h"
 #include "common/repack.h"
 #include "loader/lm_head_int8.h"
@@ -195,6 +196,13 @@ std::vector<float> q4_rope_table(const Qwen4ExpDesc& d, uint32_t max_len) {
   return bf16_rope_table(d.rope_dims, float(d.rope_theta), max_len);   // 1e7 is exact in fp32
 }
 
+std::vector<uint16_t> q4_hc_sig_table() {
+  std::vector<uint16_t> t(65536);
+  for (uint32_t h = 0; h < t.size(); ++h)
+    t[h] = common::f32_to_bf16(1.0f / (1.0f + common::exp_torch(-common::bf16_to_f32(uint16_t(h)))));
+  return t;
+}
+
 Q4LayerBytes Q4HostLayer::bytes() const {
   Q4LayerBytes b;
   b.hc_attn = hc_attn.size();
@@ -380,7 +388,7 @@ void Q4Checkpoint::hc(const std::string& base, bool inject, std::vector<uint8_t>
   L.src_bf16_bytes += size_t(HC) * 2;
 }
 
-void Q4Checkpoint::moe(const Qwen4ExpDesc& d, const std::string& lp, bool mtp, Q4HostLayer& L, const uint8_t* skip) {
+void Q4Checkpoint::moe(const Qwen4ExpDesc& d, const std::string& lp, bool mtp, Q4HostLayer& L) {
   const uint32_t H = d.hidden, I = d.moe_inter, SI = d.shared_inter, E = d.experts, RN = d.router_n();
   // The router: rows 0..E-1 mlp.gate, row E shared_expert_gate, zero rows to router_n; bf16 tiles.
   {
@@ -446,7 +454,6 @@ void Q4Checkpoint::moe(const Qwen4ExpDesc& d, const std::string& lp, bool mtp, Q
       for (const LinearSrc& x : src.back()) L.src_int4_bytes += int4_src_bytes(x);
     }
     common::parallel_for(E, 0, [&](size_t e) {
-      if (skip && skip[e]) return;   // attached from the kept file: its blocks stay zero here
       const auto& [g, u, dn] = src[e];
       common::repack_int4_layout1_cols(H, 2 * I,
                                        common::cols_interleave16({g.qweight, g.scales, g.N}, {u.qweight, u.scales, u.N}),
@@ -517,7 +524,7 @@ void Q4Checkpoint::repack_layer(uint32_t layer, Q4HostLayer& out) {
     }
     out.src_bf16_bytes += (size_t(d_.conv_rows()) * d_.conv_taps + 2 * d_.gdn_v_heads + d_.gdn_head) * 2;
   }
-  moe(d_, lp, false, out, skip_.empty() ? nullptr : skip_.data() + size_t(layer) * d_.experts);
+  moe(d_, lp, false, out);
   if (layer == d_.ple_layer) {
     const std::string pp = lp + "ple.";
     const Q4PleOffsets o = q4_ple_offsets(d_);

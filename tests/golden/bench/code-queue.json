@@ -1,0 +1,11 @@
+{
+ "name": "code-queue",
+ "set": "code",
+ "enable_thinking": false,
+ "messages": [
+  {
+   "role": "user",
+   "content": "Write a thread-safe bounded blocking queue in C++17 as a class template `BoundedQueue<T>` using `std::mutex` and `std::condition_variable`. It needs `push` (blocks while full), `try_push`, `pop` (blocks while empty, returns `std::optional<T>`), `try_pop`, `pop_for` with a timeout, and `close()`, after which `push` fails and `pop` drains the remaining items and then returns an empty optional. Comment the tricky parts. Then write a `main` that starts three producer threads and two consumer threads, passes 1000 numbered items through a queue of capacity 16, closes the queue, and checks that every item arrived exactly once."
+  }
+ ]
+}

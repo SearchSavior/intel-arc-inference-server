@@ -1,0 +1,11 @@
+{
+ "name": "prose-story",
+ "set": "prose",
+ "enable_thinking": false,
+ "messages": [
+  {
+   "role": "user",
+   "content": "Write a short story of about 900 words about a lighthouse keeper on a remote northern island who, on the last night before the lighthouse is automated, finds a letter in the logbook written by the keeper who served there fifty years earlier. Give the story a clear beginning, middle and end, some dialogue over the radio with the mainland, and a quiet, hopeful ending. Write it in the third person and the past tense."
+  }
+ ]
+}

@@ -156,7 +156,8 @@ void gemm_l0_silu(Context& cx, KernelCache& kc, const GemmBatch& b, const uint16
   const uint64_t sA = b.strideA, sB = b.strideB, sC = 0;
   cx.launch(k, M / kPfGemmTile, N / kPfGemmTile, 1,
             {PtrArg(A), PtrArg(B), PtrArg(X), arg_val(M), arg_val(b.K), arg_val(N),
-             arg_val(lda), arg_val(ldb), arg_val(ldx), arg_val(sA), arg_val(sB), arg_val(sC)});
+             arg_val(lda), arg_val(ldb), arg_val(ldx), arg_val(sA), arg_val(sB), arg_val(sC),
+             PtrArg(kc.silu_table(cx))});
 }
 
 void route_slab(Context& cx, KernelCache& kc, const void* w, uint32_t N, uint32_t K, uint16_t* slab) {

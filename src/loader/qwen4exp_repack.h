@@ -52,6 +52,11 @@ bool q4_ple_shard(const model::Qwen4ExpDesc& d, const std::string& name);
 //   inv[i] = 1 / pow(theta, float(2i) / 64); ang = float(p) x inv[i]; bf16(cos / sin(ang))
 std::vector<float> q4_rope_table(const model::Qwen4ExpDesc& d, uint32_t max_len);
 
+// The prompt up-mix's gate table (pf_gemm.cl HC_SIG), bf16 [65536]: entry h = bf16(1 / (1 + exp_torch(-bf16f(h)))),
+// the kernels' sigmoid_t of every bf16 input, rounded as rf (the device's own table, pf_hc_sig_table, is these words at
+// every non-NaN input: probe_hc_fin).
+std::vector<uint16_t> q4_hc_sig_table();
+
 // One GEMV weight in its device form: int4 layout 0 (words + f16 scales) or bf16 tiles.
 struct Q4HostWeight {
   model::GemvShape shape{};
@@ -96,9 +101,6 @@ class Q4Checkpoint {
   void check_names(bool mtp) const;
   void repack_layer(uint32_t layer, Q4HostLayer& out);
   void repack_mtp(Q4HostLayer& out);                 // bf16 experts -> rtn_int4_g64 (rule)
-  // [layers][experts], 1 = the expert's blocks are left zero by repack_layer (its tensors still consumed): an attached
-  // --keep-ple-experts-in-ram-between-runs file holds them for every device that keeps them in host memory.
-  void skip_experts(std::vector<uint8_t> skip) { skip_ = std::move(skip); }
   const uint16_t* embed();                           // bf16 [vocab][hidden], marks it consumed
   const uint16_t* lm_head();                         // bf16 [vocab][hidden] row-major
   std::vector<uint8_t> final_mixer();                // Q4HcOffsets(inject = false)
@@ -121,14 +123,12 @@ class Q4Checkpoint {
   void dense(const model::Qwen4ExpDesc& d, const std::string& lp, model::Q4LinearId id, Q4HostWeight& out,
              Q4HostLayer& L);
   void hc(const std::string& base, bool inject, std::vector<uint8_t>& out, Q4HostLayer& L);
-  void moe(const model::Qwen4ExpDesc& d, const std::string& lp, bool mtp, Q4HostLayer& L,
-           const uint8_t* skip = nullptr);
+  void moe(const model::Qwen4ExpDesc& d, const std::string& lp, bool mtp, Q4HostLayer& L);
   void qsa(const model::Qwen4ExpDesc& d, const std::string& lp, Q4HostLayer& L);
 
   model::Qwen4ExpDesc d_;
   const SafetensorsSet& set_;
   std::set<std::string> consumed_;
-  std::vector<uint8_t> skip_;
 };
 
 // The checks load_qwen4exp runs on config.json before any tensor is read: QuantConfig::parse.

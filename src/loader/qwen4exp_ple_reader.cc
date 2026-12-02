@@ -45,8 +45,8 @@ bool q4_ple_rotational(const std::string& path, std::string* dev) {
 std::unique_ptr<Q4PleReader> q4_ple_open_reader(const Q4PleHost& h, std::string* line) {
   std::string dev;
   if (q4_ple_rotational(h.q_path(0), &dev))
-    throw std::runtime_error("the PLE table (" + h.dir + ") is on a rotational disk (" + dev + "); --ple-table ssd reads "
-                             "it at random: copy the model to an SSD, or use --ple-table ram");
+    throw std::runtime_error("the n-gram table (" + h.dir + ") is on a rotational disk (" + dev + "); --n-gram-location ssd reads "
+                             "it at random: copy the model to an SSD, or use --n-gram-location ram");
   auto rd = std::make_unique<Q4PleReader>(h);
   std::vector<uint64_t> ids;
   uint64_t x = 0x9E3779B97F4A7C15ull;
@@ -61,7 +61,7 @@ std::unique_ptr<Q4PleReader> q4_ple_open_reader(const Q4PleHost& h, std::string*
   const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   rd->reset_counters();
   if (line)
-    *line = std::format("PLE table: on the drive ({}, {}): its q rows read on demand by {} threads, a row cache of {} rows "
+    *line = std::format("n-gram table: on the drive ({}, {}): its q rows read on demand by {} threads, a row cache of {} rows "
                         "({:.0f} MB); probe {} rows in {:.1f} ms = {:.0f} rows/s; the scales pinned",
                         h.dir, dev, rd->threads(), rd->cache_rows(), double(rd->cache_rows()) * h.dim() / 1e6, ids.size(),
                         s * 1e3, double(ids.size()) / s);
@@ -71,7 +71,7 @@ std::unique_ptr<Q4PleReader> q4_ple_open_reader(const Q4PleHost& h, std::string*
 Q4PleReader::Q4PleReader(const Q4PleHost& h, unsigned threads, size_t cache_rows)
     : dim_(h.dim()), offsets_(h.offsets), sets_(std::max<size_t>(1, cache_rows / kWays)), lat_(kLatBuckets) {
   if (h.offsets.size() != h.heads())
-    throw std::runtime_error("PLE file " + h.dir + ": " + std::to_string(h.offsets.size()) + " head offsets for " +
+    throw std::runtime_error("n-gram table file " + h.dir + ": " + std::to_string(h.offsets.size()) + " head offsets for " +
                              std::to_string(h.heads()) + " heads");
   for (uint32_t i = 0; i < h.heads(); ++i) {
     path_.push_back(h.q_path(i));
@@ -79,12 +79,12 @@ Q4PleReader::Q4PleReader(const Q4PleHost& h, unsigned threads, size_t cache_rows
     rows_.push_back(h.rows(i));
     const int fd = ::open(path_.back().c_str(), O_RDONLY | O_DIRECT);
     if (fd < 0)
-      throw std::runtime_error("the PLE table's shard " + path_.back() + " cannot be opened for direct reads (" +
-                               std::strerror(errno) + ") - --ple-table ssd reads it with O_DIRECT; use --ple-table ram");
+      throw std::runtime_error("the n-gram table's shard " + path_.back() + " cannot be opened for direct reads (" +
+                               std::strerror(errno) + ") - --n-gram-location ssd reads it with O_DIRECT; use --n-gram-location ram");
     fd_.push_back(fd);
     struct stat st {};
     if (::fstat(fd, &st) != 0 || uint64_t(st.st_size) < qoff_.back() + rows_.back() * dim_)
-      throw std::runtime_error("the PLE table's shard " + path_.back() + " is " + std::to_string(st.st_size) +
+      throw std::runtime_error("the n-gram table's shard " + path_.back() + " is " + std::to_string(st.st_size) +
                                " B, shorter than its header's 'ple.h" + std::to_string(i) + ".q' (ends at byte " +
                                std::to_string(qoff_.back() + rows_.back() * dim_) + ") - download it again");
   }
@@ -221,7 +221,7 @@ void Q4PleReader::run() {
       const std::lock_guard l(j.t->mu);
       if (!j.t->err)
         j.t->err = std::make_exception_ptr(std::runtime_error(std::format(
-            "the PLE table: a read of {} B at byte {} of {} {} - the drive or the file failed; the request fails, the "
+            "the n-gram table: a read of {} B at byte {} of {} {} - the drive or the file failed; the request fails, the "
             "next one reads again",
             j.len, j.off, path_[j.head], err ? std::string("failed: ") + std::strerror(err) : std::string("came back short"))));
     } else {
@@ -269,7 +269,7 @@ void Q4PleReader::reset_counters() {
 
 std::string Q4PleReader::line() const {
   const Counters c = counters();
-  return std::format("PLE table reads: {} rows, {:.1f} % from the row cache, {} reads ({:.1f} MB), read p50 / p99 / "
+  return std::format("n-gram table reads: {} rows, {:.1f} % from the row cache, {} reads ({:.1f} MB), read p50 / p99 / "
                      "p99.9 {:.0f} / {:.0f} / {:.0f} us, waited {:.3f} s",
                      c.rows, c.rows ? 100.0 * double(c.hits) / double(c.rows) : 0.0, c.reads, double(c.bytes) / 1e6,
                      c.p50_us, c.p99_us, c.p999_us, c.collect_wait_s);

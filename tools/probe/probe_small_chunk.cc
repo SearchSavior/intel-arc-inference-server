@@ -163,9 +163,15 @@ Table run_shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefil
   auto g256 = [&](uint32_t M, uint32_t n0, l0::Mem& o) {
     const uint32_t Mp = pad256(M), lda = K, ldb = kNs;
     const uint64_t z = 0;
-    cx.launch(big, Mp / 256, kNs / 256, 1,
-              {PtrArg(dx.ptr()), PtrArg(slab.ptr()), PtrArg(c_at(o, n0)), arg_val(Mp), arg_val(K),
-               arg_val(kNs), arg_val(lda), arg_val(ldb), arg_val(ldc), arg_val(z), arg_val(z), arg_val(z)});
+    if (sh.silu)
+      cx.launch(big, Mp / 256, kNs / 256, 1,
+                {PtrArg(dx.ptr()), PtrArg(slab.ptr()), PtrArg(c_at(o, n0)), arg_val(Mp), arg_val(K),
+                 arg_val(kNs), arg_val(lda), arg_val(ldb), arg_val(ldc), arg_val(z), arg_val(z), arg_val(z),
+                 PtrArg(kc.silu_table(cx))});
+    else
+      cx.launch(big, Mp / 256, kNs / 256, 1,
+                {PtrArg(dx.ptr()), PtrArg(slab.ptr()), PtrArg(c_at(o, n0)), arg_val(Mp), arg_val(K),
+                 arg_val(kNs), arg_val(lda), arg_val(ldb), arg_val(ldc), arg_val(z), arg_val(z), arg_val(z)});
   };
   auto gnow = [&](uint32_t M, uint32_t n0, l0::Mem& o) {
     if (sh.silu) {

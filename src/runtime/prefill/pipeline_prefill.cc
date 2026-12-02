@@ -607,6 +607,7 @@ void PipelineEngine::prepare_prefill() {
   for (uint32_t i = 0; i < kPpDevices; ++i) {
     PfDevice& D = *as_pf(*pf_).dev[i];
     prefill::make_route_slabs(D.cx, D.kc, D.scratch, st(i).model, stage(i).first, stage(i).last);
+    D.kc.silu_table(D.cx);   // the gate||up epilogues' SiLU table
   }
   if (b != PrefillBackend::L0Int8) return;
   PipelinePrefill& p = as_pf(*pf_);

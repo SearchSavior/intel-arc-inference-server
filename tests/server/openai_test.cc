@@ -346,27 +346,31 @@ int main() {
     server::ParsedOutput text_and_call;
     text_and_call.content = "c";
     text_and_call.tool_calls.push_back({"call_c", "h", nlohmann::ordered_json::object()});
-    const server::Usage u{3, 2, 1};
+    const server::Usage u{3, 2, 1, 1};
     for (const auto& [got, want] : std::vector<std::pair<std::string, std::string>>{
              {server::completion_body(chat_r, "id1", 7, "hi", "stop", u, nullptr, nullptr),
               R"({"choices":[{"finish_reason":"stop","index":0,"message":{"content":"hi","role":"assistant"}}],)"
               R"("created":7,"id":"id1","model":"m","object":"chat.completion","usage":{"completion_tokens":2,)"
+              R"("completion_tokens_details":{"reasoning_tokens":1},)"
               R"("prompt_tokens":3,"prompt_tokens_details":{"cached_tokens":1},"total_tokens":5}})"},
              {server::completion_body(chat_ids, "id1", 7, "hi", "length", u, &pids, &oids, &calls),
               R"({"choices":[{"finish_reason":"length","index":0,"message":{"content":null,"reasoning_content":"r",)"
               R"("role":"assistant","tool_calls":[{"function":{"arguments":"{\"z\":\"é\",\"a\":[1]}","name":"f"},)"
               R"("id":"call_a","type":"function"},{"function":{"arguments":"{\"s\":\"cut �\"}","name":"g"},)"
               R"("id":"call_b","type":"function"}]},"token_ids":[3]}],"created":7,"id":"id1","model":"m",)"
-              R"("object":"chat.completion","prompt_token_ids":[1,2],"usage":{"completion_tokens":2,"prompt_tokens":3,)"
+              R"("object":"chat.completion","prompt_token_ids":[1,2],"usage":{"completion_tokens":2,)"
+              R"("completion_tokens_details":{"reasoning_tokens":1},"prompt_tokens":3,)"
               R"("prompt_tokens_details":{"cached_tokens":1},"total_tokens":5}})"},
              {server::completion_body(chat_r, "id1", 7, "hi", "stop", u, &pids, &oids, &empty),
               R"({"choices":[{"finish_reason":"stop","index":0,"message":{"content":"","role":"assistant"}}],)"
               R"("created":7,"id":"id1","model":"m","object":"chat.completion","usage":{"completion_tokens":2,)"
+              R"("completion_tokens_details":{"reasoning_tokens":1},)"
               R"("prompt_tokens":3,"prompt_tokens_details":{"cached_tokens":1},"total_tokens":5}})"},
              {server::completion_body(chat_r, "id1", 7, "", "tool_calls", u, nullptr, nullptr, &text_and_call),
               R"({"choices":[{"finish_reason":"tool_calls","index":0,"message":{"content":"c","role":"assistant",)"
               R"("tool_calls":[{"function":{"arguments":"{}","name":"h"},"id":"call_c","type":"function"}]}}],)"
               R"("created":7,"id":"id1","model":"m","object":"chat.completion","usage":{"completion_tokens":2,)"
+              R"("completion_tokens_details":{"reasoning_tokens":1},)"
               R"("prompt_tokens":3,"prompt_tokens_details":{"cached_tokens":1},"total_tokens":5}})"},
              {server::completion_body(text_r, "id2", 8, "t", "stop", u, &pids, &oids),
               R"({"choices":[{"finish_reason":"stop","index":0,"logprobs":null,"text":"t"}],"created":8,"id":"id2",)"
@@ -397,7 +401,8 @@ int main() {
               R"("id":"id2","model":"m","object":"text_completion"})" "\n\n"},
              {server::stream_frame_usage(chat_r, "id1", 7, u),
               "data: " R"({"choices":[],"created":7,"id":"id1","model":"m","object":"chat.completion.chunk",)"
-              R"("usage":{"completion_tokens":2,"prompt_tokens":3,"prompt_tokens_details":{"cached_tokens":1},)"
+              R"("usage":{"completion_tokens":2,"completion_tokens_details":{"reasoning_tokens":1},"prompt_tokens":3,)"
+              R"("prompt_tokens_details":{"cached_tokens":1},)"
               R"("total_tokens":5}})" "\n\n"},
              {server::stream_frame_usage(text_r, "id2", 8, u),
               "data: " R"({"choices":[],"created":8,"id":"id2","model":"m","object":"text_completion",)"

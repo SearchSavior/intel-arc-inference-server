@@ -495,8 +495,13 @@ struct Server::TextRouter {
         continue;
       }
       flush_pending(true);
-      if (d.kind == Delta::Reasoning) out.parsed.reasoning += d.text;
-      else out.parsed.tool_calls.push_back(d.call);
+      if (d.kind == Delta::Reasoning) {
+        out.parsed.reasoning += d.text;
+        out.usage.reasoning_tokens = static_cast<uint32_t>(out.out_ids.size());
+        out.t_reasoning_end = steady_seconds();
+      } else {
+        out.parsed.tool_calls.push_back(d.call);
+      }
       emit(d);
     }
   }
@@ -862,6 +867,10 @@ void Server::log_request(bool chat, const std::string& body, double t_start,
       {"out_ids", outcome.out_ids},
       {"response_text", outcome.raw_text},
   };
+  if (outcome.usage.reasoning_tokens > 0) {   // the answer is the ids after them, from this time on
+    record["reasoning_ids"] = outcome.usage.reasoning_tokens;
+    record["t_reasoning_end"] = outcome.t_reasoning_end;
+  }
   if (outcome.slot >= 0) record["slot"] = outcome.slot;   // which card (the serial record is unchanged)
   if (outcome.slot >= 0 && impl_->batch != nullptr && impl_->batch->overlaps_prefill())   // replica x slots: the card
     record["card"] = impl_->batch->card_of(static_cast<uint32_t>(outcome.slot));

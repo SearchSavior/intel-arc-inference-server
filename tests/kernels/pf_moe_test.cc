@@ -105,6 +105,19 @@ struct Dev {
     q.execute(list, &f);
     f.wait();
   }
+  // the SiLU table the SILU_SIG binaries read (their last argument), written by pf_gemm.cl's pf_silu_table
+  std::unique_ptr<l0::Mem> sig_;
+  const void* sig() {
+    if (!sig_) {
+      sig_ = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, size_t(65536) * 2);
+      l0::Module m(ctx, kernels::path(kernels::pf_gemm_silu_variant()));
+      l0::Kernel k(m, "pf_silu_table");
+      k.group_size(256);
+      k.arg_ptr(0, sig_->ptr());
+      run(k, 65536 / 256);
+    }
+    return sig_->ptr();
+  }
 };
 
 // Random layout-1 blocks with real-checkpoint scales (moe_test.cc's generator).
@@ -452,6 +465,7 @@ void fused_vs_grouped(Dev& d, Layer& L, Bufs& b, const Run& r) {
   gsx.arg_ptr(4, hs.ptr());
   gsx.arg_ptr(5, xd.ptr());
   gsx.arg_ptr(6, hdd.ptr());
+  gsx.arg_ptr(7, d.sig());
   d.run(gsx, kNG / kernels::pf_moe::kQ4WgN, nit);
   const std::vector<uint16_t> h2 = d.read<uint16_t>(hs, size_t(used) * kI);
   size_t bs = 0;
@@ -526,6 +540,7 @@ void w4a8_check(Dev& d, Layer& L, Bufs& b, const Run& r) {
   gemm.arg_ptr(3, L.gu.ptr());
   gemm.arg_ptr(4, L.gu.as<uint32_t>() + kS.gate_up_words() * kS.experts);
   gemm.arg_ptr(5, h.ptr());
+  gemm.arg_ptr(6, d.sig());
   d.run(gemm, kNG / kernels::pf_moe::kQ4WgN, nit);
   const std::vector<uint16_t> hd = d.read<uint16_t>(h, size_t(used) * kI);
   size_t n = 0, ulp1 = 0;
@@ -609,6 +624,7 @@ void grouped_vs_dense(Dev& d, Kernels& k, Layer& L, Bufs& b, const Run& r, uint3
   k.kdense_silu.arg(9, uint64_t(0));
   k.kdense_silu.arg(10, uint64_t(0));
   k.kdense_silu.arg(11, uint64_t(0));
+  k.kdense_silu.arg_ptr(12, d.sig());
   d.run(k.kdense_silu, Mp / 256, kNG / 256, 1);
   const std::vector<uint16_t> xd = d.read<uint16_t>(X, size_t(C) * kI);
   // int8 gate||up, dense over the quantised chunk: pf_gemm_i8_SILU at expert e's columns of
@@ -627,6 +643,7 @@ void grouped_vs_dense(Dev& d, Kernels& k, Layer& L, Bufs& b, const Run& r, uint3
   k.kdense_i8.arg(8, kH / 2);
   k.kdense_i8.arg(9, kNall);
   k.kdense_i8.arg(10, kI);
+  k.kdense_i8.arg_ptr(11, d.sig());
   d.run(k.kdense_i8, Mp / 256, kNG / kernels::kPfGemmI8WgN);
   const std::vector<uint16_t> xd8 = d.read<uint16_t>(X8, size_t(C) * kI);
   // down, dense over expert e's sorted h rows: [r0, r0 + cnt), padded to 256 rows

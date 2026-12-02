@@ -2,7 +2,7 @@
 // b70-serve's Qwen3.8-Flash-Next path (model_type qwen4_exp) - what the dispatch reads and refuses
 // before the device; the body (settle, load, engine, adapter, options, listen) is b70_serve.cc's serve_qwen4exp, beside
 // serve_kolibri, over these. The request path is the Qwen family's (cli/qwen4exp_chat.h: ChatFormat Qwen, XML tool
-// calls, reasoning on "<think>\n", EOS from generation_config.json, greedy-unless-asked); the engine is
+// calls, reasoning on "<think>\n", EOS and sampling defaults from generation_config.json); the engine is
 // runtime::qwen4exp::Qwen4ExpEngine behind cli::pp::PipelineEngineAdapterT (src/cli/pipeline_serve_adapter.h:
 // EngineAdapter's logic over the engine's host calls - no third copy of the speculative loop), on one card or two.
 //

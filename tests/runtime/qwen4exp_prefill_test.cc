@@ -1300,13 +1300,14 @@ int run_gdn_pb() {
 
 int main(int argc, char** argv) {
   if (argc < 3) {
-    std::fprintf(stderr, "usage: %s <checkpoint> <ids> [all|split|pp|wide|gdn|gdn-pb] [pp2[:split]] [int8] [kv8] [l0-int8] [layers:N] [judge:<file>]\n",
+    std::fprintf(stderr, "usage: %s <checkpoint> <ids> [all|split|pp|wide|gdn|gdn-pb] [pp2[:split]] [int8] [kv8] [l0-int8] [layers:N] [judge:<file>] [dump-routes:<file> [dump-chunks:N]]\n",
                  argv[0]);
     return 2;
   }
   std::string mode = "all";
   std::string judge_path;
   std::string dump_path;   // dump-routes:<file> - route dump (no gate runs)
+  uint32_t dump_chunks = 2;   // dump-chunks:<n> - the dump's prompt, n chunks of kPfC
   qwen4exp_rig::Options o;
   o.max_len = kMaxLen;
   o.timeout_ms = 60000;
@@ -1321,6 +1322,7 @@ int main(int argc, char** argv) {
     else if (a.rfind("layers:", 0) == 0) o.layers = uint32_t(std::strtoul(a.c_str() + 7, nullptr, 10));
     else if (a.rfind("judge:", 0) == 0) judge_path = a.substr(6);
     else if (a.rfind("dump-routes:", 0) == 0) dump_path = a.substr(12);
+    else if (a.rfind("dump-chunks:", 0) == 0) dump_chunks = uint32_t(std::strtoul(a.c_str() + 12, nullptr, 10));
     else {
       std::fprintf(stderr, "qwen4exp_prefill_test: unknown argument %s\n", a.c_str());
       return 2;
@@ -1354,16 +1356,18 @@ int main(int argc, char** argv) {
     std::puts(rc == 0 ? "qwen4exp_prefill_test OK" : "qwen4exp_prefill_test FAILED");
     return rc;
   }
+  if (!dump_path.empty()) o.max_len = std::max(o.max_len, dump_chunks * rq::kPfC);
   qwen4exp_rig::Rig rig;
   qwen4exp_rig::build(rig, snap_dir, o);
   std::printf("%s: %u layers, %s dense, flash attention, %u device(s), max_len %u; prompt %u ids\n",
               snap_dir.c_str(), rig.eng->model().desc.layers, model::q4_form_name(rig.eng->model().desc.forms.dense),
               rig.eng->devices(), rig.eng->max_len(), kN);
   if (!dump_path.empty()) {
-    // every layer's route rows after a prefill of the first two chunks of the ids (kPfC each), for
-    // probe_moe_prefill: "B70ROUTE", u32 version 1, layers, tokens, words (32), then [layers][tokens][32] u32
+    // every layer's route rows after a prefill of the first dump_chunks chunks of the ids (kPfC each), for
+    // probe_moe_prefill / probe_fn_tp_moe: "B70ROUTE", u32 version 1, layers, tokens, words (32), then
+    // [layers][tokens][32] u32
     auto& e = *rig.eng;
-    const uint32_t L = e.model().desc.layers, n2 = 2 * rq::kPfC;
+    const uint32_t L = e.model().desc.layers, n2 = dump_chunks * rq::kPfC;
     CHECK(src.size() >= n2);
     std::vector<uint32_t> rows(size_t(L) * n2 * rq::kRouteWords);
     e.reset();

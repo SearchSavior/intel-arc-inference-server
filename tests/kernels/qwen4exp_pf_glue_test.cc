@@ -9,10 +9,10 @@
 //               plain binary, after pf_moe_sort_mw over the routes of 1: every routed row of xg (the shared rows of
 //               the new xg stay poisoned) and every row of h up to the shared expert's last token - one card's 2560 x
 //               1280 and a tp card's 2560 x 640, direct and _TBL (ids divisible by 5 in pinned host memory)
-//   3. combine  q4_pf_moe_combine (16-byte pieces) and q4_pf_moe_combine_f32 (a tp card's) against the one-column
+//   3. combine  q4_pf_moe_combine (16-byte pieces) and q4_pf_moe_combine_tp (a tp card's) against the one-column
 //               builds (_C1): every output word
 //   4. plan     the direct expert GEMMs (part 2's _SHX gate||up, one card's bf16 down 640 x 2560 and a tp
-//               card's fp32 down 320 x 2560; the _TBL ones keep the old plan) on the spill-free register plan against
+//               card's down 320 x 2560; the _TBL ones keep the old plan) on the spill-free register plan against
 //               their _DB twins (the register double buffer they replaced) on the same inputs: every output word
 // The builds' spill sizes are printed (spill 0 required of the new route, gather and combines and of the four direct
 // expert GEMMs; the plain gate||up, the _TBL ones and the _DB twins spill). `--time` adds each kernel's
@@ -25,6 +25,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -69,6 +70,19 @@ struct Dev {
     std::vector<T> v(n);
     imm.copy(v.data(), m.ptr(), n * sizeof(T));
     return v;
+  }
+  // the SiLU table the SILU_SIG binaries read (their last argument), written by pf_gemm.cl's pf_silu_table
+  std::unique_ptr<l0::Mem> sig_;
+  const void* sig() {
+    if (!sig_) {
+      sig_ = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, size_t(65536) * 2);
+      l0::Module m(ctx, kernels::path(kernels::pf_gemm_silu_variant()));
+      l0::Kernel k(m, "pf_silu_table");
+      k.group_size(256);
+      k.arg_ptr(0, sig_->ptr());
+      run([&](l0::CmdList& l) { l.launch(k, 65536 / 256); });
+    }
+    return sig_->ptr();
   }
   // `add` appends one launch; run it once and wait.
   void run(const std::function<void(l0::CmdList&)>& add) {
@@ -320,9 +334,9 @@ void gather_gate_up(Dev& d, const Sorted& s, const l0::Mem& x, bool timing) {
       }
       l0::Mem ha = d.filled(size_t(R) * inter * 2, 0u), hb = d.filled(size_t(R) * inter * 2, 0u);
       const void* oa[5] = {s.items.ptr(), xa.ptr(), W.w(tbl), W.shared.ptr(), ha.ptr()};
-      const void* na[7] = {s.items.ptr(), xb.ptr(), W.w(tbl), W.shared.ptr(), hb.ptr(), x.ptr(), s.hdr.ptr()};
+      const void* na[8] = {s.items.ptr(), xb.ptr(), W.w(tbl), W.shared.ptr(), hb.ptr(), x.ptr(), s.hdr.ptr(), d.sig()};
       for (uint32_t i = 0; i < 5; ++i) o.k.arg_ptr(i, oa[i]);
-      for (uint32_t i = 0; i < 7; ++i) n.k.arg_ptr(i, na[i]);
+      for (uint32_t i = 0; i < 8; ++i) n.k.arg_ptr(i, na[i]);
       d.run([&](l0::CmdList& l) { l.launch(o.k, NG / wgn, ib); });
       d.run([&](l0::CmdList& l) { l.launch(n.k, NG / wgn, ib); });
       const std::vector<uint16_t> a = d.read<uint16_t>(ha, size_t(Rs + C) * inter),
@@ -343,7 +357,7 @@ void gather_gate_up(Dev& d, const Sorted& s, const l0::Mem& x, bool timing) {
       if (!tbl) {
         K db(d, vn + "_DB", "pf_moe_q4gemm", wgn / 2);
         l0::Mem hc = d.filled(size_t(R) * inter * 2, 0u);
-        for (uint32_t i = 0; i < 7; ++i) db.k.arg_ptr(i, i == 4 ? hc.ptr() : na[i]);
+        for (uint32_t i = 0; i < 8; ++i) db.k.arg_ptr(i, i == 4 ? hc.ptr() : na[i]);
         d.run([&](l0::CmdList& l) { l.launch(db.k, NG / wgn, ib); });
         const std::vector<uint16_t> c = d.read<uint16_t>(hc, size_t(R) * inter),
                                     bn = d.read<uint16_t>(hb, size_t(R) * inter);
@@ -410,14 +424,10 @@ void combines(Dev& d, const l0::Mem& rt, const Sorted& s, bool timing) {
                 [&](l0::CmdList& l) { l.launch(n.k, kD / qk::kPfCombineCols, C); });
   }
   {
-    std::vector<float> yf(size_t(R) * kD);
-    std::mt19937 rng(500);
-    std::uniform_real_distribution<float> u(-3.f, 3.f);
-    for (float& v : yf) v = u(rng);
-    const l0::Mem y = d.up(yf);
-    l0::Mem oa = d.filled(size_t(C) * kD * 4, 0u), ob = d.filled(size_t(C) * kD * 4, 0u);
-    K o(d, qk::tp_pf_combine_variant() + "_C1", "q4_pf_moe_combine_f32", 256),
-        n(d, qk::tp_pf_combine_variant(), "q4_pf_moe_combine_f32", 64);
+    const l0::Mem y = d.up(random_bf16(size_t(R) * kD, -3.f, 3.f, 500));
+    l0::Mem oa = d.filled(size_t(C) * kD * 2, 0u), ob = d.filled(size_t(C) * kD * 2, 0u);
+    K o(d, qk::tp_pf_combine_variant() + "_C1", "q4_pf_moe_combine_tp", 256),
+        n(d, qk::tp_pf_combine_variant(), "q4_pf_moe_combine_tp", 64);
     for (K* k : {&o, &n}) {
       k->k.arg_ptr(0, rt.ptr());
       k->k.arg_ptr(1, s.hdr.ptr());
@@ -428,28 +438,28 @@ void combines(Dev& d, const l0::Mem& rt, const Sorted& s, bool timing) {
     o.k.arg_ptr(4, oa.ptr());
     n.k.arg_ptr(4, ob.ptr());
     d.run([&](l0::CmdList& l) { l.launch(o.k, kD / 256, C); });
-    d.run([&](l0::CmdList& l) { l.launch(n.k, kD / qk::kPfCombineF32Cols, C); });
-    const std::vector<uint32_t> a = d.read<uint32_t>(oa, size_t(C) * kD), b = d.read<uint32_t>(ob, size_t(C) * kD);
+    d.run([&](l0::CmdList& l) { l.launch(n.k, kD / qk::kPfCombineCols, C); });
+    const std::vector<uint16_t> a = d.read<uint16_t>(oa, size_t(C) * kD), b = d.read<uint16_t>(ob, size_t(C) * kD);
     size_t bad = 0;
     for (size_t i = 0; i < a.size(); ++i) bad += a[i] != b[i];
-    std::printf("   q4_pf_moe_combine_f32 C %u: %zu of %zu words differ from the one-column form; spill %u B\n", C, bad,
+    std::printf("   q4_pf_moe_combine_tp C %u: %zu of %zu words differ from the one-column form; spill %u B\n", C, bad,
                 a.size(), n.spill());
     CHECK_EQ(bad, size_t(0));
-    CHECK(std::any_of(a.begin(), a.end(), [](uint32_t v) { return v != 0; }));
+    CHECK(std::any_of(a.begin(), a.end(), [](uint16_t v) { return v != 0; }));
     CHECK_EQ(n.spill(), 0u);
     if (timing)
-      time_pair(d, "q4_pf_moe_combine_f32 C 2048 (tp card)", [&](l0::CmdList& l) { l.launch(o.k, kD / 256, C); },
-                [&](l0::CmdList& l) { l.launch(n.k, kD / qk::kPfCombineF32Cols, C); });
+      time_pair(d, "q4_pf_moe_combine_tp C 2048 (tp card)", [&](l0::CmdList& l) { l.launch(o.k, kD / 256, C); },
+                [&](l0::CmdList& l) { l.launch(n.k, kD / qk::kPfCombineCols, C); });
   }
 }
 
 // ---- 4. the downs on the register plan -----------------------------------------------------------------------------
-// One card's bf16 down 640 x 2560 and a tp card's fp32 down 320 x 2560 (direct) against their _DB twins over the same
+// One card's bf16 down 640 x 2560 and a tp card's 320 x 2560 (direct) against their _DB twins over the same
 // h rows (random bf16; every sorted row of the chunk) - every output word.
 void downs(Dev& d, const Sorted& s, bool timing) {
   const uint32_t C = kC, R = tmax_of(C) * kTm, ib = items_of(C), wgn = kernels::pf_moe::kQ4WgN;
   for (bool tp : {false, true}) {
-    const uint32_t inter = tp ? qk::kTpInter : qk::kInter, ob = tp ? 4 : 2;
+    const uint32_t inter = tp ? qk::kTpInter : qk::kInter, ob = 2;
     const Weights W(d, inter, kD, tp ? 310 : 210);
     const l0::Mem h = d.up(random_bf16(size_t(R) * inter, -1.f, 1.f, tp ? 710 : 700));
     {

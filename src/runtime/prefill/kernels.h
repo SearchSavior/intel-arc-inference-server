@@ -3,11 +3,16 @@
 #include <memory>
 #include <string>
 
+#include <cstdint>
+
 #include "l0/context.h"
 #include "l0/kernel.h"
+#include "l0/memory.h"
 #include "l0/module.h"
 
 namespace runtime::prefill {
+
+class Context;
 
 // The prefill path's module/kernel cache - `kernel(variant,
 // entry)`, living **beside** `Context` rather than on it.
@@ -40,6 +45,11 @@ class KernelCache {
     return get(variant, entry);
   }
 
+  // The SiLU epilogues' table (SILU_SIG: pf_gemm.cl's pf_silu_table), bf16 [65536], entry h the epilogue's own
+  // rne(silu(bf16 h)): written on this cache's device by the first call, on `cx`'s list ahead of the launch that
+  // reads it (an in-order list), and kept for the cache's lifetime. 128 KiB.
+  const uint16_t* silu_table(Context& cx);
+
   size_t modules() const { return modules_.size(); }
   size_t kernels() const { return kernels_.size(); }
   l0::Context& l0() const { return ctx_; }
@@ -48,6 +58,7 @@ class KernelCache {
   l0::Context& ctx_;
   std::map<std::string, std::unique_ptr<l0::Module>> modules_;
   std::map<std::string, std::unique_ptr<l0::Kernel>> kernels_;
+  std::unique_ptr<l0::Mem> silu_;
 };
 
 }  // namespace runtime::prefill

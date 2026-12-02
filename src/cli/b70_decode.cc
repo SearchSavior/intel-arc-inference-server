@@ -101,6 +101,7 @@ constexpr double kDeviceGBs = 590.0;              // GB/s, measured
 // The flags (cli/flags.h: each member is its flag, its default and its --help text).
 using cli::flags::Arg;
 using cli::flags::Help;
+using cli::flags::Hidden;
 using cli::flags::Section;
 struct Flags {
   [[=Help("", "print Inkling's memory plan from checkpoint headers (both cards' with --parallel pp or tp)")]] bool plan = false;
@@ -136,11 +137,12 @@ struct Flags {
                           "startup measurement (default), gpu reads them over PCIe into the card, cpu\n"
                           "computes them on the CPU.")]]
   std::string host_experts = "auto";   // (runtime/qwen4exp/qwen4exp_cpu_experts.h)
-  [[=Help("auto|ram|ssd", "Qwen3.8-Flash-Next's PLE table (51.8 GB): ram pins it in host memory, ssd\n"
-                          "reads its rows from the model's int8 folder on the SSD as each step needs\n"
-                          "them (the same output; ~51 GB less host memory, a slower first prompt\n"
-                          "chunk). auto (default): ram when host memory holds it, else ssd.")]]
-  std::string ple_table = "auto";
+  [[=Help("ssd|ram|auto", "Qwen3.8-Flash-Next's n-gram table (51.8 GB): ssd reads its rows from the\n"
+                          "model's ple-int8/ folder on its drive as each step needs them (wants a fast\n"
+                          "NVMe; ~51 GB less host memory), ram pins it in host memory (the same\n"
+                          "output), auto: ram when host memory holds it, else ssd.")]]
+  Arg<std::string> n_gram_location{"ssd"};
+  [[=Hidden{}]] Arg<std::string> ple_table;   // --n-gram-location's name in 1.3.0, still read
   [[=Section("\ndeveloper (benchmarks and profiles):\n"),
     =Help("", "ingest --depth synthetic ids, then time --tg generated ones; a markdown row\non stdout.")]]
   bool bench = false;
@@ -168,11 +170,6 @@ struct Flags {
                   "of an offline drafter acceptance measurement. Qwen3.8-Flash-Next: --ids and\n"
                   "--dump-taps take comma-separated lists, one output a prompt.")]]
   std::string dump_taps;
-  [[=Help("", "Qwen3.8-Flash-Next: keep the PLE table and the experts held in host RAM in RAM\n"
-              "after the run (files under /dev/shm, ~69 GB under tp, held until removed), so the\n"
-              "next run attaches to them instead of reading and repacking them from the disk.\n"
-              "rm /dev/shm/b70-* gives the memory back.")]]
-  bool keep_ple_experts_in_ram_between_runs = false;
   [[=Section("\nstill being measured (they go when their numbers decide):\n"),
     =Help("bf16|int8", "the KV cache's form; int8 halves it.", "bf16")]]
   std::string kv_cache;   // empty: runtime::default_kv_cache()
@@ -1153,11 +1150,10 @@ int run(int argc, char** argv) {
   const auto host_experts = cli::qwen4exp::host_experts_mode(f.host_experts);
   if (f.host_experts != "auto" && !cli::qwen4exp::is_qwen4exp(path))
     throw std::runtime_error(cli::qwen4exp::host_experts_refusal(f.host_experts));
-  const auto ple_table = cli::qwen4exp::ple_table_mode(f.ple_table);
-  if (f.ple_table != "auto" && !cli::qwen4exp::is_qwen4exp(path))
-    throw std::runtime_error(cli::qwen4exp::ple_table_refusal(f.ple_table));
-  if (f.keep_ple_experts_in_ram_between_runs && !cli::qwen4exp::is_qwen4exp(path))
-    throw std::runtime_error(cli::qwen4exp::keep_in_ram_refusal());
+  const auto& n_gram = cli::qwen4exp::n_gram_location(f.n_gram_location, f.ple_table);
+  const auto ple_table = cli::qwen4exp::ple_table_mode(n_gram.value);
+  if (n_gram.given && !cli::qwen4exp::is_qwen4exp(path))
+    throw std::runtime_error(cli::qwen4exp::ple_table_refusal(n_gram.value));
   if (inkling) return run_inkling(path, f);
   const std::string ids_path = f.ids;
   uint32_t n = f.n.value, depth = f.depth.value, tg = f.tg.value, steps = f.steps.value,
@@ -1363,7 +1359,6 @@ int run(int argc, char** argv) {
     qa.host_experts = host_experts;
     qa.host_experts_given = f.host_experts != "auto";
     qa.ple_table = ple_table;
-    qa.keep_in_ram = f.keep_ple_experts_in_ram_between_runs;
     qa.pp = have_prefill_len;       // --prefill-length N already set depth = N above
     qa.pp_lengths = prefill_lens;
     qa.pp_chunk = pp_chunk;

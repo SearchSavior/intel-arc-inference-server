@@ -239,9 +239,15 @@ void small_case(Dev& d, uint32_t M, uint32_t K, bool silu) {
       runtime::prefill::gemm_l0(d.cx, d.kc, b, A.as<uint16_t>(), bp, reinterpret_cast<float*>(cs), false);
     const uint32_t lda = K, ldb = kN;
     const uint64_t z = 0;
-    d.cx.launch(big, Mp / 256, kSlab / 256, 1,
-                {PtrArg(A.ptr()), PtrArg(bp), PtrArg(cb), arg_val(Mp), arg_val(K), arg_val(kSlab),
-                 arg_val(lda), arg_val(ldb), arg_val(ldc), arg_val(z), arg_val(z), arg_val(z)});
+    if (silu)
+      d.cx.launch(big, Mp / 256, kSlab / 256, 1,
+                  {PtrArg(A.ptr()), PtrArg(bp), PtrArg(cb), arg_val(Mp), arg_val(K), arg_val(kSlab),
+                   arg_val(lda), arg_val(ldb), arg_val(ldc), arg_val(z), arg_val(z), arg_val(z),
+                   PtrArg(d.kc.silu_table(d.cx))});
+    else
+      d.cx.launch(big, Mp / 256, kSlab / 256, 1,
+                  {PtrArg(A.ptr()), PtrArg(bp), PtrArg(cb), arg_val(Mp), arg_val(K), arg_val(kSlab),
+                   arg_val(lda), arg_val(ldb), arg_val(ldc), arg_val(z), arg_val(z), arg_val(z)});
   }
   d.cx.wait();
   const size_t words = size_t(M) * ldc * (silu ? 2 : 4) / 4;

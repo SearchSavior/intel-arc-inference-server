@@ -40,6 +40,10 @@
 #ifndef Q4_EXPERT_TABLE
 #define Q4_EXPERT_TABLE 0
 #endif
+// SILU_SIG 1: the SiLU read from pf_gemm.cl's table (`sig`, the last argument), bitwise.
+#ifndef SILU_SIG
+#define SILU_SIG 0
+#endif
 #define SG 16
 #define NONE 0xFFFFFFFFu
 #define GROUP 64
@@ -101,7 +105,11 @@ __attribute__((reqd_work_group_size(SG * WGM * WGN, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void pf_moe_w4a8(__global const uint* restrict items, __global const uchar* restrict A,
                           __global const float* restrict xsg, __global const uint* restrict W,
-                          __global const uint* restrict W_sh, __global ushort* restrict out) {
+                          __global const uint* restrict W_sh, __global ushort* restrict out
+#if SILU_SIG
+                          , __global const ushort* restrict sig
+#endif
+                          ) {
   const uint it = get_group_id(1);
   const uint e = items[4 * it];
   if (e == NONE || (e == EXPERTS && W_sh == 0)) return;   // uniform; no barrier below (no W_sh: the shared block
@@ -173,10 +181,15 @@ __kernel void pf_moe_w4a8(__global const uint* restrict items, __global const uc
   // pf_moe_gemm.cl's SiLU epilogue: atom 2p gate, 2p + 1 its up.
   __global ushort* restrict X = out + (size_t)mb * (N / 2);
   const int x_w = N, x_h = R, x_p = N;
+#if SILU_SIG
+#define PF_SILU(g) sig[g]
+#else
+#define PF_SILU(g) rne_bf16(silu_f32(bf16f(g)))
+#endif
 #define PF_SILU_ROW(r)                                             \
   do {                                                             \
     const ushort g_b = rne_bf16(gv.s##r), u_b = rne_bf16(uv.s##r); \
-    const ushort s_b = rne_bf16(silu_f32(bf16f(g_b)));             \
+    const ushort s_b = PF_SILU(g_b);                               \
     xv[r] = rne_bf16(bf16f(s_b) * bf16f(u_b));                     \
   } while (0)
 #pragma unroll
@@ -191,4 +204,5 @@ __kernel void pf_moe_w4a8(__global const uint* restrict items, __global const uc
       intel_sub_group_2d_block_write_16b_8r16x1c((__global void*)X, x_w, x_h, x_p, (int2)((int)(ng >> 1), 8 * a), xv);
     }
 #undef PF_SILU_ROW
+#undef PF_SILU
 }

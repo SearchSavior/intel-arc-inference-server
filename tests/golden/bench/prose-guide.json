@@ -1,0 +1,11 @@
+{
+ "name": "prose-guide",
+ "set": "prose",
+ "enable_thinking": false,
+ "messages": [
+  {
+   "role": "user",
+   "content": "Write a blog post of about 900 words for complete beginners on baking their first loaf of sourdough bread at home. Explain what a starter is and how to tell when it is ready, the ingredients and their weights for one loaf, mixing and autolyse, stretch-and-folds during bulk fermentation, shaping, the cold proof in the fridge, baking in a Dutch oven, and how to tell when the loaf is done. Finish with the three most common beginner mistakes and how to avoid them. Write in a warm, encouraging voice, in flowing paragraphs."
+  }
+ ]
+}

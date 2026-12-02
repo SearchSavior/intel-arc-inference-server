@@ -7,7 +7,8 @@
 //   - a message's list of text parts reaches the template as one string (joined with "\n");
 //   - the output parsed as Kolibri's: reasoning opened by the model's <think> (the prompt does not end
 //     in it), hermes JSON calls, finish_reason tool_calls - in the body and in streamed frames (one
-//     character per token) alike; German bytes kept;
+//     character per token) alike; German bytes kept; usage.completion_tokens_details.reasoning_tokens counts the ids
+//     through the reasoning's end (0 without reasoning);
 //   - both EOS ids [127906, 127901] stop generation with finish_reason stop;
 //   - Options::sampling_defaults (from generation_config.json via server::generation_sampling: the
 //     vendored tests/tokenizer/kolibri copy, T 1.0, top-p 0.97, top-k 128, sampled) is what a request
@@ -159,7 +160,11 @@ void case_call() {
   CHECK(args.find("Größe") != std::string::npos);   // UTF-8, not re-escaped
   CHECK_EQ(json::parse(args), json({{"pattern", "Größe"}, {"path", "/w/maß"}}));
   CHECK(r.at("usage").at("completion_tokens").get<size_t>() < kCallOutput.size());   // a character a token
-  std::printf("call: reasoning opened by the model, content, a hermes call, finish_reason tool_calls\n");
+  // The reasoning's ids (a character each): through its last character, at most through </think>.
+  const uint32_t reasoning = r.at("usage").at("completion_tokens_details").at("reasoning_tokens");
+  CHECK(reasoning >= 31 && reasoning <= 40);   // "<think>\nIch suche nach „Größe“." .. "...\n</think>"
+  std::printf("call: reasoning opened by the model, content, a hermes call, finish_reason tool_calls; %u reasoning ids\n",
+              reasoning);
 }
 
 void case_eos() {
@@ -174,6 +179,7 @@ void case_eos() {
     CHECK(!choice.at("message").contains("reasoning_content") || choice.at("message").at("reasoning_content").is_null() ||
           choice.at("message").at("reasoning_content") == "");
     CHECK_EQ(r.at("usage").at("completion_tokens"), 6);
+    CHECK_EQ(r.at("usage").at("completion_tokens_details").at("reasoning_tokens"), 0);
   }
   std::printf("eos: 127906 and 127901 both stop (finish_reason stop)\n");
 }

@@ -8,11 +8,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <random>
 #include <vector>
 
 #include "check.h"
 #include "common/bf16.h"
+#include "kernels/kernels.h"
+#include "kernels/prefill/pf_kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/fence.h"
@@ -110,6 +113,21 @@ struct Dev {
     list.close();
     q.execute(list, &fence);
     fence.wait();
+  }
+
+  // The SiLU table the SILU_SIG binaries read (their last argument), written by pf_gemm.cl's pf_silu_table
+  // (needs kernel_pf_gemm_T0_SILU).
+  std::unique_ptr<l0::Mem> sig_;
+  const void* sig() {
+    if (!sig_) {
+      sig_ = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, size_t(65536) * 2);
+      l0::Module m(ctx, kernels::path(kernels::pf_gemm_silu_variant()));
+      l0::Kernel k = m.kernel("pf_silu_table");
+      k.group_size(256);
+      k.arg_ptr(0, sig_->ptr());
+      run(k, 65536 / 256, 1);
+    }
+    return sig_->ptr();
   }
 };
 

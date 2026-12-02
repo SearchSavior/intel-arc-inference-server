@@ -1,0 +1,11 @@
+{
+ "name": "prose-email",
+ "set": "prose",
+ "enable_thinking": false,
+ "messages": [
+  {
+   "role": "user",
+   "content": "I run a small furniture workshop. Write an email to a customer, Ms Laura Brennan, whose solid oak dining table (order 4471, a 2.2 m table with six chairs, paid in full) will be delivered three weeks later than the promised date of 14 March. The reasons: the kiln-dried oak from our usual supplier failed our moisture check and had to be replaced, and our finishing room was closed for a week after a ventilation fault. In the email apologise sincerely without grovelling, explain both reasons in a few sentences each, give the new delivery week, offer her a choice between a 10 % refund on the order and a free matching bench, explain how the delivery team will contact her, describe the care instructions for an oiled oak table in a short paragraph, and close warmly. The email should be about 450 words, in a friendly but professional tone, with a subject line."
+  }
+ ]
+}

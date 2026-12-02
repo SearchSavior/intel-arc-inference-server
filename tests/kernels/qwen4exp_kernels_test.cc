@@ -688,7 +688,7 @@ void ple_tests(Dev& d) {
       report(name + " rows", de);
       report(name + " the id ring", dr);
     }
-    // --ple-table ssd's staged form: the same ids, the q rows staged by the host at [m][16][160] (the reader's
+    // --n-gram-location ssd's staged form: the same ids, the q rows staged by the host at [m][16][160] (the reader's
     // layout), the scales through the same table - e, ids_out and the ring bitwise the table form's, M = 1 and 4
     for (uint32_t M : {1u, 4u}) {
       if (!bf16_scale) break;   // the staged binaries are bf16-scale only (the shipped table's)

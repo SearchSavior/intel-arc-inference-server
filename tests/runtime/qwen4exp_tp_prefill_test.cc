@@ -15,9 +15,19 @@
 //       (4) against tp's own decode fill (ingest, one id a replay): the last logits' cosine within 2x the distance of
 //           pp's own prefill from its decode fill (the control pp writes; qwen4exp_prefill_test's rule for a truncated
 //           model), the first id; 32 greedy ids from each - printed
-//   ppdump  pp's prefill, then its last logits, first id, the last chunk's route rows and its last QSA layer's
-//       block scores to <rows file> (no decode fill)
+//   ppdump  pp's prefill (on any backend), then its last logits, first id, the last chunk's route rows and its last
+//       QSA layer's block scores to <rows file> (no decode fill)
 //   tpdump  tp's (1) and (2) and its <rows file>.tp, then stops (no pp rows, no decode fill)
+//   tphook  the prefix cache's walk, each length of n (a comma list; <rows file> unused): (a) the prompt without a
+//       block hook (the bench's walk) and with one that saves the state and the KV [0, end) at every snapshot point -
+//       the mid-prompt saves made beside the cards' next set (save_state from the walk's shadow, save_kv on the copy
+//       engine): last logits, first id and H bitwise where the hook's chunks are the bench's (the prompt's last block
+//       end on the chunk grid; gated); (b) from each mid-prompt save: reset, load_kv, load_state, the rest of the prompt
+//       with the hook - bitwise the hooked prefill from the last block end below the prompt's end (a follow-up turn's
+//       restart; gated), the others printed (a shorter rest walks narrower chunks)
+//   pphook / 1hook  tphook's checks on pp's two devices / on one card (pp's engine, the layers on device 0; the whole
+//       model's tier needs host memory for 44 GB of experts - a --layers N run with B70_Q4_RESIDENT=random:<f>:<seed>
+//       reads the misses through the read ahead as the whole model does): last logits and first id
 //   tpwidths <widths>: one tp load whose scratch is the widest of the comma list (2048,4096,8192), then a
 //       prefill at each width as the chunk (reset between): each one's launches, and against the first width's the
 //       first id and 32 greedy ids (gated) and its last logits and both cards' H (printed: two widths' H differ in the
@@ -32,8 +42,9 @@
 //   decides), the first id equal or inside l0's two-bf16-ulp window
 //   (gated) and the last chunk's routes (printed). tp with l0-int8: the tp checks above against pp's l0 rows, (4)'s
 //   distance printed.
-//   [scratch rows]: tp's prefill scratch (2048 default; 4096, 8192), its prompt walked at the engine's own chunk rows
-//   (Qwen4ExpTpEngine::prefill_chunk) - tpdump's rows of one build against another's at the same scratch.
+//   [scratch rows]: the prefill scratch (2048 default; 4096, 8192), its prompt walked at the engine's own chunk rows
+//   (Qwen4ExpTpEngine::prefill_chunk, Qwen4ExpEngine::prefill_chunk) - a dump's rows of one build against another's.
+//   [kv8]: tp's KV cache int8 (--kv-cache int8).
 // Exit 77 (SKIP) with one GPU or without the checkpoint.
 #include <algorithm>
 #include <chrono>
@@ -41,6 +52,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -111,14 +123,18 @@ int main(int argc, char** argv) {
   }
   qwen4exp_rig::open(rig, 2);
   const uint32_t max_len = std::max<uint32_t>(16384, (n + 64 + 1023) / 1024 * 1024);
-  const model::Qwen4ExpDesc d = loader::qwen4exp_checkpoint_desc(snap, layers, false, i8);
+  const bool kv8 = argc > 10 && std::string(argv[10]) == "kv8";   // [kv8]: tp's KV cache int8
+  const model::Qwen4ExpDesc d = loader::qwen4exp_checkpoint_desc(snap, layers, kv8, i8);
   const std::vector<uint32_t> src = qwen4exp_rig::read_ids(argv[2], d.vocab);
   CHECK(!src.empty() && n >= 1);
   std::vector<uint32_t> prompt(n);
   for (uint32_t i = 0; i < n; ++i) prompt[i] = src[i % src.size()];
   const bool dump = std::string(argv[3]) == "tpdump" || std::string(argv[3]) == "ppdump";
   const bool widths = std::string(argv[3]) == "tpwidths";
-  const std::string mode = dump || widths ? std::string(argv[3]).substr(0, 2) : argv[3], rows_path = argv[4];
+  const bool hooks = std::string(argv[3]) == "tphook" || std::string(argv[3]) == "pphook" || std::string(argv[3]) == "1hook";
+  const bool one = std::string(argv[3]) == "1hook";
+  const std::string mode = one ? "pp" : dump || widths || hooks ? std::string(argv[3]).substr(0, 2) : argv[3];
+  const std::string rows_path = argv[4];
   std::vector<uint32_t> ws;   // tpwidths: the chunk widths, the scratch the widest
   for (const char* p = widths ? argv[4] : ""; *p;) {
     ws.push_back(uint32_t(std::strtoul(p, const_cast<char**>(&p), 10)));
@@ -137,13 +153,15 @@ int main(int argc, char** argv) {
   std::unique_ptr<rq::Qwen4ExpEngine> pp;
   std::unique_ptr<rq::Qwen4ExpTpEngine> tp;
   if (mode == "pp") {
-    const model::Q4Placement pl = model::Q4Placement::two(d, rq::pp_split(d, max_len, true, false, true).split);
+    const model::Q4Placement pl = one ? model::Q4Placement::one(d)
+                                      : model::Q4Placement::two(d, rq::pp_split(d, max_len, true, false, true).split);
     std::optional<rq::ExpertTier> t;
-    if (whole) t = rq::fill_tier(d, rq::expert_budget(d, pl, max_len, true, false, true, caps, reserve), pc);
+    if (whole) t = rq::fill_tier(d, rq::expert_budget(d, pl, max_len, true, false, true, caps, reserve, pf_rows), pc);
+    const std::vector<l0::Context*> ctx = one ? std::vector<l0::Context*>{rig.ctx[0]} : rig.ctx;
     pp = std::make_unique<rq::Qwen4ExpEngine>(
-        rig.ctx,
-        loader::load_qwen4exp(rig.ctx, snap, max_len, pl, loader::LmHeadForm::Int8, layers, false, t ? &*t : nullptr,
-                              nullptr, rq::kPfC, false, false, i8),
+        ctx,
+        loader::load_qwen4exp(ctx, snap, max_len, pl, loader::LmHeadForm::Int8, layers, false, t ? &*t : nullptr,
+                              nullptr, pf_rows, kv8, false, i8),
         max_len);
     pp->prepare_prefill();
   } else {
@@ -158,7 +176,7 @@ int main(int argc, char** argv) {
     tp = std::make_unique<rq::Qwen4ExpTpEngine>(
         *rig.c0, *rig.c1,
         loader::load_qwen4exp(rig.ctx, snap, max_len, pl, loader::LmHeadForm::Int8, layers, false, t0 ? &*t0 : nullptr,
-                              t1 ? &*t1 : nullptr, pf_rows, false, false, i8),
+                              t1 ? &*t1 : nullptr, pf_rows, kv8, false, i8),
         max_len);
     tp->prepare_prefill();
   }
@@ -184,6 +202,87 @@ int main(int argc, char** argv) {
         std::printf("tp-prefill: %s bench %u: %u ids in %.1f ms = %.1f t/s\n", mode.c_str(), i, len, ms,
                     len * 1000.0 / ms);
       }
+    std::printf("qwen4exp_tp_prefill_test OK\n");
+    return 0;
+  }
+
+  if (hooks) {   // tphook / pphook / 1hook
+    struct Piece {
+      uint32_t begin, end;
+      std::vector<uint8_t> kv;   // save_kv's [begin, end)
+    };
+    struct Saved {
+      std::vector<uint8_t> state;                   // the state at the point
+      std::vector<std::shared_ptr<Piece>> pieces;   // the KV [0, point), a hook's rows each
+    };
+    constexpr uint32_t kBlock = rq::Qwen4ExpTpEngine::kBlock;
+    static_assert(kBlock == rq::Qwen4ExpEngine::kBlock);
+    const auto set_hook = [&](auto h) { pp ? pp->set_block_hook(h) : tp->set_block_hook(h); };
+    // A hook saves the KV rows since the previous point (or the restored run's start, `from`), as the server's prefix
+    // cache copies blocks: the hook's copies share the copy engine with the next pair's read ahead, and the whole
+    // [0, point) a hook (1.42 GB of bf16 KV at 57,344 positions, 24,792 B a position, into pageable memory) held a
+    // device's walk past the driver's 5 s job timeout - an engine reset, the host left spinning in save_kv.
+    const auto saver = [&](std::map<uint32_t, Saved>& into, const Saved* from, uint32_t from_end) {
+      return [&into, from, from_end, &pp, &tp](uint32_t end, bool) {
+        const auto next = into.lower_bound(end);
+        const Saved* p = next != into.begin() ? &std::prev(next)->second : from;
+        const uint32_t begin = next != into.begin() ? std::prev(next)->first : from ? from_end : 0;
+        Saved& s = into[end];
+        s.state.resize(pp ? pp->state_bytes() : tp->state_bytes());
+        pp ? pp->save_state(s.state.data()) : tp->save_state(s.state.data());
+        if (p) s.pieces = p->pieces;
+        auto k = std::make_shared<Piece>(Piece{begin, end, {}});
+        k->kv.resize((pp ? pp->kv_bytes(end) : tp->kv_bytes(end)) - (pp ? pp->kv_bytes(begin) : tp->kv_bytes(begin)));
+        pp ? pp->save_kv(begin, end, k->kv.data()) : tp->save_kv(begin, end, k->kv.data());
+        s.pieces.push_back(std::move(k));
+      };
+    };
+    const auto H = [&] { return tp ? tp->read_H(0) : std::vector<uint16_t>{}; };   // tp's: both cards' (equal)
+    const char* what = one ? "one card" : pp ? "pp" : "tp";
+    bool ok = true;
+    for (uint32_t len : lens) {
+      const std::vector<uint32_t> p(prompt.begin(), prompt.begin() + len);
+      const uint32_t cw = pp ? pp->prefill_chunk(len) : tp->prefill_chunk(len), last = (len - 1) / kBlock * kBlock;
+      set_hook(rq::Qwen4ExpEngine::BlockHook{});
+      reset();
+      prefill(p);
+      const std::vector<float> lg0 = logits();
+      const uint32_t first0 = pending();
+      const std::vector<uint16_t> h0 = H();
+      std::map<uint32_t, Saved> saves;
+      set_hook(saver(saves, nullptr, 0));
+      reset();
+      prefill(p);
+      const std::vector<float> lg = logits();
+      const uint32_t first = pending();
+      const std::vector<uint16_t> h = H();
+      if (tp) CHECK(h == tp->read_H(1));
+      const bool grid = last % cw == 0, same = lg == lg0 && first == first0 && h == h0;
+      std::string at;
+      for (const auto& [e, s] : saves) at += " " + std::to_string(e);
+      std::printf("tp-prefill: %s hook %u ids (chunk %u): snapshot points%s; last logits, first id %u%s %s the walk "
+                  "without the hook%s\n", what, len, cw, at.c_str(), first, tp ? ", H" : "",
+                  same ? "bitwise" : "DIFFER from", grid ? "" : " (printed: its chunks are not the hook's)");
+      ok = ok && (!grid || same);
+      for (const auto& [e, s] : saves) {
+        if (e >= len) continue;
+        std::map<uint32_t, Saved> again;   // the restored run's own saves (its hook as the server sets it)
+        set_hook(saver(again, &s, e));
+        reset();
+        for (const auto& k : s.pieces)
+          pp ? pp->load_kv(k->begin, k->end, k->kv.data()) : tp->load_kv(k->begin, k->end, k->kv.data());
+        pp ? pp->load_state(s.state.data(), e) : tp->load_state(s.state.data(), e);
+        prefill(std::vector<uint32_t>(p.begin() + e, p.end()));
+        const bool r_same = logits() == lg && pending() == first && H() == h;
+        std::printf("tp-prefill: %s hook %u ids: restored at %u, the rest prefilled: last logits, first id %u%s %s the "
+                    "hooked prefill%s\n", what, len, e, pending(), tp ? ", H" : "", r_same ? "bitwise" : "DIFFER from",
+                    e == last ? "" : " (printed)");
+        ok = ok && (e != last || r_same);
+      }
+      CHECK(saves.count(last) || last == 0);
+    }
+    set_hook(rq::Qwen4ExpEngine::BlockHook{});
+    CHECK(ok);
     std::printf("qwen4exp_tp_prefill_test OK\n");
     return 0;
   }
@@ -256,7 +355,7 @@ int main(int argc, char** argv) {
     return std::to_string(rows) + " (row, layer) - " + std::to_string(exact) + " the same set, " + std::to_string(near) +
            " near-ties, " + std::to_string(beyond) + " beyond";
   };
-  if (pp && against) {   // l0-int8 (or this build's l0) against pp's l0 rows
+  if (pp && against && !dump) {   // l0-int8 (or this build's l0) against pp's l0 rows
     const size_t l0n = pp->prefill_launches();
     reset();
     prefill(prompt);

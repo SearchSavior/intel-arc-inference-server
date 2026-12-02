@@ -1,0 +1,11 @@
+{
+ "name": "code-refactor",
+ "set": "code",
+ "enable_thinking": false,
+ "messages": [
+  {
+   "role": "user",
+   "content": "Refactor this Python function into small, well-named functions with type hints and docstrings, keeping its behaviour exactly the same. Then explain each change you made and why, and finish with a few pytest tests that pin down the current behaviour.\n\n```python\ndef report(path):\n    f = open(path)\n    lines = f.readlines()\n    f.close()\n    totals = {}\n    counts = {}\n    bad = 0\n    for l in lines[1:]:\n        p = l.strip().split(',')\n        if len(p) != 4:\n            bad += 1\n            continue\n        date, cat, amount, cur = p\n        try:\n            a = float(amount)\n        except:\n            bad += 1\n            continue\n        if cur == 'USD':\n            a = a * 0.92\n        elif cur == 'GBP':\n            a = a * 1.17\n        elif cur != 'EUR':\n            bad += 1\n            continue\n        m = date[:7]\n        k = (m, cat)\n        if k in totals:\n            totals[k] += a\n            counts[k] += 1\n        else:\n            totals[k] = a\n            counts[k] = 1\n    out = []\n    for k in sorted(totals):\n        out.append(k[0] + ' ' + k[1] + ': ' + str(round(totals[k], 2)) + ' EUR (' + str(counts[k]) + ' items)')\n    if bad:\n        out.append('skipped ' + str(bad) + ' bad lines')\n    return '\\n'.join(out)\n```"
+  }
+ ]
+}

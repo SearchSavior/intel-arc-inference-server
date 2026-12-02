@@ -93,6 +93,7 @@ void stop_server(int) {
 // The flags (cli/flags.h: each member is its flag, its default and its --help text).
 using cli::flags::Arg;
 using cli::flags::Help;
+using cli::flags::Hidden;
 using cli::flags::Section;
 struct Flags {
   [[=Help("S", "speculative decoding: auto, off, mtp, dflash. auto: the model's MTP head\n"
@@ -157,7 +158,7 @@ struct Flags {
   bool prefix_split_last = false;
   [[=Help("N|auto", "Qwen3.8-Flash-Next only: load its first N layers (development mode); without it\n"
                     "the whole model is served, the experts that do not fit the cards read from pinned\n"
-                    "host memory. Its PLE int8 file is <snapshot>/ple-int8/ (in our model repo) or <snapshot>-ple-int8/;\n"
+                    "host memory. Its int8 n-gram table is <snapshot>/ple-int8/ (in our model repo) or <snapshot>-ple-int8/;\n"
                     "its routing profile <snapshot>/expert-profile.safetensors (in our model repo) or\n"
                     "<snapshot>-expert-profile.safetensors.")]]
   Arg<std::string> layers;   // (until the full model fits)
@@ -165,11 +166,12 @@ struct Flags {
                           "startup measurement (default), gpu reads them over PCIe into the card, cpu\n"
                           "computes them on the CPU.")]]
   std::string host_experts = "auto";   // (runtime/qwen4exp/qwen4exp_cpu_experts.h)
-  [[=Help("auto|ram|ssd", "Qwen3.8-Flash-Next's PLE table (51.8 GB): ram pins it in host memory, ssd\n"
-                          "reads its rows from the model's int8 folder on the SSD as each step needs\n"
-                          "them (the same output; ~51 GB less host memory, a slower first prompt\n"
-                          "chunk). auto (default): ram when host memory holds it, else ssd.")]]
-  std::string ple_table = "auto";
+  [[=Help("ssd|ram|auto", "Qwen3.8-Flash-Next's n-gram table (51.8 GB): ssd reads its rows from the\n"
+                          "model's ple-int8/ folder on its drive as each step needs them (wants a fast\n"
+                          "NVMe; ~51 GB less host memory), ram pins it in host memory (the same\n"
+                          "output), auto: ram when host memory holds it, else ssd.")]]
+  Arg<std::string> n_gram_location{"ssd"};
+  [[=Hidden{}]] Arg<std::string> ple_table;   // --n-gram-location's name in 1.3.0, still read
   [[=Section("\n  Still being measured (they go when their numbers decide):\n"),
     =Help("bf16|int8", "the KV cache's form; int8 halves it.", "bf16")]]
   std::string kv_cache;   // empty: runtime::default_kv_cache()
@@ -180,12 +182,7 @@ struct Flags {
           "exact-copy tool calls changed.",
           "l0")]] Arg<std::string> prefill_backend;
   [[=Section("\n  Developer:\n"),
-    =Help("", "Qwen3.8-Flash-Next: keep the PLE table and the experts held in host RAM in RAM\n"
-              "after the server stops (files under /dev/shm, ~69 GB under tp, held until\n"
-              "removed), so the next start attaches to them instead of reading and repacking them\n"
-              "from the disk. rm /dev/shm/b70-* gives the memory back.")]]
-  bool keep_ple_experts_in_ram_between_runs = false;
-  [[=Help("", "Draft --spec-max ids every round and verify them all (MTP, DFlash), instead of the\n"
+    =Help("", "Draft --spec-max ids every round and verify them all (MTP, DFlash), instead of the\n"
               "count the measured round costs pick, so two builds write the same text in an A/B.\n"
               "For A/B ratios only: the served numbers users get come from the adaptive count.")]]
   bool spec_fixed_k = false;
@@ -223,16 +220,40 @@ void usage() {
              cli::flags::help<Flags>(18));
 }
 
-std::vector<uint32_t> eos_ids(const std::string& snapshot_dir) {
+nlohmann::json generation_config(const std::string& snapshot_dir) {
   std::ifstream input(snapshot_dir + "generation_config.json");
   if (!input) throw std::runtime_error("cannot open '" + snapshot_dir + "generation_config.json'");
   nlohmann::json config;
   input >> config;
+  return config;
+}
+
+std::vector<uint32_t> eos_ids(const std::string& snapshot_dir) {
   try {
-    return server::generation_eos_ids(config);   // an integer or a list (the reading moved out for a test)
+    return server::generation_eos_ids(generation_config(snapshot_dir));   // an integer or a list
   } catch (const std::invalid_argument& error) {
     throw std::runtime_error(error.what());
   }
+}
+
+// Every model's sampling defaults: its generation_config.json's (greedy when the file does not ask to sample). A
+// request's own temperature / top_p / top_k / repetition_penalty win; "temperature": 0 is greedy. Printed at startup.
+server::Sampling generation_defaults(const std::string& snapshot_dir) {
+  server::Sampling s;
+  try {
+    s = server::generation_sampling(generation_config(snapshot_dir));
+  } catch (const std::invalid_argument& error) {
+    throw std::runtime_error(error.what());
+  }
+  if (s.greedy) {
+    std::print(stderr, "sampling defaults: greedy (generation_config.json does not sample)\n");
+  } else {
+    std::print(stderr, "sampling defaults: temperature {:.2f}, top-p {:.2f}, top-k {:d}", s.temperature, s.top_p,
+               s.top_k);
+    if (s.repetition_penalty != 1.0f) std::print(stderr, ", repetition penalty {:.2f}", s.repetition_penalty);
+    std::print(stderr, " (generation_config.json; a request's own fields win, \"temperature\": 0 is greedy)\n");
+  }
+  return s;
 }
 
 void print_eos(const std::vector<uint32_t>& ids) {
@@ -358,18 +379,7 @@ int serve_kolibri(const KolibriServe& a, server::Options options) {
   da.spec = cli::kolibri::spec_reserve(a.spec, pre, da.max_len.is_auto ? pre.trained_max_len : da.max_len.value);
   cli::kolibri::check_args(da, pre);
   const std::vector<uint32_t> eos = eos_ids(a.snapshot_dir);
-  server::Sampling defaults;
-  {
-    std::ifstream g(a.snapshot_dir + "generation_config.json");
-    if (!g) throw std::runtime_error("cannot open '" + a.snapshot_dir + "generation_config.json'");
-    nlohmann::json gj;
-    g >> gj;
-    try {
-      defaults = server::generation_sampling(gj);
-    } catch (const std::invalid_argument& error) {
-      throw std::runtime_error(error.what());
-    }
-  }
+  const server::Sampling defaults = generation_defaults(a.snapshot_dir);
   TokAdapter tokenizer(a.snapshot_dir + "tokenizer.json");
   TemplateAdapter chat_template(a.snapshot_dir);
   cli::kolibri::check_checkpoint_files(a.snapshot_dir);
@@ -440,12 +450,11 @@ int serve_kolibri(const KolibriServe& a, server::Options options) {
   print_eos(eos);
   std::print(stderr,
              ", Kolibri-1 ({} chat format), {}, prefill backend l0 (chunk {:d}), flash attention, "
-             "spec {}, lm_head {}, kv cache bf16, sampling defaults {} T {:.2f} top-p {:.2f} top-k {:d}, prefix "
+             "spec {}, lm_head {}, kv cache bf16, prefix "
              "snapshots: the rings' last {:d} positions + the full layers' KV\n",
              options.chat_format.name(), placement.c_str(), runtime::kolibri::kPfC,
              a.spec.on ? "dflash (DSpark)" : "none",
              loader::lm_head_form_name(da.lm_head),
-             defaults.greedy ? "greedy" : "sampled", defaults.temperature, defaults.top_p, defaults.top_k,
              runtime::kolibri::state_positions(engine.model().desc));
   return listen_until_stopped(server, options);
 }
@@ -472,7 +481,6 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
                              "the flag");
   if (f.host_experts != "auto")
     throw std::runtime_error("--host-experts: Inkling 2 Mini keeps every expert on the card; drop the flag");
-  if (f.keep_ple_experts_in_ram_between_runs) throw std::runtime_error(cli::qwen4exp::keep_in_ram_refusal());
   runtime::PrefillBackend backend = runtime::PrefillBackend::L0;
   if (f.prefill_backend.given && !runtime::parse_prefill_backend(f.prefill_backend.value, backend))
     throw std::runtime_error("--prefill-backend expects l0 or l0-int8, got '" + f.prefill_backend.value + "'");
@@ -527,18 +535,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
     return ci::served_max_len(desc, checkpoint.layout(), capacity, reserve, length, draft, chunk, kv8, int8_pass);
   };
   const std::vector<uint32_t> eos = eos_ids(snapshot_dir);
-  server::Sampling defaults;
-  {
-    std::ifstream g(snapshot_dir + "generation_config.json");
-    if (!g) throw std::runtime_error("cannot open '" + snapshot_dir + "generation_config.json'");
-    nlohmann::json gj;
-    g >> gj;
-    try {
-      defaults = server::generation_sampling(gj);
-    } catch (const std::invalid_argument& error) {
-      throw std::runtime_error(error.what());
-    }
-  }
+  const server::Sampling defaults = generation_defaults(snapshot_dir);
   TokAdapter tokenizer(snapshot_dir + "tokenizer.json");
   if (tokenizer.vocab_used() != D::vocab_used)
     throw std::runtime_error("tokenizer.json defines " + std::to_string(tokenizer.vocab_used()) + " ids; Inkling 2 Mini's "
@@ -730,10 +727,8 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
     std::print(stderr, "b70-serve: {} on http://{}:{:d}, Inkling 2 Mini ({} chat format), 1 card, max_len {:d}, eos ",
                options.served_model.c_str(), options.host.c_str(), options.port, options.chat_format.name(), lens[0]);
     print_eos(eos);
-    std::print(stderr, ", prefill {} (chunk {:d}), spec {}, kv cache {}, sampling defaults {} T {:.2f} top-p {:.2f} "
-               "top-k {:d}\n", int8_pass ? "l0-int8" : "l0", chunk, draft ? drafter : "off", kv,
-               defaults.greedy ? "greedy" : "sampled",
-               defaults.temperature, defaults.top_p, defaults.top_k);
+    std::print(stderr, ", prefill {} (chunk {:d}), spec {}, kv cache {}\n", int8_pass ? "l0-int8" : "l0", chunk,
+               draft ? drafter : "off", kv);
     return listen_until_stopped(server, options);
   }
   const bool hooked = options.prefix_cache_bytes != 0;
@@ -767,11 +762,11 @@ void host_experts_switch(cli::InPlace& in, runtime::qwen4exp::CpuExperts* cpu,
 // the decode and prefill pieces) behind cli::pp::PipelineEngineAdapterT (EngineAdapter's logic
 // over the engine's host calls: greedy and sampled steps, prefix cache over the engine's snapshots,
 // MTP - draft / verify / commit - and lookup through the same verify lists), the Qwen family's request path
-// (cli::qwen4exp::chat_options: ChatFormat Qwen, EOS [248046, 248044], greedy-unless-asked). b70-decode's
-// flow (cli/qwen4exp_decode.h run_decode): the refusals before the device (cli::qwen4exp::check_serve), the served
-// tokenizer.json held to the original's (check_tokenizer), both cards in one context with peer access, the layers,
-// placement and max_len planned before the load with the prefill scratch and (--spec mtp / --spec) the head, each layer
-// loaded straight onto its device.
+// (cli::qwen4exp::chat_options: ChatFormat Qwen, EOS [248046, 248044]; generation_config.json's sampling).
+// b70-decode's flow (cli/qwen4exp_decode.h run_decode): the refusals before the device (cli::qwen4exp::check_serve),
+// the served tokenizer.json held to the original's (check_tokenizer), both cards in one context with peer access, the
+// layers, placement and max_len planned before the load with the prefill scratch and (--spec mtp / --spec) the head,
+// each layer loaded straight onto its device.
 // Prompt lookup inside MTP on Qwen3.8-Flash-Next (every mode), its runs longer than the head's K in the 16-row verify
 // list, where the engine has it.
 void q4_mtp_lookup(server::Options& options, bool on, uint32_t k) {
@@ -881,7 +876,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     return loader::load_qwen4exp(ctx, a.snapshot_dir, s.max_len, s.placement, da.lm_head,
                                  s.desc.layers == full.layers ? 0 : s.desc.layers, a.loads_head(),
                                  s.tier ? &*s.tier : nullptr, s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, da.kv8,
-                                 s.ple_ssd, da.pf_int8(), da.keep_in_ram);
+                                 s.ple_ssd, da.pf_int8());
   }();
   model.desc.seqs = s.desc.seqs;   // --max-num-seqs: the requests' state the plan counted
   // the DFlash 2 drafter on the last card beside the output head: its weights (the target's embedding row 248077 is
@@ -947,8 +942,8 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     print_eos(eos);
     std::print(stderr,
                ", Qwen3.8-Flash-Next {} ({} chat format), --parallel tp ({:d} launches a token a card), prefill "
-               "backend {} (chunk {:d}), attention flash, {}{}, lm_head {}, kv cache {}, sampling defaults: "
-               "greedy unless the request samples, prefix snapshots: state {:d} B, blocks {:d} B a position\n",
+               "backend {} (chunk {:d}), attention flash, {}{}, lm_head {}, kv cache {}, prefix snapshots: state "
+               "{:d} B, blocks {:d} B a position\n",
                engine.model().desc.layers < engine.model().checkpoint_layers
                    ? "--layers " + std::to_string(engine.model().desc.layers)
                    : std::string("whole"),
@@ -993,12 +988,15 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     const std::unique_ptr<PinnedAlloc> prefix_alloc =
         make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/true);
     // a prompt is cut a pair of chunks at a time (the two cards' overlap kept), so the other request's step waits at
-    // most a pair; with the prefix cache the cuts stop at the snapshot points, the last kPrefillTail positions a block
+    // most a pair; with the prefix cache the cuts stop at the snapshot points, wide to the prompt's end (no tail rule:
+    // the call that holds the end cuts at its last block end, Qwen4ExpEngine::prefill)
     std::vector<cli::ReplicaEngine::Card> cards;
     for (uint32_t r = 0; r < engine.seqs(); ++r)
-      cards.push_back({adapters[r].get(), 2 * engine.model().pf_rows, nullptr, runtime::kPrefillTail,
-                       [&engine, r] { engine.bind(r); }});
+      cards.push_back({adapters[r].get(), 2 * engine.model().pf_rows, nullptr, 0, [&engine, r] { engine.bind(r); }});
     cli::ReplicaEngine requests(cards, options.prefix_cache_bytes != 0, /*wide_stride=*/true);
+    // After every pinned allocation (the prefix cache's too): the first request does not pay the mirrors' first reads.
+    std::print(stderr, "experts: the host-memory experts read once on both cards in {:.0f} ms\n",
+               engine.read_host_experts());
     options.parallel_desc = "pp - the layers split over 2 cards, " + std::to_string(engine.seqs()) +
                             " requests in flight (each card runs one request's half while the other runs the other's)";
     server::Server server({tokenizer, chat_template, *adapters[0]}, options, &requests);
@@ -1028,6 +1026,9 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
   cli::InPlace in = g_in_place;
   host_experts_switch(in, engine.cpu_experts(), da.host_experts);
   reconfigure_in_place(options, engine_adapter, a.dflash.on, false, in);
+  // After every pinned allocation (the prefix cache's too): the first request does not pay the mirrors' first reads.
+  std::print(stderr, "experts: the host-memory experts read once on every card in {:.0f} ms\n",
+             engine.read_host_experts());
   server::Server server({tokenizer, chat_template, engine_adapter}, options);
   const std::string placement =
       devs == 2 ? std::string("--parallel pp (split ") +
@@ -1038,9 +1039,8 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
   print_eos(eos);
   std::print(stderr,
              ", Qwen3.8-Flash-Next {} ({} chat format), {}, prefill backend {} (chunk {:d}), flash attention, "
-             "{}{}, lm_head {}, kv cache {}, sampling defaults: greedy unless the request "
-             "samples, prefix snapshots: state {:d} B (GDN, PLE, indexer tails{}), blocks {:d} B a "
-             "position\n",
+             "{}{}, lm_head {}, kv cache {}, prefix snapshots: state {:d} B (GDN, PLE, indexer tails{}), "
+             "blocks {:d} B a position\n",
              engine.model().desc.layers < engine.model().checkpoint_layers
                  ? "--layers " + std::to_string(engine.model().desc.layers)
                  : std::string("whole"),
@@ -1676,10 +1676,9 @@ int run(int argc, char** argv) {
 
   const auto host_experts = cli::qwen4exp::host_experts_mode(f.host_experts);
   if (f.host_experts != "auto" && !is_q4) throw std::runtime_error(cli::qwen4exp::host_experts_refusal(f.host_experts));
-  const auto ple_table = cli::qwen4exp::ple_table_mode(f.ple_table);
-  if (f.ple_table != "auto" && !is_q4) throw std::runtime_error(cli::qwen4exp::ple_table_refusal(f.ple_table));
-  if (f.keep_ple_experts_in_ram_between_runs && !is_q4)
-    throw std::runtime_error(cli::qwen4exp::keep_in_ram_refusal());
+  const auto& n_gram = cli::qwen4exp::n_gram_location(f.n_gram_location, f.ple_table);
+  const auto ple_table = cli::qwen4exp::ple_table_mode(n_gram.value);
+  if (n_gram.given && !is_q4) throw std::runtime_error(cli::qwen4exp::ple_table_refusal(n_gram.value));
   const bool is_kol = !is_q4 && cli::kolibri::is_kolibri(path);
   // A path that does not resolve is the Qwen family here: every flag refusal below keeps its order, and the
   // snapshot's own error comes after them.
@@ -1851,6 +1850,7 @@ int run(int argc, char** argv) {
   if (is_q4) {
     cli::qwen4exp::ServeArgs qs;
     qs.snapshot_dir = loader::resolve_snapshot(path);
+    options.sampling_defaults = generation_defaults(qs.snapshot_dir);
     cli::qwen4exp::DecodeArgs& qa = qs.args;
     qa.path = qs.snapshot_dir;
     qa.max_len = max_len_arg;
@@ -1865,7 +1865,6 @@ int run(int argc, char** argv) {
     qa.host_experts = host_experts;
     qa.host_experts_given = f.host_experts != "auto";
     qa.ple_table = ple_table;
-    qa.keep_in_ram = f.keep_ple_experts_in_ram_between_runs;
     qa.pp_backend_given = have_pp_backend;
     qa.pp_backend = pp_backend;
     qa.kv8 = kv_cache == runtime::KvCache::Int8;
@@ -1922,6 +1921,7 @@ int run(int argc, char** argv) {
   cli::check_serve_pipeline(pipe, pipe_ctx);
   prepare_qwen();
   auto& [snapshot_dir, eos, trained, desc, tokenizer, chat_template] = *qwen_files;
+  options.sampling_defaults = generation_defaults(snapshot_dir);
   if (dflash.on) cli::dflash::resolve_format(dflash, &desc);
   const cli::Hardware& hw = get_hardware();
   if (pipe.mode == cli::Parallel::Auto && max_num_seqs > 1 && !q4_seqs)

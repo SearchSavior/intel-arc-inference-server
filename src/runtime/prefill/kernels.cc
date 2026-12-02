@@ -3,6 +3,8 @@
 #include <stdexcept>
 
 #include "kernels/kernels.h"
+#include "kernels/prefill/pf_kernels.h"
+#include "runtime/prefill/context.h"
 
 namespace runtime::prefill {
 
@@ -31,6 +33,14 @@ l0::Kernel& KernelCache::get(const std::string& variant, const char* entry) {
     }
   }
   return *k->second;
+}
+
+const uint16_t* KernelCache::silu_table(Context& cx) {
+  if (!silu_) {
+    silu_ = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Device, size_t(65536) * sizeof(uint16_t));
+    cx.launch(get(kernels::pf_gemm_silu_variant(), "pf_silu_table"), 65536 / 256, 1, 1, {PtrArg(silu_->ptr())});
+  }
+  return silu_->as<uint16_t>();
 }
 
 }  // namespace runtime::prefill

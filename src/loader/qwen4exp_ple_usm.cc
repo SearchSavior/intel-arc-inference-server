@@ -41,29 +41,17 @@ constexpr unsigned kQ4PleReaders = 4;
 
 }  // namespace
 
-Q4PleTable q4_ple_alloc(l0::Context& ctx, const model::Qwen4ExpDesc& d, const Q4PleHost& h, bool ssd, bool keep) {
+Q4PleTable q4_ple_alloc(l0::Context& ctx, const model::Qwen4ExpDesc& d, const Q4PleHost& h, bool ssd) {
   const auto t0 = std::chrono::steady_clock::now();
   check_q4_ple(d, h);
   Q4PleTable t;
   t.scale = h.scale();
   t.bytes = ssd ? h.scale_bytes() : h.bytes();
   t.mem_before = q4_mem_available();
-  if (keep && !ssd) {
-    std::string why;
-    t.kept = q4_ple_keep(h, "/dev/shm", &why);
-    if (!t.kept)
-      std::fprintf(stderr, "--keep-ple-experts-in-ram-between-runs: %s - the table is pinned for this run only\n", why.c_str());
-  }
-  if (!t.kept || !t.kept->attached) check_q4_ple_host_fit(t.bytes, t.mem_before);   // attached: already in RAM
+  check_q4_ple_host_fit(t.bytes, t.mem_before);
   const uint32_t H = h.heads();
-  // Plain Host, not HostLocked, as the expert mirrors: locking waits for the two-card startup fix. Kept: the
-  // file's ranges, imported.
+  // Plain Host, not HostLocked, as the expert mirrors: locking waits for the two-card startup fix.
   for (uint32_t i = 0; i < H; ++i) {
-    if (t.kept) {
-      t.q.push_back(std::make_unique<l0::Mem>(ctx, t.kept->range(i), h.q_bytes(i)));
-      t.s.push_back(std::make_unique<l0::Mem>(ctx, t.kept->range(H + i), h.s_bytes(i)));
-      continue;
-    }
     if (!ssd) t.q.push_back(std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, h.q_bytes(i), kQ4PlePage));
     t.s.push_back(std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, h.s_bytes(i), kQ4PlePage));
   }
@@ -84,46 +72,42 @@ Q4PleTable q4_ple_alloc(l0::Context& ctx, const model::Qwen4ExpDesc& d, const Q4
 void q4_ple_fill(Q4PleTable& t, const Q4PleHost& h) {
   const auto t0 = std::chrono::steady_clock::now();
   const uint32_t H = h.heads();
-  // the ranges in the pointer table's order: q[0..H) (none under --ple-table ssd), then s[0..H)
+  // the ranges in the pointer table's order: q[0..H) (none under --n-gram-location ssd), then s[0..H)
   const uint32_t Q = uint32_t(t.q.size());
   const auto range = [&](uint32_t r) -> l0::Mem& { return r < Q ? *t.q[r] : *t.s[r - Q]; };
-  const bool attached = t.kept && t.kept->attached;   // the rows are in RAM already, compared by the publishing run
   size_t checked_rows = 0;
-  t.check_skipped = attached || (Q && q4_ple_checked(h, &checked_rows));   // ssd compares scales only: never recorded
-  if (attached) checked_rows = t.kept->count;
-  if (!attached) {
-    // 1. A tag at the start of every 2 MiB page of every range, then every tag read back: an allocation that aliased
-    //    another's pages shows the later range's tag.
-    for (uint32_t r = 0; r < Q + H; ++r) {
-      l0::Mem& m = range(r);
-      for (uint64_t p = 0; p * kQ4PlePage + 8 <= m.size(); ++p) {
-        const uint64_t tag = q4_ple_tag(r, p);
-        std::memcpy(static_cast<uint8_t*>(m.ptr()) + p * kQ4PlePage, &tag, 8);
-      }
+  t.check_skipped = Q && q4_ple_checked(h, &checked_rows);   // ssd compares scales only: never recorded
+  // 1. A tag at the start of every 2 MiB page of every range, then every tag read back: an allocation that aliased
+  //    another's pages shows the later range's tag.
+  for (uint32_t r = 0; r < Q + H; ++r) {
+    l0::Mem& m = range(r);
+    for (uint64_t p = 0; p * kQ4PlePage + 8 <= m.size(); ++p) {
+      const uint64_t tag = q4_ple_tag(r, p);
+      std::memcpy(static_cast<uint8_t*>(m.ptr()) + p * kQ4PlePage, &tag, 8);
     }
-    for (uint32_t r = 0; r < Q + H; ++r) {
-      l0::Mem& m = range(r);
-      for (uint64_t p = 0; p * kQ4PlePage + 8 <= m.size(); ++p) {
-        uint64_t got = 0;
-        std::memcpy(&got, static_cast<const uint8_t*>(m.ptr()) + p * kQ4PlePage, 8);
-        if (got != q4_ple_tag(r, p))
-          throw std::runtime_error("load_q4_ple: host range " + std::to_string(r) + " page " + std::to_string(p) +
-                                   " reads back another tag - two pinned allocations alias");
-        t.tag_checksum += got;
-      }
-    }
-    t.tag_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    // 2. The data, head by head, read from the disk into the ranges; sampled rows compared with the file (once per
-    //    table file: q4_ple_checked).
-    for (uint32_t i = 0; i < H; ++i) {
-      const auto c0 = std::chrono::steady_clock::now();
-      h.read(i, Q ? t.q[i]->ptr() : nullptr, t.s[i]->ptr(), kQ4PleReaders);
-      t.copy_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count();
-      if (!t.check_skipped)
-        t.rows_checked += compare_rows(h, i, Q ? t.q[i]->as<int8_t>() : nullptr, t.s[i]->as<uint8_t>());
-    }
-    if (Q && !t.check_skipped) q4_ple_mark_checked(h, t.rows_checked);
   }
+  for (uint32_t r = 0; r < Q + H; ++r) {
+    l0::Mem& m = range(r);
+    for (uint64_t p = 0; p * kQ4PlePage + 8 <= m.size(); ++p) {
+      uint64_t got = 0;
+      std::memcpy(&got, static_cast<const uint8_t*>(m.ptr()) + p * kQ4PlePage, 8);
+      if (got != q4_ple_tag(r, p))
+        throw std::runtime_error("load_q4_ple: host range " + std::to_string(r) + " page " + std::to_string(p) +
+                                 " reads back another tag - two pinned allocations alias");
+      t.tag_checksum += got;
+    }
+  }
+  t.tag_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  // 2. The data, head by head, read from the disk into the ranges; sampled rows compared with the file (once per
+  //    table file: q4_ple_checked).
+  for (uint32_t i = 0; i < H; ++i) {
+    const auto c0 = std::chrono::steady_clock::now();
+    h.read(i, Q ? t.q[i]->ptr() : nullptr, t.s[i]->ptr(), kQ4PleReaders);
+    t.copy_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count();
+    if (!t.check_skipped)
+      t.rows_checked += compare_rows(h, i, Q ? t.q[i]->as<int8_t>() : nullptr, t.s[i]->as<uint8_t>());
+  }
+  if (Q && !t.check_skipped) q4_ple_mark_checked(h, t.rows_checked);
   if (t.check_skipped) t.rows_checked = checked_rows;
   // Each page's first word recorded (the engine reads them back through the pointer table).
   for (uint32_t r = 0; r < Q + H; ++r) {
@@ -134,7 +118,6 @@ void q4_ple_fill(Q4PleTable& t, const Q4PleHost& h) {
       t.page_words.push_back(w);
     }
   }
-  if (t.kept && !attached) t.kept->publish(t.rows_checked);
   t.mem_after = q4_mem_available();
   t.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }

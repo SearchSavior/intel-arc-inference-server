@@ -107,6 +107,7 @@ struct TpEngine::Card {
       else
         imm.fill(m.ptr(), 0u, m.size());
     });
+    std::memset(ctl_host.ptr(), 0, ctl_host.size());   // the next list copies it over the device's Control
     std::memset(state_host.ptr(), 0, state_host.size());
   }
   // `lists` on the card's queue between ctl_in and ctl_out, one submission (signals fence).

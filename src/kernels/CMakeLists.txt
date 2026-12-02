@@ -1535,7 +1535,7 @@ function(add_q4_decode_rows MM)
   # q4_ple.cl: the gather from host USM by the table's scale dtype (+ q4_ple_check).
   add_ocloc_kernel(q4_ple_gather_M${MM}_BF16 SOURCE ${Q4_CL}/q4_ple.cl
                    DEFINES ${CTRL_DEFINES} M=${MM} PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=1)
-  # _ST: the q rows staged by the host (--ple-table ssd), the table form's arithmetic
+  # _ST: the q rows staged by the host (--n-gram-location ssd), the table form's arithmetic
   add_ocloc_kernel(q4_ple_gather_M${MM}_BF16_ST SOURCE ${Q4_CL}/q4_ple.cl
                    DEFINES ${CTRL_DEFINES} M=${MM} PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=1 PLE_STAGED=1)
   add_ocloc_kernel(q4_ple_gather_M${MM}_F32 SOURCE ${Q4_CL}/q4_ple.cl
@@ -1777,10 +1777,11 @@ if(B70_Q4EXP)
   foreach(MM 2048 4096 8192 16384)
     add_ocloc_kernel(q4_hc_up_gemm_M${MM}_D512 SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} M=${MM} UP_GEMM=512)
   endforeach()
-  add_ocloc_kernel(q4_qsa_M2048_T512_W1024_PF SOURCE ${Q4_CL}/q4_qsa.cl
-                   DEFINES ${CTRL_DEFINES} M=2048 TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4)
-  add_ocloc_kernel(q4_qsa_M2048_T512_W1024_PF_I4H SOURCE ${Q4_CL}/q4_qsa.cl
-                   DEFINES ${CTRL_DEFINES} M=2048 TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1)
+  # the prompt pass's select at 256 lanes a row (kernels::qwen4exp::kPfSelectWg; decode keeps 1024)
+  add_ocloc_kernel(q4_qsa_M2048_T512_W256_PF SOURCE ${Q4_CL}/q4_qsa.cl
+                   DEFINES ${CTRL_DEFINES} M=2048 TOPB=512 SEL_WG=256 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4)
+  add_ocloc_kernel(q4_qsa_M2048_T512_W256_PF_I4H SOURCE ${Q4_CL}/q4_qsa.cl
+                   DEFINES ${CTRL_DEFINES} M=2048 TOPB=512 SEL_WG=256 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1)
   add_ocloc_kernel(q4_ple_gather_M2048_BF16_PF SOURCE ${Q4_CL}/q4_ple.cl
                    DEFINES ${CTRL_DEFINES} M=2048 PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=1 PLE_PF=1)
   add_ocloc_kernel(q4_ple_gather_M2048_BF16_PF_ST SOURCE ${Q4_CL}/q4_ple.cl
@@ -1801,8 +1802,8 @@ if(B70_Q4EXP)
     add_ocloc_kernel(q4_hc_combine_norm_M${MM}_X SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} M=${MM} HC_SRC=3 HC_NORM=1)
     add_ocloc_kernel(q4_hc_up_mix_M${MM}_I_D512_R4C64_Q8 SOURCE ${Q4_CL}/q4_hc.cl   # int8 form
                      DEFINES ${CTRL_DEFINES} M=${MM} UP_DOWN=512 UP_INJECT=1 UP_ROWS=4 UP_COLS=64 UP_I8=1)
-    add_ocloc_kernel(q4_qsa_M${MM}_T512_W1024_PF_I4H SOURCE ${Q4_CL}/q4_qsa.cl
-                     DEFINES ${CTRL_DEFINES} M=${MM} TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1)
+    add_ocloc_kernel(q4_qsa_M${MM}_T512_W256_PF_I4H SOURCE ${Q4_CL}/q4_qsa.cl
+                     DEFINES ${CTRL_DEFINES} M=${MM} TOPB=512 SEL_WG=256 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1)
     add_ocloc_kernel(q4_ple_gather_M${MM}_BF16_PF SOURCE ${Q4_CL}/q4_ple.cl
                      DEFINES ${CTRL_DEFINES} M=${MM} PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=1 PLE_PF=1)
     add_ocloc_kernel(q4_ple_gather_M${MM}_BF16_PF_ST SOURCE ${Q4_CL}/q4_ple.cl
@@ -1866,22 +1867,24 @@ if(B70_Q4EXP)
     if(TB)
       set(_t _TBL)
     endif()
+    # (the inline SiLU: the table form, SILU_SIG, ran the tp int8 pass 1.1-2.0 % slower at 8k-64k)
     add_ocloc_kernel(pf_moe_w4a8_K2560_N1280${_t} SOURCE ${Q4_PF_REUSE}/pf_moe_w4a8.cl
                      DEFINES K=2560 N=1280 EXPERTS=512 Q4_EXPERT_TABLE=${TB} OPTIONS -cl-intel-256-GRF-per-thread)
   endforeach()
   # the walk's gate||up - the shared expert's rows read from x itself (SH_X), q4_pf_gather_routed skipping
-  # them; direct and _TBL. The two plain gate||up above stay for the kernel test's comparison.
+  # them, the SiLU from pf_gemm.cl's table (SILU_SIG); direct and _TBL. The two plain gate||up above (the inline SiLU)
+  # stay for the kernel test's comparison.
   foreach(TB 0 1)
     set(_t "")
     if(TB)
       set(_t _TBL)
     endif()
     add_ocloc_kernel(pf_moe_q4gemm_K2560_N1280_SILU${_t}_SHX SOURCE ${Q4_PF_REUSE}/pf_moe_q4gemm.cl
-                     DEFINES K=2560 N=1280 EXPERTS=512 SILU_EPI=1 Q4_EXPERT_TABLE=${TB} SH_X=1 ${Q4_PF_E1_${TB}}
+                     DEFINES K=2560 N=1280 EXPERTS=512 SILU_EPI=1 SILU_SIG=1 Q4_EXPERT_TABLE=${TB} SH_X=1 ${Q4_PF_E1_${TB}}
                      OPTIONS -cl-intel-256-GRF-per-thread)
     if(NOT TB)
       add_ocloc_kernel(pf_moe_q4gemm_K2560_N1280_SILU_SHX_DB SOURCE ${Q4_PF_REUSE}/pf_moe_q4gemm.cl
-                       DEFINES K=2560 N=1280 EXPERTS=512 SILU_EPI=1 Q4_EXPERT_TABLE=0 SH_X=1
+                       DEFINES K=2560 N=1280 EXPERTS=512 SILU_EPI=1 SILU_SIG=1 Q4_EXPERT_TABLE=0 SH_X=1
                        OPTIONS -cl-intel-256-GRF-per-thread)
     endif()
   endforeach()
@@ -1892,7 +1895,7 @@ endif()
 
 # ==== Qwen3.8-Flash-Next tensor parallel prefill ==== (begin) ====
 # Additive only; three sources gain a define every existing binary leaves unset (q4_pf_attn.cl Q4_Q_HEADS /
-# Q4_KV_HEADS, pf_moe_q4gemm.cl OUT_F32, q4_pf_moe.cl PF_COMBINE_F32). A card's prefill chunk at model::q4_tp_card's
+# Q4_KV_HEADS, q4_pf_moe.cl PF_COMBINE_TP, q4_hc.cl HC_SRC 4). A card's prefill chunk at model::q4_tp_card's
 # shapes (runtime/qwen4exp/qwen4exp_prefill.cc, tp):
 #   linears  qkv||z 2560 x 8192 (whole slabs), q||gate||k||v 2560 x 6656 and out_proj / o_proj 3072 x 2560 (a tail):
 #            int4 layout 0
@@ -1900,10 +1903,11 @@ endif()
 #            as Qwen3.8's card), pf_gdn_scan _OB, pf_gated_head _SIG_OB and pf_gdn_intra at 8 / 24 heads;
 #            pf_gdn_conv _GK8V24 is Qwen3.8's
 #   QSA      pf_attn_prep_q16, pf_attn (the gate), pf_flash_attn and q4_pf_sparse_attn at 12 q / 1 kv heads
-#   MoE      pf_moe_q4gemm gate||up 2560 x 640 (WGN 4: 128 columns a work-group; the walk's _SHX) and down 320 x 2560 with fp32 rows
-#            (OUT_F32), direct and _TBL; q4_pf_moe_combine_f32: the card's fp32 partial of the block's output
-#   the fold q4_hc_combine_norm _S2 at M = 2048 (and _NN) and M = 1 (the head's row): the two cards' fp32 partials,
-#            card 0's first, one rounding - both cards fold the same two rows, so both hold the same H
+#   MoE      pf_moe_q4gemm gate||up 2560 x 640 (WGN 4: 128 columns a work-group; the walk's _SHX) and down 320 x 2560
+#            (bf16 rows), direct and _TBL; q4_pf_moe_combine_tp: the card's bf16 partial of the block's output
+#   the fold q4_hc_combine_norm _S2 (the mixers' fp32 partials) and _B2 (the MoE's bf16 partials) at M = 2048 (and
+#            _NN) and M = 1 (the head's row, _B2: the last unit is a MoE block): the two cards' partials, card 0's
+#            first, one rounding - both cards fold the same two rows, so both hold the same H
 if(B70_Q4EXP AND B70_TP)
   add_ocloc_kernel(pf_dequant_slab_K2560_N8192_L0 SOURCE ${Q4_PF_REUSE}/pf_dequant_slab.cl DEFINES K=2560 N=8192 LAYOUT=0)
   foreach(row "2560 6656" "3072 2560")
@@ -1921,6 +1925,9 @@ if(B70_Q4EXP AND B70_TP)
   # 256 GRF as prefill's pf_gdn_scan_OB (no spill, so no scratch on the prompt pass's list).
   add_ocloc_kernel(pf_gdn_scan_GK8V24_OB SOURCE ${Q4_PF_REUSE}/pf_gdn_scan.cl
                    DEFINES ${Q4_TP_GDN} SCAN_OBF16=1 SCAN_QS1=2 SCAN_FOLD=1 OPTIONS -cl-intel-256-GRF-per-thread)
+  # the card's walk: 16 state columns a work-group (SCAN_V16: 192 work-groups a chunk for 96), bitwise _OB
+  add_ocloc_kernel(pf_gdn_scan_GK8V24_OB_V16 SOURCE ${Q4_PF_REUSE}/pf_gdn_scan.cl
+                   DEFINES ${Q4_TP_GDN} SCAN_OBF16=1 SCAN_QS1=2 SCAN_FOLD=1 SCAN_V16=1 OPTIONS -cl-intel-256-GRF-per-thread)
   add_ocloc_kernel(pf_gdn_conv_GK8V24_AB256 SOURCE ${Q4_PF_REUSE}/pf_gdn_conv.cl
                    DEFINES NEGA_OFF=20480 DTBIAS_OFF=20504 AB_STRIDE=256 ${Q4_TP_GDN})
   add_ocloc_kernel(pf_gated_head_GK8V24_SIG SOURCE ${Q4_PF_REUSE}/pf_gated_head.cl
@@ -1953,17 +1960,18 @@ if(B70_Q4EXP AND B70_TP)
     # the walk's (the shared expert's rows from x, SH_X); the one above stays for the kernel test
     # the two bound ones as one card's - direct and _TBL on Q4_PF_E1 (their _DB twins test-only)
     add_ocloc_kernel(pf_moe_q4gemm_K2560_N640_SILU${_t}_SHX SOURCE ${Q4_PF_REUSE}/pf_moe_q4gemm.cl
-                     DEFINES K=2560 N=640 EXPERTS=512 SILU_EPI=1 WGN=4 Q4_EXPERT_TABLE=${TB} SH_X=1 ${Q4_PF_E1_${TB}}
+                     DEFINES K=2560 N=640 EXPERTS=512 SILU_EPI=1 SILU_SIG=1 WGN=4 Q4_EXPERT_TABLE=${TB} SH_X=1
+                             ${Q4_PF_E1_${TB}}
                      OPTIONS -cl-intel-256-GRF-per-thread)
-    add_ocloc_kernel(pf_moe_q4gemm_K320_N2560_F32${_t} SOURCE ${Q4_PF_REUSE}/pf_moe_q4gemm.cl
-                     DEFINES K=320 N=2560 EXPERTS=512 OUT_F32=1 Q4_EXPERT_TABLE=${TB} ${Q4_PF_E1_${TB}}
+    add_ocloc_kernel(pf_moe_q4gemm_K320_N2560${_t} SOURCE ${Q4_PF_REUSE}/pf_moe_q4gemm.cl
+                     DEFINES K=320 N=2560 EXPERTS=512 Q4_EXPERT_TABLE=${TB} ${Q4_PF_E1_${TB}}
                      OPTIONS -cl-intel-256-GRF-per-thread)
     if(NOT TB)
       add_ocloc_kernel(pf_moe_q4gemm_K2560_N640_SILU_SHX_DB SOURCE ${Q4_PF_REUSE}/pf_moe_q4gemm.cl
-                       DEFINES K=2560 N=640 EXPERTS=512 SILU_EPI=1 WGN=4 Q4_EXPERT_TABLE=0 SH_X=1
+                       DEFINES K=2560 N=640 EXPERTS=512 SILU_EPI=1 SILU_SIG=1 WGN=4 Q4_EXPERT_TABLE=0 SH_X=1
                        OPTIONS -cl-intel-256-GRF-per-thread)
-      add_ocloc_kernel(pf_moe_q4gemm_K320_N2560_F32_DB SOURCE ${Q4_PF_REUSE}/pf_moe_q4gemm.cl
-                       DEFINES K=320 N=2560 EXPERTS=512 OUT_F32=1 Q4_EXPERT_TABLE=0
+      add_ocloc_kernel(pf_moe_q4gemm_K320_N2560_DB SOURCE ${Q4_PF_REUSE}/pf_moe_q4gemm.cl
+                       DEFINES K=320 N=2560 EXPERTS=512 Q4_EXPERT_TABLE=0
                        OPTIONS -cl-intel-256-GRF-per-thread)
     endif()
   endforeach()
@@ -1974,27 +1982,29 @@ if(B70_Q4EXP AND B70_TP)
     if(TB)
       set(_t _TBL)
     endif()
+    # the inline SiLU, as one card's (SILU_SIG measured slower here)
     add_ocloc_kernel(pf_moe_w4a8_K2560_N640${_t} SOURCE ${Q4_PF_REUSE}/pf_moe_w4a8.cl
                      DEFINES K=2560 N=640 EXPERTS=512 WGN=4 Q4_EXPERT_TABLE=${TB} OPTIONS -cl-intel-256-GRF-per-thread)
   endforeach()
-  add_ocloc_kernel(q4_pf_moe_combine_f32_E512_T10_D2560 SOURCE ${Q4_CL}/q4_pf_moe.cl
-                   DEFINES PF_E=512 PF_K=10 PF_WG=256 PF_EPL=2 PF_D=2560 PF_INTER=640 TM=32 KC=2048 PF_COMBINE_F32=1)
-  # test-only (qwen4exp_pf_glue_test): the fp32 combine one column a lane
-  add_ocloc_kernel(q4_pf_moe_combine_f32_E512_T10_D2560_C1 SOURCE ${Q4_CL}/q4_pf_moe.cl
-                   DEFINES PF_E=512 PF_K=10 PF_WG=256 PF_EPL=2 PF_D=2560 PF_INTER=640 TM=32 KC=2048 PF_COMBINE_F32=1
+  add_ocloc_kernel(q4_pf_moe_combine_tp_E512_T10_D2560 SOURCE ${Q4_CL}/q4_pf_moe.cl
+                   DEFINES PF_E=512 PF_K=10 PF_WG=256 PF_EPL=2 PF_D=2560 PF_INTER=640 TM=32 KC=2048 PF_COMBINE_TP=1)
+  # test-only (qwen4exp_pf_glue_test): the tp combine one column a lane
+  add_ocloc_kernel(q4_pf_moe_combine_tp_E512_T10_D2560_C1 SOURCE ${Q4_CL}/q4_pf_moe.cl
+                   DEFINES PF_E=512 PF_K=10 PF_WG=256 PF_EPL=2 PF_D=2560 PF_INTER=640 TM=32 KC=2048 PF_COMBINE_TP=1
                            PF_COMBINE_C1=1)
-  add_ocloc_kernel(q4_hc_combine_norm_M2048_S2 SOURCE ${Q4_CL}/q4_hc.cl
-                   DEFINES ${CTRL_DEFINES} M=2048 HC_SRC=1 SRC_S=2 HC_NORM=1)
-  add_ocloc_kernel(q4_hc_combine_norm_M2048_S2_NN SOURCE ${Q4_CL}/q4_hc.cl
-                   DEFINES ${CTRL_DEFINES} M=2048 HC_SRC=1 SRC_S=2 HC_NORM=0)
-  add_ocloc_kernel(q4_hc_combine_norm_M1_S2 SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} M=1 HC_SRC=1 SRC_S=2 HC_NORM=1)
-  # the fold at M = 4096, 8192 and 16384 (its two slices sit M rows apart: the wide chunks' slots) and the card's
-  # whole qkv||z slabs' block-store form
-  foreach(MM 4096 8192 16384)
-    add_ocloc_kernel(q4_hc_combine_norm_M${MM}_S2 SOURCE ${Q4_CL}/q4_hc.cl
-                     DEFINES ${CTRL_DEFINES} M=${MM} HC_SRC=1 SRC_S=2 HC_NORM=1)
-    add_ocloc_kernel(q4_hc_combine_norm_M${MM}_S2_NN SOURCE ${Q4_CL}/q4_hc.cl
-                     DEFINES ${CTRL_DEFINES} M=${MM} HC_SRC=1 SRC_S=2 HC_NORM=0)
+  add_ocloc_kernel(q4_hc_combine_norm_M1_B2 SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} M=1 HC_SRC=4 SRC_S=2 HC_NORM=1)
+  # the fold at M = 2048, 4096, 8192 and 16384 (its two slices sit M rows apart: the wide chunks' slots): _S2 the
+  # mixers' fp32 partials, _B2 the MoE's bf16 ones
+  foreach(MM 2048 4096 8192 16384)
+    foreach(src "S2 1" "B2 4")
+      separate_arguments(f UNIX_COMMAND "${src}")
+      list(GET f 0 tag)
+      list(GET f 1 hs)
+      add_ocloc_kernel(q4_hc_combine_norm_M${MM}_${tag} SOURCE ${Q4_CL}/q4_hc.cl
+                       DEFINES ${CTRL_DEFINES} M=${MM} HC_SRC=${hs} SRC_S=2 HC_NORM=1)
+      add_ocloc_kernel(q4_hc_combine_norm_M${MM}_${tag}_NN SOURCE ${Q4_CL}/q4_hc.cl
+                       DEFINES ${CTRL_DEFINES} M=${MM} HC_SRC=${hs} SRC_S=2 HC_NORM=0)
+    endforeach()
   endforeach()
   add_ocloc_kernel(pf_dequant_slab_K2560_N8192_L0_BS SOURCE ${Q4_PF_REUSE}/pf_dequant_slab.cl
                    DEFINES K=2560 N=8192 LAYOUT=0 BLOCK_STORE=1)

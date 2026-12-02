@@ -100,6 +100,26 @@
 #if HC_FIN && (SILU_EPI || TRANSB || C_BF16 || COL_SCALE)
 #error "pf_gemm: the up-mix's fin is the untransposed slab GEMM's own epilogue"
 #endif
+// HC_SIG 1 (with HC_FIN): the gate rf(sigmoid_t(rf(sum))) read from `sig`, a 65536-entry table over every bf16 input
+// (sig[h] = rne(sigmoid_t(bf16f(h))): loader::q4_hc_sig_table, held word for word by probe_hc_fin to pf_hc_sig_table,
+// the card's own): bitwise the inline form, one gather in place of the exp chain and the divide (0.65-0.74x the
+// launch at 4096-16384 rows).
+// SILU_SIG 1 (with SILU_EPI): the same for the SiLU, sig[h] = rne(silu_f32(bf16f(h))) - the table pf_silu_table
+// below writes on the card itself (OpenCL's `exp` has no host copy; KernelCache::silu_table runs it once a device),
+// the one every SiLU epilogue built with SILU_SIG reads (pf_int8.cl, pf_moe_q4gemm.cl, pf_moe_w4a8.cl): equal word
+// for word to the inline chain at every non-NaN input (pf_prep_test), 0.963-0.966x Qwen3.8-27B's gate||up slab launch.
+#ifndef HC_SIG
+#define HC_SIG 0
+#endif
+#if HC_SIG && !HC_FIN
+#error "pf_gemm: the gate table is the up-mix fin's"
+#endif
+#ifndef SILU_SIG
+#define SILU_SIG 0
+#endif
+#if SILU_SIG && !SILU_EPI
+#error "pf_gemm: the SiLU table is the SiLU epilogue's"
+#endif
 //
 // **Storing `rne_bf16(acc)` for the OTHER linears was measured and rejected**
 // (parity program S2(b)). Every
@@ -136,6 +156,13 @@
 // prep.cl, and this is the same relationship one level out.
 #include "bf16.h"
 inline float silu_f32(float x) { return x / (1.0f + exp(-x)); }
+#if SILU_SIG
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void pf_silu_table(__global ushort* restrict sig) {
+  const uint h = get_global_id(0);
+  sig[h] = rne_bf16(silu_f32(bf16f((ushort)h)));
+}
+#endif
 #endif
 #if C_BF16
 #include "bf16.h"
@@ -164,6 +191,14 @@ inline float exp_torch(float d) {
   return u * as_float((uint)((q - (q >> 1)) + 127) << 23);
 }
 inline float sigmoid_t(float x) { return 1.0f / (1.0f + exp_torch(-x)); }
+#if HC_SIG
+// the gate table: grid (65536 / 256), WG 256
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void pf_hc_sig_table(__global ushort* restrict sig) {
+  const uint h = get_global_id(0);
+  sig[h] = rne_bf16(sigmoid_t(bf16f((ushort)h)));
+}
+#endif
 #endif
 
 __attribute__((reqd_work_group_size(2 * WG_M, 1, 1)))
@@ -174,6 +209,11 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
                       uint M, uint K, uint N, uint lda, uint ldb, uint ldc,
 #if COL_SCALE
                       ulong strideA, ulong strideB, ulong strideC, __global const float* restrict col_scale) {
+#elif SILU_SIG
+                      ulong strideA, ulong strideB, ulong strideC, __global const ushort* restrict sig) {
+#elif HC_FIN && HC_SIG
+                      ulong strideA, ulong strideB, ulong strideC, __global const ushort* restrict xn,
+                      __global const ushort* restrict sig) {
 #elif HC_FIN
                       ulong strideA, ulong strideB, ulong strideC, __global const ushort* restrict xn) {
 #else
@@ -358,10 +398,15 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
   // element, 4.56 G of them per request -- and it buys the 99.1 ms
   // `pf_silu_mul` row outright, plus 19.6 ms off `slab_dequant`. The block form
   // is kept because it is the file's own idiom, not because it was faster.
+#if SILU_SIG
+#define PF_SILU(g) sig[g]
+#else
+#define PF_SILU(g) rne_bf16(silu_f32(bf16f(g)))
+#endif
 #define PF_SILU_ROW(r)                                             \
   do {                                                             \
     const ushort g_b = rne_bf16(gv.s##r), u_b = rne_bf16(uv.s##r); \
-    const ushort s_b = rne_bf16(silu_f32(bf16f(g_b)));             \
+    const ushort s_b = PF_SILU(g_b);                               \
     xv[r] = rne_bf16(bf16f(s_b) * bf16f(u_b));                     \
   } while (0)
 #pragma unroll
@@ -379,6 +424,7 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
     }
   }
 #undef PF_SILU_ROW
+#undef PF_SILU
 #elif C_BF16
   // epilogue: the rounded sums of two adjacent atoms (32 columns) packed by two shuffles a row into lane l's
   // column pair (2l, 2l + 1), then one 32-bit block write, 8 rows x 64 B: 8 stores per subgroup, half the fp32
@@ -420,7 +466,12 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
     for (int r = 0; r < 8; ++r) {
       float p[4];
 #pragma unroll
-      for (int b = 0; b < 4; ++b) p[b] = rf(rf(sigmoid_t(rf(acc[a][b][r]))) * bf16f(xv[b][r]));
+      for (int b = 0; b < 4; ++b)
+#if HC_SIG
+        p[b] = rf(bf16f(sig[rne_bf16(acc[a][b][r])]) * bf16f(xv[b][r]));
+#else
+        p[b] = rf(rf(sigmoid_t(rf(acc[a][b][r]))) * bf16f(xv[b][r]));
+#endif
       ov[r] = rne_bf16((((p[0] + p[1]) + p[2]) + p[3]) / 4.0f);
     }
     intel_sub_group_2d_block_write_16b_8r16x1c((__global void*)C, c_w, c_h, c_p, (int2)((int)c0, row), ov);

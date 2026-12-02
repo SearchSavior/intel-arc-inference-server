@@ -393,7 +393,8 @@ int run(const Model& m, const Routes& rt, uint32_t C, int rounds, uint32_t check
     cx.launch(*k_slab_gu, 1024 / 16, H / 64, 1, {PtrArg(wg), PtrArg(nullptr), PtrArg(d_slab->ptr()), arg_val(0u)});
     cx.launch(*k_dgemm_silu, C / 256, NG / 256, 1,
               {PtrArg(dx.ptr()), PtrArg(d_slab->ptr()), PtrArg(d_hsh->ptr()), arg_val(C), arg_val(H), arg_val(NG),
-               arg_val(H), arg_val(NG), arg_val(I), arg_val(uint64_t(0)), arg_val(uint64_t(0)), arg_val(uint64_t(0))});
+               arg_val(H), arg_val(NG), arg_val(I), arg_val(uint64_t(0)), arg_val(uint64_t(0)), arg_val(uint64_t(0)),
+               PtrArg(kc.silu_table(cx))});
     for (uint32_t n0 = 0; n0 < H; n0 += 1024) {
       cx.launch(*k_slab_dn, 1024 / 16, I / 64, 1, {PtrArg(wd), PtrArg(nullptr), PtrArg(d_slab->ptr()), arg_val(n0)});
       cx.launch(*k_dgemm, C / 256, 1024 / 256, 1,

@@ -135,7 +135,7 @@ class Qwen4ExpTpEngine {
   std::vector<double> profile_verify(uint32_t card, uint32_t k, uint32_t replays, std::vector<std::string>* labels);
   // The expert tier's device read-back at construction: block words read through each card's table.
   size_t expert_words_checked() const { return words_checked_; }
-  // --ple-table ssd: Qwen4ExpEngine's (one staging both cards read, card 0's ids compared).
+  // --n-gram-location ssd: Qwen4ExpEngine's (one staging both cards read, card 0's ids compared).
   void check_ple_ids(bool on) { ple_check_ = on; }
   std::pair<uint64_t, uint64_t> ple_id_checks() const { return {ple_checked_, ple_mismatched_}; }
   // The host-memory experts on the CPU (null: not asked for, or none in host memory) - b70-serve's in-place switch.
@@ -148,7 +148,7 @@ class Qwen4ExpTpEngine {
   // until reset().
   void prefill(const std::vector<uint32_t>& ids, uint32_t chunk = 0);
   // The chunk rows a prompt of n ids takes: up to kTpPfChunks x kPfC ids (one group in flight) kPfC, whose walk leaves
-  // a wider scratch's lent tails in place; under kTpPfLongFrom ids kPfCWide (at most model().pf_rows), whose walk
+  // a wider scratch's lent tails in place; under kPfLongFrom ids kPfCWide (at most model().pf_rows), whose walk
   // leaves the far tails in place; longer prompts a quarter of n rounded up to whole kPfC, at least kPfCWide and at most
   // model().pf_rows - so a group of kTpPfChunks chunks still fills the pipeline and each host-expert copy serves up to
   // kTpPfChunks x pf_rows ids.
@@ -164,9 +164,10 @@ class Qwen4ExpTpEngine {
   size_t prefill_launches() const;   // both cards' prefill lists, since prepare_prefill
   // u32 [layers][pf_rows][32]: every layer's route rows of the last chunk (card 0's; both cards route on the same bits).
   std::vector<uint32_t> read_prefill_routes();
-  // block and hook, Qwen4ExpEngine's contract: with a hook every chunk ends at a block end or at the prompt
-  // end; the hook runs after each chunk whose end is a multiple of kBlock (both cards idle, pos == end, n_active 0)
-  // and once at the prompt end (the first generated id pending).
+  // block and hook: with a hook every chunk ends at a block end or at the prompt end; the hook runs at each set's
+  // snapshot point (prefill: a set's end on a block end, or the prompt's last block end inside its last set) with
+  // pos == end and n_active 0 while the cards run the next set or the head - save_state reads the state the walk copied
+  // there, save_kv the rows below it - and once at the prompt end (both cards idle, the first generated id pending).
   static constexpr uint32_t kBlock = 2048;
   using BlockHook = std::function<void(uint32_t end_pos, bool is_block_end)>;
   void set_block_hook(BlockHook hook) { block_hook_ = std::move(hook); }
@@ -263,11 +264,11 @@ class Qwen4ExpTpEngine {
   Q4TpOptions opt_;
   // before cards_ - their lists wait on its events and read its host buffers, so it is destroyed after them.
   std::unique_ptr<CpuExperts> cpu_;
-  // --ple-table ssd: the staged PLE rows both cards' gathers read (before cards_: destroyed after their lists), the
+  // --n-gram-location ssd: the staged PLE rows both cards' gathers read (before cards_: destroyed after their lists), the
   // prompt chunks' slots (host; lazy)
   std::unique_ptr<Q4PleStage> ple_;
   std::unique_ptr<l0::SyncEvent> ple_ready_;   // the event both cards' lists wait on before the gather
-  [[=gs::Outside("--ple-table ssd: the prompt chunks' staged PLE rows, host memory outside the device plan")]]
+  [[=gs::Outside("--n-gram-location ssd: the prompt chunks' staged PLE rows, host memory outside the device plan")]]
   std::vector<std::unique_ptr<l0::Mem>> ple_chunks_;
   bool ple_check_ = false;
   uint64_t ple_checked_ = 0, ple_mismatched_ = 0;
@@ -301,6 +302,27 @@ class Qwen4ExpTpEngine {
     size_t at, bytes;
   };
   std::vector<Piece> pieces(const SnapRun& r, bool load) const;
+  // The state at `pos` as copies into a host image of save_state's layout (the drafter's ring not among them), each
+  // tagged with the walk's unit that last writes it before a later chunk does: a layer's mixer unit (2 x layer: its GDN
+  // state and conv rows, a QSA layer's open block; `ple`: the PLE layer's ids and ring, written in its gated residual's
+  // part) or 2 x layers (the head's pass).
+  struct ShadowCopy {
+    uint32_t card, unit;
+    bool ple;
+    const uint8_t* dev;
+    size_t at, bytes;
+  };
+  std::vector<ShadowCopy> shadow_copies(uint32_t pos) const;
+  // inside a block hook the prefill runs beside its next set of chunks: the state at the hook's end, the image
+  // shadow_copies and the drafter's save_ring wrote (save_state copies it from there)
+  const uint8_t* pf_shadow_ = nullptr;
+  // inside such a hook: each card's crossing list (the copy engine), save_kv's copies appended after the crossings
+  // already on it and not waited for - the prefill waits for both lists before it returns
+  std::array<ze_command_list_handle_t, 2> pf_kv_{};
+  // each card's copy-engine list: save_kv / load_kv's 2D copies between the cards' kv-head rows and the one-card host
+  // rows (lazy)
+  std::vector<l0::CmdList> snap_copy_;
+  l0::CmdList& snap_copy(uint32_t card);
   // releases a prefill list waiting on a crossing that will not come and waits (bounded) for both
   // prefill lists to go idle; reset() calls it. The prefill state is lazy and declared LAST, destroyed before the
   // cards whose buffers it points into; its deleter is set where it is made (b70_qwen4exp_prefill).

@@ -147,6 +147,7 @@ int main(int argc, char** argv) {
   const common::Int4Gptq gu = common::Int4Gptq::random(kK, kN, 73);
   const loader::DeviceWeight wg = make_weight(d, gu, 0);
   d.q.scales(d.cx, d.kc, wg);
+  d.kc.silu_table(d.cx);   // written once, like the scales: not one of the walk's launches
   linear_i8(d.cx, d.kc, d.s, d.q, wg, dx.as<uint16_t>(), kM);
   d.cx.wait();
   const std::vector<float> yg = partials_rows(d, kM, kN);

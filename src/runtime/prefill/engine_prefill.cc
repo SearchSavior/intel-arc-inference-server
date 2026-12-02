@@ -115,6 +115,7 @@ void Engine::prepare_prefill() {
   // a MoE model's router / a||b B slabs (Qwen3.8 one card: a||b's), once, outside any chunk (counted
   // by the memory plan).
   prefill::make_route_slabs(pfx_->cx, pfx_->kc, *pf_, model_, 0, model_.desc->layers);
+  pfx_->kc.silu_table(pfx_->cx);   // the gate||up epilogues' SiLU table, written once outside any chunk
   // the mixer linears' bf16 slabs (counted by the plan too), finished here so no timed prefill pays them.
   if (pf_dense_bf16_) {
     prefill::make_dense_slabs(pfx_->cx, pfx_->kc, *pf_, model_);

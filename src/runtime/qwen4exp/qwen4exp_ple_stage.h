@@ -8,7 +8,7 @@
 #include "loader/qwen4exp_ple_reader.h"
 #include "model/qwen4exp.h"
 
-// --ple-table ssd: one request's PLE q rows read from the drive (loader::Q4PleReader) into the staging rows the staged
+// --n-gram-location ssd: one request's PLE q rows read from the drive (loader::Q4PleReader) into the staging rows the staged
 // gather reads (q4_ple.cl -DPLE_STAGED; Qwen4ExpBuffers::ple_stage), and the host's copy of the id history that names
 // them. The card still computes every id itself (its ring, ids_out); the host computes the same ids by the kernel's
 // rule (loader::q4_ple_ids; t1 = id(p - 1), EOS before position 0; t2 = id(p - 2) unless t1 is EOS) from the tokens it

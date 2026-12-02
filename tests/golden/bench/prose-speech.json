@@ -1,0 +1,11 @@
+{
+ "name": "prose-speech",
+ "set": "prose",
+ "enable_thinking": false,
+ "messages": [
+  {
+   "role": "user",
+   "content": "Write a retirement speech of about 700 words that a team leader will give for Margaret, a librarian who is retiring after 34 years at a town library. She started the children's reading club, fought to keep the library open during budget cuts in 2009, taught half the town's pensioners to use e-mail, and is known for her terrible puns and her tin of ginger biscuits at the front desk. The speech should be funny in places and moving at the end, include two short anecdotes, and close with a toast."
+  }
+ ]
+}

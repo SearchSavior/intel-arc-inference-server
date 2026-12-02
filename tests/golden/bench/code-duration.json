@@ -1,0 +1,11 @@
+{
+ "name": "code-duration",
+ "set": "code",
+ "enable_thinking": false,
+ "messages": [
+  {
+   "role": "user",
+   "content": "Write a Python function `parse_duration(text: str) -> int` that converts human-written durations such as \"1h30m\", \"2 hours 15 minutes\", \"90s\", \"1d 2h\", \"45 min\" and \"1.5h\" into a number of seconds. It should accept the units d/day/days, h/hr/hrs/hour/hours, m/min/mins/minute/minutes and s/sec/secs/second/seconds, ignore case and whitespace, reject an empty string, unknown units, negative numbers and a unit given twice, and raise `ValueError` with a helpful message. Implement it with a regular expression, explain the approach briefly, and then write a thorough pytest test file with parametrised tests for the valid and the invalid inputs."
+  }
+ ]
+}

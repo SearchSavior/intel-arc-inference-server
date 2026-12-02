@@ -283,6 +283,13 @@ __kernel void pf_colmax_rot(__global const uint* restrict qw, __global const hal
 #ifndef SILU_EPI
 #define SILU_EPI 0
 #endif
+// SILU_SIG 1 (with SILU_EPI): the SiLU read from pf_gemm.cl's table (`sig`, one more argument after ldc), bitwise.
+#ifndef SILU_SIG
+#define SILU_SIG 0
+#endif
+#if SILU_SIG && !SILU_EPI
+#error "pf_gemm_i8: the SiLU table is the SiLU epilogue's"
+#endif
 // RESID_EPI 1: pf_gemm.cl's residual fold - `C` carries the bf16 residual at pitch `ldc` elements, each
 // scaled sum folded in place as pf_res_norm's S_PREV 1 fold would (rne(f32(resid) + f32(rne(0.0f + out)))), and
 // `M` is the logical row count so the rows past it stay untouched. I8_WIDE only (pf_gemm's atom pairs).
@@ -335,7 +342,11 @@ __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void pf_gemm_i8(__global const ushort* restrict xq16, __global const float* restrict xs,
                          __global const uint* restrict w8, __global const float* restrict ws,
                          __global float* restrict C, uint M, uint K, uint N, uint ldxq, uint ldb,
-                         uint ldc) {
+                         uint ldc
+#if SILU_SIG
+                         , __global const ushort* restrict sig
+#endif
+                         ) {
 #if I8_RASTER
   // pf_gemm's RASTER order: the N axis fastest, so a wave holds fewer row blocks and each A row block is read
   // from memory once per slab rather than once per wave.
@@ -440,13 +451,18 @@ __kernel void pf_gemm_i8(__global const ushort* restrict xq16, __global const fl
   __global ushort* restrict X = (__global ushort*)C;
   const int o_w = (int)(N * 2u), o_h = (int)M, o_p = (int)(ldc * 2u);
   // I8_WIDE: atoms 2p and 2p + 1 are pair p's gate and up blocks, at gate column nb + 32 p.
+#if SILU_SIG
+#define PF_SILU(g) sig[g]
+#else
+#define PF_SILU(g) rne_bf16(silu_f32(bf16f(g)))
+#endif
 #define PF_SILU_ROW_I8(r)                                                     \
   do {                                                                        \
     const float xsr = xs[mb + 8u * (uint)a + r];                              \
     const float g = (float)acc[a][2 * p].s##r * (wg * xsr);                   \
     const float u = (float)acc[a][2 * p + 1].s##r * (wu * xsr);               \
     const ushort g_b = rne_bf16(g), u_b = rne_bf16(u);                        \
-    const ushort s_b = rne_bf16(silu_f32(bf16f(g_b)));                        \
+    const ushort s_b = PF_SILU(g_b);                                          \
     xv[r] = rne_bf16(bf16f(s_b) * bf16f(u_b));                                \
   } while (0)
 #pragma unroll
@@ -464,6 +480,7 @@ __kernel void pf_gemm_i8(__global const ushort* restrict xq16, __global const fl
     }
   }
 #undef PF_SILU_ROW_I8
+#undef PF_SILU
 #elif RESID_EPI
 #if !I8_WIDE
 #error "pf_gemm_i8: the residual fold is the wide tile's (atom pairs of 32 columns)"

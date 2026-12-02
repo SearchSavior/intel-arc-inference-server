@@ -60,12 +60,14 @@ class Walk {
        const loader::Q4DevicePart& part, Qwen4ExpBuffers& b, uint32_t pos, uint32_t C, const l0::Mem* injected,
        bool two_cards, const Qwen4ExpMtpPrefill* mtp, const Control* ctl, const uint32_t* ids, const Q4TpPrefill* tp,
        const Q4PfRing* ring, const Q4PfOwnRows* own = nullptr, const Q4PfTaps* taps = nullptr,
-       const void* ple_stage = nullptr)
+       const void* ple_stage = nullptr, bool rsplit = false, uint32_t rows = 0)
       : cx_(cx), kc_(kc), s_(s), m_(m), part_(part), d_(m.desc), c_(tp ? *tp->card : m.desc), b_(b), pos_(pos), C_(C),
         injected_(injected), two_(two_cards), dense_(pf_dense_rows(pos, C)), mtp_(mtp), ctl_(ctl),
         ids_(ids), tp_(tp), ring_(ring), own_(own), taps_(taps), ple_stage_(ple_stage), split_(tp && tp_split_rows(pos, C)),
         ctrl_(ctl), rows_(C),
-        R_(tp && tp->rows ? tp->rows : s.rows), wide_(C > kPfC) {}
+        R_(tp && tp->rows ? tp->rows : rows ? rows : s.rows), wide_(C > kPfC), rsplit_(tp && rsplit),
+        r0_(rsplit_ && tp->rank == 1 ? tp_rows_cut(C) : 0),
+        mine_(!rsplit_ ? C : tp->rank == 1 ? C - tp_rows_cut(C) : tp_rows_cut(C)) {}
 
   void run() {
     begin();
@@ -81,7 +83,7 @@ class Walk {
       // pf_embed_gather(ids, embed, resid, m_count) - grid (1, C): the rows into x; layer 0's combine _E repeats them
       // (tp: each card from the table it reads, card 1 card 0's over peer access)
       launch(kc_(kq::pf_embed_variant(), "pf_embed_gather"), 1, C_, 1,
-             {PtrArg(ids_), PtrArg(tp_ ? tp_->embed : part_.embed->ptr()), PtrArg(s_.x.ptr()), arg_val(C_)});
+             {PtrArg(ids_), PtrArg(tp_ ? tp_->embed : part_.embed->ptr()), PtrArg(x_()), arg_val(C_)});
       src_ = HcSrc::Embed;
     } else {
       src_ = HcSrc::None;   // device 1: H landed materialised
@@ -109,8 +111,9 @@ class Walk {
   void tp_begin() {
     check();
     ring_begin();
-    launch(kc_(kq::pf_embed_variant(), "pf_embed_gather"), 1, C_, 1,
-           {PtrArg(ids_), PtrArg(tp_->embed), PtrArg(s_.x.ptr()), arg_val(C_)});
+    // the split: this card's rows only (the peer's x rows land here from its first gated residual on)
+    launch(kc_(kq::pf_embed_variant(), "pf_embed_gather"), 1, mine_, 1,
+           {PtrArg(ids_ + r0_), PtrArg(tp_->embed), PtrArg(xo_()), arg_val(mine_)});
     src_ = HcSrc::Embed;
   }
   void tp_unit(uint32_t u) {
@@ -131,6 +134,67 @@ class Walk {
       pending_layer_ = int(l);
     }
   }
+  // The gated residuals split by rows (rsplit_; prefill_pair_tp): unit u in three stages. tp_pre: at the PLE layer this
+  // card's fold of its rows, then those residual rows to the peer. tp_hc: [the wait for the peer's residual rows, the
+  // PLE block over every row,] the gated residual over this card's rows, then their x to the peer. tp_block: the wait
+  // for the peer's x rows, then the mixer or the MoE over every row (its crossing: the peer's rows of the partial).
+  void tp_pre(uint32_t u) {
+    if (u % 2 || u / 2 != d_.ple_layer) return;
+    if (src_ != HcSrc::None) {
+      require(src_ == moe_src(), "the PLE prologue follows a MoE block");
+      combine(src_, false, nullptr);   // _S2_NN over this card's rows
+      src_ = HcSrc::None;
+    }
+    send_rows(Ho_(), static_cast<uint8_t*>(tp_->peer_H) + size_t(r0_) * d_.hc_n() * 2, size_t(mine_) * d_.hc_n() * 2,
+              12, u);
+  }
+  void tp_hc(uint32_t u) {
+    const uint32_t l = u / 2;
+    const loader::Q4Layer& L = part_.layer(l);
+    if (u % 2 == 0) {
+      require(L.hc_attn && L.hc_mlp && L.router && ((L.gate_up && L.down) || L.expert_row) && L.shared,
+              "layer " + std::to_string(l) + " is not fully loaded");
+      if (l == d_.ple_layer) {
+        cx_.wait_event(row_ev(14 + 1 - tp_->rank, u));
+        ple(L);
+      }
+      hc(*L.hc_attn);
+    } else {
+      hc(*L.hc_mlp);
+    }
+    send_rows(xo_(), static_cast<uint8_t*>(tp_->peer_x) + size_t(r0_) * d_.hidden * 2, size_t(mine_) * d_.hidden * 2, 8,
+              u);
+  }
+  void tp_block(uint32_t u) {
+    const uint32_t l = u / 2;
+    const loader::Q4Layer& L = part_.layer(l);
+    cx_.wait_event(row_ev(10 + 1 - tp_->rank, u));
+    if (u % 2 == 0) {
+      if (d_.is_qsa(l))
+        qsa(l, L);
+      else
+        gdn(l, L);
+    } else {
+      moe(l, L);
+      pending_layer_ = int(l);
+    }
+  }
+  // Rows of this chunk to the peer: ready (row + rank) after this card's work so far, the copy on the copy-engine list,
+  // sent (row + 2 + rank) - the peer waits for that (row_ev(row + 2 + rank, u)).
+  void send_rows(const void* src, void* dst, size_t bytes, uint32_t row, uint32_t u) {
+    const uint32_t r = tp_->rank;
+    ze_event_handle_t sent = row_ev(row + 2 + r, u);
+    if (tp_->bcs) {
+      ze_event_handle_t ready = row_ev(row + r, u);
+      cx_.signal(ready);
+      ZE_CHECK(zeCommandListAppendMemoryCopy(tp_->bcs, dst, src, bytes, sent, 1, &ready));
+      ring_feed();
+    } else {
+      cx_.copy(dst, src, bytes);
+      cx_.signal(sent);
+    }
+  }
+  ze_event_handle_t row_ev(uint32_t row, uint32_t u) const { return tp_->ev->handle(tp_->ev_off + row * tp_->units + u); }
   // The row split's second part (prefill_pair_tp, after both cards' tp_unit(u)): the wait for the peer's selection
   // rows, then the unit's attention and o_proj. Nothing when the unit was not a split QSA mixer.
   void tp_rest() {
@@ -171,12 +235,18 @@ class Walk {
               "a tensor-parallel chunk without the tp placement, the card's buffers or every layer's half");
       require(tp_->embed && tp_->ple_ptrs && tp_->fold[0] && tp_->fold[1] && tp_->peer_fold[0] && tp_->peer_fold[1] &&
                   tp_->yf && tp_->ev && tp_->units == 2 * d_.layers && tp_->ev->size() >= 2 * tp_->units,
-              "a tensor-parallel chunk without its embedding, PLE table, fold slots, down rows or events");
+              "a tensor-parallel chunk without its embedding, n-gram table, fold slots, down rows or events");
       require(!injected_ && !two_ && d_.forms.shared == model::Q4Form::Int4,
               "a tensor-parallel chunk runs the int4 shared expert and no injected selection");
       if (split_)
         require(tp_->rctl && tp_->peer_lists && tp_->ev->size() >= tp_->ev_off + 8 * tp_->units,
                 "a tensor-parallel chunk without its row Control, the peer's selection rows or their events");
+      if (rsplit_)
+        require(tp_rsplit_rows(C_) && tp_->x && tp_->peer_x && tp_->peer_H && !mtp_ &&
+                    (!taps_ || taps_->r0 >= tp_rows_cut(C_)) &&
+                    s_.y.size() >= size_t(C_) * d_.ple_e() * 2 && tp_->ev->size() >= tp_->ev_off + 16 * tp_->units,
+                "the gated residuals split by rows on a chunk without whole halves, its x rows, the peer's rows or the "
+                "events, or beside the head's pass or drafter taps before the cut");
     } else {
       require(part_.device == b_.device && part_.first == b_.placement.first(b_.device) &&
                   part_.end == b_.placement.end(b_.device),
@@ -261,7 +331,7 @@ class Walk {
             "a tiled GEMM's weight is not bf16 or does not fit the slab buffer");
     prefill::route_slab(cx_, kc_, w.mem.ptr(), N, K, s_.slab.as<uint16_t>());
     ++n_;
-    prefill::tiled_gemm(cx_, kc_, s_.slab.as<uint16_t>(), N, K, s_.x.as<uint16_t>(), rows_, out);
+    prefill::tiled_gemm(cx_, kc_, s_.slab.as<uint16_t>(), N, K, static_cast<const uint16_t*>(x_()), rows_, out);
     ++n_;
   }
   void linear(const loader::DeviceWeight& w, const void* x, void* out, uint32_t ld, bool bf16_out = false) {
@@ -308,16 +378,19 @@ class Walk {
   }
 
   // q4_hc_combine_norm(ctrl, H, src, inj, norm_w, xn) at M = the scratch's rows, grid (4, C): folds what is pending, then (norm)
-  // the grouped norm with `w`.
+  // the grouped norm with `w`. Under the row split this card's rows: H, the fold, inj and x from r0_, xn from row 0.
   void combine(HcSrc src, bool norm, const float* w) {
     const void* sp = H_();   // _X reads nothing
-    if (src == HcSrc::Embed) sp = s_.x.ptr();
-    if (src == HcSrc::Slices) sp = tp_ ? static_cast<const void*>(fold_) : s_.partials.ptr();   // S 1, or tp's two
+    if (src == HcSrc::Embed) sp = xo_();
+    // S 1, or tp's two (each slice at the walk's pitch R_: offset by the first row; the MoE's bf16, the mixers' fp32)
+    if (src == HcSrc::Slices) sp = tp_ ? static_cast<const void*>(fold_ + size_t(r0_) * d_.hidden) : s_.partials.ptr();
+    if (src == HcSrc::Halves) sp = reinterpret_cast<const uint16_t*>(fold_) + size_t(r0_) * d_.hidden;
     if (src == HcSrc::Y) sp = y_();
-    const std::string v =
-        tp_ && src == HcSrc::Slices ? kq::tp_pf_fold_variant(norm, R_) : kq::pf_hc_combine_norm_variant(src, norm, R_);
-    launch(kc_(v, "q4_hc_combine_norm"), d_.hc, rows_, 1,
-           {PtrArg(ctrl()), PtrArg(H_()), PtrArg(sp), PtrArg(inj_()),
+    const std::string v = tp_ && (src == HcSrc::Slices || src == HcSrc::Halves)
+                              ? kq::tp_pf_fold_variant(norm, R_, src == HcSrc::Halves)
+                              : kq::pf_hc_combine_norm_variant(src, norm, R_);
+    launch(kc_(v, "q4_hc_combine_norm"), d_.hc, rsplit_ ? mine_ : rows_, 1,
+           {PtrArg(ctrl()), PtrArg(Ho_()), PtrArg(sp), PtrArg(injo_()),
             PtrArg(w ? static_cast<const void*>(w) : s_.partials.ptr()), PtrArg(s_.xn.ptr())});
     prefill::profile_wait(cx_, Phase::kNorm);
     // layer pending_layer_'s output is H now (under tp the MoE's partials arrive as the fold)
@@ -355,6 +428,13 @@ class Walk {
     require(o.down_n == kq::kHcDownN, "the HC down||inject tiles are not {10240, 336}");
     combine(src_, true, reinterpret_cast<const float*>(at(block, o.norm)));
     src_ = HcSrc::None;
+    // the row split: the down, the activations and the up-mix over this card's rows (xn, down_f32 and h from row 0)
+    const struct Rows {
+      uint32_t& r;
+      const uint32_t was;
+      ~Rows() { r = was; }
+    } rows_back{rows_, rows_};
+    if (rsplit_) rows_ = mine_;
     slabs(false, at(block, o.down), nullptr, d_.hc_n(), o.down_n, s_.xn.ptr(), s_.down_f32.ptr(), kq::kPfHcDownLd,
           false, true);
     if (gemm) {
@@ -362,29 +442,31 @@ class Walk {
               "the prefill scratch does not hold the up-mix's activations (h) and sums (xg)");
       const std::string v = kq::pf_hc_up_gemm_variant(R_);
       launch(kc_(v, "q4_hc_up_act"), rows_, 1, 1,
-             {PtrArg(ctrl()), PtrArg(s_.down_f32.ptr()), PtrArg(s_.h.ptr()), PtrArg(inj_())});
+             {PtrArg(ctrl()), PtrArg(s_.down_f32.ptr()), PtrArg(s_.h.ptr()), PtrArg(injo_())});
       prefill::profile_wait(cx_, Phase::kNorm);
-      if (rows_ > prefill::kPfSmallMaxRows) {   // pf_gemm's tile: the fin in its epilogue (HC_FIN), x straight out
+      // pf_gemm's tile: the fin in its epilogue (HC_FIN), x straight out - under the row split at every half (whole
+      // 256-row tiles: the chunk's launch count is the unsplit walk's)
+      if (rows_ > prefill::kPfSmallMaxRows || rsplit_) {
         up_fin_gemm(at(block, o.up), v);
         return;
       }
       slabs(false, at(block, o.up), nullptr, 2 * kq::kHcLow, d_.hc_n(), s_.h.ptr(), s_.xg.ptr(), d_.hc_n(), false, false,
             &kc_(v, "q4_hc_up_slab_i8"));
       launch(kc_(v, "q4_hc_up_fin"), d_.hidden / 64, rows_, 1,
-             {PtrArg(ctrl()), PtrArg(s_.xg.ptr()), PtrArg(s_.xn.ptr()), PtrArg(s_.x.ptr())});
+             {PtrArg(ctrl()), PtrArg(s_.xg.ptr()), PtrArg(s_.xn.ptr()), PtrArg(xo_())});
       prefill::profile_wait(cx_, Phase::kNorm);
       return;
     }
     launch(kc_(kq::pf_hc_up_mix_variant(R_), "q4_hc_up_mix"), d_.hidden / kq::kPfHcUpCols,
            (rows_ + kq::kPfHcUpRows - 1) / kq::kPfHcUpRows, 1,
-           {PtrArg(ctrl()), PtrArg(s_.down_f32.ptr()), PtrArg(at(block, o.up)), PtrArg(s_.xn.ptr()), PtrArg(s_.x.ptr()),
-            PtrArg(inj_())});
+           {PtrArg(ctrl()), PtrArg(s_.down_f32.ptr()), PtrArg(at(block, o.up)), PtrArg(s_.xn.ptr()), PtrArg(xo_()),
+            PtrArg(injo_())});
     prefill::profile_wait(cx_, Phase::kNorm);
   }
 
   // The up linear in one slab (K 640 x 10240 bf16, 13 MB: one launch each, the GEMM's work-groups a full wave and more
   // where 1024-column slabs gave ten launches of 1-2 waves): its hi||lo slab (q4_hc_up_slab_i8, the UP_COL order), then
-  // pf_gemm_T0_HCFIN over the activations in h - x from xn.
+  // pf_gemm_T0_HCFIN over the activations in h - x from xn, the gate from the part's table (hc_sig).
   void up_fin_gemm(const void* up, const std::string& v) {
     const uint32_t K = 2 * kq::kHcLow, N = d_.hc_n();
     require(s_.slab.size() >= size_t(K) * N * 2, "the slab buffer does not hold the whole up linear");
@@ -394,8 +476,9 @@ class Walk {
     prefill::profile_wait(cx_, Phase::kSlabDequant);
     const uint64_t z = 0;
     launch(kc_(kernels::pf_gemm_hcfin_variant(wide_), "pf_gemm"), M / kernels::kPfGemmHcFinM, N / prefill::kPfGemmTile, 1,
-           {PtrArg(s_.h.ptr()), PtrArg(s_.slab.ptr()), PtrArg(s_.x.ptr()), arg_val(M), arg_val(K), arg_val(N), arg_val(K),
-            arg_val(N), arg_val(uint32_t(d_.hidden)), arg_val(z), arg_val(z), arg_val(z), PtrArg(s_.xn.ptr())});
+           {PtrArg(s_.h.ptr()), PtrArg(s_.slab.ptr()), PtrArg(xo_()), arg_val(M), arg_val(K), arg_val(N), arg_val(K),
+            arg_val(N), arg_val(uint32_t(d_.hidden)), arg_val(z), arg_val(z), arg_val(z), PtrArg(s_.xn.ptr()),
+            PtrArg(part_.hc_sig->ptr())});
     prefill::profile_wait(cx_, Phase::kSlabGemm);
   }
 
@@ -417,32 +500,35 @@ class Walk {
   // The PLE layer's prologue: materialise H (unless it landed so), the gather from host USM over the chunk, the
   // key||value projections, then gate / conv / ring (q4_pf_ple.cl: a row's conv never reads a ring slot this chunk
   // overwrites). The gated / gn rows live in xg's first 2 x [rows][10240] (xg is free outside the MoE).
+  // Under the row split the gather's e rows go to y (unused by tp) instead of x, whose peer rows the peer's next x copy
+  // may already be writing.
+  void* ple_e_() const { return rsplit_ ? s_.y.ptr() : x_(); }
   void ple(const loader::Q4Layer& L) {
     require(bool(L.ple), "the PLE layer holds no PLE block");
     if (src_ != HcSrc::None) {
       require(src_ == moe_src(), "the PLE prologue follows a MoE block");
-      combine(src_, false, nullptr);   // _Y_NN (tp: _S2_NN)
+      combine(src_, false, nullptr);   // _Y_NN (tp: _B2_NN)
     }
     const bool bf16s = m_.ple.scale == loader::Q4PleScale::Bf16;
-    require(!m_.ple.q.empty() || ple_stage_, "the PLE table's q rows are on the drive but the chunk has no staged rows");
-    // q4_ple_gather(ctrl, ids_ring, ptrs, consts, e, ids_out, ids) _PF, grid (16 heads, C): e into x; --ple-table ssd:
+    require(!m_.ple.q.empty() || ple_stage_, "the n-gram table's q rows are on the drive but the chunk has no staged rows");
+    // q4_ple_gather(ctrl, ids_ring, ptrs, consts, e, ids_out, ids) _PF, grid (16 heads, C): e into x; --n-gram-location ssd:
     // the staged form (+ the chunk's rows the engine read from the drive)
     l0::Kernel& pg = kc_(kq::pf_ple_gather_variant(bf16s, R_, ple_stage_ != nullptr), "q4_ple_gather");
     pg.indirect_host();   // the PLE table's host-USM ranges are reached through m_.ple.ptrs
     const void* ptrs = tp_ ? tp_->ple_ptrs : m_.ple.ptrs->ptr();
     if (ple_stage_)
       launch(pg, d_.ple_heads, C_, 1,
-             {PtrArg(ctrl()), PtrArg(b_.ple_ids_ring()), PtrArg(ptrs), PtrArg(b_.ple_consts.ptr()), PtrArg(s_.x.ptr()),
+             {PtrArg(ctrl()), PtrArg(b_.ple_ids_ring()), PtrArg(ptrs), PtrArg(b_.ple_consts.ptr()), PtrArg(ple_e_()),
               PtrArg(s_.ple_ids.ptr()), PtrArg(ids_), PtrArg(ple_stage_)});
     else
       launch(pg, d_.ple_heads, C_, 1,
-             {PtrArg(ctrl()), PtrArg(b_.ple_ids_ring()), PtrArg(ptrs), PtrArg(b_.ple_consts.ptr()), PtrArg(s_.x.ptr()),
+             {PtrArg(ctrl()), PtrArg(b_.ple_ids_ring()), PtrArg(ptrs), PtrArg(b_.ple_consts.ptr()), PtrArg(ple_e_()),
               PtrArg(s_.ple_ids.ptr()), PtrArg(ids_)});
     const loader::Q4PleOffsets o = loader::q4_ple_offsets(d_);
     require(o.norm_query == o.norm_key + size_t(d_.hc_n()) * 4 && o.norm_conv == o.norm_query + size_t(d_.hc_n()) * 4 &&
                 o.conv == o.norm_conv + size_t(d_.hc_n()) * 4,
             "the PLE block's norms / taps are not contiguous after norm_key (q4_pf_ple.cl indexes them so)");
-    slabs(false, at(*L.ple, o.kv), nullptr, d_.ple_e(), d_.ple_kv_n(), s_.x.ptr(), s_.partials.ptr(), pf_ld(d_.ple_kv_n()));
+    slabs(false, at(*L.ple, o.kv), nullptr, d_.ple_e(), d_.ple_kv_n(), ple_e_(), s_.partials.ptr(), pf_ld(d_.ple_kv_n()));
     void* gated = s_.xg.ptr();
     void* gn = at(s_.xg, size_t(R_) * d_.hc_n() * 2);
     const void* pw = at(*L.ple, o.norm_key);
@@ -469,7 +555,7 @@ class Walk {
     // A chunk past kPfSmallMaxRows rows (pf_gemm): the partials as the bf16 words gdn_chunk_q4's front and head round
     // them to (Ornith's gdn.cc qkvz_bf16) - bitwise, half the bytes. Shorter chunks keep fp32 (pf_gemm_small).
     const bool zb = rows_ > prefill::kPfSmallMaxRows;
-    linear(*L.gdn_qkvz, s_.x.ptr(), s_.partials.ptr(), pf_ld(c_.qkvz_n()), zb);
+    linear(*L.gdn_qkvz, x_(), s_.partials.ptr(), pf_ld(c_.qkvz_n()), zb);
     // a||b by the dense GEMM, rows at pitch kPfAbPitch (256) read by pf_gdn_gate's _AB256 build
     tiled_gemm(*L.gdn_ab, s_.ab.as<float>());
     const GdnScratchSizes g = gdn_scratch_sizes(R_);
@@ -504,9 +590,7 @@ class Walk {
             "the GDN scratch is not gdn_scratch_sizes'");   // a kPfC-row walk on a wider scratch: its first bytes
     gdn_chunk_q4(cx_, kc_, gb, pos_, C_);
     n_ += gdn_chunk_q4_launches();
-    linear(*L.gdn_out, s_.attn_out.ptr(), row_out(), pf_ld(d_.hidden));
-    src_ = HcSrc::Slices;
-    if (tp_) cross();
+    mixer_out(*L.gdn_out);
   }
 
   void qsa(uint32_t l, const loader::Q4Layer& L) {
@@ -527,7 +611,7 @@ class Walk {
   }
   // q||gate||k||v and the attention prep (q16, every row's K / V at its position).
   void qkv(uint32_t l, const loader::Q4Layer& L) {
-    linear(*L.qsa_qkvg, s_.x.ptr(), s_.partials.ptr(), pf_ld(c_.qkvg_n()));
+    linear(*L.qsa_qkvg, x_(), s_.partials.ptr(), pf_ld(c_.qkvg_n()));
     // pf_attn_prep(ctrl, qkv_partials, fa_small, rope, attn_q, attn_gate, kv_k, kv_v) q16 - grid (24 + 2, C); the gate
     // is read by pf_attn_gate straight from the partials (no attn_gate write)
     // d_.kv8: kv8.cl's PF = 1 writer - q16 the ROTATED q, K / V rotated int8 + their scales
@@ -555,7 +639,7 @@ class Walk {
   // or (the row split) this card's under its row Control, whose selection rows then go to the peer.
   void indexer(uint32_t l, const loader::Q4Layer& L) {
     const uint32_t qi = d_.qsa_before(l);
-    slabs(false, L.qsa_idx->mem.ptr(), nullptr, d_.hidden, d_.idx_n(), s_.x.ptr(), s_.idx_f32.ptr(), kq::kPfIdxLd);
+    slabs(false, L.qsa_idx->mem.ptr(), nullptr, d_.hidden, d_.idx_n(), x_(), s_.idx_f32.ptr(), kq::kPfIdxLd);
     const std::string qv = kq::pf_qsa_variant(R_);
     // q4_qsa_prep(ctrl, idx_f32, small, rope, idx_q, tail, idx_keys) _PF - grid (5, C)
     launch(kc_(qv, "q4_qsa_prep"), d_.idx_heads + 1, C_, 1,
@@ -649,9 +733,7 @@ class Walk {
     const std::string gv = tp_ ? kernels::pf_attn_variant(kq::kTpQHeads, kq::kTpKvHeads) : kq::pf_gate_q4_variant();
     launch(d_.kv8 ? kc_(kq::kv8_variant(gv), "pf_attn_gate_kv8") : kc_(gv, "pf_attn_gate"), c_.q_heads, C_, 1,
            {PtrArg(s_.o.ptr()), PtrArg(s_.partials.ptr()), PtrArg(s_.attn_out.ptr()), arg_val(uint32_t(R_ * d_.head_dim))});
-    linear(*L.qsa_o, s_.attn_out.ptr(), row_out(), pf_ld(d_.hidden));
-    src_ = HcSrc::Slices;
-    if (tp_) cross();
+    mixer_out(*L.qsa_o);
   }
 
   void moe(uint32_t l, const loader::Q4Layer& L) {
@@ -690,7 +772,7 @@ class Walk {
       require(s_.partials.size() >= size_t(R_) * (d_.hidden + d_.hidden / 64 * 4) &&
                   s_.xg.size() >= size_t(tmax) * kPfTm * (d_.hidden + d_.hidden / 64 * 4),
               "the int8 rows of the W4A8 gate||up do not fit the partials and xg");
-      launch(kc_(wv, "pf_quant_g64"), C_, 1, 1, {PtrArg(s_.x.ptr()), PtrArg(xq), PtrArg(xs_tok), arg_val(C_)});
+      launch(kc_(wv, "pf_quant_g64"), C_, 1, 1, {PtrArg(x_()), PtrArg(xq), PtrArg(xs_tok), arg_val(C_)});
       launch(kc_(wv, "pf_moe_gather_i8g"), tmax * kPfTm, 1, 1,
              {PtrArg(xq), PtrArg(xs_tok), PtrArg(s_.hdr.ptr()), PtrArg(s_.row_tok.ptr()), PtrArg(s_.xg.ptr()),
               PtrArg(xs_row)});
@@ -698,7 +780,7 @@ class Walk {
       // q4_pf_gather_routed(x, hdr, row_tok, xg) - grid (tmax x TM); the int4 shared expert's gate||up reads its
       // rows from x itself (the _SHX binaries), so the gather writes the routed rows only
       launch(kc_(v, "q4_pf_gather_routed"), tmax * kPfTm, 1, 1,
-             {PtrArg(s_.x.ptr()), PtrArg(s_.hdr.ptr()), PtrArg(s_.row_tok.ptr()), PtrArg(s_.xg.ptr())});
+             {PtrArg(x_()), PtrArg(s_.hdr.ptr()), PtrArg(s_.row_tok.ptr()), PtrArg(s_.xg.ptr())});
     }
     prefill::profile_wait(cx_, Phase::kMoeGather);
     {
@@ -713,13 +795,14 @@ class Walk {
       const bool tbl = L.expert_row != nullptr;
       const void* row = L.expert_row;
       if (staged(l)) {   // the read ahead: wait for the layer's copy, read through its staged row
+        ring_feed(true);
         cx_.wait_event(ring_->ev->handle(2 * (l - part_.first)));
         row = ring_->rows + size_t(l - part_.first) * 2 * d_.experts * 8;
       }
       const void* w_gu = tbl ? row : L.gate_up->ptr();
       const void* w_dn = tbl ? static_cast<const uint8_t*>(row) + size_t(d_.experts) * 8 : L.down->ptr();
       // tp: the card's half of every expert - gate||up 2560 x 640 (128 columns a work-group), the
-      // down over its K half into fp32 rows (yf), then the card's fp32 partial of the block's output
+      // down over its K half into bf16 rows (yf), then the card's partial of the block's output
       l0::Kernel& gu = kc_(tp_ ? kq::tp_pf_moe_gu_variant(tbl) : kq::pf_moe_gu_variant(tbl), "pf_moe_q4gemm");
       l0::Kernel& dn = kc_(tp_ ? kq::tp_pf_moe_dn_variant(tbl)
                                : kernels::pf_moe_q4gemm_variant(d_.moe_inter, d_.hidden, false, tbl),
@@ -729,10 +812,11 @@ class Walk {
         gu.indirect_host();
         dn.indirect_host();
       }
+      const uint16_t* sig = kc_.silu_table(cx_);   // the _SHX gate||up's SiLU table (SILU_SIG; W4A8 keeps the inline)
       if (w4a8) {   // the shared expert's items on the bf16 GEMM (a null W), the routed ones on W4A8 (a null W_sh)
         launch(gu, NG / gu_wg, ib, 1,
                {PtrArg(s_.items.ptr()), PtrArg(s_.xg.ptr()), PtrArg(nullptr),
-                PtrArg(L.shared->ptr()), PtrArg(s_.h.ptr()), PtrArg(s_.x.ptr()), PtrArg(s_.hdr.ptr())});
+                PtrArg(L.shared->ptr()), PtrArg(s_.h.ptr()), PtrArg(x_()), PtrArg(s_.hdr.ptr()), PtrArg(sig)});
         l0::Kernel& wk = kc_(wv, "pf_moe_w4a8");
         if (tbl) wk.indirect_host();
         launch(wk, NG / gu_wg, ib, 1,
@@ -741,7 +825,7 @@ class Walk {
       } else {
         launch(gu, NG / gu_wg, ib, 1,
                {PtrArg(s_.items.ptr()), PtrArg(s_.xg.ptr()), PtrArg(w_gu),
-                PtrArg(L.shared->ptr()), PtrArg(s_.h.ptr()), PtrArg(s_.x.ptr()), PtrArg(s_.hdr.ptr())});
+                PtrArg(L.shared->ptr()), PtrArg(s_.h.ptr()), PtrArg(x_()), PtrArg(s_.hdr.ptr()), PtrArg(sig)});
       }
       prefill::profile_wait(cx_, Phase::kMoeGemm);
       launch(dn, d_.hidden / kernels::pf_moe::kQ4WgN, ib, 1,
@@ -755,13 +839,14 @@ class Walk {
       }
     }
     if (tp_) {
-      // q4_pf_moe_combine_f32(route, hdr, pair_row, yf, out, C) - grid (2560 / 256, C): the card's fp32 partial into its
+      // q4_pf_moe_combine_tp(route, hdr, pair_row, yf, out, C) - grid (2560 / 512, C): the card's bf16 partial into its
       // fold slice, then the crossing
-      launch(kc_(kq::tp_pf_combine_variant(), "q4_pf_moe_combine_f32"), d_.hidden / kq::kPfCombineF32Cols, C_, 1,
-             {PtrArg(rt), PtrArg(s_.hdr.ptr()), PtrArg(s_.pair_row.ptr()), PtrArg(tp_->yf), PtrArg(row_out()), arg_val(C_)});
+      launch(kc_(kq::tp_pf_combine_variant(), "q4_pf_moe_combine_tp"), d_.hidden / kq::kPfCombineCols, C_, 1,
+             {PtrArg(rt), PtrArg(s_.hdr.ptr()), PtrArg(s_.pair_row.ptr()), PtrArg(tp_->yf), PtrArg(row_out(true)),
+              arg_val(C_)});
       prefill::profile_wait(cx_, Phase::kMoeCombine);
-      src_ = HcSrc::Slices;
-      cross();
+      src_ = HcSrc::Halves;
+      cross(true);
       return;
     }
     // q4_pf_moe_combine(route, hdr, pair_row, y, out, C) - grid (2560 / 512, C): the block's y (NOT folded into H)
@@ -771,27 +856,44 @@ class Walk {
     src_ = HcSrc::Y;
   }
 
+  // A mixer's row-parallel linear (out_proj / o_proj) into the unit's output. tp: past kPfSmallMaxRows rows the card's
+  // partial rounded once to bf16, as the MoE's (half the bytes to write, cross and fold; the small-M GEMM writes fp32
+  // only), then the crossing.
+  void mixer_out(const loader::DeviceWeight& w) {
+    const bool halves = tp_ && rows_ > prefill::kPfSmallMaxRows;
+    linear(w, s_.attn_out.ptr(), row_out(halves), pf_ld(d_.hidden), halves);
+    src_ = halves ? HcSrc::Halves : HcSrc::Slices;
+    if (tp_) cross(halves);
+  }
+
   // --- the crossing (qwen4exp_prefill.h, Q4TpPrefill) --------------------------------------------
-  HcSrc moe_src() const { return tp_ ? HcSrc::Slices : HcSrc::Y; }
+  HcSrc moe_src() const { return tp_ ? HcSrc::Halves : HcSrc::Y; }
   // Where a row-parallel unit's output goes: the partials (one card), or this card's slice of the unit's fold slot.
-  void* row_out() const {
-    return tp_ ? tp_->fold[unit_ & 1u] + size_t(tp_->rank) * R_ * d_.hidden : s_.partials.ptr();
+  // `halves`: tp's MoE, whose slices are bf16 (the slot's first half).
+  void* row_out(bool halves = false) const {
+    if (!tp_) return s_.partials.ptr();
+    const size_t off = size_t(tp_->rank) * R_ * d_.hidden;
+    return halves ? static_cast<void*>(reinterpret_cast<uint16_t*>(tp_->fold[unit_ & 1u]) + off)
+                  : static_cast<void*>(tp_->fold[unit_ & 1u] + off);
   }
   // This card's slice into the peer's slot and sent(rank, u); tp_wait appends the wait for the peer's, after the
   // peer's unit u has been appended (prefill_pair_tp), and points the next combine at the slot.
   // with the card's copy-engine list the compute list signals ready(rank, u) and the copy runs there
   // after it, beside the next unit's compute (the pair's other chunk), signalling sent(rank, u).
-  void cross() {
+  void cross(bool halves = false) {
     const uint32_t u = unit_++, r = tp_->rank;
     require(u < tp_->units, "more row-parallel units than 2 x layers");
-    const size_t off = size_t(r) * R_ * d_.hidden;
-    float* dst = tp_->peer_fold[u & 1u] + off;
-    const float* src = tp_->fold[u & 1u] + off;
-    const size_t bytes = size_t(C_) * d_.hidden * 4;
+    // the row split: only the peer's rows of this card's slice (the peer folds those, this card its own)
+    const uint32_t p0 = !rsplit_ ? 0 : r == 1 ? 0 : tp_rows_cut(C_), pn = rsplit_ ? C_ - mine_ : C_;
+    const size_t e = halves ? 2 : 4, off = (size_t(r) * R_ + p0) * d_.hidden * e;   // bytes: the slices' element size
+    void* dst = reinterpret_cast<uint8_t*>(tp_->peer_fold[u & 1u]) + off;
+    const void* src = reinterpret_cast<const uint8_t*>(tp_->fold[u & 1u]) + off;
+    const size_t bytes = size_t(pn) * d_.hidden * e;
     if (tp_->bcs) {
       ze_event_handle_t ready = tp_->ev->handle(tp_->ev_off + (2 + r) * tp_->units + u);
       cx_.signal(ready);
       ZE_CHECK(zeCommandListAppendMemoryCopy(tp_->bcs, dst, src, bytes, sent(r, u), 1, &ready));
+      ring_feed();
     } else {
       cx_.copy(dst, src, bytes);
       cx_.signal(sent(r, u));
@@ -806,11 +908,35 @@ class Walk {
     if (!staged(l)) return;
     const uint32_t i = l - part_.first;
     const std::vector<Q4PfRingSeg>& segs = ring_->segs[i];
+    if (ring_->defer && wait) {   // tp: in pieces, each after a crossing (ring_feed)
+      std::deque<Q4PfRingPiece>& q = *ring_->defer;
+      const size_t at = q.size();
+      for (const Q4PfRingSeg& g : segs)
+        for (size_t o = 0; o < g.bytes; o += kRingPiece)
+          q.push_back({static_cast<uint8_t*>(ring_->stage[i & 1u]) + g.off + o, static_cast<const uint8_t*>(g.src) + o,
+                       std::min(kRingPiece, g.bytes - o), nullptr, nullptr});
+      q[at].wait = wait;
+      q.back().done = ring_->ev->handle(2 * i);
+      return;
+    }
     for (size_t k = 0; k < segs.size(); ++k) {
       const bool first = k == 0, last = k + 1 == segs.size();
       ZE_CHECK(zeCommandListAppendMemoryCopy(ring_->list, static_cast<uint8_t*>(ring_->stage[i & 1u]) + segs[k].off,
                                              segs[k].src, segs[k].bytes, last ? ring_->ev->handle(2 * i) : nullptr,
                                              first && wait ? 1 : 0, first && wait ? &wait : nullptr));
+    }
+  }
+  // The deferred pieces onto the crossing list after a crossing: up to kRingPiece bytes, or (`all`) every one - before
+  // a staged layer's wait, so its copy is on a list.
+  static constexpr size_t kRingPiece = size_t{24} << 20;
+  void ring_feed(bool all = false) {
+    if (!ring_ || !ring_->defer) return;
+    std::deque<Q4PfRingPiece>& q = *ring_->defer;
+    for (size_t sent = 0; !q.empty() && (all || sent < kRingPiece); q.pop_front()) {
+      Q4PfRingPiece& p = q.front();
+      ZE_CHECK(zeCommandListAppendMemoryCopy(tp_->bcs, p.dst, p.src, p.bytes, p.done, p.wait ? 1 : 0,
+                                             p.wait ? &p.wait : nullptr));
+      sent += p.bytes;
     }
   }
   void ring_begin() {
@@ -821,6 +947,11 @@ class Walk {
   // the pair's first, Q4PfOwnRows) and its MoE output (pp's pair: the first chunk's own).
   void* H_() const { return tp_ && tp_->H ? tp_->H : own_ ? own_->H : s_.H.ptr(); }
   void* inj_() const { return tp_ && tp_->inj ? tp_->inj : own_ ? own_->inj : s_.inj.ptr(); }
+  // The chunk's x (tp: its own, Q4TpPrefill::x); and this card's rows of x, H and inj (from r0_: the split's)
+  void* x_() const { return tp_ && tp_->x ? tp_->x : s_.x.ptr(); }
+  uint8_t* xo_() const { return static_cast<uint8_t*>(x_()) + size_t(r0_) * d_.hidden * 2; }
+  uint8_t* Ho_() const { return static_cast<uint8_t*>(H_()) + size_t(r0_) * d_.hc_n() * 2; }
+  uint8_t* injo_() const { return static_cast<uint8_t*>(inj_()) + size_t(r0_) * d_.hc * 4; }
   void* y_() const { return own_ ? own_->y : s_.y.ptr(); }
   // QSA layer qi's selection rows: the injected ones, the pair's second chunk's one layer (tp), or the scratch's.
   void* lists_(uint32_t qi) const {
@@ -855,7 +986,7 @@ class Walk {
   void mtp_pass() {
     Qwen4ExpMtpBuffers& mb = *mtp_->bufs;
     const size_t row = size_t(d_.hc_n()) * 2;
-    combine(moe_src(), false, nullptr);   // _Y_NN (tp: _S2_NN): the chunk's pre-mixer H (R_{pos} .. R_{pos+C-1})
+    combine(moe_src(), false, nullptr);   // _Y_NN (tp: _B2_NN): the chunk's pre-mixer H (R_{pos} .. R_{pos+C-1})
     cx_.copy(at(*mtp_->R, 0), mb.hh_row(0), row);                       // R_{pos-1}
     cx_.copy(at(*mtp_->R, row), H_(), size_t(C_) * row);          // rows 1..C
     const uint32_t rows = mtp_prefill_rows(pos_, C_), r0 = C_ - rows;   // pos 0: no R_{-1}, the head starts at row 1
@@ -887,9 +1018,9 @@ class Walk {
       rows_ = C_;
       // the k||v columns of q||gate||k||v only (the K / V the head attends later), the indexer
       require(d_.q_n() * 2 % kPfSlab == 0, "q||gate is not whole slabs");
-      bf16_cols(L.qsa_qkvg->mem.ptr(), d_.hidden, d_.qkvg_n(), 2 * d_.q_n(), d_.qkvg_n(), rows, s_.x.ptr(), part,
+      bf16_cols(L.qsa_qkvg->mem.ptr(), d_.hidden, d_.qkvg_n(), 2 * d_.q_n(), d_.qkvg_n(), rows, x_(), part,
                 pf_ld(d_.qkvg_n()));
-      bf16_cols(L.qsa_idx->mem.ptr(), d_.hidden, d_.idx_n(), 0, d_.idx_n(), rows, s_.x.ptr(), s_.idx_f32.ptr(), kq::kPfIdxLd);
+      bf16_cols(L.qsa_idx->mem.ptr(), d_.hidden, d_.idx_n(), 0, d_.idx_n(), rows, x_(), s_.idx_f32.ptr(), kq::kPfIdxLd);
       // pf_attn_prep(ctrl, qkv_partials, fa_small, rope, attn_q, attn_gate, kv_k, kv_v) q16 _KVO - grid (2, rows): the
       // head's K / V at its positions; the kv heads only (the q heads' rows went to q16, which nothing reads)
       if (d_.kv8)   // kv8.cl's writer, the kv heads only (_KVO), and the scales
@@ -932,7 +1063,7 @@ class Walk {
   const Q4PfRing* ring_;            // the host-memory experts read ahead, or null (read in place)
   const Q4PfOwnRows* own_;          // the pp pair's first chunk's own rows, or null (the scratch's)
   const Q4PfTaps* taps_;            // the drafter's taps of this chunk, or null
-  const void* ple_stage_;           // --ple-table ssd: the chunk's staged PLE q rows ([C][16][160], host), or null
+  const void* ple_stage_;           // --n-gram-location ssd: the chunk's staged PLE q rows ([C][16][160], host), or null
   int pending_layer_ = -1;          // the layer whose output the next combine of a MoE's y materialises
   const bool split_;                // tp: the indexer split by rows on this chunk (tp_split_rows)
   bool attend_ = false;             // tp: the unit's QSA layer attends in tp_rest, after the peer's selection rows
@@ -942,6 +1073,10 @@ class Walk {
   uint32_t rows_;                   // the rows a combine / up_mix / linear covers: C, or the head's rows
   const uint32_t R_;                // the scratch's chunk rows (kPfC or kPfCWide): every [rows] stride, the M builds
   const bool wide_;                 // a chunk past kPfC rows - the block-store slabs, pf_gemm_T0_R
+  // tp: the gated residuals split by rows (Q4TpChunk::rsplit) - this card's first row and rows of the chunk (0 and C
+  // without the split); its fold, norm and up-mix cover those, the blocks every row
+  const bool rsplit_;
+  const uint32_t r0_, mine_;
   HcSrc src_ = HcSrc::None;
   size_t n_ = 0;
 };
@@ -990,13 +1125,17 @@ size_t Qwen4ExpPrefillScratch::bytes() const { return gs::buffer_bytes<l0::Mem, 
 void prefill_chunk(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefillScratch& s, const loader::Q4LoadedModel& m,
                    const loader::Q4DevicePart& part, Qwen4ExpBuffers& b, uint32_t pos, uint32_t C,
                    const l0::Mem* injected, bool two_cards, const Qwen4ExpMtpPrefill* mtp, const Control* ctl,
-                   const uint32_t* ids, const Q4PfRing* ring, const Q4PfTaps* taps, const void* ple_stage) {
-  Walk(cx, kc, s, m, part, b, pos, C, injected, two_cards, mtp, ctl, ids, nullptr, ring, nullptr, taps, ple_stage).run();
+                   const uint32_t* ids, const Q4PfRing* ring, const Q4PfTaps* taps, const void* ple_stage,
+                   uint32_t rows) {
+  Walk(cx, kc, s, m, part, b, pos, C, injected, two_cards, mtp, ctl, ids, nullptr, ring, nullptr, taps, ple_stage, false,
+       rows)
+      .run();
 }
 
 void prefill_pair_pp(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefillScratch& s,
                      const loader::Q4LoadedModel& m, const loader::Q4DevicePart& part, Qwen4ExpBuffers& b,
-                     bool two_cards, const std::array<Q4PfChunk, 2>& chunks, uint32_t n) {
+                     bool two_cards, const std::array<Q4PfChunk, 2>& chunks, uint32_t n,
+                     const std::function<void(uint32_t h, uint32_t l)>& before) {
   if (n == 0 || n > 2) throw std::runtime_error("runtime::qwen4exp::prefill_pair_pp: " + std::to_string(n) + " chunks");
   if (n == 2 && (!chunks[0].own || chunks[1].own || (chunks[0].ring == nullptr) != (chunks[1].ring == nullptr)))
     throw std::runtime_error("runtime::qwen4exp::prefill_pair_pp: the pair's first chunk keeps its own rows, the second "
@@ -1005,18 +1144,23 @@ void prefill_pair_pp(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPre
   for (uint32_t h = 0; h < n; ++h) {
     const Q4PfChunk& c = chunks[h];
     w[h].emplace(cx, kc, s, m, part, b, c.pos, c.C, c.injected, two_cards, c.mtp, c.ctl, c.ids, nullptr, c.ring,
-                 c.own, c.taps, c.ple_stage);
+                 c.own, c.taps, c.ple_stage, false, c.rows);
   }
   for (uint32_t l = part.first; l < part.end; ++l)
     for (uint32_t h = 0; h < n; ++h) {
+      if (before) before(h, l);
       if (l == part.first) w[h]->begin();   // the embedding rows into the scratch's x, read by this chunk's layer alone
       w[h]->pp_layer(l);
     }
-  for (uint32_t h = 0; h < n; ++h) w[h]->end();
+  for (uint32_t h = 0; h < n; ++h) {
+    if (before) before(h, part.end);
+    w[h]->end();
+  }
 }
 
 void prefill_pair_tp(const loader::Q4LoadedModel& m, const std::array<std::array<Q4TpChunk, 2>, kTpPfChunks>& chunks,
-                     const uint32_t* pos, const uint32_t* C, uint32_t n) {
+                     const uint32_t* pos, const uint32_t* C, uint32_t n,
+                     const std::function<void(uint32_t h, uint32_t r, uint32_t u, bool ple)>& before) {
   if (n == 0 || n > kTpPfChunks)
     throw std::runtime_error("runtime::qwen4exp::prefill_pair_tp: " + std::to_string(n) + " chunks");
   std::array<std::array<std::optional<Walk>, 2>, kTpPfChunks> w;
@@ -1027,28 +1171,74 @@ void prefill_pair_tp(const loader::Q4LoadedModel& m, const std::array<std::array
         throw std::runtime_error("runtime::qwen4exp::prefill_pair_tp: chunk " + std::to_string(h) + ", card " +
                                  std::to_string(r));
       w[h][r].emplace(*k.cx, *k.kc, *k.s, m, *k.part, *k.b, pos[h], C[h], nullptr, false, k.mtp, k.ctl, k.ids, k.tp,
-                      k.ring, nullptr, k.taps, k.ple_stage);
+                      k.ring, nullptr, k.taps, k.ple_stage, k.rsplit);
+      if (k.rsplit != chunks[0][0].rsplit)
+        throw std::runtime_error("runtime::qwen4exp::prefill_pair_tp: the row split is the whole set's or none's");
     }
   // From one host thread, a unit at a time (Q4TpChunk's rule): for unit u, chunk A then chunk B on each card,
   // each preceded by its wait for the chunk's crossing of unit u - 1 (appended after the peer's copy that signals it).
   const uint32_t units = chunks[0][0].tp->units;
-  for (uint32_t u = 0; u < units; ++u)
-    for (uint32_t h = 0; h < n; ++h) {
+  if (chunks[0][0].rsplit) {   // the stages (qwen4exp_prefill.h)
+    const auto gated = [&](uint32_t h, uint32_t u) {
       for (uint32_t r = 0; r < 2; ++r) {
         if (u == 0)
-          w[h][r]->tp_begin();   // the embedding rows into the scratch's x, read by this chunk's unit 0 alone
+          w[h][r]->tp_begin();
         else
           w[h][r]->tp_wait();
-        w[h][r]->tp_unit(u);
       }
-      for (uint32_t r = 0; r < 2; ++r) w[h][r]->tp_rest();   // the row split's waits, after both copies
-    }
+      for (uint32_t r = 0; r < 2; ++r) w[h][r]->tp_pre(u);
+      for (uint32_t r = 0; r < 2; ++r) {
+        if (before) before(h, r, u, true);
+        w[h][r]->tp_hc(u);
+      }
+    };
+    const auto block = [&](uint32_t h, uint32_t u) {
+      for (uint32_t r = 0; r < 2; ++r) {
+        if (before) before(h, r, u, false);
+        w[h][r]->tp_block(u);
+      }
+      for (uint32_t r = 0; r < 2; ++r) w[h][r]->tp_rest();
+    };
+    // chunk i's gated residual of unit u, then the block of chunk i - k (of unit u, or of u - 1 for the chunks past
+    // i): a chunk's x crosses beside the next k gated residuals and k - 1 blocks, its partial beside the other chunks'
+    // n - k; each layer's blocks stay in chunk order (its state), as do the PLE layer's gated residuals (its ring).
+    // k 1: the partial (twice x's bytes) gets the longer wait
+    const uint32_t k = n > 1 ? 1 : 0;
+    for (uint32_t u = 0; u < units; ++u)
+      for (uint32_t i = 0; i < n; ++i) {
+        gated(i, u);
+        if (i >= k)
+          block(i - k, u);
+        else if (u > 0)
+          block(i + n - k, u - 1);
+      }
+    for (uint32_t i = n - k; i < n; ++i) block(i, units - 1);
+  } else {
+    for (uint32_t u = 0; u < units; ++u)
+      for (uint32_t h = 0; h < n; ++h) {
+        for (uint32_t r = 0; r < 2; ++r) {
+          if (before) {
+            before(h, r, u, true);
+            before(h, r, u, false);
+          }
+          if (u == 0)
+            w[h][r]->tp_begin();   // the embedding rows into the chunk's x, read by this chunk's unit 0 alone
+          else
+            w[h][r]->tp_wait();
+          w[h][r]->tp_unit(u);
+        }
+        for (uint32_t r = 0; r < 2; ++r) w[h][r]->tp_rest();   // the row split's waits, after both copies
+      }
+  }
   for (uint32_t h = 0; h < n; ++h)
     for (uint32_t r = 0; r < 2; ++r) {
+      if (before) before(h, r, units, false);
       w[h][r]->tp_wait();
       w[h][r]->tp_end();
     }
 }
+
+bool tp_rsplit_rows(uint32_t C) { return C >= 1024 && C % 512 == 0; }
 
 namespace {
 // The final mixer's down GEMV over the last row's xn -> b.down_f32 (M 1): q4_hc_down_i8 over the int8 form.
@@ -1110,15 +1300,17 @@ void prefill_head_tp(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPre
   if (b.partials.size() < size_t(2) * d.hidden * 4)
     throw std::runtime_error("runtime::qwen4exp::prefill_head_tp: the card's partials do not hold two rows");
   const loader::Q4HcOffsets o = loader::q4_hc_offsets(d, false);
-  // the last row of both slices side by side: combine _S2 at M = 1 reads [2][1][2560]
-  const size_t row = size_t(d.hidden) * 4;
+  // the last row of both slices side by side: combine _B2 at M = 1 reads [2][1][2560] (the last unit is a MoE block:
+  // its bf16 partials)
+  const size_t row = size_t(d.hidden) * 2;
   if (R_last) {   // the head's card: the materialised row, nothing pending
     cx.launch(kc(kq::hc_combine_norm_variant(1, HcSrc::None, 0, true), "q4_hc_combine_norm"), d.hc, 1, 1,
               {PtrArg(b.control.ptr()), PtrArg(R_last), PtrArg(R_last), PtrArg(b.inj.ptr()),
                PtrArg(at(*part.final_mixer, o.norm)), PtrArg(b.xn.ptr())});
   } else {
   for (uint32_t q = 0; q < 2; ++q)
-    cx.copy(static_cast<uint8_t*>(b.partials.ptr()) + q * row, fold + (size_t(q) * rows + last_row) * d.hidden, row);
+    cx.copy(static_cast<uint8_t*>(b.partials.ptr()) + q * row,
+            reinterpret_cast<const uint16_t*>(fold) + (size_t(q) * rows + last_row) * d.hidden, row);
   cx.launch(kc(kq::tp_head_fold_variant(), "q4_hc_combine_norm"), d.hc, 1, 1,
             {PtrArg(b.control.ptr()), PtrArg(static_cast<const uint8_t*>(H ? H : s.H.ptr()) + size_t(last_row) * d.hc_n() * 2),
              PtrArg(b.partials.ptr()),
@@ -1164,7 +1356,6 @@ Q4PfRingState::Q4PfRingState(l0::Context& c, const loader::Q4DevicePart& part, c
   E = card.experts;
   gu = loader::q4_gate_up_block_bytes(card);
   dn = loader::q4_down_block_bytes(card);
-  for (auto& b : stage) b = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, kPfRingBytes);
   std::vector<uint64_t> t(size_t(n) * 2 * E);
   l0::CmdList imm = l0::CmdList::immediate(ctx);
   imm.copy(t.data(), part.layers[0].expert_row, t.size() * 8);   // the table is one allocation, layer-major
@@ -1177,7 +1368,10 @@ Q4PfRingState::Q4PfRingState(l0::Context& c, const loader::Q4DevicePart& part, c
     if (!L.mirror) continue;
     mirror[i] = L.mirror->ptr();
     mirror_bytes[i] = L.mirror->size();
+    buffer = std::max(buffer, mirror_bytes[i]);
   }
+  if (buffer > 0)
+    for (auto& b : stage) b = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, buffer);
   for (uint32_t L = 0; L < 5; ++L) plan(L, t);   // no lend yet: every level the load's table
   rows = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, t.size() * 8);
   imm.copy(rows->ptr(), rows_at[0].data(), t.size() * 8);
@@ -1191,8 +1385,8 @@ Q4PfRingState::Q4PfRingState(l0::Context& c, const loader::Q4DevicePart& part, c
   qd.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
   ZE_CHECK(zeCommandListCreateImmediate(ctx.handle(), ctx.device(), &qd, &list));
 }
-// The level's staged rows over `t`: each layer's blocks the table reads from its mirror, in mirror order, as long as
-// they fit the buffer, moved into it; the contiguous ones copied as one run.
+// The level's staged rows over `t`: each layer's blocks the table reads from its mirror, in mirror order, moved into
+// the buffer (it holds the whole mirror); the contiguous ones copied as one run.
 void Q4PfRingState::plan(uint32_t lv, std::vector<uint64_t> t) {
   std::vector<std::vector<Q4PfRingSeg>>& segs = segs_at[lv];
   segs.assign(mirror.size(), {});
@@ -1208,7 +1402,7 @@ void Q4PfRingState::plan(uint32_t lv, std::vector<uint64_t> t) {
     size_t off = 0;
     for (const auto& [a, e] : host) {
       const size_t b = e < E ? gu : dn;
-      if (off + b > kPfRingBytes) break;
+      contract_assert(off + b <= buffer);   // a layer's mirror fits a stage
       if (!segs[i].empty() && reinterpret_cast<uint64_t>(segs[i].back().src) + segs[i].back().bytes == a)
         segs[i].back().bytes += b;
       else
@@ -1234,10 +1428,12 @@ Q4PfRingState::~Q4PfRingState() {
     zeCommandListDestroy(list);
   }
 }
-Q4PfRing Q4PfRingState::view(bool issue_first, bool issue_rest) const {
+Q4PfRing Q4PfRingState::view(bool issue_first, bool issue_rest, bool deferred) {
   Q4PfRing r;
-  r.stage[0] = stage[0]->ptr();
-  r.stage[1] = stage[1]->ptr();
+  if (deferred) r.defer = &defer;
+  if (issue_first) defer.clear();   // a set's walk consumes its own pieces: none left but a failed walk's
+  r.stage[0] = stage[0] ? stage[0]->ptr() : nullptr;
+  r.stage[1] = stage[1] ? stage[1]->ptr() : nullptr;
   r.rows = rows->as<uint8_t>();
   r.segs = segs_at[level < 5 ? level : 0].data();
   r.list = list;
@@ -1380,12 +1576,31 @@ const std::vector<uint64_t>& Q4LendState::rows() const { return at[level_]; }
 
 std::vector<Q4LendState::Region> lend_regions(const Qwen4ExpPrefillScratch& s, const Q4PfRingState* ring) {
   std::vector<Q4LendState::Region> r;
-  if (ring)
+  if (ring && ring->buffer > 0)
     for (const auto& b : ring->stage) r.push_back({b->ptr(), b->size(), true});
   r.push_back({s.w.ptr(), s.w.size(), true});
   for (const l0::Mem* m : {&s.xg, &s.h, &s.partials, &s.slab, &s.gdn, &s.o, &s.q16, &s.attn_out, &s.idx_f32, &s.xn,
                            &s.x, &s.down_f32, &s.y})
     r.push_back({m->ptr(), m->size()});
+  return r;
+}
+
+std::vector<Q4LendState::Region> lend_tail_regions(const std::vector<Q4WalkBytes>& bufs,
+                                                   std::vector<Q4LendState::Region> base) {
+  const auto page = [](size_t b) { return (b + 4095) & ~size_t(4095); };
+  std::vector<Q4LendState::Region> r;
+  for (const Q4WalkBytes& w : bufs)
+    if (w.m->size() > page(w.wide))
+      r.push_back({static_cast<uint8_t*>(w.m->ptr()) + page(w.wide), w.m->size() - page(w.wide), false, false, true});
+  for (const Q4WalkBytes& w : bufs) {
+    const size_t to = std::min(w.m->size(), page(w.wide));
+    if (to > page(w.narrow)) r.push_back({static_cast<uint8_t*>(w.m->ptr()) + page(w.narrow), to - page(w.narrow), false, true});
+  }
+  for (Q4LendState::Region g : base) {
+    for (const Q4WalkBytes& w : bufs)
+      if (w.m->ptr() == g.ptr) g.bytes = std::min(g.bytes, w.narrow);
+    r.push_back(g);
+  }
   return r;
 }
 

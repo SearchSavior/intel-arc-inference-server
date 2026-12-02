@@ -90,9 +90,10 @@ inline constexpr unsigned kP10 = 27, kP11 = 28;   // diagnostics: p of rank 9 an
 //   Slices  the mixer's GEMV split-K slices: y = rne(sum_s slices[s]) (S 4 int4, S 1 bf16)
 //   Y       the MoE block's bf16 output
 //   None    nothing pending (H materialised: after the PLE block, or the hand-off's landing)
-enum class HcSrc { Embed, Slices, Y, None };
+//   Halves  a tensor-parallel MoE block's two bf16 partials: y = rne(sum_s f32(slices[s])) (S 2)
+enum class HcSrc { Embed, Slices, Y, None, Halves };
 inline std::string m_(unsigned M) { return "_M" + std::to_string(M); }
-// "q4_hc_combine_norm_M1_E" | "_S4" | "_S1" | "_Y" | "_X", + "_NN" without the norm (combine only).
+// "q4_hc_combine_norm_M1_E" | "_S4" | "_S1" | "_Y" | "_X" | "_B2", + "_NN" without the norm (combine only).
 inline std::string hc_combine_norm_variant(unsigned M, HcSrc src, unsigned S, bool norm) {
   std::string v = "q4_hc_combine_norm" + m_(M);
   switch (src) {
@@ -100,6 +101,7 @@ inline std::string hc_combine_norm_variant(unsigned M, HcSrc src, unsigned S, bo
     case HcSrc::Slices: v += "_S" + std::to_string(S); break;
     case HcSrc::Y: v += "_Y"; break;
     case HcSrc::None: v += "_X"; break;
+    case HcSrc::Halves: v += "_B" + std::to_string(S); break;
   }
   return norm ? v : v + "_NN";
 }
@@ -120,7 +122,7 @@ inline std::string hc_down_i8_variant(unsigned M, bool inject, bool act = false)
          std::to_string(kHcDownI8Ks) + (act ? "_A" : "");
 }
 // q4_ple.cl: the gather by the table's scale dtype (bf16 the default file), the block, the check. `staged`: the q
-// rows the host staged (--ple-table ssd, _ST; bf16 scales only).
+// rows the host staged (--n-gram-location ssd, _ST; bf16 scales only).
 inline std::string ple_gather_variant(unsigned M, bool bf16_scale, bool staged = false) {
   return "q4_ple_gather" + m_(M) + (bf16_scale ? "_BF16" : "_F32") + (staged ? "_ST" : "");
 }
@@ -295,7 +297,7 @@ inline std::vector<std::string> decode_variants(bool int8_head, bool ple_bf16_sc
       moe_variant(1, false, true),         // the expert tier's table form
       expert_check_variant(),              // its load check (engine construction, not the list)
       ple_gather_variant(1, ple_bf16_scale),
-      ple_gather_variant(1, true, true),   // --ple-table ssd: the host-staged rows (bf16 scales only)
+      ple_gather_variant(1, true, true),   // --n-gram-location ssd: the host-staged rows (bf16 scales only)
       ple_block_variant(1),
       ple_kv_variant(),
       lm_head_variant(int8_head),
@@ -335,8 +337,8 @@ inline constexpr unsigned kPfC = 2048, kPfCWide = 4096, kPfCMax = 16384, kPfTm =
 inline constexpr size_t kPfBatchBytes = size_t(512) << 20;   // gate||up: 513 blocks of 6,553,600 B, 81 a batch, 7
                                                              // batches; down: 3,276,800 B, 163 a batch, 4 (derived)
 inline constexpr unsigned kPfSortWg = 256, kPfGatherWg = 64, kPfDequantWg = 16;
-// hidden columns a combine work-group - q4_pf_moe_combine 64 lanes x 8, q4_pf_moe_combine_f32 64 x 4
-inline constexpr unsigned kPfCombineCols = 512, kPfCombineF32Cols = 256;
+// hidden columns a combine work-group - q4_pf_moe_combine and q4_pf_moe_combine_tp 64 lanes x 8
+inline constexpr unsigned kPfCombineCols = 512;
 inline constexpr unsigned kPfKt = 32, kPfSparseWg = 32;      // q4_pf_sparse_attn: list entries a tile, 2 sub-groups
 inline constexpr unsigned kPfPleWg = 256, kPfRingWg = 128;   // q4_pf_ple_*; q4_qsa_ring (= kPrepWg)
 inline constexpr unsigned kPfIdxLd = 768;                    // the indexer GEMM's row pitch: pf_ld(640)
@@ -389,9 +391,13 @@ inline std::string pf_hc_up_mix_variant(unsigned C = kPfC, bool hc8 = true) {
 inline std::string pf_hc_up_gemm_variant(unsigned C = kPfC) {
   return "q4_hc_up_gemm" + m_(C) + "_D" + std::to_string(kPfHcDownLd);
 }
-// "q4_qsa_M2048_T512_W1024_PF_I4H" (bf16: the reference form without the suffix)
+// "q4_qsa_M2048_T512_W256_PF_I4H" (bf16: the reference form without the suffix). The prompt pass selects with 256
+// lanes a row (decode's one row keeps kSelectWg): the same lists, 0.31-0.40x the time at an 8192-row chunk 8-32k
+// deep, 0.72x at 128k (probe_qsa_select).
+inline constexpr unsigned kPfSelectWg = 256;
 inline std::string pf_qsa_variant(unsigned C = kPfC, bool bf16 = false) {
-  return qsa_variant(C, true) + "_PF" + (bf16 ? "" : "_I4H");
+  return "q4_qsa" + m_(C) + "_T" + std::to_string(kTopBlocks) + "_W" + std::to_string(kPfSelectWg) + "_PF" +
+         (bf16 ? "" : "_I4H");
 }
 // Its q4_qsa_score: SCORE_R rows a work-group (src/kernels/CMakeLists.txt), grid (ceil(n / kScoreWg), pf_score_groups).
 inline constexpr unsigned kPfScoreRows = 4;
@@ -464,6 +470,7 @@ inline std::vector<std::string> prefill_variants(bool ple_bf16_scale = true, uns
       pf_moe_variant(),
       pf_moe_sort_mw_variant(kExperts, kTopK),            // the sort and the fused GEMMs
       pf_moe_gu_variant(false),                           // the shared expert's rows from x
+      kernels::pf_gemm_silu_variant(),                    // pf_silu_table: the gate||up's SiLU table
       pf_moe_q4gemm_variant(kInter, kHidden, false),
       pf_moe_gu_variant(true),                            // the expert tier's table form
       pf_moe_q4gemm_variant(kInter, kHidden, false, true),
@@ -473,6 +480,10 @@ inline std::vector<std::string> prefill_variants(bool ple_bf16_scale = true, uns
       pf_int4_slab_variant(kHidden, kQkvzN, wide),
       pf_int4_slab_variant(kHidden, kQkvgN, wide),
       pf_int4_slab_variant(kGdnZN, kHidden),
+      // a chunk of at most kPfSmallMaxRows rows: the dense GEMMs as pf_gemm_small (runtime/prefill/gemm_l0.cc
+      // pf_small_tile: up to 896 rows, then up to 1024)
+      pf_gemm_small_variant(2, 2, 4, false),
+      pf_gemm_small_variant(4, 2, 4, false),
   };
   return v;
 }
@@ -498,18 +509,22 @@ inline std::vector<std::string> pf_int8_variants(const model::Qwen4ExpDesc& card
 
 // a tensor-parallel card's prefill binaries (src/kernels/CMakeLists.txt's tensor-parallel prefill block;
 // the walk: runtime/qwen4exp/qwen4exp_prefill.cc, tp). The card's linears, GDN at 8 / 24 heads, the attention at 12 q /
-// 1 kv heads, the MoE at the half width 320 with the down's fp32 rows and the fp32 combine, the fold of the two cards'
+// 1 kv heads, the MoE at the half width 320 with the down's bf16 rows and the card's combine, the fold of the two cards'
+// partials.
 inline constexpr unsigned kTpGdnK = 8, kTpGdnV = 24, kTpQHeads = 12, kTpKvHeads = 1;
 inline constexpr unsigned kTpPfGuWgN = 128;   // pf_moe_q4gemm_K2560_N640_SILU's columns a work-group (WGN 4)
 inline std::string tp_pf_moe_gu_variant(bool table) {   // "pf_moe_q4gemm_K2560_N640_SILU[_TBL]_SHX"
   return pf_moe_q4gemm_variant(kHidden, 2 * kTpInter, true, table) + "_SHX";
 }
-inline std::string tp_pf_moe_dn_variant(bool table) {   // "pf_moe_q4gemm_K320_N2560_F32[_TBL]"
-  return "pf_moe_q4gemm_K" + std::to_string(kTpInter) + "_N" + std::to_string(kHidden) + "_F32" + (table ? "_TBL" : "");
+inline std::string tp_pf_moe_dn_variant(bool table) {   // "pf_moe_q4gemm_K320_N2560[_TBL]"
+  return pf_moe_q4gemm_variant(kTpInter, kHidden, false, table);
 }
-inline std::string tp_pf_combine_variant() { return "q4_pf_moe_combine_f32_E512_T10_D2560"; }
-inline std::string tp_pf_fold_variant(bool norm, unsigned C = kPfC) { return hc_combine_norm_variant(C, HcSrc::Slices, 2, norm); }
-inline std::string tp_head_fold_variant() { return hc_combine_norm_variant(1, HcSrc::Slices, 2, true); }
+inline std::string tp_pf_combine_variant() { return "q4_pf_moe_combine_tp_E512_T10_D2560"; }
+// the fold of the two cards' partials: the mixers' fp32 (_S2) or the MoE's bf16 (_B2, `halves`)
+inline std::string tp_pf_fold_variant(bool norm, unsigned C = kPfC, bool halves = false) {
+  return hc_combine_norm_variant(C, halves ? HcSrc::Halves : HcSrc::Slices, 2, norm);
+}
+inline std::string tp_head_fold_variant() { return hc_combine_norm_variant(1, HcSrc::Halves, 2, true); }
 inline std::string tp_pf_sparse_attn_variant() { return "q4_pf_sparse_attn_Q12KV1"; }
 inline std::vector<std::string> tp_prefill_variants(const model::Qwen4ExpDesc& one, bool ple_bf16_scale = true,
                                                    unsigned C = kPfC) {
@@ -517,10 +532,11 @@ inline std::vector<std::string> tp_prefill_variants(const model::Qwen4ExpDesc& o
   const bool wide = C > kPfC;
   std::vector<std::string> v = {
       pf_embed_variant(), pf_hc_combine_norm_variant(HcSrc::Embed, true, C), pf_hc_combine_norm_variant(HcSrc::None, true, C),
-      tp_pf_fold_variant(true, C), tp_pf_fold_variant(false, C), tp_head_fold_variant(), pf_hc_slab_variant(),
+      tp_pf_fold_variant(true, C), tp_pf_fold_variant(false, C), tp_pf_fold_variant(true, C, true),
+      tp_pf_fold_variant(false, C, true), tp_head_fold_variant(), pf_hc_slab_variant(),
       pf_gemm_variant(false), pf_gemm_variant(false, wide), pf_hc_up_gemm_variant(C), kernels::pf_gemm_hcfin_variant(wide),
       pf_gdn_conv_variant(kTpGdnK, kTpGdnV),
-      pf_gdn_intra_variant(kTpGdnK, kTpGdnV), pf_gdn_scan_variant(kTpGdnK, kTpGdnV) + "_OB",
+      pf_gdn_intra_variant(kTpGdnK, kTpGdnV), pf_gdn_scan_variant(kTpGdnK, kTpGdnV) + "_OB_V16",
       pf_gdn_front_variant(kTpGdnK, kTpGdnV) + "_PL", pf_gdn_front_variant(kTpGdnK, kTpGdnV) + "_PL_PB",
       kernels::pf_gemm_bf16c_variant(), kernels::pf_gemm_bf16c_variant(wide),
       pf_gated_head_variant(kTpGdnK, kTpGdnV) + "_SIG_OB_PB",
@@ -530,7 +546,8 @@ inline std::vector<std::string> tp_prefill_variants(const model::Qwen4ExpDesc& o
       pf_flash_attn_variant(kTpQHeads, kTpKvHeads), tp_pf_sparse_attn_variant(), pf_attn_variant(kTpQHeads, kTpKvHeads),
       pf_moe_variant(), pf_moe_sort_mw_variant(kExperts, kTopK), tp_pf_moe_gu_variant(false), tp_pf_moe_dn_variant(false),
       tp_pf_moe_gu_variant(true), tp_pf_moe_dn_variant(true), tp_pf_combine_variant(),
-      pf_ple_gather_variant(ple_bf16_scale, C), pf_bf16_slab_variant(kHidden, kPleKvN), pf_ple_variant(C)};
+      pf_ple_gather_variant(ple_bf16_scale, C), pf_bf16_slab_variant(kHidden, kPleKvN), pf_ple_variant(C),
+      pf_gemm_small_variant(2, 2, 4, false), pf_gemm_small_variant(4, 2, 4, false)};   // chunks of <= 1024 rows
   for (const model::Q4LinearId id :
        {model::Q4LinearId::GdnQkvz, model::Q4LinearId::QsaQkvg, model::Q4LinearId::GdnOut}) {
     const model::Q4Linear l = c.linear(id);
@@ -654,7 +671,7 @@ inline std::vector<std::string> verify_variants(const model::Qwen4ExpDesc& d, un
 // embed_gather and argmax_stage2), the engine copying them to wide_cur for the PLE gather and the commit's ring.
 inline constexpr unsigned kWideRows = 16;
 inline constexpr unsigned kDfRows = 8;
-inline std::string wide_qsa_variant(unsigned M = kWideRows) { return pf_qsa_variant(M) + "_LD640"; }   // q4_qsa_M16_T512_W1024_PF_I4H_LD640
+inline std::string wide_qsa_variant(unsigned M = kWideRows) { return qsa_variant(M, true) + "_PF_I4H_LD640"; }   // q4_qsa_M16_T512_W1024_PF_I4H_LD640
 inline std::string wide_ple_variant(unsigned M = kWideRows) { return pf_ple_variant(M); }              // q4_pf_ple_C16
 // The MoE at 16 (or 5..8) rows: the union read with its schedule written once a layer (q4_moe_union.cl UNION_PLAN:
 // q4_moe_plan, gate||up, the down over its sets into fp32 [M][11][2560] partials, q4_moe_finish); _CPU with the CPU

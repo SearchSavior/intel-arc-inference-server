@@ -163,10 +163,22 @@
 #define CT 64             /* the FLA intra-chunk size (PrefillScratch::kGdnChunk) */
 #define SG 16             /* SIMD16: 16 subgroups of 16 lanes */
 #define BAND_K 8          /* k-rows per subgroup band: 128 / 16 */
+// SCAN_V16 (the split entry's bound form only): 16 state columns a work-group, 8 sub-groups - twice the work-groups a
+// chunk (a tensor-parallel card's 24 heads ran 96 on 32 Xe-cores). Stages 1-2 tile 16 columns x 64 positions (2 x 4
+// tiles of 8 x 16); the update gives a sub-group 16 k-rows x 16 columns (two 8-row blocks against the same B). Every
+// value keeps its DPAS chain (k order and partner unchanged), so it is bitwise the 32-column form.
+#ifndef SCAN_V16
+#define SCAN_V16 0
+#endif
+#if SCAN_V16
+#define CHUNK_V 16
+#define WG_SCAN 128
+#else
 #define CHUNK_V 32        /* state columns per work-group: 128 / 4 */
+#define WG_SCAN 256
+#endif
 #define VPW 2             /* v columns per work-item: 32 / 16 */
 #define PPW 4             /* positions per work-item in stages 1-2: 64 / 16 */
-#define WG_SCAN 256
 #define Q_SCALE 0.08838834764831845f   /* 1/sqrt(128), applied to q in fp32 */
 
 /* The DPAS entries: the atom and the SLM row strides their fragments are read at. */
@@ -174,7 +186,11 @@
 #define DK 16             /* the atom's K */
 #define KBLKS (DIM / DK)  /* 8 k-blocks of 16 kdim */
 #define PBLKS (CT / DK)   /* 4 position-blocks of 16 */
+#if SCAN_V16
+#define SB_LD 9           /* 16 columns: 18 ushorts, odd in uints */
+#else
 #define SB_LD 17          /* SbW / VNbW row stride in UINTS (34 ushorts): odd */
+#endif
 #define DT_LD 33          /* DtW row stride in UINTS (66 ushorts): odd */
 #define A2_BLKS 10        /* the live (nt, kb) blocks of A2^T: kb <= nt */
 /* `pf_gdn_A2_hilo`'s packed A2 per (sub-chunk, head), in uints - the hi words of the
@@ -206,6 +222,20 @@
 #endif
 #if SCAN_FOLD && !SCAN_QS1
 #error "pf_gdn_scan: SCAN_FOLD needs SCAN_QS1 (stage 2 must not read S's words)"
+#endif
+#if SCAN_V16 && (!SCAN_FOLD || SCAN_QS1 < 2 || SCAN_PF || SCAN_DIAG)
+#error "pf_gdn_scan: SCAN_V16 is built for the bound form (SCAN_FOLD, SCAN_QS1 2) only"
+#endif
+// The two halves of a work-item's state tile, S0 / S1: 32 columns - k-rows 8 sg .. of columns lane and lane + 16;
+// SCAN_V16 - k-rows 16 sg .. and 16 sg + 8 .. of column lane. KROW0 the first k-row, S1_ROW / S1_COL S1's offset.
+#if SCAN_V16
+#define KROW0(sg) ((sg) * 2 * DM)
+#define S1_ROW DM
+#define S1_COL 0
+#else
+#define KROW0(sg) ((sg) * DM)
+#define S1_ROW 0
+#define S1_COL SG
 #endif
 #if SCAN_PF
 enum LSC_LDCC { LSC_LDCC_DEFAULT, LSC_LDCC_L1UC_L3UC, LSC_LDCC_L1UC_L3C, LSC_LDCC_L1C_L3UC, LSC_LDCC_L1C_L3C };
@@ -276,15 +306,16 @@ inline void split_s(const float8 S0, const float8 S1, __local ushort* restrict S
   float f0[DM], f1[DM];
   vstore8(S0, 0, f0);
   vstore8(S1, 0, f1);
-  __local ushort* restrict dhi = SbHi + (size_t)(sg * DM) * (2 * SB_LD) + lane;
-  __local ushort* restrict dlo = SbLo + (size_t)(sg * DM) * (2 * SB_LD) + lane;
+  __local ushort* restrict dhi = SbHi + (size_t)KROW0(sg) * (2 * SB_LD) + lane;
+  __local ushort* restrict dlo = SbLo + (size_t)KROW0(sg) * (2 * SB_LD) + lane;
+  const size_t s1 = (size_t)S1_ROW * (2 * SB_LD) + S1_COL;
 #pragma unroll
   for (uint m = 0; m < DM; ++m) {
     const ushort h0 = rne_bf16(f0[m]), h1 = rne_bf16(f1[m]);
     dhi[(size_t)m * (2 * SB_LD)] = h0;
-    dhi[(size_t)m * (2 * SB_LD) + SG] = h1;
+    dhi[(size_t)m * (2 * SB_LD) + s1] = h1;
     dlo[(size_t)m * (2 * SB_LD)] = rne_bf16(f0[m] - bf16f(h0));
-    dlo[(size_t)m * (2 * SB_LD) + SG] = rne_bf16(f1[m] - bf16f(h1));
+    dlo[(size_t)m * (2 * SB_LD) + s1] = rne_bf16(f1[m] - bf16f(h1));
   }
 }
 #endif
@@ -311,14 +342,15 @@ __kernel void pf_gdn_scan_dpas_split(__global const ushort* restrict xb,
   __local ushort* const DtLo = (__local ushort*)DtLoW;
 
   const size_t sbase =
-      (size_t)h * DIM * DIM + (size_t)(sg * DM) * DIM + c * CHUNK_V + lane;
+      (size_t)h * DIM * DIM + (size_t)KROW0(sg) * DIM + c * CHUNK_V + lane;
+  const size_t s1 = (size_t)S1_ROW * DIM + S1_COL;
   float8 S0, S1;
   {
     float f0[DM], f1[DM];
 #pragma unroll
     for (uint m = 0; m < DM; ++m) {
       f0[m] = state[sbase + (size_t)m * DIM];
-      f1[m] = state[sbase + (size_t)m * DIM + SG];
+      f1[m] = state[sbase + (size_t)m * DIM + s1];
     }
     S0 = vload8(0, f0);
     S1 = vload8(0, f1);
@@ -456,19 +488,27 @@ __kernel void pf_gdn_scan_dpas_split(__global const ushort* restrict xb,
       float8 lo0 = (float8)(0.0f), lo1 = (float8)(0.0f);
       S0 *= dl;
       S1 *= dl;
-      __global const ushort* restrict kp = xb + K_OFF + kh * DIM + sg * DM;
+      __global const ushort* restrict kp = xb + K_OFF + kh * DIM + KROW0(sg);
       for (uint kb = 0; kb < PBLKS; ++kb) {
         const uint p = min(kb * DK + lane, ilast);
         const short8 a = as_short8(vload4(0, (__global const uint*)(
             kp + (size_t)(base_m + p) * CONV_ROWS)));
         const int8 b0h = as_int8(vload8(0, DtHiW + (size_t)lane * DT_LD + kb * (DK / 2)));
-        const int8 b1h = as_int8(vload8(0, DtHiW + (size_t)(SG + lane) * DT_LD + kb * (DK / 2)));
         const int8 b0l = as_int8(vload8(0, DtLoW + (size_t)lane * DT_LD + kb * (DK / 2)));
+#if SCAN_V16
+        // the next 8 k-rows against the same column block
+        const short8 a1 = as_short8(vload4(0, (__global const uint*)(
+            kp + DM + (size_t)(base_m + p) * CONV_ROWS)));
+        const int8 b1h = b0h, b1l = b0l;
+#else
+        const short8 a1 = a;
+        const int8 b1h = as_int8(vload8(0, DtHiW + (size_t)(SG + lane) * DT_LD + kb * (DK / 2)));
         const int8 b1l = as_int8(vload8(0, DtLoW + (size_t)(SG + lane) * DT_LD + kb * (DK / 2)));
+#endif
         S0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b0h, S0);
-        S1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b1h, S1);
+        S1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b1h, S1);
         lo0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b0l, lo0);
-        lo1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b1l, lo1);
+        lo1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b1l, lo1);
         if (kb <= nt) {
           const short8 av = as_short8(vload4(0, VNbW + (kb * DK + lane) * SB_LD + mt * 4));
           const int8 bh = as_int8(vload8(0, a2t + kb * (SG * DM)));
@@ -585,11 +625,12 @@ __kernel void pf_gdn_scan_dpas_split(__global const ushort* restrict xb,
 #pragma unroll
     for (uint m = 0; m < DM; ++m) {
       state[sbase + (size_t)m * DIM] = f0[m];
-      state[sbase + (size_t)m * DIM + SG] = f1[m];
+      state[sbase + (size_t)m * DIM + s1] = f1[m];
     }
   }
 }
 
+#if !SCAN_V16   // the 32-column entries: the staged reference and the vector scan
 // ---------------------------------------------------------------------------
 // (3b) `pf_gdn_scan_dpas_split` EXACTLY as it stood before the packed-A2 change, kept as
 //      the bitwise reference for `tests/prefill/gdn_chunk_test.cc` (case 7) and
@@ -931,3 +972,4 @@ __kernel void pf_gdn_scan(__global const ushort* restrict xb,
     state[sbase + (size_t)kk * DIM + SG] = S[kk][1];
   }
 }
+#endif  // !SCAN_V16

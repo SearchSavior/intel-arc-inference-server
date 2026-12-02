@@ -6,9 +6,9 @@ coding-agent sessions (opencode and similar).
 
 ## Key features
 
-- **Fast speculative decoding, on by default:** each model's MTP head, or a DFlash 2 drafter - **230 t/s** writing
-  code with Inkling 2 Mini on one card, **298 t/s** on two; **138 t/s** with Qwen3.8-27B on one card, **220 t/s** on two.
-- **Fast prompts:** up to **11,223 t/s** prefill on one card (Ornith 1.5), **7,923 t/s** on two (Inkling 2 Mini).
+- **Fast speculative decoding, on by default:** each model's MTP head, or a DFlash 2 drafter - **212 t/s** writing
+  code with Inkling 2 Mini on one card, **292 t/s** on two; **141 t/s** with Qwen3.8-27B on one card, **177 t/s** on two.
+- **Fast prompts:** up to **10,625 t/s** prefill on one card (Ornith 1.5), **6,251 t/s** on two (Inkling 2 Mini).
 - **Long context on modest hardware:** Qwen3.8-27B's full 262,144 tokens on **a single 32 GB card**; Inkling 2 Mini's
   full **1M tokens** on two.
 - **Several requests at once:** up to 4 per card sharing one KV cache - **626 t/s** in total with 8 requests on two
@@ -21,16 +21,17 @@ coding-agent sessions (opencode and similar).
 One session, greedy, served, tokens a second. All setups, more context lengths, several requests, sampled speeds and
 first-token times: [docs/benchmarks.md](docs/benchmarks.md).
 
-| model | setup | prefill | code | prose | tool calls |
-|---|---|---:|---:|---:|---:|
-| Inkling 2 Mini | one card, DFlash 2 | 5,453 (4k, int8) | 230 | 139 | 184 |
-| Inkling 2 Mini | two cards, DFlash 2 (`tp`; prefill `pp`) | 7,923 (32k, int8) | **298** | **155** | **247** |
-| Qwen3.8-27B | one card, DFlash 2 | 3,032 (4k, int8) | 138 | 73 | 121 |
-| Qwen3.8-27B | two cards `tp`, DFlash 2 | 3,467 (4k, int8) | **220** | **99** | **134** |
-| Ornith 1.5 35B-A3B | one card, MTP | **11,223** (4k) | **234** | **537** | **284** |
-| Qwen3.8-Flash-Next | two cards `pp`, DFlash 2 | **5,988** (32k, int8) | 126 | 85 | 101-170 |
-| Qwen3.8-Flash-Next | two cards `tp`, DFlash 2 | 5,806 (32k, int8) | **143** | **99** | **115-199** |
-| Qwen3.8-Flash-Next | two cards `pp`, DFlash 2, PCIe 5.0 + DDR5 + AVX-512 (projected) | ~6,400-6,850 (32k, int8) | ~133-141 | ~89-94 | ~107-190 |
+| model | setup | prefill | code | prose | tool calls | llama-benchy |
+|---|---|---:|---:|---:|---:|---:|
+| Inkling 2 Mini | one card, DFlash 2 | 5,152 (4k, int8) | 212 | 153 | 235 | 161 (4k) |
+| Inkling 2 Mini | two cards `tp`, DFlash 2 | **6,251** (32k) | **292** | **164** | **309** | 194 (32k) |
+| Qwen3.8-27B | one card, DFlash 2 | 2,519 (4k, int8) | 141 | 76 | 152 | 106 (4k) |
+| Qwen3.8-27B | two cards `tp`, DFlash 2 | **2,564** (4k, int8) | **177** | **96** | **184** | 137 (4k) |
+| Ornith 1.5 35B-A3B | one card, MTP | **10,625** (4k) | **224** | **192** | **228** | 193 (4k) |
+| Qwen3.8-Flash-Next | two cards `tp`, DFlash 2 | **6,198** (32k, int8) | **180** | **89** | **146** | 75 (32k) |
+| Qwen3.8-Flash-Next | two cards `tp`, DFlash 2, PCIe 5.0 + DDR5 + AVX-512 (projected) | ~6,500-7,000 (32k, int8) | ~193-207 | ~95-102 | ~156-168 | |
+
+Measured with llama-benchy (cold `--no-cache` / `tg128`) and `tools/bench/served_bench.py` (`code / prose / tool calls`) greedy, one request: [docs/benchmarks.md](docs/benchmarks.md#reproducing-these-numbers).
 
 ## Models
 
@@ -38,7 +39,8 @@ The Qwen-family models run from our own int4 quantisation (AutoRound, group 64, 
 Inkling 2 Mini runs its own release:
 
 - **[Qwen3.8-Flash-Next](https://huggingface.co/urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ)** - MoE, 512
-  experts (10 a token), linear attention beside sparse attention, MTP head. Two cards and 128 GB of RAM.
+  experts (10 a token), linear attention beside sparse attention, MTP head. Two cards, 64 GB of RAM and a fast NVMe
+  for its n-gram table (128 GB of RAM with `--n-gram-location ram`).
 - **[Qwen3.8-27B](https://huggingface.co/urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ)** - dense, linear attention
   beside full attention, MTP head. One card, the full 262,144-token context; with the
   [DFlash drafter](https://huggingface.co/urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound) for faster writing.
@@ -55,7 +57,7 @@ The host needs Linux with the `xe` kernel driver (the container uses the host's 
 from kernel 7.4). The image brings the rest:
 
 ```sh
-docker pull urakozz/intel-arc-inference-server:1.3.0
+docker pull urakozz/intel-arc-inference-server:1.3.1
 
 # the engine never downloads; fetch the model into the Hugging Face cache once
 # Qwen3.8-Flash-Next, about 133 GB: skips 96 GB of the bf16 n-gram table, which only other engines read
@@ -82,8 +84,8 @@ from Intel's graphics PPA `ppa:kobuk-team/intel-graphics` or the distro) and the
 1.34.0 or newer); glibc 2.43 or newer. See the tarball's own README.md for details.
 
 ```sh
-tar -xzf intel-inference-server-1.3.0-linux-x86_64.tar.gz
-./intel-inference-server-1.3.0/bin/b70-serve urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ \
+tar -xzf intel-inference-server-1.3.1-linux-x86_64.tar.gz
+./intel-inference-server-1.3.1/bin/b70-serve urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ \
     --prefix-split-last --kv-cache int8
 ```
 
@@ -103,14 +105,15 @@ ctest --test-dir build
 # an OpenAI-compatible server on port 8000 (built from source: ./build/src/cli/b70-serve in place of $B70);
 # GET /health answers 503 while the model loads, 200 once it serves
 B70="docker run --rm --device /dev/dri --group-add $(getent group render | cut -d: -f3) \
-    -v $HOME/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 urakozz/intel-arc-inference-server:1.3.0"
+    -v $HOME/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 urakozz/intel-arc-inference-server:1.3.1"
 
 # Qwen3.8-Flash-Next on two cards: every layer split over both, the experts in host RAM computed on the CPU (the
 # defaults: the fastest session), MTP on
 $B70 urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ \
     --prefix-split-last
 # context: 65,536 by default; --max-len 131072 or 262144 for longer, with fewer experts kept in VRAM
-# --ple-table auto|ram|ssd: its n-gram table in RAM when it fits (the default, auto), else read from the SSD
+# --n-gram-location ssd|ram: ssd (the default) reads its n-gram table from the model's drive (wants a fast NVMe),
+# ram holds it in host memory
 
 # Qwen3.8-27B
 # Fastest: the DFlash drafter (the default once downloaded) + the int8 prompt pass (opt-in)
@@ -146,6 +149,8 @@ from it - context, cards, cache - and refuses at startup, naming why, anything t
 
 Speculative decoding and the prefix cache are on by default. Speculative decoding and `--host-experts` switch on a
 running server without a reload (`curl localhost:8000/v1/control/reconfigure -d '{"spec": "off"}'`).
+A request without sampling fields samples with the model's `generation_config.json` defaults; `"temperature": 0` is
+greedy.
 
 All recipes with their context sizes, and every `b70-serve` flag: [docs/17-running-models.md](docs/17-running-models.md).
 

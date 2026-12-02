@@ -29,6 +29,14 @@ reference data root where a test or tool reads from it (docs/environment-variabl
   (`--prefill-backend l0` / `l0-int8`, `--kv-cache bf16` / `int8`, one card / `pp` / `tp`) in the same change, and
   the host-only plan test covers every such combination at the default and the largest context: a combination that
   refuses to start is a regression, even on an opt-in flag.
+- The two-card modes stay in step: a prompt-pass or decode feature built for `pp` or `tp` (chunk widths and their
+  context cut-offs, overlap, prefix cache hooks, buffer sizing) is built for the other in the same change, unless one
+  line with a measured number says why it does not apply there.
+
+## README
+
+- README.md is for people: current numbers and how to run. Every number cell in its tables is one plain figure with
+  its size label (e.g. "(32k, int8)"); spreads and per-request detail belong in docs/benchmarks.md.
 
 ## Git
 

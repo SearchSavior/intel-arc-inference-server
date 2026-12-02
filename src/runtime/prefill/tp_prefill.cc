@@ -38,8 +38,9 @@
 // copied from MtpBuffers::hh row 0), the head's KV (prefill::step_tp_mtp_kv, in passes the card's scratch holds), and
 // the chunk's last hidden back into hh row 0 - Engine::prefill's per-chunk MTP steps. The prompt's head then reads the
 // last row's normed hidden. With a block hook every pair ends on a multiple of the hook's stride (tp_prefill_chunks: a
-// pair's rows rounded up to whole blocks; one block over the prompt's last prefill_tail() positions) or
-// at the prompt's end; the hook runs after such a pair has drained on both cards (Control pos = the end, n_active 0)
+// pair's rows rounded up to whole blocks), at the prompt's last block end below its end (a tail of 1: a follow-up turn
+// that rewrites the prompt's last ids restarts there) or at the prompt's end - no 2048-row tail: its 1024-row pairs
+// over the last 6,144 positions cost Qwen3.8-27B's served 4k prompt ~0.4 s; the hook runs after such a pair has drained on both cards (Control pos = the end, n_active 0)
 // and after the prompt's head, as Engine::prefill's.
 #include <algorithm>
 #include <array>
@@ -59,7 +60,6 @@
 #include "model/qwen35.h"
 #include "runtime/buffers.h"
 #include "runtime/control.h"
-#include "runtime/prefill_chunks.h"
 #include "runtime/prefill/attn.h"
 #include "runtime/prefill/context.h"
 #include "runtime/prefill/gemm_l0.h"
@@ -264,6 +264,7 @@ void TpEngine::prepare_prefill() {
       }
     }
     k.s.slab_buffer();   // the l0 linears' slab: outside the first timed chunk
+    k.kc.silu_table(k.cx);   // the gate||up epilogues' SiLU table, likewise
     if (mtp_) k.make_mtp(pf_cap_);
     if (drafter_)                     // the window's tap rows
       k.df_taps = std::make_unique<l0::Mem>(
@@ -345,7 +346,7 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   }
   const bool hooked = static_cast<bool>(block_hook_);
   const std::vector<std::array<uint32_t, 2>> chunks =
-      tp_prefill_chunks(base, ids.size(), chunk, hooked ? kBlock : 0, prefill_tail(d.is_moe()));
+      tp_prefill_chunks(base, ids.size(), chunk, hooked ? kBlock : 0, /*tail=*/1);
   for (size_t j = 0; j < chunks.size(); j += kPair) {
     PairPlan pp;
     const uint32_t n_ch = uint32_t(std::min<size_t>(kPair, chunks.size() - j));

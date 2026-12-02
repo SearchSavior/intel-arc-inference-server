@@ -1,0 +1,11 @@
+{
+ "name": "code-lru",
+ "set": "code",
+ "enable_thinking": false,
+ "messages": [
+  {
+   "role": "user",
+   "content": "Write a Python module that implements an LRU cache as a class `LRUCache` with a fixed capacity, without using `functools.lru_cache` or `collections.OrderedDict`: use a dictionary plus a doubly linked list so that `get(key)` and `put(key, value)` are both O(1). Add `__len__`, `__contains__`, a `peek(key)` that does not change the order, and an optional `on_evict` callback that receives the evicted key and value. Include type hints and docstrings. Then write a complete `unittest` test suite for it covering eviction order, updating an existing key, `peek`, the callback, capacity 1, and invalid capacity."
+  }
+ ]
+}

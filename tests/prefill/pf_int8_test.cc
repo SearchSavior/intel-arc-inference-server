@@ -201,6 +201,7 @@ void run_gemm(pf_harness::Dev& d, bool silu, const l0::Mem& xq, const l0::Mem& x
   k.arg(8, K / 2);   // ldxq, in int8 pairs
   k.arg(9, N);       // ldb
   k.arg(10, ldc);
+  if (silu) k.arg_ptr(11, d.sig());
   d.run(k, M / 256, N / kernels::kPfGemmI8WgN);
 }
 

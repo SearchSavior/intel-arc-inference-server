@@ -51,9 +51,6 @@ TpEngine::TpEngine(l0::Context& card0, l0::Context& card1, const loader::Inkling
     const l0::Mem& s = *cards_[r]->buffers_.tp.tp_state;
     state_host_[r] = std::make_unique<l0::Mem>(*ctx[r], l0::MemKind::Host, s.size());
     std::memset(state_host_[r]->ptr(), 0, s.size());
-    state_out_[r] = std::make_unique<l0::CmdList>(l0::CmdList::regular(*ctx[r]));
-    state_out_[r]->copy(state_host_[r]->ptr(), s.ptr(), s.size());
-    state_out_[r]->close();
   }
 }
 
@@ -96,6 +93,12 @@ void TpEngine::pull_state() {
   }
 }
 
+void TpEngine::close(l0::CmdList& list, uint32_t r) {
+  const l0::Mem& s = *cards_[r]->buffers_.tp.tp_state;
+  list.copy(state_host_[r]->ptr(), s.ptr(), s.size());
+  list.close();
+}
+
 void TpEngine::check_crossings(const char* what) {
   for (uint32_t r = 0; r < 2; ++r) {
     const auto* w = static_cast<const uint32_t*>(state_host_[r]->ptr());
@@ -109,10 +112,7 @@ void TpEngine::check_crossings(const char* what) {
 
 void TpEngine::run(std::array<l0::CmdList*, 2> lists, const char* what) {
   if (broken_) throw std::runtime_error("Inkling tp: an all-reduce failed earlier in this session; reset first");
-  const auto submit = [&](uint32_t r) {
-    ze_command_list_handle_t h[2] = {lists[r]->handle(), state_out_[r]->handle()};
-    cards_[r]->queue_.execute(2, h, fences_[r].get());
-  };
+  const auto submit = [&](uint32_t r) { cards_[r]->queue_.execute(*lists[r], fences_[r].get()); };
   side_.start([&] { submit(1); });
   try {
     submit(0);
@@ -144,7 +144,7 @@ std::span<const uint32_t> TpEngine::verify(std::span<const uint32_t> ids) {
     e.record_target(*list, m);
     if (m == 1) e.record_commit(*list, m, 1);
     e.target_launches_[m - 1] = e.kernels_.size() - first;
-    list->close();
+    close(*list, r);
   }
   const uint32_t pos = position();
   for (auto& e : cards_) {
@@ -174,7 +174,7 @@ void TpEngine::commit(uint32_t rows) {
       const auto first = e.kernels_.size();
       e.record_commit(*list, m, rows);
       e.commit_launches_[m - 1][rows - 1] = e.kernels_.size() - first;
-      list->close();
+      close(*list, r);
     }
     for (auto& e : cards_) e->set_commit_control(rows);
     run({commits_[0][m - 1][rows - 1].get(), commits_[1][m - 1][rows - 1].get()}, "a commit");
@@ -196,11 +196,12 @@ std::span<const uint32_t> TpEngine::propose(uint32_t anchor, uint32_t count, flo
   if (!e0.buffers_.weights.draft || pending() || !position() || anchor >= D::vocab || count >= kRows ||
       count + 1 > max_len() - position())
     throw std::invalid_argument("Inkling draft is outside the committed context or the draft width");
-  for (auto& e : cards_) {
+  for (uint32_t r = 0; r < 2; ++r) {
+    Engine* e = cards_[r].get();
     if (!e->draft_list_) {
       e->draft_list_ = std::make_unique<l0::CmdList>(l0::CmdList::regular(e->ctx_));
       e->record_draft(*e->draft_list_);
-      e->draft_list_->close();
+      close(*e->draft_list_, r);
     }
     e->ctrl_->cur_token[0] = anchor;
     e->ctrl_->pos = position();
@@ -240,7 +241,7 @@ void TpEngine::profile_draft(uint32_t anchor) {
   if (!e1.draft_list_) {
     e1.draft_list_ = std::make_unique<l0::CmdList>(l0::CmdList::regular(e1.ctx_));
     e1.record_draft(*e1.draft_list_);
-    e1.draft_list_->close();
+    close(*e1.draft_list_, 1);
   }
   e1.ctrl_->cur_token[0] = anchor;
   e1.ctrl_->pos = position();
@@ -269,7 +270,7 @@ uint32_t TpEngine::step_drafted(uint32_t anchor, uint32_t max_drafts, std::vecto
       e.record_target(*list, k + 1, true);
       e.record_commit(*list, k + 1, 0, true);
       e.record_step_outputs(*list, true);
-      list->close();
+      close(*list, r);
     }
     for (auto& e : cards_) {
       auto* io = e->step_io();
@@ -314,7 +315,7 @@ uint32_t TpEngine::append(uint32_t token) {
     e.record_target(*list, 1, true);
     e.record_commit(*list, 1, 1);
     e.record_step_outputs(*list, false);
-    list->close();
+    close(*list, r);
   }
   for (auto& e : cards_) {
     auto* io = e->step_io();

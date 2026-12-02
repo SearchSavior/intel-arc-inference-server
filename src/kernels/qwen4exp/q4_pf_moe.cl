@@ -342,43 +342,55 @@ __kernel void q4_pf_moe_combine(__global const uint* restrict route, __global co
 }
 #endif
 
-#ifdef PF_COMBINE_F32
-// q4_pf_moe_combine_f32(route, hdr, pair_row, y, out, C) - a tensor-parallel card's partial of the
-// block's output over its K half of every down: y holds the down GEMM's fp32 sums (pf_moe_q4gemm OUT_F32), and
-//   out[t][n] = (sum_k f32(y[pair_row[t][k]][n]) x w_k, k in the route row's RANK order) + f32(y[shared row + t][n]) x sg
-// in fp32, nothing rounded - the two cards' rows are added (card 0's first) and rounded once by the next combine (_S2).
-// lane l owns columns n0 .. n0 + 3 (n0 = 256 x grid.x + 4 l), one 16-byte piece a row; grid (PF_D / 256, C)
-// as the one-column form (PF_COMBINE_C1, the test's comparison).
+#ifdef PF_COMBINE_TP
+// q4_pf_moe_combine_tp(route, hdr, pair_row, y, out, C) - a tensor-parallel card's partial of the block's output over
+// its K half of every down: y holds the down GEMM's rows rounded once to bf16 (pf_moe_q4gemm's plain epilogue), and
+//   out[t][n] = rne((sum_k f32(y[pair_row[t][k]][n]) x w_k, k in the route row's RANK order) + f32(y[shared row + t][n]) x sg)
+// summed in fp32, rounded once to bf16 - the two cards' rows are added (card 0's first) by the next combine (_B2).
+// Lane l owns columns n0 .. n0 + 7 (n0 = 512 x grid.x + 8 l), one 16-byte piece a row; grid (PF_D / 512, C).
+// PF_COMBINE_C1 (the test's comparison) keeps one column a lane, grid (PF_D / 256, C).
 #if PF_COMBINE_C1
 __attribute__((reqd_work_group_size(WG_COMBINE, 1, 1)))
-__kernel void q4_pf_moe_combine_f32(__global const uint* restrict route, __global const uint* restrict hdr,
-                                    __global const uint* restrict pair_row, __global const float* restrict y,
-                                    __global float* restrict out, uint C) {
+__kernel void q4_pf_moe_combine_tp(__global const uint* restrict route, __global const uint* restrict hdr,
+                                   __global const uint* restrict pair_row, __global const ushort* restrict y,
+                                   __global ushort* restrict out, uint C) {
 #pragma OPENCL FP_CONTRACT OFF
   const uint n = get_group_id(0) * WG_COMBINE + get_local_id(0);
   const uint t = get_group_id(1);
   if (t >= C) return;
   __global const uint* restrict rr = route + (size_t)t * RW;
   float sum = 0.0f;
-  for (uint k = 0; k < PF_K; ++k) sum = sum + y[(size_t)pair_row[t * PF_K + k] * PF_D + n] * as_float(rr[R_W + k]);
-  out[(size_t)t * PF_D + n] = sum + y[(size_t)(hdr[H_SHARED_ROW] + t) * PF_D + n] * as_float(rr[R_SG]);
+  for (uint k = 0; k < PF_K; ++k) sum = sum + bf16f(y[(size_t)pair_row[t * PF_K + k] * PF_D + n]) * as_float(rr[R_W + k]);
+  out[(size_t)t * PF_D + n] = rne_bf16(sum + bf16f(y[(size_t)(hdr[H_SHARED_ROW] + t) * PF_D + n]) * as_float(rr[R_SG]));
 }
 #else
-__attribute__((reqd_work_group_size(WG_COMBINE / 4, 1, 1)))
-__kernel void q4_pf_moe_combine_f32(__global const uint* restrict route, __global const uint* restrict hdr,
-                                    __global const uint* restrict pair_row, __global const float* restrict y,
-                                    __global float* restrict out, uint C) {
+__attribute__((reqd_work_group_size(WG_CN, 1, 1)))
+__kernel void q4_pf_moe_combine_tp(__global const uint* restrict route, __global const uint* restrict hdr,
+                                   __global const uint* restrict pair_row, __global const ushort* restrict y,
+                                   __global ushort* restrict out, uint C) {
 #pragma OPENCL FP_CONTRACT OFF
-  const uint n0 = get_group_id(0) * WG_COMBINE + get_local_id(0) * 4;
+  const uint n0 = (get_group_id(0) * WG_CN + get_local_id(0)) * CN_PER;
   const uint t = get_group_id(1);
   if (t >= C) return;
   __global const uint* restrict rr = route + (size_t)t * RW;
-  float4 sum = (float4)(0.0f);
+  float sum[CN_PER];
 #pragma unroll
-  for (uint k = 0; k < PF_K; ++k)
-    sum = sum + *(__global const float4*)(y + (size_t)pair_row[t * PF_K + k] * PF_D + n0) * as_float(rr[R_W + k]);
-  *(__global float4*)(out + (size_t)t * PF_D + n0) =
-      sum + *(__global const float4*)(y + (size_t)(hdr[H_SHARED_ROW] + t) * PF_D + n0) * as_float(rr[R_SG]);
+  for (uint i = 0; i < CN_PER; ++i) sum[i] = 0.0f;
+#pragma unroll
+  for (uint k = 0; k < PF_K; ++k) {
+    const float wk = as_float(rr[R_W + k]);
+    const ushort8 d8 = *(__global const ushort8*)(y + (size_t)pair_row[t * PF_K + k] * PF_D + n0);
+    const ushort d_b[CN_PER] = {d8.s0, d8.s1, d8.s2, d8.s3, d8.s4, d8.s5, d8.s6, d8.s7};
+#pragma unroll
+    for (uint i = 0; i < CN_PER; ++i) sum[i] = sum[i] + bf16f(d_b[i]) * wk;
+  }
+  const float sg = as_float(rr[R_SG]);
+  const ushort8 s8 = *(__global const ushort8*)(y + (size_t)(hdr[H_SHARED_ROW] + t) * PF_D + n0);
+  const ushort ds_b[CN_PER] = {s8.s0, s8.s1, s8.s2, s8.s3, s8.s4, s8.s5, s8.s6, s8.s7};
+  ushort o[CN_PER];
+#pragma unroll
+  for (uint i = 0; i < CN_PER; ++i) o[i] = rne_bf16(sum[i] + bf16f(ds_b[i]) * sg);
+  *(__global ushort8*)(out + (size_t)t * PF_D + n0) = (ushort8)(o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]);
 }
 #endif
 #endif

@@ -90,9 +90,13 @@ class TpEngine {
 
  private:
   Engine& lead() const { return *cards_[0]; }
-  // Both cards' lists (card 1's submitted on side_ beside card 0's), each with its fence and the copy of its crossing
-  // state words to the host after it; bounded; the state words checked.
+  // Both cards' lists (card 1's submitted on side_ beside card 0's), each with its fence; bounded; the state words
+  // the lists copied to the host (close()) checked.
   void run(std::array<l0::CmdList*, 2> lists, const char* what);
+  // Ends card r's list with the copy of its crossing state words to state_host_ and closes it: one list a submission.
+  // The copy as a second list in the same submission left the next prompt pass with the prefix cache's hook (after
+  // DSpark draft rounds) writing at address 0 on both cards: DEVICE_LOST (inkling2_tp_test).
+  void close(l0::CmdList& list, uint32_t r);
   // the state words (device memory) as state_host holds them: run() copies them there, other callers pull() first
   void pull_state();
   void check_crossings(const char* what);
@@ -108,10 +112,9 @@ class TpEngine {
   const uint32_t prefill_rows_;
   const uint64_t timeout_ns_, prefill_timeout_ns_;
   std::array<std::unique_ptr<l0::Fence>, 2> fences_;
-  // each card's crossing state words in host memory and the one-copy list that puts them there after a run (the
-  // host reading Shared state words cost ~0.15 ms a step in page migrations)
+  // each card's crossing state words in host memory, copied there at the end of every list run() submits (the host
+  // reading Shared state words cost ~0.15 ms a step in page migrations)
   std::array<std::unique_ptr<l0::Mem>, 2> state_host_;
-  std::array<std::unique_ptr<l0::CmdList>, 2> state_out_;
   SideThread side_;   // card 1's submits
   std::array<std::array<std::unique_ptr<l0::CmdList>, kRows>, 2> target_;
   std::array<std::array<std::array<std::unique_ptr<l0::CmdList>, kRows>, kRows>, 2> commits_;

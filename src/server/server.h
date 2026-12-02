@@ -58,8 +58,8 @@ struct Options {
   // b70-serve sets it from config.json's model_type. The default is the Qwen path.
   ChatFormat chat_format;
   // what a request that names no temperature / top_p / top_k samples with (parse_request's
-  // defaults). b70-serve sets it for Kolibri-1 only, from generation_config.json (T 1.0, top-p 0.97,
-  // top-k 128, sampled); unset = Sampling{} (greedy unless the request says otherwise), as before.
+  // defaults). b70-serve sets it for every model from its generation_config.json (server::generation_sampling);
+  // unset = Sampling{} (greedy unless the request says otherwise).
   std::optional<Sampling> sampling_defaults;
   // generation_config.json's stop_strings (server::generation_stop_strings), applied to every request beside
   // its own `stop` (content only, as every stop string). b70-serve sets them from the snapshot's file.
@@ -163,6 +163,7 @@ class Server {
     ParsedOutput parsed;   // chat: reasoning, content and tool calls
     std::string raw_text;  // every generated piece, before any parsing or stop
     double t_first_token = 0;
+    double t_reasoning_end = 0;   // chat: when the last id whose text was reasoning came (usage.reasoning_tokens)
     // The serial path's host stages (steady seconds, 0 on the scheduler path): generate() entered, the template
     // rendered, the prompt tokenized, the previous request's request-end store waited for, the prefix session begun
     // (restore + prefill).

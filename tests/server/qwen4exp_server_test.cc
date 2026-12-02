@@ -14,8 +14,8 @@
 //      splits at </think> into reasoning_content and content; enable_thinking off - no split;
 //   5. both EOS ids (248046 <|im_end|>, 248044 <|endoftext|>) stop with finish_reason "stop", nothing after them
 //      streamed;
-//   6. a request without sampling fields reaches the engine greedy (interim); one with a
-//      temperature samples.
+//   6. a request without sampling fields samples with generation_config.json's T 1.0 / top-p 0.95 / top-k 20, as
+//      b70-serve sets them (generation_defaults); one with "temperature": 0 is greedy.
 //
 // usage: qwen4exp_server_test <tests/tokenizer> <snapshot dir>   (exit 77 without the snapshot's template files)
 #include <cstdint>
@@ -33,6 +33,7 @@
 #include "cli/qwen4exp_chat.h"
 #include "server/chat_format.h"
 #include "server/mock.h"
+#include "server/openai.h"
 #include "server/server.h"
 #include "tokenizer/chat_template.h"
 
@@ -82,6 +83,9 @@ struct Fixture {
     o.served_model = "qwen4exp";
     // generation_config.json's eos_token_id, as b70-serve reads it (eos_ids(snapshot_dir)).
     cli::qwen4exp::chat_options(o, {248046, 248044});
+    // generation_config.json's sampling fields (Qwen3.8-Flash-Next's), as b70-serve reads them for every model.
+    o.sampling_defaults = server::generation_sampling(
+        json{{"do_sample", true}, {"temperature", 1.0}, {"top_k", 20}, {"top_p", 0.95}});
     return o;
   }
   MockTok tok;
@@ -143,9 +147,8 @@ void chat_format() {
   server::Options o;
   cli::qwen4exp::chat_options(o, {248046, 248044});
   CHECK(o.chat_format.kind == server::ChatFormat::Kind::Qwen);
-  CHECK(!o.sampling_defaults.has_value());
   CHECK(o.eos_ids == std::vector<uint32_t>({248046, 248044}));
-  std::printf("chat format: qwen4_exp -> %s, no template kwargs, no sampling defaults, eos [248046, 248044]\n",
+  std::printf("chat format: qwen4_exp -> %s, no template kwargs, eos [248046, 248044]\n",
               f.name());
 }
 
@@ -258,24 +261,28 @@ void both_eos(const std::string& snap, const json& cases) {
   }
 }
 
-void greedy_default(const std::string& snap, const json& cases) {
+void sampling_defaults(const std::string& snap, const json& cases) {
   {
     Fixture f(snap);
     f.engine.script = f.tok.raw("91", 2);
     post(f, request(find_case(cases, "plain"), false, false));
     CHECK(!f.engine.seen.empty());
-    for (const server::Sampling& s : f.engine.seen) CHECK(s.greedy);
+    for (const server::Sampling& s : f.engine.seen) {
+      CHECK(!s.greedy);
+      CHECK(s.temperature == 1.0f && s.top_p == 0.95f && s.top_k == 20);
+    }
   }
   {
     Fixture f(snap);
     f.engine.script = f.tok.raw("97", 2);
     json b = request(find_case(cases, "plain"), false, false);
-    b["temperature"] = 0.7;
+    b["temperature"] = 0;
     post(f, b);
     CHECK(!f.engine.seen.empty());
-    for (const server::Sampling& s : f.engine.seen) CHECK(!s.greedy);
+    for (const server::Sampling& s : f.engine.seen) CHECK(s.greedy);
   }
-  std::printf("sampling: no fields -> greedy (decision 11's interim); temperature 0.7 -> sampled\n");
+  std::printf("sampling: no fields -> T 1.0 / top-p 0.95 / top-k 20 (generation_config.json); temperature 0 -> "
+              "greedy\n");
 }
 
 }  // namespace
@@ -299,7 +306,7 @@ int main(int argc, char** argv) {
   history(snap, dir, cases);
   reasoning(snap, dir, cases);
   both_eos(snap, cases);
-  greedy_default(snap, cases);
+  sampling_defaults(snap, cases);
   std::puts("qwen4exp_server_test OK");
   return 0;
 }

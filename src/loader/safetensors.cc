@@ -328,12 +328,11 @@ void SafetensorsSet::read_into(const TensorInfo& t, void* dst, unsigned readers)
                              std::to_string(end) + ") came back short - the file is shorter than its header says");
 }
 
-LayerReadAhead::LayerReadAhead(const SafetensorsSet& set, const std::string& prefix, uint32_t layers,
-                               const std::function<bool(const std::string& name)>& skip)
+LayerReadAhead::LayerReadAhead(const SafetensorsSet& set, const std::string& prefix, uint32_t layers)
     : set_(set), by_(layers), read_(layers) {
   const std::string p = prefix + "layers.";
   for (const auto& [name, t] : set.tensors()) {
-    if (!name.starts_with(p) || (skip && skip(name))) continue;
+    if (!name.starts_with(p)) continue;
     const unsigned long l = std::stoul(name.substr(p.size()));
     if (l < layers) by_[l].push_back(&t);
   }

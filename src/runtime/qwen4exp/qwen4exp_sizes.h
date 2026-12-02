@@ -2,6 +2,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -201,9 +202,13 @@ inline uint32_t pf_wide_rows(uint32_t C) { return C <= kPfC ? kPfC : C <= kPfCWi
 // the Controls, the injected rows) and the hand-off's landing buffer are doubled, chunk j's at slot j % kPfDepth
 // (the two chunks of a pair, which each device walks together).
 inline constexpr uint32_t kPfDepth = 2;
-// The host-memory experts read ahead (qwen4exp_prefill.h, Q4PfRing): each of its two device buffers holds this much
-// of a layer's host mirror (a layer's misses are ~0.14-0.28 GB at the served fills).
-inline constexpr size_t kPfRingBytes = size_t(256) << 20;
+// The host-memory experts read ahead (qwen4exp_prefill.h, Q4PfRing): each of its two device buffers holds one layer's
+// misses whole - the blocks of every expert the tier left in host memory, the same count a layer (pf_ring_buffer) - so
+// no staged chunk reads an expert in place. The planner takes both buffers from the expert cache with the tier
+// (ExpertBudget::ring, apply_tier). Fixed 256 MiB buffers held 102 full experts' or 205 halves' misses: tp beside the
+// DFlash drafter left card 1 223 halves a layer (278 MiB), and a cold 65,545-id prompt's routed GEMMs read the rest in
+// place, 4.56 s against card 0's 2.50.
+size_t pf_ring_buffer(const model::Qwen4ExpDesc& card, uint32_t resident);
 // A lend fill's batch (Q4LendState): ~8 ms on the link, what a prompt arriving during a fill waits for at most.
 inline constexpr size_t kLendBatchBytes = size_t(96) << 20;
 // Under pp a chunk with fewer rows reads its missed experts in place: its rows route to only part of a layer's experts
@@ -396,8 +401,9 @@ size_t pf_int8_bytes(const model::Qwen4ExpDesc& d, uint32_t rows);
 // A device's prefill scratch + its prefill link and the pair's rows (two devices) + the int8 walk's (pf_int8_bytes):
 // what `prefill` plans into DevicePlan::prefill_scratch.
 size_t prefill_state(const model::Qwen4ExpDesc& d, uint32_t devices, uint32_t dev, uint32_t max_len, uint32_t rows = kPfC);
-// The read ahead's two buffers and its staged rows (every layer's at most) on a prefilling device (Q4PfRingState).
-size_t pf_ring_bytes(const model::Qwen4ExpDesc& d);
+// The read ahead's two buffers of `buffer` bytes each and its staged rows (every layer's at most) on a prefilling device
+// (Q4PfRingState); prefill_state plans the rows, apply_tier the buffers.
+size_t pf_ring_bytes(const model::Qwen4ExpDesc& d, size_t buffer);
 
 // --- the MTP head, the verify and draft lists ------------------------------------------------------
 // machinery (runtime/engine.h's draft / verify / commit contracts) on this family. With the head loaded:
@@ -671,8 +677,9 @@ std::string describe(const std::vector<DevicePlan>& p, const model::Q4Placement&
 // non-routed weights, RoPE, KV + indexer keys, state, decode (and with `prefill` the prefill) scratch, the link -
 // and the reserve are placed. The MTP head's experts count as non-routed (proposal: resident).
 // non_routed[dev] = plan(...)[dev].total() minus its layers' gate_up + down blocks (loader::q4_layer_bytes'
-// experts()); cache[dev] = max(0, capacity - reserve - non_routed). Devices past p.devices stay 0. The expert
-// cache sizes from this function; offload_curve.py's projection reads budget_json's lines (qwen4exp_plan_test
+// experts()); cache[dev] = max(0, capacity - reserve - non_routed), and with `prefill` less the read ahead's two
+// buffers (ring[dev]: pf_ring_buffer at the count a layer - the largest that leaves room for both). Devices past
+// p.devices stay 0. The expert cache sizes from this function; offload_curve.py's projection reads budget_json's lines (qwen4exp_plan_test
 // --budget-json FILE).
 struct ExpertBudget {
   uint32_t max_len = 0, devices = 0;
@@ -682,7 +689,8 @@ struct ExpertBudget {
   std::array<size_t, kPpDevices> capacity{};     // the device_bytes it was given
   size_t reserve = 0;
   std::array<size_t, kPpDevices> non_routed{};   // per device: plan(...) minus its layers' gate_up + down blocks
-  std::array<size_t, kPpDevices> cache{};        // max(0, capacity - reserve - non_routed)
+  std::array<size_t, kPpDevices> cache{};        // max(0, capacity - reserve - non_routed - 2 x ring)
+  std::array<size_t, kPpDevices> ring{};         // with `prefill`: each read ahead buffer (one layer's misses)
   std::array<uint32_t, kPpDevices> first{}, end{};
   uint32_t layers = 0, experts = 0, top_k = 0;
   size_t expert_bytes = 0;                       // one expert: gate_up + down blocks (2,611,200 B at int4 g64)
@@ -727,7 +735,8 @@ ExpertTier all_resident(const model::Qwen4ExpDesc& d);
 // profile's LEAST routed resident: its most routed read from the host) - throws on anything else.
 ExpertTier fill_tier(const model::Qwen4ExpDesc& d, const ExpertBudget& b, const std::vector<uint32_t>* counts,
                      const std::string& forced = "");
-// The plan with a tier: each device's weights (and model) less its layers' non-resident experts' blocks.
+// The plan with a tier: each device's weights (and model) less its layers' non-resident experts' blocks; a device
+// that prefills (prefill_scratch) adds the read ahead's two buffers, each its layers' most misses (pf_ring_buffer).
 void apply_tier(std::vector<DevicePlan>& p, const model::Qwen4ExpDesc& d, const ExpertTier& t);
 // The decode projection (derived; the whole model's --max-len auto and chunk rule): a token reads the
 // non-routed bytes and h of the routed ones from VRAM at kTierVramGbps and the rest from host memory at kTierHostGbps,
@@ -783,17 +792,6 @@ size_t tp_crossing_bytes(const model::Qwen4ExpDesc& one, bool mtp = false, bool 
 // copy engine carries those copies and every crossing - with two 2048-row chunks it was busy the whole pass and the
 // crossings waited 3.1 s of a 12.7 s 32k pass a card; with four each copy serves 8192 rows. ~130 MB a chunk a card.
 inline constexpr uint32_t kTpPfChunks = 4;
-// tp's wide scratch: 8192 rows (a host-expert copy serves 4 x 8192 ids; the 16384-row walk's growth was not worth its
-// moved experts), taken when host memory holds the experts it moves off the cards, else kPfCWide. Measured on our
-// export (b70-decode, tp, l0): 32k 4,882 -> 5,247 t/s, 64k 4,932 -> 5,242 against the 4096-row scratch.
-inline constexpr uint32_t kTpPfCWide = 8192;
-// up to this context: at max_len 131072 the 8192-row scratch takes 5.50 GB a card from the experts (the score grid
-// grows with max_len; 5.10 at 65536), f 0.691 -> 0.576 at prefill, and tp 32k / 128k measured 5,062 -> 4,911 / 4,802
-// -> 4,731 t/s against the 4096-row plan (at 65536: 32k 5,116 -> 5,450, 64k 4,986 -> 5,324); 98304 between the two
-inline constexpr uint32_t kTpPfCWideMaxLen = 98304;
-// the prompts (the uncached suffix) that walk tp's widest scratch; shorter ones walk kPfC / kPfCWide rows as on a
-// kPfCWide scratch, with its residents (the far tails' experts stay lent)
-inline constexpr uint32_t kTpPfLongFrom = 32768;
 size_t tp_prefill_bytes(const model::Qwen4ExpDesc& one, uint32_t rows = kPfC);
 // a tp card's prefill allocations beside its scratch (qwen4exp_tp_prefill.cc's Q4TpPrefillState::Dev), one of
 // each name - in device memory both chunks' fold slots, the down GEMM's fp32 rows, the pair's second chunk's residual
@@ -806,6 +804,7 @@ struct TpPfDevSizes {
   [[=gs::scratch]] size_t H1 = 0;
   [[=gs::scratch]] size_t inj1 = 0;
   [[=gs::scratch]] size_t lists1 = 0;
+  [[=gs::scratch]] size_t x1 = 0;
   [[=gs::scratch]] size_t mtp_R = 0;
   [[=gs::scratch]] size_t mtp_part = 0;
   [[=gs::scratch]] size_t mtp_q16 = 0;
@@ -890,8 +889,32 @@ double tp_card_f(const ExpertBudget& b, uint32_t rank);
 // of once a 2048 rows): measured after the tuned quant, not derived here.
 inline constexpr double kPfWideDecodeBar = 0.01;
 // The bytes of a device's prefill the tier borrows between prefills at `rows` (lend_regions, + the read ahead's two
-// buffers; under tp, `tp_one` = the whole descriptor: + the pair's fold slots and down rows).
-size_t pf_lend_bytes(const model::Qwen4ExpDesc& c, uint32_t max_len, uint32_t rows, const model::Qwen4ExpDesc* tp_one);
+// buffers of `ring` bytes; under tp, `tp_one` = the whole descriptor: + the pair's fold slots and down rows; past
+// kPfC rows not under tp, + the prompt-only rows' tails and, `pair` (pp), the pair's own rows' -
+// qwen4exp_prefill_engine.cc's lent regions).
+size_t pf_lend_bytes(const model::Qwen4ExpDesc& c, uint32_t max_len, uint32_t rows, const model::Qwen4ExpDesc* tp_one,
+                     size_t ring, bool pair = false);
+// tp's long scratch: 8192 rows (a host-expert copy serves 4 x 8192 ids; the 16384-row walk's growth was not worth its
+// moved experts), taken when host memory holds the experts it moves off the cards, else kPfCWide. Measured on our
+// export (b70-decode, l0, against the 4096-row scratch): tp 32k 4,882 -> 5,247 t/s, 64k 4,932 -> 5,242. Not pp's: a
+// pair of 8192-row chunks halves the pairs the two devices overlap and the scratch takes ~0.09 of f from the cache -
+// pp at max_len 65792 32k 5,658 -> 5,004, 64k 6,120 -> 5,830 t/s, 4k 3,600 -> 3,149, decode after the prompt
+// 36.8-38.8 -> 29.6-35.6 t/s.
+inline constexpr uint32_t kPfCLong = 8192;
+// up to this context: at max_len 131072 the 8192-row scratch takes 5.50 GB a tp card from the experts (the score grid
+// grows with max_len; 5.10 at 65536), f 0.691 -> 0.576 at prefill, and tp 32k / 128k measured 5,062 -> 4,911 / 4,802
+// -> 4,731 t/s against the 4096-row plan (at 65536: 32k 5,116 -> 5,450, 64k 4,986 -> 5,324); 98304 between the two
+inline constexpr uint32_t kPfCLongMaxLen = 98304;
+// the prompts (the uncached suffix) that walk the long scratch (tp's, or a --prefill-chunk past kPfCWide); shorter ones
+// walk the rows they walk on a kPfCWide scratch, with its residents (the far tails' experts stay lent)
+inline constexpr uint32_t kPfLongFrom = 32768;
+// The chunk rows of a prompt of n ids from kPfLongFrom on: a quarter of n rounded up to whole kPfC, at least kPfCWide
+// and at most the scratch's `rows`; under it at most kPfCWide.
+inline uint32_t pf_long_chunk(size_t n, uint32_t rows) {
+  if (n < kPfLongFrom || rows <= kPfCWide) return rows < kPfCWide ? rows : kPfCWide;
+  const size_t q = (n + 3) / 4, c = (q + kPfC - 1) / kPfC * kPfC;
+  return uint32_t(c < kPfCWide ? kPfCWide : c > rows ? rows : c);
+}
 struct PfChunkChoice {
   uint32_t rows = kPfC;
   uint32_t wide = kPfCWide;                      // the wide budget's rows
@@ -903,5 +926,12 @@ struct PfChunkChoice {
 // length and placement form); `counts` the routing profile or null (id order, every expert alike).
 PfChunkChoice pf_chunk_choice(const model::Qwen4ExpDesc& d, const ExpertBudget& narrow, const ExpertBudget& wide,
                               const std::vector<uint32_t>* counts, bool tp, bool cpu = false);
+// tp's chunk rows: pf_chunk_choice against kPfCLong's budget up to kPfCLongMaxLen when `host_fits`
+// it (host memory holds the experts its tier leaves there), else against kPfCWide's. `at(rows)`: the budget at the
+// startup's length and placement form (tp_expert_budget).
+PfChunkChoice tp_chunk_choice(const model::Qwen4ExpDesc& d, uint32_t max_len,
+                              const std::function<ExpertBudget(uint32_t rows)>& at,
+                              const std::function<bool(const ExpertBudget&)>& host_fits,
+                              const std::vector<uint32_t>* counts);
 
 }  // namespace runtime::qwen4exp
