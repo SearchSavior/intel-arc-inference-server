@@ -8,6 +8,7 @@
 
 #include "kernels/dflash_kernels.h"
 #include "kernels/inkling2_kernels.h"
+#include "kernels/kolibri_kernels.h"
 #include "kernels/prefill/pf_kernels.h"
 #include "runtime/prefill_chunks.h"
 
@@ -51,6 +52,10 @@ uint32_t Engine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
 
   const auto first = kernels_.size();
   const uint32_t end = committed_ + uint32_t(ids.size());
+  if (pool_) {
+    flush_rows();
+    need_pages(end, "prefill");
+  }
   ctrl_->pos = end - 1;
   ctrl_->n_active = 1;
   const char* profile = std::getenv("B70_PREFILL_PROFILE");
@@ -106,6 +111,92 @@ uint32_t Engine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
   prefill_logits_ = true;
   if (block_hook_) block_hook_(end, end % kBlock == 0);   // the prompt's end: its first id chosen
   return ctrl_->out_token[0];
+}
+
+void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
+  auto bad = [](const std::string& what) { throw std::runtime_error("inkling2::Engine::prefill_runs: " + what); };
+  if (runs.empty() || runs.size() > slots()) bad(std::to_string(runs.size()) + " runs");
+  if (pass_heads_.size() != slots()) pass_heads_.assign(slots(), PassHead{});
+  if (runs.size() == 1) {   // one request: prefill() of its ids (its head in the walk)
+    const PrefillRunIn& r = runs[0];
+    select(r.slot);
+    const uint32_t first = prefill({r.ids, r.n}, prefill_rows_);
+    pass_heads_[r.slot] = r.last ? PassHead{committed_, UINT32_MAX, first, true} : PassHead{};
+    return;
+  }
+  if (tp_.on() || !stage_.whole() || !pool_) bad("several requests' prompts in one pass: one card's pool");
+  if (buffers_.weights.draft && !dflash()) bad("several requests' prompts beside the DSpark drafter");
+  auto* staging = static_cast<uint32_t*>(buffers_.prefill.ids->ptr());
+  std::vector<PassRun> pass;
+  uint32_t rows = 0;
+  for (size_t k = 0; k < runs.size(); ++k) {
+    const PrefillRunIn& r = runs[k];
+    if (r.n == 0 || r.ids == nullptr || r.slot >= slots()) bad("a run without ids, or of no slot");
+    for (size_t j = 0; j < k; ++j)
+      if (runs[j].slot == r.slot) bad("slot " + std::to_string(r.slot) + " has two runs");
+    select(r.slot);
+    if (pending_ != 0 || size_t(r.n) > max_len_ - committed_) bad("slot " + std::to_string(r.slot) + " has no room");
+    for (uint32_t i = 0; i < r.n; ++i) contract_assert(r.ids[i] < D::vocab);
+    flush_rows();
+    const uint32_t end = committed_ + r.n;
+    need_pages(end, "prefill");
+    written_ = std::max(written_, end);
+    pass.push_back({rows, r.n, committed_, end, view_});
+    std::copy(r.ids, r.ids + r.n, staging + rows);
+    rows += r.n;
+  }
+  if (rows > prefill_rows_) bad(std::to_string(rows) + " rows exceed the pass's " + std::to_string(prefill_rows_));
+  const auto first = kernels_.size();
+  {
+    auto list = l0::CmdList::immediate_async(ctx_);
+    PrefillWalk w = prefill_walk(PrefillChunk{pass[0].position, rows, desc_.visits}, staging, false, buffers_.prefill);
+    w.runs = pass;
+    while (!w.done) {
+      const auto crossing = record_prefill_part(list, w);
+      contract_assert(!crossing);
+    }
+    list.host_synchronize();
+  }
+  while (kernels_.size() > first) kernels_.pop_back();
+  for (size_t k = 0; k < runs.size(); ++k) {
+    select(runs[k].slot);
+    committed_ = ctrl_->pos = pass[k].end;
+    prefill_logits_ = false;
+    pass_heads_[runs[k].slot] =
+        runs[k].last ? PassHead{pass[k].end, pass[k].row0 + pass[k].rows - 1, 0, false} : PassHead{};
+  }
+}
+
+uint32_t Engine::prefill_head(uint32_t slot) {
+  PassHead h = pass_heads_.at(slot);
+  pass_heads_[slot] = PassHead{};
+  select(slot);
+  if (h.walked) return h.first;
+  if (h.row == UINT32_MAX)
+    throw std::logic_error("inkling2::Engine::prefill_head: slot " + std::to_string(slot) +
+                           " has no ending run from the last prefill_runs");
+  head_from_row(buffers_.prefill, h.row, h.end);
+  committed_ = ctrl_->pos = h.end;
+  prefill_logits_ = true;
+  return ctrl_->out_token[0];
+}
+
+void Engine::head_from_row(const PrefillBuffers& s, uint32_t row, uint32_t end) {
+  // prefill()'s head over a pass's normed row: the unembedding, the argmax into the selected request's Control.
+  ctrl_->pos = end - 1;
+  ctrl_->n_active = 1;
+  const auto first = kernels_.size();
+  {
+    auto list = l0::CmdList::immediate_async(ctx_);
+    const auto& decode = buffers_.scratch;
+    linear(list, root + "unembed.weight", 1, at(*s.inputs, size_t(row) * D::hidden * bf16), decode.logits->ptr());
+    const auto argmax = k::argmax(1);
+    launch(list, argmax, "argmax_stage1", 256, (D::head_rows + 1023) / 1024, 1, decode.logits->ptr(),
+           decode.argmax_parts->ptr());
+    launch(list, argmax, "argmax_stage2", 256, 1, 1, ctrl_, decode.argmax_parts->ptr());
+    list.host_synchronize();
+  }
+  while (kernels_.size() > first) kernels_.pop_back();
 }
 
 void Engine::read_prefill_logits(std::span<float> out) { copy_logits(0, out); }
@@ -210,7 +301,8 @@ void Engine::prefill_linear(l0::CmdList& list, const std::string& name, uint32_t
   profile_stage_ = stage;
 }
 
-void Engine::record_dflash_prompt_context(l0::CmdList& list, const PrefillChunk& chunk, const PrefillBuffers& s) {
+void Engine::record_dflash_prompt_context(l0::CmdList& list, const PrefillChunk& chunk, const PrefillBuffers& s,
+                                          uint32_t row0) {
   const auto& d = buffers_.draft;
   const auto& f = desc_.draft;
   const uint32_t first = prefill_end_ > kDraftRing ? std::max(chunk.position, prefill_end_ - kDraftRing) : chunk.position;
@@ -221,7 +313,8 @@ void Engine::record_dflash_prompt_context(l0::CmdList& list, const PrefillChunk&
   auto* fcx = at(*s.draft_projection, m * H * f32);
   auto* kv = at(*s.draft_projection, m * H * (f32 + bf16));
   const size_t ring = size_t(kDraftRing) * f.kv_n() * bf16;
-  const auto* taps = static_cast<const std::byte*>(s.draft_taps->ptr()) + size_t(r0) * 4 * D::hidden * bf16;
+  const auto* taps = static_cast<const std::byte*>(s.draft_taps->ptr()) + size_t(row0 + r0) * 4 * D::hidden * bf16;
+  const size_t own = view_.draft_ring;   // the selected request's rings
   prefill_linear(list, "fc.weight", n, taps, fc);
   launch(list, df2_wide, "df_w_norm", 256, 1, n, fc, nullptr, weight("hidden_norm.weight"), fcx, 0u);
   for (uint32_t l = 0; l < f.layers; ++l) {
@@ -229,7 +322,7 @@ void Engine::record_dflash_prompt_context(l0::CmdList& list, const PrefillChunk&
     prefill_linear(list, a + "kv_proj.weight", n, fcx, kv);
     launch(list, df2_wide, "df_w_ctx_store", f.head_dim, 2 * f.kv_heads, n, kv, nullptr,
            static_cast<const std::byte*>(weight(a + "qk_norm")) + f.head_dim * f32, d.rope->ptr(),
-           at(*d.draft_ring_k, l * ring), at(*d.draft_ring_v, l * ring), first, 0u);
+           at(*d.draft_ring_k, own + l * ring), at(*d.draft_ring_v, own + l * ring), first, 0u);
   }
 }
 
@@ -243,7 +336,7 @@ void Engine::record_prefill_chunk(l0::CmdList& list, const PrefillChunk& chunk, 
 
 Engine::PrefillWalk Engine::prefill_walk(const PrefillChunk& chunk, const uint32_t* ids, bool head, PrefillBuffers& s) {
   const size_t hidden = size_t(chunk.rows) * D::hidden * f32;
-  PrefillWalk w{chunk, ids, head, &s};
+  PrefillWalk w{chunk, ids, head, &s, {}};
   w.current = at(*s.residual);
   w.next = at(*s.residual, hidden);
   w.midpoint = at(*s.residual, 3 * hidden);
@@ -276,7 +369,7 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
   const auto activ = [&](uint32_t slot) { return at(*s.inputs, slot * arow); };
   // tp: a long enough chunk's glue rows split between the cards - card 0 the rows before `half`, card 1 the rest -
   // each part's glue output gathered onto both before the column-split linears read it (one card: every row).
-  const uint32_t half = tp_.on() ? tp_split_rows(m) : 0;
+  const uint32_t half = tp_.on() && w.runs.empty() ? tp_split_rows(m) : 0;   // prefill_runs' chunks: every row
   const uint32_t row0 = half && tp_.rank ? half : 0, own = half ? (tp_.rank ? m - half : half) : m;
   const auto gather = [&](std::initializer_list<uint32_t> slots) {
     Crossing x;
@@ -289,6 +382,15 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
   void*& midpoint = w.midpoint;
   void*& prev_midpoint = w.prev_midpoint;
   uint32_t& finished = w.finished;
+  // the requests of the pass (prefill_runs), or the selected request's chunk: each one's rows, positions and buffers
+  const bool multi = w.runs.size() > 1;
+  contract_assert(!multi || stage_.whole());   // several requests: one card or tp, never a pp stage
+  std::vector<PassRun> runs = w.runs;
+  if (runs.empty()) runs.push_back({0, m, chunk.position, prefill_end_, view_});
+  // a run's rows of a [rows][width] buffer at the chunk's stride (several requests: each one's own rows)
+  const auto run_rows = [](void* base, const PassRun& r, size_t width, size_t bytes) -> void* {
+    return base ? static_cast<std::byte*>(base) + size_t(r.row0) * width * bytes : nullptr;
+  };
 
   if (w.visit == 0 && w.phase == 0 && stage_.first == 0)
     launch(list, glue, "ink_embed_norm", 128, m, 1, w.ids, weight(root + "embed.weight"),
@@ -300,6 +402,7 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
            finished + 1, m, desc_.eps, q, k, v, last, row0);
     profile_stage_.clear();
   };
+  size_t history_at = 0;   // the visit's attention history's offset in a request's slice (set per visit)
   const auto controller = [&](void* last, const void* query, const void* messages,
                              const std::string& layer, std::span<const char* const> names,
                              std::array<const void*, 3> norms, bool shared_mix,
@@ -314,6 +417,14 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
     if (shared_mix && streams == 3)   // a window visit's attention controller: one x for its three streams
       launch(list, glue, "ink_prefill_mix_cat", 128, own, 1, bank(0), last, query, messages, mixed, cat, finished + 1,
              m, desc_.eps, row0);
+    else if (multi && raw)   // several requests: each one's rows over its own history of o_proj's rows
+      for (const PassRun& r : runs)
+        launch(list, glue, "ink_mix_cat", 128, streams, r.rows, run_rows(bank(0), r, D::hidden, f32),
+               run_rows(last, r, D::hidden, f32), query, run_rows(const_cast<void*>(messages), r, D::hidden, bf16),
+               run_rows(mixed, r, D::hidden, bf16), run_rows(cat, r, 2 * D::hidden, bf16), finished + 1, m,
+               uint32_t(shared_mix), desc_.eps, run_rows(const_cast<void*>(raw), r, D::hidden, f32),
+               at(p.conv_attn, r.view.conv_h + history_at), taps, run_rows(const_cast<void*>(prior), r, D::hidden, f32),
+               0u);
     else
       launch(list, glue, "ink_mix_cat", 128, streams, own, bank(0), last, query, messages,
              mixed, cat, finished + 1, m, uint32_t(shared_mix), desc_.eps, raw, history, taps, prior, row0);
@@ -355,9 +466,11 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
     auto* raw_k = at(*s.conv), *raw_v = at(*s.conv, kv);
     auto* raw_attn = at(*s.conv, 2 * kv), *raw_mlp = at(*s.conv, 2 * kv + hidden);
     const size_t here = v.conv_slot - stage_.first;   // the visit's index among this card's
-    const size_t kh = here * 3 * tp_.kv_n() * f32, ah = here * 3 * D::hidden * f32;
+    const size_t kh_at = here * 3 * tp_.kv_n() * f32, ah_at = here * 3 * D::hidden * f32;
+    const size_t kh = view_.conv_kv + kh_at, ah = view_.conv_h + ah_at;
     auto* hist_k = at(p.conv_k, kh), *hist_v = at(p.conv_v, kh);
     auto* hist_attn = at(p.conv_attn, ah), *hist_mlp = at(p.conv_mlp, ah);
+    history_at = ah_at;
     void* draft_tap = nullptr;
     if (s.draft_taps)
       for (uint32_t t = 0; t + 1 < desc_.draft.taps.size(); ++t)
@@ -432,10 +545,17 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
 
       const uint32_t ring = v.window ? kRing : 0;
       const bool kv8 = kv8_ && !ring;
-      const size_t kv_off = size_t(slot(v)) * (ring ? ring : max_len_) * tp_.kv_n() * (kv8 ? 1 : bf16);
+      for (const PassRun& run : runs) {   // each request's attention over its own keys
+      const View& view = run.view;
+      hist_k = at(p.conv_k, view.conv_kv + kh_at);
+      hist_v = at(p.conv_v, view.conv_kv + kh_at);
+      // the selected request's ring; the full visits' kv_rows_ positions (several requests: its pages, `pages`)
+      const size_t kv_off = ring ? size_t(slot(v)) * ring * tp_.kv_n() * bf16 + view.ring
+                                 : size_t(slot(v)) * kv_rows_ * tp_.kv_n() * (kv8 ? 1 : bf16);
       auto* ck = at(ring ? p.ring_k : p.full_k, kv_off);
       auto* cv = at(ring ? p.ring_v : p.full_v, kv_off);
-      const size_t scale_off = size_t(slot(v)) * max_len_ * tp_.kv_heads() * bf16;
+      const size_t scale_off = size_t(slot(v)) * kv_rows_ * tp_.kv_heads() * bf16;
+      const void* pages = ring ? nullptr : view.pages;
       void* ks = kv8 ? at(*p.full_k_scale, scale_off) : nullptr;
       void* vs = kv8 ? at(*p.full_v_scale, scale_off) : nullptr;
       const char* taps = ring ? "weight" : "static_w";
@@ -450,10 +570,10 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
       const uint32_t heads = tp_.q_heads() + 2 * tp_.kv_heads();
       // The ring holds kPrefillAttentionRows rows and their window: a longer chunk writes and reads its keys in
       // parts, each part's convolution history the previous part's last rows.
-      for (uint32_t r0 = 0; r0 < m; r0 += kPrefillAttentionRows) {
-        const uint32_t n = std::min(kPrefillAttentionRows, m - r0);
+      for (uint32_t r0 = 0; r0 < run.rows; r0 += kPrefillAttentionRows) {
+        const uint32_t n = std::min(kPrefillAttentionRows, run.rows - r0);
         const auto row = [&](void* base, size_t width, size_t bytes = f32) {
-          return base ? static_cast<std::byte*>(base) + size_t(r0) * width * bytes : nullptr;
+          return base ? static_cast<std::byte*>(base) + size_t(run.row0 + r0) * width * bytes : nullptr;
         };
         auto* part_k = row(raw_k, tp_.kv_n()), *part_v = row(raw_v, tp_.kv_n());
         void* part_hk = r0 ? static_cast<std::byte*>(part_k) - 3 * tp_.kv_n() * f32 : hist_k;
@@ -461,14 +581,33 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
         auto* part_q = row(q, tp_.q_n()), *part_rel = row(relative, tp_.rel_n());
         auto* part_sinks = static_cast<std::byte*>(row(sinks, 64)) + q0 * f32;
         auto* attn_out = row(s.attention->ptr(), tp_.q_n(), bf16);
-        const uint32_t at_pos = chunk.position + r0;
+        const uint32_t at_pos = run.position + r0;
         // a short part deep in the cache walks its keys in spans (a full visit, one card or pp; the window's
         // keys are few, tp's half heads keep one span).
         const uint32_t spans = ring || tp_.on() ? 1 : attention_spans(n, at_pos), span = at_pos / spans / 64 * 64;
-        if (kv8) {
+        if (kv8 && pool_) {   // several requests: the request's pages
+          launch(list, prep_variant + "_KV8_PAGED", "ink_qkv_prep", 128, heads, n, part_q, part_rel, q_scale, r_scale,
+                 part_k, part_v, part_hk, part_hv, k_taps, v_taps, row(kt, 64), row(vt, 64), ck, cv, ks, vs,
+                 at_pos, ring, desc_.eps, desc_.qk_clip, desc_.relative_clip, desc_.log_floor,
+                 desc_.log_alpha, pages);
+          if (profile_pool_) profile_stage_ = "full";
+          const auto flash = attn_variant(false) + (int8_pass_ ? "_KV8_I8S_PAIR" : "_KV8_PAIR");
+          if (spans > 1) {
+            launch_3d(list, flash + "_SPLIT_PAGED", "kol_pf_flash_attn", k::kPrefillAttnGroup, (n + 15) / 16,
+                      D::kv_heads, spans, part_q, ck, cv, ks, vs, attn_out, at_pos, n, part_rel,
+                      weight(a + "rel_logits_proj.proj"), part_sinks, row(gate, D::q_n), span, s.split_parts->ptr(),
+                      pages);
+            launch(list, flash + "_SPLIT_PAGED", "kol_pf_flash_merge", D::head_dim, D::q_heads, n,
+                   s.split_parts->ptr(), attn_out, n, spans, part_sinks, row(gate, D::q_n));
+          } else {
+            launch_3d(list, flash + "_PAGED", "kol_pf_flash_attn", k::kPrefillAttnGroup, (n + 15) / 16, tp_.kv_heads(),
+                      1, part_q, ck, cv, ks, vs, attn_out, at_pos, n, part_rel, weight(a + "rel_logits_proj.proj"),
+                      part_sinks, row(gate, tp_.q_n()), pages);
+          }
+        } else if (kv8) {
           launch(list, prep_variant + "_KV8", "ink_qkv_prep", 128, heads, n, part_q, part_rel, q_scale, r_scale,
                  part_k, part_v, part_hk, part_hv, k_taps, v_taps, row(kt, 64), row(vt, 64), ck, cv, ks, vs,
-                 chunk.position + r0, ring, desc_.eps, desc_.qk_clip, desc_.relative_clip, desc_.log_floor,
+                 at_pos, ring, desc_.eps, desc_.qk_clip, desc_.relative_clip, desc_.log_floor,
                  desc_.log_alpha);
           if (profile_pool_) profile_stage_ = "full";
           const auto flash = attn_variant(false) + (int8_pass_ ? "_KV8_I8S_PAIR" : "_KV8_PAIR");
@@ -483,10 +622,33 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
                       ck, cv, ks, vs, attn_out, at_pos, n, part_rel, weight(a + "rel_logits_proj.proj"), part_sinks,
                       row(gate, tp_.q_n()));
           }
+        } else if (pool_) {   // several requests: a full visit through the request's pages, a window its own ring
+          launch(list, prep_variant + "_PAGED", "ink_qkv_prep", 128, heads, n, part_q, part_rel, q_scale, r_scale,
+                 part_k, part_v, part_hk, part_hv, k_taps, v_taps, row(kt, 64), row(vt, 64), ck, cv,
+                 at_pos, ring, desc_.eps, desc_.qk_clip, desc_.relative_clip, desc_.log_floor,
+                 desc_.log_alpha, pages);
+          if (profile_pool_) profile_stage_ = ring ? "window" : "full";
+          const auto flash = attn_variant(bool(ring)) + "_PAIR";
+          if (spans > 1) {
+            launch_3d(list, flash + "_SPLIT_PAGED", "kol_pf_flash_attn", k::kPrefillAttnGroup, (n + 15) / 16,
+                      D::kv_heads, spans, part_q, ck, cv, attn_out, at_pos, n, part_rel,
+                      weight(a + "rel_logits_proj.proj"), part_sinks, row(gate, D::q_n), span, s.split_parts->ptr(),
+                      pages);
+            launch(list, flash + "_SPLIT_PAGED", "kol_pf_flash_merge", D::head_dim, D::q_heads, n,
+                   s.split_parts->ptr(), attn_out, n, spans, part_sinks, row(gate, D::q_n));
+          } else if (ring) {
+            launch_3d(list, flash, "kol_pf_flash_attn", k::kPrefillAttnGroup, (n + 15) / 16, tp_.kv_heads(), 1, part_q,
+                      ck, cv, attn_out, at_pos, n, part_rel, weight(a + "rel_logits_proj.proj"), part_sinks,
+                      row(gate, tp_.q_n()));
+          } else {
+            launch_3d(list, flash + "_PAGED", "kol_pf_flash_attn", k::kPrefillAttnGroup, (n + 15) / 16, tp_.kv_heads(),
+                      1, part_q, ck, cv, attn_out, at_pos, n, part_rel, weight(a + "rel_logits_proj.proj"), part_sinks,
+                      row(gate, tp_.q_n()), pages);
+          }
         } else {
           launch(list, prep_variant, "ink_qkv_prep", 128, heads, n, part_q, part_rel, q_scale, r_scale,
                  part_k, part_v, part_hk, part_hv, k_taps, v_taps, row(kt, 64), row(vt, 64), ck, cv,
-                 chunk.position + r0, ring, desc_.eps, desc_.qk_clip, desc_.relative_clip, desc_.log_floor,
+                 at_pos, ring, desc_.eps, desc_.qk_clip, desc_.relative_clip, desc_.log_floor,
                  desc_.log_alpha);
           if (profile_pool_) profile_stage_ = ring ? "window" : "full";
           const auto flash = attn_variant(bool(ring)) + "_PAIR";
@@ -503,6 +665,7 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
           }
         }
         profile_stage_.clear();
+      }
       }
       if (tp_.on()) {   // this card's heads' share of o_proj; both cards' into raw_attn
         prefill_linear(list, a + "wo_ud.weight", m, s.attention->ptr(), s.tp_part->ptr());
@@ -522,6 +685,12 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
       if (v.controller) {
         controller(next, mlp_query, at(*s.messages, 3 * message), layer, std::array{"mlp"},
                    {mlp_norm, nullptr, nullptr}, true, raw_attn, hist_attn, post_taps, prior);
+      } else if (multi) {   // several requests: each one's rows over its own history of o_proj's rows
+        for (const PassRun& r : runs)
+          launch(list, glue, "ink_post_mix_norm", 128, r.rows, 1, run_rows(bank(0), r, D::hidden, f32),
+                 run_rows(next, r, D::hidden, f32), mlp_query, run_rows(activ(0), r, D::hidden, bf16), mlp_norm,
+                 finished + 1, m, desc_.eps, run_rows(raw_attn, r, D::hidden, f32), at(p.conv_attn, r.view.conv_h + ah_at),
+                 post_taps, run_rows(const_cast<void*>(prior), r, D::hidden, f32), 0u);
       } else {
         launch(list, glue, "ink_post_mix_norm", 128, own, 1, bank(0), next, mlp_query, activ(0), mlp_norm,
                finished + 1, m, desc_.eps, raw_attn, hist_attn, post_taps, prior, row0);
@@ -551,15 +720,31 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
       launch(list, sorter, "pf_moe_hist", 128, groups, 1, s.routes->ptr(), cnt, m);
       launch(list, sorter, "pf_moe_scan", 128, 1, 1, cnt, hdr, nullptr, row_tok, work, m, 0u, items);
       launch(list, sorter, "pf_moe_scatter", 128, groups, 1, s.routes->ptr(), cnt, row_tok, pair_row, m);
-      launch(list, moe, "kol_pf_gather", 64, tiles * kPrefillExpertTile, 1, activ(0), hdr, row_tok,
-             s.expert_inputs->ptr());
       const auto fmt = desc_.expert_format[l];
+      // Two cards' int8 pass on an NVFP4 layer: the rows rotated and quantised a row, gathered as int8 with their
+      // scales, and the gate||up on the layer's rotated s4 copy.
+      const auto* s4 = s4_experts_[l];
+      const auto s4_gemm = k::prefill_expert_s4(2 * tp_.inter());
+      if (s4) {
+        launch(list, "ink_int8_K" + std::to_string(D::hidden), "ink_quant_rot", 16 * D::hidden / 256, m, 1, activ(0),
+               s.int8_rows->ptr(), s.int8_scales->ptr());
+        quantized_ = nullptr;   // int8_rows holds the experts' rows now
+        launch(list, s4_gemm, "pf_moe_gather_i8g", 64, tiles * kPrefillExpertTile, 1, s.int8_rows->ptr(),
+               s.int8_scales->ptr(), hdr, row_tok, s.expert_inputs->ptr(), s.int8_sorted_scales->ptr());
+      } else {
+        launch(list, moe, "kol_pf_gather", 64, tiles * kPrefillExpertTile, 1, activ(0), hdr, row_tok,
+               s.expert_inputs->ptr());
+      }
       const auto expert = [&](bool gate_up) {
         return tp_.on() ? k::tp_prefill_expert(fmt, gate_up) : k::prefill_expert(fmt, gate_up);
       };
       if (profile_pool_) profile_stage_ = std::string(fmt == desc_.expert_format[0] ? "fp4" : "fp8") + " w13";
-      launch(list, expert(true), "pf_moe_q4gemm", k::kPrefillExpertGroup, 2 * tp_.inter() / 128, items,
-             work, s.expert_inputs->ptr(), weight(layer + "mlp.experts.w13_weight"), nullptr, s.expert_output->ptr());
+      if (s4)
+        launch(list, s4_gemm, "pf_moe_w4a8", k::kPrefillExpertGroup, 2 * tp_.inter() / k::kPrefillExpertS4WgN, items,
+               work, s.expert_inputs->ptr(), s.int8_sorted_scales->ptr(), s4, nullptr, s.expert_output->ptr());
+      else
+        launch(list, expert(true), "pf_moe_q4gemm", k::kPrefillExpertGroup, 2 * tp_.inter() / 128, items,
+               work, s.expert_inputs->ptr(), weight(layer + "mlp.experts.w13_weight"), nullptr, s.expert_output->ptr());
       const uint32_t swiglu = tp_.on() ? k::kTpSwigluGroup : 96;
       launch(list, moe, "ink_prefill_swiglu", swiglu, tp_.inter() / (4 * swiglu), tiles * kPrefillExpertTile,
              s.expert_output->ptr(), s.expert_hidden->ptr());
@@ -574,15 +759,34 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
         w.phase = 2;
         return Crossing{s.tp_part->ptr(), raw_mlp, m, half, int32_t(w.visit)};
       }
-      launch(list, moe, "ink_prefill_moe_combine", 256, D::hidden / 256, groups, s.routes->ptr(), pair_row,
-             s.expert_output->ptr(), weight(layer + "mlp_sconv.weight"), hist_mlp, raw_mlp, next, draft_tap, m);
+      if (multi) {   // each request's rows over its own history of the experts' rows
+        for (const PassRun& r : runs)
+          launch(list, moe, "ink_prefill_moe_combine", 256, D::hidden / 256,
+                 (r.rows + kPrefillExpertTile - 1) / kPrefillExpertTile,
+                 run_rows(s.routes->ptr(), r, kernels::kolibri::route::kWords, sizeof(uint32_t)),
+                 run_rows(pair_row, r, D::top_k, sizeof(uint32_t)), s.expert_output->ptr(),
+                 weight(layer + "mlp_sconv.weight"), at(p.conv_mlp, r.view.conv_h + ah_at),
+                 run_rows(raw_mlp, r, D::hidden, f32), run_rows(next, r, D::hidden, f32),
+                 run_rows(draft_tap, r, 4 * D::hidden, bf16), r.rows);
+      } else {
+        launch(list, moe, "ink_prefill_moe_combine", 256, D::hidden / 256, groups, s.routes->ptr(), pair_row,
+               s.expert_output->ptr(), weight(layer + "mlp_sconv.weight"), hist_mlp, raw_mlp, next, draft_tap, m);
+      }
     }
 
-    if (tp_.on())   // the experts' convolution and partial sum over the all-reduced rows
+    if (tp_.on() && multi)   // each request's rows over its own history of the all-reduced experts' rows
+      for (const PassRun& r : runs)
+        launch(list, glue, "ink_post_conv", 128, D::hidden / 128, r.rows, run_rows(raw_mlp, r, D::hidden, f32),
+               at(p.conv_mlp, r.view.conv_h + ah_at), weight(layer + "mlp_sconv.weight"),
+               run_rows(next, r, D::hidden, f32), run_rows(next, r, D::hidden, f32),
+               run_rows(draft_tap, r, 4 * D::hidden, bf16), 0u);
+    else if (tp_.on())   // the experts' convolution and partial sum over the all-reduced rows
       launch(list, glue, "ink_post_conv", 128, D::hidden / 128, own, raw_mlp, hist_mlp,
              weight(layer + "mlp_sconv.weight"), next, next, draft_tap, row0);
-    launch(list, glue, "ink_prefill_commit_conv", 128, 2 * (tp_.kv_n() + D::hidden) / 128, 1,
-           raw_k, hist_k, hist_v, hist_attn, hist_mlp, m);
+    for (const PassRun& r : runs)   // each request's histories from its own last rows
+      launch(list, glue, "ink_prefill_commit_conv", 128, 2 * (tp_.kv_n() + D::hidden) / 128, 1, raw_k,
+             at(p.conv_k, r.view.conv_kv + kh_at), at(p.conv_v, r.view.conv_kv + kh_at),
+             at(p.conv_attn, r.view.conv_h + ah_at), at(p.conv_mlp, r.view.conv_h + ah_at), r.rows, m, r.row0);
     if (w.head && trace_prelude_ && v.conv_slot < D::core_start) {
       constexpr size_t row_bytes = D::hidden * f32;
       list.copy(at(*s.prelude_trace, v.conv_slot * row_bytes), static_cast<std::byte*>(next) + (m - 1) * row_bytes,
@@ -599,7 +803,7 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
   const bool drafter = buffers_.weights.draft != nullptr;
   constexpr size_t tap_row = 4 * D::hidden * bf16;
   if (!w.gathered) {
-    if (w.head || drafter)
+    if (w.head || drafter || multi)   // several requests: every ending run's head reads its row later (prefill_head)
       mix_norm(current, weight(root + "attn_res.output_query"), 1, weight(root + "norm.weight"));
     if (drafter)
       launch(list, glue, "ink_tap", 128, D::hidden / 128, own, nullptr, activ(0), s.draft_taps->ptr(), 3u, row0);
@@ -613,8 +817,17 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
   w.gathered = false;
   w.done = true;
   if (drafter && dflash()) {
-    record_dflash_prompt_context(list, chunk, s);
+    const View selected = view_;
+    const uint32_t end = prefill_end_;
+    for (const PassRun& r : runs) {   // each request's rows into its own rings
+      view_ = r.view;
+      prefill_end_ = r.end;
+      record_dflash_prompt_context(list, PrefillChunk{r.position, r.rows, chunk.visits}, s, r.row0);
+    }
+    view_ = selected;
+    prefill_end_ = end;
   } else if (drafter) {
+    contract_assert(!multi);   // DSpark's context: one request a pass
     auto* taps = s.draft_taps->ptr();
     const size_t kv_row = tp_.draft_kv_n() * bf16, kv_f32 = tp_.draft_kv_n() * f32;   // the card's heads (tp)
     list.copy(buffers_.draft.draft_tap->ptr(), at(*s.draft_taps, (m - 1) * tap_row), tap_row);

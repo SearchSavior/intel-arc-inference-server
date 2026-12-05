@@ -655,7 +655,7 @@ void PipelineEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
                      mtp() ? head_row_bytes(*st(1).mtp) : 0);
   mtp_before_prefill();   // the live verify slot into slot 0 on both devices
   const std::vector<PpChunk> chunks =
-      pp_prefill_chunks(base, ids.size(), chunk, hooked, kPpPfBlock, prefill_tail(st(0).model.desc->is_moe()));
+      pp_prefill_chunks(base, ids.size(), chunk, hooked, kPpPfBlock);
   const std::vector<PpPfStep> steps = pp_prefill_schedule(chunks);
   const std::string bad = pp_prefill_check(steps, chunks);
   if (!bad.empty()) throw std::logic_error("runtime::PipelineEngine::prefill: the order breaks a rule: " + bad);

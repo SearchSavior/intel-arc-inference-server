@@ -84,7 +84,8 @@ MemoryComponents Engine::memory_use() const {
   c.decode_state += own_.bytes();
   // EnginePrefillSizes by name: the plan puts the head's hidden rows in decode state and the tap staging in prefill
   // scratch (MemoryPlan::mtp_hidden, drafter_taps).
-  c.prefill_scratch = (pf_ ? pf_->bytes() + pf_->lazy_bytes() : 0) + (pf_own_.df_taps ? pf_own_.df_taps->size() : 0);
+  c.prefill_scratch = (pf_ ? pf_->bytes() + pf_->lazy_bytes() : 0) + (pf_own_.df_taps ? pf_own_.df_taps->size() : 0) +
+                      (pf_own_.head_rows ? pf_own_.head_rows->size() : 0);
   c.drafter = drafter_ ? drafter_->bytes() : 0;
   c.int8 = pfx_ && pfx_->int8 ? pfx_->int8->bytes() : 0;
   return c;
@@ -109,6 +110,10 @@ void Engine::prepare_prefill() {
   for (uint32_t q = 0; q < slots(); ++q) longest = std::max(longest, slot_len(q));
   if (!pf_) pf_.reset(new PrefillScratch(ctx_, buffers_.max_len, *model_.desc, cap, longest));
   if (kv_cache() == KvCache::Int8) pf_->kv8_raw_buffer();
+  // without the MTP head, a prompt pass's ending runs keep their normed rows here (prefill_runs; the plan counts it)
+  if (!mtp_ && !pf_own_.head_rows)
+    pf_own_.head_rows = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Device,
+                                                  engine_prefill_sizes(*model_.desc, cap, false, 0).head_rows);
   if (!pfx_)
     pfx_ = std::unique_ptr<PrefillEngine, void (*)(PrefillEngine*)>(new PrefillEngine(ctx_),
                                                                     &destroy_prefill);
@@ -139,16 +144,17 @@ void Engine::prepare_prefill() {
       pfx_->int8->scales(pfx_->cx, pfx_->kc, w);
 }
 
-void Engine::drafter_project_staged(uint32_t pos, uint32_t n) {
-  if (drafter_->project_wide(pfx_->cx, pfx_->kc, *pf_, pf_own_.df_taps->ptr(), pos, n)) {
+void Engine::drafter_project_staged(uint32_t pos, uint32_t n, uint32_t row0) {
+  const size_t row = drafter_->tap_layers().size() * size_t(model_.desc->hidden) * 2;
+  const uint8_t* const taps = pf_own_.df_taps->as<uint8_t>() + size_t(row0) * row;
+  if (drafter_->project_wide(pfx_->cx, pfx_->kc, *pf_, taps, pos, n)) {
     prefill::timed_wait(pfx_->cx, prefill::Phase::kDraftProj);   // the ring's rows have landed: a block hook's
                                                                   // snapshot, the next draft
     return;
   }
-  const size_t row = drafter_->tap_layers().size() * size_t(model_.desc->hidden) * 2;
   for (uint32_t r = 0; r < n; r += 8) {
     const uint32_t g = std::min<uint32_t>(8, n - r);
-    imm_.copy(drafter_->taps().ptr(), pf_own_.df_taps->as<uint8_t>() + size_t(r) * row, size_t(g) * row);
+    imm_.copy(drafter_->taps().ptr(), taps + size_t(r) * row, size_t(g) * row);
     replay_aux(drafter_->projection(pos + r, g));
   }
 }
@@ -248,8 +254,7 @@ void Engine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   } snap_drain{*this};
   uint32_t C = 0;
   for (size_t off = 0; off < ids.size(); off += C) {
-    C = prefill_chunk_rows(base + uint32_t(off), ids.size() - off, chunk, hooked, kBlock, /*wide_stride=*/true,
-                           prefill_tail());
+    C = prefill_chunk_rows(base + uint32_t(off), ids.size() - off, chunk, hooked, kBlock, /*wide_stride=*/true);
     pfx_->cx.wait();                       // before touching `ids` or `Control`
     std::memcpy(pf_->ids.ptr(), ids.data() + off, size_t(C) * 4);
     control_->pos = base + uint32_t(off);
@@ -315,6 +320,158 @@ void Engine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     const uint32_t end = base + uint32_t(ids.size());
     block_hook_(end, end % kBlock == 0);
   }
+}
+
+void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
+  auto fail = [](const std::string& what) { throw std::runtime_error("runtime::Engine::prefill_runs: " + what); };
+  if (runs.empty() || runs.size() > kMaxPassRuns)
+    fail(std::to_string(runs.size()) + " runs (1 to " + std::to_string(kMaxPassRuns) + ")");
+  if (block_hook_) fail("a block hook is set (each run ends at its snapshot point; the caller stores after the call)");
+  const uint32_t cap = prefill_chunk_cap();
+  // Per run, what prefill() does before its first chunk, on the run's slot.
+  std::vector<uint32_t> base(runs.size()), row0(runs.size());
+  uint32_t rows = 0;
+  for (size_t k = 0; k < runs.size(); ++k) {
+    const PrefillRunIn& r = runs[k];
+    if (r.n == 0 || r.ids == nullptr || r.slot >= slots()) fail("a run without ids, or of no slot");
+    for (size_t j = 0; j < k; ++j)
+      if (runs[j].slot == r.slot) fail("slot " + std::to_string(r.slot) + " has two runs");
+    for (uint32_t i = 0; i < r.n; ++i)
+      if (r.ids[i] >= model::Qwen35::kVocab)
+        fail("id " + std::to_string(r.ids[i]) + " is outside the vocabulary");
+    select(r.slot);
+    flush_projection();
+    base[k] = control_->pos;
+    if (size_t(base[k]) + r.n > size_t(max_len()))
+      fail("slot " + std::to_string(r.slot) + ": pos " + std::to_string(base[k]) + " + " + std::to_string(r.n) +
+           " ids exceeds its " + std::to_string(max_len()) + " positions");
+    need_pages(cur_, kv_write_from(cur_), base[k] + r.n, "prefill");   // before the pass writes
+    row0[k] = rows;
+    rows += r.n;
+  }
+  if (rows > cap) fail(std::to_string(rows) + " rows exceed the chunk cap " + std::to_string(cap));
+
+  prepare_prefill();
+  const PrefillBackend backend = prefill_backend();
+  prefill::Int8State* q = backend == PrefillBackend::L0Int8 ? pfx_->int8.get() : nullptr;
+  if (persist_.kv_lay.form == KvCache::Int8) prefill::require_kv8_path(backend);
+  const size_t hid_row = size_t(model_.desc->hidden) * 2;
+  std::vector<std::vector<uint32_t>> df_sites;
+  if (drafter_) {
+    df_sites = tap_sites(*model_.desc, drafter_->tap_layers());
+    if (!df_sites.back().empty()) fail("the drafter taps the last layer's output - not built");
+    if (!pf_own_.df_taps)
+      pf_own_.df_taps = std::make_unique<l0::Mem>(
+          ctx_, l0::MemKind::Device,
+          engine_prefill_sizes(*model_.desc, pf_->chunk_cap(), false, uint32_t(drafter_->tap_layers().size())).df_taps);
+  }
+  // the MTP head's hidden rows: run k's region from row row0 + k (its row 0 h_{pos-1}); without the head, the
+  // ending runs' normed head rows.
+  uint8_t* hid = nullptr;
+  if (mtp_) {
+    if (!pf_own_.mtp_hid)
+      pf_own_.mtp_hid = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Device,
+                                                  engine_prefill_sizes(*model_.desc, pf_->chunk_cap(), true, 0).mtp_hid);
+    hid = pf_own_.mtp_hid->as<uint8_t>();
+  }
+  auto hid_of = [&](size_t k) { return reinterpret_cast<uint16_t*>(hid + (size_t(row0[k]) + k) * hid_row); };
+  for (const PrefillRunIn& r : runs) {
+    select(r.slot);
+    if (drafter_ || mtp_) {
+      mtp_normalise_live();
+      seq().verify_k = kNoVerify;
+    }
+  }
+
+  // Each run's ids at its rows, its Control (and the head's) at its positions, its state, KV and taps.
+  pfx_->cx.wait();   // before touching the ids or a Control
+  std::vector<prefill::PrefillSlot> pslot(runs.size());
+  std::vector<prefill::PrefillTaps> ptaps(runs.size());
+  std::vector<prefill::PassRun> pass(runs.size());
+  std::vector<uint32_t> df_r0(runs.size(), 0);
+  for (size_t k = 0; k < runs.size(); ++k) {
+    const PrefillRunIn& r = runs[k];
+    select(r.slot);
+    std::memcpy(pf_->ids.as<uint32_t>() + row0[k], r.ids, size_t(r.n) * 4);
+    control_->pos = base[k];
+    control_->n_active = r.n;
+    note_kv(base[k] + r.n);   // before the pass writes, so a throw leaves it counted
+    const Seq& sq = seq();
+    if (mtp_) {
+      hctl_->pos = base[k] == 0 ? 0 : base[k] - 1;
+      hctl_->n_active = prefill::mtp_kv_rows(base[k], r.n);
+      imm_.copy(hid_of(k), sq.hh, hid_row);   // h_{pos-1} into the run's row 0
+    }
+    pslot[k].gdn_state = sq.state0;
+    pslot[k].conv_ring = sq.ring;
+    pslot[k].kv_base = sq.base;
+    pslot[k].pages = sq.bind.pages;
+    if (pool_) pslot[k].positions = layout_.total();
+    if (drafter_) {   // the run's rows inside the drafter's window of its end, staged at its own rows
+      const uint64_t end = uint64_t(base[k]) + r.n, w = drafter_->window();
+      const uint32_t from = uint32_t(end > w ? std::max<uint64_t>(base[k], end - w) : base[k]);
+      df_r0[k] = from - base[k];
+      ptaps[k].dst = pf_own_.df_taps->as<uint8_t>() +
+                     size_t(row0[k] + df_r0[k]) * drafter_->tap_layers().size() * hid_row;
+      ptaps[k].sites = &df_sites;
+      ptaps[k].n_taps = uint32_t(drafter_->tap_layers().size());
+      ptaps[k].r0 = df_r0[k];
+    }
+    pass[k] = prefill::PassRun{row0[k], r.n, base[k], control_, slots() > 1 ? &pslot[k] : nullptr,
+                               drafter_ ? &ptaps[k] : nullptr};
+  }
+  prefill::step_pass(pfx_->cx, pfx_->kc, *pf_, model_, buffers_.max_len, pass, persist_.gdn_state,
+                     persist_.conv_ring, persist_.kv_k, persist_.kv_v, persist_.kv_lay, backend, q);
+  // The ending runs' last rows normed before any run's head pass or projection writes the scratch: the MTP head's
+  // norm of every run's rows first, then each run's KV pass on its slot; without the head, each ending run's row.
+  if (mtp_) {
+    for (size_t k = 0; k < runs.size(); ++k)
+      prefill::step_mtp_norm(pfx_->cx, pfx_->kc, *pf_, model_, row0[k], runs[k].n, hid_of(k));
+    for (size_t k = 0; k < runs.size(); ++k) {
+      const Seq& sq = seqs_[runs[k].slot];
+      prefill::step_mtp_kv(pfx_->cx, pfx_->kc, *pf_, model_, sq.hctl, base[k], runs[k].n, hid_of(k),
+                           mtp_->kv_lay.at_base(mtp_->kv_lay.layer(mtp_->kv_k.ptr(), mtp_->kv_v.ptr(), 0),
+                                                pslot[k].pages ? 0 : sq.base),
+                           pslot[k].pages, pf_->ids.as<uint32_t>() + row0[k], /*normed=*/true);
+    }
+  } else {
+    for (size_t k = 0; k < runs.size(); ++k)
+      if (runs[k].last)
+        prefill::step_head_norm(pfx_->cx, pfx_->kc, *pf_, model_, row0[k] + runs[k].n - 1,
+                                pf_own_.head_rows->as<uint8_t>() + k * hid_row);
+  }
+  pfx_->cx.wait();   // every run's state has landed
+  if (pass_heads_.size() != slots()) pass_heads_.assign(slots(), PassHead{});
+  for (size_t k = 0; k < runs.size(); ++k) {
+    const PrefillRunIn& r = runs[k];
+    select(r.slot);
+    if (drafter_ && df_r0[k] < r.n) drafter_project_staged(base[k] + df_r0[k], r.n - df_r0[k], row0[k] + df_r0[k]);
+    const uint8_t* const last = mtp_ ? reinterpret_cast<const uint8_t*>(hid_of(k)) + size_t(r.n) * hid_row
+                                     : pf_own_.head_rows->as<uint8_t>() + k * hid_row;
+    if (mtp_) imm_.copy(seq().hh, last, hid_row);   // h_{end-1}: the next chunk's row 0, the first draft's h
+    const uint32_t end = base[k] + r.n;
+    if (r.last) {
+      pass_heads_[r.slot] = PassHead{end, last};
+    } else {   // where prefill()'s head leaves the slot
+      control_->pos = end;
+      control_->n_active = 1;
+      pass_heads_[r.slot] = PassHead{};
+    }
+  }
+}
+
+void Engine::prefill_head(uint32_t slot) {
+  PassHead& h = pass_heads_.at(slot);
+  if (h.row == nullptr)
+    throw std::logic_error("runtime::Engine::prefill_head: slot " + std::to_string(slot) +
+                           " has no ending run from the last prefill_runs");
+  select(slot);
+  // prefill()'s tail: pos = end - 1 and n_active = 1, so argmax_stage2 leaves pos = end and the first id.
+  control_->pos = h.end - 1;
+  control_->n_active = 1;
+  prefill::step_head(pfx_->cx, pfx_->kc, *pf_, model_, control_, 0, h.row);
+  pfx_->cx.wait();
+  h = PassHead{};
 }
 
 }  // namespace runtime

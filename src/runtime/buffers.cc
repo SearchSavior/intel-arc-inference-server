@@ -183,8 +183,9 @@ MtpBuffers::MtpBuffers(l0::Context& ctx, uint32_t max_len, const model::ModelDes
                  kv_layout(max_len, desc, 1, kv), n_slots, n_seqs) {}
 
 MtpBuffers::MtpBuffers(l0::Context& ctx, uint32_t max_len, const model::ModelDesc& card,
-                       const model::ModelDesc& head, KvCache kv)
-    : MtpBuffers(ctx, max_len, tp_sizes(max_len, card, head, kv), kv_layout(max_len, head, 1, kv), kSlots, 1) {}
+                       const model::ModelDesc& head, KvCache kv, uint32_t n_seqs)
+    : MtpBuffers(ctx, max_len, tp_sizes(max_len, card, head, kv, n_seqs), kv_layout(max_len, head, 1, kv), kSlots,
+                 n_seqs) {}
 
 MtpBuffers::MtpBuffers(l0::Context& ctx, uint32_t max_len, const MtpSizes& s,
                        const KvLayout& kv, uint32_t n_slots, uint32_t n_seqs)

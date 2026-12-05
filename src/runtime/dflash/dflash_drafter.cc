@@ -60,10 +60,14 @@ void DFlashDrafter::reset(l0::CmdList& imm) {
     b_.zero_session(imm, cur_);   // the selected slot's session; the shared scratch is written before read
 }
 
-void DFlashDrafter::add_sessions(l0::Context& ctx, uint32_t n) {
+void DFlashDrafter::add_turn_sessions(l0::Context& ctx, uint32_t n) {
   require(draft_ == nullptr && b_.sessions.empty(), "add_sessions() after attach() or twice");
   b_.add_sessions(ctx, n);
   for (uint32_t q = 1; q < n; ++q) projects_.push_back(build_dflash_project(ctx, w_, b_, {}, q));
+}
+
+void DFlashDrafter::add_sessions(l0::Context& ctx, uint32_t n) {
+  add_turn_sessions(ctx, n);
   if (n > 1) rows_project_ = std::make_unique<CapturedStep>(build_dflash_project_rows(ctx, w_, b_, n));
   if (n > 1 && b_.draft_rows > kernels::dflash::kM)
     rows_project_w_ = std::make_unique<CapturedStep>(build_dflash_project_rows(ctx, w_, b_, n, {}, b_.draft_rows));
@@ -172,6 +176,61 @@ void DFlashDrafter::attach_target(l0::Context& ctx, const DFlashTarget& target, 
   draft_ = std::make_unique<CapturedStep>(build_dflash_draft(ctx, w_, target, b_, control));
 }
 
+void DFlashDrafter::attach_sessions(l0::Context& ctx, const DFlashTarget& target,
+                                    const std::vector<const l0::Mem*>& controls) {
+  require(draft_ != nullptr && head_ == nullptr && drafts_.empty(), "attach_sessions() before attach_target or twice");
+  require(controls.size() + 1 == sessions(), std::to_string(controls.size()) + " further Controls for " +
+                                                 std::to_string(sessions()) + " sessions");
+  for (uint32_t q = 1; q < sessions(); ++q)
+    drafts_.push_back(build_dflash_draft(ctx, w_, target, b_, controls[q - 1]->ptr(), q));
+}
+
+void DFlashDrafter::attach_split(l0::Context& layers, l0::Context& head, const DFlashTarget& target,
+                                 const std::vector<const l0::Mem*>& layers_control,
+                                 const std::vector<const l0::Mem*>& head_control, uint32_t max_len) {
+  require(draft_ == nullptr, "attach() twice");
+  require(w_.candidate_head && w_.desc.v2() && w_.sel_proj && w_.pred && w_.succ,
+          "the split draft is a DFlash 2 drafter with the candidate head");
+  require(layers_control.size() == sessions() && head_control.size() == sessions(),
+          "a pair of Controls a session (" + std::to_string(sessions()) + ")");
+  require(max_len == b_.max_len, "the target's max_len " + std::to_string(max_len) +
+                                     " is not the drafter's buffers' " + std::to_string(b_.max_len));
+  l0::CmdList imm = l0::CmdList::immediate(head);
+  const auto moved = [&](const l0::Mem& m) {   // a copy on the head's card (the layers' card's freed by the caller)
+    auto c = std::make_unique<l0::Mem>(head, l0::MemKind::Device, m.size());
+    imm.copy(c->ptr(), m.ptr(), m.size());
+    return c;
+  };
+  auto sel = std::make_unique<loader::DeviceWeight>(loader::DeviceWeight{
+      std::move(*moved(w_.sel_proj->mem)), w_.sel_proj->scales ? moved(*w_.sel_proj->scales) : nullptr,
+      w_.sel_proj->shape, w_.sel_proj->kind});
+  w_.sel_proj = std::move(sel);
+  w_.pred = moved(*w_.pred);
+  w_.succ = moved(*w_.succ);
+  for (const l0::Mem* m : {&b_.x, b_.candidate.get(), &b_.cand, &b_.unary, b_.hid.get()})
+    head_mem_.push_back(std::make_unique<l0::Mem>(head, l0::MemKind::Device, m->size()));
+  hs_ = {head_mem_[0].get(), head_mem_[1].get(), head_mem_[2].get(), head_mem_[3].get(), head_mem_[4].get()};
+  draft_ = std::make_unique<CapturedStep>(build_dflash_draft_layers(layers, w_, target, b_, *layers_control[0], hs_));
+  head_ = std::make_unique<CapturedStep>(build_dflash_draft_head(head, w_, target, b_, *head_control[0], hs_));
+  for (uint32_t q = 1; q < sessions(); ++q) {
+    drafts_.push_back(build_dflash_draft_layers(layers, w_, target, b_, *layers_control[q], hs_, q));
+    heads_.push_back(build_dflash_draft_head(head, w_, target, b_, *head_control[q], hs_, q));
+  }
+}
+
+const DFlashDraftOut& DFlashDrafter::draft_with(const std::function<void(l0::CmdList&)>& layers,
+                                                const std::function<void(l0::CmdList&)>& head, uint32_t k,
+                                                float temperature, uint64_t seed) {
+  require(head_ != nullptr, "the split draft before attach_split");
+  require(k >= 1 && k <= max_k_, "k " + std::to_string(k) + " is outside 1.." + std::to_string(max_k_));
+  set_draft_params(*ses().ctl(), w_.desc, k, temperature, seed);
+  layers(cur_ == 0 ? draft_->list : drafts_.at(cur_ - 1).list);
+  head(cur_ == 0 ? head_->list : heads_.at(cur_ - 1).list);
+  const DFlashDraftOut& out = *ses().readback();
+  require(out.k == k, "the split draft drafted " + std::to_string(out.k) + " ids, not " + std::to_string(k));
+  return out;
+}
+
 const DFlashDraftOut& DFlashDrafter::draft(Engine& e, uint32_t k, float temperature, uint64_t seed) {
   require(engine_ == &e, "draft() before attach() to this engine");
   require(e.selected() == cur_, "the drafter's session is not the engine's selected slot");
@@ -183,7 +242,8 @@ const DFlashDraftOut& DFlashDrafter::draft(Engine& e, uint32_t k, float temperat
 
 const DFlashDraftOut& DFlashDrafter::draft_with(const std::function<void(l0::CmdList&)>& replay, uint32_t k,
                                                 float temperature, uint64_t seed) {
-  require(draft_ != nullptr, "draft before attach");
+  require(draft_ != nullptr && head_ == nullptr,
+          "draft before attach (a split draft runs on two cards: draft_with(layers, head))");
   require(k >= 1 && k <= max_k_, "k " + std::to_string(k) + " is outside 1.." + std::to_string(max_k_));
   set_draft_params(*ses().ctl(), w_.desc, k, temperature, seed);
   replay(cur_ == 0 ? draft_->list : drafts_.at(cur_ - 1).list);
@@ -211,6 +271,11 @@ l0::CmdList& DFlashDrafter::projection(uint32_t pos, uint32_t n) {
 }
 
 bool DFlashDrafter::project_wide(prefill::Context& cx, prefill::KernelCache& kc, PrefillScratch& s, const void* taps,
+                                 uint32_t pos, uint32_t n) {
+  return dflash::project_wide(cx, kc, s, w_, b_, taps, pos, n, cur_);
+}
+
+bool DFlashDrafter::project_wide(prefill::Context& cx, prefill::KernelCache& kc, const WideScratch& s, const void* taps,
                                  uint32_t pos, uint32_t n) {
   return dflash::project_wide(cx, kc, s, w_, b_, taps, pos, n, cur_);
 }

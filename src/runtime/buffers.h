@@ -262,9 +262,9 @@ struct MtpBuffers : MtpDims {
   MtpBuffers(l0::Context& ctx, uint32_t max_len, const model::ModelDesc& desc,
              KvCache kv = default_kv_cache(), uint32_t slots = kSlots, uint32_t seqs = 1);
   // a tensor-parallel card's (MtpDims::tp_sizes): the GDN slots at the card's shapes, the head's KV layer
-  // at the whole head's.
+  // at the whole head's; `seqs` as above (a TpEngine's sequence slots).
   MtpBuffers(l0::Context& ctx, uint32_t max_len, const model::ModelDesc& card, const model::ModelDesc& head,
-             KvCache kv);
+             KvCache kv, uint32_t seqs = 1);
 
   l0::Mem hctl;
   l0::Mem gdn_spec;
@@ -314,7 +314,7 @@ struct SlotBuffers : SlotDims {
 
 // Engine's own prefill allocations (EnginePrefillSizes), each null until the first prefill that needs it.
 struct EnginePrefillBuffers {
-  std::unique_ptr<l0::Mem> mtp_hid, df_taps;
+  std::unique_ptr<l0::Mem> mtp_hid, df_taps, head_rows;
 };
 
 // runtime::Engine's own allocations (EngineSizes, runtime/buffer_sizes.h: what each is and when it is made),

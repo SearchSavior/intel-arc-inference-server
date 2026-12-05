@@ -42,6 +42,7 @@ them.
 | `quantize_qwen38_mxfp4.sh` | none - llm-compressor `model_free_ptq` | only borrows the auto-round venv's python |
 | `quantize/quantize_qwen4exp.sh` (Flash-Next) | **the LATEST of our fork: the hash branch `local-patches-v2` of `~/auto-round` (`AR_REPO`, `AR_REF`) has when the run starts** (2026-11-13: `8186d8b66af4bd56c9c352951786216bff7281f5` = intel/auto-round main `42db5d3a` + the cached-OpenCodeInstruct commit; version string 0.17.0), **no patch file** (`AR_PATCH=0`); the resolved hash and its upstream base go into the export's README and `qwen4exp_recipe.json`; `tools/quantize/ar_latest.sh` | per-block resume, the vectorised QSA indexer, its own MTP export, OpenCodeInstruct from the cache; the old pin `a6cf7487` (= `b58069ea` + the same commit) is the branch `pin-a6cf7487-2026-11-13`; see "Qwen3.8-Flash-Next: our AutoRound export" below |
 | `quantize/quantize_dflash.sh` (the DFlash 2 drafter) | the same: the latest `local-patches-v2` head, hash and upstream base recorded in `dflash_recipe.json` and the README, `AR_PATCH=0` | the calibration rows are our own tensors, so neither fix of the patch is on its path; see "The DFlash 2 drafter" below |
+| `quantize/quantize_qwen4.sh` (Qwen4-35B-A3B) | the same: the latest `local-patches-v2` head, recorded in `<OUT>/ar_commit`, `qwen4exp_recipe.json` and the README, `AR_PATCH=0`; the venv's own transformers (the Qwen4 classes) | see "Qwen4-35B-A3B" below |
 
 **Latest, not a pin (Flash-Next and DFlash scripts).** `ar_latest.sh` runs `git rev-parse` on `AR_REF` in `AR_REPO` once when `start` / `run` begins and exports the 40-hex hash as `AR_COMMIT` (the detached run builds that same hash even if the branch moves); it never fetches, pulls or rebases `~/auto-round`. `ar_pin.sh` keys the package cache on the hash (`~/.cache/auto-round-<hash8>-plain-pkg`), so a moved branch rebuilds. A run records its hash in `ar_commit` (Flash-Next: `<OUT>/ar_commit`; DFlash: `<OUT>.work/ar_commit`) and never switches: `start` or `run` on a run whose branch has moved refuses and names the recorded hash; `AR_COMMIT=<recorded hash>` resumes on the old build (an old run with progress but no record needs the same).
 
@@ -234,6 +235,48 @@ plus `kolibri/test_kolibri_quant.py` (packing, the tool-call turn == the templat
 greedy top-up, restore + check accepting the right export and rejecting a bad qzeros word, a
 permuting g_idx, a changed expert_bias, a quantised shared expert, a column-permuted qweight and an
 asymmetric config, the KL arithmetic, the card's choice, the prompt lists).
+
+## Qwen4-35B-A3B (`tools/quantize/quantize_qwen4.sh`)
+
+Qwen4-MoE (`qwen4_moe`) is Qwen3.8-Flash-Next's architecture at smaller widths (hidden 2048, 40 layers, 10 of them QSA,
+256 experts top 8 x 512, the PLE table on layer 2, the MTP head, a vision tower), and transformers' Qwen4-MoE text
+classes are Qwen4-Exp's line for line, so the script runs the Flash-Next stages (`qwen4exp/autoround_run.py`,
+`scales_f16.py`, `bf16_same.py`, `ple_int8.py`) on the snapshot in `HF_HUB` (`$B70_DATA/hdd/hf-hub`, where `hf download
+--cache-dir ~/b70/hdd/hf-hub` puts it):
+
+```
+tools/quantize/quantize_qwen4.sh dry-run [--calib]   # every input, nothing quantised, no card
+tools/quantize/quantize_qwen4.sh start rtn            # round to nearest int4 g64, no calibration (the first export)
+tools/quantize/quantize_qwen4.sh start tuned          # AutoRound, 200 iterations on 128 x 2048 OpenCodeInstruct rows
+tools/quantize/quantize_qwen4.sh status rtn|tuned
+```
+
+What differs from Flash-Next:
+
+- **The venv's transformers** (5.26: `Qwen4MoeForConditionalGeneration`), no separate transformers site.
+- **The tokenizer** is `tokenizer-compat/` (`autoround_run.py --tokenizer-subfolder`): the top-level tokenizer is the
+  checkpoint's own code (tiktoken, and an `xgrammar` import transformers' remote-code check refuses without it).
+  AutoRound renders each calibration turn as text and tokenizes the text; on 300 OpenCodeInstruct rows the compat
+  template's text and ids equal the checkpoint's own encoder's, and the ids equal Qwen3.8-27B's `tokenizer.json`
+  (the same vocabulary). The `files` stage puts the original's tokenizer, processor and remote-code files beside the
+  weights (AutoRound's top-level `tokenizer.json` and chat template, tokenizer-compat's, stay).
+- **The QSA indexer:** AutoRound vectorises `Qwen4ExpTextQSAIndexer` only; `autoround_run.py` puts the same forward on
+  `Qwen4MoeTextQSAIndexer` after checking the two classes' sources are the same.
+- **The PLE table** is 41.0 GB bf16 (128 shards of 1,250,028 x 128, 16 heads, 160,003,086 rows): the file in
+  `PLE_DIR` while `quant` runs, and `ple-int8/` inside the export (20.5 GB int8 + 0.32 GB bf16 scales), the only form
+  the engine reads.
+- **`rtn`** is `--plain-rtn` (iters 0, `disable_opt_rtn`): no data, no activation statistics.
+- **`check`** is `check_gptq_export.py --source --lm-head keep --skip-prefix model.visual.`; `qwen4exp/check.py` (the
+  engine's names and shapes) restates transformers 5.26's Qwen4 family and is not part of this stage yet.
+
+Calibration data (checked 2026-12-04): the 50 OpenCodeInstruct parquet shards are in the NVMe HF cache (and the 8 TB
+disk's); AutoRound's loader draws 12,800 turns and packs 3,205 rows of 2048 tokens from them in 37 s, of which the run
+takes 128.
+
+Sizing (derived, not measured): a block holds 0.8 G routed weights (Flash-Next's 2.5 G took ~57 min a block on the
+stand-in, with its ~39 GiB tuning state overflowing the card); here ~13 GiB of state fits one card, so ~15-25 min a
+block, 40 blocks: ~10-17 h on one card. RAM: the meta skeleton reads one block at a time (~1.6 GB bf16) plus the
+calibration activations (128 x 2048 x 4 streams x 2048 fp32 = 8.6 GB, twice); the cap is 100 GB.
 
 ## Qwen3.8-Flash-Next: our AutoRound export (`tools/quantize/quantize_qwen4exp.sh`)
 

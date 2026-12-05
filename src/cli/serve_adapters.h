@@ -23,6 +23,7 @@
 #include "runtime/engine.h"
 #include "runtime/prefill/backend.h"
 #include "server/adaptive_k.h"
+#include "server/chat_qwen4.h"
 #include "server/deps.h"
 #include "server/prefix_cache.h"
 #include "l0/memory.h"
@@ -36,6 +37,9 @@ struct TokAdapter : server::TokIface {
 
   std::vector<uint32_t> encode(std::string_view text) override { return t.encode(text, false); }
   std::vector<uint32_t> encode_prompt(std::string_view text) override { return t.encode_extending(text, memo); }
+  std::vector<uint32_t> encode_pieces(const std::vector<server::PromptPiece>& pieces, bool reuse) override {
+    return server::encode_pieces(t, pieces, reuse ? &piece_memo : nullptr);
+  }
   std::string decode(const std::vector<uint32_t>& ids) override { return t.decode(ids, false); }
 
   struct S : server::StreamerIface {
@@ -52,6 +56,7 @@ struct TokAdapter : server::TokIface {
 
   tok::Tokenizer t;
   tok::Tokenizer::Memo memo;   // the last serial prompt's
+  server::PieceMemo piece_memo;   // the last serial prompt's pieces
 };
 
 struct TemplateAdapter : server::TemplateIface {
@@ -70,6 +75,15 @@ struct TemplateAdapter : server::TemplateIface {
   }
 
   chat::Template tmpl;
+};
+
+// A chat format that builds its prompt without a Jinja template (Qwen4: the release's encoder, server/chat_qwen4.h):
+// the snapshot's template is not loaded - Qwen4's chat_template.jinja (tokenizer-compat/'s) uses what the renderer
+// cannot evaluate, and the server never renders through it.
+struct NoTemplate : server::TemplateIface {
+  std::string render(const nlohmann::ordered_json&, const nlohmann::ordered_json&, bool) override {
+    throw std::logic_error("this chat format renders without a chat template");
+  }
 };
 
 // Host sampling: temperature/top-k/top-p over one
@@ -164,8 +178,14 @@ struct EngineAdapter : server::EngineIface {
   // line, delayed by one request -- the serve benchmark's host-sampling
   // measurement sends one trailing no-op request to flush the last line.
   void prefill(const std::vector<uint32_t>& ids) override {
-    begin_request();
+    prefill_begin();
     eng.prefill(ids);
+    prefill_end();
+  }
+  // prefill()'s bookkeeping around the engine's prompt pass, apart: cli::SlotsEngine runs several slots' chunks as
+  // one pass (Engine::prefill_runs) between them.
+  void prefill_begin() { begin_request(); }
+  void prefill_end() {
     first_row_ = eng.prefill_scratch()->logits.ptr();   // the prompt pass's head writes its own row
     gen_start_ = std::chrono::steady_clock::now();
   }

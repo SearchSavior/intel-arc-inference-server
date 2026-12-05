@@ -4,10 +4,12 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 
 #include "l0/cmdlist.h"
 #include "l0/context.h"
+#include "loader/uploader.h"
 #include "runtime/dflash/dflash_sizes.h"
 
 namespace runtime::inkling2 {
@@ -60,6 +62,10 @@ PersistentBuffers::PersistentBuffers(l0::Context& ctx, const PersistentSizes& s)
     full_k_scale = std::make_unique<Mem>(ctx, MemKind::Device, s.full_k_scale);
     full_v_scale = std::make_unique<Mem>(ctx, MemKind::Device, s.full_v_scale);
   }
+  if (s.page_table) {
+    page_table = std::make_unique<Mem>(ctx, MemKind::Device, s.page_table);
+    row_table = std::make_unique<Mem>(ctx, MemKind::Device, s.row_table);
+  }
 }
 
 ScratchBuffers::ScratchBuffers(l0::Context& ctx, const ScratchSizes& s) { allocate(ctx, *this, s); }
@@ -76,6 +82,8 @@ Buffers::Buffers(l0::Context& ctx, const Sizes& s, const L& layout, const StageS
     if (share.layers[l]) weights.layers[l] = std::make_unique<Mem>(ctx, MemKind::Device, layout.bytes[L::kFirstLayer + l]);
   if (s.weights.draft) weights.draft = std::make_unique<Mem>(ctx, MemKind::Device, s.weights.draft);
   if (s.weights.prompt_int8) weights.prompt_int8 = std::make_unique<Mem>(ctx, MemKind::Device, s.weights.prompt_int8);
+  if (s.weights.prompt_experts)
+    weights.prompt_experts = std::make_unique<Mem>(ctx, MemKind::Device, s.weights.prompt_experts);
   if (s.weights.candidate_head)
     weights.candidate_head = std::make_unique<Mem>(ctx, MemKind::Device, s.weights.candidate_head);
 }
@@ -93,13 +101,18 @@ void Buffers::upload(std::span<const std::pair<l0::Context*, Buffers*>> cards,
     lists.push_back(l0::CmdList::immediate(*ctx));
     draft = draft || b->weights.draft;
   }
+  // each card's copies through pinned buffers on its own thread (loader::Uploader): the stream's pieces copied from
+  // pageable memory on the immediate list ran at the rate of Flash-Next's (~4 GB/s a card)
+  std::vector<std::unique_ptr<loader::Uploader>> ups;
+  for (const auto& [ctx, b] : cards) ups.push_back(std::make_unique<loader::Uploader>(*ctx));
   checkpoint.stream([&](uint32_t a, size_t offset, std::span<const std::byte> bytes) {
     for (size_t i = 0; i < cards.size(); ++i) {
       const auto& w = cards[i].second->weights;
       if (a == L::kDraft ? !w.draft : a != L::kModel && !w.layers[a - L::kFirstLayer]) continue;
-      lists[i].copy(static_cast<std::byte*>(w.arena(a).ptr()) + offset, bytes.data(), bytes.size());
+      ups[i]->copy(static_cast<std::byte*>(w.arena(a).ptr()) + offset, bytes.data(), bytes.size());
     }
   }, draft, threads);
+  for (auto& u : ups) u->finish();
   upload_rope(cards, lists, checkpoint);
 }
 
@@ -111,16 +124,19 @@ void Buffers::upload(std::span<const std::pair<l0::Context*, Buffers*>> cards, s
     lists.push_back(l0::CmdList::immediate(*ctx));
     draft = draft || b->weights.draft;
   }
+  std::vector<std::unique_ptr<loader::Uploader>> ups;   // as above
+  for (const auto& [ctx, b] : cards) ups.push_back(std::make_unique<loader::Uploader>(*ctx));
   checkpoint.stream([&](uint32_t a, size_t offset, std::span<const std::byte> bytes) {
     for (size_t i = 0; i < cards.size(); ++i) {
       const auto& w = cards[i].second->weights;
       if (a == L::kDraft && !w.draft) continue;
       auto* base = static_cast<std::byte*>(w.arena(a).ptr());
       tp_write(*split[i], a, offset, bytes, [&](size_t at, std::span<const std::byte> piece) {
-        lists[i].copy(base + at, piece.data(), piece.size());
+        ups[i]->copy(base + at, piece.data(), piece.size());
       });
     }
   }, draft, threads);
+  for (auto& u : ups) u->finish();
   upload_rope(cards, lists, checkpoint);
 }
 

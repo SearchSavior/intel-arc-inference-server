@@ -244,7 +244,7 @@ void check_spec6_line() {
   CHECK_EQ(p.decode_state, size_t{230990208});
   // l0-int8's short chunks walk the slab (lazy) - prefill scratch 0.700 -> 0.735 GB against the measured
   // line; int8 0.085 GB as measured (every prompt linear's column scales).
-  CHECK_EQ(p.prefill_scratch, size_t{700563352} + 35651584 + 125829120);
+  CHECK_EQ(p.prefill_scratch, size_t{700563352} + 35651584 + 125829120 + 8 * 5120 * 2);   // + a pass's 8 head rows
   CHECK_EQ(p.prefill_lazy, size_t{35651584} + 125829120);   // flash attention, no MTP: the slab and a||b's GEMM slabs
   CHECK_EQ(p.int8, size_t{84680704});
   const std::string line = runtime::format_memory("memory", p, kDevice);
@@ -262,7 +262,9 @@ void check_paths() {
   // (step_mtp_kv's bf16 linears) on l0-int8. The head's weights are the caller's.
   const runtime::MemoryPlan mtp = runtime::plan(q, 65536, true, kQwenInt8Weights + kMtpWeights);
   CHECK_EQ(mtp.mtp_buffers, runtime::MtpDims::sizes(65536, q).total());
-  CHECK_EQ(mtp.mtp_hidden, runtime::mtp_prefill_hidden_bytes(q, runtime::PrefillScratchDims::kCDefault));
+  // + a prompt pass's further runs' rows 0 (runtime::kMaxPassRuns - 1)
+  CHECK_EQ(mtp.mtp_hidden, runtime::mtp_prefill_hidden_bytes(q, runtime::PrefillScratchDims::kCDefault) +
+                               (runtime::kMaxPassRuns - 1) * size_t{q.hidden} * 2);
   // with the head on bf16 KV the decode scratch holds the deep verify lists' 64 rows, not 16.
   CHECK_EQ(mtp.deep, size_t{103022592 + 150994944 + 47185920});   // Engine's, with the head
   // + the verify lists' head choice word (64 B, EngineSizes::head_gate)
@@ -631,6 +633,42 @@ void check_chunk_cap() {
     CHECK_EQ(runtime::prefill_chunk_cap_that_fits(*r.d, r.mtp, r.w, kDevice, kReserve, L4, at4, r.kv), 4096u);
     std::printf("auto at 4096 %-26s l0      max_len %6u (at 2048: %6u)\n", r.what, L4, L2);
   }
+
+  // The int8 prompt pass under auto plans at 4096 the same way (cli::planned_chunk_cap): every row, with and
+  // without a drafter, one request and a page pool of four; and the largest context stays reachable - an
+  // explicit --max-len at the trained context plans at the cap that fits beside it wherever the auto context
+  // at 2048 reaches it.
+  runtime::DrafterPlan draft;   // a stand-in near the int8 DFlash drafter's term (dflash_plan_test has the real one)
+  draft.weights = 1'000'000'000ull;
+  draft.fixed = 60'000'000ull;
+  draft.per_position = 512;
+  draft.n_taps = 5;
+  const runtime::DrafterPlan* const drafters[] = {nullptr, &draft};
+  for (const Row& r : rows)
+    for (const runtime::DrafterPlan* dr : drafters) {
+      if (!r.d->is_moe() && r.kv != runtime::KvCache::Int8) continue;   // a dense model's int8 pass runs the int8 cache
+      if (dr && (r.mtp || r.d->is_moe())) continue;                      // a drafter replaces the MTP head
+      const runtime::DrafterPlan with = dr ? *dr : runtime::DrafterPlan{};
+      const runtime::PrefillPath at2{true, PrefillBackend::L0Int8, 2048}, at4{true, PrefillBackend::L0Int8, 4096};
+      const uint32_t L2 = runtime::max_len_that_fits(*r.d, r.mtp, r.w, kDevice, kReserve, kTrained, at2, r.kv, with);
+      const uint32_t L4 = runtime::max_len_that_fits(*r.d, r.mtp, r.w, kDevice, kReserve, kTrained, at4, r.kv, with);
+      CHECK(L4 >= runtime::kMinAutoMaxLen && L4 <= L2);
+      CHECK_EQ(runtime::prefill_chunk_cap_that_fits(*r.d, r.mtp, r.w, kDevice, kReserve, L4, at4, r.kv, with),
+               4096u);
+      const runtime::PoolShape pool =
+          runtime::pool_that_fits(*r.d, 4, r.mtp, r.w, kDevice, kReserve, kTrained, at4, r.kv, with);
+      CHECK(pool.pages != 0);
+      CHECK(runtime::plan_pool(*r.d, pool, r.mtp, r.w, at4, r.kv, with).total() + kReserve <= kDevice);
+      if (L2 == kTrained) {   // the full context: an explicit --max-len, at the cap that fits beside it
+        const uint32_t cap =
+            runtime::prefill_chunk_cap_that_fits(*r.d, r.mtp, r.w, kDevice, kReserve, kTrained, at2, r.kv, with);
+        runtime::PrefillPath at = at2;
+        at.chunk_cap = cap;
+        CHECK(runtime::plan(*r.d, kTrained, r.mtp, r.w, at, r.kv, with).total() + kReserve <= kDevice);
+      }
+      std::printf("auto at 4096 %-26s l0-int8%s max_len %6u (at 2048: %6u), pool of 4 up to %6u\n", r.what,
+                  dr ? " + drafter" : "", L4, L2, pool.cap);
+    }
 }
 }  // namespace
 

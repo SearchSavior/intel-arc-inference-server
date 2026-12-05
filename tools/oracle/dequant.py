@@ -51,7 +51,7 @@ def nvfp4_to_f32(codes, scales, amax, denominator):
     if (raw_scales >= 127).any():
         raise ValueError("NVFP4 has a negative or NaN E4M3 scale")
     magnitudes = torch.tensor([0., .5, 1., 1.5, 2., 3., 4., 6.,
-                               -0., -.5, -1., -1.5, -2., -3., -4., -6.])
+                               -0., -.5, -1., -1.5, -2., -3., -4., -6.], device=codes.device)
     nibbles = torch.stack((codes & 15, codes >> 4), dim=-1).flatten(-2).long()
     outer = amax.float() / denominator.float()
     if not (torch.isfinite(outer) & (outer > 0) & (denominator > 0)).all():

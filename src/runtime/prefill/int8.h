@@ -57,10 +57,11 @@ class Int8State {
 };
 
 // linear_l0's contract (fp32 [pad256(M)][N]) on the h8 path; null out selects partials. `resid`: linear_l0's
-// residual fold (any M; pf_gemm_i8_RES).
+// residual fold (any M; pf_gemm_i8_RES). `bf16_out`: partials get bf16 [pad256(M)][N], rne of each fp32 value
+// (pf_gemm_i8_B16), as linear_l0's `bf16_out`.
 void linear_i8(Context& cx, KernelCache& kc, PrefillScratch& s, Int8State& q,
                const loader::DeviceWeight& w, const uint16_t* x, uint32_t M, float* out = nullptr,
-               uint16_t* resid = nullptr);
+               uint16_t* resid = nullptr, bool bf16_out = false);
 // linear_l0_silu's contract (bf16 out [pad256(M)][N/2] at pitch ldx, partials untouched).
 void linear_i8_silu(Context& cx, KernelCache& kc, PrefillScratch& s, Int8State& q,
                     const loader::DeviceWeight& w, const uint16_t* x, uint32_t M,

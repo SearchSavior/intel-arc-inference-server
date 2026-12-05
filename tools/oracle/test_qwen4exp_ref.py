@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""F1 for qwen4exp_ref.py: the streamed port against transformers 5.24 un-streamed.
+"""F1 for qwen4exp_ref.py: the streamed port against transformers (qwen4exp_requirements.txt's pin) un-streamed.
 
     python3 tools/oracle/test_qwen4exp_ref.py [test_name ...]   (pytest collects it too)
 
@@ -11,7 +11,8 @@ decode, bf16 and fp32, at prompt lengths that cross the QSA cut (2051). One test
 the HC rounding chain, the PLE ids (EOS history, padding, a decode boundary, the I64 constants), the
 indexer cache at 2047..2060 and every (p + 1) % 4 == 0 there, the sigmoid gate, the v-head map h // 3,
 router ties, --layers N, int4 experts at g64, the int8 PLE table, the original's fused experts,
-the trace, the CLI.
+the trace, the CLI; and the family's other members built by transformers' own classes at small widths (the dense
+Qwen4: no PLE, a SwiGLU MLP, the silu gate; Qwen4-MoE without a PLE layer).
 """
 import glob
 import json
@@ -86,7 +87,7 @@ def port_model(dtype, snap=None, layers=None, ple=None):
     key = ("port", snap, dtype, layers, ple)
     if key not in _CACHE:
         tc = ref.text_config(snap, layers, dtype=dtype)
-        table = ref.PleTable(ple or snap, tc)
+        table = ref.ple_table(ple or snap, tc)
         _CACHE[key] = ref.build_streamed(snap, tc, table) + (tc,)
     return _CACHE[key]
 
@@ -174,6 +175,52 @@ def test_streamed_equals_hf_bf16():
 
 def test_streamed_equals_hf_fp32():
     _streamed_equals_hf(F32)
+
+
+def family_snapshot(family: str) -> str:
+    """A small checkpoint of `family` written by transformers' own classes (random weights, save_pretrained):
+    qwen4 (dense, no PLE, output gate unset = silu, the class's 16 x 256 indexer) or qwen4_moe (no PLE layer)."""
+    d = os.path.join(TMP, f"family-{family}")
+    if os.path.exists(os.path.join(d, "config.json")):
+        return d
+    ref.require_version()
+    import transformers
+    common = dict(vocab_size=248320, hidden_size=64, num_hidden_layers=4, num_attention_heads=4, num_key_value_heads=2,
+                  head_dim=256, linear_num_key_heads=4, linear_num_value_heads=8, linear_key_head_dim=128,
+                  linear_value_head_dim=128, hc_count=4, hc_lowrank=32, eos_token_id=248044,
+                  rope_parameters={"rope_type": "default", "rope_theta": 10000000, "partial_rotary_factor": 0.25,
+                                   "mrope_section": [11, 11, 10], "mrope_interleaved": True})
+    if family == "qwen4":
+        tc = transformers.Qwen4TextConfig(intermediate_size=256, **common)
+        model = transformers.Qwen4ForCausalLM(tc)
+    else:
+        tc = transformers.Qwen4MoeTextConfig(num_experts=8, num_experts_per_tok=2, moe_intermediate_size=64,
+                                             shared_expert_intermediate_size=64, indexer_n_heads=4,
+                                             indexer_head_dim=128, output_gate_type="sigmoid", **common)
+        model = transformers.Qwen4MoeForCausalLM(tc)
+    torch.manual_seed(11)
+    with torch.no_grad():
+        for n, p_ in model.named_parameters():   # every weight live (the norms' zeros and the A_log init kept apart)
+            if p_.dim() >= 2:
+                p_.normal_(0, 0.05)
+            elif "norm" in n:
+                p_.normal_(0, 0.1)
+    model.to(BF).save_pretrained(d)
+    return d
+
+
+def test_families_streamed_equal_hf():
+    """The dense Qwen4 and Qwen4-MoE (no PLE layer), streamed, equal their own transformers classes un-streamed: logits
+    and every layer's residual, bitwise, across the QSA cut (2100 ids) and 4 cached decode steps."""
+    for family in ("qwen4", "qwen4_moe"):
+        snap = family_snapshot(family)
+        hf, port = hf_model(BF, snap), port_model(BF, snap)
+        assert ref.FAMILY == family and type(hf).__name__ == ref.FAMILIES[family] + "ForCausalLM"
+        assert all(getattr(layer, "ple", None) is None for layer in port[0].model.layers)
+        steps = compare_runs(hf, port, rand_ids(2100, seed=21), 4, what=family)
+        print(f"  {family}: prompt 2100 + 4 cached decode steps {steps}: logits and H.L0-3 bitwise")
+    tc = ref.text_config(family_snapshot("qwen4"))
+    assert tc.q4_dense == 256 and (tc.output_gate_type or tc.hidden_act) == "silu" and tc.indexer_n_heads == 16
 
 
 def test_chunked_prefill_equals_hf():
@@ -273,7 +320,7 @@ def _gaps_from_transformers(ix, x, pe, rows):
                                       sin=sin[0].index_select(0, idx[:, 0])).squeeze(1)
         s = torch.matmul(q[0, r].float(), keys.float().transpose(-1, -2)).transpose(-1, -2)
         s = torch.relu(s).sum(dim=-1) / math.sqrt(D)
-        v = s.detach().topk(ix.block_topk + 1).values
+        v = s.detach().topk((ix.token_budget // ix.compress_ratio) + 1).values
         out.append(float(v[-2] - v[-1]))
     return out
 
@@ -465,11 +512,11 @@ def test_indexer_gaps_small_budget():
     with torch.no_grad():
         hf(input_ids=torch.tensor([ids]), use_cache=False)
     h.remove()
-    rows = [r for r in range(len(ids)) if (r + 1) // 4 > ix.block_topk]
+    rows = [r for r in range(len(ids)) if (r + 1) // 4 > (ix.token_budget // ix.compress_ratio)]
     want = _gaps_from_transformers(ix, cap[0][0], cap[0][1], rows)
     got = [float(gap[r]) for r in rows]
     assert got == want, (got[:6], want[:6])
-    assert all(math.isinf(float(gap[r])) for r in range(len(ids)) if (r + 1) // 4 <= ix.block_topk)
+    assert all(math.isinf(float(gap[r])) for r in range(len(ids)) if (r + 1) // 4 <= (ix.token_budget // ix.compress_ratio))
     nz = sum(1 for g in got if g > 0)
     print(f"  {len(rows)} rows past the cut: gaps = the recomputation exactly ({nz} non-zero, min "
           f"{min(got):.3g}, median {sorted(got)[len(got) // 2]:.3g})")
@@ -708,9 +755,16 @@ def test_fp32_dequant():
     assert not torch.equal(f, b.float())
 
 
+def state_dump_args(snapshot, prompt, out, *extra):
+    return ref.build_parser().parse_args([
+        "run", snapshot, "--layers", "4", "--experts", "eager", "--prompt", prompt, "--out", out,
+        "--cycle", "35", "--state-dump", "--gen", "3", "--max-prompt", "100", "--chunk", "16",
+        "--act-tail", "0", "--logits-tail", "1", *extra,
+    ])
+
+
 def test_fp32_state_dump():
     # The dump is a prompt-boundary snapshot, in absolute engine ring slots, before greedy decode mutates it.
-    from argparse import Namespace
     from safetensors import safe_open
     from safetensors.torch import load_file
     d = os.path.join(TMP, "state-tiny")
@@ -725,10 +779,8 @@ def test_fp32_state_dump():
     dumps = {}
     for dtype, head in (("bf16", "bf16"), ("fp32", "bf16"), ("fp32", "int8")):
         out = os.path.join(d, dtype + "-" + head + ".safetensors")
-        ref.cmd_run(Namespace(snapshot=d, layers=4, experts="eager", ple="bf16", prompt=p, out=out,
-                              dtype=dtype, lm_head=head, vocab_used=7 if head == "int8" else None,
-                              cycle=35, state_dump=True, gen=3, max_prompt=100,
-                              chunk=16, act_tail=0, logits_tail=1))
+        extra = ["--vocab-used", "7"] if head == "int8" else []
+        ref.cmd_run(state_dump_args(d, p, out, "--dtype", dtype, "--lm-head", head, *extra))
         t = load_file(out)
         if head == "bf16":
             dumps[dtype] = t
@@ -786,7 +838,6 @@ def test_fp32_state_dump():
 def test_run_resumes_from_checkpoint():
     # A run killed after its 2nd prompt chunk and run again writes the very tensors and metadata an uninterrupted run writes, and the
     # checkpoint is gone afterwards.
-    from argparse import Namespace
     d = os.path.join(TMP, "resume-tiny")
     mk.make(d, hidden=32, experts=4, topk=2, indexer_budget=16, ple_base=80,
             vocab_size=256, eos_token_id=255, bos_token_id=255, hc_lowrank=16,
@@ -797,12 +848,8 @@ def test_run_resumes_from_checkpoint():
     p = os.path.join(d, "p.ids")
     open(p, "w").write("3 7 11 255 9")
 
-    def args(out):
-        return Namespace(snapshot=d, layers=4, experts="eager", ple="bf16", prompt=p, out=out, dtype="fp32",
-                         lm_head="bf16", vocab_used=None, cycle=35, state_dump=True, gen=3, max_prompt=100,
-                         chunk=16, act_tail=0, logits_tail=1)
     whole, killed = os.path.join(d, "whole.safetensors"), os.path.join(d, "killed.safetensors")
-    ref.cmd_run(args(whole))
+    ref.cmd_run(state_dump_args(d, p, whole, "--dtype", "fp32"))
     assert not os.path.exists(whole + ".ckpt")
 
     class Killed(Exception):
@@ -816,7 +863,7 @@ def test_run_resumes_from_checkpoint():
             raise Killed
     torch.save = dying_save
     try:
-        ref.cmd_run(args(killed))
+        ref.cmd_run(state_dump_args(d, p, killed, "--dtype", "fp32"))
         raise AssertionError("the run was not interrupted")
     except Killed:
         pass
@@ -827,7 +874,7 @@ def test_run_resumes_from_checkpoint():
     buf = io.StringIO()
     from contextlib import redirect_stdout
     with redirect_stdout(buf):
-        ref.cmd_run(args(killed))
+        ref.cmd_run(state_dump_args(d, p, killed, "--dtype", "fp32"))
     assert "Resuming from killed.safetensors.ckpt: 32 of 35 prompt tokens done" in buf.getvalue(), buf.getvalue()
     assert not os.path.exists(killed + ".ckpt")
     from safetensors import safe_open
@@ -862,7 +909,7 @@ def test_cli_kv8():
 TESTS = [test_fp32_dequant, test_fp32_state_dump, test_run_resumes_from_checkpoint, test_expected_names_tiny, test_real_names, test_hc_chain, test_ple_ids, test_sigmoid_gate, test_v_head_map,
          test_streamed_equals_hf_bf16, test_streamed_equals_hf_fp32, test_chunked_prefill_equals_hf,
          test_indexer_cache_bitwise, test_indexer_gaps_small_budget, test_layers_truncation, test_route_ties, test_int4_experts, test_fused_experts,
-         test_ple_int8, test_trace_equals_run, test_cli_run_and_hfcheck, test_cli_kv8]
+         test_ple_int8, test_trace_equals_run, test_cli_run_and_hfcheck, test_cli_kv8, test_families_streamed_equal_hf]
 
 
 def main() -> None:

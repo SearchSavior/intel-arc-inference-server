@@ -274,7 +274,7 @@ void check_hardware_rule() {
 }
 }  // namespace
 
-// --max-num-seqs: tp keeps one slot, pp one request, replica 2..8 (2 unasked); auto with N > 1
+// --max-num-seqs: tp 1..8 (one pool over both cards), pp one request, replica 2..8 (2 unasked); auto with N > 1
 // is replica on two cards and one card's slots on one; 4 slots a card.
 void check_max_num_seqs() {
   cli::PipelineArgs a;
@@ -283,7 +283,14 @@ void check_max_num_seqs() {
   cli::PipelineArgs tp;
   cli::parse_parallel("tp", tp);
   CHECK_EQ(cli::check_max_num_seqs(tp, 1, true), 1u);
-  CHECK(says([&] { cli::check_max_num_seqs(tp, 2, true); }, "--parallel tp runs one request at a time"));
+  for (uint32_t n = 2; n <= 8; ++n) CHECK_EQ(cli::check_max_num_seqs(tp, n, true), n);
+  CHECK(says([&] { cli::check_max_num_seqs(tp, 9, true); }, "--parallel tp runs at most 8 requests at once"));
+  {   // resolved after the hardware gate: tp stays tp
+    cli::PipelineArgs t;
+    cli::parse_parallel("tp", t);
+    cli::resolve_max_num_seqs(t, 8, 2);
+    CHECK(t.tp());
+  }
   cli::PipelineArgs pp;
   cli::parse_parallel("pp", pp);
   CHECK(says([&] { cli::check_max_num_seqs(pp, 2, true); }, "--parallel pp runs one request at a time"));

@@ -9,6 +9,9 @@
 //                                                                 [N / 16][K][16], its row scale sc[n]) -> int8
 //                                                                 (q R_K) per column at max / 127, pf_gemm_i8's
 //                                                                 w8 [K / 4][N] words, ws[n] = sc[n] x max / 127
+//   ink_s4_weight(w, s4, N, gk)       grid (N, experts), WG 16   load time, two cards: the NVFP4 gate||up blocks
+//                                                                 (expert_fp.h's layout) -> rotated s4 blocks, a step
+//                                                                 every gk k (pf_moe_w4a8.cl INK_S4), below
 //
 // The block walk: lane l holds block element 16 j + l (j = 0 .. 15); index bits 0-3 are lane shuffles, 4-7 register
 // butterflies. The weight's FWHT is exact (integers, then a power of two); the activation's rounds in fp32.
@@ -107,6 +110,77 @@ __kernel void ink_rot_weight(__global const char* restrict w, __global const flo
     for (uint j = 0; j < 16u; ++j) {
       const uint k = b * 256u + 16u * j + l;
       w8[((size_t)(k / 4u) * N + n) * 4u + k % 4u] = (uchar)convert_char_sat_rte(v[j] * iv);
+    }
+  }
+}
+
+// ink_s4_weight - the `l0-int8` prompt pass's copy of the NVFP4 gate||up on two cards (each card holds half the
+// experts' bytes, so the copy fits; decode keeps reading the NVFP4 blocks). A column's values (E2M1 code x E4M3 block
+// scale, the outer scale left out) rotated along k by R_K as ink_rot_weight's, then a step every `gk` k (a multiple of
+// 64): q = clamp(rint(v / step), -8, 7), the step an f16 chosen as the one of max |v| / {6, 6.5, 7, 7.5, 8} (rounded to
+// f16) with the least squared error. The E2M1 levels (0, 0.5, 1, 1.5, 2, 3, 4, 6) under four block scales sit on no
+// uniform grid; rotated they spread (inkling2_pf_moe_test's codes: a step every 256 k 10.9 % relative RMS against the
+// NVFP4 values, unrotated a step every 64 k 11.5 %). The block's outer scale (its last word) is copied after the s4
+// block. Work-group (column n, expert e), lane l holding k = 16 i + l in v[i]; the s4 tile is pf_moe_w4a8.cl's layout
+// 1 (word j of lane n % 16 = k 8 j .. 8 j + 7 of the tile's 64, nibble k % 8 = q + 8; 16 f16 steps after the 128 code
+// words, the group's step in each of its tiles).
+#define WFMT 1
+#include "expert_fp.h"
+#define S4_TILE_U32 136
+#define S4_G (K / 64u)
+__attribute__((reqd_work_group_size(SG, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void ink_s4_weight(__global const uint* restrict w, __global uint* restrict s4, uint N, uint gk) {
+  const uint n = get_group_id(0), e = get_group_id(1), l = get_sub_group_local_id();
+  const size_t tiles = (size_t)(N / 16u) * S4_G;
+  __global const uint* restrict src = w + (size_t)e * (tiles * TILE_U32 + 1u);
+  __global uint* restrict dst = s4 + (size_t)e * (tiles * S4_TILE_U32 + 1u);
+  if (n == 0u && l == 0u) dst[tiles * S4_TILE_U32] = src[tiles * TILE_U32];
+  float v[K / 16];
+  for (uint b = 0; b < (uint)NBLK; ++b) {
+#pragma unroll
+    for (uint j = 0; j < 16u; ++j) {
+      const uint k = b * 256u + 16u * j + l;
+      __global const uint* restrict tile = src + ((size_t)(n / 16u) * S4_G + k / 64u) * TILE_U32;
+      v[16u * b + j] = fp_weight(FP_TILE_WORD(tile, n % 16u, k % 64u), k % 8u, fp_tile_scale(tile, n % 16u, k % 64u)) *
+                       ink_sign(k);
+    }
+    ink_fwht256(v + 16u * b, l);
+  }
+  const float cand[5] = {6.0f, 6.5f, 7.0f, 7.5f, 8.0f};
+  for (uint g0 = 0; g0 < (uint)K; g0 += gk) {
+    const uint i0 = g0 / 16u, i1 = (g0 + gk) / 16u;
+    float amax = 0.0f;
+    for (uint i = i0; i < i1; ++i) amax = fmax(amax, fabs(v[i]));
+    amax = sub_group_reduce_max(amax);
+    half best = (half)0.0f;
+    float least = INFINITY;
+    for (uint c = 0; c < 5u; ++c) {
+      const half h = convert_half_rte(amax / cand[c]);
+      const float st = (float)h;
+      if (st == 0.0f) continue;
+      float sse = 0.0f;
+      for (uint i = i0; i < i1; ++i) {
+        const float d = clamp(rint(v[i] / st), -8.0f, 7.0f) * st - v[i];
+        sse = fma(d, d, sse);
+      }
+      sse = sub_group_reduce_add(sse);
+      if (sse < least) {
+        least = sse;
+        best = h;
+      }
+    }
+    const float st = (float)best;
+    for (uint i = i0; i < i1; ++i) {
+      const uint k = 16u * i + l;
+      const int q = st == 0.0f ? 0 : (int)clamp(rint(v[i] / st), -8.0f, 7.0f);
+      uint word = ((uint)(q + 8) & 15u) << (4u * (l % 8u));   // the octet's eight nibbles OR-ed across its lanes
+      word |= intel_sub_group_shuffle_xor(word, 1u);
+      word |= intel_sub_group_shuffle_xor(word, 2u);
+      word |= intel_sub_group_shuffle_xor(word, 4u);
+      __global uint* restrict out = dst + ((size_t)(n / 16u) * S4_G + k / 64u) * S4_TILE_U32;
+      if (l % 8u == 0u) out[((k % 64u) / 8u) * 16u + n % 16u] = word;
+      if (l == 0u && k % 64u == 0u) ((__global ushort*)(out + 128))[n % 16u] = as_ushort(best);
     }
   }
 }

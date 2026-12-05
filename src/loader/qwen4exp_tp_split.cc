@@ -181,6 +181,16 @@ Q4HostLayer q4_tp_layer(const Qwen4ExpDesc& one, uint32_t layer, const Q4HostLay
     std::memcpy(o.gdn_small.data() + sc.gdn_off_gated_norm, full.gdn_small.data() + s1.gdn_off_gated_norm,
                 size_t(one.gdn_head) * 2);
   }
+  if (one.dense()) {   // gate||up's columns [I r, + I) (the card's gate and up rows, interleaved), down by K
+    const model::GemvShape gu = shape(Q4LinearId::MlpGateUp);
+    std::vector<uint32_t> c;
+    range(c, 0, 2 * one.dense_inter, rank);
+    o.mlp_gate_up = cut(full.mlp_gate_up, gu, &c, 0);
+    o.mlp_down = cut(full.mlp_down, shape(Q4LinearId::MlpDown), nullptr, rank * card.dense_inter);
+    const Q4LayerBytes want = q4_layer_bytes(card, layer), got = o.bytes();
+    require(got.total() == want.total(), "layer " + std::to_string(layer) + "'s card bytes are not q4_layer_bytes(q4_tp_card)'s");
+    return o;
+  }
   // The routed experts: each block's halves at the card's block offsets.
   const size_t gu1 = q4_gate_up_block_bytes(one) / 4, dn1 = q4_down_block_bytes(one) / 4;
   const size_t guc = q4_gate_up_block_bytes(card) / 4, dnc = q4_down_block_bytes(card) / 4;

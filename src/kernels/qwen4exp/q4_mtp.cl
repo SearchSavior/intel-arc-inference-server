@@ -31,8 +31,12 @@
 #if !defined(CTRL_NACT) || !defined(CTRL_CUR)
 #error "q4_mtp: CTRL_NACT / CTRL_CUR must be defined (src/kernels/CMakeLists.txt)"
 #endif
+#ifndef HIDDEN
 #define HIDDEN 2560
+#endif
+#ifndef HC
 #define HC 4
+#endif
 #define HCN (HC * HIDDEN)
 #define WG 256
 #define PER_LANE (HIDDEN / WG)   /* 10 */

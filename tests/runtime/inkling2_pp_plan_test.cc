@@ -103,4 +103,31 @@ int main(int argc, char** argv) {
         std::printf("pp, %s cache, %u-row chunks, drafter %s: %u positions (one card %u)\n", kv8 ? "int8" : "bf16",
                     chunk, draft ? "on" : "off", ink::pp_max_len_that_fits(d, w, card, reserve, draft, chunk, kv8),
                     ink::max_len_that_fits(d, w, card, reserve, draft, chunk, kv8));
+
+  // The int8 prompt pass: each card's NVFP4 layers' gate||up as rotated s4 blocks beside the NVFP4 ones (one card
+  // keeps none); every pass and cache holds the 64k floor and its own largest context at the chunk the CLI plans for it.
+  const auto pp8 = ink::pp_sizes(d, w, len, true, rows, true, true);
+  for (uint32_t i = 0; i < 2; ++i) {
+    uint32_t fp4 = 0;
+    const auto share = ink::stage_share(d, w, stages[i]);
+    for (uint32_t l = 0; l < D::layers; ++l) fp4 += share.layers[l] && d.expert_format[l] == common::ExpertFpFormat::Nvfp4;
+    CHECK_EQ(pp8[i].weights.prompt_experts, size_t(fp4) * D::experts * ink::s4_expert_bytes());
+    CHECK(pp8[i].prefill.int8_sorted_scales > 0);
+    CHECK_EQ(pp[i].weights.prompt_experts, 0u);
+    std::printf("card %u, l0-int8: the s4 expert copy %.2f GB (%u NVFP4 layers)\n", i, pp8[i].weights.prompt_experts / 1e9,
+                fp4);
+  }
+  CHECK_EQ(ink::sizes(d, w, len, true, rows, true, true).weights.prompt_experts, 0u);
+  for (const auto& [kv8, int8_pass] : {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}})
+    for (const bool draft : {true, false}) {
+      const uint32_t fits = ink::pp_max_len_that_fits(d, w, card, reserve, draft, 2048, kv8, int8_pass);
+      const uint32_t chunk = ink::pp_prefill_rows(d, w, card, reserve, fits, draft, kv8, int8_pass);
+      std::printf("pp, %s, %s cache, drafter %s: %u positions at %u-row chunks\n", int8_pass ? "l0-int8" : "l0",
+                  kv8 ? "int8" : "bf16", draft ? "on" : "off", fits, chunk);
+      CHECK(fits >= 65536 && chunk > 0);
+      for (const uint32_t at : {65536u, fits})
+        for (const auto& c : ink::pp_sizes(d, w, at, draft, ink::pp_prefill_rows(d, w, card, reserve, at, draft, kv8,
+                                                                                    int8_pass), kv8, int8_pass))
+          CHECK(c.memory().total() <= card - reserve);
+    }
 }

@@ -336,6 +336,32 @@ void check_flash_next_dflash(const DFlashDesc& d) {
   if (d.mask_id != 248077) bad("mask_token_id " + std::to_string(d.mask_id) + " is not 248077");
 }
 
+void check_qwen4_moe_dflash(const DFlashDesc& d) {
+  auto bad = [](const std::string& what) {
+    throw std::runtime_error("Qwen4-35B-A3B DFlash drafter: " + what + " - the drafter's kernels are built for "
+                             "RadixArk/Qwen4-35B-A3B-Dflash2's shapes (kernels::dflash::kQwen4Moe)");
+  };
+  if (d.dspark() || !d.v2()) bad("architectures[0] is " + d.architecture + ", not DFlash2DraftModel");
+  if (d.hidden != 2048) bad("hidden_size " + std::to_string(d.hidden) + " is not 2048");
+  if (d.q_heads != 16 || d.kv_heads != 2 || d.head_dim != 128)
+    bad("heads " + std::to_string(d.q_heads) + " / " + std::to_string(d.kv_heads) + " x " + std::to_string(d.head_dim) +
+        " are not 16 / 2 x 128");
+  if (d.inter != 6144) bad("intermediate_size " + std::to_string(d.inter) + " is not 6144");
+  if (d.taps != std::vector<uint32_t>{19, 23, 27, 31, 35})
+    bad("target_layer_ids are not 19, 23, 27, 31, 35 (the engine taps those layers)");
+  if (d.block != 8) bad("block_size " + std::to_string(d.block) + " is not 8");
+  for (uint32_t l = 0; l < d.layers; ++l) {
+    if (d.window[l] != 2048)
+      bad("layer " + std::to_string(l) + "'s sliding_window " + std::to_string(d.window[l]) + " is not 2048");
+    if (!d.causal[l]) bad("layer " + std::to_string(l) + " is not causal (is_causal true)");
+  }
+  if (d.conv_group != 16 || d.conv_taps != 2) bad("the convolutions are not 16-wide groups of 2 taps");
+  if (d.sel_rank != 256 || d.sel_top_k != 16) bad("the selector is not rank 256, top 16");
+  if (d.eps != 1e-6f) bad("rms_norm_eps is not 1e-6 (df_prep bakes it)");
+  if (d.vocab != 248320) bad("vocab_size " + std::to_string(d.vocab) + " is not 248320");
+  if (d.mask_id != 248077) bad("mask_token_id " + std::to_string(d.mask_id) + " is not 248077");
+}
+
 void check_inkling_dflash2(const DFlashDesc& d) {
   auto bad = [](const std::string& what) {
     throw std::runtime_error("Inkling DFlash 2 drafter: " + what + " - the drafter's kernels are built for "

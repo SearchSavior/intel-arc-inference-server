@@ -51,6 +51,7 @@ struct Q4Layer {                                   // one decoder layer on its d
   std::unique_ptr<l0::Mem> shared;                 // gate||up then down: int4 layout-1 blocks or bf16 tiles
   size_t shared_down_offset = 0;                   // = q4_shared_gate_up_bytes
   std::unique_ptr<l0::Mem> ple;                    // the PLE layer only: key||value tiles, norms, conv (q4_ple_offsets)
+  std::unique_ptr<DeviceWeight> mlp_gate_up, mlp_down;   // a dense model: the MLP (no router or experts)
 };
 
 struct Q4DevicePart {
@@ -131,14 +132,17 @@ model::Qwen4ExpDesc qwen4exp_checkpoint_desc(const std::string& snapshot_or_repo
 // descriptor's KV form (Qwen4ExpDesc::kv8), which every KV byte of the plan counts. `ple_ssd` (`--n-gram-location ssd`): the
 // PLE table's scales pinned, its q rows left in the snapshot's int8 folder and read on demand (ple_reader, opened
 // and probed here; a rotational disk refused) - the host fit counts the scales and the reader's row cache. `pf_int8`
-// (`--prefill-backend l0-int8`): Qwen4ExpDesc::pf_int8, which the prefill's plan and launches count.
+// (`--prefill-backend l0-int8`): Qwen4ExpDesc::pf_int8, which the prefill's plan and launches count. `weights_cache`
+// (`--weights-cache DIR`, empty: off): the layers' repacked bytes (under tp each card's halves) read from DIR's entry
+// for this checkpoint and layout, else repacked and written there (loader/weights_cache.h); the experts' residency is
+// this load's tier either way.
 Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std::string& snapshot_or_repo,
                             uint32_t max_len, const model::Q4Placement& placement,
                             LmHeadForm lm_head = LmHeadForm::Int8, uint32_t layers_limit = 0, bool mtp = false,
                             const runtime::qwen4exp::ExpertTier* tier = nullptr,
                             const runtime::qwen4exp::ExpertTier* tier1 = nullptr,
                             uint32_t pf_rows = runtime::qwen4exp::kPfC, bool kv8 = false, bool ple_ssd = false,
-                            bool pf_int8 = false);
+                            bool pf_int8 = false, const std::string& weights_cache = "");
 
 // The routing profile (`<snapshot>/expert-profile.safetensors`, shipped in our model repo, else
 // `<snapshot>-expert-profile.safetensors` beside the checkpoint: offload_curve.py profile's

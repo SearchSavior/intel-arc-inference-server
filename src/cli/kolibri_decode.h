@@ -23,6 +23,7 @@
 // 2048, --spec mtp (Kolibri has no MTP head), --kv-cache int8 (20 KiB a position: bf16 only),
 // --profile. A prefilling run plans the
 // prefill scratch (and, on two cards, the prefill hand-off) into --max-len and the fit.
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -36,6 +37,7 @@
 #include <vector>
 
 #include "cli/hardware_gate.h"
+#include "cli/ids_before_bench.h"
 #include "cli/max_len.h"
 #include "cli/pipeline_args.h"
 #include "l0/context.h"
@@ -235,15 +237,16 @@ int run_decode(DecodeArgs a) {
   const model::Kolibri1Desc pre = loader::kolibri1_checkpoint_desc(a.path, a.layers);
   check_args(a, pre);
   const uint32_t devs = devices_of(a);
-  std::vector<uint32_t> ids;
+  std::vector<uint32_t> ids, first;   // first: --ids beside --bench, run before the bench (cli/ids_before_bench.h)
   if (!a.bench) {
     ids = read_ids(a.ids_path, pre.vocab);
   } else {
     ids.resize(a.depth);
     for (uint32_t i = 0; i < a.depth; ++i) ids[i] = kKolibriBenchPrompt[i % kKolibriBenchPromptLen];
+    if (!a.ids_path.empty()) first = read_ids(a.ids_path, pre.vocab);
   }
   const uint32_t after = a.bench ? a.tg : a.n;
-  const size_t need = ids.size() + after;
+  const size_t need = std::max(ids.size() + after, first.size() + a.n);
   if (!a.max_len.is_auto && need > a.max_len.value)
     throw std::runtime_error("the prompt / --depth plus " + std::to_string(after) + " generated ids exceeds --max-len " +
                              std::to_string(a.max_len.value));
@@ -296,13 +299,18 @@ int run_decode(DecodeArgs a) {
                devs == 2 ? "; the chunk crosses by copy, sequentially (an overlapped hand-off is not built yet)" : "");
   }
   std::print(stderr, "{}\n", eng.memory_line().c_str());
+  if (!first.empty()) {
+    ids_before_bench(eng, first, a.n, a.prefill, chunk);
+    pp_launches0 = eng.prefill_launches();
+  }
+  const bool prefill = a.bench ? a.pp : a.prefill;   // the run's own prompt
   const auto t0 = std::chrono::steady_clock::now();
-  if (a.prefills())
+  if (prefill)
     eng.prefill(ids, chunk);
   else
     eng.ingest(ids);
   const double ingest_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-  if (a.prefills())
+  if (prefill)
     std::print(stderr, "{}: {:d} ids in {:.1f} ms ({:.2f} t/s) - device-side, loader excluded, first prefill launch to "
                "the first generated id; chunk {:d}, {:d} L0 launches, pos {:d}\n", a.pp ? "pp" : "prefill", ids.size(),
                ingest_ms, ingest_ms > 0.0 ? double(ids.size()) * 1000.0 / ingest_ms : 0.0, chunk,

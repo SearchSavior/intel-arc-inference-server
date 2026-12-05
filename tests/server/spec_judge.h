@@ -20,7 +20,7 @@
 //                 against the plain row). Without a judge the old bar, and a row below it AWAITS its reference.
 //
 // THE bf16-UNSTABLE RULE: at a row where standard bf16 itself lands far from f32, a speculative
-// miss is graded against how far plain decoding already is from f32 there, not against the fixed 8 ulp; everywhere
+// miss is graded against how far plain decoding already is from f32 there, not against the fixed kNearMissUlp; everywhere
 // else the strict rule stays. Per speculative miss at row r of its judge (the f32 top a, the speculative pick b):
 //   g32 = f32[a] - f32[b], in bf16 ulps of the f32 top (golden::bf16_ulp_at) - the miss
 //   g16 = the same pair's gap in a standard transformers bf16 reference of the same context

@@ -97,6 +97,8 @@ struct WeightSizes {
   [[=gs::constant]] size_t draft = 0;
   // The int8 prompt pass: its rotated int8 copies of the q / gate / k / v / o linears (written once at load).
   [[=gs::constant]] size_t prompt_int8 = 0;
+  // ... and on two cards the NVFP4 layers' expert gate||up as rotated s4 blocks (s4_expert_bytes each; once at load).
+  [[=gs::constant]] size_t prompt_experts = 0;
   // The head's 2-bit copy (gemm_sm's layout 3, built from the int8 head at load): the greedy steps' candidate pass.
   [[=gs::constant]] size_t candidate_head = 0;
 };
@@ -114,6 +116,12 @@ struct PersistentSizes {
   [[=gs::state, =gs::zero_on_reset, =Snap{SnapTensor::ConvV}]] size_t conv_v = 0;
   [[=gs::state, =gs::zero_on_reset, =Snap{SnapTensor::ConvAttn}]] size_t conv_attn = 0;
   [[=gs::state, =gs::zero_on_reset, =Snap{SnapTensor::ConvMlp}]] size_t conv_mlp = 0;
+  // Several requests (pool_sizes): the KV page table, kv_pages(cap) entries a request (KvPool's tables, written by
+  // the host before a step), and the row table a row step reads (runtime::BatchRowTable). 0 for one request.
+  [[=gs::state, =gs::KeptOnReset("the host page pool writes the table and a request's reset its entries"),
+    =gs::NotSnapshotted("the host page pool rewrites the table")]] size_t page_table = 0;
+  [[=gs::state, =gs::KeptOnReset("written before each row step"), =gs::NotSnapshotted("written before each row step")]]
+  size_t row_table = 0;
 };
 struct ScratchSizes {
   [[=gs::scratch]] size_t residual = 0;
@@ -159,6 +167,8 @@ struct DraftSizes {
   [[=gs::scratch]] size_t context_mix = 0;
   [[=gs::scratch]] size_t markov = 0;
   [[=gs::scratch]] size_t draft_logits = 0;
+  // Several requests: the batched draft's row table and the rows commit's (df_prep.cl SEQS: uint [32 + 8 x 4] each).
+  [[=gs::scratch]] size_t seqs = 0;
 };
 struct PrefillSizes {
   [[=gs::scratch]] size_t ids = 0;
@@ -191,6 +201,8 @@ struct PrefillSizes {
   // The int8 prompt pass: a linear's input rows rotated and quantised (int8 [rows][K]), their scales.
   [[=gs::scratch]] size_t int8_rows = 0;
   [[=gs::scratch]] size_t int8_scales = 0;
+  // ... and on two cards the experts' rows' scales in their sorted order (the rows themselves in expert_inputs).
+  [[=gs::scratch]] size_t int8_sorted_scales = 0;
   // `--parallel tp`: the chunk's part of an all-reduce (fp32 [rows][hidden]) and the landing of the other card's,
   // two slots (an all-reduce uses slot n % 2), written by that card's copy engine.
   [[=gs::scratch]] size_t tp_part = 0;
@@ -220,7 +232,8 @@ static_assert(gs::sizes_problem<HandoffSizes, SnapTensor>().empty(), gs::sizes_p
 
 // `--parallel tp`: the all-reduce's buffers (tp.cl, runtime/tp_protocol.h's layout at hidden 2304, one slice): the
 // landing the other card's tp_send writes, this card's send and sum counters, the first failure's state words (shared,
-// read by the host after the fence), and the part this card sends (fp32 [kRows][hidden]).
+// read by the host after the fence), and the part this card sends (fp32 [rows][hidden]). Several requests: the 16-row
+// step's landing and counters, laid out for 16 rows (tp.cl TP_MROWS 16).
 struct TpSizes {
   [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("a landing slot is read only in the step that filled it")]]
   size_t tp_landing = 0;
@@ -231,6 +244,12 @@ struct TpSizes {
   [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("a step's first failure, read after its fence")]]
   size_t tp_state = 0;
   [[=gs::scratch]] size_t tp_part = 0;
+  [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("a landing slot is read only in the step that filled it")]]
+  size_t tp_landing_wide = 0;
+  [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("both cards' counters advance together; a restore keeps them")]]
+  size_t tp_send_ctr_wide = 0;
+  [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("both cards' counters advance together; a restore keeps them")]]
+  size_t tp_sum_ctr_wide = 0;
 };
 static_assert(gs::sizes_problem<TpSizes, SnapTensor>().empty(), gs::sizes_problem<TpSizes, SnapTensor>());
 
@@ -274,6 +293,38 @@ uint32_t pp_max_len_that_fits(const model::Inkling2Desc& d, const loader::Inklin
 uint32_t pp_prefill_rows(const model::Inkling2Desc& d, const loader::Inkling2WeightLayout& layout, size_t capacity,
                          size_t reserve, uint32_t max_len, bool draft, bool kv8 = false, bool int8_pass = false);
 
+// Several requests on one KV page pool (`--max-num-seqs N`): one card (and each card under `replica`) up to
+// kMaxSeqs, `tp` up to kMaxTpSeqs on one pool split by heads over both cards; `pp` serves one. The full visits' K / V
+// are pages of kKvPage positions any request may grow into up to the cap; each request owns its window rings,
+// convolution histories, Control and DFlash 2 session (its rings and draft control). A step of several requests
+// carries up to kStepRows rows (a request's run at most kRows); the DFlash 2 drafter drafts up to kDraftSeqs blocks
+// of kRows rows in one pass.
+inline constexpr uint32_t kMaxSeqs = 4, kMaxTpSeqs = 8, kDraftSeqs = 4, kStepRows = 16;
+inline constexpr uint32_t kDraftSeqsRows = kDraftSeqs * kRows;   // the batched draft's rows: a block of kRows a request
+inline constexpr size_t kSeqsTableBytes = (kDraftSeqsRows + 8 * kDraftSeqs) * sizeof(uint32_t);
+// sizes() for `pool` (2..kMaxTpSeqs requests, the drafter DFlash 2 or off): the full visits' K / V (and scales) at
+// pool.pages x kKvPage positions, every request's own state x seqs (rings, histories, its Control and StepIo, one
+// more of each for the row step; the drafter's rings and draft control), the page and row tables, the verify scratch
+// and the tp crossings at kStepRows rows (the 16-row step's crossings on their own landing), the drafter's block
+// scratch at kDraftSeqs blocks (and the candidate head's working set at their rows). The prompt pass's scratch, the
+// decode scratch and the weights are one request's.
+Sizes pool_sizes(const model::Inkling2Desc& d, const loader::Inkling2WeightLayout& layout, const PoolShape& pool,
+                 bool draft, uint32_t prefill_rows = 0, bool kv8 = false, bool int8_pass = false, const Tp& tp = {})
+    pre(pool.seqs >= 2 && pool.seqs <= kMaxTpSeqs && pool.cap > 0 && uint64_t(pool.cap) <= pool.positions())
+    pre(!draft || d.draft.form == model::DFlashForm::Vllm);
+// The largest pool of `seqs` requests whose pool_sizes fits `capacity - reserve` (both tp cards' with `tp`): the most
+// pages no more than `seqs` requests at the cap use, the cap min(pages x kKvPage, `limit`) - `limit` the trained
+// context under --max-len auto, else the explicit --max-len. pages 0 when not even a pool of
+// kv_pages(min(kMinAutoMaxLen, limit)) fits.
+PoolShape pool_that_fits(const model::Inkling2Desc& d, const loader::Inkling2WeightLayout& layout, uint32_t seqs,
+                         size_t capacity, size_t reserve, uint32_t limit, bool draft, uint32_t prefill_rows = 0,
+                         bool kv8 = false, bool int8_pass = false)
+    pre(seqs >= 2 && seqs <= kMaxSeqs && limit >= kMaxLenQuantum);
+PoolShape tp_pool_that_fits(const model::Inkling2Desc& d, const loader::Inkling2WeightLayout& layout, uint32_t seqs,
+                            size_t capacity, size_t reserve, uint32_t limit, bool draft, uint32_t prefill_rows = 0,
+                            bool kv8 = false, bool int8_pass = false)
+    pre(seqs >= 2 && seqs <= kMaxTpSeqs && limit >= kMaxLenQuantum);
+
 // The int8 prompt pass's linears, (name under the layer's prefix, K, N), and one layer's rotated bytes: an int8
 // [K / 4][Np] word array, then Np fp32 column scales, a linear after another; Np = N rounded up to the int8 GEMM's
 // 256-column work-group (wr's 384), the columns past N zero. The sinks' projection (N 64, 24 live) stays bf16: at
@@ -290,6 +341,12 @@ inline constexpr std::array<Int8Linear, 6> int8_prompt_linears(const Tp& tp = {}
            {"attn.wv_dv.weight", model::Inkling2Desc::hidden, tp.kv_n()},
            {"attn.wo_ud.weight", tp.q_n(), model::Inkling2Desc::hidden},
            {"attn.wr_du.weight", model::Inkling2Desc::hidden, tp.rel_n()}}};
+}
+// Two cards' int8 pass: one expert's gate||up as pf_moe_w4a8.cl's s4 blocks (INK_S4) - a 136-word tile a 16 columns
+// and 64 k, then the NVFP4 outer scale - at the card's columns (tp's half of the 2 x 1,152). One card keeps the NVFP4
+// gate||up: the copy (~7.9 GB) would halve its context.
+inline constexpr size_t s4_expert_bytes(const Tp& tp = {}) {
+  return (size_t(2 * tp.inter() / 16) * (model::Inkling2Desc::hidden / 64) * 136 + 1) * sizeof(uint32_t);
 }
 inline constexpr uint32_t int8_columns(const Int8Linear& w) { return (w.N + 255) / 256 * 256; }
 inline constexpr size_t int8_linear_bytes(const Int8Linear& w) {

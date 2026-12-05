@@ -39,6 +39,11 @@
 // wave's 16 positions and V scales one a lane, each position's codes one block read a sub-group. The
 // reduce un-rotates o = acc / sm per head (kv8_scheme.h's 256-point form: FWHT(s (.) o) / 16, fp32) before the gate.
 // q4_qsa_attn_ref.h's twin is kv8.h's arithmetic in the same order.
+//
+// **KV_PAGED** (the KV page in positions, runtime::kKvPage; undefined on every other command line): kv_k / kv_v (and the
+// int8 scales) are the layer's whole cache of the KV page pool and a last argument `pages` maps its pages - list
+// position p is cache row pages[p / KV_PAGED] x KV_PAGED + p % KV_PAGED. The lists stay positions; every value read and
+// every order is the contiguous kernel's.
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 
@@ -62,8 +67,12 @@
 #define Q_HEADS 24
 #define KV_HEADS 2
 #endif
+#ifndef GQA
 #define GQA 12
+#endif
+#ifndef HD
 #define HD 256
+#endif
 #define OUT_N (Q_HEADS * HD)
 #define WAVE_P 16
 #define SG 16
@@ -71,7 +80,12 @@
 #define PER_LANE (HD / SG)     /* 16 elements of a 256-dim dot per lane */
 #define PART (HD + 2)
 #define WG HD
+#ifndef SSCALE
 #define SSCALE 0.0625f         /* 1 / sqrt(256) */
+#endif
+#if GQA * KV_HEADS != Q_HEADS || HD != 256
+#error "q4_qsa_attn: GQA = Q_HEADS / KV_HEADS (a shape set passes it with Q4_Q_HEADS / Q4_KV_HEADS), HD 256 (the 16 x 16 lanes)"
+#endif
 
 #include "bf16.h"
 #ifndef KV8
@@ -88,6 +102,9 @@
 #define KV8_SCALE_ARGS
 #endif
 inline float rf(float f) { return bf16f(rne_bf16(f)); }
+#ifdef KV_PAGED
+inline uint kv_row(__global const uint* restrict pages, uint p) { return pages[p / KV_PAGED] * KV_PAGED + p % KV_PAGED; }
+#endif
 inline float exp_torch(float d) {
   const int q = convert_int_rte(d * 1.442695040888963407359924681001892137426645954152985934135449406931f);
   const float qf = (float)q;
@@ -121,7 +138,11 @@ __attribute__((reqd_work_group_size(WG, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const float* restrict attn_q,
                           __global const KV_T* restrict kv_k, __global const KV_T* restrict kv_v,
-                          __global const uint* restrict list, __global float* restrict part KV8_SCALE_ARGS) {
+                          __global const uint* restrict list, __global float* restrict part KV8_SCALE_ARGS
+#ifdef KV_PAGED
+                          , __global const uint* restrict pages
+#endif
+                          ) {
   const uint j = get_group_id(0);
   const uint blk = get_group_id(1);
   const uint m = get_group_id(2);
@@ -150,7 +171,11 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
     // sub-group sgid: list entry w0 + sgid (uniform within the sub-group)
     const uint e = w0 + sgid;
     const bool ok = e < end;
+#ifdef KV_PAGED
+    const uint pk = ok ? kv_row(pages, row[e]) : 0u;   // the entry's cache row
+#else
     const uint pk = ok ? row[e] : 0u;
+#endif
 #if KV8
     float kreg[PER_LANE];
     float ks = 0.0f;
@@ -206,7 +231,11 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
 #if KV8
     // lane l holds position w0 + l and its V scale; each position's 16 codes of this sub-group's dims one block read
     const bool lv = w0 + lane < end;
+#ifdef KV_PAGED
+    const uint pl = lv ? kv_row(pages, row[w0 + lane]) : 0u;
+#else
     const uint pl = lv ? row[w0 + lane] : 0u;
+#endif
     const float vsl = lv ? kv8_f16f(v_scale[(size_t)pl * KV_HEADS + j]) : 0.0f;
 #endif
     for (uint s = 0; s < WAVE_P; ++s) {
@@ -220,7 +249,11 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
         vreg[s] = 0.0f;
       }
 #else
+#ifdef KV_PAGED
+      vreg[s] = es < end ? bf16f(kv_v[((size_t)kv_row(pages, row[es]) * KV_HEADS + j) * HD + lid]) : 0.0f;
+#else
       vreg[s] = es < end ? bf16f(kv_v[((size_t)row[es] * KV_HEADS + j) * HD + lid]) : 0.0f;
+#endif
 #endif
     }
     barrier(CLK_LOCAL_MEM_FENCE);

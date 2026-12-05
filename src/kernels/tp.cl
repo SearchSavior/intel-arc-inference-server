@@ -20,12 +20,13 @@
 //   FOLDED 1 (folded)  one fp32 row [M][K]: the card's S_LOC slices summed in slice order (kept in `own` too); the fold
 //                      adds card 0's row then card 1's - bitwise between the cards, another order than one card's.
 //
-//   TP_WIRE_BF16  the slices form's wire carries the rows as bf16 pairs packed two a 32-bit word: half the bytes, the
+//   TP_WIRE_BF16  the wire carries the rows as bf16 pairs packed two a 32-bit word: half the bytes, the
 //                 landing's layout unchanged (a slot's data area keeps its fp32 word capacity, only its low half used,
 //                 so the trailers and flags sit at the same offsets as the fp32 wire's and a list may mix both forms).
 //                 Both parts are rounded to bf16 - the sender's on the wire, the receiver's own in the fold - so both
 //                 cards sum the same two bf16 values in the same order (card 0's part first) and hold the same bits;
-//                 against the fp32 wire the sums are not bitwise - judged, not bitwise.
+//                 against the fp32 wire the sums are not bitwise - judged, not bitwise. The slices form rounds each
+//                 slice; the folded form its folded row (`own` keeps the fp32 row, the fold rounds it).
 //
 // The protocol (runtime/tp_protocol.h is the host mirror, line for line; tests/runtime/tp_protocol_test.cc runs it on
 // threads). route (P), the only one that works on this machine: every
@@ -77,8 +78,8 @@
 #error "tp.cl: M <= TP_MROWS, RANK 0 or 1"
 #endif
 #if TP_WIRE_BF16
-#if FOLDED || (defined(TP_WIRE_COLS) && TP_WIRE_COLS) || K % (2 * FOLD_G) != 0
-#error "tp.cl TP_WIRE_BF16: the slices form, whole bf16 pairs under every chunk (K a multiple of 2 x FOLD_G)"
+#if (defined(TP_WIRE_COLS) && TP_WIRE_COLS) || K % (2 * FOLD_G) != 0
+#error "tp.cl TP_WIRE_BF16: tp_send's wire, whole bf16 pairs under every chunk (K a multiple of 2 x FOLD_G)"
 #endif
 #endif
 #if FOLDED
@@ -131,7 +132,16 @@ void tp_send(__global const float* restrict partials, __global uint* land, __glo
 #else
   for (uint k = k0 + lid; k < k1; k += WG) {
 #endif
-#if FOLDED
+#if FOLDED && TP_WIRE_BF16
+    float a0 = 0.f, a1 = 0.f;
+    for (uint s = 0; s < S_LOC; ++s) {
+      a0 += partials[((size_t)s * M + m) * K + k];
+      a1 += partials[((size_t)s * M + m) * K + k + 1];
+    }
+    own[(size_t)m * K + k] = a0;
+    own[(size_t)m * K + k + 1] = a1;
+    d[((size_t)m * K + k) >> 1] = (uint)rne_bf16(a1) << 16 | rne_bf16(a0);
+#elif FOLDED
     float acc = 0.f;
     for (uint s = 0; s < S_LOC; ++s) acc += partials[((size_t)s * M + m) * K + k];
     own[(size_t)m * K + k] = acc;

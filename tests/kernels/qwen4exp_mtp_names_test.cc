@@ -113,9 +113,10 @@ int main(int argc, char** argv) {
   CHECK_EQ(rq::verify_launches(d4, model::Q4Placement::one(d4), 4), size_t(75 + 2 + 14));
   CHECK_EQ(rq::draft_launches(true), size_t(31));
   CHECK_EQ(rq::draft_launches(false), size_t(29));
-  CHECK_EQ(rq::mtp_prefill_launches(0, 1), size_t(1));
-  CHECK_EQ(rq::mtp_prefill_launches(0, 2048), size_t(26));
-  CHECK_EQ(rq::mtp_prefill_launches(2048, 2048), size_t(26));
+  CHECK_EQ(rq::draft_launches(true, true), size_t(30));   // a dense head: its MLP's 3 for the MoE's 4
+  CHECK_EQ(rq::mtp_prefill_launches(d4, 0, 1), size_t(1));
+  CHECK_EQ(rq::mtp_prefill_launches(d4, 0, 2048), size_t(26));
+  CHECK_EQ(rq::mtp_prefill_launches(d4, 2048, 2048), size_t(26));
   CHECK_EQ(rq::mtp_prefill_rows(0, 2048), 2047u);
   CHECK_EQ(rq::mtp_prefill_rows(2048, 7), 7u);
   CHECK_EQ(rq::prefill_chunk_launches(d4, model::Q4Placement::one(d4), 0, 2048, false, true),

@@ -24,6 +24,11 @@
 //               own blocks, so the parser keys reasoning on the output (server/toolcall_inkling2.h). Content
 //               parts are the template's own. EOS 200006 (<|content_model_end_sampling|>) and the sampling
 //               defaults (generation_config.json) are b70-serve's.
+//   Qwen4       Qwen4-35B-A3B / Qwen4-27B (model_type qwen4_moe, qwen4 and their _text forms): the release's own encoder
+//               (server/chat_qwen4.h), not the Jinja template - the prompt in pieces, message data encoded as plain
+//               text; reasoning effort xhigh | high | low | off and preserve_thinking; the prompt ends in "<think>"
+//               (no newline) and the output opens with reasoning, or in "<think></think>" with effort off; tool calls
+//               are Qwen XML (server/toolcall.h).
 
 #include <memory>
 #include <string>
@@ -35,13 +40,14 @@
 namespace server {
 
 struct ChatFormat {
-  enum class Kind { Qwen, Kolibri, Inkling };
+  enum class Kind { Qwen, Kolibri, Inkling, Qwen4 };
   Kind kind = Kind::Qwen;
 
-  // config.json's model_type -> the format; anything but "kolibri1" and "inkling2_loop" reads as Qwen.
+  // config.json's model_type -> the format; anything but "kolibri1", "inkling2_loop" and Qwen4's reads as Qwen.
   static ChatFormat for_model_type(const std::string& model_type);
   static ChatFormat kolibri() { return ChatFormat{Kind::Kolibri}; }
   static ChatFormat inkling() { return ChatFormat{Kind::Inkling}; }
+  static ChatFormat qwen4() { return ChatFormat{Kind::Qwen4}; }
   const char* name() const;
   // The request's chat_template_kwargs reach the template beside enable_thinking.
   bool template_kwargs() const { return kind == Kind::Kolibri || kind == Kind::Inkling; }

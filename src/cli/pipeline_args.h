@@ -211,9 +211,17 @@ inline void require_two_devices_for_replica(uint32_t gpus) {
 // --max-num-seqs N (vLLM's flag, the same meaning): how many requests run at once - the user's
 // choice, and the context follows (the card's KV page pool, shared by its requests: cli::settle_pool). N = 1 (the default): one slot. N > 1: two cards run replica, each card its slots (card 0 the
 // odd one), one card its slots; at most kSlotsPerCard slots a card. Several slots a card are Qwen3.8's and
-// Ornith's (b70_serve.cc refuses the others by config.json).
+// Ornith's (b70_serve.cc refuses the others by config.json). --parallel tp takes up to kTpSlots: one model copy over
+// both cards, the requests on one KV page pool split by heads over them (Qwen3.8).
 inline constexpr uint32_t kSlotsPerCard = runtime::SlotDims::kMaxSeqs;
+inline constexpr uint32_t kTpSlots = runtime::SlotDims::kMaxTpSeqs;
 inline void check_slot_limit(const PipelineArgs& a, uint32_t n, uint32_t cards) {
+  if (a.tp()) {
+    if (n > kTpSlots)
+      throw std::runtime_error("--max-num-seqs " + std::to_string(n) + ": --parallel tp runs at most " +
+                               std::to_string(kTpSlots) + " requests at once (its row step's 8 rows)");
+    return;
+  }
   const uint32_t limit = a.replica() ? 2 * kSlotsPerCard : kSlotsPerCard;
   if (n > limit)
     throw std::runtime_error("--max-num-seqs " + std::to_string(n) + ": " +
@@ -224,8 +232,8 @@ inline void check_slot_limit(const PipelineArgs& a, uint32_t n, uint32_t cards) 
                                                                std::to_string(2 * kSlotsPerCard) + " on two"
                                                          : std::string()));
 }
-// Before the device: --parallel tp keeps one slot (TP + slots was ruled out, 2026-11-11) and pp runs one request;
-// replica runs a request on each card, so N is 2 to 8 there and 2 (one slot a card) when not given. Returns N.
+// Before the device: --parallel tp takes 1 to kTpSlots and pp runs one request; replica runs a request on each card,
+// so N is 2 to 8 there and 2 (one slot a card) when not given. Returns N.
 inline uint32_t check_max_num_seqs(const PipelineArgs& a, uint32_t n, bool given) {
   if (a.replica()) {
     if (!given) return 2;
@@ -236,10 +244,7 @@ inline uint32_t check_max_num_seqs(const PipelineArgs& a, uint32_t n, bool given
     check_slot_limit(a, n, 2);
   }
   if (n <= 1) return n;
-  if (a.tp())
-    throw std::runtime_error("--parallel tp runs one request at a time (tensor parallel with slots was ruled out); "
-                             "--max-num-seqs " + std::to_string(n) +
-                             " runs on --parallel replica (two cards, each its slots) - or --parallel auto");
+  if (a.tp()) check_slot_limit(a, n, 2);
   if (a.mode == Parallel::Pp)
     throw std::runtime_error("--parallel pp runs one request at a time; --max-num-seqs " + std::to_string(n) +
                              " runs on --parallel replica (two cards, each its slots) or one card's slots "

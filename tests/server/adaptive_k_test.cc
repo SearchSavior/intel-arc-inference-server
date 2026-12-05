@@ -474,8 +474,17 @@ void test_live_cost() {
   // restarted at 8 rounds of 11 / 3 ms plus the new one, over the plain step's seed (the unit does not age)
   CHECK_NEAR(ls.at(4096).verify[3], (8 * 11.0 + 11.5) / 9 / 10, 1e-9);
   CHECK_NEAR(ls.at(4096).draft[2], (8 * 3.0 + 3.3) / 9 / 10, 1e-9);
-  std::print("live costs: seeded, averaged, a stall dropped, the deep plain step estimated, a stale width re-read; "
-             "AdaptiveK reads them\n");
+  // Held: the rounds' times are dropped, the table stays the prior's.
+  LiveCost lh({{4096, head.padded()}});
+  lh.hold();
+  for (int i = 0; i < 64; ++i) {
+    lh.verify(4096, 4, 20.0);
+    lh.draft(4096, 3, 9.0);
+  }
+  CHECK_NEAR(lh.at(4096).verify[3], 1.10, 1e-12);
+  CHECK_NEAR(lh.at(4096).draft[2], 0.3, 1e-12);
+  std::print("live costs: seeded, averaged, a stall dropped, the deep plain step estimated, a stale width re-read, "
+             "held at the prior; AdaptiveK reads them\n");
 }
 
 // The several-requests deal's table (LiveCost::row_cost): the 8/16/32-row verifies the prior until timed, a

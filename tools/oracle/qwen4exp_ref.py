@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""the CPU reference of Qwen3.8-Flash-Next (`qwen4_exp`), F1.
+"""the CPU reference of the Qwen4 family: Qwen3.8-Flash-Next (`qwen4_exp`), Qwen4-MoE (`qwen4_moe`, Qwen4-Exp's
+classes) and the dense Qwen4 (`qwen4`: no PLE, a dense SwiGLU MLP), F1.
 
-The model is transformers 5.24's own `Qwen4ExpForCausalLM` (refused on any other
-version) built on `meta` from the checkpoint's text config and LAYER-STREAMED (stream.py: the
+The model is the family's own `Qwen4ExpForCausalLM` / `Qwen4MoeForCausalLM` / `Qwen4ForCausalLM` from transformers
+5.26 (the first release with Qwen4; refused on any other release line) built on `meta` from the checkpoint's text config and LAYER-STREAMED (stream.py: the
 embedding, lm_head and final mixer resident, each decoder layer materialised by a forward pre-hook
 and dropped after). Three pieces Ornith's reference did not need:
 
@@ -16,7 +17,7 @@ and dropped after). Three pieces Ornith's reference did not need:
      recomputing every block for every query (transformers' per-query loop, O(T^2) per layer). The ops
      per block are the same ops, and the per-query scores are the same matmul at the same shapes, so
      the selection and the attention are transformers' bit for bit (test_qwen4exp_ref.py).
-  3. routed experts are dequantised on demand (Ornith's LazyExperts) from any of the forms: the
+  3. (MoE models) routed experts are dequantised on demand (Ornith's LazyExperts) from any of the forms: the
      original's fused bf16 `mlp.experts.gate_up_proj` / `down_proj` (sliced per expert), our
      per-expert int4 `qweight` / `scales` (g64, stream.dequant_t: bf16(float(q - 8) x float(scale))), the
      tiny model's per-expert `.weight`.
@@ -30,7 +31,15 @@ not part of the text model (the MTP head is qwen4exp_mtp.py).
                         [--force <ids>]   (the continuation teacher-forced on these ids; `tokens` = them)
                         [--expert-override <file> ...]   (chosen layers' routed experts from these files, below)
         `run` writes <out>.ckpt after each prompt chunk; the same command run again continues from it (same arguments),
-        and the file is deleted when <out> is written.
+        and the file is deleted when <out> is written. `run --device xpu` runs the fp32 math on that GPU (device.py),
+        the weights streamed as `forced` streams them; each recorded row goes to host memory as it is made, so only
+        the cache and one chunk's activations stay on the card. A GPU run takes no CPU reference lock.
+    qwen4exp_ref.py forced <snapshot> --dir <contexts> --out <dir> [--device cpu|xpu] [--dtype fp32] [--lm-head int8]
+                        [--layers N] [--ple ...] [--expert-override <file> ...]
+        every <key>.prompt.ids + <key>.force.ids of --dir in one layer-major pass, the continuation teacher-forced in
+        it (cmd_forced); <key>.golden.safetensors as `run --force --act-tail 0 --logits-tail 1` writes it. On a GPU
+        (device.py: fp32 pinned and checked) a layer's int4 weights cross PCIe once for all the contexts and are
+        dequantised there; only the routed experts are read. A GPU run takes no CPU reference lock.
     qwen4exp_ref.py ppl <snapshot> [--text NAME=FILE ...] [--ids NAME=FILE ...] [--layers N] [--max-tokens T]
     qwen4exp_ref.py kv8 <snapshot> --ids NAME=PROMPT[+CONT] [...] --out <dir> [--arms bf16,int8,f32attn] [--row0 R]
                         (the int8 KV cache's flips against bf16 KV beside an fp32-attention control, cmd_kv8)
@@ -97,8 +106,8 @@ cpu_bf16 = _ilu.module_from_spec(_spec)
 _spec.loader.exec_module(cpu_bf16)
 import torch.nn.functional as F  # noqa: E402
 
-PINNED_TRANSFORMERS = "5.24."        # the release line this restates (the oracle image's transformers)
-DEFAULT_EXPERTS = "grouped_mm"       # 5.24's default for Qwen4ExpTextExperts (qwen4exp_tiny_check.py)
+PINNED_TRANSFORMERS = "5.26."        # the release line this restates: the first with Qwen4
+DEFAULT_EXPERTS = "grouped_mm"       # the default for Qwen4ExpTextExperts (qwen4exp_tiny_check.py)
 ROUTE_TOP = 16                       # route.top.*: the fp32 softmax's top 16 a row (the gates' routing judge)
 QSA_DENSE_ROWS = 2051                # rows p <= 2050 see <= 2051 positions: QSA selects all of them
 
@@ -122,9 +131,9 @@ def die(msg: str) -> None:
 def require_version() -> None:
     import transformers
     if not transformers.__version__.startswith(PINNED_TRANSFORMERS):
-        raise RuntimeError(f"qwen4exp_ref restates transformers {PINNED_TRANSFORMERS}x's qwen4_exp; this is "
-                           f"{transformers.__version__} ({os.path.dirname(transformers.__file__)}) - run it in the "
-                           f"oracle image (tools/oracle/run_in_container.sh)")
+        raise RuntimeError(f"qwen4exp_ref restates transformers {PINNED_TRANSFORMERS}x's Qwen4 family; this is "
+                           f"{transformers.__version__} ({os.path.dirname(transformers.__file__)}) - run it on a "
+                           f"Python with transformers 5.26 (the quantize scripts' VENVPY)")
 
 
 def transformers_version() -> str:
@@ -132,10 +141,34 @@ def transformers_version() -> str:
     return transformers.__version__
 
 
+# The family a config belongs to: its transformers package and class prefix. Qwen4-MoE's classes are Qwen4-Exp's under
+# a new name; the dense Qwen4's decoder layer has no `ple` and a dense MLP. text_config sets FAMILY for the run.
+FAMILIES = {"qwen4_exp": "Qwen4Exp", "qwen4_moe": "Qwen4Moe", "qwen4": "Qwen4"}
+FAMILY = "qwen4_exp"
+
+
+def family_of(raw: dict) -> str:
+    """config.json's family: the wrapper's model_type, or a text-only export's without its "_text"."""
+    t = raw.get("model_type") or (raw.get("text_config") or {}).get("model_type") or ""
+    f = t[:-len("_text")] if t.endswith("_text") else t
+    if f not in FAMILIES:
+        die(f"model_type {t!r} is not one of {sorted(FAMILIES)} (or their _text forms)")
+    return f
+
+
 def mq():
     require_version()
-    from transformers.models.qwen4_exp import modeling_qwen4_exp as m
-    return m
+    return importlib.import_module(f"transformers.models.{FAMILY}.modeling_{FAMILY}")
+
+
+def Q(name: str):
+    """The current family's class `<prefix><name>` (Q("ForCausalLM") -> Qwen4ForCausalLM on the dense model)."""
+    return getattr(mq(), FAMILIES[FAMILY] + name)
+
+
+def ple_layer_ids(tc) -> list[int]:
+    """The config's PLE layers (one-indexed); [] for a model without them (the dense Qwen4 has no such key)."""
+    return list(getattr(tc, "ple_layer_ids", None) or [])
 
 
 # ------------------------------------------------------------------------------------------------
@@ -154,14 +187,18 @@ def text_config_dict(raw: dict) -> dict:
 
 def text_config(snapshot: str, layers: int | None = None, experts: str = DEFAULT_EXPERTS,
                 dtype: torch.dtype = torch.bfloat16, raw: dict | None = None):
-    """config.json's text_config (or the tiny's top level) -> the Qwen4ExpTextConfig the reference builds.
+    """config.json's text_config (or the tiny's top level) -> the family's text config the reference builds
+    (Qwen4ExpTextConfig, Qwen4MoeTextConfig or Qwen4TextConfig; FAMILY set from it).
 
     layers=N truncates num_hidden_layers and layer_types[:N] (--layers N: the engine loads
     layers [0, N), then the final mixer and the head). ple_layer_ids are ONE-indexed (M:1284), so N must
     keep them inside: N >= max(ple_layer_ids) (C:239-245)."""
+    global FAMILY
     require_version()
-    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
-    d = text_config_dict(raw if raw is not None else read_config(snapshot))
+    raw = raw if raw is not None else read_config(snapshot)
+    FAMILY = family_of(raw)
+    cfg_mod = importlib.import_module(f"transformers.models.{FAMILY}.configuration_{FAMILY}")
+    d = text_config_dict(raw)
     if layers is not None:
         n = d["num_hidden_layers"]
         ple = d.get("ple_layer_ids") or []
@@ -173,13 +210,16 @@ def text_config(snapshot: str, layers: int | None = None, experts: str = DEFAULT
         d["num_hidden_layers"] = layers
         if d.get("layer_types") is not None:
             d["layer_types"] = list(d["layer_types"][:layers])
-    tc = Qwen4ExpTextConfig(**d)
-    if tc.model_type != "qwen4_exp_text":
-        die(f"text config model_type {tc.model_type!r}, expected qwen4_exp_text")
+    d.pop("model_type", None)
+    tc = getattr(cfg_mod, FAMILIES[FAMILY] + "TextConfig")(**d)
+    tc.q4_dense = tc.intermediate_size if FAMILY == "qwen4" else 0   # the dense MLP's width (0: a MoE model)
+    if tc.q4_dense:   # the MoE keys the run's bookkeeping reads (none of them reaches the dense model)
+        tc.num_experts, tc.num_experts_per_tok, tc.moe_intermediate_size, tc.norm_topk_prob = 0, 0, 0, True
     if tc.tie_word_embeddings:
-        die("tie_word_embeddings is true; Qwen3.8-Flash-Next ships a separate lm_head")
+        die("tie_word_embeddings is true; the family ships a separate lm_head")
     tc._attn_implementation = "eager"          # fp32 softmax over the masked row: the contract (doc 03)
-    tc._experts_implementation = experts
+    # the dense model has no experts: transformers refuses an experts implementation on its class (None: its default)
+    tc._experts_implementation = None if tc.q4_dense else experts
     tc.dtype = dtype
     return tc
 
@@ -210,6 +250,8 @@ GDN_LINEARS = ("in_proj_qkv", "in_proj_z", "out_proj")
 QSA_LINEARS = ("q_proj", "k_proj", "v_proj", "o_proj")
 SHARED_LINEARS = ("gate_proj", "up_proj", "down_proj")
 INT4 = (".qweight", ".qzeros", ".scales")
+# forced --bf16's groups: the int4 linears under each prefix of a layer (routed: the lazy experts)
+BF16_GROUPS = {"shared": "mlp.shared_expert.", "qsa": "self_attn.", "gdn": "linear_attn.", "routed": ""}
 
 
 def expected_names(tc, form: str, mtp: bool = True, head_q: bool = False, mtp_q: bool = False) -> list[str]:
@@ -257,12 +299,19 @@ def expected_names(tc, form: str, mtp: bool = True, head_q: bool = False, mtp_q:
 
     q_dense = form == "ours"
     ex_form = {"bf16": "fused", "ours": "int4", "tiny": "weight"}[form]
+    dense_w = getattr(tc, "q4_dense", 0)   # a dense model: mlp.{gate,up,down}_proj in the dense projections' form
+
+    def mlp(base: str, experts_form: str, shared_q: bool, quant: bool) -> list[str]:
+        if dense_w:
+            return [n for s in SHARED_LINEARS for n in lin(f"{base}mlp.{s}", quant)]
+        return moe(base, experts_form, shared_q)
+
     names = [P + "embed_tokens.weight"] + lin("lm_head", head_q) + hc(P + "hyper_connection_mixer", False)
-    ple_layers = {i - 1 for i in tc.ple_layer_ids}
+    ple_layers = {i - 1 for i in ple_layer_ids(tc)}
     for i, t in enumerate(tc.layer_types):
         b = f"{P}layers.{i}."
         names += hc(b + "attn_hyper_connection", True) + hc(b + "mlp_hyper_connection", True)
-        names += moe(b, ex_form, q_dense)
+        names += mlp(b, ex_form, q_dense, q_dense)
         if t == "linear_attention":
             names += [b + "linear_attn.A_log", b + "linear_attn.dt_bias", b + "linear_attn.conv1d.weight",
                       b + "linear_attn.norm.weight", b + "linear_attn.in_proj_a.weight", b + "linear_attn.in_proj_b.weight"]
@@ -281,7 +330,7 @@ def expected_names(tc, form: str, mtp: bool = True, head_q: bool = False, mtp_q:
         names += ["mtp.fc_embedding.weight", "mtp.fc_hidden.weight", "mtp.pre_fc_norm_embedding.weight",
                   "mtp.pre_fc_norm_hidden.weight"] + hc("mtp.hyper_connection_mixer", False)
         names += hc(b + "attn_hyper_connection", True) + hc(b + "mlp_hyper_connection", True)
-        names += moe(b, "fused" if form == "bf16" else ("int4" if mtp_q else "weight"), False) + qsa(b, False)
+        names += mlp(b, "fused" if form == "bf16" else ("int4" if mtp_q else "weight"), False, False) + qsa(b, False)
     return names
 
 
@@ -342,9 +391,10 @@ def _cast(t: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     return t.to(dtype) if t.is_floating_point() and t.dtype != dtype else t
 
 
-def _dequant(ck: Ckpt, base: str, checked: set, dtype=torch.bfloat16) -> torch.Tensor:
+def _dequant(ck: Ckpt, base: str, checked: set, dtype=torch.bfloat16, device=None) -> torch.Tensor:
     """`base`.{qweight, scales, qzeros} -> the nn.Linear weight [N][K] bf16: bf16(float(q - 8) x float(scale)),
-    the group size from the scales' shape (64). qzeros must be the sym constant."""
+    the group size from the scales' shape (64). qzeros must be the sym constant. fp32 on `device`: the int4 bytes are
+    moved and widened there (the product is exact in fp32, so every device computes the same weight)."""
     qw, sc = ck.get(base + ".qweight"), ck.get(base + ".scales")
     g = qw.shape[0] * 8 // sc.shape[0]
     if base not in checked:
@@ -353,7 +403,8 @@ def _dequant(ck: Ckpt, base: str, checked: set, dtype=torch.bfloat16) -> torch.T
             die(f"{base}.qzeros is not 0x77777777: not symmetric int4 (the engine's rule is (q - 8) x scale)")
     if dtype == torch.float32:
         # Keep the int4 x scale product: widening dequant_t's bf16 output loses the reference's precision.
-        q = ((qw.unsqueeze(1) >> (4 * torch.arange(8).view(1, 8, 1))) & 15).reshape(-1, qw.shape[1])
+        qw, sc = qw.to(device), sc.to(device)
+        q = ((qw.unsqueeze(1) >> (4 * torch.arange(8, device=qw.device).view(1, 8, 1))) & 15).reshape(-1, qw.shape[1])
         out = ((q.float() - 8).reshape(sc.shape[0], g, -1) * sc.float().unsqueeze(1)).flatten(0, 1).t().contiguous()
     else:
         out = _stream.dequant_t(qw, sc, g, check=base not in checked)
@@ -361,17 +412,17 @@ def _dequant(ck: Ckpt, base: str, checked: set, dtype=torch.bfloat16) -> torch.T
     return out
 
 
-def layer_state(ck: Ckpt, keys, dtype: torch.dtype, checked: set) -> dict[str, torch.Tensor]:
-    """Checkpoint names -> model tensors (int4 dequantised, floats cast to the model's dtype)."""
+def layer_state(ck: Ckpt, keys, dtype: torch.dtype, checked: set, device=None) -> dict[str, torch.Tensor]:
+    """Checkpoint names -> model tensors (int4 dequantised, floats cast to the model's dtype), on `device`."""
     sd = {}
     for k in keys:
         if k.endswith((".scales", ".qzeros")):
             continue
         if k.endswith(".qweight"):
             b = k[: -len(".qweight")]
-            sd[model_name(b) + ".weight"] = _cast(_dequant(ck, b, checked, dtype), dtype)
+            sd[model_name(b) + ".weight"] = _cast(_dequant(ck, b, checked, dtype, device), dtype).to(device)
         else:
-            sd[model_name(k)] = _cast(ck.get(k), dtype)
+            sd[model_name(k)] = _cast(ck.get(k).to(device), dtype)
     return sd
 
 
@@ -381,16 +432,19 @@ class LazyExperts:
     implementation reads an expert no token routes to, so the result is the materialised model's.
     Forms per layer: fused bf16 (sliced), per-expert int4 (dequant_t), per-expert `.weight` (the tiny)."""
 
-    def __init__(self, ck: Ckpt, tc, prefix: str, keep=(), dtype=None, override=()):
+    def __init__(self, ck: Ckpt, tc, prefix: str, keep=(), dtype=None, override=(), device=None,
+                 bf16_from: "Ckpt | None" = None, bf16_layers=()):
         from safetensors import safe_open
         self.ck, self.tc, self.prefix = ck, tc, prefix
+        self.bf16_from, self.bf16_layers = bf16_from, set(bf16_layers)
         self.dtype = dtype or tc.dtype
+        self.device = device
         E, I, H = tc.num_experts, tc.moe_intermediate_size, tc.hidden_size
         self.I = I
         self.shape = ((E, 2 * I, H), (E, H, I))
         self.keep = set(keep)
-        self.gate_up = torch.empty(*self.shape[0], dtype=self.dtype)
-        self.down = torch.empty(*self.shape[1], dtype=self.dtype)
+        self.gate_up = torch.empty(*self.shape[0], dtype=self.dtype, device=device)
+        self.down = torch.empty(*self.shape[1], dtype=self.dtype, device=device)
         self.own: dict[int, tuple] = {}
         self.lock = threading.Lock()
         self.filled = 0
@@ -421,8 +475,8 @@ class LazyExperts:
             return self.gate_up, self.down
         with self.lock:
             if layer not in self.own:
-                self.own[layer] = (torch.empty(*self.shape[0], dtype=self.dtype),
-                                   torch.empty(*self.shape[1], dtype=self.dtype), set())
+                self.own[layer] = (torch.empty(*self.shape[0], dtype=self.dtype, device=self.device),
+                                   torch.empty(*self.shape[1], dtype=self.dtype, device=self.device), set())
             return self.own[layer][:2]
 
     def buffers(self, layer: int):
@@ -440,13 +494,13 @@ class LazyExperts:
             return (_cast(h.get_slice(f"layers.{layer}.gate_up_proj")[e:e + 1][0], self.dtype),
                     _cast(h.get_slice(f"layers.{layer}.down_proj")[e:e + 1][0], self.dtype))
         b = f"{self.prefix}{layer}.mlp.experts."
-        ck, I = self.ck, self.I
+        ck, I = (self.bf16_from if layer in self.bf16_layers else self.ck), self.I
         if b + "gate_up_proj" in ck:                      # the original: fused, gate then up (M:965)
             gu = ck.get_rows(b + "gate_up_proj", e, e + 1)[0]
             dn = ck.get_rows(b + "down_proj", e, e + 1)[0]
             return _cast(gu, self.dtype), _cast(dn, self.dtype)
         if f"{b}{e}.gate_proj.qweight" in ck:
-            g, u, d = (_dequant(ck, f"{b}{e}.{s}", self.checked, self.dtype) for s in SHARED_LINEARS)
+            g, u, d = (_dequant(ck, f"{b}{e}.{s}", self.checked, self.dtype, self.device) for s in SHARED_LINEARS)
         elif f"{b}{e}.gate_proj.weight" in ck:
             g, u, d = (ck.get(f"{b}{e}.{s}.weight") for s in SHARED_LINEARS)
         else:
@@ -588,6 +642,15 @@ class PleTable:
         return out.view(*ids.shape, self.dim)
 
 
+def ple_kind(ple: "PleTable | None") -> str:
+    return ple.kind if ple is not None else "none"
+
+
+def ple_table(source: str, tc) -> "PleTable | None":
+    """The PLE table of a model with a PLE layer, else None (the dense Qwen4, a Qwen4-MoE config listing none)."""
+    return PleTable(source, tc) if ple_layer_ids(tc) else None
+
+
 class PleLookup(torch.nn.Module):
     """Stands in for `ngram_embedding` (nn.Embedding [320001536, 160]): rows from a PleTable, cast to
     the model's dtype. `weight` is a plain attribute (not a parameter), read by M:1192 for its device."""
@@ -598,15 +661,15 @@ class PleLookup(torch.nn.Module):
         self.weight = torch.empty(0)
 
     def forward(self, ids: torch.Tensor) -> torch.Tensor:
-        return self.table.rows(ids).to(self.dtype)
+        return self.table.rows(ids.cpu()).to(device=ids.device, dtype=self.dtype)
 
 
 # ------------------------------------------------------------------------------------------------
 # the QSA indexer with cached compressed block keys
 
-def _causal_visible(q_len: int, kv: int) -> torch.Tensor:
+def _causal_visible(q_len: int, kv: int, device=None) -> torch.Tensor:
     past = kv - q_len
-    return torch.arange(kv).unsqueeze(0) <= (torch.arange(q_len) + past).unsqueeze(1)
+    return torch.arange(kv, device=device).unsqueeze(0) <= (torch.arange(q_len, device=device) + past).unsqueeze(1)
 
 
 def block_keys(indexer, raw: torch.Tensor, starts_cos: torch.Tensor, starts_sin: torch.Tensor) -> torch.Tensor:
@@ -620,10 +683,14 @@ def block_keys(indexer, raw: torch.Tensor, starts_cos: torch.Tensor, starts_sin:
     return m.apply_rotary_pos_emb(pooled.unsqueeze(1), cos=starts_cos, sin=starts_sin).squeeze(1)
 
 
-def cached_indexer_forward(self, hidden_states, position_embeddings, attention_mask, cache):
-    """Qwen4ExpTextQSAIndexer.forward (5.24: it returns the boolean selection mask alone; the attention combines it
-    with the causal mask) for batch 1 with causal visibility, each complete
-    block's compressed key computed once and kept beside the cache. Optional per-instance attributes:
+def cached_indexer_forward(self, hidden_states, position_embeddings, attention_mask, cache, **_kwargs):
+    """The family's TextQSAIndexer.forward (5.26: it returns the selected KV indices [B][q][budget + C - 1], -1
+    padded; the attention builds its mask from them) for batch 1 without padding (`attention_mask` is
+    create_compression_mask's cumulative counts 0..kv), each complete block's compressed key computed once and kept
+    beside the cache (`_q4_blocks`, the raw keys `_q4_raw` on the cache layer). The same selection as transformers'
+    prepare_compression_groups / select_compression_indices: a block is the fp32 mean of C raw keys in the raw
+    dtype, k_layernorm, RoPE at the block's first position; the top budget / C complete blocks by relu-summed
+    scores, then the unfinished block's tokens. Optional per-instance attributes:
     `_q4_rec(layer_idx, pos, blocks, gap, scores)` records each row (scores: the fp32 block scores [n] of a row
     past the cut, else None); `_q4_force` (int32 [q][W] token lists)
     replaces the selection (the MTP head's skip_topk); `_q4_last` receives this call's token lists."""
@@ -632,28 +699,31 @@ def cached_indexer_forward(self, hidden_states, position_embeddings, attention_m
     if B != 1:
         raise RuntimeError("the cached indexer is batch 1 (one sequence per item)")
     D, C = self.index_head_dim, self.compress_ratio
-    full_cos, full_sin = position_embeddings
-    cur_cos, cur_sin = full_cos[:, -q_len:, :], full_sin[:, -q_len:, :]
+    top = self.token_budget // C
+    cur_cos, cur_sin = position_embeddings   # 5.26: the current tokens' positions only
     qk = self.index_qk_proj(hidden_states)
     q, token_k = torch.split(qk, [self.index_n_heads * D, self.index_kv_heads * D], dim=-1)
     q, raw_keys = q.reshape(B, q_len, -1, D), token_k.reshape(B, q_len, -1, D).squeeze(2)
     q = self.q_layernorm(q)
     q = m.apply_rotary_pos_emb(q, cos=cur_cos, sin=cur_sin, unsqueeze_dim=2)
-    if cache is not None:
-        raw_keys = cache.update_indexer(raw_keys, self.layer_idx)
-        store = cache.layers[self.layer_idx]
-    else:
-        store = types.SimpleNamespace()
-    vis = attention_mask if attention_mask.dtype == torch.bool else attention_mask == 0
-    kv = vis.shape[-1]
+    store = cache.layers[self.layer_idx] if cache is not None else types.SimpleNamespace()
+    prev = getattr(store, "_q4_raw", None)
+    if prev is not None:   # a block's RoPE is at its first position, which may be an earlier call's
+        raw_keys = torch.cat([prev, raw_keys], 1)
+        cur_cos, cur_sin = torch.cat([store._q4_cos, cur_cos], 1), torch.cat([store._q4_sin, cur_sin], 1)
+    store._q4_raw, store._q4_cos, store._q4_sin = raw_keys, cur_cos, cur_sin
+    full_cos, full_sin = cur_cos, cur_sin
+    counts = torch.atleast_2d(attention_mask)
+    kv = counts.shape[-1] - 1
     past = kv - q_len
-    if raw_keys.shape[1] != kv or not torch.equal(vis[0, 0], _causal_visible(q_len, kv)):
+    dev = hidden_states.device
+    if raw_keys.shape[1] != kv or not torch.equal(counts[0], torch.arange(kv + 1, device=counts.device)):
         raise RuntimeError("the cached indexer supports causal visibility only (no padding, no packing)")
     blocks = getattr(store, "_q4_blocks", None)
     have = 0 if blocks is None else blocks.shape[0]
     n_max = kv // C
     if n_max > have:
-        starts = torch.arange(have, n_max) * C
+        starts = torch.arange(have, n_max, device=full_cos.device) * C
         new = block_keys(self, raw_keys[0, have * C:n_max * C], full_cos[0].index_select(0, starts),
                          full_sin[0].index_select(0, starts))
         blocks = new if blocks is None else torch.cat([blocks, new], 0)
@@ -673,35 +743,31 @@ def cached_indexer_forward(self, hidden_states, position_embeddings, attention_m
         if n > 0:
             scores = torch.matmul(q[0, r].float(), blocks[:n].float().transpose(-1, -2)).transpose(-1, -2)
             scores = torch.relu(scores).sum(dim=-1) / math.sqrt(D)
-            sel = scores.topk(min(self.block_topk, n), dim=0).indices
-            toks = torch.arange(n * C).view(n, C).index_select(0, sel).flatten()
+            sel = scores.topk(min(top, n), dim=0).indices
+            toks = torch.arange(n * C, device=dev).view(n, C).index_select(0, sel).flatten()
         else:
             sel = None
-            toks = torch.tensor([], device=hidden_states.device)
-        tail = torch.arange(n * C, nvis)
+            toks = torch.tensor([], device=dev)
+        tail = torch.arange(n * C, nvis, device=dev)
         toks = torch.cat([toks, tail]).to(torch.int32)
         selected[0, r, : toks.numel()] = toks
         if rec is not None:
-            if n > self.block_topk:
-                v = scores.topk(self.block_topk + 1, dim=0).values
+            if n > top:
+                v = scores.topk(top + 1, dim=0).values
                 gap = float(v[-2] - v[-1])
                 blk = sel.sort().values.to(torch.int32)
             else:
                 gap, blk = math.inf, None
             rec(self.layer_idx, p, blk, gap, scores if blk is not None else None)
     self._q4_last = selected[0].clone()
-    kv_length = attention_mask.shape[-1]
-    mask = torch.zeros((*selected.shape[:-1], kv_length + 1), device=attention_mask.device, dtype=torch.bool)
-    scatter = torch.where(selected >= 0, selected, kv_length)
-    return mask.scatter(-1, scatter.long(), True)[..., :kv_length].unsqueeze(1)
+    return selected
 
 
 def patch_indexers(model_or_layers) -> list:
     """Replace every QSA indexer's forward with cached_indexer_forward; returns the indexers."""
-    m = mq()
     out = []
     for mod in model_or_layers.modules():
-        if isinstance(mod, m.Qwen4ExpTextQSAIndexer):
+        if isinstance(mod, Q("TextQSAIndexer")):
             mod.forward = types.MethodType(cached_indexer_forward, mod)
             out.append(mod)
     return out
@@ -711,18 +777,24 @@ def patch_indexers(model_or_layers) -> list:
 # the streamed model
 
 def build_streamed(snapshot: str, tc, ple: "PleTable | None" = None, keep_dense=(), keep_experts=(),
-                   own_indexer: bool = False, expert_override=()):
-    """Qwen4ExpForCausalLM on meta; embed / lm_head / final mixer resident; decoder layers streamed;
-    routed experts lazy; the PLE table by mmap; QSA indexers cached (own_indexer: transformers' own
-    per-query recomputation instead - hfcheck's other arm). Returns (model, prefetcher, lazy experts)."""
-    m = mq()
+                   own_indexer: bool = False, expert_override=(), device=None, bf16_from: str | None = None,
+                   bf16_groups: "dict[int, set[str]] | None" = None):
+    """The family's ForCausalLM on meta; embed / lm_head / final mixer resident; decoder layers streamed;
+    routed experts lazy (MoE); the PLE table by mmap (a model with a PLE layer); QSA indexers cached (own_indexer: transformers' own
+    per-query recomputation instead - hfcheck's other arm). Returns (model, prefetcher, lazy experts).
+    device: where the weights are materialised and the forward runs (None: the CPU); the PLE rows are read on the
+    host and moved.
+    bf16_from / bf16_groups: an int4 export's linears of the named groups (BF16_GROUPS) in the named layers read from
+    the bf16 original `bf16_from` instead (forced --bf16: which group's int4 error carries the logits' KL)."""
     ck = Ckpt(snapshot)
+    src = Ckpt(bf16_from) if bf16_from else None
+    bf16_groups = bf16_groups or {}
     pre = lm_prefix(ck.keys())
     with torch.device("meta"):
-        model = m.Qwen4ExpForCausalLM(tc)
-    ple = ple or PleTable(snapshot, tc)
+        model = Q("ForCausalLM")(tc)
+    ple = ple or ple_table(snapshot, tc)
     for layer in model.model.layers:
-        if layer.ple is not None:
+        if getattr(layer, "ple", None) is not None:
             layer.ple.ple_embedding.ngram_embedding = PleLookup(ple, tc.dtype)
     if not own_indexer:
         patch_indexers(model)
@@ -741,41 +813,51 @@ def build_streamed(snapshot: str, tc, ple: "PleTable | None" = None, keep_dense=
         else:
             rest.append(key)
     checked: set = set()
-    resident = layer_state(ck, rest, tc.dtype, checked)
-    lazy = LazyExperts(ck, tc, pre + "layers.", keep_experts, override=expert_override)
+    resident = layer_state(ck, rest, tc.dtype, checked, device)
+    lazy = LazyExperts(ck, tc, pre + "layers.", keep_experts, override=expert_override, device=device,
+                       bf16_from=src, bf16_layers=[i for i, g in bf16_groups.items() if "routed" in g])
     if lazy.override:
         print(f"routed experts of layers {sorted(lazy.override)} from --expert-override", flush=True)
 
     def layer_sd(i: int) -> dict[str, torch.Tensor]:
-        sd = layer_state(ck, per[i], tc.dtype, checked)
+        swap = tuple(f"{pre}layers.{i}.{BF16_GROUPS[g]}" for g in bf16_groups.get(i, ()) if g != "routed")
+        own = [k for k in per[i] if not (k.startswith(swap) and k.endswith(INT4))] if swap else per[i]
+        sd = layer_state(ck, own, tc.dtype, checked, device)
+        if swap:
+            sd.update(layer_state(src, sorted({k.rsplit(".", 1)[0] + ".weight" for k in per[i] if k not in own}),
+                                  tc.dtype, checked, device))
         lp = f"model.layers.{i}."
         bad = [k for k in sd if not k.startswith(lp)]
         if bad:
             raise RuntimeError(f"layer {i}: {bad[:3]} outside {lp}")
         out = {k[len(lp):]: v for k, v in sd.items()}
-        out["mlp.experts.gate_up_proj"], out["mlp.experts.down_proj"] = lazy.tensors(i)
+        if not getattr(tc, "q4_dense", 0):
+            out["mlp.experts.gate_up_proj"], out["mlp.experts.down_proj"] = lazy.tensors(i)
         return out
 
     layers = list(model.model.layers)
     pf = _stream.attach(model, layers, layer_sd, resident,
-                        rebuild=[(model.model, "rotary_emb", lambda: type(model.model.rotary_emb)(tc))],
+                        rebuild=[(model.model, "rotary_emb", lambda: type(model.model.rotary_emb)(tc).to(device))],
                         keep=keep_dense)
     for i, layer in enumerate(layers):
-        layer.mlp.experts.register_forward_pre_hook(lazy.hook(i))
+        if not getattr(tc, "q4_dense", 0):
+            layer.mlp.experts.register_forward_pre_hook(lazy.hook(i))
     model.q4_ple, model.q4_ckpt = ple, ck
     return model.eval(), pf, lazy
 
 
 def hf_reference(snapshot: str, dtype: torch.dtype, num_layers: int | None = None, experts: str = DEFAULT_EXPERTS):
     """transformers' own from_pretrained model, un-streamed (the tiny / test sizes only)."""
-    m = mq()
+    global FAMILY
+    FAMILY = family_of(read_config(snapshot))
     from transformers import AutoConfig
     cfg = AutoConfig.from_pretrained(snapshot)
     if num_layers is not None:
         cfg.num_hidden_layers = num_layers
         cfg.layer_types = cfg.layer_types[:num_layers]
-    model = m.Qwen4ExpForCausalLM.from_pretrained(snapshot, config=cfg, dtype=dtype, attn_implementation="eager")
-    model.config._experts_implementation = experts
+    model = Q("ForCausalLM").from_pretrained(snapshot, config=cfg, dtype=dtype, attn_implementation="eager")
+    if FAMILY != "qwen4":   # the dense class takes no experts implementation
+        model.config._experts_implementation = experts
     return model.eval()
 
 
@@ -838,7 +920,8 @@ def router(x: torch.Tensor, w: torch.Tensor, k: int, norm_topk: bool = True):
 
 class Recorder:
     """Per layer and row (golden layout, module docstring); `act_from` = the first absolute position whose
-    activations are kept. Rows are bucketed by `key` (layer_major's item) - 0 for a sequential run."""
+    activations are kept (a dict: per key). Rows are bucketed by `key` (layer_major's item) - 0 for a sequential
+    run. Everything recorded is kept on the host."""
 
     def __init__(self, model, tc, act_from: int = 0, acts: bool = True, want_p: bool = False,
                  want_scores: bool = False):
@@ -856,8 +939,9 @@ class Recorder:
                 self.hooks += [layer.register_forward_hook(self._act(f"H.L{i}")),
                                mixer.register_forward_hook(self._act(f"mixer.L{i}")),
                                layer.mlp.register_forward_hook(self._act(f"moe.L{i}"))]
-            self.hooks.append(layer.mlp.gate.register_forward_hook(self._router(i)))
-            if layer.ple is not None:
+            if hasattr(layer.mlp, "gate"):   # a dense model's MLP has no router
+                self.hooks.append(layer.mlp.gate.register_forward_hook(self._router(i)))
+            if getattr(layer, "ple", None) is not None:
                 self.hooks.append(layer.ple.ple_embedding.ngram_embedding.register_forward_hook(
                     lambda _m, a, _o: self._put("ple.ids", a[0].detach().reshape(-1, a[0].shape[-1]).clone())))
             if tc.layer_types[i] != "linear_attention":
@@ -875,13 +959,14 @@ class Recorder:
         return self.rows.setdefault(self.key, {})
 
     def _put(self, name, t):
-        self._bucket().setdefault(name, []).append(t)
+        self._bucket().setdefault(name, []).append(t.cpu())
 
     def _act(self, name):
         def fn(_m, _a, out):
             t = out[0] if isinstance(out, tuple) else out
             t = t.detach()[0]
-            skip = max(0, self.act_from - self.base.get(self.key, 0))
+            act_from = self.act_from[self.key] if isinstance(self.act_from, dict) else self.act_from
+            skip = max(0, act_from - self.base.get(self.key, 0))
             if skip < t.shape[0]:
                 self._put(name, t[skip:].to(torch.bfloat16).clone())
         return fn
@@ -915,7 +1000,7 @@ class Recorder:
             row[: blocks.numel()] = blocks
             b["sel"].append((pos, row))
             if self.want_scores and scores is not None:
-                b["score"].append((pos, scores.detach().float().clone()))
+                b["score"].append((pos, scores.detach().float().cpu()))
 
     def tensors(self, key=0) -> dict[str, torch.Tensor]:
         out = {k: torch.cat(v, 0).contiguous() for k, v in self.rows.get(key, {}).items()}
@@ -948,8 +1033,9 @@ def gap_line(g: torch.Tensor, what: str) -> str:
 
 def gap_summary(t: dict, tc) -> list[str]:
     n = tc.num_hidden_layers
-    lines = [gap_line(torch.cat([t[f"route.gap.L{i}"] for i in range(n)]),
-                      f"MoE {tc.num_experts_per_tok}th/{tc.num_experts_per_tok + 1}th gap")]
+    lines = [] if getattr(tc, "q4_dense", 0) else [
+        gap_line(torch.cat([t[f"route.gap.L{i}"] for i in range(n)]),
+                 f"MoE {tc.num_experts_per_tok}th/{tc.num_experts_per_tok + 1}th gap")]
     q = [i for i in range(n) if tc.layer_types[i] != "linear_attention" and f"qsa.gap.L{i}" in t]
     if q:
         lines.append(gap_line(torch.cat([t[f"qsa.gap.L{i}"] for i in q]), "QSA 512th/513th gap (all QSA layers)"))
@@ -961,7 +1047,7 @@ def gap_summary(t: dict, tc) -> list[str]:
 # ------------------------------------------------------------------------------------------------
 # layer-major batches (oracle_generate --batch's shape; trace's engine)
 
-LAYER_MAJOR_TRANSFORMERS = "5.24."     # the version layer_major's prologue was checked against
+LAYER_MAJOR_TRANSFORMERS = PINNED_TRANSFORMERS   # the version layer_major's prologue was checked against
 
 
 def layer_major(model, pf, rec: "Recorder | None" = None, tap=None):
@@ -980,9 +1066,9 @@ def layer_major(model, pf, rec: "Recorder | None" = None, tap=None):
     eos = cfg.eos_token_id[0] if isinstance(cfg.eos_token_id, list) else cfg.eos_token_id
 
     def prologue(ids, pos, st):
-        x = torch.tensor([list(ids)])
+        x = torch.tensor([list(ids)], device=tm.embed_tokens.weight.device)
         h = tm.embed_tokens(x)
-        ple_ids = x if cfg.ple_layer_ids else None
+        ple_ids = x if ple_layer_ids(cfg) else None
         if st.get("cache") is None:
             st["cache"] = m.DynamicCache(config=cfg)
         cache = st["cache"]
@@ -990,19 +1076,12 @@ def layer_major(model, pf, rec: "Recorder | None" = None, tap=None):
         if past != pos:
             raise RuntimeError(f"position {pos} fed to a cache of {past} tokens")
         position_ids = torch.arange(h.shape[1], device=h.device) + past
-        position_ids = position_ids.view(1, 1, -1).expand(4, h.shape[0], -1)
-        text_position_ids, position_ids = position_ids[0], position_ids[1:]
-        if "indexed_attention" in cfg.layer_types:
-            indexer_cache = cache.layers[cfg.layer_types.index("indexed_attention")]
-            if indexer_cache.indexer_position_ids is not None:
-                position_ids = torch.cat([indexer_cache.indexer_position_ids, position_ids], dim=-1)
-            indexer_cache.indexer_position_ids = position_ids
-        mk = {"config": cfg, "inputs_embeds": h, "attention_mask": None, "cache": cache,
-              "position_ids": text_position_ids, "allow_is_causal_skip": False}
-        masks = {"indexed_attention": m.create_causal_mask(**mk),
+        position_ids = position_ids.view(1, 1, -1).expand(4, h.shape[0], -1)[1:]
+        mk = {"config": cfg, "inputs_embeds": h, "attention_mask": None, "cache": cache}
+        masks = {"indexed_attention": m.create_compression_mask(**mk),
                  "linear_attention": m.create_recurrent_attention_mask(**mk)}
         conv_mask = masks.get("linear_attention")
-        if cfg.ple_layer_ids and conv_mask is not None:
+        if ple_layer_ids(cfg) and conv_mask is not None:
             ple_ids = torch.where(conv_mask.bool(), ple_ids, eos)
         pe = tm.rotary_emb(h, position_ids)
         return {"h": h.repeat(1, 1, cfg.hc_count), "pe": pe, "masks": masks, "conv": conv_mask,
@@ -1031,8 +1110,9 @@ def layer_major(model, pf, rec: "Recorder | None" = None, tap=None):
             for layer in layers:
                 for j, p in enumerate(ps):
                     select(keys[j], p["past"])
+                    kw = {} if FAMILY == "qwen4" else {"ple_input_ids": p["ple"]}   # the dense layer takes none
                     p["h"] = layer(p["h"], position_embeddings=p["pe"], attention_mask=p["masks"]["indexed_attention"],
-                                   conv_mask=p["conv"], cache=p["cache"], ple_input_ids=p["ple"])
+                                   conv_mask=p["conv"], cache=p["cache"], **kw)
                 pf.release()
         finally:
             pf.hold = False
@@ -1067,6 +1147,8 @@ def forward_chunks(model, ids: list[int], chunk: int, cache=None, rec: "Recorder
     pos0: the absolute position of ids[0] when it is not the cache's length (a run resumed from a checkpoint);
     after_chunk(cache, next position) runs after each chunk."""
     pos = pos0 if pos0 is not None else 0 if cache is None else cache.get_seq_length()
+    if not ids:   # a run resumed from a checkpoint taken after the prompt's last id
+        return cache
     c = chunk if chunk > 0 else len(ids)
     for a in range(0, len(ids), c):
         part = ids[a:a + c]
@@ -1074,8 +1156,8 @@ def forward_chunks(model, ids: list[int], chunk: int, cache=None, rec: "Recorder
             rec.base[rec.key] = pos + a
         if route_replay is not None:
             route_replay.row0 = pos + a
-        out = model(input_ids=torch.tensor([part]), cache=cache, use_cache=True,
-                    logits_to_keep=logits_to_keep)
+        out = model(input_ids=torch.tensor([part], device=model.model.embed_tokens.weight.device), cache=cache,
+                    use_cache=True, logits_to_keep=logits_to_keep)
         cache = out.cache
         if on_logits is not None:
             on_logits(pos + a + len(part) - out.logits.shape[1], out.logits[0])
@@ -1101,7 +1183,7 @@ class StateDump:
         self.ple = {}
         self.hooks = []
         for i, layer in enumerate(model.model.layers):
-            if layer.ple is not None:
+            if getattr(layer, "ple", None) is not None:
                 def capture(_m, _a, out, i=i):
                     old = self.ple.get(i)
                     rows = out.detach()[0].float()
@@ -1129,17 +1211,22 @@ class StateDump:
                 out[b + "k"] = layer.keys[0].transpose(0, 1).flatten(1).float().contiguous()
                 out[b + "v"] = layer.values[0].transpose(0, 1).flatten(1).float().contiguous()
                 out[b + "ckeys"] = layer._q4_blocks.float().clone().contiguous()
-                out[b + "tail"] = ring(layer.indexer_keys[0, -min(n, 8):].float(), 8)
+                out[b + "tail"] = ring(layer._q4_raw[0, -min(n, 8):].float(), 8)
             if i in self.ple:
                 out[b + "ple"] = ring(self.ple[i], 16)
                 out[b + "ple_ids"] = ring(torch.tensor(ids[-16:], dtype=torch.int32), 16)
         for h in self.hooks:
             h.remove()
-        return out
+        return {k: v.cpu() for k, v in out.items()}
 
 
 def cmd_run(a) -> None:
     from safetensors.torch import save_file
+    if a.device != "cpu" and a.dtype != "fp32":
+        # device.py pins and checks fp32 only; a card's bf16 GEMMs round unlike cpu_bf16.py's fp32-accumulated ones
+        die("run --device: fp32 only (a bf16 reference runs on the CPU)")
+    dev_mod = _load("device")
+    dev = dev_mod.setup(a.device)
     t0 = time.time()
     torch.manual_seed(0)
     print(f"torch {torch.__version__}, transformers {transformers_version()}, intra-op threads {torch.get_num_threads()} "
@@ -1160,7 +1247,7 @@ def cmd_run(a) -> None:
     T = len(ids)
     if not 1 <= T <= a.max_prompt:
         die(f"{a.prompt}: {T} ids (1..{a.max_prompt})")
-    ple = PleTable(ple_source(a.snapshot, a.ple), tc)
+    ple = ple_table(ple_source(a.snapshot, a.ple), tc)
     replay, force = None, None
     if getattr(a, "force", None):
         if getattr(a, "engine_routes", None):
@@ -1176,17 +1263,17 @@ def cmd_run(a) -> None:
         trace = load_file(a.engine_routes)
         route_module = _load("qwen4exp_routes")
         route_module.validate_trace(trace, tc.num_hidden_layers, T, a.gen, a.lm_head == "int8",
-                                    ple.kind == "int8", used, tc.vocab_size)
+                                    ple_kind(ple) == "int8", used, tc.vocab_size)
         if trace["prompt.ids"].tolist() != ids or trace["tokens"].numel() != a.gen:
             die("engine route trace prompt / forced continuation mismatch")
         force = trace["tokens"].tolist()
         replay = route_module.RouteReplay(trace, tc.num_hidden_layers, tc.num_experts_per_tok,
                                                     tc.norm_topk_prob)
-    model, pf, lazy = build_streamed(a.snapshot, tc, ple, expert_override=a.expert_override)
+    model, pf, lazy = build_streamed(a.snapshot, tc, ple, expert_override=a.expert_override, device=dev)
     if a.lm_head == "int8":
         with torch.no_grad():
-            model.lm_head.weight = torch.nn.Parameter(_load("int8_sim").int8_head_weight(model.lm_head.weight),
-                                                       requires_grad=False)
+            model.lm_head.weight = torch.nn.Parameter(
+                _load("int8_sim").int8_head_weight(model.lm_head.weight.cpu()).to(dev), requires_grad=False)
     if replay is not None:
         replay.attach(model)   # Recorder must see the judged, possibly aligned route, not the original top-k.
     chunk = auto_chunk(T, a.chunk)
@@ -1194,7 +1281,7 @@ def cmd_run(a) -> None:
     log_from = max(0, T - max(1, a.logits_tail)) if a.logits_tail >= 0 else 0   # the last prompt row: greedy
     print(f"config: {tc.num_hidden_layers} layers ({sum(t != 'linear_attention' for t in tc.layer_types)} QSA), "
           f"{tc.num_experts} experts top-{tc.num_experts_per_tok}, hidden {tc.hidden_size} x {tc.hc_count} streams, "
-          f"attn eager, experts {tc._experts_implementation}; PLE {ple.kind}; prompt {T} ids, chunk {chunk or 'whole'}; "
+          f"attn eager, experts {tc._experts_implementation}; PLE {ple_kind(ple)}; prompt {T} ids, chunk {chunk or 'whole'}; "
           f"activations from row {act_from}, logits from row {log_from}; built {time.time() - t0:.1f}s", flush=True)
     rec = Recorder(model, tc, act_from=act_from, acts=not a.state_dump, want_scores=True)
     state_dump = StateDump(model) if a.state_dump else None
@@ -1203,7 +1290,7 @@ def cmd_run(a) -> None:
 
     def on_logits(r0, lg):
         for b0 in range(0, lg.shape[0], 256):             # 256 rows at a time: a 2048-row f32 block is 2 GB
-            lf = lg[b0:b0 + 256].float()
+            lf = lg[b0:b0 + 256].float().cpu()
             ra = r0 + b0
             r1 = ra + lf.shape[0]
             a_, b_ = ra, min(r1, T - 1)
@@ -1215,9 +1302,11 @@ def cmd_run(a) -> None:
     # with the same arguments continues from it, and it is deleted when the golden is saved
     ckpt = a.out + ".ckpt"
     ident = {"snapshot": os.path.abspath(a.snapshot), "ids": ids, "chunk": chunk, "dtype": a.dtype, "layers": a.layers,
-             "experts": a.experts, "ple": ple.kind, "lm_head": a.lm_head, "used": used, "gen": a.gen, "force": force,
+             "experts": a.experts, "ple": ple_kind(ple), "lm_head": a.lm_head, "used": used, "gen": a.gen, "force": force,
              "state_dump": bool(a.state_dump), "act_from": act_from, "log_from": log_from,
              "engine_routes": os.path.abspath(a.engine_routes) if replay is not None else None}
+    if dev.type != "cpu":   # a checkpoint holds the cache on its own device: never resumed on another
+        ident["device"] = dev.type
     cache, resume = None, 0
     if os.path.exists(ckpt):
         saved = torch.load(ckpt, weights_only=False)
@@ -1242,7 +1331,7 @@ def cmd_run(a) -> None:
     cache = forward_chunks(model, ids[resume:], chunk, cache=cache, rec=rec, on_logits=on_logits, route_replay=replay,
                            pos0=resume, after_chunk=save_ckpt)
     state = state_dump.tensors(cache, tc, ids) if state_dump else {}
-    print(f"prompt forward {time.time() - t1:.1f}s ({lazy.filled} expert dequants, {ple.reads} PLE rows)", flush=True)
+    print(f"prompt forward {time.time() - t1:.1f}s ({lazy.filled} expert dequants, {ple.reads if ple else 0} PLE rows)", flush=True)
     tokens: list[int] = []
     t2 = time.time()
     last = rows[-1][-1]
@@ -1253,10 +1342,10 @@ def cmd_run(a) -> None:
         if replay is not None:
             replay.row0 = T + step
         with torch.no_grad():
-            out = model(input_ids=torch.tensor([[nxt]]), cache=cache, use_cache=True)
+            out = model(input_ids=torch.tensor([[nxt]], device=dev), cache=cache, use_cache=True)
         cache = out.cache
-        last = out.logits[0, -1].float()
-        rows.append(out.logits[0].float())
+        rows.append(out.logits[0].float().cpu())
+        last = rows[-1][-1]
         if step == 0:
             print(f"  first decode step {time.time() - t2:.1f}s", flush=True)
     print(f"greedy {a.gen}: {time.time() - t2:.1f}s -> {tokens}", flush=True)
@@ -1274,11 +1363,12 @@ def cmd_run(a) -> None:
             t[f"engine.route.ids.L{l}"] = trace[f"route.ids.L{l}"].to(torch.int32)
         print(f"f32 route judge: {replay.bad} rejected engine choices; only accepted near-ties replayed", flush=True)
     n_rows = T + a.gen
-    for i in range(tc.num_hidden_layers):
+    routed = not getattr(tc, "q4_dense", 0)   # a dense model has no router outputs
+    for i in range(tc.num_hidden_layers if routed else 0):
         for k in ("route.ids", "route.w", "route.gap"):
             if t[f"{k}.L{i}"].shape[0] != n_rows:
                 die(f"{k}.L{i} has {t[f'{k}.L{i}'].shape[0]} rows, expected {n_rows}")
-    if t["ple.ids"].shape[0] != n_rows:
+    if "ple.ids" in t and t["ple.ids"].shape[0] != n_rows:
         die(f"ple.ids has {t['ple.ids'].shape[0]} rows, expected {n_rows}")
     if not a.state_dump and not torch.isfinite(t[f"H.L{tc.num_hidden_layers - 1}"].float()).all():
         die("the last layer's output has NaN/Inf - the weights are wrong")
@@ -1288,7 +1378,8 @@ def cmd_run(a) -> None:
     if a.state_dump:
         # Keep only the final prompt chunk's decisions; generation logits are teacher-forced on tokens below.
         for i in range(tc.num_hidden_layers):
-            for k in ("route.ids", "route.w", "route.gap", "route.top.ids", "route.top.p", "route.top.logit"):
+            for k in (("route.ids", "route.w", "route.gap", "route.top.ids", "route.top.p", "route.top.logit")
+                      if routed else ()):
                 name = f"{k}.L{i}"
                 t[name] = t[name][row0:T].clone()
             name = f"qsa.sel.L{i}"
@@ -1300,14 +1391,15 @@ def cmd_run(a) -> None:
                         t[key] = t[key][max(0, row0 - first):max(0, T - first)].clone()
                 t[f"qsa.gap.L{i}"] = t[f"qsa.gap.L{i}"][row0:T].clone()
         t["logits"] = t["logits"][T - 1 - log_from:].clone()
-        t["ple.ids"] = t["ple.ids"][row0:T].clone()
+        if "ple.ids" in t:
+            t["ple.ids"] = t["ple.ids"][row0:T].clone()
         t["state.spec"] = torch.tensor([3 if replay else 1, int(dtype == torch.float32), tc.num_hidden_layers, T, row0, a.gen,
-                                       int(a.lm_head == "int8"), int(ple.kind == "int8"), used],
+                                       int(a.lm_head == "int8"), int(ple_kind(ple) == "int8"), used],
                                        dtype=torch.int32)
         t.update(state)
         log_from = T - 1
     meta = {"snapshot": os.path.abspath(a.snapshot), "prompt": os.path.abspath(a.prompt), "n_prompt": str(T),
-            "gen": str(a.gen), "layers": str(tc.num_hidden_layers), "chunk": str(chunk), "ple": ple.kind,
+            "gen": str(a.gen), "layers": str(tc.num_hidden_layers), "chunk": str(chunk), "ple": ple_kind(ple),
             "force": os.path.abspath(a.force) if getattr(a, "force", None) else "",
             "dtype": a.dtype, "state_format": ("qwen4exp-prefill-aligned-staging-v3" if replay else
                                                 "qwen4exp-prefill-v1") if a.state_dump else "",
@@ -1316,16 +1408,148 @@ def cmd_run(a) -> None:
             "route_row0": str(row0),
             "act_row0": str(act_from), "logits_row0": str(log_from), "qsa_row0": str(QSA_DENSE_ROWS),
             "attn_implementation": "eager", "experts_implementation": tc._experts_implementation,
-            "transformers": transformers_version(), "torch": torch.__version__,
+            "transformers": transformers_version(), "torch": torch.__version__, "device": dev_mod.describe(dev),
             "ppl": f"{math.exp(float(nll.double().mean())) if T > 1 else float('nan'):.6g}",
-            "model": "Qwen3.8-Flash-Next (Qwen4ExpForCausalLM, tools/oracle/qwen4exp_ref.py, layer-streamed)"}
+            "model": f"{FAMILY} ({FAMILIES[FAMILY]}ForCausalLM, tools/oracle/qwen4exp_ref.py, layer-streamed)"}
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     save_file(t, a.out, metadata=meta)
     if os.path.exists(ckpt):
         os.remove(ckpt)
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
     print(f"wrote {a.out}: {len(t)} tensors; prompt ppl {meta['ppl']}")
-    print(f"wall {time.time() - t0:.1f}s, peak RSS {rss:.1f} GiB, prefetch wait {pf.seconds:.1f}s")
+    peak = f", device peak {torch.xpu.max_memory_allocated(dev) / 2**30:.1f} GiB" if dev.type == "xpu" else ""
+    print(f"wall {time.time() - t0:.1f}s, peak RSS {rss:.1f} GiB{peak}, prefetch wait {pf.seconds:.1f}s")
+
+
+def cmd_forced(a) -> None:
+    """Every forced context <k>.prompt.ids + <k>.force.ids of --dir without <k>.golden.safetensors in --out, in ONE
+    layer-major pass (layer_major: each layer's weights are read and materialised once for all the contexts; a
+    sequence past --chunk's whole-pass limit takes one pass per chunk). The continuation is teacher-forced inside the
+    pass - prompt + force[:gen] is one sequence - so row T - 1 + j is the decision of force[j], as `run --force`'s
+    decode step j computes it one id at a time (the same ops; GDN's chunked rule instead of its recurrent one on
+    those rows, an fp32 summation order). The golden is `run --force --act-tail 0 --logits-tail 1`'s layout."""
+    from safetensors.torch import save_file
+    dev_mod = _load("device")
+    dev = dev_mod.setup(a.device)
+    t0 = time.time()
+    torch.manual_seed(0)
+    print(f"torch {torch.__version__}, transformers {transformers_version()}, intra-op threads {torch.get_num_threads()}")
+    dtype = {"bf16": torch.bfloat16, "fp32": torch.float32}[a.dtype]
+    tc = text_config(a.snapshot, a.layers, a.experts, dtype=dtype)
+    require_cacheable(tc)
+    if a.lm_head == "int8" and dtype != torch.float32:
+        die("--lm-head int8 is a quantisation-aware fp32 judge: use --dtype fp32")
+    jobs = []
+    for pf_ in sorted(f for f in os.listdir(a.dir) if f.endswith(".prompt.ids")):
+        k = pf_[: -len(".prompt.ids")]
+        if os.path.exists(os.path.join(a.out, f"{k}.golden.safetensors")):
+            print(f"{k}: kept")
+            continue
+        ids, force = read_ids(os.path.join(a.dir, pf_)), read_ids(os.path.join(a.dir, f"{k}.force.ids"))
+        if not ids or not force or len(ids) + len(force) > a.max_prompt:
+            die(f"{k}: {len(ids)} prompt + {len(force)} forced ids (1..{a.max_prompt} in all)")
+        jobs.append((k, ids, force))
+    if not jobs:
+        print("nothing to do")
+        return
+    ple = PleTable(ple_source(a.snapshot, a.ple), tc)
+    groups: dict[int, set[str]] = {}
+    for spec in a.bf16:
+        g, _, r = spec.partition(":")
+        lo, _, hi = (r or f"0-{tc.num_hidden_layers - 1}").partition("-")
+        for g1 in (BF16_GROUPS if g == "all" else [g]):
+            if g1 not in BF16_GROUPS:
+                die(f"--bf16 {spec}: groups are {', '.join(BF16_GROUPS)}, all")
+            for i in range(int(lo), int(hi or lo) + 1):
+                groups.setdefault(i, set()).add(g1)
+    if groups and not a.bf16_from:
+        die("--bf16 needs --bf16-from <the bf16 original>")
+    if groups:
+        print(f"bf16 from the original: {' '.join(a.bf16)}")
+    model, pf, lazy = build_streamed(a.snapshot, tc, ple, expert_override=a.expert_override, device=dev,
+                                     bf16_from=a.bf16_from, bf16_groups=groups)
+    if a.lm_head == "int8":
+        with torch.no_grad():
+            model.lm_head.weight = torch.nn.Parameter(
+                _load("int8_sim").int8_head_weight(model.lm_head.weight.cpu()).to(dev), requires_grad=False)
+    seqs = {k: ids + force for k, ids, force in jobs}
+    T = {k: len(ids) for k, ids, _ in jobs}
+    chunk = {k: auto_chunk(len(q), a.chunk) or len(q) for k, q in seqs.items()}
+    rec = Recorder(model, tc, act_from=dict(T), want_scores=True)
+    step_many = layer_major(model, pf, rec)
+    state = {k: {} for k in seqs}
+    rows = {k: [] for k in seqs}
+    nll = {k: torch.empty(T[k] - 1) for k in seqs}
+    print(f"config: {tc.num_hidden_layers} layers, {tc.num_experts} experts top-{tc.num_experts_per_tok}, attn eager, "
+          f"experts {tc._experts_implementation}; PLE {ple.kind}; {len(jobs)} contexts, "
+          f"{sum(len(q) for q in seqs.values())} ids; built {time.time() - t0:.1f}s", flush=True)
+    for k, q in seqs.items():
+        print(f"  {k}: {T[k]} prompt + {len(q) - T[k]} forced ids, chunk {chunk[k]}")
+    passes = max(-(-len(q) // chunk[k]) for k, q in seqs.items())
+    for n in range(passes):
+        t1 = time.time()
+        items, keys = [], []
+        for k, q in seqs.items():
+            a0 = n * chunk[k]
+            if a0 < len(q):
+                items.append((q[a0:a0 + chunk[k]], a0, state[k]))
+                keys.append(k)
+        filled = lazy.filled
+        out = step_many(items, keys)
+        with torch.no_grad():
+            for k, (part, a0, _), R in zip(keys, items, out):
+                q, ids_t = seqs[k], torch.tensor(seqs[k])
+                for b0 in range(0, R.shape[0], 256):       # 256 rows at a time: a 2048-row f32 block is 2 GB
+                    lf = final_logits(model, R[b0:b0 + 256]).float().cpu()
+                    ra = a0 + b0
+                    lo, hi = ra, min(ra + lf.shape[0], T[k] - 1)
+                    if hi > lo:
+                        nll[k][lo:hi] = -torch.log_softmax(lf[: hi - lo], -1).gather(-1, ids_t[lo + 1:hi + 1, None])[:, 0]
+                    if ra + lf.shape[0] > T[k] - 1:
+                        rows[k].append(lf[max(0, T[k] - 1 - ra):].clone())
+        print(f"pass {n + 1}/{passes}: {len(items)} contexts, {sum(len(i[0]) for i in items)} ids, "
+              f"{time.time() - t1:.1f}s ({lazy.filled - filled} expert dequants)", flush=True)
+    rec.remove()
+    os.makedirs(a.out, exist_ok=True)
+    for k, ids, force in jobs:
+        g, n_rows = len(force), len(seqs[k])
+        t = rec.tensors(k)
+        t["logits"] = torch.cat(rows[k], 0).contiguous()
+        t["tokens"] = torch.tensor(force, dtype=torch.int32)
+        t["nll"] = nll[k].float().contiguous()
+        if t["logits"].shape[0] != g + 1:
+            die(f"{k}: {t['logits'].shape[0]} logits rows, expected {g + 1}")
+        for i in range(tc.num_hidden_layers if not getattr(tc, "q4_dense", 0) else 0):
+            for name in ("route.ids", "route.w", "route.gap"):
+                if t[f"{name}.L{i}"].shape[0] != n_rows:
+                    die(f"{k}: {name}.L{i} has {t[f'{name}.L{i}'].shape[0]} rows, expected {n_rows}")
+        if t["ple.ids"].shape[0] != n_rows:
+            die(f"{k}: ple.ids has {t['ple.ids'].shape[0]} rows, expected {n_rows}")
+        if not torch.isfinite(t[f"H.L{tc.num_hidden_layers - 1}"].float()).all():
+            die(f"{k}: the last layer's output has NaN/Inf - the weights are wrong")
+        print(f"{k}:")
+        for line in gap_summary(t, tc):
+            print("  " + line)
+        c = chunk[k] if chunk[k] < n_rows else 0
+        meta = {"snapshot": os.path.abspath(a.snapshot), "prompt": os.path.abspath(os.path.join(a.dir, f"{k}.prompt.ids")),
+                "n_prompt": str(T[k]), "gen": str(g), "layers": str(tc.num_hidden_layers), "chunk": str(c),
+                "ple": ple.kind, "force": os.path.abspath(os.path.join(a.dir, f"{k}.force.ids")),
+                "continuation": "teacher-forced in the prompt pass (qwen4exp_ref.py forced)",
+                "bf16": " ".join(a.bf16),
+                "dtype": a.dtype, "state_format": "", "lm_head": a.lm_head, "vocab_used": str(tc.vocab_size),
+                "route_replay": "", "route_rejects": "0", "route_row0": str(((T[k] - 1) // (c or n_rows)) * (c or n_rows)),
+                "act_row0": str(T[k]), "logits_row0": str(T[k] - 1), "qsa_row0": str(QSA_DENSE_ROWS),
+                "attn_implementation": "eager", "experts_implementation": tc._experts_implementation,
+                "transformers": transformers_version(), "torch": torch.__version__, "device": dev_mod.describe(dev),
+                "ppl": f"{math.exp(float(nll[k].double().mean())) if T[k] > 1 else float('nan'):.6g}",
+                "model": "Qwen3.8-Flash-Next (Qwen4ExpForCausalLM, tools/oracle/qwen4exp_ref.py, layer-streamed)"}
+        path = os.path.join(a.out, f"{k}.golden.safetensors")
+        save_file(t, path + ".partial", metadata=meta)
+        os.replace(path + ".partial", path)
+        print(f"wrote {path}: {len(t)} tensors; prompt ppl {meta['ppl']}")
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
+    peak = f", device peak {torch.xpu.max_memory_allocated(dev) / 2**30:.1f} GiB" if dev.type == "xpu" else ""
+    print(f"wall {time.time() - t0:.1f}s, peak RSS {rss:.1f} GiB{peak}, prefetch wait {pf.seconds:.1f}s")
 
 
 def ple_source(snapshot: str, spec: str) -> str:
@@ -1352,7 +1576,7 @@ def cmd_ppl(a) -> None:
     t0 = time.time()
     tc = text_config(a.snapshot, a.layers, a.experts)
     require_cacheable(tc)
-    model, pf, lazy = build_streamed(a.snapshot, tc, PleTable(ple_source(a.snapshot, a.ple), tc))
+    model, pf, lazy = build_streamed(a.snapshot, tc, ple_table(ple_source(a.snapshot, a.ple), tc))
     srcs = [(n, tokenize_text(a.snapshot, p)) for n, p in (x.split("=", 1) for x in a.text)]
     srcs += [(n, read_ids(p)) for n, p in (x.split("=", 1) for x in a.ids)]
     if not srcs:
@@ -1441,7 +1665,7 @@ def cmd_kv8(a) -> None:
         die(f"--arms {a.arms}: bf16 first (the reference), then any of {KV8_ARMS[1:]}")
     tc = text_config(a.snapshot, a.layers, a.experts)
     require_cacheable(tc)
-    model, pf, lazy = build_streamed(a.snapshot, tc, PleTable(ple_source(a.snapshot, a.ple), tc))
+    model, pf, lazy = build_streamed(a.snapshot, tc, ple_table(ple_source(a.snapshot, a.ple), tc))
     srcs = []
     for x in a.ids:   # NAME=PROMPT[+CONTINUATION]: the continuation's rows are counted apart
         name, files = x.split("=", 1)
@@ -1502,7 +1726,7 @@ def cmd_hfcheck(a) -> None:
     t0 = time.time()
     tc = text_config(a.snapshot, a.layers, a.experts)
     require_cacheable(tc)
-    ple = PleTable(ple_source(a.snapshot, a.ple), tc)
+    ple = ple_table(ple_source(a.snapshot, a.ple), tc)
     if a.prompt:
         ids = read_ids(a.prompt)[: a.n]
     else:
@@ -1656,7 +1880,7 @@ def cmd_trace(a) -> None:
     os.makedirs(a.out, exist_ok=True)
     todo = [(n, ids) for n, ids in srcs if not os.path.exists(os.path.join(a.out, f"{n}.routes.safetensors"))]
     print(f"trace: {len(srcs)} sources, {len(srcs) - len(todo)} already written, chunk {a.chunk}, batch {a.batch}")
-    model, pf, lazy = build_streamed(a.snapshot, tc, PleTable(ple_source(a.snapshot, a.ple), tc))
+    model, pf, lazy = build_streamed(a.snapshot, tc, ple_table(ple_source(a.snapshot, a.ple), tc))
     head = None
     if a.mtp and any(k.startswith("mtp.") for k in model.q4_ckpt.keys()):
         head = _load("qwen4exp_mtp").MtpHead(a.snapshot, tc, model=model)
@@ -1732,12 +1956,7 @@ def cmd_facts(a) -> None:
         print(line)
 
 
-def main() -> None:
-    import importlib.util as _cl_util
-    _cl = _cl_util.spec_from_file_location("cpu_lock", os.path.join(os.path.dirname(os.path.abspath(__file__)), "cpu_lock.py"))
-    _cl_mod = _cl_util.module_from_spec(_cl)
-    _cl.loader.exec_module(_cl_mod)
-    _cl_mod.hold()   # one CPU reference job at a time: refuse beside another
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -1764,6 +1983,7 @@ def main() -> None:
     r.add_argument("--force", help="teacher-force the continuation on these ids instead of greedy (the bf16 twin)")
     r.add_argument("--expert-override", action="append", default=[],
                    help="a file of chosen layers' routed experts (f32, dequantised) replacing the checkpoint's")
+    r.add_argument("--device", default="cpu", help="cpu, or a GPU (xpu): the fp32 math there (device.py, fp32 only)")
     p = sub.add_parser("ppl")
     common(p)
     p.add_argument("--text", action="append", default=[], help="NAME=FILE (tokenized by the snapshot's tokenizer.json)")
@@ -1789,14 +2009,37 @@ def main() -> None:
     t.add_argument("--batch", type=int, default=8)
     t.add_argument("--max-tokens", type=int, default=32768)
     t.add_argument("--mtp", action=argparse.BooleanOptionalAction, default=True)
+    fo = sub.add_parser("forced")
+    common(fo)
+    fo.add_argument("--dir", required=True, help="the forced contexts: <key>.prompt.ids + <key>.force.ids")
+    fo.add_argument("--out", required=True, help="<key>.golden.safetensors for each (kept ones skipped)")
+    fo.add_argument("--max-prompt", type=int, default=131072, help="prompt + forced ids, at most")
+    fo.add_argument("--dtype", choices=["bf16", "fp32"], default="fp32")
+    fo.add_argument("--lm-head", choices=["bf16", "int8"], default="bf16", help="int8-aware fp32 reference head")
+    fo.add_argument("--expert-override", action="append", default=[],
+                    help="a file of chosen layers' routed experts (f32, dequantised) replacing the checkpoint's")
+    fo.add_argument("--device", default="cpu", help="cpu, or a GPU (xpu): the fp32 math there (device.py)")
+    fo.add_argument("--bf16", action="append", default=[], metavar="GROUP[:A-B]",
+                    help="an int4 export's group (shared, routed, qsa, gdn, all) in layers A..B read bf16 from --bf16-from")
+    fo.add_argument("--bf16-from", help="the bf16 original snapshot for --bf16")
     f = sub.add_parser("facts")
     f.add_argument("snapshot")
     f.add_argument("--qwen38-tokenizer")
     for _p in sub.choices.values():
         cpu_bf16.add_argument(_p)
-    a = ap.parse_args()
+    return ap
+
+
+def main() -> None:
+    import importlib.util as _cl_util
+    _cl = _cl_util.spec_from_file_location("cpu_lock", os.path.join(os.path.dirname(os.path.abspath(__file__)), "cpu_lock.py"))
+    _cl_mod = _cl_util.module_from_spec(_cl)
+    _cl.loader.exec_module(_cl_mod)
+    a = build_parser().parse_args()
+    if getattr(a, "device", "cpu") == "cpu":
+        _cl_mod.hold()   # one CPU reference job at a time: refuse beside another
     cpu_bf16.install(a.exact_bf16_gemm)
-    {"run": cmd_run, "ppl": cmd_ppl, "kv8": cmd_kv8, "hfcheck": cmd_hfcheck, "trace": cmd_trace, "facts": cmd_facts}[a.cmd](a)
+    {"forced": cmd_forced, "run": cmd_run, "ppl": cmd_ppl, "kv8": cmd_kv8, "hfcheck": cmd_hfcheck, "trace": cmd_trace, "facts": cmd_facts}[a.cmd](a)
 
 
 if __name__ == "__main__":

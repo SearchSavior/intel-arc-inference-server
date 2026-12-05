@@ -168,7 +168,23 @@ inline void tile_dot_rows(const __global uint* restrict tile, const __global ush
   else if (n == 3) tile_dot_nr(tile, x, xo, 3, g0, g1, lane, acc);
 #endif
 #if M > 4
-  else tile_dot_nr(tile, x, xo, n, g0, g1, lane, acc);   // M 5..16: n 4 .. M - 1 not specialised
+  // M 5..16: n 4..8 their own constants; past 8 all M rows (the rows past n repeat the last pair's row: xo, unread) -
+  // a row's chain is the same at any nr, and a count known only at run time puts the row arrays in memory (on
+  // Qwen4-35B-A3B's 16-row list over 4 requests: gate||up 14.2 ms a list, down 8.1)
+  else if (n == 4) tile_dot_nr(tile, x, xo, 4, g0, g1, lane, acc);
+#if M > 5
+  else if (n == 5) tile_dot_nr(tile, x, xo, 5, g0, g1, lane, acc);
+#endif
+#if M > 6
+  else if (n == 6) tile_dot_nr(tile, x, xo, 6, g0, g1, lane, acc);
+#endif
+#if M > 7
+  else if (n == 7) tile_dot_nr(tile, x, xo, 7, g0, g1, lane, acc);
+#endif
+#if M > 8
+  else if (n == 8) tile_dot_nr(tile, x, xo, 8, g0, g1, lane, acc);
+  else tile_dot_nr(tile, x, xo, M, g0, g1, lane, acc);
+#endif
 #endif
 }
 #define SH_T __global const uint*
@@ -270,6 +286,65 @@ inline bool q4_union_cpu(uint lane, uint d, __private const uint* id, __private 
 #define CPU_ARGS
 #endif
 
+// The plan form's gate||up on the bf16 matrix engine (DPAS): the tile's int4 values (nibble - 8) are exact in bf16, so
+// each k16 step is one DPAS of up to 8 rows (two past 8 rows: the shared expert's 16) against the lane's column, then
+// the k-group's scale on the group's sums. Not bitwise tile_dot_nr (the DPAS's own sum order inside a step) - judged
+// against the f32 reference; the 4-row lists keep the scalar chain unless U_DPAS (a shape set's 4-row verify: each row's dots the
+// DPAS's whatever rows share the launch, so the rows list's PL_DPAS gate||up is the 4-row verify's bitwise). A k-group's tile: word j of the lane's column holds
+// k 8j .. 8j + 7 (nibble i at bits 4i); step d (words 2d, 2d + 1) as the B operand is pair i = byte i % 4 of word
+// 2d + i / 4 through `lut` (a byte's two values as bf16 bits, the even k low). A: row r's x[16 d + lane].
+#if (UNION_PLAN && (!PL_ROWS || PL_DPAS)) || U_DPAS
+inline void q4_lut_fill(__local uint* lut) {
+  for (uint i = get_local_id(0); i < 256; i += get_local_size(0)) {
+    const float lo = (float)((int)(i & 15u) - 8), hi = (float)((int)(i >> 4) - 8);
+    lut[i] = (as_uint(lo) >> 16) | (as_uint(hi) & 0xFFFF0000u);
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+}
+#if UNION_PLAN && !PL_ROWS && (M < 5 || M > 16)
+#error "q4_moe_union UNION_PLAN: the DPAS gate||up takes 5..16 rows (the 8-row and 16-row verify lists)"
+#endif
+inline void tile_dot_dpas(const __global uint* restrict tile, const __global ushort* restrict x, __private const uint* xo,
+                          uint n, uint g0, uint g1, uint lane, __local const uint* restrict lut,
+                          __private float* acc) {
+  float8 c0 = (float8)(0.f), c1 = (float8)(0.f);
+  for (uint g = g0; g < g1; ++g, tile += TILE_U32) {
+    uint wv[8];
+    load_tile8(tile, lane, wv);
+    const float scale = vload_half(lane, (const __global half*)(tile + 128));
+    short xa[16][4];
+    #pragma unroll
+    for (uint r = 0; r < 16; ++r) {
+      ushort4 v = (ushort4)(0);
+      if (r < M && r < n) v = intel_sub_group_block_read_us4(x + xo[r < M ? r : 0] + g * GROUP);
+      xa[r][0] = as_short(v.s0); xa[r][1] = as_short(v.s1); xa[r][2] = as_short(v.s2); xa[r][3] = as_short(v.s3);
+    }
+    float8 s0 = (float8)(0.f), s1 = (float8)(0.f);
+    #pragma unroll
+    for (uint d = 0; d < 4; ++d) {
+      uint p[8];
+      #pragma unroll
+      for (uint i = 0; i < 8; ++i) p[i] = lut[(wv[2 * d + i / 4] >> (8 * (i % 4))) & 255u];
+      const int8 b = as_int8(vload8(0, p));
+      const short8 a = (short8)(xa[0][d], xa[1][d], xa[2][d], xa[3][d], xa[4][d], xa[5][d], xa[6][d], xa[7][d]);
+      s0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, s0);
+      if (n > 8) {   // uniform across the sub-group
+        const short8 a1 =
+            (short8)(xa[8][d], xa[9][d], xa[10][d], xa[11][d], xa[12][d], xa[13][d], xa[14][d], xa[15][d]);
+        s1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b, s1);
+      }
+    }
+    c0 += s0 * scale;
+    c1 += s1 * scale;
+  }
+  float cv[16];
+  vstore8(c0, 0, cv);
+  vstore8(c1, 1, cv);
+  #pragma unroll
+  for (uint r = 0; r < M; ++r) acc[r] = cv[r];
+}
+#endif
+
 #if !UNION_PLAN
 // ---------------------------------------------------------------------------------------------------------------
 // gate||up: work-group (set, blk) owns n-tiles 4 blk .. 4 blk + 3 of its set's expert; sub-group (tile_idx, q): one
@@ -320,6 +395,10 @@ __kernel void q4_moe_gate_up(__global const uint* restrict route, __global const
     }
   }
   barrier(CLK_LOCAL_MEM_FENCE);
+#if U_DPAS
+  __local uint lut[256];
+  q4_lut_fill(lut);
+#endif
   if (set > s_nd) return;   // uniform: fewer distinct experts than set
 #if CPU_ROUTE
   if (s_cpu) return;        // uniform: the CPU computes this expert
@@ -340,11 +419,16 @@ __kernel void q4_moe_gate_up(__global const uint* restrict route, __global const
       xo[r] = (rs[r] / SLOTS) * HIDDEN;
     }
     float acc[M];
+#if U_DPAS
+    tile_dot_dpas(shared ? w_sh + ((size_t)n_tile * G_UP + g0) * TILE_U32 : tile, x, xo, n, g0, g0 + G_UP / UP_KS,
+                  lane, lut, acc);
+#else
     if (!shared) {
       tile_dot_rows(tile, x, xo, n, g0, g0 + G_UP / UP_KS, lane, acc);
     } else {
       tile_dot_rows(w_sh + ((size_t)n_tile * G_UP + g0) * TILE_U32, x, xo, n, g0, g0 + G_UP / UP_KS, lane, acc);
     }
+#endif
     #pragma unroll
     for (uint r = 0; r < M; ++r) red[r][sg][lane] = acc[r];
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -528,7 +612,10 @@ __kernel void q4_moe_down(__global const uint* restrict route, __global const us
 //     (0 the shared expert, d >= 1 the expert of rank d - 1) at 1 + 4 d: {expert, its first pair, its pairs, on the
 //     CPU}; the pairs' [row][slot] places from PL_PAIRS in set order (each set's in row order).
 //   q4_moe_gate_up(plan, x, w, w_sh, h)                grid (11 x NT_UP / 4, M), WG 64 x UP_KS - as above, each
-//     dot on the bf16 DPAS (tile_dot_dpas, below: not bitwise the form above).
+//     dot on the bf16 DPAS (tile_dot_dpas, below: not bitwise the form above); PL_ROWS (`_PLR`, the list over several
+//     requests' 4-row verifies) each pair's scalar tile_dot_rows chain instead, so every row's h, part and y are the
+//     4-row _U form's bitwise whatever rows share the list (on Qwen4-35B-A3B, 4 requests at 2048: the 16-row form
+//     without the schedule cost 28.3 + 20.8 ms a list against 6.9 + 9.3 ms for four 4-row lists).
 //   q4_moe_down(plan, h, w, w_sh, part [, cpu_y])      grid (HIDDEN / 16, ceil((10 M + 1) / 11)), WG 16 x 11: sub-group
 //     s of work-group (n_tile, y) the set 11 y + s - each pair's K-slice tree into part fp32 [M][SLOTS][HIDDEN] (a
 //     CPU set's: its cpu_y sum, the tree's value with the -0 slices).
@@ -536,6 +623,30 @@ __kernel void q4_moe_down(__global const uint* restrict route, __global const us
 //   (MOE_TP_FIN, tp: q4_moe_finish_part / q4_moe_finish_sum, the combine split around the crossing - below.)
 #if MOE_TP_PART || defined(UNION_COUNT)
 #error "q4_moe_union UNION_PLAN: the one-card form"
+#endif
+// PL_ROWS: a set's pairs in chunks (the gate||up's 4, 8 under PL_DPAS: one DPAS of 8 rows; the down's 4), each chunk
+// its own work-group (gate||up) or sub-group (the down) - the grids' y x PL_UNITS (unit = set x PL_UNITS + chunk) - so
+// no work-group carries the shared expert's 16 rows alone. PL_DPAS: the gate||up on the DPAS (tile_dot_dpas), the
+// rows list of a shape set whose 4-row _U is U_DPAS.
+#if PL_ROWS
+#define PL_UNITS 4
+#if PL_DPAS
+#define PL_CH_UP 8
+#else
+#define PL_CH_UP 4
+#endif
+#define PL_CH_DN 4
+#define PL_SETUP(u) const uint set = (u) / PL_UNITS, ch = (u) % PL_UNITS
+#define PL_FIRST(c) (ch * (c))
+#define PL_STEP(c) (PL_UNITS * (c))
+#define PL_N(c) (c)
+#else
+#define PL_CH_UP M
+#define PL_CH_DN M
+#define PL_SETUP(u) const uint set = (u)
+#define PL_FIRST(c) 0u
+#define PL_STEP(c) M
+#define PL_N(c) M
 #endif
 #define PL_ND 0
 #define PL_SET(d) (1u + 4u * (d))
@@ -587,85 +698,33 @@ __kernel void q4_moe_plan(__global const uint* restrict route, __global uint* re
   }
 }
 
-// The plan form's gate||up on the bf16 matrix engine (DPAS): the tile's int4 values (nibble - 8) are exact in bf16, so
-// each k16 step is one DPAS of up to 8 rows (two past 8 rows: the shared expert's 16) against the lane's column, then
-// the k-group's scale on the group's sums. Not bitwise tile_dot_nr (the DPAS's own sum order inside a step) - judged
-// against the f32 reference; the 4-row lists keep the scalar chain. A k-group's tile: word j of the lane's column holds
-// k 8j .. 8j + 7 (nibble i at bits 4i); step d (words 2d, 2d + 1) as the B operand is pair i = byte i % 4 of word
-// 2d + i / 4 through `lut` (a byte's two values as bf16 bits, the even k low). A: row r's x[16 d + lane].
-inline void q4_lut_fill(__local uint* lut) {
-  for (uint i = get_local_id(0); i < 256; i += get_local_size(0)) {
-    const float lo = (float)((int)(i & 15u) - 8), hi = (float)((int)(i >> 4) - 8);
-    lut[i] = (as_uint(lo) >> 16) | (as_uint(hi) & 0xFFFF0000u);
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-}
-#if M < 5 || M > 16
-#error "q4_moe_union UNION_PLAN: the DPAS gate||up takes 5..16 rows (the 8-row and 16-row verify lists)"
-#endif
-inline void tile_dot_dpas(const __global uint* restrict tile, const __global ushort* restrict x, __private const uint* xo,
-                          uint n, uint g0, uint g1, uint lane, __local const uint* restrict lut,
-                          __private float* acc) {
-  float8 c0 = (float8)(0.f), c1 = (float8)(0.f);
-  for (uint g = g0; g < g1; ++g, tile += TILE_U32) {
-    uint wv[8];
-    load_tile8(tile, lane, wv);
-    const float scale = vload_half(lane, (const __global half*)(tile + 128));
-    short xa[16][4];
-    #pragma unroll
-    for (uint r = 0; r < 16; ++r) {
-      ushort4 v = (ushort4)(0);
-      if (r < M && r < n) v = intel_sub_group_block_read_us4(x + xo[r < M ? r : 0] + g * GROUP);
-      xa[r][0] = as_short(v.s0); xa[r][1] = as_short(v.s1); xa[r][2] = as_short(v.s2); xa[r][3] = as_short(v.s3);
-    }
-    float8 s0 = (float8)(0.f), s1 = (float8)(0.f);
-    #pragma unroll
-    for (uint d = 0; d < 4; ++d) {
-      uint p[8];
-      #pragma unroll
-      for (uint i = 0; i < 8; ++i) p[i] = lut[(wv[2 * d + i / 4] >> (8 * (i % 4))) & 255u];
-      const int8 b = as_int8(vload8(0, p));
-      const short8 a = (short8)(xa[0][d], xa[1][d], xa[2][d], xa[3][d], xa[4][d], xa[5][d], xa[6][d], xa[7][d]);
-      s0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, s0);
-      if (n > 8) {   // uniform across the sub-group
-        const short8 a1 =
-            (short8)(xa[8][d], xa[9][d], xa[10][d], xa[11][d], xa[12][d], xa[13][d], xa[14][d], xa[15][d]);
-        s1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b, s1);
-      }
-    }
-    c0 += s0 * scale;
-    c1 += s1 * scale;
-  }
-  float cv[16];
-  vstore8(c0, 0, cv);
-  vstore8(c1, 1, cv);
-  #pragma unroll
-  for (uint r = 0; r < M; ++r) acc[r] = cv[r];
-}
 
 __attribute__((reqd_work_group_size(WG_UP, 1, 1)))
 Q4_SG16
 __kernel void q4_moe_gate_up(__global const uint* restrict plan, __global const ushort* restrict x,
                              __global const uint* restrict w, SH_T restrict w_sh, __global ushort* restrict h) {
-  __local float red[M][4 * UP_KS][SG];
+  __local float red[PL_N(PL_CH_UP)][4 * UP_KS][SG];   // a pass's rows (PL_ROWS: a chunk's)
   const uint lid = get_local_id(0);
   const uint lane = lid % SG;
   const uint sg = lid / SG;
   const uint tile_idx = sg / UP_KS;
   const uint q = sg % UP_KS;
-  const uint set = get_group_id(1) * SLOTS + get_group_id(0) / (NT_UP / 4);
+  PL_SETUP(get_group_id(1) * SLOTS + get_group_id(0) / (NT_UP / 4));
   const uint blk = get_group_id(0) % (NT_UP / 4);
   const uint n_tile = blk * 4 + tile_idx;
   if (set > plan[PL_ND]) return;          // uniform: fewer distinct experts than set
   if (plan[PL_SET(set) + 3]) return;      // uniform: the CPU computes this expert
+#if !PL_ROWS || PL_DPAS
   __local uint lut[256];
   q4_lut_fill(lut);
+#endif
   const bool shared = set == 0;
   const uint e = plan[PL_SET(set)], off = plan[PL_SET(set) + 1], n_all = plan[PL_SET(set) + 2];
   const uint g0 = q * (G_UP / UP_KS);
   const __global uint* restrict tile = Q4_EXPERT_GU(w, e) + ((size_t)n_tile * G_UP + g0) * TILE_U32;
-  for (uint base = 0; base < n_all; base += M) {   // more than M pairs only on a row that repeats an id
-    const uint n = min((uint)M, n_all - base);
+  // past one chunk only on a row that repeats an id
+  for (uint base = PL_FIRST(PL_CH_UP); base < n_all; base += PL_STEP(PL_CH_UP)) {
+    const uint n = min((uint)PL_N(PL_CH_UP), n_all - base);
     uint xo[M], rs[M];
     #pragma unroll
     for (uint r = 0; r < M; ++r) {
@@ -673,21 +732,26 @@ __kernel void q4_moe_gate_up(__global const uint* restrict plan, __global const 
       xo[r] = (rs[r] / SLOTS) * HIDDEN;
     }
     float acc[M];
+#if PL_ROWS && !PL_DPAS
+    tile_dot_rows(shared ? w_sh + ((size_t)n_tile * G_UP + g0) * TILE_U32 : tile, x, xo, n, g0, g0 + G_UP / UP_KS,
+                  lane, acc);
+#else
     tile_dot_dpas(shared ? w_sh + ((size_t)n_tile * G_UP + g0) * TILE_U32 : tile, x, xo, n, g0, g0 + G_UP / UP_KS,
                   lane, lut, acc);
+#endif
     #pragma unroll
-    for (uint r = 0; r < M; ++r) red[r][sg][lane] = acc[r];
+    for (uint r = 0; r < PL_N(PL_CH_UP); ++r) red[r][sg][lane] = acc[r];
     barrier(CLK_LOCAL_MEM_FENCE);
     for (uint stride = UP_KS / 2; stride > 0; stride >>= 1) {
       if (q < stride)
         #pragma unroll
-        for (uint r = 0; r < M; ++r) red[r][sg][lane] += red[r][sg + stride][lane];
+        for (uint r = 0; r < PL_N(PL_CH_UP); ++r) red[r][sg][lane] += red[r][sg + stride][lane];
       barrier(CLK_LOCAL_MEM_FENCE);
     }
     if (q == 0 && (tile_idx & 1u) == 0) {
       const uint i = blk * 32 + (tile_idx / 2) * SG + lane;
       #pragma unroll
-      for (uint r = 0; r < M; ++r)
+      for (uint r = 0; r < PL_N(PL_CH_UP); ++r)
         if (r < n) {
           const ushort g_b = rne_bf16(red[r][sg][lane]);
           const ushort u_b = rne_bf16(red[r][sg + UP_KS][lane]);
@@ -707,7 +771,7 @@ __kernel void q4_moe_down(__global const uint* restrict plan, __global const ush
 #endif
                           ) {
   const uint lane = get_sub_group_local_id();
-  const uint set = get_group_id(1) * SLOTS + get_sub_group_id();
+  PL_SETUP(get_group_id(1) * SLOTS + get_sub_group_id());
   const uint n_tile = get_group_id(0);
   if (set > plan[PL_ND]) return;   // uniform across the sub-group (no barrier below)
   const bool shared = set == 0;
@@ -722,8 +786,8 @@ __kernel void q4_moe_down(__global const uint* restrict plan, __global const ush
     return;
   }
 #endif
-  for (uint base = 0; base < n_all; base += M) {
-    const uint n = min((uint)M, n_all - base);
+  for (uint base = PL_FIRST(PL_CH_DN); base < n_all; base += PL_STEP(PL_CH_DN)) {
+    const uint n = min((uint)PL_N(PL_CH_DN), n_all - base);
     uint xo[M], rs[M];
     #pragma unroll
     for (uint r = 0; r < M; ++r) {

@@ -41,6 +41,8 @@ const char* const kInklingEfforts = "must be one of none, minimal, low, medium, 
 ChatFormat ChatFormat::for_model_type(const std::string& model_type) {
   if (model_type == "kolibri1") return kolibri();
   if (model_type == "inkling2_loop") return inkling();
+  for (const char* t : {"qwen4_moe", "qwen4_moe_text", "qwen4", "qwen4_text"})
+    if (model_type == t) return qwen4();
   return ChatFormat{};
 }
 
@@ -48,6 +50,7 @@ const char* ChatFormat::name() const {
   switch (kind) {
     case Kind::Kolibri: return "kolibri1";
     case Kind::Inkling: return "inkling2";
+    case Kind::Qwen4: return "qwen4";
     default: return "qwen";
   }
 }
@@ -115,6 +118,8 @@ std::unique_ptr<OutputParser> make_output_parser(const ChatFormat& format, const
   if (format.kind == ChatFormat::Kind::Kolibri) return std::make_unique<KolibriOutputStream>(tools);
   // Inkling: the model opens its blocks; the parser reads them from the output.
   if (format.kind == ChatFormat::Kind::Inkling) return std::make_unique<Inkling2OutputStream>(tools);
+  // Qwen4: the prompt ends in "<think>" unless effort off closed it ("<think></think>").
+  if (format.kind == ChatFormat::Kind::Qwen4) return std::make_unique<OutputStream>(ends_with(prompt, "<think>"), tools);
   // Qwen: with thinking on, the prompt ends in "<think>\n" and the output opens with reasoning.
   return std::make_unique<OutputStream>(ends_with(prompt, "<think>\n"), tools);
 }

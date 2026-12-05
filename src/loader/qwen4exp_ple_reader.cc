@@ -15,11 +15,14 @@
 #include <format>
 #include <fstream>
 #include <stdexcept>
-#include <unordered_map>
 
 namespace loader {
 
+// A ticket's reads in one array the pool takes from in order (next, under the queue's lock) - no allocation a read.
 struct Q4PleReader::Ticket {
+  std::vector<Job> jobs;
+  std::vector<Target> to;
+  size_t next = 0;
   std::atomic<size_t> left{0};
   std::mutex mu;
   std::condition_variable cv;
@@ -132,41 +135,78 @@ void Q4PleReader::cache_put(uint64_t id, const uint8_t* src) {
 uint64_t Q4PleReader::issue(const uint64_t* ids, size_t n, uint8_t* dst) {
   const uint32_t H = heads();
   auto t = std::make_shared<Ticket>();
-  std::vector<Job> jobs;
-  std::unordered_map<uint64_t, size_t> by_page;   // (head, page, two pages) -> its job
+  // the missed rows, each with its read's key (head, page, two pages); the rows of one key share its read. Keys into
+  // job indices by a flat table (linear probing, at least twice the rows): a 4,096-position chunk's 65,536 rows took
+  // issue() 27 ms with a map and a vector a read, 7 ms so.
+  struct Miss {
+    uint64_t key;
+    uint32_t j, at;
+  };
+  std::vector<Miss> miss;
+  miss.reserve(n * H);
   uint64_t hits = 0;
   for (size_t j = 0; j < n * H; ++j) {
     const uint32_t h = uint32_t(j % H);
     const uint64_t id = ids[j];
-    uint8_t* out = dst + j * dim_;
     if (id < offsets_[h] || id - offsets_[h] >= rows_[h])
       throw std::out_of_range("Q4PleReader::issue: row id " + std::to_string(id) + " is outside head " +
                               std::to_string(h) + "'s rows [" + std::to_string(offsets_[h]) + ", " +
                               std::to_string(offsets_[h] + rows_[h]) + ")");
-    if (cache_get(id, out)) {
+    if (cache_get(id, dst + j * dim_)) {
       ++hits;
       continue;
     }
     const uint64_t at = qoff_[h] + (id - offsets_[h]) * dim_;
     const uint64_t page = at / kPage;
     const bool two = (at + dim_ - 1) / kPage != page;
-    const uint64_t key = (uint64_t(h) << 56) | (page << 1) | (two ? 1 : 0);
-    auto [it, fresh] = by_page.try_emplace(key, jobs.size());
-    if (fresh) jobs.push_back({h, page * kPage, uint32_t(two ? 2 * kPage : kPage), {}, t});
-    jobs[it->second].to.push_back({out, uint32_t(at - page * kPage), id});
+    miss.push_back({(uint64_t(h) << 56) | (page << 1) | (two ? 1 : 0), uint32_t(j), uint32_t(at - page * kPage)});
+  }
+  size_t cap = 16;
+  while (cap < 2 * miss.size()) cap <<= 1;
+  std::vector<uint64_t> slot_key(cap);   // key + 1, 0 = empty
+  std::vector<uint32_t> slot_job(cap);
+  std::vector<uint32_t> job_of(miss.size());
+  for (size_t i = 0; i < miss.size(); ++i) {
+    const uint64_t k = miss[i].key;
+    size_t s = size_t((k * 0x9E3779B97F4A7C15ull) >> 32) & (cap - 1);
+    while (slot_key[s] != 0 && slot_key[s] != k + 1) s = (s + 1) & (cap - 1);
+    if (slot_key[s] == 0) {
+      slot_key[s] = k + 1;
+      slot_job[s] = uint32_t(t->jobs.size());
+      const uint32_t h = uint32_t(k >> 56);
+      const uint64_t page = (k & ((uint64_t(1) << 56) - 1)) >> 1;
+      t->jobs.push_back({h, uint32_t((k & 1) ? 2 * kPage : kPage), page * kPage, 0, 0});
+    }
+    job_of[i] = slot_job[s];
+    ++t->jobs[job_of[i]].tn;
+  }
+  uint32_t t0 = 0;
+  for (Job& jb : t->jobs) {
+    jb.t0 = t0;
+    t0 += jb.tn;
+    jb.tn = 0;
+  }
+  t->to.resize(miss.size());
+  for (size_t i = 0; i < miss.size(); ++i) {
+    Job& jb = t->jobs[job_of[i]];
+    t->to[jb.t0 + jb.tn++] = {dst + size_t(miss[i].j) * dim_, miss[i].at, ids[miss[i].j]};
   }
   rows_n_ += n * H;
   hits_ += hits;
-  t->left = jobs.size();
+  t->left = t->jobs.size();
   const std::lock_guard l(mu_);
   const uint64_t ticket = next_ticket_++;
   live_[ticket] = t;
-  if (jobs.empty()) {
+  if (t->jobs.empty()) {
     t->done = true;
     return ticket;
   }
-  for (Job& j : jobs) q_.push_back(std::move(j));
-  cv_.notify_all();
+  q_.push_back(t);
+  if (t->jobs.size() >= pool_.size()) {
+    cv_.notify_all();
+  } else {   // a decode step's few reads wake as many threads, not the whole pool
+    for (size_t i = 0; i < t->jobs.size(); ++i) cv_.notify_one();
+  }
   return ticket;
 }
 
@@ -190,51 +230,58 @@ void Q4PleReader::run() {
   const std::unique_ptr<uint8_t, decltype(&std::free)> buf(static_cast<uint8_t*>(std::aligned_alloc(kPage, 2 * kPage)),
                                                            &std::free);
   for (;;) {
-    Job j;
+    std::shared_ptr<Ticket> t;
+    size_t i = 0;
     {
       std::unique_lock l(mu_);
       cv_.wait(l, [&] { return stop_ || !q_.empty(); });
       if (q_.empty()) return;
-      j = std::move(q_.front());
-      q_.pop_front();
+      t = q_.front();
+      i = t->next++;
+      if (t->next == t->jobs.size()) q_.pop_front();
     }
-    if (const unsigned d = delay_us_) std::this_thread::sleep_for(std::chrono::microseconds(d));
-    const auto t0 = std::chrono::steady_clock::now();
-    uint64_t got = 0;
-    int err = 0;
-    while (got < j.len) {
-      const ssize_t r = ::pread(fd_[j.head], buf.get() + got, j.len - got, off_t(j.off + got));
-      if (r < 0 && errno == EINTR) continue;
-      if (r <= 0) {
-        err = r < 0 ? errno : 0;
-        break;
-      }
-      got += uint64_t(r);
+    read(*t, t->jobs[i], buf.get());
+    if (--t->left == 0) {
+      const std::lock_guard l(t->mu);
+      t->done = true;
+      t->cv.notify_all();
     }
-    const uint64_t us = uint64_t(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
-    ++lat_[std::min<uint64_t>(us, kLatBuckets - 1)];
-    ++reads_;
-    bytes_ += j.len;
-    uint32_t need = 0;
-    for (const Target& to : j.to) need = std::max(need, to.at + dim_);
-    if (got < need) {
-      const std::lock_guard l(j.t->mu);
-      if (!j.t->err)
-        j.t->err = std::make_exception_ptr(std::runtime_error(std::format(
-            "the n-gram table: a read of {} B at byte {} of {} {} - the drive or the file failed; the request fails, the "
-            "next one reads again",
-            j.len, j.off, path_[j.head], err ? std::string("failed: ") + std::strerror(err) : std::string("came back short"))));
-    } else {
-      for (const Target& to : j.to) {
-        std::memcpy(to.dst, buf.get() + to.at, dim_);
-        cache_put(to.id, buf.get() + to.at);
-      }
+  }
+}
+
+void Q4PleReader::read(Ticket& t, const Job& j, uint8_t* buf) {
+  if (const unsigned d = delay_us_) std::this_thread::sleep_for(std::chrono::microseconds(d));
+  const auto t0 = std::chrono::steady_clock::now();
+  uint64_t got = 0;
+  int err = 0;
+  while (got < j.len) {
+    const ssize_t r = ::pread(fd_[j.head], buf + got, j.len - got, off_t(j.off + got));
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) {
+      err = r < 0 ? errno : 0;
+      break;
     }
-    if (--j.t->left == 0) {
-      const std::lock_guard l(j.t->mu);
-      j.t->done = true;
-      j.t->cv.notify_all();
-    }
+    got += uint64_t(r);
+  }
+  const uint64_t us = uint64_t(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+  ++lat_[std::min<uint64_t>(us, kLatBuckets - 1)];
+  ++reads_;
+  bytes_ += j.len;
+  const Target* to = t.to.data() + j.t0;
+  uint32_t need = 0;
+  for (uint32_t k = 0; k < j.tn; ++k) need = std::max(need, to[k].at + dim_);
+  if (got < need) {
+    const std::lock_guard l(t.mu);
+    if (!t.err)
+      t.err = std::make_exception_ptr(std::runtime_error(std::format(
+          "the n-gram table: a read of {} B at byte {} of {} {} - the drive or the file failed; the request fails, the "
+          "next one reads again",
+          j.len, j.off, path_[j.head], err ? std::string("failed: ") + std::strerror(err) : std::string("came back short"))));
+    return;
+  }
+  for (uint32_t k = 0; k < j.tn; ++k) {
+    std::memcpy(to[k].dst, buf + to[k].at, dim_);
+    cache_put(to[k].id, buf + to[k].at);
   }
 }
 

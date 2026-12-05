@@ -222,8 +222,8 @@ bool attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, u
     const bool pair = !pages && ((q_heads == 24 && kv_heads == 4) || (q_heads == 16 && kv_heads == 2));
     const size_t qkv_n = size_t(2 * q_heads + 2 * kv_heads) * kHeadDim;   // a gate source row (pf_flash_attn's QKV_N)
     if (pages) {   // a slot's paged KV
-      require((q_heads == 24 && kv_heads == 4) || (q_heads == 16 && kv_heads == 2),
-              "a paged KV (sequence slots) is Qwen3.8's or Ornith's: no other paged flash is built");
+      require((q_heads == 24 && kv_heads == 4) || (q_heads == 16 && kv_heads == 2) || (q_heads == 12 && kv_heads == 2),
+              "a paged KV (sequence slots) is Qwen3.8's, a tp card's of it or Ornith's: no other paged flash is built");
       // Ornith's slots gate in the 8-row form's epilogue (bitwise the one-slot walk's pairg).
       const bool gated = gate_out && q_heads == 16;
       require(!gated || gate_src != nullptr, "the fused gate needs qkv_partials");

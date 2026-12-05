@@ -7,13 +7,14 @@
 namespace runtime::inkling2 {
 
 struct WeightBuffers {
-  std::unique_ptr<l0::Mem> model, draft, prompt_int8, candidate_head;
+  std::unique_ptr<l0::Mem> model, draft, prompt_int8, prompt_experts, candidate_head;
   std::array<std::unique_ptr<l0::Mem>, model::Inkling2Desc::layers> layers;
   const l0::Mem& arena(uint32_t index) const;
 };
 struct PersistentBuffers {
   l0::Mem control, full_k, full_v, ring_k, ring_v, conv_k, conv_v, conv_attn, conv_mlp;
   std::unique_ptr<l0::Mem> full_k_scale, full_v_scale;   // `--kv-cache int8` only
+  std::unique_ptr<l0::Mem> page_table, row_table;        // several requests only
   PersistentBuffers(l0::Context& ctx, const PersistentSizes& sizes);
 };
 struct ScratchBuffers {
@@ -24,7 +25,7 @@ struct ScratchBuffers {
 };
 struct DraftBuffers {
   std::unique_ptr<l0::Mem> rope, draft_control, draft_full_k, draft_full_v, draft_ring_k, draft_ring_v, draft_tap,
-      block_hidden, block_projections, draft_parts, context_mix, markov, draft_logits;
+      block_hidden, block_projections, draft_parts, context_mix, markov, draft_logits, seqs;
   DraftBuffers(l0::Context& ctx, const DraftSizes& sizes);
 };
 struct PrefillBuffers {
@@ -32,7 +33,7 @@ struct PrefillBuffers {
       attention, split_parts, linear_slab, linear_tail_input, linear_tail_output, route_logits, routes, expert_counts,
       expert_header, expert_rows, expert_pairs,
       expert_items, expert_inputs, expert_hidden, expert_output, draft_taps, draft_projection, prelude_trace,
-      int8_rows, int8_scales, tp_part, tp_landing;
+      int8_rows, int8_scales, int8_sorted_scales, tp_part, tp_landing;
   PrefillBuffers(l0::Context& ctx, const PrefillSizes& sizes);
 };
 struct HandoffBuffers {
@@ -40,7 +41,8 @@ struct HandoffBuffers {
   HandoffBuffers(l0::Context& ctx, const HandoffSizes& sizes);
 };
 struct TpBuffers {
-  std::unique_ptr<l0::Mem> tp_landing, tp_send_ctr, tp_sum_ctr, tp_state, tp_part;
+  std::unique_ptr<l0::Mem> tp_landing, tp_send_ctr, tp_sum_ctr, tp_state, tp_part, tp_landing_wide, tp_send_ctr_wide,
+      tp_sum_ctr_wide;
   TpBuffers(l0::Context& ctx, const TpSizes& sizes);
 };
 static_assert(gs::buffers_problem<l0::Mem, WeightBuffers, WeightSizes>().empty());

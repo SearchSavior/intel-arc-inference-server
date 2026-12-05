@@ -26,11 +26,12 @@ int main(int argc, char** argv) {
     (after ? consumers : built).insert(a.substr(7));
   }
   // The consumer builds a one-slice row of another S needs: gate||up's SiLU (I = N / 2) at the lists' M (
-  // 16, the one-card wide list's, on Qwen3.8's row). A tp card's out_proj / o_proj (kSmWide16) has none: its
-  // crossing sums the one slice.
+  // 16, the one-card wide list's, on Qwen3.8's row). A tp card's out_proj / o_proj (kSmWide16, kSmTpWide16) has none:
+  // its crossing sums the one slice.
   std::set<std::string> want_c;
   for (const kernels::SmallMTuning& t : kernels::kSmallMTuning)
-    if (t.layout != 2 && kernels::gemm_sm_out_s(t) != t.S && t.mset != kernels::kSmWide16)
+    if (t.layout != 2 && kernels::gemm_sm_out_s(t) != t.S && t.mset != kernels::kSmWide16 &&
+        t.mset != kernels::kSmTpWide16)
       for (unsigned M : kernels::gemm_sm_built_m(t))
         if (M <= 8 || (M >= 16 && t.N == 34816)) want_c.insert(kernels::gemm_sm_silu_variant(M, t.N / 2, kernels::gemm_sm_out_s(t), t.S));
   CHECK(want_c == consumers);

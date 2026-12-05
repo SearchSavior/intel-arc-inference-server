@@ -61,6 +61,8 @@ MemoryPlan plan(const model::ModelDesc& desc, uint32_t max_len, bool mtp, size_t
     if (path.dense_bf16) p.prefill_lazy += dense_slab_bytes(desc);   // 0 when dense
     if (kv == KvCache::Int8) p.prefill_lazy += s.kv8_raw;
     p.prefill_scratch = s.eager() + p.prefill_lazy;
+    // without the MTP head, a prompt pass's ending runs keep their normed head rows (Engine::prefill_runs)
+    p.prefill_scratch += engine_prefill_sizes(desc, path.chunk_cap, mtp, 0).head_rows;
     // Engine::prepare_prefill: Int8State for the MLP intermediate (down's K), then every
     // h8 linear's rotated column scales, all before the first chunk.
     if (path.backend == PrefillBackend::L0Int8)

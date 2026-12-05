@@ -22,6 +22,10 @@
 //   7. (a DFlash drafter on device 1, --spec dflash --pp 2): device 1 gains the drafter's bytes and the
 //      embedding replica, each device its 8-slot verify slots (pp_gdn_spec_bytes(d, gdn, 8)), device 1 two prefill
 //      tap stagings with a prefill path; refused with the MTP head; the auto choice still beats one card's.
+//   8. b70-serve --pp 2's 4096-row chunk cap (Qwen3.8): l0 / l0-int8 x bf16 / int8 KV x no proposer / MTP / the
+//      drafter, the prefix cache's shadows on - --max-len auto sized at 4096 fits both devices, and the trained context
+//      as an explicit --max-len plans at the cap pp_chunk_cap_that_fits gives (4096 where it fits) and fits; Ornith
+//      keeps 2048.
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -38,6 +42,7 @@
 #include "runtime/memory_plan.h"
 #include "runtime/pipeline_plan.h"
 #include "runtime/pipeline_prefill_plan.h"
+#include "runtime/prefill_backend.h"
 
 namespace {
 using model::WeightKind;
@@ -432,6 +437,51 @@ void check_drafter_terms() {
               c.split, c.max_len, one, line.c_str());
 }
 
+// ---- 8 -------------------------------------------------------------------------------------
+void check_chunk_cap() {
+  std::printf("b70-serve --pp 2 at 4096-row chunks (derived, the prefix cache's shadows on):\n");
+  const model::ModelDesc& d = model::qwen38();
+  runtime::DrafterPlan dr;   // Qwen3.8's int8 drafter's figures, as in 7
+  dr.weights = 2053464064;
+  dr.fixed = 62000000;
+  dr.per_position = 512;
+  dr.n_taps = 5;
+  const runtime::PpWeights w = weights_with_head(d, WeightKind::Int8);
+  for (const runtime::PrefillBackend backend : {runtime::PrefillBackend::L0, runtime::PrefillBackend::L0Int8})
+    for (const KvCache kv : {KvCache::Bf16, KvCache::Int8})
+      for (const int proposer : {0, 1, 2}) {   // none, MTP, the drafter
+        runtime::PpExtras x;
+        x.hook = true;
+        x.mtp = proposer == 1;
+        if (proposer == 2) x.drafter = dr;
+        const runtime::PrefillPath at2{true, backend, runtime::PrefillScratchDims::kCDefault};
+        const runtime::PrefillPath at4{true, backend, runtime::PrefillScratchDims::kCMax};
+        const runtime::PpChoice c2 = runtime::pp_auto_split_and_len(d, w, kTwo, kReserve, kTrained, kv, at2, x);
+        const runtime::PpChoice c4 = runtime::pp_auto_split_and_len(d, w, kTwo, kReserve, kTrained, kv, at4, x);
+        CHECK(c4.split != 0 && c4.max_len >= runtime::kMinAutoMaxLen && c4.max_len <= c2.max_len);
+        const runtime::PpPlan p = runtime::pp_plan(d, c4.split, c4.max_len, w, kv, at4, x);
+        for (uint32_t i = 0; i < 2; ++i) CHECK(p.dev[i].total() + kReserve <= kDevice);
+        // the trained context asked explicitly: at the split pp_settle picks there, the cap that fits beside it
+        uint32_t cap = 0;
+        if (c2.max_len == kTrained) {
+          const uint32_t s = runtime::pp_auto_split(d, w, kTrained, kv, at2, x);
+          cap = runtime::pp_chunk_cap_that_fits(d, s, kTrained, w, kTwo, kReserve, kv, at2, x);
+          runtime::PrefillPath at = at2;
+          at.chunk_cap = cap;
+          const runtime::PpPlan q = runtime::pp_plan(d, s, kTrained, w, kv, at, x);
+          for (uint32_t i = 0; i < 2; ++i) CHECK(q.dev[i].total() + kReserve <= kDevice);
+        }
+        std::printf("  %-7s %-4s %-7s auto at 4096 %6u (at 2048 %6u); --max-len %u at chunk %u\n",
+                    runtime::prefill_backend_name(backend), runtime::kv_cache_name(kv),
+                    proposer == 0 ? "-" : proposer == 1 ? "MTP" : "drafter", c4.max_len, c2.max_len, kTrained, cap);
+      }
+  // A MoE model keeps 2048 at any length.
+  CHECK_EQ(runtime::pp_chunk_cap_that_fits(model::ornith(), model::ornith().layers / 2, 4096,
+                                           runtime::pp_weights(model::ornith(), WeightKind::Int8), kTwo, kReserve,
+                                           KvCache::Bf16, paths()[2]),
+           runtime::PrefillScratchDims::kCDefault);
+}
+
 int main() {
   check_extras_off();
   check_gdn_spec();
@@ -441,6 +491,7 @@ int main() {
   check_kv_runs();
   check_serve_auto();
   check_drafter_terms();
+  check_chunk_cap();
   std::printf("pp_serve_plan_test OK\n");
   return 0;
 }

@@ -33,6 +33,7 @@ namespace runtime::qwen4exp {
 //   the chain's scratch at gdn_scratch_sizes(C) (qwen4exp_sizes.h)
 struct GdnChunkBuffers {
   uint32_t k_heads = 16, v_heads = 48;   // a tensor-parallel card's 8 / 24 (its 5120 conv channels)
+  bool gate_silu = false;                // the head's silu output gate (pf_gated_head _OB), else sigmoid (_SIG_OB)
   const void* qkvz = nullptr;
   bool qkvz_bf16 = false;
   const float* ab = nullptr;

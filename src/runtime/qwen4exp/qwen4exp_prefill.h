@@ -5,6 +5,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <span>
 #include <vector>
 
 #include "l0/context.h"
@@ -54,6 +55,9 @@
 // linears' sums are formed (DPAS over bf16 slabs against the GEMVs' split-K orders), the GDN's chunked recurrence
 // against the step, and the attention's walks (flash tiles against decode's waves) - so prefill's state is decode's
 // to a cosine bar, its routes and selections decode's except near-ties.
+namespace runtime {
+class TapDrafter;
+}
 namespace runtime::prefill {
 class Int8State;
 }
@@ -273,6 +277,15 @@ struct Q4LendState {
   // kPfC the tails' and far tails' experts stay, up to kPfCWide the far tails')
   void reclaim(bool staged, uint32_t walk = kPfC);
   const std::vector<uint64_t>& rows() const;   // the rows the table holds now
+  // Several requests: an idle request's own buffers lent too - add_request places the next-ranked missed experts past
+  // every expert already placed (the scratch's, earlier requests') into `regions` and returns the group;
+  // lend_request(g) copies them in (waited for) and points the table at them while the request is idle;
+  // reclaim_request(g) points the table back before the request uses its buffers (the caller zeroes them). The table
+  // and rows() are the level's table with every lent group's rows laid over it.
+  uint32_t add_request(const std::vector<Region>& regions);
+  void lend_request(uint32_t g);
+  void reclaim_request(uint32_t g);
+  uint32_t request_experts(uint32_t g) const { return uint32_t(reqs_[g].copies.size() / 2); }
   bool all_lent() const { return level_ == 4; }   // every copy in place, the table pointing at them
   uint32_t experts() const { return n_; }   // the experts lent (both blocks each)
   uint32_t kept_experts() const { return k_; }   // of them in the kept regions, the tails or the far tails
@@ -299,6 +312,18 @@ struct Q4LendState {
   uint32_t n_ = 0, k_ = 0, t_ = 0, f_ = 0;
   void append_batch();
   void set_level(uint32_t level);
+  struct Group {
+    std::vector<Copy> copies;
+    std::vector<std::pair<size_t, uint64_t>> rows;   // table entry -> its copy
+    bool lent = false;
+  };
+  std::vector<Group> reqs_;
+  std::vector<uint8_t> placed_;   // [layer][expert]: copied into some region (the scratch's or a group's)
+  const ExpertTier* tier_ = nullptr;
+  uint32_t first_ = 0, layers_ = 0, E_ = 0;
+  size_t gu_ = 0, dn_ = 0;
+  std::vector<uint64_t> cur_;     // the table as written: at[level_] with the lent groups' rows
+  void write_table();
 };
 // The buffers of a device's prefill that hold nothing between prefills: the read ahead's two buffers and `w` (kept:
 // no prefill without the read ahead writes them), then the scratch's working rows (not its routes, selections, scores
@@ -326,6 +351,13 @@ struct Q4PfTaps {
   uint32_t r0 = 0, stride = 0;
   const std::vector<uint32_t>* layers = nullptr;
 };
+// n staged tap rows (`taps`, [row][tap][hidden], rows up to n padded to 256 readable) at positions pos .. pos + n - 1
+// into the drafter's ring at prefill width (TapDrafter::project_wide) on `cx`, in the finished chunk's scratch: its
+// partials, x and slab up to what a walk of `rows` rows writes (past them a tp card's lent tails); the rows the head
+// reads (H, y, inj) are not touched. Nothing is waited for. False, nothing appended, where it is not built.
+bool q4_project_wide(TapDrafter& d, prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefillScratch& s,
+                     const model::Qwen4ExpDesc& card, uint32_t max_len, uint32_t rows, const void* taps, uint32_t pos,
+                     uint32_t n);
 
 // ONE chunk at absolute position `pos`, C rows, through device `part.device`'s layers. The caller has written the ids
 // into `ids` (the chunk's slot of s.ids), set `ctl` - this chunk's Control for this device, host memory, a copy of the
@@ -345,6 +377,32 @@ void prefill_chunk(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefi
                    const uint32_t* ids, const Q4PfRing* ring = nullptr, const Q4PfTaps* taps = nullptr,
                    const void* ple_stage = nullptr, uint32_t rows = 0);
 
+// One request's piece of a pass (prefill_pass): C rows at its position pos, rows [row0, row0 + C) of the pass.
+struct Q4PfRun {
+  uint32_t row0 = 0, pos = 0, C = 0;
+  Qwen4ExpBuffers* b = nullptr;              // the request's buffers: its KV pages, GDN state and rings, PLE rings
+  const Control* ctl = nullptr;              // its Control at pos / C (host memory, its own)
+  const uint32_t* ids = nullptr;             // its ids: the pass's ids from row0
+  const void* ple_stage = nullptr;           // --n-gram-location ssd: its staged PLE q rows, or null
+  const Qwen4ExpMtpPrefill* mtp = nullptr;   // its MTP head's pass (every run or none), or null
+};
+// Several requests' prompt pieces in ONE pass on one device holding every layer: the embedding, the hyper-connections,
+// every linear, the router and the MoE once over the pass's rows; per run, in order, what reads or writes a request's
+// own state - the PLE prologue (its n-gram rows, rings), the GDN chain (its state and conv ring), the attention prep
+// (its KV pages), the indexer's keys, scoring and selection, the attention over its own rows, the MTP head's pass. The
+// pass's rows are the runs' back to back (runs[i].row0 the sum of those before; at most the walk's rows). `ctl`: the
+// pass's Control (n_active its rows) for the hyper-connections. Each run's state is what prefill_chunk at its pos / C
+// leaves, bitwise where its rows are in the same GEMM classes alone and in the pass (above or at most
+// prefill::kPfSmallMaxRows rows both). The MTP head's pass leaves each run's last R row in its head's hh row 0
+// (prefill_head's R_last). Runs may be one request's consecutive pieces (its buffers in each): each part of a layer
+// that reads or writes the request's state runs a run at a time in run order, so run h reads what run h - 1 left.
+// `before`: called with (run h, layer l, ple) right before the list takes run h's own part of layer l - `ple` its PLE
+// prologue, l == the layers' count its head's pass - after run h - 1's same part: a copy it appends there holds the
+// state run h - 1 left (the prefix cache's snapshot between two pieces of one prompt).
+void prefill_pass(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefillScratch& s, const loader::Q4LoadedModel& m,
+                  const loader::Q4DevicePart& part, const Control* ctl, std::span<const Q4PfRun> runs,
+                  const Q4PfRing* ring = nullptr, uint32_t rows = 0,
+                  const std::function<void(uint32_t h, uint32_t l, bool ple)>& before = {});
 // a chunk's own residual rows, inject weights and MoE output (bf16 [rows][10240], fp32 [rows][4], bf16
 // [rows][2560]) - the pair's first chunk under pp keeps these apart from the scratch's s.H / s.inj / s.y, which
 // the second chunk (or a chunk alone) uses, so the last chunk leaves its rows where prefill_head reads them.

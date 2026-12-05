@@ -59,6 +59,16 @@ struct BatchEngineIface {
   virtual uint32_t slot_max_len(uint32_t /*slot*/) { return max_len(); }
   virtual uint32_t pos(uint32_t slot) = 0;   // ids the slot's session holds
   virtual void reset(uint32_t slot) = 0;     // empty the slot (pos 0, nothing pending)
+  // POST /v1/control/reset and /v1/control/reconfigure, with no request running and the scheduler stopped: every slot
+  // back to the state the load left (the default: each slot emptied, EngineIface::reset_to_load's twin). An engine
+  // that reads its cards' settings once (cli::ReplicaEngine) reads them again: a reconfigure may have switched their
+  // proposer.
+  virtual void reset_to_load() {
+    for (uint32_t s = 0; s < slots(); ++s) reset(s);
+  }
+  // The prefix cache switched on or off in place: a prompt is then cut at its snapshot points (prefill_cut) or not,
+  // as an engine built beside that cache cuts it. The default: a cut that does not depend on it.
+  virtual void set_hooked(bool /*on*/) {}
 
   // One prefill call over one or more slots: chunk interleaving passes one chunk of one
   // slot; batched admission passes every admitted prompt in one call.
@@ -76,6 +86,12 @@ struct BatchEngineIface {
     const Sampling* sampling = nullptr;
   };
   virtual void prefill(const std::vector<Chunk>& chunks) = 0;
+  // An engine that runs one call's chunks as ONE prompt pass (runtime::Engine::prefill_runs: the linears once over
+  // every chunk's rows): the rows a pass carries, and the passes one call runs. 0 (the default): no pass - the
+  // scheduler's Interleave, one chunk of the oldest prefilling request a call. With a pass the scheduler shares a
+  // call's rows among every prefilling request (Scheduler's pack_pass); each chunk is still cut by prefill_cut.
+  virtual uint32_t pass_rows() { return 0; }
+  virtual uint32_t passes() { return 1; }
   // Per slot: EngineIface::pending_id's twin - the slot's pending id read without a decode step, which the
   // scheduler then sends before that step runs. std::nullopt (the default): the scheduler learns it from the step.
   virtual std::optional<uint32_t> pending_id(uint32_t /*slot*/, const Sampling& /*sampling*/) { return std::nullopt; }
@@ -157,6 +173,8 @@ struct BatchEngineIface {
   };
   virtual uint32_t spec_k() { return 0; }
   virtual uint32_t verify_k() { return 0; }
+  // every row drafts its deepest block and verifies its own count up to spec_k() (EngineIface::drafts_deepest)
+  virtual bool drafts_deepest() { return false; }
   // Under replica: every slot's engine runs lookup inside MTP, slot `slot`'s deepest lookup
   // verify (EngineIface::lookup_wide_k), and every slot's engine chooses its drafts (EngineIface::chooses_drafts).
   virtual bool mtp_lookup() { return false; }
@@ -191,6 +209,9 @@ struct BatchEngineIface {
   // the other card's 8-row verify; each card sees the calls the joined step_spec made on it, in the same order. No
   // other call touches a card between its step_spec_begin and step_spec_end. false (the default): step_spec only.
   virtual bool steps_per_card() { return false; }
+  // With per-card stepping: `fn` runs as each card's step ends (on that card's thread), so the scheduler joins it at
+  // once rather than at its next poll; an empty `fn` stops the calls.
+  virtual void set_step_done(std::function<void()> /*fn*/) {}
   virtual void step_spec_begin(const std::vector<SpecRow>& /*rows*/) {
     throw std::logic_error("BatchEngineIface::step_spec_begin: this engine steps every slot at once");
   }
@@ -216,6 +237,13 @@ struct BatchEngineIface {
   // --parallel replica: each card has its own pool; its free pages (one card: pages_free()).
   virtual uint32_t card_pages_free(uint32_t /*card*/) { return pages_free(); }
   virtual uint32_t card_pool_pages(uint32_t /*card*/) { return kv_pool_pages(); }
+  // one pool across every card (cli::ReplicaEngine::SharedPool: the cards are requests of one engine): an idle session
+  // on any card gives its pages back to every card.
+  virtual bool pool_shared() { return false; }
+  // the pool a card's pages come from: cards of one group share it (an idle session on any of them gives its pages
+  // back to all of them; card_pages_free is the group's) - every card one group under pool_shared, else each its own;
+  // --parallel replica of pooled engines: a group a physical card, its requests the cards.
+  virtual uint32_t pool_group(uint32_t card) { return pool_shared() ? 0 : card; }
   virtual bool take_pages(uint32_t /*slot*/, uint32_t /*upto*/) { return true; }
   // shared prefix pages: slot's next page becomes `from`'s page `index`, read-only for both until one
   // writes there (take_pages then gives the writer a private copy). The caller vouches for the same KV there (the

@@ -151,6 +151,7 @@ size_t draft_launches(const model::DFlashDesc& d, bool candidate_head) {
 }
 size_t project_launches(const model::DFlashDesc& d) { return 3 + d.layers; }
 size_t tail_launches(const model::DFlashDesc& d) { return d.v2() ? 2 : 1; }
+size_t head_launches(const model::DFlashDesc& d) { return 1 + tail_launches(d); }
 size_t tp_draft_launches(const model::DFlashDesc& d) {
   return draft_launches(d, true) - tail_launches(d) + 4 * size_t(d.layers);
 }

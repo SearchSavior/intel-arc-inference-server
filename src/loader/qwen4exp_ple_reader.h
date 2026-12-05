@@ -30,7 +30,9 @@
 // recently used within a set; shared by every request, since a row depends only on the ids and the table is read only.
 namespace loader {
 
-inline constexpr unsigned kQ4PleReaderThreads = 64;   // the box's drive saturates at queue depth 64 (~60k reads/s)
+// the queue depth: the box's drive (PCIe 3 x4) reads 4 KiB at random ~700k/s at depth 64, ~830k/s at 128 (the link's
+// 3.4 GB/s); a 4,096-position prompt chunk's 65,536 rows took 102 ms at 64 threads, 89 ms at 128
+inline constexpr unsigned kQ4PleReaderThreads = 128;
 inline constexpr size_t kQ4PleCacheRows = size_t(1) << 20;   // the recorded sessions' knee (1M rows, 160 MB)
 
 // Whether the block device holding `path` (symlinks resolved) is rotational; its name into `dev`. False where sysfs
@@ -74,7 +76,6 @@ class Q4PleReader {
   static constexpr uint32_t kWays = 8;
   static constexpr uint64_t kPage = 4096;
   static constexpr size_t kLatBuckets = 100001;   // 1 us each, the last one holds everything slower
-  struct Ticket;
   struct Target {
     uint8_t* dst;
     uint32_t at;   // the row's byte in the read
@@ -82,12 +83,13 @@ class Q4PleReader {
   };
   struct Job {
     uint32_t head;
-    uint64_t off;   // page-aligned file offset
     uint32_t len;   // 4 KiB or 8 KiB
-    std::vector<Target> to;
-    std::shared_ptr<Ticket> t;
+    uint64_t off;   // page-aligned file offset
+    uint32_t t0, tn;   // its rows: the ticket's targets [t0, t0 + tn)
   };
+  struct Ticket;
   void run();
+  void read(Ticket& t, const Job& j, uint8_t* buf);
   bool cache_get(uint64_t id, uint8_t* dst);
   void cache_put(uint64_t id, const uint8_t* src);
 
@@ -104,7 +106,7 @@ class Q4PleReader {
 
   std::mutex mu_;
   std::condition_variable cv_;
-  std::deque<Job> q_;
+  std::deque<std::shared_ptr<Ticket>> q_;   // the tickets with reads not yet taken, oldest first
   bool stop_ = false;
   std::map<uint64_t, std::shared_ptr<Ticket>> live_;
   uint64_t next_ticket_ = 1;

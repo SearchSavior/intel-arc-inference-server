@@ -23,6 +23,9 @@ uint32_t b70_tok_vocab_size(const b70_tok* t);
 // prompts and the chat path use (the template already wrote <|im_start|>...).
 int b70_tok_encode(const b70_tok* t, const char* text, size_t len,
                    int add_special, int replace_invalid_utf8, uint32_t** out_ids, size_t* out_n);
+// b70_tok_encode without special additions and with no added token matched: every byte of `text` is encoded by the
+// model as plain text (a "<|im_end|>" inside it is its pieces, never the added token's id).
+int b70_tok_encode_plain(const b70_tok* t, const char* text, size_t len, uint32_t** out_ids, size_t* out_n);
 // b70_tok_encode without special additions, with each id's byte end in `text` where the id is a split point: an
 // added token matched on the raw text with no strip or word rule (the tokenizer splits the text at it before any
 // other rule, so the ids after it are the encode of the text after it); 0 for every other id.

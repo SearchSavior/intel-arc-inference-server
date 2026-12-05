@@ -44,6 +44,19 @@
 #ifndef SILU_SIG
 #define SILU_SIG 0
 #endif
+// INK_S4 1 (Inkling's `l0-int8` gate||up on two cards): W is the s4 copy of the NVFP4 blocks made at load
+// (ink_int8.cl's ink_s4_weight): the columns rotated along k as the int8 linears' (R_K, ink_int8.cl), one f16 step a
+// column and S4_GK k (repeated in each 64-k tile's scales), each block followed by its NVFP4 outer scale (one fp32
+// word). A is the rows rotated and quantised a row (ink_quant_rot), `xsg` their scales a row: a group's int8 sums
+// stay in int32 over S4_GK k and are rescaled once by the column's step; the row's scale and the outer scale multiply
+// the sums at the end, stored rounded once to bf16, [rows][N] (pf_moe_q4gemm.cl's OUT_BF16_LANES store), for
+// ink_prefill_swiglu. The gather then copies one scale a row.
+#ifndef INK_S4
+#define INK_S4 0
+#endif
+#ifndef S4_GK
+#define S4_GK 64
+#endif
 #define SG 16
 #define NONE 0xFFFFFFFFu
 #define GROUP 64
@@ -53,14 +66,17 @@
 #define CN (16 * NB)
 #define WG_N (CN * WGN)
 #define G (K / GROUP)
-#define BLK_U32 ((size_t)(N / 16) * (K / GROUP) * TILE_U32)
+#define BLK_U32 ((size_t)(N / 16) * (K / GROUP) * TILE_U32 + INK_S4)
 #define H_ROWS 2
-#if N % WG_N != 0 || K % GROUP != 0 || NB % 2
-#error "pf_moe_w4a8: N whole work-group blocks, K whole 64-k groups, NB even (gate, up atom pairs)"
+#if N % WG_N != 0 || K % GROUP != 0 || (NB % 2 && !INK_S4) || S4_GK % GROUP || K % S4_GK
+#error "pf_moe_w4a8: N whole work-group blocks, K whole 64-k groups (and S4_GK groups), NB even (gate, up atom pairs)"
 #endif
+#define XG (INK_S4 ? 1 : G)   // the rows' scales a row
 
 #include "bf16.h"
+#if !INK_S4
 inline float silu_f32(float x) { return x / (1.0f + exp(-x)); }
+#endif
 
 // One sub-group a 64-k group of one token row: 4 values a lane - past 32 groups (Flash-Next's 40: a work-group of 32
 // sub-groups is the 256-GRF limit) each sub-group takes two, g and g + G / 2.
@@ -98,7 +114,7 @@ __kernel void pf_moe_gather_i8g(__global const uint4* restrict xq, __global cons
   const uint W = K / 16;
   for (uint i = get_local_id(0); i < W; i += 64)
     xg[(size_t)r * W + i] = t == NONE ? (uint4)(0u) : xq[(size_t)t * W + i];
-  for (uint i = get_local_id(0); i < G; i += 64) xsg[(size_t)r * G + i] = t == NONE ? 0.0f : xs[(size_t)t * G + i];
+  for (uint i = get_local_id(0); i < XG; i += 64) xsg[(size_t)r * XG + i] = t == NONE ? 0.0f : xs[(size_t)t * XG + i];
 }
 
 __attribute__((reqd_work_group_size(SG * WGM * WGN, 1, 1)))
@@ -130,11 +146,20 @@ __kernel void pf_moe_w4a8(__global const uint* restrict items, __global const uc
   __global const uint* restrict Wb = e == EXPERTS ? W_sh : W + (size_t)e * BLK_U32;
 #endif
   __global const uchar* restrict Ab = A + (size_t)mb * K;
+#if INK_S4
+  int8 ti[NA][NB];
+#pragma unroll
+  for (int a = 0; a < NA; ++a)
+#pragma unroll
+    for (int b = 0; b < NB; ++b) ti[a][b] = (int8)(0);
+#endif
+#if !INK_S4 || S4_GK < K
   float8 acc[NA][NB];
 #pragma unroll
   for (int a = 0; a < NA; ++a)
 #pragma unroll
     for (int b = 0; b < NB; ++b) acc[a][b] = (float8)(0.0f);
+#endif
   uint wq[NB][8];
   float sc[NB];
 #define LOAD_GROUP(gg, WQ, SC)                                                                     \
@@ -146,6 +171,11 @@ __kernel void pf_moe_w4a8(__global const uint* restrict items, __global const uc
     SC[b] = (float)as_half(intel_sub_group_block_read_us((__global const ushort*)(tl + 128)));     \
   }
   LOAD_GROUP(0u, wq, sc)
+#if INK_S4 && S4_GK == K
+  float step[NB];   // the column's one step
+#pragma unroll
+  for (int b = 0; b < NB; ++b) step[b] = sc[b];
+#endif
   for (uint g = 0; g < G; ++g) {
     uint wn[NB][8];
     float sn_[NB];
@@ -154,6 +184,29 @@ __kernel void pf_moe_w4a8(__global const uint* restrict items, __global const uc
     // 32 rows x 64 int8 k, one message (the k offset in the base): afrag[c 32 + r] = the k32 half c of row r.
     ushort afrag[64];
     intel_sub_group_2d_block_read_16b_32r16x2c((__global void*)(Ab + k0), K - (int)k0, R, K, (int2)(0, 0), afrag);
+#if INK_S4
+#pragma unroll
+    for (int b = 0; b < NB; ++b) {
+      const int4 b0 = as_int4(vload4(0, wq[b]) ^ (uint4)(0x88888888u));
+      const int4 b1 = as_int4(vload4(1, wq[b]) ^ (uint4)(0x88888888u));
+#pragma unroll
+      for (int a = 0; a < NA; ++a) {
+        ti[a][b] = intel_sub_group_i8_i4_matrix_mad_k32(as_short8(vload8(0, afrag + (uint)(8 * a))), b0, ti[a][b]);
+        ti[a][b] = intel_sub_group_i8_i4_matrix_mad_k32(as_short8(vload8(0, afrag + (uint)(32 + 8 * a))), b1, ti[a][b]);
+      }
+    }
+#if S4_GK < K
+    if ((g + 1) % (S4_GK / GROUP) == 0) {   // the step's last tile: its sums rescaled once
+#pragma unroll
+      for (int a = 0; a < NA; ++a)
+#pragma unroll
+        for (int b = 0; b < NB; ++b) {
+          acc[a][b] = fma(convert_float8(ti[a][b]), (float8)(sc[b]), acc[a][b]);
+          ti[a][b] = (int8)(0);
+        }
+    }
+#endif
+#else
     float8 xg[NA];   // the rows' group scales (uniform across lanes)
 #pragma unroll
     for (int a = 0; a < NA; ++a)
@@ -170,6 +223,7 @@ __kernel void pf_moe_w4a8(__global const uint* restrict items, __global const uc
         acc[a][b] = fma(convert_float8(t), (float8)(sc[b]) * xg[a], acc[a][b]);
       }
     }
+#endif
 #pragma unroll
     for (int b = 0; b < NB; ++b) {
 #pragma unroll
@@ -178,6 +232,28 @@ __kernel void pf_moe_w4a8(__global const uint* restrict items, __global const uc
     }
   }
 #undef LOAD_GROUP
+#if INK_S4
+  const float outer = as_float(Wb[BLK_U32 - 1]);
+  __global ushort* restrict Y = out + (size_t)mb * N;
+  const uint lane = get_sub_group_local_id();
+#define PF_BF16_ROW(r) Y[(size_t)(8 * a + r) * N + nb + 16u * (uint)b + lane] = intel_convert_bfloat16_as_ushort(v.s##r);
+#pragma unroll
+  for (int a = 0; a < NA; ++a) {
+    float8 rs;   // the rows' scales x the outer scale (uniform across lanes)
+#pragma unroll
+    for (int r = 0; r < 8; ++r) rs[r] = xsg[mb + 8u * (uint)a + (uint)r] * outer;
+#pragma unroll
+    for (int b = 0; b < NB; ++b) {
+#if S4_GK == K
+      const float8 v = convert_float8(ti[a][b]) * (float8)(step[b]) * rs;
+#else
+      const float8 v = acc[a][b] * rs;
+#endif
+      PF_BF16_ROW(0) PF_BF16_ROW(1) PF_BF16_ROW(2) PF_BF16_ROW(3) PF_BF16_ROW(4) PF_BF16_ROW(5) PF_BF16_ROW(6) PF_BF16_ROW(7)
+    }
+  }
+#undef PF_BF16_ROW
+#else
   // pf_moe_gemm.cl's SiLU epilogue: atom 2p gate, 2p + 1 its up.
   __global ushort* restrict X = out + (size_t)mb * (N / 2);
   const int x_w = N, x_h = R, x_p = N;
@@ -205,4 +281,5 @@ __kernel void pf_moe_w4a8(__global const uint* restrict items, __global const uc
     }
 #undef PF_SILU_ROW
 #undef PF_SILU
+#endif
 }

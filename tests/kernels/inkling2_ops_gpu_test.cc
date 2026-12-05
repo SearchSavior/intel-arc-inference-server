@@ -15,6 +15,7 @@
 #include "l0/kernel.h"
 #include "l0/memory.h"
 #include "l0/module.h"
+#include "runtime/batch_rows.h"
 #include "runtime/control.h"
 
 int main() {
@@ -311,6 +312,62 @@ int main() {
         CHECK_EQ(bits(conv + residual[at]), bits(union_y[at]));
         CHECK_EQ(output_taps[r * 4 * H + i], common::f32_to_bf16(union_y[at]));
       }
+
+    // The 12- and 16-row steps' union (an item an expert a window of 8 rows; the row step's builds): rows choosing
+    // experts in both windows, every row's gate || up and its experts' sum the per-row kernels' bits.
+    for (const uint32_t W : {12u, 16u}) {
+      std::vector<uint32_t> wroutes(W * 32);
+      for (uint32_t r = 0; r < W; ++r) {
+        std::vector<uint32_t> ids;
+        for (uint32_t slot = 0; slot < top; ++slot) ids.push_back((4 * r + slot) % experts);
+        std::sort(ids.begin(), ids.end());   // the route row's ids ascend
+        for (uint32_t slot = 0; slot < top; ++slot) {
+          wroutes[r * 32 + slot] = ids[slot];
+          wroutes[r * 32 + 8 + slot] = bits(float(slot + r + 1) / 64.f);
+        }
+      }
+      std::vector<uint16_t> wx(W * H), wh(W * top * inter);
+      for (size_t i = 0; i < wx.size(); ++i) wx[i] = common::f32_to_bf16(float(int(i % 13) - 6) / 32.f);
+      std::vector<runtime::BatchRow> table(32);
+      for (uint32_t r = 0; r < W; ++r) table[r].pos = r;   // one request's rows: the sums read no history
+      auto wr = upload(wroutes), wxd = upload(wx), whd = upload(wh), wuh = upload(wh), wtab = upload(table);
+      std::vector<float> wres(W * H, 0.f);
+      auto wy = upload(wres), wpend = upload(wres), wsum = upload(wres);
+      l0::Mem wplan(ctx, l0::MemKind::Device, W * top * 2 * sizeof(uint32_t));
+      l0::Mem wcontrib(ctx, l0::MemKind::Device, W * top * H * sizeof(float));
+      l0::Module rows16(ctx, kernels::path(ink::moe_rows(W, format)));
+      const auto launch = [&](l0::Module& mod, const char* name, uint32_t wg, uint32_t gx, uint32_t gy,
+                              std::initializer_list<void*> args) {
+        auto kernel = mod.kernel(name);
+        kernel.group_size(wg);
+        uint32_t j = 0;
+        for (auto ptr : args) kernel.arg_ptr(j++, ptr);
+        list.launch(kernel, gx, gy);
+      };
+      launch(moe, "kol_moe_gate_up", 256, top * inter / 32, W, {wr.ptr(), wxd.ptr(), up.ptr(), nullptr, whd.ptr()});
+      launch(moe, "kol_moe_down", 128, H / 16, W, {wr.ptr(), whd.ptr(), down.ptr(), nullptr, wy.ptr()});
+      launch(rows16, "kol_moe_union_plan", 128, 1, 1, {wr.ptr(), wplan.ptr()});
+      launch(rows16, "kol_moe_union_gate_up", 256, inter / 32, top * W, {wplan.ptr(), wxd.ptr(), up.ptr(), wuh.ptr()});
+      launch(rows16, "kol_moe_union_down", 64, H / 64, top * W, {wplan.ptr(), wuh.ptr(), down.ptr(), wcontrib.ptr()});
+      {
+        auto fin = rows16.kernel("kol_moe_union_finish");
+        fin.group_size(128);
+        uint32_t j = 0;
+        for (void* ptr : {wr.ptr(), wcontrib.ptr(), hh.ptr(), et.ptr(), wpend.ptr(), wsum.ptr()}) fin.arg_ptr(j++, ptr);
+        fin.arg_ptr(j++, nullptr);
+        fin.arg_ptr(j++, wtab.ptr());
+        fin.arg(j++, uint32_t(0));
+        list.launch(fin, H / 128, W);
+      }
+      std::vector<uint16_t> row_h(wh.size()), union_wh(wh.size());
+      list.copy(row_h.data(), whd.ptr(), whd.size());
+      list.copy(union_wh.data(), wuh.ptr(), wuh.size());
+      CHECK(row_h == union_wh);
+      std::vector<float> row_y(wres.size()), union_wy(wres.size());
+      list.copy(row_y.data(), wy.ptr(), wy.size());
+      list.copy(union_wy.data(), wpend.ptr(), wpend.size());
+      for (size_t i = 0; i < row_y.size(); ++i) CHECK_EQ(bits(row_y[i]), bits(union_wy[i]));
+    }
   }
 
   {
@@ -434,8 +491,8 @@ int main() {
     }
     // The controllers' GEMVs on the DPAS: each row of the 8-row build is the one-row build's bits (down: the cat rows
     // into the rank, bf16 out; up: the rank into the forget and gain rows, fp32 out).
-    {
-      constexpr uint32_t R = 8, rank = ink::D::controller_rank;
+    for (const uint32_t R : {8u, 12u, 16u}) {   // 12, 16: row steps of several requests
+      constexpr uint32_t rank = ink::D::controller_rank;
       std::vector<uint16_t> dw(rank * 2 * H), uw(2 * H * rank), cx(R * 2 * H), lx(R * rank);
       for (auto* v : {&dw, &uw, &cx, &lx})
         for (auto& x : *v) x = common::f32_to_bf16(next(.5f));
@@ -465,5 +522,5 @@ int main() {
     }
   }
 
-  std::puts("Inkling GPU depth mix, controller blend, short convolution, KV, relative attention and routing match host bits. Expert unions match per-row bits. Split mixes and norms match the one-work-group kernels' bits. The candidate-ranked routing matches kol_route's bits. The controllers' verify rows match the one-row GEMVs' bits.");
+  std::puts("Inkling GPU depth mix, controller blend, short convolution, KV, relative attention and routing match host bits. Expert unions (2, 12 and 16 rows) match per-row bits. Split mixes and norms match the one-work-group kernels' bits. The candidate-ranked routing matches kol_route's bits. The controllers' verify rows (8, 12 and 16) match the one-row GEMVs' bits.");
 }

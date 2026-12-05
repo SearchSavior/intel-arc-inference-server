@@ -62,10 +62,12 @@ std::vector<Engine::SnapRun> Engine::state_runs(uint32_t pos) const {
     l0::Mem* m = snapshot_buffer(t);
     if (m == nullptr) continue;
     const Kind k = kind_of(t);
+    // several requests: every state tensor is [request][the one-request layout], the selected request's part
+    const size_t part = m->size() / slots(), own = cur_ * part;
     if (k == Kind::Whole) {
-      runs.push_back({m, 0, m->size(), false});
+      runs.push_back({m, own, part, false});
     } else if (k == Kind::WindowRing) {
-      const size_t row = tp_.kv_n() * sizeof(uint16_t), slot = size_t(kRing) * row;
+      const size_t row = tp_.kv_n() * sizeof(uint16_t), ring = size_t(kRing) * row;
       for (uint32_t s = 0; s < share_.window; ++s) {
         // Positions pos - kStateRows .. pos - 1, ascending, at ring slot q & (kRing - 1) (a position before 0 too:
         // its row is zero on the host, written back as zeros).
@@ -73,7 +75,7 @@ std::vector<Engine::SnapRun> Engine::state_runs(uint32_t pos) const {
           const uint32_t at = uint32_t(q) & (kRing - 1);
           int64_t stop = std::min<int64_t>(pos, q + (kRing - at));
           if (q < 0) stop = std::min<int64_t>(stop, 0);
-          runs.push_back({m, s * slot + at * row, size_t(stop - q) * row, q < 0});
+          runs.push_back({m, own + s * ring + at * row, size_t(stop - q) * row, q < 0});
           q = stop;
         }
       }
@@ -89,8 +91,19 @@ std::vector<Engine::SnapRun> Engine::kv_runs(uint32_t begin, uint32_t end) const
     l0::Mem* m = snapshot_buffer(t);
     if (m == nullptr || kind_of(t) != Kind::Positioned) continue;
     const uint32_t slots = drafter_tensor(t) ? 1 : share_.full;
-    const size_t slot = m->size() / slots, row = slot / max_len_;
-    for (uint32_t s = 0; s < slots; ++s) runs.push_back({m, s * slot + begin * row, (end - begin) * row, false});
+    const size_t slot = m->size() / slots, row = slot / kv_rows_;
+    for (uint32_t s = 0; s < slots; ++s) {
+      if (!pool_) {
+        runs.push_back({m, s * slot + begin * row, (end - begin) * row, false});
+        continue;
+      }
+      for (uint32_t p = begin; p < end;) {   // several requests: the request's pages, a run a page
+        const uint32_t n = std::min(end, (p / kKvPage + 1) * kKvPage) - p;
+        const size_t at = size_t(pages_[size_t(cur_) * cap_pages_ + p / kKvPage]) * kKvPage + p % kKvPage;
+        runs.push_back({m, s * slot + at * row, n * row, false});
+        p += n;
+      }
+    }
   }
   return runs;
 }
@@ -100,7 +113,7 @@ size_t Engine::shadow_image(SnapTensor t) const {
   for (const SnapTensor u : kTensors) {
     if (u == t) return at;
     const l0::Mem* m = snapshot_buffer(u);
-    if (m && kind_of(u) != Kind::Positioned) at += m->size();
+    if (m && kind_of(u) != Kind::Positioned) at += m->size() / slots();   // one request's part (state_runs')
   }
   throw std::logic_error("Inkling snapshot: an unknown tensor");
 }
@@ -108,13 +121,16 @@ size_t Engine::shadow_image(SnapTensor t) const {
 void Engine::record_visit_shadow(l0::CmdList& list, uint32_t visit, uint32_t shadow) {
   const auto& mem = *buffers_.handoff.snapshot_shadow;
   auto* base = static_cast<std::byte*>(mem.ptr()) + shadow * (mem.size() / 2);
+  // the selected request's part of each tensor (state_runs'), at the same offset in its image
   const auto copy = [&](SnapTensor t, size_t offset, size_t bytes) {
     const l0::Mem* m = snapshot_buffer(t);
-    if (m) list.copy(base + shadow_image(t) + offset, static_cast<const std::byte*>(m->ptr()) + offset, bytes);
+    if (m)
+      list.copy(base + shadow_image(t) + offset,
+                static_cast<const std::byte*>(m->ptr()) + cur_ * (m->size() / slots()) + offset, bytes);
   };
   if (visit == D::visit_count) {   // the drafter's rings and taps, written last in the chunk
     for (const SnapTensor t : {SnapTensor::DraftRingK, SnapTensor::DraftRingV, SnapTensor::DraftTap})
-      if (const l0::Mem* m = snapshot_buffer(t)) copy(t, 0, m->size());
+      if (const l0::Mem* m = snapshot_buffer(t)) copy(t, 0, m->size() / slots());
     return;
   }
   const auto& v = desc_.visits[visit];
@@ -145,6 +161,7 @@ size_t Engine::kv_bytes(uint32_t positions) const {
 
 void Engine::save_state(void* host) {
   queue_.synchronize();
+  if (pool_) flush_rows();
   // The copy engine: the window rings' device-to-host runs at ~2/3 of the compute engine's time (request-end store
   // 36 -> 23 ms at 32k).
   auto list = l0::CmdList::immediate_copy(ctx_);
@@ -159,6 +176,10 @@ void Engine::save_state(void* host) {
 
 void Engine::load_state(const void* host, uint32_t pos) {
   queue_.synchronize();
+  if (pool_) {
+    drop_row_run();   // its rows of the last row step are dropped: a commit of none (as reset())
+    flush_rows();
+  }
   auto list = l0::CmdList::immediate_async(ctx_);
   const auto* h = static_cast<const std::byte*>(host);
   for (const SnapRun& r : state_runs(pos)) {
@@ -175,6 +196,7 @@ void Engine::load_state(const void* host, uint32_t pos) {
 
 void Engine::save_kv(uint32_t begin, uint32_t end, void* host) {
   queue_.synchronize();
+  if (pool_) flush_rows();
   if (overlap_kv_ && !kv_store_) kv_store_ = std::make_unique<l0::CmdList>(l0::CmdList::immediate_copy(ctx_));
   auto own = overlap_kv_ ? std::optional<l0::CmdList>{} : std::optional<l0::CmdList>{l0::CmdList::immediate_async(ctx_)};
   l0::CmdList& list = overlap_kv_ ? *kv_store_ : *own;
@@ -188,6 +210,10 @@ void Engine::save_kv(uint32_t begin, uint32_t end, void* host) {
 
 void Engine::load_kv(uint32_t begin, uint32_t end, const void* host) {
   queue_.synchronize();
+  if (pool_) {
+    flush_rows();
+    need_pages(end, "load_kv", begin);   // a shared page the restore writes made its own
+  }
   auto list = l0::CmdList::immediate_async(ctx_);
   const auto* h = static_cast<const std::byte*>(host);
   for (const SnapRun& r : kv_runs(begin, end)) {

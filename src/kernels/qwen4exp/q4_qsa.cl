@@ -33,6 +33,11 @@
 //   list (u32 words [M][LIST_ROW]): positions [0, count), count at word COUNT_W = 2048 + (p + 1 - 4n) (or p + 1);
 //   diag [M][2] = {the 512th score, the 513th} ({+INF, -INF} without a cut) - the near-tie diagnostic (gate S).
 //
+// KV_PAGED (the KV page in positions, runtime::kKvPage; undefined on every other command line): idx_keys is the layer's
+// whole indexer cache of the KV page pool and a last argument `pages` of q4_qsa_prep and q4_qsa_score maps its pages -
+// a page of KV_PAGED positions holds KV_PAGED / 4 blocks, so block b is slot pages[b / (KV_PAGED / 4)] x (KV_PAGED / 4) +
+// b % (KV_PAGED / 4). The scores stay indexed by b; every value written and read is unchanged.
+//
 // Plain OpenCL C, but q4_qsa_select's prefix sums (the radix digit's walk, the ties' and the taken blocks' offsets):
 // sub-group scans (sel_scan) in place of one lane's serial walks - integer counts, the same results.
 //
@@ -50,6 +55,9 @@
 //     a = ((float)d0 x (sq0 x sk0)) + ((float)d1 x (sq1 x sk1)), x 2^-7 (H H^T = 128 I), then the bf16
 //     form's relu, left fold over the heads and / sqrt(128). Same grids as the bf16 form (decode one row a
 //     work-group-row, prefill SCORE_R).
+//   At IDX_DIM 256 (a shape set's indexer, e.g. 16 x 256): the 256-point Hadamard (the same butterfly to h = 128), four
+//     groups of 64 a vector (a key slot of 128 + 16 B), a = left fold of the four groups' (float)d_g x (sq_g x sk_g),
+//     x 2^-8 (H H^T = 256 I), / sqrt(256); 16 heads are two A tiles a query row. IDX_DIM 128 keeps the source above.
 #pragma OPENCL FP_CONTRACT OFF
 #ifdef QSA_I4H
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
@@ -83,22 +91,56 @@
 #elif M < 1 || M > 4
 #error "q4_qsa: M is 1..4 (the 8-slot tail ring holds a 4-row launch)"
 #endif
+// The indexer's shapes are defines with Flash-Next's values as defaults (every existing binary leaves them unset); a
+// shape set's builds pass its own (the _H<heads> names, kernels::qwen4exp::qsa_variant).
+#ifndef IDX_HEADS
 #define IDX_HEADS 4
+#endif
+#ifndef IDX_DIM
 #define IDX_DIM 128
+#endif
+#ifndef IDX_N
 #define IDX_N 640
+#endif
 #if defined(QSA_PF) && defined(QSA_IDX_LD)
 #define IDX_LD QSA_IDX_LD   /* the 16-row verify list: the indexer GEMV's rows at 640 (`_LD640`) */
 #elif defined(QSA_PF)
+#ifndef IDX_LD
 #define IDX_LD 768          /* pf_ld(640): runtime::qwen4exp::pf_ld */
+#endif
 #else
 #define IDX_LD IDX_N
 #endif
+#ifndef BLK
 #define BLK 4
+#endif
+#ifndef TAIL
 #define TAIL 8
+#endif
+#ifndef ROT_HALF
 #define ROT_HALF 32
+#endif
+#ifndef IDX_QNORM_OFF
 #define IDX_QNORM_OFF 512   /* the QSA small block in floats (loader/qwen4exp_layout.h Q4QsaSmall) */
+#endif
+#ifndef IDX_KNORM_OFF
 #define IDX_KNORM_OFF 640
+#endif
+#ifndef SQRT_IDX
 #define SQRT_IDX 11.313708498984761f
+#endif
+#if IDX_N != (IDX_HEADS + 1) * IDX_DIM || BLK != 4 || IDX_LD < IDX_N
+#error "q4_qsa: IDX_N is the query heads + the raw key, blocks of 4 (the mean is written out), IDX_LD >= IDX_N"
+#endif
+#ifdef KV_PAGED
+#if KV_PAGED % BLK != 0
+#error "q4_qsa KV_PAGED: a page holds whole blocks"
+#endif
+// block b's slot in the paged indexer cache
+inline uint key_slot(__global const uint* restrict pages, uint b) {
+  return pages[b / (KV_PAGED / BLK)] * (KV_PAGED / BLK) + b % (KV_PAGED / BLK);
+}
+#endif
 
 #include "bf16.h"
 inline float rf(float f) { return bf16f(rne_bf16(f)); }
@@ -138,6 +180,13 @@ inline float norm_rope(__local float* v, __local float* red, float x, __global c
 #define I4_ROW_BYTES (IDX_HEADS * IDX_DIM * 4)   /* a row's footprint in idx_q (fp32 in the bf16 form) */
 #define I4_NIB (IDX_DIM / 2)                     /* nibble bytes of one vector */
 #define I4_KEY_BYTES (I4_NIB + 8)                /* a block's slot in idx_keys: nibbles + two fp32 scales (bf16 form: IDX_DIM * 2) */
+#if IDX_DIM == 256
+#undef I4_KEY_BYTES
+#define I4_KEY_BYTES (I4_NIB + 16)               /* four fp32 scales */
+#elif IDX_DIM != 128
+#error "q4_qsa: the int4 indexer is built at IDX_DIM 128 or 256 (groups of 64)"
+#endif
+#define I4_G (IDX_DIM / I4_GROUP)                /* groups of 64 a vector */
 // One vector (lane i: x, a bf16 value) -> its int4 codes and two group scales (the header's rule). Every lane calls it.
 inline void i4_pack(__local float* v, __local float* red, float x, uint i, __global uchar* restrict nib,
                     __global float* restrict sc) {
@@ -173,7 +222,11 @@ __attribute__((reqd_work_group_size(WG_PREP, 1, 1)))
 __kernel void q4_qsa_prep(__global const uint* restrict ctrl, __global const float* restrict idx_f32,
                           __global const float* restrict small, __global const float* restrict rope,
                           __global float* restrict idx_q, __global ushort* restrict tail,
-                          __global ushort* restrict idx_keys) {
+                          __global ushort* restrict idx_keys
+#ifdef KV_PAGED
+                          , __global const uint* restrict pages
+#endif
+                          ) {
   const uint h = get_group_id(0);
   const uint m = get_group_id(1);
   const uint i = get_local_id(0);
@@ -186,7 +239,11 @@ __kernel void q4_qsa_prep(__global const uint* restrict ctrl, __global const flo
 #ifdef QSA_I4H
     const float o = norm_rope(v, red, x, small + IDX_QNORM_OFF, rope + (size_t)p * 2 * ROT_HALF, i);
     __global uchar* restrict row = (__global uchar*)idx_q + (size_t)m * I4_ROW_BYTES;
+#if IDX_DIM == 128
     i4_pack(v, red, o, i, row + h * I4_NIB, (__global float*)(row + IDX_HEADS * I4_NIB) + h * 2);
+#else
+    i4_pack(v, red, o, i, row + h * I4_NIB, (__global float*)(row + IDX_HEADS * I4_NIB) + h * I4_G);
+#endif
 #else
     idx_q[((size_t)m * IDX_HEADS + h) * IDX_DIM + i] =
         norm_rope(v, red, x, small + IDX_QNORM_OFF, rope + (size_t)p * 2 * ROT_HALF, i);
@@ -204,9 +261,14 @@ __kernel void q4_qsa_prep(__global const uint* restrict ctrl, __global const flo
     }
     const float mean = rf((((k4[0] + k4[1]) + k4[2]) + k4[3]) / 4.0f);
     const float o = norm_rope(v, red, mean, small + IDX_KNORM_OFF, rope + (size_t)(b * BLK) * 2 * ROT_HALF, i);
-#ifdef QSA_I4H
+#if defined(QSA_I4H) && defined(KV_PAGED)
+    __global uchar* restrict slot = (__global uchar*)idx_keys + (size_t)key_slot(pages, b) * I4_KEY_BYTES;
+    i4_pack(v, red, o, i, slot, (__global float*)(slot + I4_NIB));
+#elif defined(QSA_I4H)
     __global uchar* restrict slot = (__global uchar*)idx_keys + (size_t)b * I4_KEY_BYTES;
     i4_pack(v, red, o, i, slot, (__global float*)(slot + I4_NIB));   // o is the bf16 key's value
+#elif defined(KV_PAGED)
+    idx_keys[(size_t)key_slot(pages, b) * IDX_DIM + i] = rne_bf16(o);
 #else
     idx_keys[(size_t)b * IDX_DIM + i] = rne_bf16(o);
 #endif
@@ -236,6 +298,14 @@ __kernel void q4_qsa_ring(__global const uint* restrict ctrl, __global const flo
 
 // ---------------------------------------------------------------------------------------------------------------
 #define WG_SCORE 256
+#if IDX_HEADS != 4
+// More query heads: the 4-head sum's left fold, extended (((r0 + r1) + r2) + ...).
+inline float head_sum(const float* r) {
+  float s = r[0];
+  for (uint hh = 1; hh < IDX_HEADS; ++hh) s += r[hh];
+  return s;
+}
+#endif
 #ifdef QSA_I4H
 #ifdef QSA_PF
 #define I4_ROWS SCORE_R
@@ -244,10 +314,15 @@ __kernel void q4_qsa_ring(__global const uint* restrict ctrl, __global const flo
 #endif
 #define I4_QV (I4_ROWS * IDX_HEADS)   /* query vectors a work-group */
 #define I4_QT ((I4_QV + 7) / 8)       /* DPAS A tiles of 8 */
+#if IDX_DIM == 128
 // Rows m0 .. m0 + I4_ROWS - 1 over blocks [256 g, 256 g + 256), the bf16 forms' grids and early-outs.
 __attribute__((reqd_work_group_size(WG_SCORE, 1, 1))) __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void q4_qsa_score(__global const uint* restrict ctrl, __global const float* restrict idx_q,
-                           __global const ushort* restrict idx_keys, __global float* restrict scores, uint stride) {
+                           __global const ushort* restrict idx_keys, __global float* restrict scores, uint stride
+#ifdef KV_PAGED
+                           , __global const uint* restrict pages
+#endif
+                           ) {
   const uint g = get_group_id(0);
   const uint m0 = get_group_id(1) * I4_ROWS;
   const uint lid = get_local_id(0);
@@ -274,7 +349,11 @@ __kernel void q4_qsa_score(__global const uint* restrict ctrl, __global const fl
   const uint l = get_sub_group_local_id();
   const uint b = g * WG_SCORE + lid;   // lane l of sub-group s: block 256 g + 16 s + l
   const bool live = b < nl;
+#ifdef KV_PAGED
+  const __global uchar* restrict key = (const __global uchar*)idx_keys + (size_t)(live ? key_slot(pages, b) : 0) * I4_KEY_BYTES;
+#else
   const __global uchar* restrict key = (const __global uchar*)idx_keys + (size_t)(live ? b : 0) * I4_KEY_BYTES;
+#endif
   int d[I4_QT][2][8];
   for (uint gg = 0; gg < 2; ++gg) {   // every lane runs the DPAS (a sub-group operation); dead lanes' columns are 0
     const int8 kb = live ? as_int8(vload8(0, (const __global uint*)(key + gg * 32))) : (int8)(0);
@@ -302,12 +381,78 @@ __kernel void q4_qsa_score(__global const uint* restrict ctrl, __global const fl
     scores[(size_t)(m0 + j) * stride + b] = s / SQRT_IDX;
   }
 }
+#else
+// IDX_DIM 256: the form above at I4_G groups a vector (the header's rule).
+__attribute__((reqd_work_group_size(WG_SCORE, 1, 1))) __attribute__((intel_reqd_sub_group_size(16)))
+__kernel void q4_qsa_score(__global const uint* restrict ctrl, __global const float* restrict idx_q,
+                           __global const ushort* restrict idx_keys, __global float* restrict scores, uint stride) {
+  const uint g = get_group_id(0);
+  const uint m0 = get_group_id(1) * I4_ROWS;
+  const uint lid = get_local_id(0);
+  const uint C = n_rows(ctrl);
+  if (m0 >= C) return;   // uniform
+  const uint rows = min((uint)I4_ROWS, C - m0), p0 = ctrl[CTRL_POS] + m0;
+  const uint nl = (p0 + rows) / BLK;   // the last row's complete blocks
+  if (g * WG_SCORE >= nl) return;      // uniform
+  // A rows: query vector v's group gg, lane l's 4 nibbles (bytes 2l, 2l + 1); vectors past the rows are zero
+  __local ushort qa[I4_QT * 8][I4_G][16];
+  __local float qs[I4_QT * 8][I4_G];
+  const __global uchar* restrict qb = (const __global uchar*)idx_q + (size_t)m0 * I4_ROW_BYTES;
+  for (uint t = lid; t < I4_QT * 8 * I4_G * 16; t += WG_SCORE) {
+    const uint v = t / (I4_G * 16), gg = t / 16 % I4_G, l = t % 16;
+    const __global uchar* src = qb + (size_t)(v / IDX_HEADS) * I4_ROW_BYTES + v % IDX_HEADS * I4_NIB + gg * 32;
+    qa[v][gg][l] = v < rows * IDX_HEADS ? ((const __global ushort*)src)[l] : (ushort)0;
+  }
+  for (uint t = lid; t < I4_QT * 8 * I4_G; t += WG_SCORE) {
+    const uint v = t / I4_G;
+    const __global float* src = (const __global float*)(qb + (size_t)(v / IDX_HEADS) * I4_ROW_BYTES + IDX_HEADS * I4_NIB);
+    qs[v][t % I4_G] = v < rows * IDX_HEADS ? src[v % IDX_HEADS * I4_G + t % I4_G] : 0.0f;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const uint l = get_sub_group_local_id();
+  const uint b = g * WG_SCORE + lid;   // lane l of sub-group s: block 256 g + 16 s + l
+  const bool live = b < nl;
+  const __global uchar* restrict key = (const __global uchar*)idx_keys + (size_t)(live ? b : 0) * I4_KEY_BYTES;
+  int d[I4_QT][I4_G][8];
+  for (uint gg = 0; gg < I4_G; ++gg) {   // every lane runs the DPAS (a sub-group operation); dead lanes' columns are 0
+    const int8 kb = live ? as_int8(vload8(0, (const __global uint*)(key + gg * 32))) : (int8)(0);
+    for (uint t = 0; t < I4_QT; ++t) {
+      ushort a8[8];
+      for (uint r = 0; r < 8; ++r) a8[r] = qa[t * 8 + r][gg][l];
+      vstore8(intel_sub_group_i4_i4_matrix_mad_k64(as_short8(vload8(0, a8)), kb, (int8)(0)), 0, d[t][gg]);
+    }
+  }
+  if (!live) return;
+  float ks[I4_G];
+  for (uint gg = 0; gg < I4_G; ++gg) ks[gg] = ((const __global float*)(key + I4_NIB))[gg];
+  for (uint j = 0; j < rows; ++j) {
+    if (b >= (p0 + j + 1) / BLK) continue;   // past row j's complete blocks
+    float s = 0.0f;                          // + 0 then the heads: the left fold ((r0 + r1) + r2) + ...
+    for (uint hh = 0; hh < IDX_HEADS; ++hh) {
+      const uint v = j * IDX_HEADS + hh;
+      float a = 0.0f;                        // the groups' left fold, as the heads'
+      for (uint gg = 0; gg < I4_G; ++gg) {
+        float ag = qs[v][gg] * ks[gg];
+        ag = (float)d[v / 8][gg][v % 8] * ag;
+        a = gg == 0 ? ag : a + ag;
+      }
+      a = a * (1.0f / (float)IDX_DIM);       // 2^-8: exact
+      s += a > 0.0f ? a : 0.0f;
+    }
+    scores[(size_t)(m0 + j) * stride + b] = s / SQRT_IDX;
+  }
+}
+#endif
 #elif defined(QSA_PF)
 // Rows m0 .. m0 + SCORE_R - 1 (the chunk's rows past n_rows: none) over blocks [256 g, 256 g + 256): the group exits
 // whole past its last row's complete blocks; row j writes block b < its own n.
 __attribute__((reqd_work_group_size(WG_SCORE, 1, 1)))
 __kernel void q4_qsa_score(__global const uint* restrict ctrl, __global const float* restrict idx_q,
-                           __global const ushort* restrict idx_keys, __global float* restrict scores, uint stride) {
+                           __global const ushort* restrict idx_keys, __global float* restrict scores, uint stride
+#ifdef KV_PAGED
+                           , __global const uint* restrict pages
+#endif
+                           ) {
   const uint g = get_group_id(0);
   const uint m0 = get_group_id(1) * SCORE_R;
   const uint lid = get_local_id(0);
@@ -322,7 +467,11 @@ __kernel void q4_qsa_score(__global const uint* restrict ctrl, __global const fl
   barrier(CLK_LOCAL_MEM_FENCE);
   const uint b = g * WG_SCORE + lid;
   if (b >= nl) return;
+#ifdef KV_PAGED
+  __global const ushort* restrict key = idx_keys + (size_t)key_slot(pages, b) * IDX_DIM;
+#else
   __global const ushort* restrict key = idx_keys + (size_t)b * IDX_DIM;
+#endif
   float a[SCORE_R][IDX_HEADS];
   for (uint j = 0; j < SCORE_R; ++j)
     for (uint hh = 0; hh < IDX_HEADS; ++hh) a[j][hh] = 0.0f;
@@ -339,13 +488,21 @@ __kernel void q4_qsa_score(__global const uint* restrict ctrl, __global const fl
     if (b >= (p0 + j + 1) / BLK) continue;   // past row j's complete blocks
     float r[IDX_HEADS];
     for (uint hh = 0; hh < IDX_HEADS; ++hh) r[hh] = a[j][hh] > 0.0f ? a[j][hh] : 0.0f;
+#if IDX_HEADS == 4
     scores[(size_t)(m0 + j) * stride + b] = (((r[0] + r[1]) + r[2]) + r[3]) / SQRT_IDX;
+#else
+    scores[(size_t)(m0 + j) * stride + b] = head_sum(r) / SQRT_IDX;
+#endif
   }
 }
 #else
 __attribute__((reqd_work_group_size(WG_SCORE, 1, 1)))
 __kernel void q4_qsa_score(__global const uint* restrict ctrl, __global const float* restrict idx_q,
-                           __global const ushort* restrict idx_keys, __global float* restrict scores, uint stride) {
+                           __global const ushort* restrict idx_keys, __global float* restrict scores, uint stride
+#ifdef KV_PAGED
+                           , __global const uint* restrict pages
+#endif
+                           ) {
   const uint g = get_group_id(0);
   const uint m = get_group_id(1);
   const uint lid = get_local_id(0);
@@ -357,14 +514,22 @@ __kernel void q4_qsa_score(__global const uint* restrict ctrl, __global const fl
   barrier(CLK_LOCAL_MEM_FENCE);
   const uint b = g * WG_SCORE + lid;
   if (b >= n) return;
+#ifdef KV_PAGED
+  __global const ushort* restrict key = idx_keys + (size_t)key_slot(pages, b) * IDX_DIM;
+#else
   __global const ushort* restrict key = idx_keys + (size_t)b * IDX_DIM;
+#endif
   float r[IDX_HEADS];
   for (uint hh = 0; hh < IDX_HEADS; ++hh) {
     float a = 0.0f;
     for (uint t = 0; t < IDX_DIM; ++t) a = fma(q[hh * IDX_DIM + t], bf16f(key[t]), a);
     r[hh] = a > 0.0f ? a : 0.0f;
   }
+#if IDX_HEADS == 4
   scores[(size_t)m * stride + b] = (((r[0] + r[1]) + r[2]) + r[3]) / SQRT_IDX;
+#else
+  scores[(size_t)m * stride + b] = head_sum(r) / SQRT_IDX;
+#endif
 }
 #endif
 

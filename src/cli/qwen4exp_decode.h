@@ -1,8 +1,9 @@
 #pragma once
-// b70-decode's Qwen3.8-Flash-Next path - the CLI dispatches on config.json's model_type
-// (loader::is_qwen4exp_checkpoint: qwen4_exp / qwen4_exp_text) and runs runtime::qwen4exp::Qwen4ExpEngine on one or
-// two cards (cli/kolibri_decode.h's shape). `--ids` and `--bench` exactly as the other paths print them (ids on
-// stdout, one per line; the bench row on stdout); the prompt goes through the decode list one replay per id, or
+// b70-decode's Qwen3.8-Flash-Next path (and the Qwen4 family's: Qwen4-27B, Qwen4-35B-A3B) - the CLI dispatches on
+// config.json's model_type (loader::is_qwen4exp_checkpoint: qwen4_exp, qwen4_moe, qwen4 and their _text forms) and
+// runs runtime::qwen4exp::Qwen4ExpEngine on one or two cards (cli/kolibri_decode.h's shape). `--ids` and `--bench`
+// exactly as the other paths print them (ids on stdout, one per line; the bench row on stdout); the prompt goes through
+// the decode list one replay per id, or
 // (--prefill / --prefill-length) through Qwen4ExpEngine::prefill in chunks.
 //
 //   --layers N|auto    the development mode - load only layers [0, N) of the checkpoint, then the final
@@ -50,10 +51,12 @@
 
 #include "cli/flags.h"
 #include "cli/hardware_gate.h"
+#include "cli/ids_before_bench.h"
 #include "cli/max_len.h"
 #include "cli/pipeline_args.h"
 #include "cli/tap_dump.h"
 #include "common/bf16.h"
+#include "kernels/kernels.h"
 #include "l0/context.h"
 #include "loader/lm_head_int8.h"
 #include "loader/qwen4exp_layout.h"
@@ -63,6 +66,7 @@
 #include "model/dflash.h"
 #include "model/qwen4exp.h"
 #include "runtime/vram_bars.h"
+#include "runtime/prefill/profile.h"
 #include "runtime/prefill_backend.h"
 #include "runtime/qwen4exp/qwen4exp_engine.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"
@@ -87,6 +91,18 @@ inline bool is_qwen4exp(const std::string& path) {
   } catch (const std::exception&) {
     return false;
   }
+}
+
+// The family member's name in a refusal, from config.json's model_type: Qwen4-27B (qwen4), Qwen4-35B-A3B (qwen4_moe),
+// else Qwen3.8-Flash-Next (model::q4_model_name names a read descriptor).
+inline std::string model_name(const std::string& path) {
+  try {
+    const std::string t = loader::model_type_of(loader::read_json(loader::resolve_snapshot(path) + "config.json"));
+    if (t == "qwen4" || t == "qwen4_text") return "Qwen4-27B";
+    if (t == "qwen4_moe" || t == "qwen4_moe_text") return "Qwen4-35B-A3B";
+  } catch (const std::exception&) {
+  }
+  return "Qwen3.8-Flash-Next";
 }
 
 struct DecodeArgs {
@@ -128,8 +144,10 @@ struct DecodeArgs {
   bool host_experts_given = false;
   // --n-gram-location: where the PLE table's q rows are kept (settle resolves auto).
   enum class PleTable { Auto, Ram, Ssd } ple_table = PleTable::Ssd;
+  std::string weights_cache;    // --weights-cache DIR (empty: off; loader/weights_cache.h)
   // b70-serve --max-num-seqs: the requests whose state each card holds (Qwen4ExpDesc::seqs) - settle plans each one's
-  // KV, state and scratch at max_len, so the experts kept resident and --max-len auto are those that leave room for them.
+  // state and scratch and, above 1, the KV page pool of every request's pages at max_len, so the experts kept resident
+  // and --max-len auto are those that leave room for them.
   uint32_t seqs = 1;
   bool int8_head() const { return lm_head == loader::LmHeadForm::Int8; }
   bool prefills() const { return prefill || pp; }
@@ -178,10 +196,10 @@ inline std::string host_experts_refusal(const std::string& v) {
 }
 inline void check_args(const DecodeArgs& a) {
   if (a.mtp)
-    throw std::runtime_error("b70-decode runs Qwen3.8-Flash-Next plain: its MTP head is served by b70-serve "
+    throw std::runtime_error("b70-decode runs " + model_name(a.path) + " plain: its MTP head is served by b70-serve "
                              "--spec mtp and measured by qwen4exp_mtp_test - drop --spec mtp");
   if (a.profile)
-    throw std::runtime_error("--profile is not built for Qwen3.8-Flash-Next (--bench times it)");
+    throw std::runtime_error("--profile is not built for " + model_name(a.path) + " (--bench times it)");
   if (devices_of(a) == 1 && a.pipe.have_split)
     throw std::runtime_error("--pipeline-split belongs to --parallel pp (the layer device 1 starts at)");
   if (!a.dump_taps.empty() && (a.bench || a.pipe.tp() || a.n == 0))
@@ -204,7 +222,8 @@ inline void check_checkpoint_args(const DecodeArgs& a, const model::Qwen4ExpDesc
                              std::to_string(d.layers));
   if (!a.max_len.is_auto && a.max_len.value > d.trained_max_len)
     throw std::runtime_error("--max-len " + std::to_string(a.max_len.value) +
-                             " exceeds Qwen3.8-Flash-Next's trained context " + std::to_string(d.trained_max_len));
+                             " exceeds " + model::q4_model_name(d) + "'s trained context " +
+                             std::to_string(d.trained_max_len));
   if (!a.pipe.on() || a.layers_auto) return;
   const uint32_t layers = a.layers ? a.layers : d.layers;
   if (layers < 2)
@@ -214,7 +233,7 @@ inline void check_checkpoint_args(const DecodeArgs& a, const model::Qwen4ExpDesc
                              "the first layer of device 1, in [1, " + std::to_string(layers - 1) + "]");
 }
 
-inline std::vector<uint32_t> read_ids(const std::string& path, uint32_t vocab) {
+inline std::vector<uint32_t> read_ids(const std::string& path, uint32_t vocab, const std::string& model) {
   std::ifstream f(path);
   if (!f) throw std::runtime_error("cannot open --ids file '" + path + "'");
   std::vector<uint32_t> ids;
@@ -224,7 +243,7 @@ inline std::vector<uint32_t> read_ids(const std::string& path, uint32_t vocab) {
       throw std::runtime_error("--ids file '" + path + "' is not whitespace-separated ids");
     const unsigned long long v = std::stoull(w);
     if (v >= vocab)
-      throw std::runtime_error("--ids file '" + path + "': id " + w + " is outside Qwen3.8-Flash-Next's vocabulary (" +
+      throw std::runtime_error("--ids file '" + path + "': id " + w + " is outside " + model + "'s vocabulary (" +
                                std::to_string(vocab) + " rows)");
     ids.push_back(uint32_t(v));
   }
@@ -274,16 +293,21 @@ inline void print_pf_rows(const runtime::qwen4exp::PfChunkChoice& c) {
 // the whole model's --max-len auto stops at the first length whose mirrors would not.
 inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a,
                       const std::array<size_t, runtime::kPpDevices>& dev, const std::string& snapshot,
-                      const loader::Q4PleHost& ple_host) {
+                      const loader::Q4PleHost* ple_host) {   // nullptr: a model without a PLE layer
   namespace rq = runtime::qwen4exp;
   model::Qwen4ExpDesc full = checkpoint;
   full.seqs = a.seqs;
   const bool int8 = a.int8_head(), pf = a.prefills();   // the prefill scratch planned
+  // the widest prompt-pass scratch this model's shape set is built at: no wider chunk is planned
+  const bool ple_bf16 = ple_host && ple_host->scale() == loader::Q4PleScale::Bf16;
+  const uint32_t widest = rq::pf_widest_built(full, a.pipe.tp(), ple_bf16,
+                                              [](const std::string& v) { return std::ifstream(kernels::path(v)).good(); });
   const bool hd = a.load_mtp;                            // the MTP head planned
   const model::DFlashDesc* df = a.dflash ? &*a.dflash : nullptr;   // or the drafter
   const loader::DraftFormat dff = a.df_format;
   const uint32_t devs = devices_of(a), cap = full.trained_max_len;
-  const size_t ple_ram = loader::q4_ple_pinned_bytes(ple_host, false), ple_ssd = loader::q4_ple_pinned_bytes(ple_host, true);
+  const size_t ple_ram = ple_host ? loader::q4_ple_pinned_bytes(*ple_host, false) : 0,
+               ple_ssd = ple_host ? loader::q4_ple_pinned_bytes(*ple_host, true) : 0;
   // the --max-len search counts the table as `ram` pins it (auto keeps ram's plan; ssd its own); host_line decides auto
   size_t ple = a.ple_table == DecodeArgs::PleTable::Ssd ? ple_ssd : ple_ram;
   const size_t avail = loader::q4_mem_available();
@@ -292,16 +316,18 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
   // the embedding table's bytes (host RAM in every placement).
   const auto host_line = [&](size_t mirror, const char* note = "", size_t embed = 0) {
     std::string why;
-    if (a.ple_table == DecodeArgs::PleTable::Auto) {   // ram when host memory holds the table, else its rows off the SSD
+    if (!ple_host) {   // no n-gram table to place
+      s.ple_ssd = false;
+    } else if (a.ple_table == DecodeArgs::PleTable::Auto) {   // ram when host memory holds the table, else its rows off the SSD
       std::string dev;
-      const bool rot = loader::q4_ple_rotational(ple_host.q_path(0), &dev);
+      const bool rot = loader::q4_ple_rotational(ple_host->q_path(0), &dev);
       if (loader::q4_host_fits(ple_ram + mirror + embed + a.prefix_bytes, avail)) {
         why = " (--n-gram-location auto -> ram: host memory holds the table)";
       } else if (rot) {
         throw std::runtime_error(std::format(
             "the n-gram table ({:.3f} GB) + experts {:.3f} GB + the prefix cache {:.3f} GB do not fit MemAvailable {:.3f} GB "
             "less 16 GiB, and --n-gram-location ssd cannot read the table from {} ({}, a rotational disk): copy the model to "
-            "an SSD, or free host memory", ple_ram / 1e9, mirror / 1e9, a.prefix_bytes / 1e9, avail / 1e9, ple_host.dir,
+            "an SSD, or free host memory", ple_ram / 1e9, mirror / 1e9, a.prefix_bytes / 1e9, avail / 1e9, ple_host->dir,
             dev));
       } else {
         s.ple_ssd = true;
@@ -370,7 +396,8 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
       s.max_len = runtime::kMinAutoMaxLen;
       std::print(stderr, "max_len: auto -> {:d} (--layers N under --parallel tp)\n", s.max_len);
     }
-    if (pf && (whole || forced)) {   // the wide chunk when decode keeps its residents (pf_chunk_choice) and host memory
+    if (pf && (whole || forced) && widest >= rq::kPfCWide) {   // the wide chunk when decode keeps its residents
+      // (pf_chunk_choice) and host memory
       // holds the experts it moves off the cards (kPfCLong, else kPfCWide)
       const rq::PfChunkChoice c = rq::tp_chunk_choice(
           d, s.max_len, [&](uint32_t rows) { return budget(s.max_len, rows); },
@@ -378,14 +405,15 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
             return loader::q4_host_fits(ple + tier(bw, 0).host_bytes(card) + tier(bw, 1).host_bytes(card) +
                                         loader::q4_embed_bytes(d) + a.prefix_bytes, avail);
           },
-          prof.empty() ? nullptr : &prof);
+          prof.empty() ? nullptr : &prof, widest);
       s.pf_rows = c.rows;
       print_pf_rows(c);
-    } else if (pf && rq::fits(rq::tp_plan(d, s.placement, s.max_len, int8, hd, false, pf, rq::kPfCWide, df, dff), dev,
+    } else if (pf && widest >= rq::kPfCWide &&
+               rq::fits(rq::tp_plan(d, s.placement, s.max_len, int8, hd, false, pf, rq::kPfCWide, df, dff), dev,
                               a.reserve)) {
       s.pf_rows = rq::kPfCWide;   // every expert resident either way: the wide chunk when its plan fits
     }
-    if (a.pp_chunk > rq::kPfC) s.pf_rows = rq::pf_wide_rows(a.pp_chunk);   // an asked chunk past 2048 rows is planned
+    if (a.pp_chunk > rq::kPfC) s.pf_rows = rq::pf_asked_rows(a.pp_chunk, widest);   // an asked chunk past 2048
     const rq::ExpertBudget b = budget(s.max_len, s.pf_rows);
     if (whole || forced) {
       s.tier = tier(b, 0);
@@ -453,8 +481,9 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
     s.placement = place(s.max_len);
     std::print(stderr, "layers: all {:d} (the routed experts that do not fit the card{} in pinned host memory); max_len {:d}\n",
                d.layers, devs == 2 ? "s" : "", s.max_len);
-    if (pf) {   // the 4096-row chunk when decode keeps its residents (pf_chunk_choice), on the split chosen above (not
-      // tp's 8192 on two cards: kPfCLong)
+    // the 4096-row chunk when decode keeps its residents (pf_chunk_choice), on the split chosen above (not tp's 8192
+    // on two cards: kPfCLong)
+    if (pf && widest >= rq::kPfCWide) {
       const auto at = [&](uint32_t rows) {
         return rq::expert_budget(d, s.placement, s.max_len, int8, hd, pf, dev, a.reserve, rows, df, dff);
       };
@@ -463,7 +492,7 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
       s.pf_rows = c.rows;
       print_pf_rows(c);
     }
-    if (a.pp_chunk > rq::kPfC) s.pf_rows = rq::pf_wide_rows(a.pp_chunk);   // an asked chunk past 2048 rows is planned
+    if (a.pp_chunk > rq::kPfC) s.pf_rows = rq::pf_asked_rows(a.pp_chunk, widest);   // an asked chunk past 2048
     s.tier = tier_at(s.max_len, nullptr, s.pf_rows);
     std::print(stderr, "experts: {}{}\n", s.tier->source.c_str(),
                prof.empty() ? "" : (" (" + prof_path + ")").c_str());
@@ -480,7 +509,7 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
     const uint32_t len = a.max_len.is_auto ? runtime::kMinAutoMaxLen : a.max_len.value;
     layers = rq::layers_that_fit(full, devs, len, int8, hd, std::min(dev[0], devs == 2 ? dev[1] : dev[0]), a.reserve, pf);
     if (layers == 0)
-      throw std::runtime_error("--layers auto: not even " + std::to_string(full.ple_layer + 1) + " layers fit " +
+      throw std::runtime_error("--layers auto: not even " + std::to_string(rq::min_layers(full)) + " layers fit " +
                                std::to_string(devs) + " card(s) at max_len " + std::to_string(len));
     std::print(stderr, "layers: auto -> {:d} of {:d} (the largest N whose truncated model fits {:d} card(s) at max_len {:d} "
                "with a {:.3f} GB reserve)\n", layers, full.layers, devs, len, a.reserve / 1e9);
@@ -509,8 +538,9 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
     std::print(stderr, "max_len: {:d} (--max-len)\n", len);
   }
   // every expert resident (B70_Q4_RESIDENT aside): the 4096-row chunk when its plan fits
-  if (pf && rq::fits(rq::plan(d, p, len, int8, hd, false, pf, rq::kPfCWide), dev, a.reserve)) s.pf_rows = rq::kPfCWide;
-  if (a.pp_chunk > rq::kPfC) s.pf_rows = rq::pf_wide_rows(a.pp_chunk);   // an asked chunk past 2048 rows is planned
+  if (pf && widest >= rq::kPfCWide && rq::fits(rq::plan(d, p, len, int8, hd, false, pf, rq::kPfCWide), dev, a.reserve))
+    s.pf_rows = rq::kPfCWide;
+  if (a.pp_chunk > rq::kPfC) s.pf_rows = rq::pf_asked_rows(a.pp_chunk, widest);   // an asked chunk past 2048
   const std::vector<rq::DevicePlan> pl = rq::plan(d, p, len, int8, hd, false, pf, s.pf_rows);
   rq::require_fits(pl, dev, a.reserve);
   const char* forced_l = std::getenv("B70_Q4_RESIDENT");
@@ -583,7 +613,7 @@ inline int dump_taps(runtime::qwen4exp::Qwen4ExpEngine& eng, const DecodeArgs& a
   std::vector<float> logits(d.vocab);
   for (size_t s = 0; s < ins.size(); ++s) {
     const auto t0 = std::chrono::steady_clock::now();
-    const std::vector<uint32_t> prompt = read_ids(ins[s], d.vocab);
+    const std::vector<uint32_t> prompt = read_ids(ins[s], d.vocab, model::q4_model_name(d));
     const auto np = uint32_t(prompt.size());
     TapDump dump(np, a.n, d.hidden, d.vocab_used, layers);
     dump.ids.assign(prompt.begin(), prompt.end());
@@ -615,8 +645,8 @@ inline int dump_taps(runtime::qwen4exp::Qwen4ExpEngine& eng, const DecodeArgs& a
     dump.snapshot = a.path;
     dump.kv = a.kv8 ? "int8" : "bf16";
     dump.write(outs[s]);
-    std::print(stderr, "Qwen3.8-Flash-Next tap dump {}: {:d} prompt ids (taps from {:d}), {:d} generated, {:.0f} s\n",
-               outs[s], np, dump.tap_from, a.n,
+    std::print(stderr, "{} tap dump {}: {:d} prompt ids (taps from {:d}), {:d} generated, {:.0f} s\n",
+               model_name(a.path), outs[s], np, dump.tap_from, a.n,
                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
   }
   return 0;
@@ -633,24 +663,27 @@ int run_decode(DecodeArgs a) {
   const model::Qwen4ExpDesc full = checkpoint_desc(a.path, a.kv8, a.pf_int8());
   check_checkpoint_args(a, full);
   if (a.pipe.tp()) return run_decode_tp<Redirect>(a, full);
-  std::vector<uint32_t> ids;
+  std::vector<uint32_t> ids, first;   // first: --ids beside --bench, run before the bench (cli/ids_before_bench.h)
   if (!a.dump_taps.empty()) {   // the longest prompt for the checks below
     if (split_list(a.ids_path).size() != split_list(a.dump_taps).size())
       throw std::runtime_error("--dump-taps names one output file a --ids file");
     for (const std::string& in : split_list(a.ids_path))
-      if (std::vector<uint32_t> v = read_ids(in, full.vocab); v.size() > ids.size()) ids = std::move(v);
+      if (std::vector<uint32_t> v = read_ids(in, full.vocab, model::q4_model_name(full)); v.size() > ids.size())
+        ids = std::move(v);
   } else if (!a.bench) {
-    ids = read_ids(a.ids_path, full.vocab);
+    ids = read_ids(a.ids_path, full.vocab, model::q4_model_name(full));
   } else {
     ids.resize(a.depth);
     for (uint32_t i = 0; i < a.depth; ++i) ids[i] = kQwen4ExpBenchPrompt[i % kQwen4ExpBenchPromptLen];
+    if (!a.ids_path.empty()) first = read_ids(a.ids_path, full.vocab, model::q4_model_name(full));
   }
   const uint32_t after = a.bench ? a.tg : a.n;
-  const size_t need = ids.size() + after;
+  const size_t need = std::max(ids.size() + after, first.size() + a.n);
   if (!a.max_len.is_auto && need > a.max_len.value)
     throw std::runtime_error("the prompt / --depth plus " + std::to_string(after) + " generated ids exceeds --max-len " +
                              std::to_string(a.max_len.value));
-  const loader::Q4PleHost ple(loader::q4_ple_dir(loader::resolve_snapshot(a.path)));
+  std::optional<loader::Q4PleHost> ple;   // the n-gram table's files (a model with a PLE layer)
+  if (full.has_ple()) ple.emplace(loader::q4_ple_dir(loader::resolve_snapshot(a.path)));
   const Hardware hw = hardware_gate();
   a.cards = hw.cards;
   const uint32_t devs = devices_of(a);
@@ -663,7 +696,7 @@ int run_decode(DecodeArgs a) {
   if (devs == 2 && !c0->can_access_peer(*c1))
     throw std::runtime_error("--parallel pp: device 0 cannot access device 1's memory (zeDeviceCanAccessPeer is false), and "
                              "the hand-off writes it (docs/01-hardware.md)");
-  const Settled s = settle(full, a, dev, a.path, ple);
+  const Settled s = settle(full, a, dev, a.path, ple ? &*ple : nullptr);
   if (need > s.max_len)
     throw std::runtime_error("the prompt / --depth plus " + std::to_string(after) + " generated ids exceeds max_len " +
                              std::to_string(s.max_len));
@@ -671,8 +704,9 @@ int run_decode(DecodeArgs a) {
     Redirect redirect;
     return loader::load_qwen4exp(ctx, a.path, s.max_len, s.placement, a.lm_head,
                                  s.desc.layers == full.layers ? 0 : s.desc.layers, false, s.tier ? &*s.tier : nullptr,
-                                 nullptr, s.pf_rows, a.kv8, s.ple_ssd, a.pf_int8());
+                                 nullptr, s.pf_rows, a.kv8, s.ple_ssd, a.pf_int8(), a.weights_cache);
   }();
+  model.desc.seqs = s.desc.seqs;   // --max-num-seqs: the requests' state the plan counted
   if (model.desc.layers < model.checkpoint_layers)
     std::print(stderr, "layers: {:d} of the checkpoint's {:d} (--layers: development mode; the final mixer reads layer "
                "{:d}'s H)\n", model.desc.layers, model.checkpoint_layers, model.desc.layers - 1);
@@ -680,9 +714,9 @@ int run_decode(DecodeArgs a) {
   runtime::qwen4exp::Qwen4ExpEngine eng(ctx, std::move(model), s.max_len, /*debug_tap=*/!a.dump_taps.empty(), opt,
                                         {}, a.host_experts);
   eng.check_ple_ids(!a.bench);   // a small copy a step: off the timed bench
-  std::print(stderr, "engine: Qwen3.8-Flash-Next, {:d} device(s){}, {:d} launches a token (flash attention), "
+  std::print(stderr, "engine: {}, {:d} device(s){}, {:d} launches a token (flash attention), "
              "max_len {:d}; the n-gram table's {:d} host pages read back by the device; {:d} expert block words read "
-             "back through the tables ({:.1f} ms)\n", eng.devices(),
+             "back through the tables ({:.1f} ms)\n", model_name(a.path), eng.devices(),
              devs == 2 ? (std::string(", split ") + std::to_string(eng.split())).c_str() : "",
              eng.launches(), eng.max_len(), eng.ple_pages_checked(),
              eng.expert_words_checked(), eng.model().expert_check_ms);
@@ -701,6 +735,12 @@ int run_decode(DecodeArgs a) {
   }
   std::print(stderr, "{}\n", eng.memory_line().c_str());
   if (!a.dump_taps.empty()) return dump_taps(eng, a, chunk);
+  if (!first.empty()) {   // the ids with the PLE id check on, as --ids runs them
+    eng.check_ple_ids(true);
+    ids_before_bench(eng, first, a.n, a.prefill, a.pp_chunk ? a.pp_chunk : eng.prefill_chunk(first.size()));
+    eng.check_ple_ids(false);
+  }
+  const bool prefill = a.bench ? a.pp : a.prefill;   // the run's own prompt
   // --prefill-length a,b,...: every length on this load, each from the loaded state (reset_to_load between them)
   const std::vector<uint32_t> lens = a.pp_lengths.size() > 1 ? a.pp_lengths : std::vector<uint32_t>{uint32_t(ids.size())};
   for (size_t li = 0; li < lens.size(); ++li) {
@@ -709,13 +749,15 @@ int run_decode(DecodeArgs a) {
     const std::vector<uint32_t> run(ids.begin(), ids.begin() + len);
     const uint32_t run_chunk = a.pp_chunk ? a.pp_chunk : eng.prefill_chunk(len);
     const size_t launches0 = eng.prefill_launches();
+    runtime::prefill::profile_reset();
     const auto t0 = std::chrono::steady_clock::now();
-    if (a.prefills())
+    if (prefill)
       eng.prefill(run, run_chunk);
     else
       eng.ingest(run);
     const double ingest_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (a.prefills())
+    if (prefill) runtime::prefill::profile_report(a.pp ? "--prefill-length" : "--prefill", ingest_ms);   // B70_PREFILL_PROFILE
+    if (prefill)
       std::print(stderr, "{}: {:d} ids in {:.1f} ms ({:.2f} t/s) - device-side, loader excluded, first prefill launch to the "
                  "first generated id; chunk {:d}, {:d} L0 launches, pos {:d}\n", a.pp ? "pp" : "prefill", run.size(), ingest_ms,
                  ingest_ms > 0.0 ? double(run.size()) * 1000.0 / ingest_ms : 0.0, run_chunk,
@@ -780,25 +822,27 @@ int run_decode(DecodeArgs a) {
 // greedy decode, the bench rows).
 template <class Redirect>
 int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full) {
-  std::vector<uint32_t> ids;
+  std::vector<uint32_t> ids, first;   // first: --ids beside --bench, run before the bench (cli/ids_before_bench.h)
   if (!a.bench) {
-    ids = read_ids(a.ids_path, full.vocab);
+    ids = read_ids(a.ids_path, full.vocab, model::q4_model_name(full));
   } else {
     ids.resize(a.depth);
     for (uint32_t i = 0; i < a.depth; ++i) ids[i] = kQwen4ExpBenchPrompt[i % kQwen4ExpBenchPromptLen];
+    if (!a.ids_path.empty()) first = read_ids(a.ids_path, full.vocab, model::q4_model_name(full));
   }
   const uint32_t after = a.bench ? a.tg : a.n;
-  const size_t need = ids.size() + after;
+  const size_t need = std::max(ids.size() + after, first.size() + a.n);
   if (!a.max_len.is_auto && need > a.max_len.value)
     throw std::runtime_error("the prompt / --depth plus " + std::to_string(after) + " generated ids exceeds max_len " +
                              std::to_string(a.max_len.value));
-  const loader::Q4PleHost ple(loader::q4_ple_dir(loader::resolve_snapshot(a.path)));
+  std::optional<loader::Q4PleHost> ple;   // the n-gram table's files (a model with a PLE layer)
+  if (full.has_ple()) ple.emplace(loader::q4_ple_dir(loader::resolve_snapshot(a.path)));
   require_two_devices_for_tp(hardware_gate().cards);
   std::unique_ptr<l0::Context> c0 = std::make_unique<l0::Context>(0u);
   std::unique_ptr<l0::Context> c1 = std::make_unique<l0::Context>(*c0, 1u);
   std::vector<l0::Context*> ctx = {c0.get(), c1.get()};
   const std::array<size_t, runtime::kPpDevices> dev{c0->memory_bytes(), c1->memory_bytes()};
-  const Settled s = settle(full, a, dev, a.path, ple);
+  const Settled s = settle(full, a, dev, a.path, ple ? &*ple : nullptr);
   if (need > s.max_len)
     throw std::runtime_error("the prompt / --depth plus " + std::to_string(after) + " generated ids exceeds max_len " +
                              std::to_string(s.max_len));
@@ -806,12 +850,13 @@ int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full) {
     Redirect redirect;
     return loader::load_qwen4exp(ctx, a.path, s.max_len, s.placement, a.lm_head,
                                  s.desc.layers == full.layers ? 0 : s.desc.layers, false, s.tier ? &*s.tier : nullptr,
-                                 s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, a.kv8, s.ple_ssd, a.pf_int8());
+                                 s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, a.kv8, s.ple_ssd, a.pf_int8(), a.weights_cache);
   }();
+  model.desc.seqs = s.desc.seqs;   // --max-num-seqs: the requests' state the plan counted
   runtime::qwen4exp::Qwen4ExpTpEngine eng(*c0, *c1, std::move(model), s.max_len, {}, a.host_experts);
   eng.check_ple_ids(!a.bench);   // a small copy a step: off the timed bench
-  std::print(stderr, "engine: Qwen3.8-Flash-Next, --parallel tp, {:d} launches a token a card, max_len {:d}; {:d} expert "
-             "block words read back through the tables\n", eng.launches(0), eng.max_len(), eng.expert_words_checked());
+  std::print(stderr, "engine: {}, --parallel tp, {:d} launches a token a card, max_len {:d}; {:d} expert "
+             "block words read back through the tables\n", model_name(a.path), eng.launches(0), eng.max_len(), eng.expert_words_checked());
   const uint32_t chunk = a.pp_chunk ? a.pp_chunk : eng.prefill_chunk(ids.size());
   if (a.prefills()) {
     eng.prepare_prefill();
@@ -819,6 +864,12 @@ int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full) {
                "launches a card for the head\n", a.pf_int8() ? "l0-int8" : "l0", chunk,
                runtime::qwen4exp::kPrefillHeadLaunches);
   }
+  if (!first.empty()) {   // the ids with the PLE id check on, as --ids runs them
+    eng.check_ple_ids(true);
+    ids_before_bench(eng, first, a.n, a.prefill, a.pp_chunk ? a.pp_chunk : eng.prefill_chunk(first.size()));
+    eng.check_ple_ids(false);
+  }
+  const bool prefill = a.bench ? a.pp : a.prefill;   // the run's own prompt
   // --prefill-length a,b,...: every length on this load, each from the loaded state (reset_to_load between them)
   const std::vector<uint32_t> lens = a.pp_lengths.size() > 1 ? a.pp_lengths : std::vector<uint32_t>{uint32_t(ids.size())};
   for (size_t li = 0; li < lens.size(); ++li) {
@@ -828,12 +879,12 @@ int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full) {
     const uint32_t run_chunk = a.pp_chunk ? a.pp_chunk : eng.prefill_chunk(len);
     const size_t launches0 = eng.prefill_launches();
     const auto t0 = std::chrono::steady_clock::now();
-    if (a.prefills())
+    if (prefill)
       eng.prefill(run, run_chunk);
     else
       eng.ingest(run);
     const double ingest_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (a.prefills())
+    if (prefill)
       std::print(stderr, "{}: {:d} ids in {:.1f} ms ({:.2f} t/s) - first prefill launch to the first generated id; chunk "
                  "{:d}, {:d} L0 launches, pos {:d}\n", a.pp ? "pp" : "prefill", run.size(), ingest_ms,
                  ingest_ms > 0.0 ? double(run.size()) * 1000.0 / ingest_ms : 0.0, run_chunk,

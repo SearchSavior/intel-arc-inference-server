@@ -27,7 +27,7 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | flag | default | what it does |
 |---|---|---|
 | `<snapshot-or-repo>` | required | a Hugging Face repo id in the local cache, or a snapshot directory; never downloads |
-| `--max-num-seqs N` | `1` | how many requests run at once. They share the card's KV cache, and any one may use all of it; two cards run a model copy each, with its own cache. Up to 4 per card. Qwen3.8-Flash-Next: 2, on `pp` |
+| `--max-num-seqs N` | `1` | how many requests run at once. They share the card's KV cache, and any one may use all of it; two cards run a model copy each, with its own cache. Up to 4 per card. `--parallel tp`: up to 8 (4 with `--spec dflash`) on one model copy and one KV cache split over both cards. Qwen3.8-Flash-Next: up to 4, on `pp` or `tp`. Inkling 2 Mini: up to 4 a card; `tp` 8 (4 with its DFlash 2 drafter); with that drafter or none |
 | `--max-len auto\|L` | `auto` | context length (the most one request may use with `--max-num-seqs`). `auto`: the largest that fits, up to the model's trained context |
 | `--parallel auto\|1\|tp\|replica\|pp` | `auto` | `tp`: every layer split over both cards (one request; needs peer-to-peer between them). `replica`: a model copy per card. `pp`: the layers split between the cards, for models that do not fit one card. `1`: one card |
 | `--pipeline-split auto\|N` | `auto` | `pp`: device 0 runs layers [0, N) (`auto`: the split whose heavier card holds the fewest bytes). An override for experiments; under `--parallel auto` it means `pp` |
@@ -44,6 +44,7 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | `--session-lookup` | off | draft repeats from earlier recordings and tracked files named with `b70-lookup add-tree`, wherever the drafter supports prompt lookup. Works independently of `--session-record`. The server builds and refreshes the store while idle. |
 | `--layers N\|auto` | - | Qwen3.8-Flash-Next only: serve its first N layers |
 | `--host-experts auto\|gpu\|cpu` | `auto` | Qwen3.8-Flash-Next: how experts held in host RAM are served. `auto` picks per step from a startup measurement, `gpu` reads them over PCIe into the card, `cpu` computes them on the CPU. Same output either way |
+| `--weights-cache DIR` | off | Qwen3.8-Flash-Next: keep its repacked weights in `DIR` (67.6 GB for `--parallel tp`, 66.7 GB for one card or `pp`), so a later load of the same checkpoint and layout reads them instead of repacking every layer. On a PCIe 3.0 NVMe a tp load takes 42 s instead of 70 s (67 s instead of 78 s with `--n-gram-location ram`, which reads its table from the same drive), `pp` 78 s instead of 84 s. The first load writes the entry and takes longer (about 5 minutes on a drive that writes ~400 MB/s). A new engine version whose repacking changed, or another checkpoint, writes a new entry in place of the old one. Other models load in 10-20 s and ignore it |
 | `--n-gram-location ssd\|ram\|auto` | `ssd` | Qwen3.8-Flash-Next: where its 51.8 GB n-gram table is kept. `ssd` leaves it in the model's `ple-int8/` folder and pins only its scales and a row cache; each step reads the rows it needs from the drive, so it wants a fast NVMe (on a PCIe 3.0 x4 NVMe prompts run within about 1 % of `ram`, decode past 32k about 5 % slower, and 51 GB less host memory is pinned). `ram` pins it in host memory. `auto` takes `ram` when host memory holds the table, the experts and a 16 GiB margin, else `ssd`. Same output either way. A rotational disk is refused under `ssd` |
 
 `b70-decode` (benchmarks, profiles, decoding from token ids) and the environment variables: [docs/18-development.md](18-development.md).
@@ -106,6 +107,9 @@ without `--`, the values as on the command line:
 | `spec` | the proposer the server started with (`mtp`, `dflash`; `auto` when it started with `auto`) and `off`. The MTP head or the draft model stays loaded while off; switching to another proposer needs a restart. |
 | `spec-max` | the proposer's drafts per iteration, from 1 up to the value it started with |
 | `host-experts` | `auto`, `gpu`, `cpu` (Qwen3.8-Flash-Next with experts in host memory, started with `auto` or `cpu`) |
+| `prefix-cache-gb` | the prefix cache's size, from 0 (off) up to the size it started with (`auto`: that size) |
+| `prefill-chunk` | several requests only: the most prompt ids one request gets in a prefill call and the rows of a prompt pass, a multiple of 64 up to the width the engine planned (`auto`) |
+| `spec-fixed-k` | several requests only: `true` / `false`, as `--spec-fixed-k` |
 
 ```sh
 curl -s localhost:8000/v1/control/reconfigure -d '{"spec": "off"}'
@@ -116,14 +120,19 @@ curl -s localhost:8000/v1/control/reconfigure -d '{"spec": "mtp", "kv-cache": "i
 ```
 
 Every other flag (`--kv-cache`, `--max-len`, `--max-num-seqs`, `--parallel`, `--prefill-backend`, the model, ...) is
-refused with the reason it needs a restart; the other keys of the same request still apply. The route answers
-clients on the same machine only (a loopback address; 403 otherwise), and 409 on a server that switches nothing in place:
-several requests at once (`--max-num-seqs` above 1, `--parallel replica`) and Kolibri-1.
+refused with the reason it needs a restart; the other keys of the same request still apply. `--prefill-backend` too:
+the prompt pass's buffers (and with `l0-int8` the KV cache's form) are planned for the pass the server started with.
+On a server of several requests at once (`--max-num-seqs` above 1, `--parallel replica`) the change waits until every
+running request has finished, then every request slot goes back to the state the load left. There `spec` off keeps
+the drafter's engine stepping without drafts, which is not a server started with `--spec off`: on Qwen3.8 (one card, 4
+requests) 22 of 39 requests wrote other text and decode ran 9 % slower than such a server - start one for an off number. The route answers
+clients on the same machine only (a loopback address; 403 otherwise), and 409 on Kolibri-1, which switches nothing in
+place.
 
-`POST /v1/control/reset` puts the server back to the state the load left: the session reset, the prefix cache and
-prompt lookup's history emptied, and on Qwen3.8-Flash-Next the experts lent to the idle prefill scratch as at load -
-a timed run starts cold without a reload. It answers 409 while a request runs and on a server of several requests at
-once, and 403 to other machines.
+`POST /v1/control/reset` puts the server back to the state the load left: the session (every request slot) reset, the
+prefix cache and prompt lookup's history emptied, and on Qwen3.8-Flash-Next the experts lent to the idle prefill
+scratch as at load - a timed run starts cold without a reload. It answers 409 while a request runs, and 403 to other
+machines.
 
 ### `--prefix-split-last` for agentic sessions
 
@@ -144,7 +153,7 @@ Q=urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ
 |---|---:|---|
 | default, bf16 KV cache (sized for 4096-row prompt chunks, the faster prompt pass) | 146,944 | 138 / 57 / 100 t/s, prefill 1,908 t/s at 3,931 tokens, MTP on |
 | full context: int8 KV cache | 262,144 | not measured |
-| faster prefill (opt-in): int8 prompt pass (brings the int8 cache) | 262,144 | prefill 2,800 t/s at 3,931 tokens (bf16 1,908), MTP on |
+| faster prefill (opt-in): int8 prompt pass (brings the int8 cache; sized for 4096-row prompt chunks, `--max-len 262144` for the full context) | 245,504 with the DFlash drafter | prefill 2,947 t/s at 3,909 tokens, DFlash |
 | four requests at once: `--max-num-seqs 4` | one pool of 118,784 (bf16 cache) or about 219k (int8 cache, computed) shared by the four; any one may use all of it | 74 / 111 / 134 t/s total at 1 / 2 / 4 requests (int8 cache) |
 
 ```sh
@@ -168,6 +177,7 @@ It turns `--kv-cache int8` on; an explicit `--kv-cache bf16` beside it is refuse
 | one session, fastest (the default) | `tp`: every layer split over both cards; needs peer access | 262,144 (bf16 cache) | 123 / 74 / 115 t/s; prefill served with DFlash 2 (4k) 2,500 t/s, 2,564 with `--prefill-backend l0-int8` (2,958 at 32k) |
 | two sessions at full context: `--max-num-seqs 2` | `replica`: a model copy per card, one request each | 146,944 (bf16) or 262,144 (int8) each | 164 / 108 / 144 t/s total |
 | most requests at once: `--max-num-seqs 8` | `replica`, 4 requests per card | a pool per card: 118,784 (bf16) or about 219k (int8, computed) shared by its four | 342 / 300 / 233 t/s total at 8 requests, 282 / 189 / 206 at 4 |
+| most KV room: `--parallel tp --max-num-seqs N` (2..8) | `tp`: one model copy split over both cards, the requests on one KV cache split by heads over them | one pool for all N, the planner's size (about 497k positions at N = 4 with MTP, bf16 cache, computed) | not measured |
 
 ```sh
 ./build/src/cli/b70-serve $Q --prefix-split-last                                    # one session, tp
@@ -183,12 +193,16 @@ How several requests share a card with `--max-num-seqs N`:
 - A finished conversation keeps its pages until a new request needs them. Then the one idle longest gives them back
   first; its next turn comes back from the prefix cache (a 123,000-token session in about 1 s) instead of being read
   again.
-- With every request running and no page left, the request that needs one more finishes with `length`, and the log
-  says `kv pool full: ... --kv-cache int8 or a smaller --max-num-seqs gives a request more`.
+- With every request running and no page left, the newest request pauses: its state goes to the prefix cache, its
+  pages back to the pool, and it resumes from there when pages free (the log says `kv pool full with no idle
+  session - ... paused`). Without the prefix cache the request that needs one more finishes with `length`, and the
+  log says `kv pool full: ... --kv-cache int8 or a smaller --max-num-seqs gives a request more`.
 - Requests that start with the same tokens read the same pages for that start (the prefix cache's blocks) instead of
   copying them; a request that writes into such a page gets its own copy first.
 - On two cards each card has its own pool, card 0 taking the odd request. A request goes to the card holding its
-  conversation, else to the card with the most free pages.
+  conversation, else to the card with the most free pages. Under `--parallel tp` there is one pool for both cards:
+  every page holds the same positions on each card, each card its half of the KV heads, and a prompt being read
+  stalls every running request for its chunk.
 - Beside the DFlash drafter (`--spec dflash`) the requests share the pool the same way; every request has its own
   drafter session of a fixed size, whatever its length.
 - An explicit `--max-len` that does not fit is refused at startup, with the numbers.
@@ -297,6 +311,8 @@ section "The DFlash P0".
 ./build/src/cli/b70-decode $Q --bench --prefill-length 4096 --tg 32 --parallel tp
 ./build/src/cli/b70-decode $Q --ids tests/golden/prompts/prose.ids --n 64 --prefill --spec mtp > out.ids
 ./build/src/cli/b70-decode $Q --profile --depth 4096 --steps 32 --repeats 5    # per-launch decode timing
+# greedy ids, then the engine reset to its loaded state and the bench, on one load (ids first on stdout, then the rows)
+./build/src/cli/b70-decode $Q --ids tests/golden/prompts/prose.ids --n 64 --bench --prefill-length 4096 --tg 256
 ```
 
 `b70-decode` defaults to one card, `--max-len 16384` and no speculative decoding, so its rows stay comparable over
@@ -367,7 +383,7 @@ differently, so speculative output is not compared bit for bit with plain decodi
 
 Instead the f32 judge grades it (`tests/server/spec_judge.h`, see [14-golden-gate.md](14-golden-gate.md)). A
 speculative stream passes when it is no further from a float32 reference than plain decoding on the same context, or
-when every miss is a near-miss, within 8 bf16 ulps of the reference's top choice. Plain code paths are still checked
+when every miss is a near-miss, within 10 bf16 ulps of the reference's top choice. Plain code paths are still checked
 bitwise.
 
 ## Which models, and what each supports
@@ -391,7 +407,7 @@ validation (golden sets, serving, prefix cache, speculative decoding) runs on `m
 | checkpoint | published (ours, int4 g64) | published (ours) | published (ours, int4 g64) | ours (int4 g64, not published) |
 | `b70-serve` | yes | yes | yes, two cards by default | the whole model on two cards (`--parallel auto` = tp), experts partly in pinned host memory |
 | `--parallel tp` | yes | refused | refused | its default for the whole model: decode with MTP 1.0-1.25x pp's; prefill 0.69-0.81x pp's (32k / 128k-token prompt) |
-| `replica`, `--max-num-seqs` | yes | yes: up to 4 requests a card sharing a KV page pool, `replica` up to 8 | refused | `--max-num-seqs 2` on `pp` (below); `replica` refused |
+| `replica`, `--max-num-seqs` | yes | yes: up to 4 requests a card sharing a KV page pool, `replica` up to 8 | refused | up to 4 requests on `pp` or `tp` sharing a KV page pool (below); `replica` refused |
 | `--parallel pp` (two cards) | yes | yes | its default | yes, when asked: faster prefill |
 | `b70-decode` | yes | yes | decode and prefill, two cards by default | decode and prefill, the whole model or `--layers N` |
 | MTP head (`--spec mtp`; `--spec auto` = adaptive MTP) | yes | yes (an MoE head) | none (`auto` = off) | `b70-serve`: adaptive MTP by default, `--spec-max` 1 to 3; `b70-decode` decodes plain |
@@ -628,7 +644,8 @@ MTP in `b70-serve`:
   this request and the server's measured costs. Prompts that edit or copy code run 1.24x faster than with 4-row
   lookup verifies (quoting 1.36-1.37x, re-emitting 1.42-1.43x, renaming 0.95-1.02x); tool calls 1.00x, prose 1.00x,
   code 1.04x, every output identical.
-- `--spec dflash` drafts with the DFlash 2 drafter instead of the head, on one card, `pp` or `tp`, one request at a time:
+- `--spec dflash` drafts with the DFlash 2 drafter instead of the head, on one card, `pp` or `tp` (with `--max-num-seqs`
+  each request drafts with its own drafter session: its ring and taps, 43 MB a request):
   `urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound` (our int4 export, 0.5 GB) from the HF cache, else
   `incoai/Qwen3.8-Flash-Next-DFlash2` (int8 at load), unless `--draft-model` names one. One drafter pass (about 2 ms)
   drafts 7 tokens; a round checks as many of them as give the most tokens for the time, from each draft's own
@@ -650,32 +667,28 @@ MTP in `b70-serve`:
   1.00x, prose 1.05x, every output identical but one 32k quoting prompt, which writes another text from its 14th
   token.
 
-### Two requests at once: `--max-num-seqs 2`
+### Several requests at once: `--max-num-seqs N`
 
-`--max-num-seqs 2` serves two requests at once on `pp` (`--parallel auto` picks `pp` then; `tp` and one card refuse
-it). Each request has its own state for the whole context on both cards, and its own MTP drafts. Their steps run on
-their own threads, so one card can run one request's half of the layers while the other card runs the other's. A
-prompt is read two chunks at a time, and the other request waits while it is.
+`--max-num-seqs 2` to `4` serves several requests at once on `pp` or `tp` (one card does not hold the model). The
+requests share one KV cache the size of one request's context, kept in pages: any request grows into the free pages,
+and a request that finds none left ends with `length`. Each request keeps its own recurrent state, scratch and MTP
+drafts, or its own DFlash 2 drafter session (43 MB a request); `--spec auto` takes the drafter here as with one
+request. While a request slot is idle its own buffers hold experts in VRAM, and a request that starts takes them back,
+zeroed.
 
-Each request's output is the same as alone: without MTP, token for token (the golden and tool-call sets, 39 of 39);
-with MTP the drafts each request takes depend on the costs the server measures, so 22 of 39 matched token for token.
-The prefix cache is per request.
+A request alone on such a server runs at nearly its `--max-num-seqs 1` speed. One request on a `--max-num-seqs 4`
+server against a `--max-num-seqs 1` server, golden and tool-call sets, 256 tokens, same text:
 
-It is not faster in total. The second request's state takes about 1 GB a card from the experts kept in VRAM, and both
-requests read the experts held in host memory on the same CPU and links. Served on the golden and tool-call sets
-(256 tokens each, two requests sent together against one at a time):
+| | `tp` tool calls | `pp` tool calls |
+|---|---:|---:|
+| DFlash 2 | x0.97 | x1.00 |
+| MTP | x0.98 | x0.94 |
 
-| | one request | two at once, total | each of the two |
-|---|---:|---:|---:|
-| MTP | 112 t/s | 87 t/s | 47-53 t/s |
-| MTP off | 58 t/s | 59-63 t/s | 33-36 t/s |
-
-The MTP-off row's one request is the same server's request sent alone.
-Use it when a second session must not wait for the first to finish; one request at a time is the faster choice
-otherwise.
+Several requests are not faster in total: the experts that do not fit the cards are read on the CPU or over PCIe for
+each request, and the requests share few of them. Use it when a second session must not wait for the first to finish.
 
 ```sh
-./build/src/cli/b70-serve $O --max-num-seqs 2     # two requests at once on pp
+./build/src/cli/b70-serve $O --max-num-seqs 4     # up to four requests at once
 ```
 
 ### `pp` or `tp`
@@ -740,8 +753,7 @@ ZE_AFFINITY_MASK=0,1 ./build/src/cli/b70-serve $O --layers 37 --parallel pp --sp
 
 ### Limits
 
-- Two requests at once at most, on `pp` (`--max-num-seqs 2`); `tp` and one card serve one at a time, further requests
-  wait their turn.
+- Four requests at once at most, on `pp` or `tp` (`--max-num-seqs 4`), further requests wait their turn.
 - At least 64 GB of system RAM and the model on a fast NVMe (128 GB with `--n-gram-location ram`).
 - MTP in `b70-serve` only: `b70-decode --spec mtp` is refused.
 - `--kv-cache int8` (opt-in) stores the 12 sparse-attention layers' K and V rotated in int8 with one fp16 scale a head
@@ -801,7 +813,9 @@ What it supports:
   hard "thinking off": `none` (or `enable_thinking: false`) is effort 0, and at effort 0 it still opens most answers
   with a reasoning block (hundreds of ids before code). Its reasoning comes back as `reasoning_content` and its ids are counted in
   `usage.completion_tokens_details.reasoning_tokens`; its tool calls come back as OpenAI tool calls (several a turn).
-- `--parallel 1`, `replica`, `pp` and `tp`. `--max-num-seqs` is 1 a card (`pp`, `tp`: 1).
+- `--parallel 1`, `replica`, `pp` and `tp`. `--max-num-seqs N` runs several requests at once (below): up to 4 on one
+  card, 8 under `replica` (4 a card) and under `tp` 4 with the drafter, 8 without it (`--spec auto` above 4 decodes
+  plain); `pp` serves one.
 - `--parallel replica` (`--max-num-seqs 2` on two cards): a full engine a card, each with its drafter and prompt lookup
   inside it; each request's ids are the one-card server's.
 - `--parallel pp` runs visits 0-23 on card 0 and 24-47 on card 1, the drafter beside the head on card 1; its output
@@ -826,6 +840,29 @@ What it supports:
   convolution histories and the drafter's state: about 188 MB, plus the full visits' cache, 36 KiB a position (bf16)
   or 20.25 KiB (int8). A restore continues bitwise.
 - `--max-len auto`: 262,144 positions on one card with the drafter (bf16 cache).
+
+Several requests at once (`--max-num-seqs N`): the requests share the full-attention visits' cache in pages of 2,048
+positions (any one may use all of it); each has its own window rows, convolution histories and drafter state. Each
+request's steps are its own until two or more decode: then their rows run in one step (each request's anchor and
+drafts) of up to 8 rows for two requests and up to 16 from three (four requests on one card, DFlash 2: 114.0 -> 125.4
+t/s in all, the golden and tool-call sets four at a time), and with the DFlash 2 drafter (packed int4) one card drafts up to four requests in one pass; under
+`tp` each request drafts with its own pass. DSpark (`--spec mtp`) serves one request, so `--spec auto` with several
+takes DFlash 2 when it is downloaded and decodes plain otherwise (the log says how to get it). A request alone decodes
+as with `--max-num-seqs 1`. A long prompt reads in chunks of 4,096 ids with one step of the decoding requests between
+chunks, so they slow while it reads: under `tp`, three short requests beside a 131,072-id prompt answered 64 ids in
+about 34 s, the long prompt's own time.
+
+| `--max-num-seqs` | where | the pool (DFlash 2) |
+|---|---|---|
+| 4, one card | one model copy | 114 pages (233,472 positions, bf16 cache) or 224 (458,752, `--kv-cache int8`) |
+| 8, `replica` | a copy a card, 4 requests each | a pool a card, as one card's |
+| 4, `--parallel tp` | one copy split over both cards | 842 pages (1,724,416 positions, `--kv-cache int8`); one request up to 1,048,576 |
+
+```sh
+./build/src/cli/b70-serve $I --max-num-seqs 4 --kv-cache int8                  # one card, 4 requests
+./build/src/cli/b70-serve $I --max-num-seqs 8 --kv-cache int8                  # replica, 8 requests
+./build/src/cli/b70-serve $I --parallel tp --max-num-seqs 4 --kv-cache int8    # tp, 4 requests, 1M one request
+```
 
 ### Speed and memory
 

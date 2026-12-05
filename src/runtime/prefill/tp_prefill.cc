@@ -4,7 +4,8 @@
 //
 // **The wavefront (probe record).** A TP card's prefill chunk is one card's chunk at
 // the card's shapes, except that after each row-parallel linear (out_proj, o_proj, down: 127 a chunk that matter,
-// the last layer's down only for the head's row) the two cards add their halves. At 2048 rows that is 40 MiB of fp32
+// the last layer's down only for the head's row) the two cards add their halves, each rounded to bf16 before it
+// crosses (the crossings' share of a 4k / 32k prompt pass was 8.1 / 6.3 % as fp32). At 2048 rows fp32 was 40 MiB
 // each way a crossing, 4.35 ms with both directions at once (probe_tp_pf: ~9.6 GB/s a direction on the copy engines,
 // the compute lists and kernel stores alike; pulls 1.8 GB/s) - ~550 ms a 2048-row chunk, about what a card's half of
 // the chunk's compute costs, so the crossings must run BESIDE the compute. They do on the copy-only queue group (the
@@ -82,15 +83,18 @@ uint64_t ns(uint32_t ms) { return uint64_t(ms) * 1000000ull; }
 
 // One card's prefill half.
 struct TpPfCard {
-  TpPfCard(l0::Context& c, const model::ModelDesc& d, uint32_t max_len, uint32_t cap)
+  // `kv8_len` the most positions one sequence prefills (PrefillScratch's: a pool's per-request cap; 0 max_len).
+  TpPfCard(l0::Context& c, const model::ModelDesc& d, uint32_t max_len, uint32_t cap, uint32_t kv8_len)
       : ctx(c),
         cx(c),
         kc(c),
-        s(c, max_len, d, cap),
+        s(c, max_len, d, cap, kv8_len),
         resid_b(c, l0::MemKind::Device, tp_pf_device_sizes(d, cap, false).resid_b, 4096),
         own(c, l0::MemKind::Device, tp_pf_device_sizes(d, cap, false).own, 4096),
+        own_b(c, l0::MemKind::Device, tp_pf_device_sizes(d, cap, false).own_b, 4096),
         land(c, l0::MemKind::Device, tp_pf_device_sizes(d, cap, false).land, 4096),
-        ctl(c, l0::MemKind::Host, kPair * sizeof(Control)),
+        head_rows(c, l0::MemKind::Device, tp_pf_device_sizes(d, cap, false).head_rows),
+        ctl(c, l0::MemKind::Host, size_t(kPair) * kMaxPassRuns * sizeof(Control)),
         ids(c, l0::MemKind::Host, size_t(kPair) * cap * 4) {
     std::memset(ctl.ptr(), 0, ctl.size());
     if (const std::vector<l0::CopyEngine> ce = c.copy_engines(); !ce.empty()) {
@@ -118,18 +122,23 @@ struct TpPfCard {
   void make_mtp(uint32_t cap) {
     hid = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, tp_pf_device_sizes(s.desc(), cap, true).hid);
     hslab = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, tp_pf_device_sizes(s.desc(), cap, true).hslab);
-    hctl = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, size_t(kPair) * kHeadPasses * sizeof(Control));
+    hctl = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host,
+                                     size_t(kPair) * kMaxPassRuns * kHeadPasses * sizeof(Control));
     std::memset(hctl->ptr(), 0, hctl->size());
   }
   static constexpr uint32_t kHeadPasses = 2;   // prefill::tp_mtp_kv_passes at most: chunk rows / (cap / 2)
-  Control* head_ctl(uint32_t h, uint32_t p) { return hctl->as<Control>() + h * kHeadPasses + p; }
+  // chunk (pass) h's run j's head Controls (j 0: prefill()'s one chunk)
+  Control* head_ctl(uint32_t h, uint32_t p, uint32_t j = 0) {
+    return hctl->as<Control>() + (size_t(h) * kMaxPassRuns + j) * kHeadPasses + p;
+  }
   size_t hidden() const { return s.desc().hidden; }
   void* resid(uint32_t h) { return h == 0 ? s.resid.ptr() : resid_b.ptr(); }
   float* own_of(uint32_t h) { return own.as<float>() + size_t(h) * s.chunk_cap() * hidden(); }
-  float* land_of(uint32_t h, uint32_t slot) {
-    return land.as<float>() + (size_t(h) * kLandSlots + slot) * s.chunk_cap() * hidden();
+  uint16_t* own_b_of(uint32_t h) { return own_b.as<uint16_t>() + size_t(h) * s.chunk_cap() * hidden(); }
+  uint16_t* land_of(uint32_t h, uint32_t slot) {
+    return land.as<uint16_t>() + (size_t(h) * kLandSlots + slot) * s.chunk_cap() * hidden();
   }
-  Control* control(uint32_t h) { return ctl.as<Control>() + h; }
+  Control* control(uint32_t h, uint32_t j = 0) { return ctl.as<Control>() + size_t(h) * kMaxPassRuns + j; }
   uint32_t* ids_of(uint32_t h) { return ids.as<uint32_t>() + size_t(h) * s.chunk_cap(); }
   size_t device_bytes() const {
     return s.bytes() + s.lazy_bytes() + gs::buffer_bytes<l0::Mem, TpPfDeviceSizes>(*this) + (int8 ? int8->bytes() : 0);
@@ -157,10 +166,12 @@ struct TpPfCard {
   std::unique_ptr<prefill::Int8State> int8;
   l0::Mem resid_b;   // chunk B's residual rows (chunk A's are s.resid): bf16 [cap][hidden]
   l0::Mem own;       // fp32 [kPair][cap][hidden]: this card's half of the last row-parallel output, per chunk
-  l0::Mem land;      // fp32 [kPair][kLandSlots][cap][hidden]: the peer's halves, written only by the peer
+  l0::Mem own_b;     // bf16 [kPair][cap][hidden]: own rounded (tp_pack) - what crosses and what this card folds
+  l0::Mem land;      // bf16 [kPair][kLandSlots][cap][hidden]: the peer's halves, written only by the peer
+  l0::Mem head_rows; // bf16 [kMaxPassRuns][hidden]: prefill_runs' ending runs' normed last rows (the MTP head)
   // Host USM (pipeline_prefill.cc's PfDevice::ctl reason): the host writes the pair's Controls and ids while nothing
   // runs, and the walk's attention reads pos / n_active per chunk.
-  l0::Mem ctl;       // Control [kPair]
+  l0::Mem ctl;       // Control [kPair][kMaxPassRuns]: each chunk's runs (prefill(): run 0)
   l0::Mem ids;       // u32 [kPair][cap]
   ze_command_list_handle_t bcs = nullptr;   // the copy engine's list (null: crossings on the compute list)
   std::unique_ptr<l0::Mem> hid, hslab, hctl;   // the MTP head's (make_mtp)
@@ -172,11 +183,12 @@ static_assert(gs::buffers_problem<l0::Mem, TpPfCard, TpPfDeviceSizes, TpPfHostSi
               gs::buffers_problem<l0::Mem, TpPfCard, TpPfDeviceSizes, TpPfHostSizes>());
 
 struct TpPrefill {
-  TpPrefill(l0::Context& d0, l0::Context& d1, const model::ModelDesc& d, uint32_t max_len, uint32_t cap)
+  TpPrefill(l0::Context& d0, l0::Context& d1, const model::ModelDesc& d, uint32_t max_len, uint32_t cap,
+            uint32_t kv8_len)
       : units(2 * d.layers),
         ev(d0, {&d0, &d1}, model::kTpSize * kPair * 2 * d.layers * 2) {
-    c[0] = std::make_unique<TpPfCard>(d0, d, max_len, cap);
-    c[1] = std::make_unique<TpPfCard>(d1, d, max_len, cap);
+    c[0] = std::make_unique<TpPfCard>(d0, d, max_len, cap, kv8_len);
+    c[1] = std::make_unique<TpPfCard>(d1, d, max_len, cap, kv8_len);
   }
   ~TpPrefill() {
     // Never destroy a list that waits on an event nobody will signal (prefill::Context's destructor waits without a
@@ -248,7 +260,7 @@ void TpEngine::prepare_prefill() {
   const model::ModelDesc& d = *cd(0).model.desc;
   check_prefill_chunk_cap(d, pf_cap_);
   pf_ = std::unique_ptr<TpPrefill, void (*)(TpPrefill*)>(
-      new TpPrefill(cd(0).ctx, cd(1).ctx, d, max_len_, pf_cap_), &destroy_tp_prefill);
+      new TpPrefill(cd(0).ctx, cd(1).ctx, d, max_len_, pf_cap_, slots() > 1 ? seqs_[0].len : 0), &destroy_tp_prefill);
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
     TpPfCard& k = *pf_->c[r];
     if (kv_ == KvCache::Int8) k.s.kv8_raw_buffer();   // widening scratch, at the card's 2 kv heads
@@ -266,20 +278,40 @@ void TpEngine::prepare_prefill() {
     k.s.slab_buffer();   // the l0 linears' slab: outside the first timed chunk
     k.kc.silu_table(k.cx);   // the gate||up epilogues' SiLU table, likewise
     if (mtp_) k.make_mtp(pf_cap_);
-    if (drafter_)                     // the window's tap rows
+    if (drafter_)   // the window's tap rows; several slots' runs in one call stage up to both passes' rows
       k.df_taps = std::make_unique<l0::Mem>(
           k.ctx, l0::MemKind::Device,
           tp_pf_device_sizes(d, pf_cap_, false, uint32_t(drafter_->card(r).tap_layers().size()),
-                             drafter_->card(r).window()).df_taps);
+                             slots() > 1 ? std::max(drafter_->card(r).window(), kPair * pf_cap_)
+                                         : drafter_->card(r).window()).df_taps);
     pf_int8_bytes_[r] = k.int8 ? k.int8->bytes() : 0;
     pf_bytes_[r] = k.device_bytes() - pf_int8_bytes_[r];
   }
 }
 
-// staged rows [pos, pos + n) (staging row pos - from on) projected into each card's ring half, 8 rows a
-// replay of both cards' projection lists (Engine::drafter_project_staged's fallback form; no wide projection under TP).
+// staged rows [pos, pos + n) (staging row pos - from on) projected into each card's ring half: at prefill width on
+// both cards at once (TpTapDrafter::project_wide, a chunk cap's rows a pass), else 8 rows a replay of both cards'
+// projection lists. A 2,048-row window was 256 replays, each a copy, a submit on both cards and a wait.
 void TpEngine::drafter_project_staged(uint32_t from, uint32_t pos, uint32_t n) {
   const size_t row = drafter_->card(0).tap_layers().size() * size_t(cd(0).model.desc->hidden) * 2;
+  const uint32_t cap = pf_->c[0]->s.chunk_cap();
+  const auto wide = [&](uint32_t r, uint32_t i) {
+    TpPfCard& k = *pf_->c[r];
+    return drafter_->project_wide(r, k.cx, k.kc, k.s, k.df_taps->as<uint8_t>() + size_t(pos + i - from) * row,
+                                  pos + i, std::min(cap, n - i));
+  };
+  if (wide(0, 0)) {   // the binary is there for both halves
+    wide(1, 0);
+    for (uint32_t i = cap; i < n; i += cap) {
+      wide(0, i);
+      wide(1, i);
+    }
+    for (uint32_t r = 0; r < model::kTpSize; ++r)
+      if (!pf_->c[r]->drain(ns(opt_.timeout_ms)))
+        fail("card " + std::to_string(r) + "'s drafter projection did not finish within " +
+             std::to_string(opt_.timeout_ms) + " ms");
+    return;
+  }
   for (uint32_t i = 0; i < n; i += 8) {
     const uint32_t g = std::min<uint32_t>(8, n - i);
     std::array<l0::CmdList*, model::kTpSize> lists{};
@@ -306,11 +338,13 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     if (id >= model::Qwen35::kVocab)
       throw std::runtime_error("runtime::TpEngine::prefill: id " + std::to_string(id) + " is outside the vocabulary (" +
                                std::to_string(model::Qwen35::kVocab) + " rows)");
-  const uint32_t base = cd(0).ctl->pos;
-  if (size_t(base) + ids.size() > size_t(max_len_))
+  const uint32_t base = sc(0).ctl->pos;
+  if (size_t(base) + ids.size() > size_t(max_len()))
     throw std::runtime_error("runtime::TpEngine::prefill: pos " + std::to_string(base) + " + " +
-                             std::to_string(ids.size()) + " ids exceeds max_len " + std::to_string(max_len_) +
+                             std::to_string(ids.size()) + " ids exceeds max_len " + std::to_string(max_len()) +
                              " - the KV cache and the RoPE table stop there. Start a new session with reset().");
+  // a sequence slot's pages for the call's positions, taken before a chunk writes (Engine::prefill's rule)
+  need_pages(cur_, kv_write_from(cur_), base + uint32_t(ids.size()), "prefill");
   prepare_prefill();
   // A decode step left nothing running (step_once settles both fences), so the prefill lists start on its state.
   for (uint32_t r = 0; r < model::kTpSize; ++r)
@@ -319,12 +353,25 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   TpPrefill& p = *pf_;
   const model::ModelDesc& d = *cd(0).model.desc;
   const uint32_t U = p.units;
-  const size_t row = size_t(d.hidden) * 4;
-  // the prefill GDN path reads slot 0, so a live slot left by a commit goes there first; with a hook every
-  // pair ends on the hook's stride or the prompt's end.
+  const size_t row = size_t(d.hidden) * 2;   // a crossing's row: bf16
+  // with several slots the walk is the selected slot's: its state 0, conv ring and KV pages on each card (the head's
+  // layer through the same pages).
+  Seq& sq = seq();
+  sq.kv_end = std::max(sq.kv_end, base + uint32_t(ids.size()));
+  std::array<prefill::PrefillSlot, model::kTpSize> pslot{};
+  for (uint32_t r = 0; r < model::kTpSize; ++r) {
+    pslot[r].gdn_state = sc(r).state0;
+    pslot[r].conv_ring = sc(r).ring;
+    pslot[r].pages = sc(r).bind.pages;
+    pslot[r].kv_base = sq.base;
+    pslot[r].positions = slots_layout_.total();
+  }
+  // the prefill GDN path reads slot 0, so a live slot left by a commit goes there first (and a row step's pending
+  // delta-net rows into it); with a hook every pair ends on the hook's stride or the prompt's end.
+  flush_gdn(cur_);
   if (mtp_) {
     mtp_normalise_live();
-    verify_k_ = kNoVerify;
+    seq().verify_k = kNoVerify;
   }
   // with a drafter, slot 0 holds the state the prefill reads (a deferred projection lands first), and
   // each card taps the rows of this call's last window() positions into its staging (Engine::prefill's rule: positions
@@ -335,7 +382,7 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   if (drafter_) {
     flush_projection();
     mtp_normalise_live();
-    verify_k_ = kNoVerify;
+    seq().verify_k = kNoVerify;
     df_sites = tap_sites(d, drafter_->card(0).tap_layers());
     if (!df_sites.back().empty())
       throw std::runtime_error("runtime::TpEngine::prefill: the drafter taps the last layer's output, whose fold the "
@@ -384,14 +431,14 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
               k.cx.wait_event(p.ev.handle(p.sent(1 - r, h, u - 1)));
               k.cx.wait_event(p.ev.handle(p.sent(r, h, u - 1)));
             }
-            const float* mine = k.own_of(h);
-            const float* theirs = k.land_of(h, (u - 1) & 1u);
+            const uint16_t* mine = k.own_b_of(h);
+            const uint16_t* theirs = k.land_of(h, (u - 1) & 1u);
             io.p0 = r == 0 ? mine : theirs;
             io.p1 = r == 0 ? theirs : mine;
           }
           prefill::step_tp_unit(k.cx, k.kc, k.s, card.model, max_len_, k.control(h), pp.pos[h], C, u,
                                 card.persist.gdn_state, card.persist.conv_ring, card.persist.kv_k, card.persist.kv_v,
-                                card.persist.kv_lay, io, pf_backend_, k.int8.get());
+                                card.persist.kv_lay, io, pf_backend_, k.int8.get(), slots() > 1 ? &pslot[r] : nullptr);
           // a mixer unit's fold left layer u / 2 - 1's output in resid - its taps of the window's rows.
           if (drafter_ && u % 2 == 0 && pp.pos[h] + C > df_from) {
             const uint32_t r0 = df_from > pp.pos[h] ? df_from - pp.pos[h] : 0;
@@ -401,15 +448,19 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
               k.cx.copy_2d(k.df_taps->as<uint8_t>() + (size_t(pp.pos[h] + r0 - df_from) * nt + t) * trow, nt * trow,
                            static_cast<const uint8_t*>(k.resid(h)) + size_t(r0) * trow, trow, trow, C - r0);
           }
-          if (!cross) continue;
+          // the half rounded to the bf16 words that cross and fold (the timing seam rounds them too)
           if (u + 1 < U || mtp_) {   // with the head the last unit's every row crosses too
-            k.send(peer.land_of(h, u & 1u), k.own_of(h), size_t(C) * row, p.ev.handle(p.ready(r, h, u)),
-                   p.ev.handle(p.sent(r, h, u)));
+            prefill::tp_pack(k.cx, k.kc, k.s, k.own_of(h), k.own_b_of(h), C);
+            if (cross)
+              k.send(peer.land_of(h, u & 1u), k.own_b_of(h), size_t(C) * row, p.ev.handle(p.ready(r, h, u)),
+                     p.ev.handle(p.sent(r, h, u)));
           } else if (last_pair && h == last_h) {
             // The last unit: only the head's row crosses.
             const size_t at = size_t(C - 1) * d.hidden;
-            k.send(peer.land_of(h, u & 1u) + at, k.own_of(h) + at, row, p.ev.handle(p.ready(r, h, u)),
-                   p.ev.handle(p.sent(r, h, u)));
+            prefill::tp_pack(k.cx, k.kc, k.s, k.own_of(h) + at, k.own_b_of(h) + at, 1);
+            if (cross)
+              k.send(peer.land_of(h, u & 1u) + at, k.own_b_of(h) + at, row, p.ev.handle(p.ready(r, h, u)),
+                     p.ev.handle(p.sent(r, h, u)));
           }
         }
     if (mtp_) {
@@ -424,10 +475,10 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
             k.cx.wait_event(p.ev.handle(p.sent(r, h, U - 1)));
           }
           const uint32_t C = pp.rows[h], pos = pp.pos[h];
-          const float* mine = k.own_of(h);
-          const float* theirs = k.land_of(h, (U - 1) & 1u);
+          const uint16_t* mine = k.own_b_of(h);
+          const uint16_t* theirs = k.land_of(h, (U - 1) & 1u);
           uint16_t* hid = k.hid->as<uint16_t>();
-          k.cx.copy(hid, card.mtp->hh.ptr(), hrow);   // h_{pos-1} into row 0
+          k.cx.copy(hid, sc(r).hh, hrow);   // h_{pos-1} into row 0
           prefill::step_tp_final(k.cx, k.kc, k.s, card.model, r == 0 ? mine : theirs, r == 0 ? theirs : mine,
                                  k.resid(h), hid, C);
           void* hctl[TpPfCard::kHeadPasses] = {nullptr, nullptr};
@@ -443,8 +494,8 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
           }
           const MtpBuffers& m = *card.mtp;
           prefill::step_tp_mtp_kv(k.cx, k.kc, k.s, card.model, model::qwen38(), hctl, *k.hslab, k.ids_of(h), pos, C,
-                                  hid, m.kv_lay.layer(m.kv_k.ptr(), m.kv_v.ptr(), 0));
-          k.cx.copy(card.mtp->hh.ptr(), hid + size_t(C) * d.hidden, hrow);   // h_{end-1}: the next chunk's row 0
+                                  hid, m.kv_lay.layer(m.kv_k.ptr(), m.kv_v.ptr(), 0), sc(r).bind.pages);
+          k.cx.copy(sc(r).hh, hid + size_t(C) * d.hidden, hrow);   // h_{end-1}: the next chunk's row 0
         }
     }
     if (last_pair) {
@@ -455,8 +506,8 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
       const size_t at = size_t(C - 1) * d.hidden;
       const uint32_t rows = cd(0).model.linears.at({loader::kTopLevel, model::LinearId::LmHead}).shape.N;
       for (uint32_t r = 0; r < model::kTpSize; ++r) {
-        cd(r).ctl->pos = base + uint32_t(ids.size()) - 1;
-        cd(r).ctl->n_active = 1;
+        sc(r).ctl->pos = base + uint32_t(ids.size()) - 1;
+        sc(r).ctl->n_active = 1;
       }
       for (uint32_t r = 0; r < model::kTpSize; ++r) {
         TpPfCard& k = *p.c[r];
@@ -464,11 +515,11 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
           k.cx.wait_event(p.ev.handle(p.sent(1 - r, last_h, U - 1)));
           k.cx.wait_event(p.ev.handle(p.sent(r, last_h, U - 1)));
         }
-        const float* mine = k.own_of(last_h) + at;
-        const float* theirs = k.land_of(last_h, (U - 1) & 1u) + at;
+        const uint16_t* mine = k.own_b_of(last_h) + at;
+        const uint16_t* theirs = k.land_of(last_h, (U - 1) & 1u) + at;
         const uint32_t first = r * rows;
         const uint32_t used = d.vocab_used > first ? std::min(rows, d.vocab_used - first) : 0;
-        prefill::step_tp_head(k.cx, k.kc, k.s, cd(r).model, cd(r).ctl, r == 0 ? mine : theirs,
+        prefill::step_tp_head(k.cx, k.kc, k.s, cd(r).model, sc(r).ctl, r == 0 ? mine : theirs,
                               r == 0 ? theirs : mine, static_cast<uint8_t*>(k.resid(last_h)) + at * 2, used, first,
                               mtp_ ? k.hid->as<uint16_t>() + size_t(C) * d.hidden : nullptr);
         // The card's half into decode's logits too, where read_logits_into gathers it: a sampled request draws its
@@ -493,17 +544,311 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     }
     if (hooked && !last_pair && end % kBlock == 0) {
       for (uint32_t r = 0; r < model::kTpSize; ++r) {
-        cd(r).ctl->pos = end;
-        cd(r).ctl->n_active = 0;
+        sc(r).ctl->pos = end;
+        sc(r).ctl->n_active = 0;
       }
       block_hook_(end, true);
     }
   }
-  merge_heads();
+  merge(*sc(0).ctl, *sc(1).ctl, sc(0).ctl->n_active);
   if (hooked) {
     const uint32_t end = base + uint32_t(ids.size());
     block_hook_(end, end % kBlock == 0);
   }
+}
+
+void TpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
+  auto bad = [](const std::string& what) { throw std::runtime_error("runtime::TpEngine::prefill_runs: " + what); };
+  if (broken_) throw std::runtime_error("tensor parallel: a crossing failed earlier in this session; reset() first");
+  if (runs.empty() || runs.size() > kMaxPassRuns)
+    bad(std::to_string(runs.size()) + " runs (1 to " + std::to_string(kMaxPassRuns) + ")");
+  if (block_hook_) bad("a block hook is set (each run ends at its snapshot point; the caller stores after the call)");
+  const uint32_t cap = pf_cap_;
+  const size_t K = runs.size();
+  std::vector<uint32_t> base(K);
+  uint32_t total = 0;
+  for (size_t k = 0; k < K; ++k) {
+    const PrefillRunIn& r = runs[k];
+    if (r.n == 0 || r.ids == nullptr || r.slot >= slots()) bad("a run without ids, or of no slot");
+    for (size_t j = 0; j < k; ++j)
+      if (runs[j].slot == r.slot) bad("slot " + std::to_string(r.slot) + " has two runs");
+    for (uint32_t i = 0; i < r.n; ++i)
+      if (r.ids[i] >= model::Qwen35::kVocab) bad("id " + std::to_string(r.ids[i]) + " is outside the vocabulary");
+    select(r.slot);
+    base[k] = sc(0).ctl->pos;
+    if (size_t(base[k]) + r.n > size_t(max_len()))
+      bad("slot " + std::to_string(r.slot) + ": pos " + std::to_string(base[k]) + " + " + std::to_string(r.n) +
+          " ids exceeds its " + std::to_string(max_len()) + " positions");
+    need_pages(cur_, kv_write_from(cur_), base[k] + r.n, "prefill");   // before the call writes
+    total += r.n;
+  }
+  if (total > kPair * cap) bad(std::to_string(total) + " rows exceed two passes of " + std::to_string(cap));
+  prepare_prefill();
+  for (uint32_t r = 0; r < model::kTpSize; ++r)
+    if (!settle(r)) fail("card " + std::to_string(r) + "'s last decode step is still running");
+  TpPrefill& p = *pf_;
+  const model::ModelDesc& d = *cd(0).model.desc;
+  const uint32_t U = p.units;
+  const size_t row = size_t(d.hidden) * 2;   // a crossing's row: bf16
+
+  // The passes: one run cut into prefill()'s pair; several fill pass A in order (the run that does not fit splits
+  // on the 64-grid, its rest at the head of the runs it leaves for pass B), then pass B.
+  struct Part {
+    uint32_t k, pos, rows, row0;
+  };
+  std::array<std::vector<Part>, kPair> parts;
+  if (K == 1) {
+    const std::vector<std::array<uint32_t, 2>> ch = tp_prefill_chunks(base[0], runs[0].n, cap);
+    for (uint32_t h = 0; h < ch.size(); ++h) parts[h].push_back({0, ch[h][0], ch[h][1], 0});
+  } else {
+    uint32_t fill[kPair] = {0, 0};
+    for (uint32_t k = 0; k < K; ++k) {
+      uint32_t pos = base[k], left = runs[k].n;
+      uint32_t a = std::min(left, cap - fill[0]);
+      if (a < left) a = a / 64 * 64;
+      if (a != 0) {
+        parts[0].push_back({k, pos, a, fill[0]});
+        fill[0] += a;
+        pos += a;
+        left -= a;
+      }
+      if (left != 0) {
+        if (fill[1] + left > cap) bad("the runs do not fit two passes of " + std::to_string(cap) + " rows");
+        parts[1].push_back({k, pos, left, fill[1]});
+        fill[1] += left;
+      }
+    }
+  }
+  const uint32_t n_ch = parts[1].empty() ? 1 : 2;
+  auto rows_of = [&](uint32_t h) { return parts[h].back().row0 + parts[h].back().rows; };
+  // where each run's last part is: its pass and rows
+  std::vector<std::pair<uint32_t, uint32_t>> last_at(K);   // (pass, part index)
+  for (uint32_t h = 0; h < n_ch; ++h)
+    for (uint32_t j = 0; j < parts[h].size(); ++j) last_at[parts[h][j].k] = {h, j};
+
+  // Per run what prefill() does before its pairs, on its slot: its written bound, its live GDN slot into state 0, the
+  // head's normalised state, the drafter's deferred projection.
+  std::vector<std::array<prefill::PrefillSlot, model::kTpSize>> pslot(K);
+  for (uint32_t k = 0; k < K; ++k) {
+    select(runs[k].slot);
+    Seq& sq = seq();
+    sq.kv_end = std::max(sq.kv_end, base[k] + runs[k].n);
+    for (uint32_t r = 0; r < model::kTpSize; ++r) {
+      pslot[k][r].gdn_state = sc(r).state0;
+      pslot[k][r].conv_ring = sc(r).ring;
+      pslot[k][r].pages = sc(r).bind.pages;
+      pslot[k][r].kv_base = sq.base;
+      pslot[k][r].positions = slots_layout_.total();
+    }
+    flush_gdn(cur_);
+    if (mtp_) {
+      mtp_normalise_live();
+      seq().verify_k = kNoVerify;
+    }
+    if (drafter_) {
+      flush_projection();
+      mtp_normalise_live();
+      seq().verify_k = kNoVerify;
+    }
+  }
+  // the drafter: each run's rows inside its window of its end, staged run after run
+  std::vector<std::vector<uint32_t>> df_sites;
+  std::vector<uint32_t> df_from(K, 0), stage0(K, 0);
+  if (drafter_) {
+    df_sites = tap_sites(d, drafter_->card(0).tap_layers());
+    if (!df_sites.back().empty()) bad("the drafter taps the last layer's output - not built");
+    const uint64_t w = drafter_->card(0).window();
+    uint32_t at = 0;
+    for (uint32_t k = 0; k < K; ++k) {
+      const uint64_t end = uint64_t(base[k]) + runs[k].n;
+      df_from[k] = uint32_t(end > w ? std::max<uint64_t>(base[k], end - w) : base[k]);
+      stage0[k] = at;
+      at += uint32_t(end - df_from[k]);
+    }
+  }
+
+  // Both cards' lists are idle: the call's events, each part's Control and ids.
+  p.reset_events();
+  std::array<std::array<std::vector<prefill::PassRun>, kPair>, model::kTpSize> pass;
+  for (uint32_t r = 0; r < model::kTpSize; ++r)
+    for (uint32_t h = 0; h < n_ch; ++h) {
+      TpPfCard& k = *p.c[r];
+      for (uint32_t j = 0; j < parts[h].size(); ++j) {
+        const Part& t = parts[h][j];
+        Control* c = k.control(h, j);
+        c->pos = t.pos;
+        c->n_active = t.rows;
+        std::memcpy(k.ids_of(h) + t.row0, runs[t.k].ids + (t.pos - base[t.k]), size_t(t.rows) * 4);
+        pass[r][h].push_back(prefill::PassRun{t.row0, t.rows, t.pos, c, slots() > 1 ? &pslot[t.k][r] : nullptr,
+                                              nullptr});
+      }
+    }
+  // the last unit's halves cross for every row with the MTP head, else for each ending run's head row: one run's head
+  // row alone (prefill()'s), several runs' whole pass
+  bool ends[kPair] = {false, false};
+  for (uint32_t k = 0; k < K; ++k)
+    if (runs[k].last) ends[last_at[k].first] = true;
+  p.in_flight = true;
+  for (uint32_t u = 0; u < U; ++u)
+    for (uint32_t h = 0; h < n_ch; ++h)
+      for (uint32_t r = 0; r < model::kTpSize; ++r) {
+        TpPfCard& k = *p.c[r];
+        TpPfCard& peer = *p.c[1 - r];
+        Card& card = cd(r);
+        const uint32_t C = rows_of(h);
+        prefill::TpUnitIo io;
+        io.ids = k.ids_of(h);
+        io.resid = k.resid(h);
+        io.own = k.own_of(h);
+        const bool cross = !opt_.prefill_timing_no_crossing;
+        if (u > 0) {
+          if (cross) {
+            k.cx.wait_event(p.ev.handle(p.sent(1 - r, h, u - 1)));
+            k.cx.wait_event(p.ev.handle(p.sent(r, h, u - 1)));
+          }
+          const uint16_t* mine = k.own_b_of(h);
+          const uint16_t* theirs = k.land_of(h, (u - 1) & 1u);
+          io.p0 = r == 0 ? mine : theirs;
+          io.p1 = r == 0 ? theirs : mine;
+        }
+        prefill::step_tp_unit(k.cx, k.kc, k.s, card.model, max_len_, pass[r][h], u, card.persist.gdn_state,
+                              card.persist.conv_ring, card.persist.kv_k, card.persist.kv_v, card.persist.kv_lay, io,
+                              pf_backend_, k.int8.get());
+        // a mixer unit's fold left layer u / 2 - 1's output in resid - each part's taps of its run's window rows.
+        if (drafter_ && u % 2 == 0)
+          for (const Part& t : parts[h]) {
+            if (t.pos + t.rows <= df_from[t.k]) continue;
+            const uint32_t r0 = df_from[t.k] > t.pos ? df_from[t.k] - t.pos : 0;
+            const uint32_t nt = uint32_t(drafter_->card(r).tap_layers().size());
+            const size_t trow = size_t(d.hidden) * 2;
+            const size_t srow = size_t(stage0[t.k]) + (t.pos + r0 - df_from[t.k]);
+            for (uint32_t tap : df_sites.at(u / 2))
+              k.cx.copy_2d(k.df_taps->as<uint8_t>() + (srow * nt + tap) * trow, nt * trow,
+                           static_cast<const uint8_t*>(k.resid(h)) + size_t(t.row0 + r0) * trow, trow, trow,
+                           t.rows - r0);
+          }
+        if (u + 1 < U || mtp_ || (K > 1 && ends[h])) {
+          prefill::tp_pack(k.cx, k.kc, k.s, k.own_of(h), k.own_b_of(h), C);
+          if (cross)
+            k.send(peer.land_of(h, u & 1u), k.own_b_of(h), size_t(C) * row, p.ev.handle(p.ready(r, h, u)),
+                   p.ev.handle(p.sent(r, h, u)));
+        } else if (ends[h]) {   // one run: only its head row crosses (prefill()'s)
+          const size_t at = size_t(C - 1) * d.hidden;
+          prefill::tp_pack(k.cx, k.kc, k.s, k.own_of(h) + at, k.own_b_of(h) + at, 1);
+          if (cross)
+            k.send(peer.land_of(h, u & 1u) + at, k.own_b_of(h) + at, row, p.ev.handle(p.ready(r, h, u)),
+                   p.ev.handle(p.sent(r, h, u)));
+        }
+      }
+  if (mtp_) {
+    // each card's MTP tail, pass after pass: every part's fold and final norm into its own hidden rows (row 0 its
+    // h_{pos-1}), then each part's head KV on its slot and its last hidden back into the slot's hh row 0; an ending
+    // run's normed last row kept in head_rows.
+    const size_t hrow = size_t(d.hidden) * 2;
+    for (uint32_t h = 0; h < n_ch; ++h)
+      for (uint32_t r = 0; r < model::kTpSize; ++r) {
+        TpPfCard& k = *p.c[r];
+        Card& card = cd(r);
+        if (!opt_.prefill_timing_no_crossing) {
+          k.cx.wait_event(p.ev.handle(p.sent(1 - r, h, U - 1)));
+          k.cx.wait_event(p.ev.handle(p.sent(r, h, U - 1)));
+        }
+        const uint16_t* mine = k.own_b_of(h);
+        const uint16_t* theirs = k.land_of(h, (U - 1) & 1u);
+        auto hid_of = [&](uint32_t j) { return k.hid->as<uint16_t>() + (size_t(parts[h][j].row0) + j) * d.hidden; };
+        for (uint32_t j = 0; j < parts[h].size(); ++j) {
+          const Part& t = parts[h][j];
+          const size_t at = size_t(t.row0) * d.hidden;
+          k.cx.copy(hid_of(j), seqs_[runs[t.k].slot].card[r].hh, hrow);   // h_{pos-1} into the part's row 0
+          prefill::step_tp_final(k.cx, k.kc, k.s, card.model, (r == 0 ? mine : theirs) + at,
+                                 (r == 0 ? theirs : mine) + at, static_cast<uint8_t*>(k.resid(h)) + at * 2, hid_of(j),
+                                 t.rows);
+        }
+        for (uint32_t j = 0; j < parts[h].size(); ++j) {
+          const Part& t = parts[h][j];
+          SlotCard& slot = seqs_[runs[t.k].slot].card[r];
+          void* hctl[TpPfCard::kHeadPasses] = {nullptr, nullptr};
+          const uint32_t passes = prefill::tp_mtp_kv_passes(t.pos, t.rows, k.s);
+          if (passes > TpPfCard::kHeadPasses)
+            fail("the MTP head's prefill needs " + std::to_string(passes) + " passes a chunk (built for " +
+                 std::to_string(TpPfCard::kHeadPasses) + ")");
+          for (uint32_t q = 0; q < passes; ++q) {
+            Control* c = k.head_ctl(h, q, j);
+            c->pos = (t.pos == 0 ? 0 : t.pos - 1) + q * prefill::tp_mtp_kv_pass(k.s);
+            c->n_active = std::min(prefill::tp_mtp_kv_pass(k.s),
+                                   prefill::mtp_kv_rows(t.pos, t.rows) - q * prefill::tp_mtp_kv_pass(k.s));
+            hctl[q] = c;
+          }
+          const MtpBuffers& m = *card.mtp;
+          prefill::step_tp_mtp_kv(k.cx, k.kc, k.s, card.model, model::qwen38(), hctl, *k.hslab, k.ids_of(h) + t.row0,
+                                  t.pos, t.rows, hid_of(j), m.kv_lay.layer(m.kv_k.ptr(), m.kv_v.ptr(), 0),
+                                  slot.bind.pages);
+          k.cx.copy(slot.hh, hid_of(j) + size_t(t.rows) * d.hidden, hrow);   // h_{end-1}: the next chunk's row 0
+          if (runs[t.k].last && last_at[t.k] == std::pair<uint32_t, uint32_t>{h, j})
+            k.cx.copy(k.head_rows.as<uint8_t>() + t.k * hrow, hid_of(j) + size_t(t.rows) * d.hidden, hrow);
+        }
+      }
+  }
+  for (uint32_t r = 0; r < model::kTpSize; ++r)
+    if (!p.c[r]->drain(ns(opt_.timeout_ms))) {
+      p.release();
+      p.c[1 - r]->drain(ns(opt_.timeout_ms));
+      p.c[r]->drain(ns(opt_.timeout_ms));
+      fail("card " + std::to_string(r) + "'s prefill of a pass did not finish within " +
+           std::to_string(opt_.timeout_ms) + " ms");
+    }
+  p.in_flight = false;
+  if (pass_heads_.size() != slots()) pass_heads_.assign(slots(), PassHead{});
+  for (uint32_t k = 0; k < K; ++k) {
+    select(runs[k].slot);
+    const uint32_t end = base[k] + runs[k].n;
+    if (drafter_ && end > df_from[k])   // the run's staged rows into both ring halves
+      drafter_project_staged(df_from[k] - stage0[k], df_from[k], end - df_from[k]);
+    const auto [h, j] = last_at[k];
+    if (runs[k].last) {
+      pass_heads_[runs[k].slot] = PassHead{true, end, h, parts[h][j].row0 + parts[h][j].rows - 1, k};
+    } else {   // where prefill()'s head leaves the slot
+      for (uint32_t r = 0; r < model::kTpSize; ++r) {
+        sc(r).ctl->pos = end;
+        sc(r).ctl->n_active = 1;
+      }
+      pass_heads_[runs[k].slot] = PassHead{};
+    }
+  }
+}
+
+void TpEngine::prefill_head(uint32_t slot) {
+  PassHead h = pass_heads_.at(slot);
+  if (!h.on)
+    throw std::logic_error("runtime::TpEngine::prefill_head: slot " + std::to_string(slot) +
+                           " has no ending run from the last prefill_runs");
+  pass_heads_[slot] = PassHead{};
+  select(slot);
+  TpPrefill& p = *pf_;
+  const model::ModelDesc& d = *cd(0).model.desc;
+  const uint32_t U = p.units;
+  const size_t at = size_t(h.row) * d.hidden;
+  const uint32_t rows = cd(0).model.linears.at({loader::kTopLevel, model::LinearId::LmHead}).shape.N;
+  // prefill()'s head: pos = the last position, n_active 1 (tp_argmax_stage2 leaves pos = the end); its fold and norm
+  // from the pass's halves at the run's last row, or with the MTP head its normed row.
+  for (uint32_t r = 0; r < model::kTpSize; ++r) {
+    sc(r).ctl->pos = h.end - 1;
+    sc(r).ctl->n_active = 1;
+  }
+  for (uint32_t r = 0; r < model::kTpSize; ++r) {
+    TpPfCard& k = *p.c[r];
+    const uint16_t* mine = k.own_b_of(h.pass) + at;
+    const uint16_t* theirs = k.land_of(h.pass, (U - 1) & 1u) + at;
+    const uint32_t first = r * rows;
+    const uint32_t used = d.vocab_used > first ? std::min(rows, d.vocab_used - first) : 0;
+    prefill::step_tp_head(k.cx, k.kc, k.s, cd(r).model, sc(r).ctl, r == 0 ? mine : theirs, r == 0 ? theirs : mine,
+                          static_cast<uint8_t*>(k.resid(h.pass)) + at * 2, used, first,
+                          mtp_ ? k.head_rows.as<uint16_t>() + size_t(h.k) * d.hidden : nullptr);
+    k.cx.copy(cd(r).buffers.logits.ptr(), k.s.logits.ptr(), size_t(rows) * sizeof(float));
+  }
+  for (uint32_t r = 0; r < model::kTpSize; ++r)
+    if (!p.c[r]->drain(ns(opt_.timeout_ms))) fail("card " + std::to_string(r) + "'s prompt head did not finish");
+  merge(*sc(0).ctl, *sc(1).ctl, sc(0).ctl->n_active);
 }
 
 }  // namespace runtime

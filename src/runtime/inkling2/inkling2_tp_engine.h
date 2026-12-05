@@ -3,6 +3,7 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 #include "l0/cmdlist.h"
@@ -34,6 +35,14 @@ namespace runtime::inkling2 {
 // The prefix cache: each card's own tensors in Engine's host order, card 0's then card 1's half - the halves of the
 // caches, rings and k / v histories; the replicated tensors (the attention and MLP convolution histories, the
 // drafter's caches and taps) once, card 0's on save, written to both on load. A tp entry is not a one-card entry.
+//
+// **Several requests** (`--max-num-seqs N`, the pool constructor): each card's Engine in its pool form - the card's
+// heads of every page, its half of each request's rings and k / v histories, the attention and MLP histories whole -
+// and both cards' pools driven by the same calls in the same order, so their page tables stay equal (a request's
+// pages are the same pages on both cards). Every call of the one-request engine acts on the selected request (select,
+// both cards) with that request's own lists; verify_rows submits both cards' row step at once (Engine::rows_step)
+// and holds the rows' ids equal. Each request drafts with its own pass (the DFlash 2 head splits over the cards: no
+// batched draft).
 class TpEngine {
  public:
   // card1 is a view of card0's context; throws unless each card can write the other's memory.
@@ -42,12 +51,24 @@ class TpEngine {
            uint32_t timeout_ms = 30000, uint32_t prefill_timeout_ms = 120000)
       pre(prefill_rows <= kPrefillRows)
       pre(!int8_pass || kv8);
+  // Several requests on the cards' KV page pools (tp_pool_that_fits): pool.seqs requests, each up to pool.cap.
+  TpEngine(l0::Context& card0, l0::Context& card1, const loader::Inkling2Checkpoint& checkpoint, const PoolShape& pool,
+           bool draft, uint32_t prefill_rows = 0, bool kv8 = false, bool int8_pass = false,
+           uint32_t timeout_ms = 30000, uint32_t prefill_timeout_ms = 120000)
+      pre(pool.seqs >= 2 && pool.seqs <= kMaxTpSeqs && prefill_rows <= kPrefillRows)
+      pre(!int8_pass || kv8);
   ~TpEngine();
   void reset();
   uint32_t append(uint32_t token);
   uint32_t prefill(std::span<const uint32_t> ids, uint32_t chunk)
       pre(pending() == 0 && !ids.empty() && ids.size() <= max_len() - position())
       pre(chunk > 0 && chunk <= prefill_rows_);
+  // Several requests' prompt rows in one call of two chunks in flight (Engine::prefill_runs' contract on both cards):
+  // the runs fill the first chunk (at most chunk_rows(prefill_rows()) rows; the run that does not fit splits on the
+  // 64-grid, its rest first in the second), then the second. One run is prefill() of its ids.
+  using PrefillRunIn = Engine::PrefillRunIn;
+  void prefill_runs(std::span<const PrefillRunIn> runs);
+  uint32_t prefill_head(uint32_t slot);
   void read_prefill_logits(std::span<float> out) pre(prefill_logits_ && out.size() == model::Inkling2Desc::vocab_used);
   std::span<const uint32_t> verify(std::span<const uint32_t> tokens);
   void commit(uint32_t rows);
@@ -82,6 +103,36 @@ class TpEngine {
   uint32_t position() const { return lead().committed_; }
   uint32_t max_len() const { return lead().max_len_; }
   uint32_t pending() const { return lead().pending_; }
+
+  // Several requests (Engine's calls, on both cards): the selected request, the pools, a row step.
+  uint32_t slots() const { return lead().slots(); }
+  void select(uint32_t slot) pre(slot < slots());
+  uint32_t selected() const { return lead().selected(); }
+  uint32_t kv_pool_pages() const { return lead().kv_pool_pages(); }
+  uint32_t pages_free() const { return lead().pages_free(); }
+  uint32_t pages_held(uint32_t slot) const { return lead().pages_held(slot); }
+  bool take_pages(uint32_t upto);
+  bool share_page(uint32_t slot, uint32_t index, uint32_t from);
+  using RowRun = Engine::RowRun;
+  using DraftRun = Engine::DraftRun;
+  std::span<const uint32_t> verify_rows(std::span<const RowRun> runs);
+  void read_row_logits(uint32_t row, std::span<float> out) { lead().read_row_logits(row, out); }
+  // Engine::draft_rows on both cards: every run's block in one batched draft list a card, the head's halves merged
+  // through one all-reduce row; both cards' drafts held equal.
+  bool batched_draft() const { return lead().batched_draft(); }
+  void draft_rows(std::span<const DraftRun> runs);
+  static constexpr uint32_t kMaxRows = kRows;
+  uint32_t max_rows() const { return lead().max_rows(); }
+  uint32_t max_draft() const { return kRows - 1; }
+  uint32_t slot_len(uint32_t) const { return max_len(); }
+  uint32_t pos() const { return position(); }
+  uint32_t max_verify_k() const { return lead().max_verify_k(); }
+  l0::Context& context() { return lead().ctx_; }
+  // card c's device page table, every request's row (both cards' equal: tests)
+  std::vector<uint32_t> page_table(uint32_t card) const pre(card < 2);
+  // Tests: the next submission leaves card `card`'s list out, so the other card's first all-reduce waits for a part
+  // that never comes (a failed crossing).
+  void drop_next(uint32_t card) pre(card < 2) { drop_ = int(card); }
   // The prompt pass's chunk: two chunks in flight need several a prompt, so 2,048 rows, and 4,096 from 8k on, where
   // the wider chunk's own speed wins (measured at 16k: 5,896 -> 6,384 t/s). prefill() takes at most this.
   static uint32_t chunk_rows(size_t prompt) { return prompt >= 2 * size_t(kPrefillRows) ? kPrefillRows : 2048; }
@@ -102,6 +153,19 @@ class TpEngine {
   void check_crossings(const char* what);
   [[noreturn]] void fail(const std::string& what);
   void set_position(uint32_t committed, uint32_t pending);
+  // Several requests: every card's last row step committed and the selected request's pages up to `upto` taken, the
+  // same on both cards (their pools are driven alike); throws with nothing written when the pool cannot cover them.
+  void prepare(uint32_t upto, const char* what, uint32_t from);
+  void prepare(uint32_t upto, const char* what) { prepare(upto, what, position()); }
+  // both cards' list slots for the selected request (Engine's, swapped by select)
+  std::unique_ptr<l0::CmdList>& target(uint32_t r, uint32_t m) { return cards_[r]->target_[0][0][m - 1]; }
+  std::unique_ptr<l0::CmdList>& commit_list(uint32_t r, uint32_t m, uint32_t rows) {
+    return cards_[r]->commits_[m - 1][rows - 1];
+  }
+  // the pool form's constructor and today's: max_len, or the pool (seqs 0: one request)
+  TpEngine(l0::Context& card0, l0::Context& card1, const loader::Inkling2Checkpoint& checkpoint, uint32_t max_len,
+           const PoolShape& pool, bool draft, uint32_t prefill_rows, bool kv8, bool int8_pass, uint32_t timeout_ms,
+           uint32_t prefill_timeout_ms);
   // Each card's snapshot runs in the host order: f(card, tensor, run, again). Card 1's runs of the replicated tensors
   // are left out (`both`: given too, as `again` after card 0's run of the same bytes - a load writes them twice).
   template <class F>
@@ -116,12 +180,26 @@ class TpEngine {
   // reading Shared state words cost ~0.15 ms a step in page migrations)
   std::array<std::unique_ptr<l0::Mem>, 2> state_host_;
   SideThread side_;   // card 1's submits
-  std::array<std::array<std::unique_ptr<l0::CmdList>, kRows>, 2> target_;
-  std::array<std::array<std::array<std::unique_ptr<l0::CmdList>, kRows>, kRows>, 2> commits_;
-  std::array<std::array<std::unique_ptr<l0::CmdList>, kRows - 1>, 2> rounds_;
-  std::array<std::unique_ptr<l0::CmdList>, 2> plain_;
+  const PoolShape pool_;
   bool prefill_logits_ = false, broken_ = false;
+  // prefill_runs' ending runs, for prefill_head: each slot's prompt end, its chunk and row (walked: the single run's
+  // head ran in its walk, `first` its id)
+  struct PassHead {
+    uint32_t end = 0, chunk = 0, row = UINT32_MAX, first = 0;
+    bool walked = false;
+  };
+  std::vector<PassHead> pass_heads_;
+  int drop_ = -1;
+  // Several requests: after a failed crossing every request is reset before the cards' crossing state restarts
+  // (the requests still to reset); each card's state is invalid until then.
+  std::vector<bool> lost_;
   BlockHook block_hook_;
+  // the other requests' prefill_logits_ / block_hook_ while one is selected
+  struct Seq {
+    bool prefill_logits = false;
+    BlockHook block_hook;
+  };
+  std::vector<Seq> seqs_;
   // The prompt pass's lists (engine members: their events outlive each prompt and are host-reset by the next) and
   // its events, grown to the longest prompt.
   std::array<std::unique_ptr<l0::CmdList>, 2> compute_, copy_;

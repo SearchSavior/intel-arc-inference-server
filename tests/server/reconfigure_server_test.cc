@@ -2,8 +2,14 @@
 // refusals (a non-object body, a server that switches nothing), each key applied or refused with its reason, the
 // proposer switched off and back on through the adapter, and every arm's reply the same bytes as before the switch.
 // POST /v1/control/reset: the engine's reset_to_load, the next reply the same bytes, refused while a request runs.
+// A server of several requests (the scheduler over MockBatchEngine): the proposer, the prompt-chunk width,
+// --spec-fixed-k and the prefix cache's size switched once the running request has finished, every slot back to its
+// loaded state, the reply the same bytes; reset there; the server's own keys refused on a server of one request.
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -31,6 +37,8 @@ struct Flags {
   [[=Help("bf16|int8", "")]] std::string kv_cache;
   [[=Help("auto|L", "")]] std::string max_len = "auto";
   [[=Help("auto|gpu|cpu", "")]] std::string host_experts = "auto";
+  [[=Help("N", "")]] Arg<uint32_t> max_num_seqs{1};
+  [[=Help("l0|l0-int8", "")]] Arg<std::string> prefill_backend;
 };
 
 server::Options base() {
@@ -47,8 +55,8 @@ httplib::Result post(server::Server& s, const std::string& path, const std::stri
   return client.Post(path, body, "application/json");
 }
 
-std::string complete(server::Server& s) {
-  const json body = {{"model", "mock-model"}, {"prompt", "one two three"}, {"max_tokens", 12}};
+std::string complete(server::Server& s, const std::string& prompt = "one two three") {
+  const json body = {{"model", "mock-model"}, {"prompt", prompt}, {"max_tokens", 12}};
   const auto r = post(s, "/v1/completions", body.dump());
   CHECK(r);
   CHECK_EQ(r->status, 200);
@@ -229,6 +237,177 @@ void reset_to_load() {
   std::printf("reset: the engine's reset_to_load, the next reply the same bytes; refused (409) while a request runs\n");
 }
 
+struct MallocAlloc : server::HostAlloc {
+  void* alloc(size_t n) override { return std::malloc(n); }
+  void free(void* p, size_t) override { std::free(p); }
+};
+
+// The prompt chunks (one per "prefill s:n" entry) the engine saw from event `from` on.
+std::vector<uint32_t> chunks(const MockBatchEngine& e, size_t from) {
+  std::vector<uint32_t> out;
+  for (size_t i = from; i < e.events.size(); ++i) {
+    const std::string& ev = e.events[i];
+    if (!ev.starts_with("prefill ")) continue;
+    for (size_t at = ev.find(':'); at != std::string::npos; at = ev.find(':', at + 1))
+      out.push_back(uint32_t(std::stoul(ev.substr(at + 1))));
+  }
+  return out;
+}
+
+// The engine's last calls were every slot's reset (its reset_to_load), the scheduler started again idle.
+bool ends_as_loaded(const MockBatchEngine& e) {
+  const size_t n = e.events.size();
+  return n >= 2 && e.events[n - 2] == "reset 0 @0" && e.events[n - 1] == "reset 1 @0";
+}
+
+json reconfigure(server::Server& s, const std::string& body) {
+  const auto r = post(s, "/v1/control/reconfigure", body);
+  CHECK(r);
+  CHECK_EQ(r->status, 200);
+  return json::parse(r->body);
+}
+
+// A server of several requests as b70-serve's one card with slots: two slots, a 256-row prompt pass, MTP K 3, a 1 GiB
+// prefix cache.
+void several_requests() {
+  MockTok tok;
+  MockTemplate tmpl;
+  MockEngine first;   // the serial view (its properties only)
+  MockBatchEngine eng(2, 2048);
+  eng.pass = 256;
+  eng.spec = 3;
+  MallocAlloc alloc;
+  server::Options o = base();
+  o.mtp_auto = true;
+  o.mtp_adaptive.max_k = 3;
+  o.prefix_cache_bytes = size_t(1) << 30;
+  o.prefix_alloc = &alloc;
+  cli::InPlace in;
+  in.spec = "mtp";
+  in.spec_max = 3;
+  in.host_experts_why = "it is for another model";
+  in.set_proposer = [&](uint32_t k, bool on) { eng.spec = on ? k : 0; };
+  o.reconfigure = cli::reconfigure<Flags>(in, o);
+  server::Server s({tok, tmpl, first}, o, &eng);
+  CHECK(s.start());
+  std::string prompt;
+  for (int i = 0; i < 600; ++i) prompt += "w" + std::to_string(i % 40) + " ";
+  const std::string drafted = complete(s, prompt);
+  for (uint32_t n : chunks(eng, 0)) CHECK(n <= 256U);
+
+  // the turn: a running request finishes first (no step after the reply), the next one waits for the switch
+  eng.step_us = 20000;
+  const uint64_t steps_before = eng.steps.load();
+  std::thread running([&] { CHECK(complete(s, prompt) == drafted); });
+  while (eng.steps.load() == steps_before) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  const json j = reconfigure(s, R"({"spec": "off", "prefill-chunk": 64, "spec-fixed-k": true, "prefix-cache-gb": 0,
+                                    "max-num-seqs": 4, "prefill-backend": "l0-int8"})");
+  const uint64_t steps_at_reply = eng.steps.load();
+  running.join();
+  CHECK_EQ(eng.steps.load(), steps_at_reply);
+  eng.step_us = 0;
+  CHECK_EQ(j.at("applied").size(), size_t(4));
+  CHECK(j.at("applied")[0] == (json{{"setting", "spec"}, {"from", "mtp"}, {"to", "off"}}));
+  CHECK(j.at("applied")[1] == (json{{"setting", "prefix-cache-gb"}, {"from", "1"}, {"to", "0"}}));
+  CHECK(j.at("applied")[2] == (json{{"setting", "prefill-chunk"}, {"from", "auto"}, {"to", "64"}}));
+  CHECK(j.at("applied")[3] == (json{{"setting", "spec-fixed-k"}, {"from", "off"}, {"to", "on"}}));
+  CHECK_EQ(j.at("refused").size(), size_t(2));
+  CHECK(j.at("refused")[0].at("reason") == "needs a restart: it changes the memory plan");
+  CHECK(j.at("refused")[1].at("setting") == "prefill-backend");
+  CHECK_EQ(eng.spec, 0U);
+  CHECK(ends_as_loaded(eng));
+  const size_t after = eng.events.size();
+  CHECK(complete(s, prompt) == drafted);
+  const std::vector<uint32_t> narrow = chunks(eng, after);
+  CHECK(narrow.size() >= 10U);
+  for (uint32_t n : narrow) CHECK(n <= 64U);
+  for (size_t i = after; i < eng.events.size(); ++i) CHECK(!eng.events[i].starts_with("spec"));   // off: plain steps
+
+  // back on, K fixed at 3 every iteration
+  const json on = reconfigure(s, R"({"spec": "mtp", "prefill-chunk": "auto"})");
+  CHECK_EQ(on.at("applied").size(), size_t(2));
+  CHECK_EQ(eng.spec, 3U);
+  const size_t spec_from = eng.events.size();
+  CHECK(complete(s, prompt) == drafted);
+  size_t spec_steps = 0, full = 0;   // every iteration drafts 3 (but where the request's end cuts it)
+  for (size_t i = spec_from; i < eng.events.size(); ++i)
+    if (eng.events[i].starts_with("spec ")) {
+      ++spec_steps;
+      full += eng.events[i].ends_with(":3");
+    }
+  CHECK(spec_steps > 0U);
+  CHECK(full + 1 >= spec_steps);
+  for (uint32_t n : chunks(eng, spec_from)) CHECK(n > 64U || n == 600 % 256);
+
+  const json bad = reconfigure(s, R"({"prefill-chunk": 100, "prefix-cache-gb": 2, "spec-fixed-k": "maybe"})");
+  CHECK(bad.at("applied").empty());
+  std::vector<std::string> why;
+  for (const json& x : bad.at("refused")) why.push_back(x.at("setting").get<std::string>() + ": " + x.at("reason").get<std::string>());
+  CHECK_EQ(why.size(), size_t(3));
+  CHECK(why[0] == "prefix-cache-gb: this server set aside 1 GiB of pinned host memory at startup; a larger cache needs a "
+                  "restart");
+  CHECK(why[1] == "prefill-chunk: --prefill-chunk 100: a multiple of 64 up to the 256 rows the engine planned");
+  CHECK(why[2] == "spec-fixed-k: expects true or false (on / off)");
+
+  (void)complete(s, prompt);
+  CHECK(!ends_as_loaded(eng));
+  const auto r = post(s, "/v1/control/reset", "");
+  CHECK(r);
+  CHECK_EQ(r->status, 200);
+  CHECK(ends_as_loaded(eng));
+  CHECK(complete(s, prompt) == drafted);
+  s.stop();
+
+  // the width at startup: refused unless a multiple of 64 within the pass
+  server::Options wide = base();
+  wide.prefill_chunk = 512;
+  bool threw = false;
+  try {
+    server::Server w({tok, tmpl, first}, wide, &eng);
+  } catch (const std::invalid_argument& e) {
+    threw = std::string(e.what()).find("up to the 256 rows") != std::string::npos;
+  }
+  CHECK(threw);
+  std::printf("several requests: spec mtp -> off -> mtp, prompt chunks 256 -> 64 -> 256, K fixed at 3, the prefix "
+              "cache 1 -> 0 GiB, after the running request and with every slot as loaded, every reply the same bytes; "
+              "reset; restart keys and bad values refused\n");
+}
+
+// A server of one request: the prompt-chunk width and --spec-fixed-k are several requests' (refused, and
+// --prefill-chunk at startup); the prefix cache's size switches within what it started with.
+void one_request_own_keys() {
+  MockTok tok;
+  MockTemplate tmpl;
+  MockEngine engine;
+  engine.script = tok.encode("w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12");
+  cli::InPlace in;
+  in.set_proposer = [](uint32_t, bool) {};
+  server::Options o = base();
+  o.reconfigure = cli::reconfigure<Flags>(in, o);
+  server::Server s({tok, tmpl, engine}, o);
+  CHECK(s.start());
+  const json j = reconfigure(s, R"({"prefill-chunk": 64, "spec-fixed-k": true, "prefix-cache-gb": 4})");
+  CHECK(j.at("applied").empty());
+  CHECK_EQ(j.at("refused").size(), size_t(3));
+  CHECK(j.at("refused")[0].at("reason") == "this server started with the prefix cache off and set aside no pinned host "
+                                           "memory for it; a cache needs a restart");
+  CHECK(j.at("refused")[1].at("reason") == "switches in place on a server of several requests only; this one serves one "
+                                           "at a time");
+  CHECK(j.at("refused")[2].at("setting") == "spec-fixed-k");
+  s.stop();
+  server::Options chunked = base();
+  chunked.prefill_chunk = 256;
+  bool threw = false;
+  try {
+    server::Server c({tok, tmpl, engine}, chunked);
+  } catch (const std::invalid_argument&) {
+    threw = true;
+  }
+  CHECK(threw);
+  std::printf("one request: prefill-chunk and spec-fixed-k refused (and --prefill-chunk at startup), a prefix cache "
+              "larger than the started one refused\n");
+}
+
 }  // namespace
 
 int main() {
@@ -237,5 +416,7 @@ int main() {
   switch_spec();
   switch_spec_inkling();
   reset_to_load();
+  several_requests();
+  one_request_own_keys();
   return 0;
 }

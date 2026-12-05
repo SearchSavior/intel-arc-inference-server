@@ -131,8 +131,8 @@
 #ifndef SPLIT
 #define SPLIT 0
 #endif
-#if SPLIT && (!PAIR || SLIDING || EXP2)
-#error "kol_pf_attn SPLIT: the full layers' PAIR form, natural exp"
+#if SPLIT && (!PAIR || (SLIDING && !defined(BATCH_ROWS)) || EXP2)
+#error "kol_pf_attn SPLIT: the full layers' PAIR form (a row step's: the window visits too), natural exp"
 #endif
 // VERIFY=1: the SPLIT form as a decode list's verify attention at depth - pos and the rows read
 // from the Control block (ctrl[CTRL_POS], ctrl[CTRL_NACT], at most 16 rows: one row group), the span from pos and
@@ -143,6 +143,51 @@
 #endif
 #if VERIFY && (!SPLIT || !defined(CTRL_POS) || !defined(CTRL_NACT))
 #error "kol_pf_attn VERIFY: the SPLIT form, with CTRL_POS and CTRL_NACT"
+#endif
+// KV_PAGED (Inkling's full visits, the bound PAIR forms; the KV page in positions, runtime::kKvPage; undefined on every
+// other command line): Kc / Vc (and KV8's Ks / Vs) are the visit's whole page pool and `pages` (the last argument) the
+// request's page table - key t is cache row pages[t / KV_PAGED] x KV_PAGED + t % KV_PAGED. A KT tile is KT aligned
+// keys, so it never crosses a page: each tile looks its page up once and reads its rows through the unmoved bases,
+// the surfaces ending at the page's last key below depth. Every tile, value and order is the contiguous build's.
+// BATCH_ROWS (Inkling's row steps of several requests; undefined elsewhere): the VERIFY form over a row step's rows,
+// the row table `rows` (runtime::BatchRowTable, BROW_* words) and the rings' request stride after `part`. Grid x is the
+// step's runs: work-group x takes the x-th maximal run of one request (kol_attn.cl's walk) - its rows at consecutive
+// positions from its first row's, its keys its request's (SLIDING: its ring at Kc / Vc + request x ring_stride; full:
+// its pages from pages + kv_base / KV_PAGED) - and a work-group past the step's runs returns. The run's keys from its
+// first row's window (full: 0) to its last row split into the grid's spans of whole tiles, ceil(tiles / spans) each, so
+// a row's partials depend on its run alone (bitwise in any step); the partials and the merge are VERIFY's at the step's
+// rows (n_active), a row at its step row. The bound, window, relative bias and masks are the prompt flash's.
+#if defined(BATCH_ROWS) && (!VERIFY || !defined(BROW_WORDS) || (!SLIDING && !defined(KV_PAGED)))
+#error "kol_pf_attn BATCH_ROWS: the VERIFY form, the row table's BROW_* words, the full visits paged"
+#endif
+// QSPLIT (the row step's forms, bf16 K2D / KV8_SHARE; undefined elsewhere): q as hi + lo, hi = rne_bf16(q), lo =
+// rne_bf16(q - hi), two DPAS a dim atom (hi first) - ~16 significant bits of q against bf16's 8 (attn_verify_dpas.cl's
+// QSPLIT). A row step's rows are scored this way at every depth: against the one-request decode attention's fp32 q,
+// the outputs' cosine 1 - 2e-7 with one bf16 q, 1 - 2e-10 with the halves (inkling2_pool_kernels_test).
+#ifndef QSPLIT
+#define QSPLIT 0
+#endif
+#if QSPLIT && (KV8_I8S || !(PAIR_K2D || KV8_SHARE))
+#error "kol_pf_attn QSPLIT: the bf16 K2D and KV8_SHARE PAIR forms"
+#endif
+// A row step's run is at most 8 rows (runtime::inkling2::kRows): its work-groups walk row block 0 only (RBS 1) - half
+// the DPAS, q and relative bias work of the 16-row form (4 requests x 2 rows at 4,096 positions: with both row blocks
+// the row step's 48 visits lost to kol_attn's row form, 5.12 -> 5.89 ms; with one, 20 window + 4 full visits 2.68 ->
+// 1.81 ms).
+#ifdef BATCH_ROWS
+#define RBS 1u
+#else
+#define RBS 2u                /* the work-group's row blocks of 8 rows */
+#endif
+#ifdef BATCH_ROWS
+#define ROWA(x) (m0 + (x))   /* the step's row of the run's row x */
+#define PART_N n_act
+#else
+#define ROWA(x) (x)
+#define PART_N C
+#endif
+#if defined(KV_PAGED) && (!PAIR || SLIDING || KV_PAGED % KT != 0 || (KV8 ? !KV8_SHARE : !(PAIR_K2D && PAIR_V2D)))
+#error "kol_pf_attn KV_PAGED: the full layers' bound PAIR forms (K2D / V2D, KV8_SHARE), whole tiles a page"
 #endif
 #define GQA (Q_HEADS / KV_HEADS)
 #define SG 16
@@ -214,8 +259,14 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
                                 __global const float* restrict sinks, __global const float* restrict gate
 #if VERIFY
                                 , __global float* restrict part
+#ifdef BATCH_ROWS
+                                , __global const uint* restrict rows, uint ring_stride
+#endif
 #elif SPLIT
                                 , uint span, __global float* restrict part
+#endif
+#ifdef KV_PAGED
+                                , __global const uint* restrict pages
 #endif
                                 ) {
   const uint s = get_sub_group_id(), l = get_sub_group_local_id();
@@ -224,14 +275,36 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
 #if SPLIT
   const uint span_i = get_group_id(2) / (GQA / HPW), spans = get_num_groups(2) / (GQA / HPW);
   const uint h = j * GQA + get_group_id(2) % (GQA / HPW) * HPW + hp;   // q head
-#if VERIFY
+#ifdef BATCH_ROWS
+  const uint n_act = min(ctrl[CTRL_NACT], 16u);
+  uint m0 = 0;
+  for (uint z = get_group_id(0); z > 0 && m0 < n_act; --z) {
+    const uint rq = rows[m0 * BROW_WORDS + BROW_SLOT];
+    do ++m0; while (m0 < n_act && rows[m0 * BROW_WORDS + BROW_SLOT] == rq);
+  }
+  if (m0 >= n_act) return;                                              // uniform over the work-group
+  const uint req = rows[m0 * BROW_WORDS + BROW_SLOT];
+  uint C = 1;                                                           // the run's rows
+  while (C < 8u * RBS && m0 + C < n_act && rows[(m0 + C) * BROW_WORDS + BROW_SLOT] == req) ++C;
+  const uint pos = rows[m0 * BROW_WORDS + BROW_POS];
+#if SLIDING
+  Kc += (size_t)req * ring_stride;
+  Vc += (size_t)req * ring_stride;
+#else
+  pages += rows[m0 * BROW_WORDS + BROW_KVB] / KV_PAGED;
+#endif
+#elif VERIFY
   const uint pos = ctrl[CTRL_POS], C = min(ctrl[CTRL_NACT], 16u), span = pos / spans / 64u * 64u;
 #endif
 #else
   const uint h = j * GQA + get_group_id(2) * HPW + hp;                  // q head
 #endif
+#ifdef BATCH_ROWS
+  const uint r0 = 0u;
+#else
   const uint r0 = get_group_id(0) * 16u;                                // first of 16 rows
   if (r0 >= C) return;                                                  // uniform over the work-group
+#endif
   const uint depth = pos + C;
   const uint p0 = pos + r0;                                             // row block rb starts at p0 + 8 rb
 #if SLIDING
@@ -239,7 +312,19 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
 #define KROW(t) ((t) & (uint)(RING - 1))
 #else
   const uint tstart = 0u;
+#ifdef KV_PAGED
+#define KROW(t) ((t) + kdelta)
+#else
 #define KROW(t) (t)
+#endif
+#endif
+// A full layer's K / V surface height (its rows past depth read as zeros) and a key's scale row.
+#ifdef KV_PAGED
+#define KDEPTH kv_h
+#define KSROW(x) ((x) + kdelta)
+#else
+#define KDEPTH (int)depth
+#define KSROW(x) x
 #endif
   __local float smax[HPW * 32];      // [pair][k][16 rows]: the tile's row maxima of key half k
   __local float sbuf[HPW * 1280];    // [pair]: sa, then sp
@@ -265,18 +350,21 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
 #else
   // Q, 16 rows x 128 dims: qa[rb][kk].s_r = q[r0 + 8 rb + r][h][16 kk + lane].
   short8 qa[2][NDA];
+#if QSPLIT
+  short8 ql[2][NDA];   // q's lo halves, as qa
+#endif
 #endif
   float8 m[2], lsum[2] = {(float8)(1.0f), (float8)(1.0f)};
   float rqv[2][8];   // row 8 rb + r's relative query, lane d holding component d
 #pragma unroll
-  for (uint rb = 0; rb < 2u; ++rb) {
+  for (uint rb = 0; rb < RBS; ++rb) {
 #if KV8_I8S
     ushort qw[NDA / 2][8];
     float qsv[8];
 #pragma unroll
     for (uint r = 0; r < 8; ++r) {
       const uint row = min(r0 + 8u * rb + r, C - 1u);
-      const __global float* qr = Q + ((size_t)row * Q_HEADS + h) * HD + 2u * l;
+      const __global float* qr = Q + ((size_t)ROWA(row) * Q_HEADS + h) * HD + 2u * l;
       float qv[NDA];
       float amax = 0.0f;
 #pragma unroll
@@ -302,20 +390,30 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
 #pragma unroll
     for (uint kk = 0; kk < NDA; ++kk) {
       ushort t[8];
+#if QSPLIT
+      ushort tl[8];
+#endif
 #pragma unroll
       for (uint r = 0; r < 8; ++r) {
         const uint row = min(r0 + 8u * rb + r, C - 1u);
-        t[r] = rne_bf16(Q[((size_t)row * Q_HEADS + h) * HD + 16u * kk + l]);
+        const float qv = Q[((size_t)ROWA(row) * Q_HEADS + h) * HD + 16u * kk + l];
+        t[r] = rne_bf16(qv);
+#if QSPLIT
+        tl[r] = rne_bf16(qv - bf16f(t[r]));
+#endif
       }
       qa[rb][kk] = as_short8(vload8(0, t));
+#if QSPLIT
+      ql[rb][kk] = as_short8(vload8(0, tl));
+#endif
     }
 #endif
     float sink[8];
 #pragma unroll
     for (uint r = 0; r < 8; ++r) {
       const uint row = min(r0 + 8u * rb + r, C - 1u);
-      sink[r] = sinks[(size_t)row * 64 + h];
-      rqv[rb][r] = relative[((size_t)row * Q_HEADS + h) * 16 + l];
+      sink[r] = sinks[(size_t)ROWA(row) * 64 + h];
+      rqv[rb][r] = relative[((size_t)ROWA(row) * Q_HEADS + h) * 16 + l];
     }
 #if SPLIT
     m[rb] = (float8)(-INFINITY);
@@ -326,11 +424,14 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
   }
   float8 o[2][NDA / 2];
 #pragma unroll
-  for (uint rb = 0; rb < 2u; ++rb)
+  for (uint rb = 0; rb < RBS; ++rb)
 #pragma unroll
     for (uint dd = 0; dd < NDA / 2; ++dd) o[rb][dd] = (float8)(0.0f);
   const uint last = min(depth, p0 + 16u);
 #if SPLIT
+#ifdef BATCH_ROWS
+  const uint span = ((last - tstart + KT - 1u) / KT + spans - 1u) / spans * KT;
+#endif
   const uint t_first = tstart + span_i * span, t_end = span_i + 1u == spans ? last : min(last, t_first + span);
 #else
   const uint t_first = tstart, t_end = last;
@@ -350,6 +451,8 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
   }
 #undef PAIR_TILE_BIAS
 #undef KROW
+#undef KDEPTH
+#undef KSROW
 #if KV8_SHARE
 #undef KV8_UNIT
 #endif
@@ -361,7 +464,7 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
 #if SPLIT
   // This span's partials, rows below C: O by its dim atoms, m and l by sub-group 0's lane 0.
 #pragma unroll
-  for (uint rb = 0; rb < 2u; ++rb) {
+  for (uint rb = 0; rb < RBS; ++rb) {
     const uint rr = r0 + 8u * rb;
     if (rr >= C) break;
     float mv[8], lv[8];
@@ -374,14 +477,14 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
       for (uint r = 0; r < 8; ++r) {
         const uint row = rr + r;
         if (row >= C) break;
-        part[(((size_t)span_i * C + row) * Q_HEADS + h) * (HD + 2) + 2u + 16u * (4u * k + dd) + l] = wv[r];
+        part[(((size_t)span_i * PART_N + ROWA(row)) * Q_HEADS + h) * (HD + 2) + 2u + 16u * (4u * k + dd) + l] = wv[r];
       }
     }
     if (k == 0 && l == 0)
       for (uint r = 0; r < 8; ++r) {
         const uint row = rr + r;
         if (row >= C) break;
-        __global float* p = part + (((size_t)span_i * C + row) * Q_HEADS + h) * (HD + 2);
+        __global float* p = part + (((size_t)span_i * PART_N + ROWA(row)) * Q_HEADS + h) * (HD + 2);
         p[0] = mv[r];
         p[1] = lv[r];
       }
@@ -391,7 +494,7 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
   // dim-atom stages 16 and 32 here, 64 with the other half through SLM, x 1/8, the gate.
   float8 u[2][NDA / 2];
 #pragma unroll
-  for (uint rb = 0; rb < 2u; ++rb) {
+  for (uint rb = 0; rb < RBS; ++rb) {
     const float8 ls = vload8(0, sl + hp * 16u + 8u * rb);
 #pragma unroll
     for (uint dd = 0; dd < NDA / 2; ++dd) {
@@ -425,7 +528,7 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
   }
   // The halves meet one row block at a time in the walk's SLM (sa / sp, free now): [k][dd][r * 16 + lane].
 #pragma unroll
-  for (uint rb = 0; rb < 2u; ++rb) {
+  for (uint rb = 0; rb < RBS; ++rb) {
     const uint rr = r0 + 8u * rb;
     if (rb) barrier(CLK_LOCAL_MEM_FENCE);                               // row block 0's reads are done
 #pragma unroll
@@ -449,7 +552,7 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
   }
 #else
 #pragma unroll
-  for (uint rb = 0; rb < 2u; ++rb) {
+  for (uint rb = 0; rb < RBS; ++rb) {
     const uint rr = r0 + 8u * rb;
     if (rr >= C) break;                                                 // a block wholly past C is not written
     const float8 ls = vload8(0, sl + hp * 16u + 8u * rb);

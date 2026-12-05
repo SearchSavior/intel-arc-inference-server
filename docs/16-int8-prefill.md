@@ -217,8 +217,11 @@ flip, and on Ornith it is slower than the bf16 pass. More generally the int8 pat
 reference than bf16's, which is why it is never the default.
 
 Everything else works on either prefill backend: flash attention and 128k context, prefix caching, MTP and the other
-proposers (DFlash, prompt lookup), and `--parallel pp`, which splits the prefill across both cards. On one card Qwen3.8 prefills in 4096-row chunks where the memory plan has room, with 2048-row
-chunks over a prompt's last 6,144 to 8,191 positions; that applies to both backends.
+proposers (DFlash, prompt lookup), and `--parallel pp`, which splits the prefill across both cards. On one card Qwen3.8 prefills in 4096-row chunks where the memory plan has room (`--max-len auto` sizes the
+context for them on both backends), and both passes run them to the prompt's end, so a follow-up turn restarts at
+most 4095 positions back. `l0-int8` requantises the weights once a chunk, so a 4k prompt in two 2048-row chunks paid
+it twice (a cold 4k prompt's first token 1.49 -> 1.33 s, 32k 13.61 -> 12.45 s at 4096 rows); the bf16 pass gains less
+(4k 2.18 -> 2.04 s, 16k and 32k level).
 
 Short prompts have their own kernels on both backends: prefix caching and the short-chunk kernels remove the fixed
 cost a short prompt once paid (see [12-kernels.md](12-kernels.md), "Short chunks").

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bitset>
+#include <cstring>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -20,7 +21,8 @@ namespace {
 using D = model::Inkling2Desc;
 namespace k = kernels::inkling2;
 constexpr size_t f32 = sizeof(float), bf16 = sizeof(uint16_t);
-const std::string glue(k::kGlue), prep(std::string(k::kPrep) + "_FUSED"), root(model::kInkling2Prefix);
+const std::string glue(k::kGlue), wide_glue(k::kWideGlue), prep(std::string(k::kPrep) + "_FUSED"),
+    root(model::kInkling2Prefix);
 const std::string controller_glue(k::kControllerGlue), split_glue(k::kSplitGlue);
 const std::string draft_glue(k::kDraftRecurrent), draft_prep(k::kDraftPrep);
 namespace kd = kernels::dflash;
@@ -51,17 +53,88 @@ Engine::Engine(l0::Context& ctx, const loader::Inkling2Checkpoint& checkpoint, u
   loaded();
 }
 
+Engine::Engine(l0::Context& ctx, const loader::Inkling2Checkpoint& checkpoint, const PoolShape& pool, bool draft,
+               uint32_t prefill_rows, bool kv8, bool int8_pass)
+    : Engine(ctx, checkpoint, pool.cap, draft, prefill_rows, kv8, int8_pass, Stage{}, checkpoint.layout(), Tp{}, pool) {
+  buffers_.upload(ctx_, checkpoint);
+  loaded();
+}
+
 Engine::Engine(l0::Context& ctx, const loader::Inkling2Checkpoint& checkpoint, uint32_t max_len, bool draft,
                uint32_t prefill_rows, bool kv8, bool int8_pass, const Stage& stage,
-               const loader::Inkling2WeightLayout& layout, const Tp& tp)
+               const loader::Inkling2WeightLayout& layout, const Tp& tp, const PoolShape& pool)
     : ctx_(ctx), desc_(checkpoint.desc()), weights_(layout), max_len_(max_len), prefill_rows_(prefill_rows),
       kv8_(kv8), int8_pass_(int8_pass), stage_(stage), tp_(tp), share_(stage_share(desc_, weights_, stage)),
-      buffers_(ctx, sizes(desc_, weights_, max_len, draft, prefill_rows, kv8, int8_pass, stage, tp), weights_, share_),
-      ctrl_(static_cast<Control*>(buffers_.persistent.control.ptr())), queue_(ctx) {}
+      buffers_(ctx, pool.seqs > 1 ? pool_sizes(desc_, weights_, pool, draft, prefill_rows, kv8, int8_pass, tp)
+                                  : sizes(desc_, weights_, max_len, draft, prefill_rows, kv8, int8_pass, stage, tp),
+               weights_, share_),
+      ctrl_(static_cast<Control*>(buffers_.persistent.control.ptr())), queue_(ctx), kv_rows_(max_len) {
+  if (pool.seqs > 1) {
+    const uint32_t n = pool.seqs;
+    const auto& p = buffers_.persistent;
+    seqs_.resize(n);
+    pool_.emplace(pool.pages, n, kv_pages(pool.cap));
+    cap_pages_ = kv_pages(pool.cap);
+    kv_rows_ = pool.pages * kKvPage;
+    pages_.assign(size_t(n) * cap_pages_, 0u);
+    ring_stride_ = p.ring_k.size() / n;
+    conv_kv_stride_ = p.conv_k.size() / n;
+    conv_h_stride_ = p.conv_attn.size() / n;
+    if (buffers_.draft.draft_ring_k) draft_ring_stride_ = buffers_.draft.draft_ring_k->size() / n;
+    rows_ctrl_ = static_cast<Control*>(p.control.ptr()) + n;
+    rows_io_ = static_cast<StepIo*>(buffers_.scratch.step_io->ptr()) + n;
+    rows_host_ = reinterpret_cast<BatchRow*>(rows_io_ + 1);
+    rows_wide_ = reinterpret_cast<uint32_t*>(rows_host_ + sizeof(BatchRowTable) / sizeof(BatchRow));
+    if (draft) draft_table_ = rows_wide_ + 2 * kStepRows;
+    contract_assert(!draft || n <= kDraftSeqs);   // the drafter's tables hold kDraftSeqs requests
+  }
+  bind(0);
+}
+
+void Engine::bind(uint32_t slot) {
+  auto* dctl = buffers_.draft.draft_control ? static_cast<std::byte*>(buffers_.draft.draft_control->ptr()) : nullptr;
+  const size_t dctl_bytes = buffers_.draft.draft_control ? buffers_.draft.draft_control->size() / slots() : 0;
+  ctrl_ = static_cast<Control*>(buffers_.persistent.control.ptr()) + slot;
+  view_ = {ctrl_,
+           slot * ring_stride_,
+           slot * conv_kv_stride_,
+           slot * conv_h_stride_,
+           slot * draft_ring_stride_,
+           dctl ? dctl + slot * dctl_bytes : nullptr,
+           static_cast<StepIo*>(buffers_.scratch.step_io->ptr()) + slot,
+           pool_ ? static_cast<const uint32_t*>(buffers_.persistent.page_table->ptr()) + size_t(slot) * cap_pages_
+                 : nullptr};
+}
+
+void Engine::swap_seq(Seq& q) {
+  std::swap(target_, q.target);
+  std::swap(draft_list_, q.draft_list);
+  std::swap(plain_, q.plain);
+  std::swap(commits_, q.commits);
+  std::swap(rounds_, q.rounds);
+  std::swap(deep_rounds_, q.deep_rounds);
+  std::swap(target_launches_, q.target_launches);
+  std::swap(commit_launches_, q.commit_launches);
+  std::swap(committed_, q.committed);
+  std::swap(pending_, q.pending);
+  std::swap(written_, q.written);
+  std::swap(prefill_logits_, q.prefill_logits);
+  std::swap(row_run_, q.row_run);
+  std::swap(block_hook_, q.block_hook);
+}
+
+void Engine::select(uint32_t slot) {
+  if (slot == cur_) return;
+  swap_seq(seqs_[cur_]);   // the selected request's state into its Seq, then the next one's out of its own
+  cur_ = slot;
+  swap_seq(seqs_[slot]);
+  bind(slot);
+}
 
 void Engine::loaded() {
   if (stage_.head()) build_candidate_head();
   if (int8_pass_ && prefill_rows_) rotate_int8_linears();
+  if (buffers_.weights.prompt_experts) make_s4_experts();
   reset();
 }
 
@@ -104,11 +177,153 @@ void Engine::rotate_int8_linears() {
   contract_assert(offset == buffers_.weights.prompt_int8->size());
 }
 
+// Two cards' int8 pass: each held NVFP4 layer's expert gate||up rotated and requantised to s4 once (ink_s4_weight, a
+// step every kPrefillExpertS4Step k), from the NVFP4 blocks decode keeps reading.
+void Engine::make_s4_experts() {
+  auto list = l0::CmdList::immediate(ctx_);
+  auto* base = static_cast<std::byte*>(buffers_.weights.prompt_experts->ptr());
+  const std::string rot = "ink_int8_K" + std::to_string(D::hidden);
+  auto it = modules_.find(rot);
+  if (it == modules_.end()) it = add_module(rot);
+  auto k = it->second->kernel("ink_s4_weight");
+  k.group_size(16);
+  size_t offset = 0;
+  for (uint32_t l = 0; l < D::layers; ++l) {
+    if (!share_.layers[l] || desc_.expert_format[l] != common::ExpertFpFormat::Nvfp4) continue;
+    k.arg_ptr(0, weight(model::inkling2_layer_prefix(l) + "mlp.experts.w13_weight"));
+    k.arg_ptr(1, base + offset);
+    k.arg(2, 2 * tp_.inter());
+    k.arg(3, k::kPrefillExpertS4Step);
+    list.launch(k, 2 * tp_.inter(), D::experts);
+    s4_experts_[l] = base + offset;
+    offset += size_t(D::experts) * s4_expert_bytes(tp_);
+  }
+  contract_assert(offset == buffers_.weights.prompt_experts->size());
+}
+
 void Engine::reset() {
   queue_.synchronize();
-  buffers_.zero(ctx_, written_, max_len_, share_.full);
+  if (!pool_) {
+    buffers_.zero(ctx_, written_, max_len_, share_.full);
+  } else {
+    drop_row_run();
+    flush_rows();
+    if (written_ == UINT32_MAX) {   // the first reset: every buffer (the allocations' contents are unknown)
+      zero_all();
+    } else {
+      zero_slot();
+    }
+  }
   committed_ = pending_ = written_ = 0;
   prefill_logits_ = false;
+}
+
+// The selected request's state zeroed and its pages given back: the rings, histories, Control, drafter rings and
+// draft control in its parts of their buffers; on each page that returns to the free list, the rows below its
+// written bound (KvPool::release) in every full visit's K / V (and scales).
+void Engine::zero_slot() {
+  auto list = l0::CmdList::immediate(ctx_);
+  const auto& p = buffers_.persistent;
+  const auto& d = buffers_.draft;
+  list.fill(at(p.ring_k, view_.ring), 0, ring_stride_);
+  list.fill(at(p.ring_v, view_.ring), 0, ring_stride_);
+  for (const l0::Mem* m : {&p.conv_k, &p.conv_v}) list.fill(at(*m, view_.conv_kv), 0, conv_kv_stride_);
+  for (const l0::Mem* m : {&p.conv_attn, &p.conv_mlp}) list.fill(at(*m, view_.conv_h), 0, conv_h_stride_);
+  std::memset(ctrl_, 0, sizeof(Control));
+  if (d.draft_ring_k) {
+    list.fill(at(*d.draft_ring_k, view_.draft_ring), 0, draft_ring_stride_);
+    list.fill(at(*d.draft_ring_v, view_.draft_ring), 0, draft_ring_stride_);
+  }
+  if (view_.dctl) std::memset(view_.dctl, 0, d.draft_control->size() / slots());
+  const uint32_t held = pages_held(cur_);
+  const uint32_t bound = uint32_t(std::min<uint64_t>(written_, uint64_t(held) * kKvPage));
+  const size_t row = kv8_ ? tp_.kv_n() : tp_.kv_n() * bf16, scale_row = size_t(tp_.kv_heads()) * bf16;
+  for (const KvPool::Zero& z : pool_->release(cur_, bound))
+    for (uint32_t v = 0; v < share_.full; ++v) {
+      const size_t first = size_t(v) * kv_rows_ + size_t(z.page) * kKvPage;
+      list.fill(at(p.full_k, first * row), 0, z.rows * row);
+      list.fill(at(p.full_v, first * row), 0, z.rows * row);
+      if (kv8_) {
+        list.fill(at(*p.full_k_scale, first * scale_row), 0, z.rows * scale_row);
+        list.fill(at(*p.full_v_scale, first * scale_row), 0, z.rows * scale_row);
+      }
+    }
+  if (held) {
+    std::fill_n(pages_.begin() + size_t(cur_) * cap_pages_, held, 0u);
+    write_table(cur_, 0, held);
+  }
+}
+
+void Engine::write_table(uint32_t slot, uint32_t index, uint32_t n) {
+  const size_t first = size_t(slot) * cap_pages_ + index;
+  const auto& held = pool_->pages_of(slot);
+  for (uint32_t i = 0; i < n && index + i < held.size(); ++i) pages_[first + i] = held[index + i];
+  auto list = l0::CmdList::immediate(ctx_);
+  list.copy(static_cast<uint32_t*>(buffers_.persistent.page_table->ptr()) + first, pages_.data() + first,
+            size_t(n) * sizeof(uint32_t));
+}
+
+void Engine::copy_rows(uint32_t src_row, uint32_t dst_row, uint32_t n) {
+  auto list = l0::CmdList::immediate(ctx_);
+  const auto& p = buffers_.persistent;
+  const size_t row = kv8_ ? tp_.kv_n() : tp_.kv_n() * bf16, scale_row = size_t(tp_.kv_heads()) * bf16;
+  for (uint32_t v = 0; v < share_.full; ++v) {
+    const size_t s = size_t(v) * kv_rows_ + src_row, d = size_t(v) * kv_rows_ + dst_row;
+    list.copy(at(p.full_k, d * row), at(p.full_k, s * row), size_t(n) * row);
+    list.copy(at(p.full_v, d * row), at(p.full_v, s * row), size_t(n) * row);
+    if (kv8_) {
+      list.copy(at(*p.full_k_scale, d * scale_row), at(*p.full_k_scale, s * scale_row), size_t(n) * scale_row);
+      list.copy(at(*p.full_v_scale, d * scale_row), at(*p.full_v_scale, s * scale_row), size_t(n) * scale_row);
+    }
+  }
+}
+
+void Engine::zero_all() {
+  buffers_.zero(ctx_, UINT32_MAX, kv_rows_, share_.full);
+  auto list = l0::CmdList::immediate(ctx_);
+  list.fill(buffers_.persistent.page_table->ptr(), 0, buffers_.persistent.page_table->size());
+  std::fill(pages_.begin(), pages_.end(), 0u);
+  for (auto& q : seqs_) q.written = 0;
+}
+
+bool Engine::take_pages(uint32_t upto, uint32_t from) {
+  const auto& held = pool_->pages_of(cur_);
+  const uint32_t before = uint32_t(held.size()), want = kv_pages(upto);
+  // all or nothing: the new pages and a fresh page for each shared one the write reaches
+  if (want > pool_->max_pages()) return false;
+  uint32_t need = want > before ? want - before : 0;
+  for (uint32_t i = from / kKvPage; i < std::min(before, want); ++i) need += pool_->refs(held[i]) > 1;
+  if (need > pool_->pages_free()) return false;
+  if (!pool_->take(cur_, upto)) return false;
+  const uint32_t now = pages_held(cur_);
+  if (now != before) write_table(cur_, before, now - before);
+  // a shared page this request will write becomes its own: a fresh page with its rows below the request's position
+  // copied, its table entry swapped; the other holders keep the old one.
+  for (uint32_t i = from / kKvPage; i < std::min(before, kv_pages(upto)); ++i) {
+    uint32_t old = 0, fresh = 0;
+    const bool made = pool_->make_private(cur_, i, &old, &fresh);
+    contract_assert(made);   // its page counted above
+    if (old == fresh) continue;
+    const uint32_t keep = from > i * kKvPage ? std::min(from - i * kKvPage, kKvPage) : 0;
+    if (keep) copy_rows(old * kKvPage, fresh * kKvPage, keep);
+    write_table(cur_, i, 1);
+  }
+  return true;
+}
+
+bool Engine::share_page(uint32_t slot, uint32_t index, uint32_t from) {
+  if (from == slot || pages_held(slot) != index || pages_held(from) <= index) return false;
+  pool_->share(slot, index, from);
+  write_table(slot, index, 1);
+  return true;
+}
+
+void Engine::need_pages(uint32_t upto, const char* what, uint32_t from) {
+  if (!pool_ || take_pages(upto, from)) return;
+  throw std::runtime_error(std::string("Inkling ") + what + ": the KV pool has no free page for request " +
+                           std::to_string(cur_) + "'s positions up to " + std::to_string(upto) + " (" +
+                           std::to_string(pool_->pages_total()) + " pages, " + std::to_string(pool_->pages_free()) +
+                           " free) - nothing was written");
 }
 
 Engine::Modules::iterator Engine::add_module(const std::string& name) {
@@ -128,9 +343,9 @@ void Engine::linear(l0::CmdList& list, const std::string& name, uint32_t rows, c
     const uint32_t slices = kd::int4_slices(w.K, w.N);
     const auto* packed = at(mem, w.offset);
     const auto kind = kernels::gemv_kind(rows);
-    const bool sm = kind == kernels::LinearKind::SmallM && kernels::small_m_tuning(w.K, w.N, slices, 1);
-    launch(list, kd::linear_variant(2, rows, w.K, w.N, kind), sm ? "gemm_sm" : "gemv", 64, w.N / 64, slices, packed,
-           packed, input, output);
+    const auto* t = kind == kernels::LinearKind::SmallM ? kernels::small_m_tuning(w.K, w.N, slices, 1) : nullptr;
+    launch(list, kd::linear_variant(2, rows, w.K, w.N, kind), t ? kernels::gemm_sm_entry(rows, *t) : "gemv",
+           t ? kernels::gemm_sm_wg_size(rows, *t) : 64, w.N / 64, slices, packed, packed, input, output);
   } else if (!w.scales) {
     const auto t = k::bf16_tiling(w.N);
     launch(list, k::bf16_linear(rows, w.K, w.N), "gemv_bf16", t.cols * t.ksplit, w.N / t.cols, 1, at(mem, w.offset),
@@ -163,15 +378,15 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
   void* next = residual(1);
   const auto stage = [&](const char* name) { profile_stage_ = name; };
   stage("embed");
-  if (stage_.first == 0)
-    launch(list, glue, "ink_embed_norm", 128, m, 1, ctrl_, weight(root + "embed.weight"),
+  if (stage_.first == 0)   // more than kRows rows: the ids in Control::wide_cur
+    launch(list, m > kRows ? wide_glue : glue, "ink_embed_norm", 128, m, 1, ctrl_, weight(root + "embed.weight"),
            weight(root + "embed_norm.weight"), current, desc_.eps);
 
   uint32_t finished = 0, visit = 0;
   // The mixes and norms a row over kGlueSplit one-sub-group work-groups, bitwise the one-work-group kernels: the
   // scale sums, then the mixed row (fp32, in the controller's `mixed` rows) and its norm sums, then the norm.
   auto* parts = s.glue_parts->ptr();
-  auto* norm_parts = at(*s.glue_parts, size_t(3) * kRows * 2 * kGlueBank * kGlueLanes * f32);
+  auto* norm_parts = at(*s.glue_parts, size_t(3) * max_rows() * 2 * kGlueBank * kGlueLanes * f32);
   auto* mixed = s.controller->ptr();
   const auto split = [&](const char* entry, uint32_t streams, auto... args) {
     launch_3d(list, split_glue, entry, 16, kGlueSplit, m, streams, args...);
@@ -311,9 +526,12 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
     }
 
     const bool kv8 = kv8_ && !v.window;
-    const size_t kv_off = size_t(slot(v)) * (v.window ? kRing : max_len_) * tp_.kv_n() * (kv8 ? 1 : bf16);
+    // the selected request's ring (several requests: its part of the rings), the full visits' kv_rows_ positions
+    const size_t kv_off = v.window ? size_t(slot(v)) * kRing * tp_.kv_n() * bf16 + view_.ring
+                                   : size_t(slot(v)) * kv_rows_ * tp_.kv_n() * (kv8 ? 1 : bf16);
     void* ck = at(v.window ? p.ring_k : p.full_k, kv_off), *cv = at(v.window ? p.ring_v : p.full_v, kv_off);
-    const size_t kh = size_t(here) * 3 * tp_.kv_n() * f32, ah = size_t(here) * 3 * D::hidden * f32;
+    const size_t kh = view_.conv_kv + size_t(here) * 3 * tp_.kv_n() * f32;
+    const size_t ah = view_.conv_h + size_t(here) * 3 * D::hidden * f32;
     const char* taps = v.window ? "weight" : "static_w";
     // the convolution taps of this card's channels: [channel][4] on window visits, [4][kv_n] (from the first) on full
     const size_t tap_off = (v.window ? kv0 * D::head_dim * D::conv_taps : kv0 * D::head_dim) * f32;
@@ -322,7 +540,10 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
     const auto* q_scale = static_cast<const std::byte*>(weight(a + "q_l2_clip.scale")) + q0 * D::head_dim * f32;
     const auto* r_scale = static_cast<const std::byte*>(weight(a + "rel_l2_clip.scale")) + q0 * D::relative_dim * f32;
     const uint32_t ring = v.window ? kRing : 0;
-    const auto attn = (tp_.on() ? k::tp_attn(m, bool(v.window)) : k::attn(m, bool(v.window))) + (kv8 ? "_KV8" : "");
+    // (a row step binds the row forms, attn_rows below: the plain forms are not built at 16 rows)
+    const auto attn = recording_rows_ ? std::string()
+                                      : (tp_.on() ? k::tp_attn(m, bool(v.window)) : k::attn(m, bool(v.window))) +
+                                            (kv8 ? "_KV8" : "");
     const uint32_t row_split = tp_.on() && m > 1 ? k::kTpAttnRowSplit : 1;   // the rows over grid z (ATTN_RSPLIT)
     const auto attn_decode = attn + (row_split > 1 ? "_RS2" : "");
     const std::string prep_variant = tp_.on() ? std::string(k::kTpPrep) : prep;
@@ -332,8 +553,82 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
     const bool flash = deep && !v.window && !tp_.on();   // tp: its half heads stay on kol_attn
     const auto verify = k::prefill_attn(false) + (kv8 ? "_KV8_PAIR_VERIFY" : "_PAIR_VERIFY");
     static_assert(kVerifySpans == k::kPartitions);
-    stage("attention");
-    if (kv8) {
+    stage(v.window ? "attention window" : "attention full");
+    if (pool_) {
+      // Several requests: a request's own lists read and write its full visits through its page table (_PAGED); a
+      // row step's carry several requests' rows (_ROWS: the row table, the requests' strides, the whole page table).
+      const size_t scale_off = size_t(slot(v)) * kv_rows_ * tp_.kv_heads() * bf16;
+      void* ks = kv8 ? at(*p.full_k_scale, scale_off) : nullptr, *vs = kv8 ? at(*p.full_v_scale, scale_off) : nullptr;
+      const bool rows = recording_rows_;
+      const void* rt = rows ? buffers_.persistent.row_table->ptr() : nullptr;
+      const void* pages = v.window ? nullptr : rows ? buffers_.persistent.page_table->ptr() : view_.pages;
+      const uint32_t hist = uint32_t(conv_kv_stride_ / f32), ring_rows = uint32_t(ring_stride_ / bf16);
+      const auto pv = prep_variant + (kv8 ? "_KV8" : "") + (rows ? "_ROWS" : "_PAGED");
+      const uint32_t heads = tp_.q_heads() + 2 * tp_.kv_heads();
+      const auto* kc = at(p.conv_k, kh), *vc = at(p.conv_v, kh);
+      const auto* rel = weight(a + "rel_logits_proj.proj");
+      if (kv8 && rows)
+        launch(list, pv, "ink_qkv_prep", 128, heads, m, q, relative, q_scale, r_scale, fresh.k, fresh.v, kc, vc, k_taps,
+               v_taps, kt, vt, ck, cv, ks, vs, ctrl_, ring, desc_.eps, desc_.qk_clip, desc_.relative_clip,
+               desc_.log_floor, desc_.log_alpha, rt, hist, ring_rows, pages);
+      else if (kv8)
+        launch(list, pv, "ink_qkv_prep", 128, heads, m, q, relative, q_scale, r_scale, fresh.k, fresh.v, kc, vc, k_taps,
+               v_taps, kt, vt, ck, cv, ks, vs, ctrl_, ring, desc_.eps, desc_.qk_clip, desc_.relative_clip,
+               desc_.log_floor, desc_.log_alpha, pages);
+      else if (rows)
+        launch(list, pv, "ink_qkv_prep", 128, heads, m, q, relative, q_scale, r_scale, fresh.k, fresh.v, kc, vc, k_taps,
+               v_taps, kt, vt, ck, cv, ctrl_, ring, desc_.eps, desc_.qk_clip, desc_.relative_clip, desc_.log_floor,
+               desc_.log_alpha, rt, hist, ring_rows, pages);
+      else
+        launch(list, pv, "ink_qkv_prep", 128, heads, m, q, relative, q_scale, r_scale, fresh.k, fresh.v, kc, vc, k_taps,
+               v_taps, kt, vt, ck, cv, ctrl_, ring, desc_.eps, desc_.qk_clip, desc_.relative_clip, desc_.log_floor,
+               desc_.log_alpha, pages);
+      // a request's own list: tp's row split at 2..8 rows (attn_decode); a row step: the prompt flash's verify form on
+      // DPAS over the row table, a work-group a (run, kv head, key span) - a step carries at most one run a request and
+      // m rows - then its merge. Against kol_attn's row form (one fma chain a head and row), kernels alone at 4,096
+      // positions, 20 window + 4 full visits (bf16 cache): 4 requests x 4 rows 3.80 -> 2.10 ms, 4 x 2 rows 2.68 ->
+      // 1.81, one request's 8 rows 1.68 -> 0.92.
+      const auto attn_rows = (tp_.on() ? k::tp_prefill_attn(bool(v.window)) : k::prefill_attn(bool(v.window))) +
+                             (kv8 ? "_KV8_PAIR_ROWS" : "_PAIR_ROWS");
+      const auto av = attn_decode + (v.window ? "" : "_PAGED");
+      const uint32_t runs = std::min(m, slots());
+      if (rows && kv8)
+        launch_3d(list, attn_rows, "kol_pf_flash_attn", k::kPrefillAttnGroup, runs, tp_.kv_heads(), kRowSpans, q,
+                  ck, cv, ks, vs, s.attn_output->ptr(), ctrl_, relative, rel, static_cast<std::byte*>(sinks) + q0 * f32,
+                  g, part, rt, ring_rows, pages);
+      else if (rows && v.window)   // the rings: no page table
+        launch_3d(list, attn_rows, "kol_pf_flash_attn", k::kPrefillAttnGroup, runs, tp_.kv_heads(), kRowSpans, q,
+                  ck, cv, s.attn_output->ptr(), ctrl_, relative, rel, static_cast<std::byte*>(sinks) + q0 * f32, g,
+                  part, rt, ring_rows);
+      else if (rows)
+        launch_3d(list, attn_rows, "kol_pf_flash_attn", k::kPrefillAttnGroup, runs, tp_.kv_heads(), kRowSpans, q,
+                  ck, cv, s.attn_output->ptr(), ctrl_, relative, rel, static_cast<std::byte*>(sinks) + q0 * f32, g,
+                  part, rt, ring_rows, pages);
+      else if (flash && kv8)
+        launch_3d(list, verify + "_PAGED", "kol_pf_flash_attn", k::kPrefillAttnGroup, 1, D::kv_heads, kVerifySpans, q,
+                  ck, cv, ks, vs, s.attn_output->ptr(), ctrl_, relative, rel, sinks, g, part, pages);
+      else if (flash)
+        launch_3d(list, verify + "_PAGED", "kol_pf_flash_attn", k::kPrefillAttnGroup, 1, D::kv_heads, kVerifySpans, q,
+                  ck, cv, s.attn_output->ptr(), ctrl_, relative, rel, sinks, g, part, pages);
+      else if (kv8)
+        launch_3d(list, av, "kol_attn_decode", 128, tp_.kv_heads(), k::kPartitions, row_split, ctrl_, q, ck, cv, ks,
+                  vs, part, relative, rel, pages);
+      else if (v.window)
+        launch_3d(list, av, "kol_attn_decode", 128, tp_.kv_heads(), k::kPartitions, row_split, ctrl_, q, ck, cv, part,
+                  relative, rel);
+      else
+        launch_3d(list, av, "kol_attn_decode", 128, tp_.kv_heads(), k::kPartitions, row_split, ctrl_, q, ck, cv, part,
+                  relative, rel, pages);
+      if (rows)
+        launch(list, attn_rows, "kol_pf_flash_merge", D::head_dim, tp_.q_heads(), m, part, s.attn_output->ptr(), ctrl_,
+               kRowSpans, static_cast<std::byte*>(sinks) + q0 * f32, g);
+      else if (flash)
+        launch(list, verify + "_PAGED", "kol_pf_flash_merge", D::head_dim, D::q_heads, m, part, s.attn_output->ptr(),
+               ctrl_, kVerifySpans, sinks, g);
+      else
+        launch(list, attn, "kol_attn_reduce", 128, tp_.q_heads(), m, ctrl_, part, s.attn_output->ptr(),
+               static_cast<std::byte*>(sinks) + q0 * f32, g);
+    } else if (kv8) {
       const size_t scale_off = size_t(slot(v)) * max_len_ * tp_.kv_heads() * bf16;
       void* ks = at(*p.full_k_scale, scale_off), *vs = at(*p.full_v_scale, scale_off);
       launch(list, prep_variant + "_KV8", "ink_qkv_prep", 128, tp_.q_heads() + 2 * tp_.kv_heads(), m,
@@ -358,12 +653,14 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
         launch_3d(list, attn_decode, "kol_attn_decode", 128, tp_.kv_heads(), k::kPartitions, row_split, ctrl_, q, ck,
                   cv, part, relative, weight(a + "rel_logits_proj.proj"));
     }
-    if (flash)
-      launch(list, verify, "kol_pf_flash_merge", D::head_dim, D::q_heads, m, part, s.attn_output->ptr(), ctrl_,
-             kVerifySpans, sinks, g);
-    else   // tp: the sinks' projection is whole (every head's logit, 64 a row); this card's heads read theirs
-      launch(list, attn, "kol_attn_reduce", 128, tp_.q_heads(), m, ctrl_, part, s.attn_output->ptr(),
-             static_cast<std::byte*>(sinks) + q0 * f32, g);
+    if (!pool_) {   // (several requests: the merge or reduce above)
+      if (flash)
+        launch(list, verify, "kol_pf_flash_merge", D::head_dim, D::q_heads, m, part, s.attn_output->ptr(), ctrl_,
+               kVerifySpans, sinks, g);
+      else   // tp: the sinks' projection is whole (every head's logit, 64 a row); this card's heads read theirs
+        launch(list, attn, "kol_attn_reduce", 128, tp_.q_heads(), m, ctrl_, part, s.attn_output->ptr(),
+               static_cast<std::byte*>(sinks) + q0 * f32, g);
+    }
     stage("o_proj");
     const auto* history = at(p.conv_attn, ah);
     const auto* post_taps = weight(layer + "attn_sconv.weight");
@@ -379,14 +676,23 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
       launch(list, k::tp_o_proj(m), "gemm_sm_i8w", 256, D::hidden / 32, 1, at(wo_arena, wo.offset),
              at(wo_arena, wo.scales), s.attn_output->ptr(), share);
       record_all_reduce(list, m, share, fresh.attn);
-      launch(list, glue, "ink_post_conv", 128, D::hidden / 128, m, fresh.attn, history, post_taps, post_residual,
-             next, nullptr);
+      if (recording_rows_)   // each row's convolution over its request's rows and history
+        launch(list, glue + "_ROWS", "ink_post_conv", 128, D::hidden / 128, m, fresh.attn, history, post_taps,
+               post_residual, next, nullptr, buffers_.persistent.row_table->ptr(), uint32_t(conv_h_stride_ / f32));
+      else
+        launch(list, glue, "ink_post_conv", 128, D::hidden / 128, m, fresh.attn, history, post_taps, post_residual,
+               next, nullptr);
       raw = nullptr;
     } else if (m == 1) {
       const auto& wo = weights_.weights.at(a + "wo_ud.weight");
       const auto& wo_arena = buffers_.weights.arena(wo.arena);
       launch(list, k::attn_post(), "gemm_sm_i8w", 256, D::hidden / 32, 1, at(wo_arena, wo.offset),
              at(wo_arena, wo.scales), s.attn_output->ptr(), fresh.attn, history, post_taps, post_residual, next);
+      raw = nullptr;
+    } else if (recording_rows_) {   // each row's convolution over its request's rows and history
+      linear(list, a + "wo_ud.weight", m, s.attn_output->ptr(), fresh.attn);
+      launch(list, glue + "_ROWS", "ink_post_conv", 128, D::hidden / 128, m, fresh.attn, history, post_taps,
+             post_residual, next, nullptr, buffers_.persistent.row_table->ptr(), uint32_t(conv_h_stride_ / f32));
       raw = nullptr;
     } else {
       linear(list, a + "wo_ud.weight", m, s.attn_output->ptr(), fresh.attn);
@@ -418,7 +724,9 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
     launch(list, k::route() + "_M1_FUSED", "kol_route_logits", 16 * k::kRouteSplit, 8, m,
            weight(layer + "mlp.gate.weight"), activ(0), s.logits->ptr());
     launch(list, k::route_select(), "kol_route", 128, 1, m, s.logits->ptr(), route_bias, route);
-    const auto moe = tp_.on() ? k::tp_moe(m, desc_.expert_format[l]) : k::moe(m, desc_.expert_format[l]);
+    const auto moe = tp_.on()          ? k::tp_moe(m, desc_.expert_format[l])
+                     : recording_rows_ ? k::moe_rows(m, desc_.expert_format[l])   // the finish a row's request's
+                                       : k::moe(m, desc_.expert_format[l]);
     auto* expert = s.expert_hidden->ptr();
     void* draft_tap = nullptr;
     if (s.draft_taps)
@@ -447,8 +755,13 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
                at(p.conv_mlp, ah), weight(layer + "mlp_sconv.weight"), share, next, nullptr);
       }
       record_all_reduce(list, m, share, fresh.mlp);
-      launch(list, glue, "ink_post_conv", 128, D::hidden / 128, m, fresh.mlp, at(p.conv_mlp, ah),
-             weight(layer + "mlp_sconv.weight"), next, next, draft_tap);
+      if (recording_rows_)
+        launch(list, glue + "_ROWS", "ink_post_conv", 128, D::hidden / 128, m, fresh.mlp, at(p.conv_mlp, ah),
+               weight(layer + "mlp_sconv.weight"), next, next, draft_tap, buffers_.persistent.row_table->ptr(),
+               uint32_t(conv_h_stride_ / f32));
+      else
+        launch(list, glue, "ink_post_conv", 128, D::hidden / 128, m, fresh.mlp, at(p.conv_mlp, ah),
+               weight(layer + "mlp_sconv.weight"), next, next, draft_tap);
     } else if (m == 1) {
       launch(list, moe, "kol_moe_gate_up", 256, D::top_k * D::inter / 32, m, route, activ(0),
              weight(layer + "mlp.experts.w13_weight"), nullptr, expert);
@@ -465,8 +778,13 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
              weight(layer + "mlp.experts.w13_weight"), expert);
       launch(list, moe, "kol_moe_union_down", 64, D::hidden / 64, m * D::top_k, plan, expert,
              weight(layer + "mlp.experts.w2_weight"), expert_out);
-      launch(list, moe, "kol_moe_union_finish", 128, D::hidden / 128, m, route, expert_out,
-             at(p.conv_mlp, ah), weight(layer + "mlp_sconv.weight"), fresh.mlp, next, draft_tap);
+      if (recording_rows_)
+        launch(list, moe, "kol_moe_union_finish", 128, D::hidden / 128, m, route, expert_out,
+               at(p.conv_mlp, ah), weight(layer + "mlp_sconv.weight"), fresh.mlp, next, draft_tap,
+               buffers_.persistent.row_table->ptr(), uint32_t(conv_h_stride_ / f32));
+      else
+        launch(list, moe, "kol_moe_union_finish", 128, D::hidden / 128, m, route, expert_out,
+               at(p.conv_mlp, ah), weight(layer + "mlp_sconv.weight"), fresh.mlp, next, draft_tap);
     }
     std::swap(current, next);
     ++visit;
@@ -532,9 +850,11 @@ void Engine::record_all_reduce(l0::CmdList& list, uint32_t m, const void* part, 
   const auto cross = k::tp_cross(m, tp_.rank);
   const std::string stage = profile_stage_;
   profile_stage_ = "all-reduce";
-  launch(list, cross, "tp_send", 256, kTpFoldG, m, part, peer_landing_, t.tp_send_ctr->ptr(), nullptr);
-  launch(list, cross, "tp_sum", 256, kTpFoldG, m, part, t.tp_landing->ptr(), sum, t.tp_sum_ctr->ptr(),
-         t.tp_state->ptr(), spin_limit_);
+  const bool wide = m > kRows;   // the 16-row step's own landing (TP_MROWS 16)
+  launch(list, cross, "tp_send", 256, kTpFoldG, m, part, wide ? peer_landing_wide_ : peer_landing_,
+         (wide ? t.tp_send_ctr_wide : t.tp_send_ctr)->ptr(), nullptr);
+  launch(list, cross, "tp_sum", 256, kTpFoldG, m, part, (wide ? t.tp_landing_wide : t.tp_landing)->ptr(), sum,
+         (wide ? t.tp_sum_ctr_wide : t.tp_sum_ctr)->ptr(), t.tp_state->ptr(), spin_limit_);
   profile_stage_ = stage;
 }
 
@@ -558,15 +878,15 @@ void Engine::record_commit(l0::CmdList& list, uint32_t m, uint32_t accepted, boo
   // accepted raw rows in each visit's three-token history. On the device the accepted count is ink_accept's
   // projection rows, and the drafter's context runs on all m rows (df_ink_context stores the accepted ones).
   const auto& p = buffers_.persistent;
-  auto* dctl = on_device ? static_cast<dflash::DFlashCtl*>(buffers_.draft.draft_control->ptr()) : nullptr;
+  auto* dctl = on_device ? reinterpret_cast<dflash::DFlashCtl*>(view_.dctl) : nullptr;
   if (on_device) {
     launch(list, draft_glue, "ink_accept", 1, 1, 1, ctrl_, dctl);
     count = &dctl->proj_n;
   }
   launch(list, tp_.on() ? std::string(k::kTpGlue) : glue, "ink_commit_conv", 128, 2 * (tp_.kv_n() + D::hidden) / 128,
          share_.visits(),
-         buffers_.scratch.pending_conv->ptr(), p.conv_k.ptr(), p.conv_v.ptr(), p.conv_attn.ptr(),
-         p.conv_mlp.ptr(), m, accepted, count);
+         buffers_.scratch.pending_conv->ptr(), at(p.conv_k, view_.conv_kv), at(p.conv_v, view_.conv_kv),
+         at(p.conv_attn, view_.conv_h), at(p.conv_mlp, view_.conv_h), m, accepted, count);
   if (buffers_.weights.draft) record_draft_context(list, on_device ? m : accepted, on_device);
 }
 
@@ -577,6 +897,10 @@ std::span<const uint32_t> Engine::verify(std::span<const uint32_t> ids, bool can
   for (const auto id : ids)
     if (id >= D::vocab) throw std::invalid_argument("An Inkling input token is outside its embedding table");
   const auto m = uint32_t(ids.size());
+  if (pool_) {
+    flush_rows();
+    need_pages(committed_ + m, "verify");
+  }
   const bool deep = deep_verify(m, committed_);
   auto& list = target_[candidates][deep][m - 1];
   if (!list) {
@@ -636,7 +960,7 @@ void Engine::profile_target(std::span<const uint32_t> ids) {
 void Engine::profile_draft(uint32_t anchor) {
   ctrl_->cur_token[0] = anchor;
   ctrl_->pos = committed_;
-  static_cast<dflash::DFlashCtl*>(buffers_.draft.draft_control->ptr())->k = kRows - 1;
+  reinterpret_cast<dflash::DFlashCtl*>(view_.dctl)->k = kRows - 1;
   profile_list("draft profile at " + std::to_string(committed_), [&](l0::CmdList& list) { record_draft(list); });
 }
 
@@ -689,7 +1013,7 @@ void Engine::copy_logits(uint32_t row, std::span<float> out) {
 
 void Engine::set_commit_control(uint32_t rows) {
   if (buffers_.weights.draft) {
-    auto* dctl = static_cast<dflash::DFlashCtl*>(buffers_.draft.draft_control->ptr());
+    auto* dctl = reinterpret_cast<dflash::DFlashCtl*>(view_.dctl);
     dctl->proj_pos = committed_;
     dctl->proj_n = rows;
   }
@@ -697,7 +1021,11 @@ void Engine::set_commit_control(uint32_t rows) {
 
 void Engine::commit(uint32_t rows) {
   if (rows == 0 || rows > pending_) throw std::invalid_argument("Inkling commit must consume a prefix of the pending rows");
-  if (pending_ > 1) {
+  if (row_run_ >= 0) {   // its rows of a row step: the count, committed with every run's at the next step
+    rows_runs_[row_run_].accepted = rows;
+    rows_runs_[row_run_].done = true;
+    row_run_ = -1;
+  } else if (pending_ > 1) {
     auto& list = commits_[pending_ - 1][rows - 1];
     if (!list) {
       list = std::make_unique<l0::CmdList>(l0::CmdList::regular(ctx_));
@@ -872,8 +1200,8 @@ namespace {
 struct Df2Scratch {
   void *resid, *h, *x, *xa, *co, *gout, *q, *kb, *vb, *hid, *cand, *unary, *tpart;
 };
-Df2Scratch df2_scratch(const DraftBuffers& d, const model::DFlashDesc& f, bool int4) {
-  constexpr size_t m = kRows;
+// `m`: the pass's rows (kRows; the batched draft's kDraftSeqsRows, in its scratch kDraftSeqs times as large).
+Df2Scratch df2_scratch(const DraftBuffers& d, const model::DFlashDesc& f, bool int4, size_t m = kRows) {
   const size_t H = f.hidden, wide = std::max({H, size_t(f.q_n()), size_t(f.inter)});
   const size_t HR = m * H * f32, XR = m * H * bf16, AR = m * wide * bf16;
   const size_t QR = m * f.q_n() * f32, KR = m * f.kv_n() * f32;
@@ -894,7 +1222,7 @@ void Engine::record_dflash_draft(l0::CmdList& list) {
   const bool int4 = weights_.draft_format == loader::DraftFormat::Int4G64;
   const auto df2_prep = kd::prep_variant(kd::kInkling, int4);
   const auto s = df2_scratch(d, f, int4);
-  auto* dctl = d.draft_control->ptr();
+  auto* dctl = view_.dctl;
   const size_t ring = size_t(kDraftRing) * f.kv_n() * bf16;
   const float scale = 1.f / std::sqrt(float(f.head_dim));
   profile_stage_ = "draft embed";
@@ -913,7 +1241,8 @@ void Engine::record_dflash_draft(l0::CmdList& list) {
     launch(list, df2_prep, "df_qkv_prep", f.head_dim, f.q_heads + 2 * f.kv_heads, m, ctrl_, s.gout,
            weight(a + "qk_norm"), d.rope->ptr(), s.q, s.kb, s.vb);
     launch(list, kd::attn_dpas_variant(kd::kInkling, 2), "df_attn_part", 16 * (f.q_heads / f.kv_heads) * 2, f.kv_heads,
-           kDraftRing / kd::kAttnPb, ctrl_, dctl, s.q, at(*d.draft_ring_k, l * ring), at(*d.draft_ring_v, l * ring),
+           kDraftRing / kd::kAttnPb, ctrl_, dctl, s.q, at(*d.draft_ring_k, view_.draft_ring + l * ring),
+           at(*d.draft_ring_v, view_.draft_ring + l * ring),
            scale, d.draft_parts->ptr());
     launch(list, kd::attn_variant(kd::kInkling, 1, 4), "df_attn_reduce", f.head_dim, f.q_heads, m, ctrl_, dctl,
            d.draft_parts->ptr(), s.q, s.kb, s.vb, scale, s.xa);
@@ -998,8 +1327,9 @@ void Engine::record_dflash_context(l0::CmdList& list, uint32_t rows) {
   for (uint32_t l = 0; l < f.layers; ++l) {
     const auto a = "layers." + std::to_string(l) + ".self_attn.";
     linear(list, a + "kv_proj.weight", rows, fcx, kv);
-    launch(list, df2_prep, "df_ctx_store", f.head_dim, 2 * f.kv_heads, rows, buffers_.draft.draft_control->ptr(), kv,
-           weight(a + "qk_norm"), d.rope->ptr(), at(*d.draft_ring_k, l * ring), at(*d.draft_ring_v, l * ring));
+    launch(list, df2_prep, "df_ctx_store", f.head_dim, 2 * f.kv_heads, rows, view_.dctl, kv, weight(a + "qk_norm"),
+           d.rope->ptr(), at(*d.draft_ring_k, view_.draft_ring + l * ring),
+           at(*d.draft_ring_v, view_.draft_ring + l * ring));
   }
 }
 
@@ -1007,6 +1337,7 @@ std::span<const uint32_t> Engine::propose(uint32_t anchor, uint32_t count, float
   if (!buffers_.weights.draft || pending_ || !committed_ || anchor >= D::vocab ||
       count >= kRows || count + 1 > max_len_ - committed_)
     throw std::invalid_argument("Inkling draft is outside the committed context or the draft width");
+  if (pool_) flush_rows();
   if (!draft_list_) {
     draft_list_ = std::make_unique<l0::CmdList>(l0::CmdList::regular(ctx_));
     record_draft(*draft_list_);
@@ -1014,7 +1345,7 @@ std::span<const uint32_t> Engine::propose(uint32_t anchor, uint32_t count, float
   }
   ctrl_->cur_token[0] = anchor;
   ctrl_->pos = committed_;
-  auto* dctl = static_cast<dflash::DFlashCtl*>(buffers_.draft.draft_control->ptr());
+  auto* dctl = reinterpret_cast<dflash::DFlashCtl*>(view_.dctl);
   dctl->k = kRows - 1;
   dctl->temperature = temperature;
   dctl->seed_lo = uint32_t(seed);
@@ -1031,6 +1362,10 @@ uint32_t Engine::step_drafted(uint32_t anchor, uint32_t max_drafts, std::vector<
     // One submission: the draft, the verify of the anchor and k drafts, and the commit of the accepted prefix,
     // which ink_accept counts on the device.
     const uint32_t k = std::min({max_drafts, kRows - 1, max_len_ - committed_ - 1});
+    if (pool_) {
+      flush_rows();
+      need_pages(committed_ + k + 1, "step_drafted");
+    }
     const bool deep = deep_verify(k + 1, committed_);
     auto& list = (deep ? deep_rounds_ : rounds_)[k - 1];
     if (!list) {
@@ -1071,6 +1406,10 @@ uint32_t Engine::append(uint32_t token) {
   if (pending_) throw std::logic_error("Commit pending Inkling rows before appending");
   if (committed_ >= max_len_) throw std::invalid_argument("Inkling input rows exceed the context");
   if (token >= D::vocab) throw std::invalid_argument("An Inkling input token is outside its embedding table");
+  if (pool_) {
+    flush_rows();
+    need_pages(committed_ + 1, "append");
+  }
   if (!plain_) {
     plain_ = std::make_unique<l0::CmdList>(l0::CmdList::regular(ctx_));
     record_step_inputs(*plain_);
@@ -1092,7 +1431,7 @@ uint32_t Engine::append(uint32_t token) {
   return io->out_token[0];
 }
 
-StepIo* Engine::step_io() const { return static_cast<StepIo*>(buffers_.scratch.step_io->ptr()); }
+StepIo* Engine::step_io() const { return view_.io; }
 
 // A step's inputs into Control and the draft control (their first words, StepIo's order), from host memory.
 void Engine::record_step_inputs(l0::CmdList& list) {
@@ -1101,7 +1440,7 @@ void Engine::record_step_inputs(l0::CmdList& list) {
                 offsetof(StepIo, proj_n) - offsetof(StepIo, k));
   auto* io = step_io();
   list.copy(ctrl_, io, offsetof(StepIo, k));
-  if (buffers_.weights.draft) list.copy(buffers_.draft.draft_control->ptr(), &io->k, 3 * sizeof(uint32_t));
+  if (buffers_.weights.draft) list.copy(view_.dctl, &io->k, 3 * sizeof(uint32_t));
 }
 
 // Its outputs back: the predictions; a round's drafts (Control's cur_token) and accepted rows too.
@@ -1110,8 +1449,341 @@ void Engine::record_step_outputs(l0::CmdList& list, bool round) {
   list.copy(io->out_token, ctrl_->out_token, sizeof(io->out_token));
   if (!round) return;
   list.copy(io->drafts, ctrl_->cur_token, sizeof(io->drafts));
-  list.copy(&io->accepted, &static_cast<dflash::DFlashCtl*>(buffers_.draft.draft_control->ptr())->proj_n,
+  list.copy(&io->accepted, &reinterpret_cast<dflash::DFlashCtl*>(view_.dctl)->proj_n,
             sizeof(uint32_t));
+}
+
+l0::CmdList& Engine::rows_step(std::span<const RowRun> runs, const std::function<void(l0::CmdList&)>& close) {
+  if (!pool_) throw std::logic_error("Inkling verify_rows: one request has no row step");
+  uint32_t m = 0;
+  for (const RowRun& r : runs) m += uint32_t(r.ids.size());
+  if (runs.size() < 1 || m < 2 || m > max_rows())
+    throw std::invalid_argument("Inkling verify_rows: a row step carries 2.." + std::to_string(max_rows()) + " rows");
+  flush_rows();
+  const uint32_t keep = cur_;
+  const KeepSelected restore{*this, keep};   // a throw below leaves the caller's request selected
+  std::vector<bool> seen(slots(), false);
+  uint32_t* const ids = m > kRows ? rows_wide_ : rows_io_->cur_token;   // Control::wide_cur's image past kRows rows
+  for (const RowRun& r : runs) {   // every request's checks and pages before anything is written
+    if (r.slot >= slots() || seen[r.slot] || r.ids.empty())
+      throw std::invalid_argument("Inkling verify_rows: each run one request, once, with an id");
+    seen[r.slot] = true;
+    select(r.slot);
+    if (pending_) throw std::logic_error("Inkling verify_rows: request " + std::to_string(r.slot) + " has rows pending");
+    if (r.ids.size() > max_len_ - committed_)
+      throw std::invalid_argument("Inkling verify_rows: request " + std::to_string(r.slot) + "'s rows pass its context");
+    for (const uint32_t id : r.ids)
+      if (id >= D::vocab) throw std::invalid_argument("An Inkling input token is outside its embedding table");
+  }
+  for (const RowRun& r : runs) {
+    select(r.slot);
+    need_pages(committed_ + uint32_t(r.ids.size()), "verify_rows");
+  }
+  uint32_t row = 0;
+  for (const RowRun& r : runs) {
+    select(r.slot);
+    rows_runs_.push_back({r.slot, row, uint32_t(r.ids.size()), 0, false});
+    for (uint32_t j = 0; j < r.ids.size(); ++j, ++row) {
+      BatchRow b;
+      b.pos = committed_ + j;
+      b.kv_base = r.slot * cap_pages_ * kKvPage;
+      b.slot = r.slot;
+      rows_host_[row] = b;
+      ids[row] = r.ids[j];
+    }
+    written_ = std::max(written_, committed_ + uint32_t(r.ids.size()));
+    pending_ = uint32_t(r.ids.size());
+    row_run_ = int32_t(rows_runs_.size() - 1);
+    prefill_logits_ = false;
+  }
+  select(keep);
+  rows_io_->pos = 0;
+  rows_io_->n_active = m;
+  auto& list = rows_target_[m - 1];
+  if (!list) {
+    list = std::make_unique<l0::CmdList>(l0::CmdList::regular(ctx_));
+    const View own = view_;
+    Control* const ctrl = ctrl_;
+    bind(0);   // request 0's buffers: each row's request is the row table's
+    ctrl_ = view_.ctrl = rows_ctrl_;
+    view_.io = rows_io_;
+    recording_rows_ = true;
+    record_rows_target(*list, m);
+    recording_rows_ = false;
+    view_ = own;
+    ctrl_ = ctrl;
+    close(*list);
+  }
+  return *list;
+}
+
+std::span<const uint32_t> Engine::verify_rows(std::span<const RowRun> runs) {
+  l0::CmdList& list = rows_step(runs, [](l0::CmdList& l) { l.close(); });
+  queue_.execute(list);
+  queue_.synchronize();
+  return {rows_out(), rows_io_->n_active};
+}
+
+void Engine::drop_row_run() {
+  if (row_run_ < 0) return;
+  rows_runs_[row_run_].accepted = 0;
+  rows_runs_[row_run_].done = true;
+  row_run_ = -1;
+}
+
+void Engine::drop_all_runs() {
+  rows_runs_.clear();
+  row_run_ = -1;
+  for (auto& q : seqs_) q.row_run = -1;
+}
+
+void Engine::read_row_logits(uint32_t row, std::span<float> out) {
+  if (rows_runs_.empty() || row >= rows_io_->n_active || out.size() != D::vocab_used)
+    throw std::invalid_argument("Inkling row logits: a row of the last row step and the live vocabulary");
+  copy_logits(row, out);
+}
+
+// The row step's walk: its inputs (the rows' ids and count, the row table) from host memory into its Control and the
+// device table, the target walk of `m` rows on the row forms (the full head), its predictions back.
+void Engine::record_rows_target(l0::CmdList& list, uint32_t m) {
+  static_assert(sizeof(BatchRowTable) == 32 * sizeof(BatchRow) && kStepRows <= 32);
+  static_assert(sizeof(Control::wide_cur) == kStepRows * sizeof(uint32_t));
+  const bool wide = m > kRows;
+  list.copy(ctrl_, rows_io_, wide ? offsetof(StepIo, cur_token) : offsetof(StepIo, k));
+  if (wide) list.copy(ctrl_->wide_cur, rows_wide_, sizeof(ctrl_->wide_cur));
+  list.copy(buffers_.persistent.row_table->ptr(), rows_host_, size_t(m) * sizeof(BatchRow));
+  record_target(list, m, false, false);
+  if (wide)
+    list.copy(rows_wide_ + kStepRows, ctrl_->wide_out, sizeof(ctrl_->wide_out));
+  else
+    list.copy(rows_io_->out_token, ctrl_->out_token, sizeof(rows_io_->out_token));
+}
+
+// Every run's accepted rows (the row table's BROW_ACC word) into its request's convolution histories; with the
+// DFlash 2 drafter its context of the step's `m` rows - fc and each layer's k || v over every row, each accepted row
+// stored into its request's rings at its position (df_ctx_store's SEQS form over the commit's table).
+void Engine::record_rows_commit(l0::CmdList& list, uint32_t m) {
+  const auto& p = buffers_.persistent;
+  list.copy(rows_ctrl_, rows_io_, offsetof(StepIo, k));
+  list.copy(p.row_table->ptr(), rows_host_, kStepRows * sizeof(BatchRow));
+  launch_3d(list, (tp_.on() ? std::string(k::kTpGlue) : glue) + "_ROWS", "ink_commit_conv", 128,
+            2 * (tp_.kv_n() + D::hidden) / 128, share_.visits(), kStepRows,
+            buffers_.scratch.pending_conv->ptr(), p.conv_k.ptr(), p.conv_v.ptr(), p.conv_attn.ptr(), p.conv_mlp.ptr(),
+            rows_ctrl_, p.row_table->ptr(), uint32_t(conv_kv_stride_ / f32), uint32_t(conv_h_stride_ / f32));
+  if (!buffers_.weights.draft || !dflash()) return;
+  const auto& d = buffers_.draft;
+  const auto& f = desc_.draft;
+  const bool int4 = weights_.draft_format == loader::DraftFormat::Int4G64;
+  const size_t H = f.hidden, fc_slices = int4 ? kd::int4_slices(f.fc_k(D::hidden), f.hidden) : 1;
+  auto* fc = at(*d.context_mix);
+  auto* fcx = at(*d.context_mix, size_t(kStepRows) * H * f32 * fc_slices);
+  auto* kv = at(*d.context_mix, size_t(kStepRows) * H * (f32 * fc_slices + bf16));
+  auto* table = at(*d.seqs, kSeqsTableBytes);   // the commit's table (the draft's first)
+  list.copy(table, draft_table_ + kSeqsTableBytes / sizeof(uint32_t), kSeqsTableBytes);
+  const size_t ring = size_t(kDraftRing) * f.kv_n() * bf16;
+  const auto seqs = kd::inkling_prep_seqs_variant();
+  linear(list, "fc.weight", m, buffers_.scratch.draft_taps->ptr(), fc);
+  launch(list, seqs, int4 ? "df_norm_fc" : "df_norm", 256, 1, m, fc, weight("hidden_norm.weight"), int4 ? kv : fc, fcx);
+  const auto ring_of = [&](const l0::Mem& r, uint32_t z, uint32_t l) {
+    return at(r, std::min(z, slots() - 1) * draft_ring_stride_ + l * ring);
+  };
+  for (uint32_t l = 0; l < f.layers; ++l) {
+    const auto a = "layers." + std::to_string(l) + ".self_attn.";
+    linear(list, a + "kv_proj.weight", m, fcx, kv);
+    launch(list, seqs, "df_ctx_store", f.head_dim, 2 * f.kv_heads, m, table, kv, weight(a + "qk_norm"), d.rope->ptr(),
+           ring_of(*d.draft_ring_k, 0, l), ring_of(*d.draft_ring_k, 1, l), ring_of(*d.draft_ring_k, 2, l),
+           ring_of(*d.draft_ring_k, 3, l), ring_of(*d.draft_ring_v, 0, l), ring_of(*d.draft_ring_v, 1, l),
+           ring_of(*d.draft_ring_v, 2, l), ring_of(*d.draft_ring_v, 3, l));
+  }
+}
+
+void Engine::flush_rows() {
+  if (rows_runs_.empty()) return;
+  const uint32_t m = rows_io_->n_active;
+  uint32_t* table = draft_table_ ? draft_table_ + kSeqsTableBytes / sizeof(uint32_t) : nullptr;
+  if (table) {   // the drafter's context: each run's accepted rows into its request's rings (df_prep.cl's table)
+    std::fill(table, table + kSeqsTableBytes / sizeof(uint32_t), 0u);
+    std::fill(table, table + kDraftSeqsRows, 0xFFFFFFFFu);
+  }
+  for (const PendingRun& r : rows_runs_) {
+    if (!r.done)
+      throw std::logic_error("Inkling: request " + std::to_string(r.slot) +
+                             "'s rows of the last row step are neither committed nor reset");
+    rows_host_[r.first].pad[0] = r.accepted;   // BROW_ACC: its run's accepted rows (0: dropped)
+    if (!table) continue;
+    for (uint32_t j = 0; j < r.rows; ++j) table[r.first + j] = r.slot;
+    uint32_t* f = table + kDraftSeqsRows + 8 * r.slot;
+    f[0] = r.first;
+    f[1] = r.accepted;
+    f[2] = rows_host_[r.first].pos;
+  }
+  auto& list = rows_commit_[m - 1];
+  if (!list) {
+    list = std::make_unique<l0::CmdList>(l0::CmdList::regular(ctx_));
+    record_rows_commit(*list, m);
+    list->close();
+  }
+  queue_.execute(*list);
+  queue_.synchronize();
+  rows_runs_.clear();
+}
+
+void Engine::draft_rows(std::span<const DraftRun> runs) {
+  flush_rows();
+  queue_.execute(draft_rows_list(runs, [](l0::CmdList& l) { l.close(); }));
+  queue_.synchronize();
+}
+
+l0::CmdList& Engine::draft_rows_list(std::span<const DraftRun> runs, const std::function<void(l0::CmdList&)>& close) {
+  if (!batched_draft()) throw std::logic_error("Inkling draft_rows: the batched draft is the packed int4 drafter's");
+  if (runs.empty() || runs.size() > kDraftSeqs)
+    throw std::invalid_argument("Inkling draft_rows: 1.." + std::to_string(kDraftSeqs) + " requests a pass");
+  uint32_t* t = draft_table_;
+  std::fill(t, t + kSeqsTableBytes / sizeof(uint32_t), 0u);
+  std::fill(t, t + kDraftSeqsRows, 0xFFFFFFFFu);
+  const uint32_t keep = cur_;
+  const KeepSelected restore{*this, keep};
+  uint32_t block = 0;
+  for (const DraftRun& r : runs) {
+    if (r.slot >= slots() || t[kDraftSeqsRows + 8 * r.slot + 1] != 0 || r.anchor >= D::vocab)
+      throw std::invalid_argument("Inkling draft_rows: each request once, with an id");
+    select(r.slot);
+    if (pending_ || !committed_ || committed_ + 1 >= max_len_)   // the block's later rows are the drafter's alone
+      throw std::invalid_argument("Inkling draft_rows: request " + std::to_string(r.slot) +
+                                  " is outside the committed context or the draft width");
+    const uint32_t row0 = block++ * kRows;
+    for (uint32_t i = 0; i < kRows; ++i) t[row0 + i] = r.slot;
+    uint32_t* f = t + kDraftSeqsRows + 8 * r.slot;
+    f[0] = row0;
+    f[1] = kRows;            // the whole block, as the request's own draft (bitwise it)
+    f[2] = committed_;
+    f[3] = kRows - 1;
+    f[4] = r.anchor;
+    std::memcpy(&f[5], &r.temperature, sizeof(float));
+    f[6] = uint32_t(r.seed);
+    f[7] = uint32_t(r.seed >> 32);
+    ctrl_->cur_token[0] = r.anchor;
+  }
+  select(keep);
+  if (!draft_seqs_) {
+    draft_seqs_ = std::make_unique<l0::CmdList>(l0::CmdList::regular(ctx_));
+    record_dflash_draft_seqs(*draft_seqs_);
+    close(*draft_seqs_);
+  }
+  return *draft_seqs_;
+}
+
+// The batched draft: record_dflash_draft's one-card walk over kDraftSeqsRows rows (four blocks of kRows, block z the
+// request z's, its rows at the table's row0) in the SEQS forms - the embedding, the convolutions, the q / k / v prep,
+// the attention over each request's rings, the selector walk into each request's Control and readback; the row-wise
+// kernels (norms, SiLU, the linears at 32 rows, the 2-bit head at 31, the candidates and their rerank) as they are.
+void Engine::record_dflash_draft_seqs(l0::CmdList& list) {
+  const auto& d = buffers_.draft;
+  const auto& f = desc_.draft;
+  constexpr uint32_t m = kDraftSeqsRows;
+  const uint32_t H = f.hidden, groups = (H + 255) / 256;
+  const auto s = df2_scratch(d, f, true, m);
+  auto* seqs = d.seqs->ptr();
+  list.copy(seqs, draft_table_, kSeqsTableBytes);
+  const auto prep = kd::inkling_prep_seqs_variant();
+  const size_t ring = size_t(kDraftRing) * f.kv_n() * bf16;
+  const float scale = 1.f / std::sqrt(float(f.head_dim));
+  const uint32_t n = slots();
+  const auto ring_of = [&](const l0::Mem& r, uint32_t z, uint32_t l) {
+    return at(r, std::min(z, n - 1) * draft_ring_stride_ + l * ring);
+  };
+  auto* ctl = static_cast<std::byte*>(d.draft_control->ptr());
+  const size_t ctl_bytes = d.draft_control->size() / n;
+  const auto ctrl_of = [&](uint32_t z) { return static_cast<Control*>(buffers_.persistent.control.ptr()) + std::min(z, n - 1); };
+  const auto out_of = [&](uint32_t z) { return ctl + std::min(z, n - 1) * ctl_bytes + sizeof(dflash::DFlashCtl); };
+  kd::Shape w = kd::kQwen38;   // the attention's SEQS binaries: Qwen3.8's drafter's heads, at 32 rows
+  w.M = m;
+  profile_stage_ = "draft embed";
+  launch(list, draft_glue + "_SEQS", "ink_draft_embed", 256, m, 1, seqs, weight(root + "embed.weight"),
+         weight(root + "embed_norm.weight"), weight("df2.mask_embed"), s.resid, desc_.eps);
+  for (uint32_t l = 0; l < f.layers; ++l) {
+    const auto layer = "layers." + std::to_string(l) + ".";
+    const auto a = layer + "self_attn.";
+    const auto* attn_base = weight(layer + "attention_conv.base_kernel");
+    const auto* mlp_base = weight(layer + "mlp_conv.base_kernel");
+    profile_stage_ = "draft attention";
+    launch(list, prep, "df_norm", 256, 1, m, s.resid, weight(layer + "input_layernorm.weight"), s.h, s.x);
+    linear(list, layer + "attention_conv.kernel_projection.weight", m, s.x, s.co);
+    launch(list, prep, "df_conv_prep", 256, groups, m, seqs, s.h, s.co, attn_base, s.xa);
+    linear(list, a + "qkv_proj.weight", m, s.xa, s.gout);
+    launch(list, prep, "df_qkv_prep", f.head_dim, f.q_heads + 2 * f.kv_heads, m, seqs, s.gout, weight(a + "qk_norm"),
+           d.rope->ptr(), s.q, s.kb, s.vb);
+    launch_3d(list, kd::attn_seqs_part_variant(w), "df_attn_part", 16 * (f.q_heads / f.kv_heads), f.kv_heads,
+              kDraftRing / kd::kAttnPb, n, seqs, s.q, ring_of(*d.draft_ring_k, 0, l), ring_of(*d.draft_ring_k, 1, l),
+              ring_of(*d.draft_ring_k, 2, l), ring_of(*d.draft_ring_k, 3, l), ring_of(*d.draft_ring_v, 0, l),
+              ring_of(*d.draft_ring_v, 1, l), ring_of(*d.draft_ring_v, 2, l), ring_of(*d.draft_ring_v, 3, l), scale,
+              d.draft_parts->ptr());
+    launch(list, kd::attn_seqs_reduce_variant(w), "df_attn_reduce", f.head_dim, f.q_heads, m, seqs,
+           d.draft_parts->ptr(), s.q, s.kb, s.vb, scale, s.xa);
+    linear(list, a + "o_proj.weight", m, s.xa, s.gout);
+    launch(list, prep, "df_conv_add", 256, groups, m, seqs, s.gout, s.co, attn_base, s.resid);
+    profile_stage_ = "draft mlp";
+    launch(list, prep, "df_norm", 256, 1, m, s.resid, weight(layer + "post_attention_layernorm.weight"), s.h, s.x);
+    linear(list, layer + "mlp_conv.kernel_projection.weight", m, s.x, s.co);
+    launch(list, prep, "df_conv_prep", 256, groups, m, seqs, s.h, s.co, mlp_base, s.xa);
+    linear(list, layer + "mlp.gate_up_proj.weight", m, s.xa, s.gout);
+    launch(list, prep, "df_silu_mul", 256, (f.inter + 255) / 256, m, s.gout, s.xa);
+    linear(list, layer + "mlp.down_proj.weight", m, s.xa, s.gout);
+    launch(list, prep, "df_conv_add", 256, groups, m, seqs, s.gout, s.co, mlp_base, s.resid);
+  }
+  profile_stage_ = "draft head";
+  launch(list, prep, "df_norm", 256, 1, m, s.resid, weight("norm.weight"), s.h, s.x);
+  // rows 1..31 through the 2-bit head (every block's draft rows among them), their top 16 reranked
+  auto* rows = static_cast<std::byte*>(s.x) + H * bf16;
+  if (tp_.on()) {
+    // tp: record_dflash_draft's split head at the 31 rows - the card's half of the 2-bit tiles, its candidates and
+    // their rerank, every row's top 16 of the half into one all-reduce row ([rank][31][16] value, id), merged on both
+    const auto& t2 = *kernels::small_m_tuning(D::hidden, k::kTpHeadHalf, 1, 3);
+    auto* half2 = at(*buffers_.weights.candidate_head, kCandidateHeadBytes / D::head_rows * tp_.rank * k::kTpHeadHalf);
+    auto* cpart = at(*buffers_.scratch.head_candidates);
+    auto* ids = at(*buffers_.scratch.head_candidates, kCandidateParts / kRows * m);
+    launch(list, kernels::gemm_sm_variant(m - 1, t2), "gemm_sm", kernels::gemm_sm_wg_size(t2),
+           k::kTpHeadHalf / kernels::gemm_sm_cols(t2), kernels::gemm_sm_grid_y(t2), half2, half2, rows,
+           d.draft_logits->ptr());
+    const std::string cands = kd::inkling_tp_candidate_variant(tp_.rank);
+    launch(list, cands, "df_candidate_select1", 256, (k::kTpHeadHalf + kCandidateChunk - 1) / kCandidateChunk, m - 1,
+           d.draft_logits->ptr(), cpart);
+    launch(list, cands, "df_candidate_select2", 256, m - 1, 1, cpart, ids);
+    const auto [w, sc] = head_half(root + "unembed.weight");
+    launch(list, kd::inkling_tp_rerank_variant(tp_.rank), "df_rerank", kCandidates * 4, m - 1, 1, w, sc, rows, ids,
+           1.f, 0.f, s.cand, s.unary);
+    const std::string recurrent = k::tp_draft_recurrent_seqs(tp_.rank);
+    auto* part = buffers_.tp.tp_part->ptr();
+    launch(list, recurrent, "ink_df_topk_tp", 256, D::hidden / 256, 1, s.cand, s.unary, part);
+    record_all_reduce(list, 1, part, s.tpart);
+    launch(list, recurrent, "ink_df_topk_merge", m, 1, 1, s.tpart, f.out_mult, s.cand, s.unary);
+    profile_stage_ = "draft selector";
+    linear(list, "candidate_selector.hidden_projection.weight", m, s.x, s.hid);
+    launch(list, kd::inkling_select_seqs_variant(), "df_select", 256, n, 1, seqs, ctrl_of(0), ctrl_of(1), ctrl_of(2),
+           ctrl_of(3), s.cand, s.unary, s.hid, weight("candidate_selector.predecessor_codebook"),
+           weight("candidate_selector.successor_codebook"), out_of(0), out_of(1), out_of(2), out_of(3));
+    profile_stage_.clear();
+    return;
+  }
+  const auto& t2 = *kernels::small_m_tuning(D::hidden, D::head_rows, 1, 3);
+  const auto& head = weights_.weights.at(root + "unembed.weight");
+  const auto& head_arena = buffers_.weights.arena(head.arena);
+  auto* part = at(*buffers_.scratch.head_candidates);
+  auto* ids = at(*buffers_.scratch.head_candidates, kCandidateParts / kRows * m);
+  launch(list, kernels::gemm_sm_variant(m - 1, t2), "gemm_sm", kernels::gemm_sm_wg_size(t2),
+         D::head_rows / kernels::gemm_sm_cols(t2), kernels::gemm_sm_grid_y(t2), buffers_.weights.candidate_head->ptr(),
+         buffers_.weights.candidate_head->ptr(), rows, d.draft_logits->ptr());
+  launch(list, std::string(k::kHeadCandidates), "df_candidate_select1", 256, uint32_t(kCandidateChunks), m - 1,
+         d.draft_logits->ptr(), part);
+  launch(list, std::string(k::kHeadCandidates), "df_candidate_select2", 256, m - 1, 1, part, ids);
+  launch(list, kd::inkling_rerank_variant(), "df_rerank", kCandidates * 4, m - 1, 1, at(head_arena, head.offset),
+         at(head_arena, head.scales), rows, ids, f.out_mult, 0.f, s.cand, s.unary);
+  profile_stage_ = "draft selector";
+  linear(list, "candidate_selector.hidden_projection.weight", m, s.x, s.hid);
+  launch(list, kd::inkling_select_seqs_variant(), "df_select", 256, n, 1, seqs, ctrl_of(0), ctrl_of(1), ctrl_of(2),
+         ctrl_of(3), s.cand, s.unary, s.hid, weight("candidate_selector.predecessor_codebook"),
+         weight("candidate_selector.successor_codebook"), out_of(0), out_of(1), out_of(2), out_of(3));
+  profile_stage_.clear();
 }
 
 }  // namespace runtime::inkling2

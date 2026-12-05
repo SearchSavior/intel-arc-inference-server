@@ -1,0 +1,427 @@
+// runtime::Engine::prefill_runs - several sequence slots' prompt rows in ONE prompt pass (prefill::step_pass).
+//
+// Qwen3.8 (int8 head, the KV form B70_KV_CACHE's), its MTP head unless `--mtp off`, the drafter with `--dflash DSNAP`
+// (then no MTP head), the prompt pass `--backend l0|l0-int8`. A slot's record: its Control's pos and pending id, its
+// GDN state and conv ring, its hh rows (MTP), its drafter session (ring and taps), its KV rows (main and head, in
+// position order through the page table) and the logits row its head wrote.
+//
+// One engine of 4 sequences up to 36864 on a pool of 20 pages, 2,048-row chunks:
+//   B1  one run is Engine::prefill: a 1,200-id prompt prefilled in slot 0 and as one run in slot 1 (prefill_runs +
+//       prefill_head) - the same record, bitwise; and a 300-id turn after 1,500 ids the same way.
+//   B3  runs across a kernel class edge, each request's 48 greedy ids against its alone run at the same cuts: four
+//       runs of 128 into a 512-row pass (pf_gemm_q4 alone, pf_gemm_small batched) and two of 512 into 1,024 (on
+//       l0-int8 the MLP's bf16 walk alone, h8 batched; l0: one class, bitwise) - identical, or the f32 judge where they
+//       part (spec_judge::streams; a part without its reference AWAITS it: 77).
+//   B4  isolation: slot 3's record is unchanged by a pass of slots 0..2.
+// One engine of 4 sequences with 4,096-row chunks:
+//   B2  runs on one side of every class edge: two runs of 1,536 into a 3,072-row pass and three of 1,280 into 3,840
+//       (alone and batched above 1,024 rows: the slab walk, bf16 qkv||z partials, h8 on l0-int8) - every slot's record
+//       bitwise its alone prefill at the same cuts.
+//   B5  a run ending at a block end (2,048) beside a run of 1,536: its slot's snapshot (state and KV) restored into
+//       another slot continues (a 500-id run and its head) bitwise as the alone prefill of the same cuts.
+// A MoE model (Ornith: 2,048-row chunks only) runs B2 as two runs of 512 into 1,024 (one class) on the first engine.
+// Without a proposer every pass's launches are step_pass_launches' (and the ending runs' head norms).
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "check.h"
+#include "golden_common.h"
+#include "greedy_tie.h"
+#include "l0/cmdlist.h"
+#include "l0/context.h"
+#include "l0/memory.h"
+#include "loader/dflash_loader.h"
+#include "loader/dflash_repack.h"
+#include "loader/loader.h"
+#include "loader/snapshot.h"
+#include "model/qwen35.h"
+#include "runtime/control.h"
+#include "runtime/dflash/dflash_drafter.h"
+#include "runtime/engine.h"
+#include "runtime/prefill/step.h"
+#include "spec_judge.h"
+
+namespace {
+using runtime::Engine;
+constexpr size_t V = model::Qwen35::kVocab;
+constexpr uint32_t kSeqs = 4, kPoolPages = 20, kCap = 36864;
+
+uint64_t fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
+  const uint8_t* b = static_cast<const uint8_t*>(p);
+  for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+  return h;
+}
+
+struct Options {
+  std::string snap, dsnap;
+  bool mtp = true;
+  runtime::PrefillBackend backend = runtime::PrefillBackend::L0;
+};
+
+// The engine (and the drafter it borrows) of one section group.
+struct Rig {
+  l0::Context& ctx;
+  std::unique_ptr<runtime::dflash::DFlashDrafter> d;
+  std::unique_ptr<Engine> e;
+  l0::CmdList imm;
+  l0::Mem host;
+  uint32_t VU = 0;
+  Rig(l0::Context& c, const Options& o, uint32_t chunk_cap)
+      : ctx(c), imm(l0::CmdList::immediate(c)), host(c, l0::MemKind::Host, size_t(160) << 20) {
+    const uint32_t max_len = kPoolPages * runtime::kKvPage;
+    const bool df = !o.dsnap.empty();
+    loader::LoadedModel model = loader::load(ctx, o.snap, max_len, o.mtp && !df, loader::LmHeadForm::Int8);
+    if (df) {
+      const bool packed = loader::DFlashCheckpoint(o.dsnap).packed();
+      loader::DFlashWeights w = loader::load_drafter(
+          ctx, o.dsnap, model, packed ? loader::DraftFormat::Int4G64 : loader::DraftFormat::Int8, 0, packed);
+      const uint32_t rows = model.linears.at({loader::kTopLevel, model::LinearId::LmHead}).shape.N;
+      d = std::make_unique<runtime::dflash::DFlashDrafter>(ctx, std::move(w), rows, max_len, 7, kSeqs);
+    }
+    e = std::make_unique<Engine>(ctx, std::move(model), max_len, false, runtime::default_kv_cache(), d.get(),
+                                 std::vector<uint32_t>(kSeqs, kCap), kPoolPages);
+    if (d) d->attach(*e);
+    e->set_prefill_backend(o.backend);
+    e->set_prefill_chunk_cap(chunk_cap);
+    e->prepare_prefill();
+    VU = e->model().desc->vocab_used;
+    std::printf("engine: %u sequences, %s KV, %s pass, %u-row chunks, %s; %s\n", e->slots(),
+                runtime::kv_cache_name(e->kv_cache()), runtime::prefill_backend_name(o.backend), chunk_cap,
+                d ? "DFlash" : e->mtp() ? "MTP" : "no proposer", e->memory_line().c_str());
+  }
+  uint64_t dev(const void* p, size_t n, uint64_t h) {
+    const size_t chunk = host.size();
+    for (size_t off = 0; off < n; off += chunk) {
+      const size_t m = std::min(chunk, n - off);
+      imm.copy(host.ptr(), static_cast<const uint8_t*>(p) + off, m);
+      h = fnv(host.ptr(), m, h);
+    }
+    return h;
+  }
+  // KV rows [0, n) of slot q in position order, every layer, main and head, rows and scales.
+  uint64_t kv_hash(uint32_t q, uint32_t n, uint64_t h) {
+    std::vector<std::pair<uint32_t, uint32_t>> runs;
+    for (uint32_t i = 0; i < n;) {
+      const uint32_t m = std::min(n, (i / runtime::kKvPage + 1) * runtime::kKvPage) - i;
+      runs.push_back({e->kv_row(q, i), m});
+      i += m;
+    }
+    const auto one = [&](const runtime::KvLayout& L, void* k, void* vv) {
+      for (uint32_t l = 0; l < L.layers; ++l) {
+        const runtime::KvLayer x = L.layer(k, vv, l);
+        for (int t = 0; t < 4; ++t)
+          for (const auto& [row, m] : runs) {
+            const runtime::KvLayer y = L.at_base(x, row);
+            void* ptr = t == 0 ? y.k : t == 1 ? y.v : t == 2 ? y.ks : y.vs;
+            if (ptr) h = dev(ptr, size_t(m) * (t < 2 ? L.row_bytes() : L.scale_row_bytes()), h);
+          }
+      }
+    };
+    one(e->buffers().kv_lay, e->buffers().kv_k.ptr(), e->buffers().kv_v.ptr());
+    if (e->mtp_buffers()) one(e->mtp_buffers()->kv_lay, e->mtp_buffers()->kv_k.ptr(), e->mtp_buffers()->kv_v.ptr());
+    return h;
+  }
+  // slot q's record (the header); `logits`: its head's row is the last one written.
+  struct Record {
+    uint32_t pos = 0, id = 0;
+    uint64_t state = 0, logits = 0;
+    bool operator==(const Record&) const = default;
+  };
+  Record record(uint32_t q, bool logits = true) {
+    const Engine::SlotView v = e->slot_view(q);
+    Record r;
+    r.pos = v.control->pos;
+    r.id = v.control->cur_token[0];
+    uint64_t h = dev(v.state0, e->buffers().gdn_state.size(), 1469598103934665603ull);
+    h = dev(v.ring, e->buffers().conv_ring.size(), h);
+    if (v.hh) h = dev(v.hh, e->model().desc->hidden * 2, h);   // row 0: h_{pos-1}
+    if (d) {
+      const runtime::dflash::DFlashBuffers::Session s = d->buffers().session(q);
+      h = dev(s.ring_k->ptr(), s.ring_k->size(), dev(s.ring_v->ptr(), s.ring_v->size(), h));
+    }
+    r.state = kv_hash(q, r.pos, h);
+    if (logits) r.logits = dev(e->prefill_scratch()->logits.ptr(), V * 4, 1469598103934665603ull);
+    return r;
+  }
+  // The alone prefill: slot q reset, then each cut as its own Engine::prefill call.
+  Record alone(uint32_t q, const std::vector<std::vector<uint32_t>>& cuts) {
+    e->select(q);
+    e->reset();
+    for (const auto& c : cuts) e->prefill(c);
+    return record(q);
+  }
+};
+
+void print(const char* what, const Rig::Record& r) {
+  std::printf("    %s: pos %u, id %u, state %016llx, logits %016llx\n", what, r.pos, r.id,
+              (unsigned long long)r.state, (unsigned long long)r.logits);
+}
+
+std::vector<uint32_t> cut(const std::vector<uint32_t>& src, size_t from, size_t n) {
+  std::vector<uint32_t> out;
+  for (size_t i = 0; i < n; ++i) out.push_back(src[(from + i) % src.size()]);
+  return out;
+}
+
+// One pass over `runs` (slot, ids, last); every ending run's head after it, its record taken right after its head.
+std::vector<Rig::Record> pass(Rig& r, const std::vector<std::pair<uint32_t, const std::vector<uint32_t>*>>& runs,
+                              const std::vector<bool>& last) {
+  std::vector<Engine::PrefillRunIn> in;
+  std::vector<std::pair<uint32_t, uint32_t>> shape;   // each run's (pos, rows)
+  size_t ending = 0;
+  for (size_t k = 0; k < runs.size(); ++k) {
+    in.push_back({runs[k].first, runs[k].second->data(), uint32_t(runs[k].second->size()), bool(last[k])});
+    r.e->select(runs[k].first);
+    shape.push_back({r.e->pos(), uint32_t(runs[k].second->size())});
+    ending += last[k] ? 1 : 0;
+  }
+  const size_t before = r.e->prefill_launches();
+  r.e->prefill_runs(in);
+  if (!r.e->mtp() && !r.d) {   // the pass's launches, and the ending runs' head norms (2 each)
+    const size_t want = runtime::prefill::step_pass_launches(*r.e->model().desc, r.e->prefill_backend(), shape,
+                                                              r.e->kv_cache()) + 2 * ending;
+    if (r.e->prefill_launches() - before != want) {
+      std::printf("    the pass appended %zu launches, step_pass_launches + the head norms say %zu - FAIL\n",
+                  r.e->prefill_launches() - before, want);
+      CHECK(false);
+    }
+  }
+  std::vector<Rig::Record> out;
+  for (size_t k = 0; k < runs.size(); ++k) {
+    if (last[k]) r.e->prefill_head(runs[k].first);
+    out.push_back(r.record(runs[k].first, last[k]));
+  }
+  return out;
+}
+
+// 48 plain greedy steps of the selected slot: the ids (the pending one first) and each step's row for the tie rule.
+void plain(Rig& r, std::vector<uint32_t>& ids, std::vector<greedy_tie::RefStep>& steps) {
+  Engine& e = *r.e;
+  ids.push_back(e.control()->cur_token[0]);
+  std::vector<float> row(V);
+  for (int i = 0; i < 48; ++i) {
+    if (e.mtp()) {
+      e.verify(0);
+      r.imm.copy(row.data(), e.verify_logits_device(), V * 4);
+      steps.push_back(greedy_tie::ref_step(row.data(), r.VU));
+      e.commit(0, e.verify_ids()[0]);
+    } else {
+      e.generate(1);
+      r.imm.copy(row.data(), e.buffers().logits.ptr(), V * 4);
+      steps.push_back(greedy_tie::ref_step(row.data(), r.VU));
+    }
+    ids.push_back(e.control()->cur_token[0]);
+  }
+}
+
+bool b1(Rig& r, const std::vector<uint32_t>& code) {
+  bool ok = true;
+  const std::vector<uint32_t> p = cut(code, 0, 1200);
+  const Rig::Record a = r.alone(0, {p});
+  r.e->select(1);
+  r.e->reset();
+  const Rig::Record b = pass(r, {{1, &p}}, {true})[0];
+  bool same = a == b;
+  std::printf("B1 one run of 1,200 ids against Engine::prefill: %s\n", same ? "bitwise (PASS)" : "DIFFERS - FAIL");
+  print("prefill", a);
+  print("one run", b);
+  ok &= same;
+  // a 300-id turn after 1,500 ids
+  const std::vector<uint32_t> head = cut(code, 0, 1500), turn = cut(code, 1500, 300);
+  const Rig::Record c = r.alone(0, {head, turn});
+  r.e->select(1);
+  r.e->reset();
+  r.e->prefill(head);
+  const Rig::Record d = pass(r, {{1, &turn}}, {true})[0];
+  same = c == d;
+  std::printf("B1 a 300-id run after 1,500 ids against Engine::prefill: %s\n", same ? "bitwise (PASS)" : "DIFFERS - FAIL");
+  print("prefill", c);
+  print("one run", d);
+  return ok && same;
+}
+
+// B3: the slots' prompts' heads prefilled alone, their last `n` ids as one pass of runs - each request's 48 greedy ids
+// against the same cuts alone.
+bool b3(Rig& r, const std::vector<std::vector<uint32_t>>& prompts, uint32_t n, const std::string& tag) {
+  Engine& e = *r.e;
+  const size_t S = prompts.size();
+  const golden::ForcedJudge fj;
+  std::vector<std::vector<uint32_t>> head(S), tail(S), a(S), b(S);
+  std::vector<std::vector<greedy_tie::RefStep>> sa(S), sb(S);
+  for (size_t q = 0; q < S; ++q) {
+    head[q].assign(prompts[q].begin(), prompts[q].end() - n);
+    tail[q].assign(prompts[q].end() - n, prompts[q].end());
+    r.alone(uint32_t(q), {head[q], tail[q]});
+    plain(r, a[q], sa[q]);
+  }
+  std::vector<std::pair<uint32_t, const std::vector<uint32_t>*>> runs;
+  for (size_t q = 0; q < S; ++q) {
+    e.select(uint32_t(q));
+    e.reset();
+    e.prefill(head[q]);
+    runs.push_back({uint32_t(q), &tail[q]});
+  }
+  pass(r, runs, std::vector<bool>(S, true));
+  for (size_t q = 0; q < S; ++q) {
+    e.select(uint32_t(q));
+    plain(r, b[q], sb[q]);
+  }
+  bool ok = true;
+  for (size_t q = 0; q < S; ++q) {
+    std::vector<uint32_t> ctx = prompts[q];
+    ctx.push_back(a[q][0]);
+    const std::vector<uint32_t> pa(a[q].begin() + 1, a[q].end()), pb(b[q].begin() + 1, b[q].end());
+    const spec_judge::StreamVerdict v =
+        a[q][0] == b[q][0] ? spec_judge::streams(fj, tag + "_" + std::to_string(q), ctx, pa, sa[q], pb, uint32_t(V), r.VU)
+                           : spec_judge::StreamVerdict{};
+    if (a[q][0] != b[q][0])
+      std::printf("B3 %s slot %zu: the first ids part (%u alone, %u batched) - FAIL\n", tag.c_str(), q, a[q][0], b[q][0]);
+    else
+      std::printf("B3 %s slot %zu (%zu runs of %u): %s\n", tag.c_str(), q, S, n, v.line().c_str());
+    ok &= a[q][0] == b[q][0] && v.pass;
+  }
+  return ok;
+}
+
+bool b4(Rig& r, const std::vector<std::vector<uint32_t>>& prompts) {
+  Engine& e = *r.e;
+  for (uint32_t q = 0; q < kSeqs; ++q) {
+    e.select(q);
+    e.reset();
+  }
+  e.select(3);
+  e.prefill(prompts[3]);
+  const Rig::Record before = r.record(3, false);
+  std::vector<std::vector<uint32_t>> p(3);
+  std::vector<std::pair<uint32_t, const std::vector<uint32_t>*>> runs;
+  for (uint32_t q = 0; q < 3; ++q) {
+    p[q] = cut(prompts[q], 0, 600);
+    runs.push_back({q, &p[q]});
+  }
+  pass(r, runs, {true, false, true});
+  const bool same = r.record(3, false) == before;
+  std::printf("B4 a pass of slots 0..2: slot 3 %s\n", same ? "byte-identical (PASS)" : "MOVED - FAIL");
+  return same;
+}
+
+// B2: S runs of `n` ids each in one pass, each slot bitwise its alone prefill.
+bool b2(Rig& r, const std::vector<std::vector<uint32_t>>& prompts, size_t S, uint32_t n) {
+  Engine& e = *r.e;
+  std::vector<std::vector<uint32_t>> p(S);
+  std::vector<Rig::Record> alone(S);
+  for (size_t q = 0; q < S; ++q) {
+    p[q] = cut(prompts[q], 0, n);
+    alone[q] = r.alone(uint32_t(q), {p[q]});
+  }
+  std::vector<std::pair<uint32_t, const std::vector<uint32_t>*>> runs;
+  for (size_t q = 0; q < S; ++q) {
+    e.select(uint32_t(q));
+    e.reset();
+    runs.push_back({uint32_t(q), &p[q]});
+  }
+  const std::vector<Rig::Record> got = pass(r, runs, std::vector<bool>(S, true));
+  bool ok = true;
+  for (size_t q = 0; q < S; ++q) {
+    const bool same = got[q] == alone[q];
+    std::printf("B2 %zu runs of %u into %zu rows, slot %zu: %s\n", S, n, S * n, q,
+                same ? "bitwise its alone prefill (PASS)" : "DIFFERS - FAIL");
+    if (!same) {
+      print("alone", alone[q]);
+      print("batched", got[q]);
+    }
+    ok &= same;
+  }
+  return ok;
+}
+
+bool b5(Rig& r, const std::vector<std::vector<uint32_t>>& prompts) {
+  Engine& e = *r.e;
+  const std::vector<uint32_t> a = cut(prompts[0], 0, Engine::kBlock), rest = cut(prompts[0], Engine::kBlock, 500),
+                              other = cut(prompts[1], 0, 1536);
+  const Rig::Record ref = r.alone(3, {a, rest});
+  for (uint32_t q = 0; q < kSeqs; ++q) {
+    e.select(q);
+    e.reset();
+  }
+  pass(r, {{0, &a}, {1, &other}}, {false, true});
+  e.select(0);
+  l0::Mem st(r.ctx, l0::MemKind::Host, e.state_bytes()), kv(r.ctx, l0::MemKind::Host, e.kv_bytes(Engine::kBlock));
+  e.save_state(st.ptr());
+  e.save_kv(0, Engine::kBlock, kv.ptr());
+  e.select(2);
+  e.reset();
+  e.load_state(st.ptr(), Engine::kBlock);
+  e.load_kv(0, Engine::kBlock, kv.ptr());
+  const Rig::Record got = pass(r, {{2, &rest}}, {true})[0];
+  const bool same = got.pos == ref.pos && got.id == ref.id && got.logits == ref.logits;
+  std::printf("B5 a run ending at the block end, its snapshot restored, then 500 ids: %s\n",
+              same ? "bitwise the alone prefill (PASS)" : "DIFFERS - FAIL");
+  if (!same) {
+    print("alone", ref);
+    print("restored", got);
+  }
+  return same;
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  Options o;
+  try {
+    o.snap = loader::resolve_snapshot(argc > 1 ? argv[1] : "urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ");
+    for (int i = 2; i < argc; ++i) {
+      const std::string a = argv[i];
+      if (a == "--mtp" && i + 1 < argc)
+        o.mtp = std::string(argv[++i]) != "off";
+      else if (a == "--dflash" && i + 1 < argc)
+        o.dsnap = loader::resolve_snapshot(argv[++i]);
+      else if (a == "--backend" && i + 1 < argc)
+        CHECK(runtime::parse_prefill_backend(argv[++i], o.backend));
+      else
+        CHECK(false);
+    }
+  } catch (const std::exception& ex) {
+    std::printf("SKIP: %s\n", ex.what());
+    return 77;
+  }
+  golden::load_end_of_turn(o.snap);
+  const auto code = golden::read_ids("tests/golden/prompts/code.ids");
+  const auto prose = golden::read_ids("tests/golden/prompts/prose.ids");
+  const auto lng = golden::read_ids("tests/golden/prompts/long.ids");
+  const auto long32k = golden::read_ids("tests/golden/prompts/long32k.ids");
+  CHECK(!code.empty() && !prose.empty() && !lng.empty() && long32k.size() > 9000);
+  const std::vector<std::vector<uint32_t>> prompts = {cut(long32k, 0, 4000), cut(code, 0, 4000), cut(prose, 0, 4000),
+                                                      cut(lng, 0, 4000)};
+  l0::Context ctx(0);
+  const std::string tag = std::string(o.snap.find("Ornith") != std::string::npos ? "ornith_prefill_runs_" : "prefill_runs_") + runtime::kv_cache_name(runtime::default_kv_cache()) + "_" +
+                          runtime::prefill_backend_name(o.backend) +
+                          (!o.dsnap.empty() ? "_dflash" : o.mtp ? "" : "_nomtp");
+  bool ok = true;
+  bool moe = false;
+  {
+    Rig r(ctx, o, 2048);
+    moe = r.e->model().desc->is_moe();
+    ok &= b1(r, code);
+    std::vector<std::vector<uint32_t>> short4, short2;
+    for (uint32_t q = 0; q < 4; ++q) short4.push_back(cut(prompts[q], 0, 900));
+    for (uint32_t q = 0; q < 2; ++q) short2.push_back(cut(prompts[q], 0, 1400));
+    ok &= b3(r, short4, 128, tag + "_4x128");
+    ok &= b3(r, short2, 512, tag + "_2x512");
+    ok &= b4(r, prompts);
+    // a MoE model plans 2,048-row chunks only: B2 inside one class there (pf_gemm_small, fp32 qkv||z partials)
+    if (moe) ok &= b2(r, prompts, 2, 512);
+  }
+  if (!moe) {
+    Rig r(ctx, o, 4096);
+    ok &= b2(r, prompts, 2, 1536);
+    ok &= b2(r, prompts, 3, 1280);
+    ok &= b5(r, prompts);
+  }
+  std::printf("prefill_runs_test: %s\n", ok ? "PASS" : "FAIL");
+  return spec_judge::exit_code(ok, "prefill_runs_test");
+}

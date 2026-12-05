@@ -60,6 +60,26 @@
 // The free run passes S and the token gate on rows with no near-tie in any layer, and reports the others (a near
 // tie upstream can move a determined row's logits: counted, not failed).
 //
+// **Against an fp32 golden, with the bf16 reference as the bar** (`baseline:<dir>`: <oracle dir> is an fp32 golden set,
+// qwen4exp_ref.py run --device xpu --dtype fp32; <dir> the bf16 golden set of the same prompts). On real weights the
+// judges above, calibrated on Flash-Next, measure the model's sensitivity, not the engine: Qwen4-35B-A3B's RTN export
+// against its bf16 CPU reference fails 669-734 of 5400 (row, layer) routes on q4exp_short while the bf16 reference
+// itself differs from the fp32 one on 3066 of them, and its last prompt row sits at logits cosine 0.975 against fp32.
+// Then the engine must be no worse than the bf16 reference, both measured against fp32, on the rows where the two
+// references were fed the same ids (up to their first differing greedy id), each summed over the prompts: the decision
+// rows' logits distance (1 - cosine; one row alone is noise - q4exp_4k's last prompt row reads 0.992222 against the
+// bf16 reference's 0.992437, q4exp_agentic's 0.992126 against 0.992102), the experts a (row, layer) took that fp32's did
+// not (exact ties at the cut, gap 0, left out) and the blocks a (row, QSA layer) selected that fp32's did not
+// (q4exp_4k: the bf16 reference's selection differs from fp32's on 1871-2071 of 2077 rows a QSA layer, so a count of
+// rows says nothing; a count passes within twice the spread of the two counts' difference, no_more_swaps). The blocks
+// are printed, not gated: the engine's indexer scores in int4 after a Hadamard rotation (the shipped form, Flash-Next's
+// too), the bf16 reference's in bf16, so the engine's selections sit further from fp32's (Qwen4-35B-A3B's RTN export:
+// 6.20M against 3.88M blocks on decode, 1.92M against 1.12M on prefill) - the selection is judged by what it moves, the
+// decision rows' logits distance above (the int4 selection's own cost: the `inject` run, fp32's selections fed in).
+// The judges' counts are printed, not gated; the token gate (against fp32's decisions) and the PLE
+// ids are gated as always; the tap prints each layer's median cosine for both (the worst row a layer is the
+// activation tail's outlier rows on this model: printed above).
+//
 // **F3 on prefill**: with `prefill` (or `prefill:<chunk>`) the prompt goes through Qwen4ExpEngine::prefill
 // instead of one replay per id; the token gate is the same rule from row T - 1 on (the prefill's head chooses the
 // first token), the routing diagnostic and gate S read the prefill's rows of the LAST chunk (its route rows and
@@ -67,7 +87,7 @@
 // (prefill writes none) and no PLE ids on the prompt rows (the decode rows after it check them). The 32 teacher-forced
 // steps after it are decode's, as before.
 //
-// argv: <checkpoint> <oracle dir> [int8] [inject] [pp2 | pp2:<split>] [layers:<N>] [prefill[:<chunk>]]
+// argv: <checkpoint> <oracle dir> [int8] [inject] [pp2 | pp2:<split>] [layers:<N>] [prefill[:<chunk>]] [baseline:<dir>]
 // Exit 77 (SKIP) when the checkpoint, its PLE file or the golden set is absent.
 #include <algorithm>
 #include <cmath>
@@ -75,7 +95,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iterator>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -96,6 +118,26 @@ float env_tol(const char* name, float dflt) {
   return e && *e ? std::strtof(e, nullptr) : dflt;
 }
 
+// How many items of the set a[0, na) are not in b[0, nb) (either in any order).
+template <class A, class B>
+uint64_t swapped(const A* a, size_t na, const B* b, size_t nb) {
+  std::vector<int64_t> x(a, a + na), y(b, b + nb), o;
+  std::sort(x.begin(), x.end());
+  std::sort(y.begin(), y.end());
+  std::set_difference(x.begin(), x.end(), y.begin(), y.end(), std::back_inserter(o));
+  return o.size();
+}
+// A count of swaps against fp32 no larger than the bf16 reference's, within twice the spread of the two counts'
+// difference (sqrt(e + b), as for two Poisson counts): Qwen4-35B-A3B's experts swapped read 665,773 (engine) against
+// 663,910 (bf16 reference) over 660,836 decode (row, layer) - 1.6 spreads apart, while the decision rows' logits sit
+// closer to fp32 than the bf16 reference's (0.695 against 0.856 summed).
+bool no_more_swaps(uint64_t e, uint64_t b) { return double(e) <= double(b) + 2 * std::sqrt(double(e + b)); }
+double median(std::vector<double> v) {
+  if (v.empty()) return 1.0;
+  std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+  return v[v.size() / 2];
+}
+
 struct Counts {
   uint64_t rows = 0, exact = 0, near = 0, swaps = 0, undetermined = 0, bad = 0;
   uint64_t ulp = 0;   // routing: one-ulp ties (golden::ulp_near_tie)
@@ -105,6 +147,13 @@ struct Counts {
 };
 
 constexpr double kScoreCos = 0.999;   // the prefill test's kScoreCos: a row's scores, engine vs reference
+// The last prompt row's logits (the prefill's head, or the last replay) against the reference: gated, not only its
+// argmax - a head that drops what is pending on that row (a dense model's last MLP slice) can keep the first token by
+// luck on a synthetic. The rows measured so far sit at cosine >= 0.9998. Gated on make_synth's checkpoints only (its
+// qwen4exp_synth.json): on real weights against the bf16 reference the row is printed, not gated (Qwen4-35B-A3B's RTN
+// export: 0.974 on q4exp_short, 0.991 on q4exp_4k, every token row exact or after a near tie).
+constexpr double kFirstRowCos = 0.999;
+bool g_first_row_gated = false;   // the checkpoint is make_synth's
 
 float bits(uint32_t u) {
   float f;
@@ -168,7 +217,7 @@ struct RouteRef {
   const float* w = nullptr;
   const float* top_logit = nullptr;   // route.top.logit: top_ids' router logits (null: an older golden set)
   uint32_t top = 0;
-  uint32_t k = 10;   // the model's top-k (a shape set's - 8 at the small MoE)
+  uint32_t k = 10;   // the model's top-k (a shape set's - 8 at q4m)
   uint32_t experts = 0;   // the router's experts (the engine's logits row: [experts] then the shared gate)
 };
 // The engine's own top-k check over its tapped logits: q4_route ranks bf16(logit) (softmax is monotone), so every
@@ -193,15 +242,16 @@ double route_against_own(const uint32_t* row, const float* eng, const RouteRef& 
 // 2 x noise below the reference's p of rank 9.
 Swap judge_route(const uint32_t* row, const int32_t* want, const RouteRef& ref) {
   Swap s;
-  const double e10 = bits(row[kr::kP10]), e11 = bits(row[kr::kP11]), r10 = ref.top_p[9], r11 = ref.top_p[10];
+  const uint32_t K = ref.k;
+  const double e10 = bits(row[kr::kP10]), e11 = bits(row[kr::kP11]), r10 = ref.top_p[K - 1], r11 = ref.top_p[K];
   s.noise = std::max(std::fabs(e10 - r10), std::fabs(e11 - r11));
   double sum10 = 0;
-  for (uint32_t k = 0; k < 10; ++k) sum10 += ref.top_p[k];
+  for (uint32_t k = 0; k < K; ++k) sum10 += ref.top_p[k];
   std::vector<float> ew, rw;
-  for (uint32_t i = 0; i < 10; ++i) {
+  for (uint32_t i = 0; i < K; ++i) {
     const uint32_t id = row[kr::kIds + i];
-    const int32_t* at = std::find(want, want + 10, int32_t(id));
-    if (at != want + 10) {
+    const int32_t* at = std::find(want, want + K, int32_t(id));
+    if (at != want + K) {
       ew.push_back(bits(row[kr::kWeights + i]));
       rw.push_back(ref.w[at - want]);
       const int32_t* t = std::find(ref.top_ids, ref.top_ids + ref.top, int32_t(id));
@@ -224,7 +274,7 @@ Swap judge_route(const uint32_t* row, const int32_t* want, const RouteRef& ref) 
 void compare_route(const uint32_t* row, const int32_t* want, float gap, float tol, const RouteRef& ref, Counts& c,
                    const char* p, uint32_t r, uint32_t l, const float* eng = nullptr) {
   ++c.rows;
-  std::vector<uint32_t> g(row + kr::kIds, row + kr::kIds + 10), w(want, want + 10);
+  std::vector<uint32_t> g(row + kr::kIds, row + kr::kIds + ref.k), w(want, want + ref.k);
   std::sort(g.begin(), g.end());
   std::sort(w.begin(), w.end());
   if (g == w) {
@@ -372,6 +422,7 @@ int main(int argc, char** argv) {
   o.debug_tap = true;
   bool inject = false, prefill = false;
   uint32_t chunk = 0;   // 0 = kPfC
+  std::string bdir;   // baseline:<dir> - the bf16 golden set the engine must be no worse than, against <oracle dir>'s fp32
   for (int i = 3; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "int8") o.int8_head = true;
@@ -381,9 +432,10 @@ int main(int argc, char** argv) {
     else if (a == "pp2") o.devices = 2;
     else if (a.rfind("pp2:", 0) == 0) { o.devices = 2; o.split = uint32_t(std::strtoul(a.c_str() + 4, nullptr, 10)); }
     else if (a.rfind("layers:", 0) == 0) o.layers = uint32_t(std::strtoul(a.c_str() + 7, nullptr, 10));
+    else if (a.rfind("baseline:", 0) == 0) bdir = a.substr(9);
     else {
       std::fprintf(stderr, "qwen4exp_golden_test: unknown flag %s (int8, inject, pp2[:split], layers:N, "
-                   "prefill[:chunk])\n", a.c_str());
+                   "prefill[:chunk], baseline:<dir>)\n", a.c_str());
       return 2;
     }
   }
@@ -393,6 +445,7 @@ int main(int argc, char** argv) {
     std::printf("SKIP: %s\n", why.c_str());
     return 77;
   }
+  g_first_row_gated = std::ifstream(snap + "/qwen4exp_synth.json").good();
   std::vector<std::string> prompts;
   for (const char* p : kPrompts)
     if (golden::exists(gdir + "/" + p + ".golden.safetensors") && golden::exists(gdir + "/" + p + ".ids")) prompts.push_back(p);
@@ -425,6 +478,10 @@ int main(int argc, char** argv) {
 
   bool gate_ok = true;
   Counts route_c, sel_c;
+  // baseline:<dir> - the expert sets / block selections differing from the fp32 golden's: the engine's, the bf16's
+  uint64_t bl_route_rows = 0, bl_route_eng = 0, bl_route_base = 0, bl_sel_rows = 0, bl_sel_eng = 0, bl_sel_base = 0;
+  uint64_t bl_logit_rows = 0;
+  double bl_logit_eng = 0, bl_logit_base = 0;   // the decision rows' summed logits distance (1 - cosine) from fp32's
   uint64_t ple_rows = 0, ple_bad = 0, reported = 0;
   std::vector<double> sa, sb;
   for (const std::string& pname : prompts) {
@@ -444,6 +501,56 @@ int main(int argc, char** argv) {
     const int32_t* gtok = g.i32("tokens", kGen);
     const int64_t* gple = g.has("ple.ids") ? g.i64("ple.ids", size_t(rows) * 16) : nullptr;
     std::printf("\n================ %s: %u prompt ids, %u generated ================\n", pname.c_str(), T, kGen);
+    // the bf16 baseline of this prompt: its rows below `share` were fed the ids the fp32 golden was (its greedy ids
+    // equal fp32's up to there)
+    std::unique_ptr<golden::Golden> gbl;
+    uint32_t share = 0;
+    if (!bdir.empty()) {
+      const std::string bp = bdir + "/" + pname + ".golden.safetensors";
+      if (!golden::exists(bp)) {
+        std::printf("  baseline: %s is absent\n", bp.c_str());
+        CHECK(false);
+      }
+      gbl = std::make_unique<golden::Golden>(bp);
+      const int32_t* btok = gbl->i32("tokens", kGen);
+      uint32_t part = 0;
+      while (part < kGen && btok[part] == gtok[part]) ++part;
+      share = T + part;
+      std::printf("  baseline %s: its greedy ids equal the fp32 golden's %s; compared on rows below %u\n", bp.c_str(),
+                  part == kGen ? "all through" : ("up to step " + std::to_string(part)).c_str(), share);
+    }
+    const auto base_route = [&](uint32_t l, uint32_t row) {
+      return gbl->i32("route.ids.L" + std::to_string(l), size_t(rows) * d.top_k) + size_t(row) * d.top_k;
+    };
+    // the bf16 baseline's selection of (row, QSA layer), sorted (empty: it keeps no such row)
+    const auto base_sel = [&](uint32_t l, uint32_t row) {
+      const std::string k = "qsa.sel.L" + std::to_string(l);
+      std::vector<uint32_t> v;
+      if (!gbl->has(k)) return v;
+      const uint32_t R = uint32_t(gbl->dim(k, 2, 0));
+      if (row < rows - R) return v;
+      const int32_t* b = gbl->i32(k, size_t(R) * 512) + size_t(row - (rows - R)) * 512;
+      v.assign(b, b + 512);
+      std::sort(v.begin(), v.end());
+      return v;
+    };
+    // one (row, layer) route / one (row, QSA layer) selection against fp32's, for both
+    const auto base_count_route = [&](const uint32_t* eng_row, const int32_t* want, float gap, uint32_t l, uint32_t row) {
+      if (!gbl || row >= share || gap == 0.0f) return;
+      ++bl_route_rows;
+      bl_route_eng += swapped(eng_row + kr::kIds, d.top_k, want, d.top_k);
+      bl_route_base += swapped(base_route(l, row), d.top_k, want, d.top_k);
+    };
+    const auto base_count_sel = [&](const std::vector<uint32_t>& eb, const std::vector<uint32_t>& rb, float gap,
+                                    uint32_t l, uint32_t row) {
+      if (!gbl || row >= share || gap == 0.0f) return;
+      const std::vector<uint32_t> bb = base_sel(l, row);
+      if (bb.empty()) return;
+      ++bl_sel_rows;
+      bl_sel_eng += swapped(eb.data(), eb.size(), rb.data(), rb.size());
+      bl_sel_base += swapped(bb.data(), bb.size(), rb.data(), rb.size());
+    };
+    std::vector<std::vector<double>> tap_eng(d.layers);   // baseline: each row's tap cosine against fp32 (rows < share)
     // per QSA layer: the reference's selection rows and gaps
     struct Sel {
       uint32_t layer = 0, row0 = 0, R = 0, W = 0;
@@ -488,7 +595,7 @@ int main(int argc, char** argv) {
       CHECK(top_k >= 11);
       top_ids[l] = g.i32("route.top.ids.L" + ls, size_t(rows) * top_k);
       top_p[l] = g.f32("route.top.p.L" + ls, size_t(rows) * top_k);
-      route_w[l] = g.f32("route.w.L" + ls, size_t(rows) * 10);
+      route_w[l] = g.f32("route.w.L" + ls, size_t(rows) * d.top_k);
       if (g.has("route.top.logit.L" + ls)) top_logit[l] = g.f32("route.top.logit.L" + ls, size_t(rows) * top_k);
     }
     const auto route_ref = [&](uint32_t l, uint32_t row) {
@@ -499,7 +606,7 @@ int main(int argc, char** argv) {
       r.top = top_k;
       r.top_ids = top_ids[l] + size_t(row) * top_k;
       r.top_p = top_p[l] + size_t(row) * top_k;
-      r.w = route_w[l] + size_t(row) * 10;
+      r.w = route_w[l] + size_t(row) * d.top_k;
       if (top_logit[l]) r.top_logit = top_logit[l] + size_t(row) * top_k;
       return r;
     };
@@ -541,15 +648,16 @@ int main(int argc, char** argv) {
     };
     const auto check_row = [&](uint32_t row) {
       const std::vector<uint32_t> r = eng.read_routes();
-      const std::vector<float> rl = eng.read_debug_router();   // the router tap
+      const std::vector<float> rl = d.dense() ? std::vector<float>() : eng.read_debug_router();   // the router tap
       for (uint32_t l = 0; l < d.layers; ++l) {
         const std::string ls = std::to_string(l);
         if (!g.has("route.ids.L" + ls)) continue;
-        const int32_t* gi = g.i32("route.ids.L" + ls, size_t(rows) * 10) + size_t(row) * 10;
+        const int32_t* gi = g.i32("route.ids.L" + ls, size_t(rows) * d.top_k) + size_t(row) * d.top_k;
         const float gap = g.f32("route.gap.L" + ls, rows)[row];
         const uint64_t near0 = route_c.near + route_c.ulp + route_c.drift + route_c.swaps + route_c.undetermined;
         compare_route(r.data() + size_t(l) * rq::kRouteWords, gi, gap, tie_tol, route_ref(l, row), route_c, pname.c_str(),
                       row, l, rl.empty() ? nullptr : rl.data() + size_t(l) * d.router_n());
+        base_count_route(r.data() + size_t(l) * rq::kRouteWords, gi, gap, l, row);
         if (route_c.near + route_c.ulp + route_c.drift + route_c.swaps + route_c.undetermined != near0)
           near_row[row] |= 2;
       }
@@ -568,6 +676,7 @@ int main(int argc, char** argv) {
                               s.score ? s.score + size_t(row - s.row0) * s.W : nullptr, (row + 1) / 4, sel_c,
                               pname.c_str(), row, s.layer, "the selection"))
           near_row[row] |= 1;
+        base_count_sel(gb, wb, gap, s.layer, row);
       }
       if (gple) {   // the PLE ids, exact
         ++ple_rows;
@@ -585,7 +694,9 @@ int main(int argc, char** argv) {
           if (!g.has("H.L" + std::to_string(l))) continue;
           const uint16_t* want = g.bf16("H.L" + std::to_string(l), size_t(rows - act0) * d.hc_n()) +
                                  size_t(row - act0) * d.hc_n();
-          tap_min[l] = std::min(tap_min[l], golden::compare_bf16(tap.data() + size_t(l) * d.hc_n(), want, d.hc_n(), sa, sb).cos);
+          const double c = golden::compare_bf16(tap.data() + size_t(l) * d.hc_n(), want, d.hc_n(), sa, sb).cos;
+          tap_min[l] = std::min(tap_min[l], c);
+          if (gbl && row < share) tap_eng[l].push_back(c);
         }
       }
     };
@@ -620,11 +731,12 @@ int main(int argc, char** argv) {
         for (uint32_t l = 0; l < d.layers; ++l) {
           const std::string ls = std::to_string(l);
           if (!g.has("route.ids.L" + ls)) continue;
-          const int32_t* gi = g.i32("route.ids.L" + ls, size_t(rows) * 10) + size_t(row) * 10;
+          const int32_t* gi = g.i32("route.ids.L" + ls, size_t(rows) * d.top_k) + size_t(row) * d.top_k;
           const float gap = g.f32("route.gap.L" + ls, rows)[row];
           const uint64_t near0 = route_c.near + route_c.ulp + route_c.drift + route_c.swaps + route_c.undetermined;
           compare_route(r.data() + rq::pf_route_at(l) / 4 + size_t(row - row0) * rq::kRouteWords, gi, gap, tie_tol,
                         route_ref(l, row), route_c, pname.c_str(), row, l);
+          base_count_route(r.data() + rq::pf_route_at(l) / 4 + size_t(row - row0) * rq::kRouteWords, gi, gap, l, row);
           if (route_c.near + route_c.ulp + route_c.drift + route_c.swaps + route_c.undetermined != near0)
             near_row[row] |= 2;
         }
@@ -649,6 +761,7 @@ int main(int argc, char** argv) {
           if (compare_selection(gb, wb, gap, sel_tol, esc, s.score ? s.score + size_t(row - s.row0) * s.W : nullptr,
                                 (row + 1) / 4, sel_c, pname.c_str(), row, s.layer, "the prefill's selection"))
             near_row[row] |= 1;
+          base_count_sel(gb, wb, gap, s.layer, row);
         }
       }
       std::printf("  prefill: %u ids in chunks of %u (%zu launches), routing and gate S on rows %u..%u\n", T, c,
@@ -661,13 +774,27 @@ int main(int argc, char** argv) {
     }
     uint32_t det = 0, det_ok = 0, ties = 0, tie_ok = 0;
     int first_bad = -1;
-    double logit_min = 1.0;
+    double logit_min = 1.0, first_row_cos = 1.0;
+    double pr_eng = 0, pr_base = 0;   // baseline: this prompt's decision rows' logits distance from fp32's
     for (uint32_t j = 0; j < kGen; ++j) {
       const uint32_t row = T - 1 + j;
       const uint32_t got = eng.control(eng.devices() - 1).cur_token[0];
       const std::vector<float> lg = eng.read_logits();
       const float* want = glog + size_t(row - lrow0) * d.vocab;
-      logit_min = std::min(logit_min, golden::compare_f32(lg.data(), want, d.vocab, sa, sb).cos);
+      const double row_cos = golden::compare_f32(lg.data(), want, d.vocab, sa, sb).cos;
+      logit_min = std::min(logit_min, row_cos);
+      if (j == 0) first_row_cos = row_cos;
+      if (gbl && row < share) {
+        const uint32_t blr = uint32_t(gbl->dim("logits", 2, 0));
+        CHECK(row >= rows - blr);
+        ++bl_logit_rows;
+        bl_logit_eng += 1 - row_cos;
+        pr_eng += 1 - row_cos;
+        const double bd = 1 - golden::compare_f32(gbl->f32("logits", size_t(blr) * d.vocab) +
+                                                 size_t(row - (rows - blr)) * d.vocab, want, d.vocab, sa, sb).cos;
+        bl_logit_base += bd;
+        pr_base += bd;
+      }
       const golden::GoldenDecision dec = golden::golden_decision(want, d.vocab, d.vocab_used);
       // the free run excuses any near-tie upstream; the injected run (the reference's selections) only a routing one -
       // its selections are the reference's, its routes still the engine's own
@@ -699,10 +826,37 @@ int main(int argc, char** argv) {
       eng.ingest({uint32_t(gtok[j])});   // teacher-forced: row T + j
       check_row(T + j);
     }
-    const bool ok = first_bad < 0;
+    const bool first_row_ok = !g_first_row_gated || first_row_cos >= kFirstRowCos;
+    if (gbl) {   // the last prompt row against fp32 (printed; the decision rows' sum is gated after the prompts)
+      const uint32_t blr = uint32_t(gbl->dim("logits", 2, 0));
+      CHECK(blr <= rows && rows - blr <= T - 1);
+      const double bcos = golden::compare_f32(gbl->f32("logits", size_t(blr) * d.vocab) + size_t(T - 1 - (rows - blr)) * d.vocab,
+                                              glog + size_t(T - 1 - lrow0) * d.vocab, d.vocab, sa, sb).cos;
+      std::printf("  the last prompt row's logits against fp32: engine cosine %.6f, bf16 reference %.6f; the decision rows' "
+                  "distance (1 - cosine) summed: engine %.6f, bf16 reference %.6f\n", first_row_cos, bcos, pr_eng, pr_base);
+      std::printf("  tap median cosine against fp32 (layer: engine / bf16 reference, rows below %u):", share);
+      for (uint32_t l = 0; l < d.layers; ++l) {
+        const std::string k = "H.L" + std::to_string(l);
+        if (!g.has(k) || !gbl->has(k) || tap_eng[l].empty()) continue;
+        const uint32_t bA = uint32_t(gbl->dim(k, 2, 0)), b0 = rows - bA;
+        std::vector<double> bc;
+        for (uint32_t row = std::max(act0, b0); row < share; ++row)
+          bc.push_back(golden::compare_bf16(gbl->bf16(k, size_t(bA) * d.hc_n()) + size_t(row - b0) * d.hc_n(),
+                                            g.bf16(k, size_t(rows - act0) * d.hc_n()) + size_t(row - act0) * d.hc_n(),
+                                            d.hc_n(), sa, sb).cos);
+        std::printf(" %u:%.4f/%.4f", l, median(tap_eng[l]), median(bc));
+      }
+      std::printf("\n");
+    } else if (!first_row_ok)
+      std::printf("  the last prompt row's logits: cosine %.6f against the reference, below %.3f - FAIL\n", first_row_cos,
+                  kFirstRowCos);
+    else if (!g_first_row_gated)
+      std::printf("  the last prompt row's logits: cosine %.6f against the reference (real weights: not gated)\n",
+                  first_row_cos);
+    const bool ok = first_bad < 0 && first_row_ok;
     gate_ok = gate_ok && ok;
     std::printf("  gate: %u / %u determined rows exact, %u / %u tie rows in the argmax set%s; logits worst cosine %.6f\n",
-                det_ok, det, tie_ok, ties, ok ? "" : (" - FIRST BAD STEP " + std::to_string(first_bad)).c_str(), logit_min);
+                det_ok, det, tie_ok, ties, first_bad < 0 ? "" : (" - FIRST BAD STEP " + std::to_string(first_bad)).c_str(), logit_min);
     std::printf("  tap (min cosine over the activation tail):");
     for (uint32_t l = 0; l < d.layers; ++l) std::printf(" %u:%.4f", l, tap_min[l]);
     std::printf("\n");
@@ -721,9 +875,21 @@ int main(int argc, char** argv) {
               (unsigned long long)sel_c.swaps, sel_c.cos_min, sel_c.deficit_ratio_max,
               (unsigned long long)sel_c.undetermined, (unsigned long long)sel_c.bad, (unsigned long long)ple_rows,
               (unsigned long long)ple_bad, (unsigned long long)reported);
-  CHECK(gate_ok);
-  CHECK_EQ(route_c.bad, uint64_t(0));
-  if (!inject) CHECK_EQ(sel_c.bad, uint64_t(0));
+  if (!bdir.empty()) {
+    std::printf("against fp32, the engine / the bf16 reference: decision rows' logits distance (1 - cosine) summed "
+                "%.6f / %.6f over %llu rows\n", bl_logit_eng, bl_logit_base, (unsigned long long)bl_logit_rows);
+    std::printf("against fp32, the engine / the bf16 reference: experts swapped %llu / %llu over %llu (row, layer); "
+                "blocks swapped %llu / %llu over %llu (row, QSA layer)\n", (unsigned long long)bl_route_eng,
+                (unsigned long long)bl_route_base, (unsigned long long)bl_route_rows, (unsigned long long)bl_sel_eng,
+                (unsigned long long)bl_sel_base, (unsigned long long)bl_sel_rows);
+    CHECK(gate_ok);
+    CHECK(bl_logit_eng <= bl_logit_base);
+    CHECK(no_more_swaps(bl_route_eng, bl_route_base));
+  } else {
+    CHECK(gate_ok);
+    CHECK_EQ(route_c.bad, uint64_t(0));
+    if (!inject) CHECK_EQ(sel_c.bad, uint64_t(0));
+  }
   CHECK_EQ(ple_bad, uint64_t(0));
   std::puts("qwen4exp_golden_test OK");
   return 0;

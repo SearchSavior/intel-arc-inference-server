@@ -389,6 +389,18 @@ uint32_t pp_max_len_that_fits(const model::ModelDesc& d, uint32_t split, const P
   return lo * kMaxLenQuantum;
 }
 
+uint32_t pp_chunk_cap_that_fits(const model::ModelDesc& d, uint32_t split, uint32_t max_len, const PpWeights& w,
+                                const std::array<size_t, kPpDevices>& device_bytes, size_t reserve, KvCache kv,
+                                const PrefillPath& pf, const PpExtras& x) {
+  if (d.is_moe()) return PrefillScratchDims::kCDefault;
+  PrefillPath wide = pf;
+  wide.chunk_cap = PrefillScratchDims::kCMax;
+  const PpPlan p = pp_plan(d, split, max_len, w, kv, wide, x);
+  for (uint32_t i = 0; i < kPpDevices; ++i)
+    if (p.dev[i].total() + reserve > device_bytes[i]) return PrefillScratchDims::kCDefault;
+  return PrefillScratchDims::kCMax;
+}
+
 PpChoice pp_auto_split_and_len(const model::ModelDesc& d, const PpWeights& w,
                                const std::array<size_t, kPpDevices>& device_bytes, size_t reserve,
                                uint32_t cap, KvCache kv, const PrefillPath& pf, const PpExtras& x) {

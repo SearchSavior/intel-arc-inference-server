@@ -56,6 +56,16 @@ MtpCost MtpCost::tp_flash_next() {
   return c;
 }
 
+// Qwen4-35B-A3B on one card, the MTP head: what the server's timed costs (LiveCost) settled at over served golden,
+// tool-call and depth prompts (2026-12-05, card 0, 2.3k to 125k positions) - flat in depth: a verify of 2 / 3 / 4 rows
+// 1.00-1.03 / 1.16-1.18 / 1.29-1.33 plain steps, a draft 0.10-0.115 (the load-time seed's 0.157 was its high end).
+MtpCost MtpCost::qwen4_35b_one_card() {
+  MtpCost c;
+  c.verify = {1.00, 1.01, 1.17, 1.30};
+  c.draft = {0.11, 0.22, 0.33};
+  return c;
+}
+
 // Qwen3.8-Flash-Next with the DFlash 2 drafter, --parallel pp: b70-serve's load-time measurement (depth 4096, 2026-11-29,
 // a 23.1 ms plain step): 2..4 rows in the 4-row lists, 5..8 in the 8-row lists, the draft pass 0.087.
 MtpCost MtpCost::flash_next_dflash() {
@@ -355,6 +365,7 @@ void LiveCost::seed_wide(uint32_t pos, double v16_ms, double v32_ms) {
 void LiveCost::verify(uint32_t pos, uint32_t rows, double ms) {
   if (rows == 0 || rows > kWideRows) return;
   const std::lock_guard lock(mu_);
+  if (held_) return;
   const uint32_t i = depth_index(pos);
   Depth& d = d_[i];
   Mean& m = d.verify[rows - 1];
@@ -368,11 +379,17 @@ void LiveCost::verify(uint32_t pos, uint32_t rows, double ms) {
 void LiveCost::draft(uint32_t pos, uint32_t k, double ms) {
   if (k == 0 || k > kRows - 1) return;
   const std::lock_guard lock(mu_);
+  if (held_) return;
   const uint32_t i = depth_index(pos);
   Depth& d = d_[i];
   Mean& m = d.draft[k - 1];
   if (m.n && !d.fresh(m)) restart(m, d, cost(i).draft[k - 1]);
   m.add(ms, d.rounds);
+}
+
+void LiveCost::hold() {
+  const std::lock_guard lock(mu_);
+  held_ = true;
 }
 
 // A stale mean starts over from what it reads as (`plain_steps`, the prior or the timed Ks' drafts) at a seed's

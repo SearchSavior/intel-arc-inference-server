@@ -10,7 +10,7 @@
 // **q4_pf_ple_gate**, one work-group per (stream s, row m): q4_ple_block's chain, statement for statement, up to the
 // gated value and its conv norm - key = rne(kv[s x 2560 + k]) -> its stream's (1 + w) norm -> kn; qn = norm_query(H)
 // (the stream); sb = rne(sum_k rne(kn x qn)) (lane i: k = i + 256 j ascending, a plain add; the tree); s2 = rne(sb /
-// sqrt(2560)); gate = sign(s2) x rne(sqrt(max(|s2|, bf16(1e-6)))); sg = rne(sigmoid(gate)); gated = rne(sg x
+// sqrt(hidden)); gate = sign(s2) x rne(sqrt(max(|s2|, bf16(1e-6)))); sg = rne(sigmoid(gate)); gated = rne(sg x
 // rne(kv[10240 + k])); gn = norm_conv(gated) (the stream) -> gated, gn bf16 [C][10240]. H is read, not written.
 // **q4_pf_ple_conv**, one work-item per (channel c, row m), p = pos + m: x_0 .. x_2 = gn of positions p - 9, p - 6,
 // p - 3 - THIS chunk's row when the position is >= pos, else the conv ring's slot (position % 16) written by an
@@ -33,12 +33,26 @@
 #ifndef PF_C
 #error "q4_pf_ple: PF_C (the chunk's rows, kernels::qwen4exp::kPfC) must be defined"
 #endif
+#ifndef HIDDEN
 #define HIDDEN 2560
+#endif
+#ifndef HC
 #define HC 4
+#endif
 #define HCN (HC * HIDDEN)
 #define KVN (HCN + HIDDEN)   /* key 10240 | value 2560: the key||value GEMM's row pitch (pf_ld(12800) = 12800) */
+#ifndef RING
 #define RING 16
+#endif
 #define PER_LANE (HIDDEN / 256)
+// the gate's divisor: (float) math.sqrt(hidden_size), the PLE layer's `/ math.sqrt(self.hidden_size)`, at the built widths
+#if HIDDEN == 2560
+#define SQRT_HIDDEN 50.596442562694070f
+#elif HIDDEN == 2048
+#define SQRT_HIDDEN 45.254833995939045f
+#else
+#error "q4_ple: SQRT_HIDDEN at this HIDDEN"
+#endif
 #define WG 256
 #define NK_OFF 0
 #define NQ_OFF HCN
@@ -122,7 +136,7 @@ __kernel void q4_pf_ple_gate(__global const uint* restrict ctrl, __global const 
     if (lid < stride) red[lid] += red[lid + stride];
     barrier(CLK_LOCAL_MEM_FENCE);
   }
-  const float s2 = rf(rf(red[0]) / 50.596442562694070f);
+  const float s2 = rf(rf(red[0]) / SQRT_HIDDEN);
   barrier(CLK_LOCAL_MEM_FENCE);
   const float eps_b = rf(1e-6f);
   const float a = fabs(s2);

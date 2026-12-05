@@ -25,7 +25,7 @@
 // its norms (loader/qwen4exp_layout.h Q4PleOffsets: norm_key, norm_query, norm_conv fp32 (1 + w) [10240] each,
 // then the conv taps fp32 [10240][4]):
 //   key = rne(kv[s x 2560 + k]) -> its stream's (1 + w) norm -> kn;  qn = norm_query(H) (the stream)
-//   sb = rne(sum_k rne(kn x qn)) (lane i: k = i + 256 j ascending, a plain add; the tree); s2 = rne(sb / sqrt(2560))
+//   sb = rne(sum_k rne(kn x qn)) (lane i: k = i + 256 j ascending, a plain add; the tree); s2 = rne(sb / sqrt(hidden))
 //   gate = sign(s2) x rne(sqrt(max(|s2|, bf16(1e-6))));  sg = rne(sigmoid(gate))
 //   gated = rne(sg x rne(kv[10240 + k]));  gn = norm_conv(gated) (the stream)
 //   conv = rne(silu(rne(sum_t w[c][t] x x_t))) over x_0 .. x_3 = the conv ring's rows p - 9, p - 6, p - 3 (zero
@@ -50,15 +50,36 @@
 #if !defined(PLE_GATHER) && !defined(PLE_BLOCK)
 #error "q4_ple: PLE_GATHER (q4_ple_gather + q4_ple_check) or PLE_BLOCK (q4_ple_block) must be defined"
 #endif
+#ifndef HIDDEN
 #define HIDDEN 2560
+#endif
+#ifndef HC
 #define HC 4
+#endif
 #define HCN (HC * HIDDEN)
 #define KVN (HCN + HIDDEN)   /* key 10240 | value 2560 */
+#ifndef HEADS
 #define HEADS 16
+#endif
+#ifndef DIM
 #define DIM 160
+#endif
+#ifndef HEADS_PER_NGRAM
+#define HEADS_PER_NGRAM 8   /* bigram heads [0, 8), trigram [8, 16) */
+#endif
+#ifndef RING
 #define RING 16
+#endif
 #define PAGE (2u * 1024u * 1024u)
 #define PER_LANE (HIDDEN / 256)
+// the gate's divisor: (float) math.sqrt(hidden_size), the PLE layer's `/ math.sqrt(self.hidden_size)`, at the built widths
+#if HIDDEN == 2560
+#define SQRT_HIDDEN 50.596442562694070f
+#elif HIDDEN == 2048
+#define SQRT_HIDDEN 45.254833995939045f
+#else
+#error "q4_ple: SQRT_HIDDEN at this HIDDEN"
+#endif
 
 #include "bf16.h"
 inline float rf(float f) { return bf16f(rne_bf16(f)); }
@@ -139,7 +160,7 @@ __kernel void q4_ple_gather(__global const uint* restrict ctrl, __global uint* r
   if (p >= 1) t1 = p - 1 >= pos ? PLE_TOK((p - 1 - pos)) : ids_ring[(p - 1) % RING];
   if (t1 != PLE_EOS && p >= 2) t2 = p - 2 >= pos ? PLE_TOK((p - 2 - pos)) : ids_ring[(p - 2) % RING];
   const ulong mixed2 = ((ulong)t0 * consts[0]) ^ ((ulong)t1 * consts[1]);
-  const ulong mixed = h < 8 ? mixed2 : mixed2 ^ ((ulong)t2 * consts[2]);
+  const ulong mixed = h < HEADS_PER_NGRAM ? mixed2 : mixed2 ^ ((ulong)t2 * consts[2]);
   const ulong r = mixed % consts[3 + h];
   if (i == 0) ids_out[(size_t)m * HEADS + h] = r + consts[3 + HEADS + h];
   const char qv = PLE_Q(h, m, r, i);
@@ -225,7 +246,7 @@ __kernel void q4_ple_block(__global const uint* restrict ctrl, __global ushort* 
     if (lid < stride) red[lid] += red[lid + stride];
     barrier(CLK_LOCAL_MEM_FENCE);
   }
-  const float s2 = rf(rf(red[0]) / 50.596442562694070f);
+  const float s2 = rf(rf(red[0]) / SQRT_HIDDEN);
   barrier(CLK_LOCAL_MEM_FENCE);
   const float eps_b = rf(1e-6f);
   const float a = fabs(s2);

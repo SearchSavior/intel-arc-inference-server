@@ -81,60 +81,65 @@ CpuExperts::CpuExperts(const std::vector<l0::Context*>& ctxs, const loader::Q4Lo
   // thread) and measures the CPU's cost before it serves anything.
   std::promise<void> measured;
   std::future<void> done = measured.get_future();
-  th_ = std::thread([this, &measured] {
+  th_ = std::thread([this, &measured, pool_of] {
     try {
       cores_ = cpu::physical_cores();
       const char* avx2 = std::getenv("B70_CPU_EXPERTS_AVX2");
       avx2_forced_ = avx2 && !std::strcmp(avx2, "1") && cpu::cpu_has_avx512();
       isa_ = avx2_forced_ ? cpu::Isa::Avx2 : cpu::best_isa();
       if (!pool_) pool_ = std::make_shared<cpu::Pool>(cores_, cpu::pick_cpus(100));
-      const Card* c = nullptr;
-      for (const Card& k : cards_)
-        if (!k.host_layers.empty()) c = &k;
-      const uint32_t li = c->host_layers[0];
-      const uint64_t* row = c->rows.data() + size_t(li) * 2 * kE;
-      std::vector<uint32_t> ex;   // host-RAM experts of that layer, a different one each rep (cold in RAM)
-      for (uint32_t e = 0; e < kE && ex.size() < 16; ++e)
-        if (row[e] - c->mlo[li] < c->msz[li]) ex.push_back(e);
-      std::vector<uint16_t> x(size_t(kVerifyRows) * kHid, 0x3C00);
-      std::vector<float> y(size_t(kVerifyRows) * kHid);
-      const uint16_t* xp[kVerifyRows];
-      float* yp[kVerifyRows];
-      for (uint32_t r = 0; r < kVerifyRows; ++r) {
-        xp[r] = x.data() + size_t(r) * kHid;
-        yp[r] = y.data() + size_t(r) * kHid;
-      }
-      // an expert's cost as the host thread runs it: under tp both cards' halves in one batch (share_ experts at
-      // once, the time a half)
-      std::vector<float> y2(size_t(kVerifyRows) * kHid);
-      const auto time_rows = [&](uint32_t n) {
-        std::vector<double> t;
-        for (uint32_t rep = 0; rep < 8; ++rep) {
-          cpu::Q4Job jobs[2];
-          for (uint32_t b = 0; b < share_; ++b) {
-            const uint32_t e = ex[(rep * share_ + b) % ex.size()];
-            jobs[b].gu = reinterpret_cast<const uint32_t*>(row[e]);
-            jobs[b].dn = reinterpret_cast<const uint32_t*>(row[kE + e]);
-            jobs[b].n = n;
-            for (uint32_t r = 0; r < n; ++r) {
-              jobs[b].x[r] = xp[r];
-              jobs[b].out[r] = b ? y2.data() + size_t(r) * kHid : yp[r];
-            }
-          }
-          const std::lock_guard one(*pool_mu_);
-          const auto t0 = Clock::now();
-          cpu::q4_experts(jobs, share_, pool_.get(), isa_, inter_);
-          if (rep > 0) t.push_back(us_since(t0) / share_);
+      if (pool_of) {   // another request's route on the same CPU pool and link: its startup costs, not a second
+                       // timing (one taken beside the others' work read 199 against 112-125 us an expert)
+        cpu_us_ = pool_of->startup_cpu_us_;
+      } else {
+        const Card* c = nullptr;
+        for (const Card& k : cards_)
+          if (!k.host_layers.empty()) c = &k;
+        const uint32_t li = c->host_layers[0];
+        const uint64_t* row = c->rows.data() + size_t(li) * 2 * kE;
+        std::vector<uint32_t> ex;   // host-RAM experts of that layer, a different one each rep (cold in RAM)
+        for (uint32_t e = 0; e < kE && ex.size() < 16; ++e)
+          if (row[e] - c->mlo[li] < c->msz[li]) ex.push_back(e);
+        std::vector<uint16_t> x(size_t(kVerifyRows) * kHid, 0x3C00);
+        std::vector<float> y(size_t(kVerifyRows) * kHid);
+        const uint16_t* xp[kVerifyRows];
+        float* yp[kVerifyRows];
+        for (uint32_t r = 0; r < kVerifyRows; ++r) {
+          xp[r] = x.data() + size_t(r) * kHid;
+          yp[r] = y.data() + size_t(r) * kHid;
         }
-        return median(t);
-      };
-      cpu_us_[1] = time_rows(1);
-      cpu_us_[kVerifyRows] = time_rows(kVerifyRows);
-      for (uint32_t M = 2; M < kVerifyRows; ++M)
-        cpu_us_[M] = cpu_us_[1] + (cpu_us_[kVerifyRows] - cpu_us_[1]) * (M - 1) / (kVerifyRows - 1);
-      // Past 4 rows a hand-off's experts each carry a few of its rows (the union: 160 pairs over ~80 experts at 16
-      // rows), so an expert costs about what it costs at 4; the observed cost replaces it while serving.
-      for (uint32_t M = kVerifyRows + 1; M <= kRows; ++M) cpu_us_[M] = cpu_us_[kVerifyRows];
+        // an expert's cost as the host thread runs it: under tp both cards' halves in one batch (share_ experts at
+        // once, the time a half)
+        std::vector<float> y2(size_t(kVerifyRows) * kHid);
+        const auto time_rows = [&](uint32_t n) {
+          std::vector<double> t;
+          for (uint32_t rep = 0; rep < 8; ++rep) {
+            cpu::Q4Job jobs[2];
+            for (uint32_t b = 0; b < share_; ++b) {
+              const uint32_t e = ex[(rep * share_ + b) % ex.size()];
+              jobs[b].gu = reinterpret_cast<const uint32_t*>(row[e]);
+              jobs[b].dn = reinterpret_cast<const uint32_t*>(row[kE + e]);
+              jobs[b].n = n;
+              for (uint32_t r = 0; r < n; ++r) {
+                jobs[b].x[r] = xp[r];
+                jobs[b].out[r] = b ? y2.data() + size_t(r) * kHid : yp[r];
+              }
+            }
+            const std::lock_guard one(*pool_mu_);
+            const auto t0 = Clock::now();
+            cpu::q4_experts(jobs, share_, pool_.get(), isa_, inter_);
+            if (rep > 0) t.push_back(us_since(t0) / share_);
+          }
+          return median(t);
+        };
+        cpu_us_[1] = time_rows(1);
+        cpu_us_[kVerifyRows] = time_rows(kVerifyRows);
+        for (uint32_t M = 2; M < kVerifyRows; ++M)
+          cpu_us_[M] = cpu_us_[1] + (cpu_us_[kVerifyRows] - cpu_us_[1]) * (M - 1) / (kVerifyRows - 1);
+        // Past 4 rows a hand-off's experts each carry a few of its rows (the union: 160 pairs over ~80 experts at
+        // 16 rows), so an expert costs about what it costs at 4; the observed cost replaces it while serving.
+        for (uint32_t M = kVerifyRows + 1; M <= kRows; ++M) cpu_us_[M] = cpu_us_[kVerifyRows];
+      }
       measured.set_value();
     } catch (...) {
       measured.set_exception(std::current_exception());
@@ -144,7 +149,13 @@ CpuExperts::CpuExperts(const std::vector<l0::Context*>& ctxs, const loader::Q4Lo
   });
   try {
     done.get();
-    measure(ctxs);
+    if (pool_of) {
+      pcie_us_ = pool_of->pcie_us_;
+      hand_us_ = pool_of->hand_us_;
+    } else {
+      measure(ctxs);
+    }
+    startup_cpu_us_ = cpu_us_;
   } catch (...) {
     quit_ = true;
     wake_.fetch_add(1);
@@ -252,7 +263,10 @@ bool CpuExperts::route() {
       }
       dec[size_t(M) * (kMaxN + 1) + n] = mode_ == Mode::All ? n : best;
     }
-    on_[M] = mode_ == Mode::All || (mode_ == Mode::Adaptive && cc + h < p);
+    // Which row counts hand off at all is the startup measurement's: a drift's observed cost (b70-decode at one row:
+    // 106 -> 236-380 us an expert against PCIe's 232) turned one row off and pp's plain step went 15.2 -> 22.2 ms
+    // (2026-12-03), while lists kept on ran 15.2 under the same observation. A drift re-splits the misses (dec) only.
+    on_[M] = mode_ == Mode::All || (mode_ == Mode::Adaptive && startup_cpu_us_[M] + h < p);
   }
   return was != on_;
 }
@@ -332,6 +346,13 @@ void CpuExperts::set_rows(uint32_t card, const std::vector<uint64_t>& rows) {
   Card& c = cards_.at(card);
   if (rows.size() != c.rows.size()) throw std::logic_error("CpuExperts::set_rows: not the card's table");
   c.rows = rows;
+}
+
+void CpuExperts::restore_startup() {
+  cpu_us_ = startup_cpu_us_;
+  obs_cpu_.fill(0.0);
+  obs_n_.fill(0);
+  decide(false);
 }
 
 void CpuExperts::reset() {

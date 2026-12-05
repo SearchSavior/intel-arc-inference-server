@@ -33,11 +33,17 @@
 // loader/qwen4exp_ple.h), `mtp.*` when the head is not loaded, and with --layers N the later layers.
 namespace loader {
 
-// The forms from the names (model::Q4Forms): the dense group from layer 0's linear_attn.in_proj_qkv, the
-// shared group from layer 0's mlp.shared_expert.gate_proj - both int4, a bf16 one is refused - and the MTP head's
-// experts from expert 0's gate_proj (Bf16 when the checkpoint has no head). Every member of every group in every
-// layer of `d` must agree, else throws naming the first tensor that does not. A bf16, fused or non-g64 routed expert
-// in the main model is refused by name (the bf16 original is the reference's input, never the engine's).
+// The repacked bytes' version in --weights-cache's key: bump it in the change that alters what the repack or the tp cut
+// writes (a layout, a scale form, a split). Any other change keeps the cached entry, so an upgrade does not repack and
+// rewrite ~67 GB on its first load.
+inline constexpr int kRepackVersion = 1;
+
+// The forms from the names (model::Q4Forms): the dense group from layer 0's linear_attn.in_proj_qkv (a dense model's
+// MLP rows are in it), the shared group from layer 0's mlp.shared_expert.gate_proj (a dense model: the dense group's) -
+// both int4, a bf16 one is refused - and the MTP head's experts from expert 0's gate_proj (Bf16 when the checkpoint has
+// no head). Every member of every group in every layer of `d` must agree, else throws naming the first tensor that
+// does not. A bf16, fused or non-g64 routed expert in the main model is refused by name (the bf16 original is the
+// reference's input, never the engine's).
 model::Q4Forms q4_forms(const SafetensorsSet& st, const model::Qwen4ExpDesc& d);
 
 // Every text-model tensor the checkpoint of `d` in forms `f` ships, by name (qwen4exp_ref.expected_names
@@ -80,6 +86,7 @@ struct Q4HostLayer {
   std::vector<uint8_t> shared;                    // gate||up then down (int4 layout-1 blocks or bf16 tiles)
   size_t shared_gate_up = 0;                      // where down starts in `shared` (q4_shared_gate_up_bytes)
   std::vector<uint8_t> ple;                       // the PLE layer only (Q4PleOffsets)
+  Q4HostWeight mlp_gate_up, mlp_down;             // a dense model: in place of the router and the experts
   size_t src_int4_bytes = 0, src_bf16_bytes = 0;  // checkpoint bytes read
   // Each field's bytes, in Q4LayerBytes' terms (the loader and the test hold them to q4_layer_bytes).
   Q4LayerBytes bytes() const;
@@ -108,6 +115,7 @@ class Q4Checkpoint {
   std::vector<uint8_t> mtp_mixer();                  // the head's own final mixer
   Q4PleConstants ple_constants();                    // the PLE layer's I64 tensors, consumed
   size_t skip_layers_from(uint32_t from);            // --layers N: every tensor of layers >= from
+  void cached_layers(uint32_t end);                  // layers [0, end) read from --weights-cache: their tensors read
   size_t skip_prefix(const std::string& p);          // model.visual., mtp., the PLE shards
   size_t skip_ple_shards();                          // the PLE layer's bf16 shards (the int8 file replaces them)
   // Tensors nothing read (qzeros / g_idx excepted), up to five names in `names`.
@@ -124,6 +132,8 @@ class Q4Checkpoint {
              Q4HostLayer& L);
   void hc(const std::string& base, bool inject, std::vector<uint8_t>& out, Q4HostLayer& L);
   void moe(const model::Qwen4ExpDesc& d, const std::string& lp, bool mtp, Q4HostLayer& L);
+  // the dense MLP or the MoE
+  void ffn(const model::Qwen4ExpDesc& d, const std::string& lp, bool mtp, Q4HostLayer& L);
   void qsa(const model::Qwen4ExpDesc& d, const std::string& lp, Q4HostLayer& L);
 
   model::Qwen4ExpDesc d_;

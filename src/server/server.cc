@@ -21,6 +21,7 @@
 #include <nlohmann/json.hpp>
 
 #include "server/batch_engine.h"
+#include "server/chat_qwen4.h"
 #include "server/json_struct.h"
 #include "server/lookup_in_dflash.h"
 #include "server/prompt_lookup.h"
@@ -82,6 +83,19 @@ void version_route(httplib::Server& svr) {
   svr.Get(kVersionRoute, [](const httplib::Request&, httplib::Response& response) {
     response.set_content(nlohmann::json{{"version", B70_VERSION}}.dump(), "application/json");
   });
+}
+
+// --prefill-chunk `rows` on a server of several requests over `b`: why it is refused, empty when it is not. The engine's
+// planned width is its pass (pass_rows) or else the cut of a long prompt's first chunk (every engine's chunk cap); the
+// width is a multiple of the pass's share (kPassRowAlign) up to it.
+std::string prefill_chunk_refusal(uint32_t rows, BatchEngineIface& b) {
+  uint32_t planned = b.pass_rows();
+  if (planned == 0)
+    for (uint32_t s = 0; s < b.slots(); ++s) planned = std::max(planned, b.prefill_cut(s, 0, 1u << 30));
+  if (rows % kPassRowAlign != 0 || (planned != 0 && rows > planned))
+    return "--prefill-chunk " + std::to_string(rows) + ": a multiple of " + std::to_string(kPassRowAlign) +
+           (planned != 0 ? " up to the " + std::to_string(planned) + " rows the engine planned" : std::string());
+  return {};
 }
 
 }  // namespace
@@ -154,6 +168,12 @@ struct Server::Impl {
   std::mutex prompt_mutex;   // render + encode, one request at a time (as the serial server's queue made them)
   std::unique_ptr<PrefixSlots> slot_cache;
   std::unique_ptr<Scheduler> sched;
+  // The control routes' turn on a server of several requests (state_mutex, queue_changed): the requests submitted and
+  // not yet gone (each BatchedRun's), and a turn held - a request arriving then waits before its submit.
+  size_t runs = 0;
+  bool turn = false;
+  // The prefix cache's size at startup: what its pinned host memory holds, the most a reconfigure may ask.
+  size_t prefix_bytes_started = 0;
   // `--mtp auto` chooses each iteration's drafts (server::StepK) for greedy requests on an engine that
   // reports the head's probabilities - one calibration for the server (the head's, not a request's).
   bool step_k = false;
@@ -186,29 +206,15 @@ Server::Server(Deps deps, Options opts, BatchEngineIface* batch)
   // under the scheduler the cache is per slot (PrefixSlots) and deps_.engine is never hooked or driven.
   impl_->prefix = std::make_unique<PrefixSession>(deps_.engine, impl_->batch ? 0 : opts_.prefix_cache_bytes,
                                                   opts_.prefix_alloc);
-  if (impl_->batch) {
-    BatchEngineIface& b = *impl_->batch;
-    SchedulerOptions so;
-    so.queue_depth = opts_.queue_depth;
-    so.eos_ids = opts_.eos_ids;
-    if (b.spec_k() > 0) {   // --spec mtp (or DFlash): the serial loop's K rule, per request
-      so.spec = opts_.mtp_adaptive;
-      so.spec_fixed_k = opts_.mtp_auto ? 0 : b.spec_k();
-    }
-    so.lookup = opts_.spec_lookup;
-    so.lookup_min_match = opts_.lookup_min_match;
-    so.lookup_history = opts_.lookup_history;
-    so.lookup_adaptive = opts_.lookup_adaptive;
-    so.mtp_lookup = opts_.spec_mtp_lookup;   // per request on its card
-    so.dflash_lookup_window = opts_.spec_dflash_lookup ? b.dflash_window() : 0;   // the same in a drafter
-    so.step_k = impl_->step_k;
-    if (opts_.prefix_cache_bytes != 0) {
-      if (opts_.prefix_alloc == nullptr) throw std::invalid_argument("Server: a prefix cache budget needs an allocator");
-      impl_->slot_cache = std::make_unique<PrefixSlots>(b, opts_.prefix_cache_bytes, *opts_.prefix_alloc);
-    }
-    impl_->sched = std::make_unique<Scheduler>(b, so, impl_->slot_cache.get());
-    impl_->sched->start();
+  impl_->prefix_bytes_started = opts_.prefix_cache_bytes;
+  if (opts_.prefill_chunk != 0) {
+    if (!impl_->batch)
+      throw std::invalid_argument("--prefill-chunk sets the prompt rows of a server of several requests "
+                                  "(--max-num-seqs above 1, --parallel replica); this one serves one at a time");
+    const std::string why = prefill_chunk_refusal(opts_.prefill_chunk, *impl_->batch);
+    if (!why.empty()) throw std::invalid_argument(why);
   }
+  if (impl_->batch) start_scheduler();
   impl_->svr.set_tcp_nodelay(opts_.tcp_nodelay);
   impl_->svr.Post(kChatRoute,
                   [this](const httplib::Request& request, httplib::Response& response) {
@@ -222,10 +228,10 @@ Server::Server(Deps deps, Options opts, BatchEngineIface* batch)
     response.set_content(models_body(opts_.served_model, impl_->created), "application/json");
   });
   impl_->svr.Post(kTokenizeRoute, [this](const httplib::Request& request, httplib::Response& response) {
-    tokenize(request, response);
+    you_make_me_wanna_meow(request, response);   // /tokenize
   });
   impl_->svr.Post(kDetokenizeRoute, [this](const httplib::Request& request, httplib::Response& response) {
-    detokenize(request, response);
+    you_make_me_wanna_hiss(request, response);   // /detokenize
   });
   // The Server exists only once the model is loaded: it is ready (the LoadingListener answers 503 before it).
   impl_->svr.Get(kHealthRoute, [this](const httplib::Request&, httplib::Response& response) {
@@ -280,6 +286,59 @@ void Server::configure_spec() {
     const bool chooses = impl_->batch ? impl_->batch->chooses_drafts() : deps_.engine.chooses_drafts();
     impl_->step_k = opts_.mtp_auto && chooses;
   }
+}
+
+void Server::start_scheduler() {
+  BatchEngineIface& b = *impl_->batch;
+  SchedulerOptions so;
+  so.queue_depth = opts_.queue_depth;
+  so.eos_ids = opts_.eos_ids;
+  so.prefill_rows = opts_.prefill_chunk;
+  if (b.spec_k() > 0) {   // --spec mtp (or DFlash): the serial loop's K rule, per request
+    so.spec = opts_.mtp_adaptive;
+    so.spec_fixed_k = opts_.mtp_auto ? 0 : b.spec_k();
+  }
+  so.lookup = opts_.spec_lookup;
+  so.lookup_min_match = opts_.lookup_min_match;
+  so.lookup_history = opts_.lookup_history;
+  so.lookup_adaptive = opts_.lookup_adaptive;
+  so.mtp_lookup = opts_.spec_mtp_lookup;   // per request on its card
+  so.dflash_lookup_window = opts_.spec_dflash_lookup ? b.dflash_window() : 0;   // the same in a drafter
+  so.step_k = impl_->step_k;
+  if (opts_.prefix_cache_bytes != 0) {
+    if (opts_.prefix_alloc == nullptr) throw std::invalid_argument("Server: a prefix cache budget needs an allocator");
+    impl_->slot_cache = std::make_unique<PrefixSlots>(b, opts_.prefix_cache_bytes, *opts_.prefix_alloc);
+  }
+  impl_->sched = std::make_unique<Scheduler>(b, so, impl_->slot_cache.get());
+  impl_->sched->start();
+}
+
+// After a control route, the turn held: the engine as loaded, the speculative state and the scheduler over opts_.
+void Server::restart_scheduler() {
+  impl_->sched->stop();
+  impl_->sched.reset();
+  impl_->slot_cache.reset();   // its entries back to the pinned host memory
+  impl_->batch->set_hooked(opts_.prefix_cache_bytes != 0);
+  impl_->batch->reset_to_load();
+  configure_spec();   // over the engine's settings as they now are
+  start_scheduler();
+}
+
+bool Server::batch_turn(bool if_idle) {
+  std::unique_lock<std::mutex> lock(impl_->state_mutex);
+  if (if_idle && (impl_->turn || impl_->runs != 0)) return false;
+  impl_->queue_changed.wait(lock, [this] { return !impl_->turn; });
+  impl_->turn = true;
+  impl_->queue_changed.wait(lock, [this] { return impl_->runs == 0; });
+  return true;
+}
+
+void Server::end_turn() {
+  {
+    std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    impl_->turn = false;
+  }
+  impl_->queue_changed.notify_all();
 }
 
 Server::~Server() {
@@ -384,11 +443,16 @@ void Server::release() {
   impl_->queue_changed.notify_all();
 }
 
-std::string Server::render_prompt(const Request& r) {
+std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pieces) {
   std::string prompt;
+  pieces.clear();
   try {
     if (!r.chat) {
       prompt = r.prompt;
+    } else if (opts_.chat_format.kind == ChatFormat::Kind::Qwen4) {
+      // the release's encoder, in pieces: message data stays plain text (server/chat_qwen4.h)
+      pieces = qwen4_prompt(r.messages, r.tools, qwen4_controls(r.template_kwargs, r.reasoning_effort));
+      for (const PromptPiece& p : pieces) prompt += p.text;
     } else if (opts_.chat_format.template_kwargs()) {   // (Kolibri-1)
       // The top-level reasoning_effort becomes a template kwarg where the format reads one.
       const nlohmann::json kwargs =
@@ -414,9 +478,10 @@ Server::Outcome Server::generate(const Request& r, const std::shared_ptr<Session
                                  const std::function<bool()>& gone) {
   Outcome outcome;
   outcome.t_generate = steady_seconds();
-  const std::string prompt = render_prompt(r);
+  std::vector<PromptPiece> pieces;
+  const std::string prompt = render_prompt(r, pieces);
   outcome.t_rendered = steady_seconds();
-  outcome.prompt_ids = deps_.tok.encode_prompt(prompt);
+  outcome.prompt_ids = pieces.empty() ? deps_.tok.encode_prompt(prompt) : deps_.tok.encode_pieces(pieces, /*reuse=*/true);
   outcome.t_encoded = steady_seconds();
   const uint32_t max_len = deps_.engine.max_len();
   if (outcome.prompt_ids.empty()) throw BadRequest("prompt encodes to zero tokens");
@@ -892,7 +957,7 @@ void Server::log_request(bool chat, const std::string& body, double t_start,
 // /v1/chat/completions renders them (the same parse, roles, template and kwargs) - the ids a request would prefill.
 // The prompt always ends with the assistant turn's start: add_generation_prompt false and continue_final_message are
 // refused.
-void Server::tokenize(const httplib::Request& request, httplib::Response& response) {
+void Server::you_make_me_wanna_meow(const httplib::Request& request, httplib::Response& response) {
   try {
     const nlohmann::json body = nlohmann::json::parse(request.body, nullptr, /*allow_exceptions=*/false);
     if (!body.is_object()) throw BadRequest("request body must be a JSON object");
@@ -906,7 +971,9 @@ void Server::tokenize(const httplib::Request& request, httplib::Response& respon
     std::vector<uint32_t> ids;
     {
       std::lock_guard<std::mutex> lock(impl_->prompt_mutex);
-      ids = deps_.tok.encode(render_prompt(parsed));
+      std::vector<PromptPiece> pieces;
+      const std::string prompt = render_prompt(parsed, pieces);
+      ids = pieces.empty() ? deps_.tok.encode(prompt) : deps_.tok.encode_pieces(pieces, /*reuse=*/false);
     }
     const uint32_t max_len = impl_->batch ? impl_->batch->max_len() : deps_.engine.max_len();
     response.set_content(nlohmann::json{{"count", ids.size()}, {"max_model_len", max_len}, {"tokens", ids}}.dump(),
@@ -921,7 +988,7 @@ void Server::tokenize(const httplib::Request& request, httplib::Response& respon
 }
 
 // vLLM's /detokenize: {"tokens": [ids]} -> {"prompt": text}, special tokens kept (the text the ids are).
-void Server::detokenize(const httplib::Request& request, httplib::Response& response) {
+void Server::you_make_me_wanna_hiss(const httplib::Request& request, httplib::Response& response) {
   try {
     const nlohmann::json body = nlohmann::json::parse(request.body, nullptr, /*allow_exceptions=*/false);
     if (!body.is_object()) throw BadRequest("request body must be a JSON object");
@@ -948,9 +1015,84 @@ bool is_loopback(const std::string& address) {
   return address == "::1" || v4.starts_with("127.");
 }
 
+// The settings of the server's own options (Reconfigure's comment): applied to opts_ or refused into `done`, and taken
+// out of `settings`. Values as on the command line: a string or a non-negative integer, spec-fixed-k also true / false.
+void Server::own_settings(nlohmann::json& settings, Reconfigured& done) {
+  const bool several = impl_->batch != nullptr;
+  const auto take = [&settings](const char* key) {
+    std::optional<nlohmann::json> v;
+    if (settings.contains(key)) {
+      v = settings.at(key);
+      settings.erase(key);
+    }
+    return v;
+  };
+  // "auto" (std::nullopt), a whole number, or no value (`ok` false)
+  const auto number = [](const nlohmann::json& v, bool& ok) -> std::optional<uint64_t> {
+    ok = true;
+    if (v.is_number_unsigned() || (v.is_number_integer() && v.get<int64_t>() >= 0)) return v.get<uint64_t>();
+    const std::string s = v.is_string() ? v.get<std::string>() : std::string();
+    if (s == "auto") return std::nullopt;
+    if (s.empty() || s.size() > 9 || s.find_first_not_of("0123456789") != std::string::npos) ok = false;
+    return ok ? std::optional<uint64_t>(std::stoull(s)) : std::nullopt;
+  };
+  const auto gib = [](size_t bytes) { return std::to_string(bytes >> 30); };
+  if (const auto v = take("prefix-cache-gb")) {
+    bool ok = false;
+    const std::optional<uint64_t> gb = number(*v, ok);
+    const size_t bytes = gb ? size_t(*gb) << 30 : impl_->prefix_bytes_started;
+    if (!ok || (gb && *gb > (size_t(1) << 20))) {
+      done.refused.push_back({"prefix-cache-gb", "expects auto or a whole number of GiB, as on the command line"});
+    } else if (bytes > impl_->prefix_bytes_started) {
+      done.refused.push_back(
+          {"prefix-cache-gb", impl_->prefix_bytes_started == 0
+                                  ? std::string("this server started with the prefix cache off and set aside no pinned "
+                                                "host memory for it; a cache needs a restart")
+                                  : "this server set aside " + gib(impl_->prefix_bytes_started) +
+                                        " GiB of pinned host memory at startup; a larger cache needs a restart"});
+    } else {
+      if (bytes != opts_.prefix_cache_bytes) done.applied.push_back({"prefix-cache-gb", gib(opts_.prefix_cache_bytes), gib(bytes)});
+      opts_.prefix_cache_bytes = bytes;
+    }
+  }
+  const std::string one_at_a_time = "switches in place on a server of several requests only; this one serves one at a "
+                                    "time";
+  if (const auto v = take("prefill-chunk")) {
+    bool ok = false;
+    const std::optional<uint64_t> rows = number(*v, ok);
+    std::string why = !several ? one_at_a_time
+                      : !ok || (rows && *rows == 0) ? "expects auto or a number of prompt rows"
+                      : rows ? prefill_chunk_refusal(uint32_t(*rows), *impl_->batch) : std::string();
+    if (!why.empty()) {
+      done.refused.push_back({"prefill-chunk", why});
+    } else {
+      const uint32_t to = rows ? uint32_t(*rows) : 0;
+      const auto name = [](uint32_t r) { return r != 0 ? std::to_string(r) : std::string("auto"); };
+      if (to != opts_.prefill_chunk) done.applied.push_back({"prefill-chunk", name(opts_.prefill_chunk), name(to)});
+      opts_.prefill_chunk = to;
+    }
+  }
+  if (const auto v = take("spec-fixed-k")) {
+    const std::string s = v->is_string() ? v->get<std::string>() : std::string();
+    const bool on = (v->is_boolean() && v->get<bool>()) || s == "true" || s == "on";
+    const bool off = (v->is_boolean() && !v->get<bool>()) || s == "false" || s == "off";
+    if (!several) {
+      done.refused.push_back({"spec-fixed-k", one_at_a_time});
+    } else if (!on && !off) {
+      done.refused.push_back({"spec-fixed-k", "expects true or false (on / off)"});
+    } else {
+      const auto name = [](bool b) { return std::string(b ? "on" : "off"); };
+      if (on != opts_.mtp_adaptive.fixed) done.applied.push_back({"spec-fixed-k", name(opts_.mtp_adaptive.fixed), name(on)});
+      opts_.mtp_adaptive.fixed = on;
+    }
+  }
+}
+
 // POST /v1/control/reconfigure: the request takes its turn in the queue (the requests before it finish, those after it
 // wait), the settings are applied, the server's speculative state is derived again and the prefix cache emptied - as
-// a server started with the new settings would begin - and one line on the log says what changed.
+// a server started with the new settings would begin - and one line on the log says what changed. On a server of
+// several requests every slot also goes back to the state the load left (the engine's reset_to_load) and the scheduler
+// starts again over the new settings.
 void Server::reconfigure(const httplib::Request& request, httplib::Response& response) {
   const auto refuse = [&response](int status, const std::string& message, const char* type) {
     response.status = status;
@@ -958,44 +1100,59 @@ void Server::reconfigure(const httplib::Request& request, httplib::Response& res
   };
   if (!is_loopback(request.remote_addr))
     return refuse(403, "reconfigure answers clients on this machine only (a loopback address)", "permission_error");
-  const nlohmann::json body = nlohmann::json::parse(request.body, nullptr, /*allow_exceptions=*/false);
+  nlohmann::json body = nlohmann::json::parse(request.body, nullptr, /*allow_exceptions=*/false);
   if (!body.is_object())
     return refuse(400, "request body must be a JSON object of settings named as the flags, e.g. {\"spec\": \"off\"}",
                   "invalid_request_error");
-  if (impl_->batch || !opts_.reconfigure)
-    return refuse(409, std::string(impl_->batch ? "a server of several requests at once" : "this server") +
-                           " switches no setting in place; restart it with the new flags",
-                  "invalid_request_error");
+  if (!opts_.reconfigure)
+    return refuse(409, "this server switches no setting in place; restart it with the new flags", "invalid_request_error");
   uint64_t ticket = 0;
-  (void)acquire(ticket, /*queue=*/false);
-  wait_stored();
+  if (impl_->batch) {
+    (void)batch_turn(/*if_idle=*/false);
+  } else {
+    (void)acquire(ticket, /*queue=*/false);
+    wait_stored();
+  }
   try {
-    const Reconfigured done = opts_.reconfigure(body, opts_);
+    Reconfigured own;
+    own_settings(body, own);
+    const bool fixed = opts_.mtp_adaptive.fixed;   // the callback's speculative options leave --spec-fixed-k as set
+    Reconfigured done = opts_.reconfigure(body, opts_);
+    opts_.mtp_adaptive.fixed = fixed;
+    done.applied.insert(done.applied.end(), own.applied.begin(), own.applied.end());
+    done.refused.insert(done.refused.end(), own.refused.begin(), own.refused.end());
     if (!done.applied.empty()) {
-      configure_spec();
       impl_->lookup.clear();
       impl_->lookup_history.clear();
       impl_->draft_calib = DraftCalib{};
-      impl_->prefix.reset();
-      impl_->prefix = std::make_unique<PrefixSession>(deps_.engine, opts_.prefix_cache_bytes, opts_.prefix_alloc);
+      if (impl_->batch) {
+        restart_scheduler();
+      } else {
+        configure_spec();
+        impl_->prefix.reset();
+        impl_->prefix = std::make_unique<PrefixSession>(deps_.engine, opts_.prefix_cache_bytes, opts_.prefix_alloc);
+      }
       std::string what;
       for (const Change& c : done.applied)
         what += (what.empty() ? "" : ", ") + std::format("--{} {} -> {}", c.setting, c.from, c.to);
-      std::print(stderr, "b70-serve: reconfigured in place: {}{}\n", what,
-                 opts_.prefix_cache_bytes ? " (the prefix cache starts empty)" : "");
+      const char* after = impl_->batch ? (opts_.prefix_cache_bytes ? " (every slot as loaded, the prefix cache empty)"
+                                                                   : " (every slot as loaded)")
+                                       : (opts_.prefix_cache_bytes ? " (the prefix cache starts empty)" : "");
+      std::print(stderr, "b70-serve: reconfigured in place: {}{}\n", what, after);
       std::fflush(stderr);
     }
     response.set_content(json_struct::write(done).dump(), "application/json");
   } catch (const std::exception& error) {
     refuse(500, error.what(), "server_error");
   }
-  release();
+  if (impl_->batch) end_turn();
+  else release();
 }
 
-// POST /v1/control/reset: the server as just loaded - the engine's reset_to_load (its sequence, its load plan), the
-// prefix cache emptied, prompt lookup's history and the drafter's calibration cleared - so a timed run starts cold
-// without a reload. Refused while a request runs or waits (it would lose its state), and on a server of several
-// requests at once.
+// POST /v1/control/reset: the server as just loaded - the engine's reset_to_load (its sequence, its load plan; with
+// several requests every slot's), the prefix cache emptied, prompt lookup's history and the drafter's calibration
+// cleared - so a timed run starts cold without a reload. Refused while a request runs or waits (it would lose its
+// state).
 void Server::reset_to_load(const httplib::Request& request, httplib::Response& response) {
   const auto refuse = [&response](int status, const std::string& message, const char* type) {
     response.status = status;
@@ -1003,30 +1160,35 @@ void Server::reset_to_load(const httplib::Request& request, httplib::Response& r
   };
   if (!is_loopback(request.remote_addr))
     return refuse(403, "reset answers clients on this machine only (a loopback address)", "permission_error");
-  if (impl_->batch)
-    return refuse(409, "a server of several requests at once resets only by a restart", "invalid_request_error");
-  {
+  const char* running = "a request is running; reset once it has finished";
+  if (impl_->batch) {
+    if (!batch_turn(/*if_idle=*/true)) return refuse(409, running, "invalid_request_error");
+  } else {
     std::lock_guard<std::mutex> lock(impl_->state_mutex);
-    if (impl_->next_ticket != impl_->serving)
-      return refuse(409, "a request is running; reset once it has finished", "invalid_request_error");
+    if (impl_->next_ticket != impl_->serving) return refuse(409, running, "invalid_request_error");
     ++impl_->next_ticket;   // this call's turn: a request arriving now waits for it
   }
-  wait_stored();
+  if (!impl_->batch) wait_stored();
   try {
-    deps_.engine.reset_to_load();
-    configure_spec();
-    impl_->lookup.clear();
-    impl_->lookup_history.clear();
-    impl_->draft_calib = DraftCalib{};
-    impl_->prefix.reset();
-    impl_->prefix = std::make_unique<PrefixSession>(deps_.engine, opts_.prefix_cache_bytes, opts_.prefix_alloc);
+    if (impl_->batch) {
+      restart_scheduler();
+    } else {
+      deps_.engine.reset_to_load();
+      configure_spec();
+      impl_->lookup.clear();
+      impl_->lookup_history.clear();
+      impl_->draft_calib = DraftCalib{};
+      impl_->prefix.reset();
+      impl_->prefix = std::make_unique<PrefixSession>(deps_.engine, opts_.prefix_cache_bytes, opts_.prefix_alloc);
+    }
     std::print(stderr, "b70-serve: reset to the loaded state (the prefix cache starts empty)\n");
     std::fflush(stderr);
     response.set_content(R"({"status":"reset"})", "application/json");
   } catch (const std::exception& error) {
     refuse(500, error.what(), "server_error");
   }
-  release();
+  if (impl_->batch) end_turn();
+  else release();
 }
 
 void Server::handle(const httplib::Request& request, httplib::Response& response, bool chat) {
@@ -1042,7 +1204,7 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
     response.set_content(error_body(error.what(), "invalid_request_error"), "application/json");
     return;
   }
-  if (impl_->sched) {   // up to slots() requests at once
+  if (impl_->batch) {   // up to slots() requests at once
     handle_batched(request, response, parsed, t_start);
     return;
   }
@@ -1166,6 +1328,8 @@ struct Server::BatchedRun {
     const char* kind = "none";   // the slot's prefix plan, read on the tick thread (PrefixSlots::last_kind)
     // The scheduler's Job holds the callbacks, which hold this run: a weak reference back, no cycle.
     std::weak_ptr<Job> job;
+    // One of Impl::runs from the submit until the run is gone (the scheduler and the HTTP thread both done with it).
+    std::shared_ptr<void> counted;
 };
 
 std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
@@ -1178,8 +1342,9 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
   std::string prompt;
   {
     std::lock_guard<std::mutex> lock(impl_->prompt_mutex);
-    prompt = render_prompt(r);
-    outcome.prompt_ids = deps_.tok.encode(prompt);
+    std::vector<PromptPiece> pieces;
+    prompt = render_prompt(r, pieces);
+    outcome.prompt_ids = pieces.empty() ? deps_.tok.encode(prompt) : deps_.tok.encode_pieces(pieces, /*reuse=*/false);
   }
   const uint32_t max_len = impl_->batch->max_len();
   if (outcome.prompt_ids.empty()) throw BadRequest("prompt encodes to zero tokens");
@@ -1253,6 +1418,18 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
   };
 
   std::shared_ptr<Job> job;   // the scheduler holds the run's callbacks until on_done
+  {   // a control route's turn: wait for it before the submit
+    std::unique_lock<std::mutex> lock(impl_->state_mutex);
+    impl_->queue_changed.wait(lock, [this] { return !impl_->turn; });
+    ++impl_->runs;
+  }
+  run->counted = std::shared_ptr<void>(nullptr, [impl = impl_.get()](void*) {
+    {
+      std::lock_guard<std::mutex> lock(impl->state_mutex);
+      --impl->runs;
+    }
+    impl->queue_changed.notify_all();
+  });
   try {
     job = impl_->sched->submit(std::move(sr));
   } catch (const std::invalid_argument& error) {

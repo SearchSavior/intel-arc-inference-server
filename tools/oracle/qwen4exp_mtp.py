@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""the Qwen3.8-Flash-Next MTP head, vLLM's semantics on transformers 5.24's modules.
+"""the Qwen4 family's MTP head (Qwen3.8-Flash-Next's, from vLLM), vLLM's semantics on transformers' modules.
 
 transformers drops `mtp.*` (`_keys_to_ignore_on_load_unexpected`, M:1334/1600), so vLLM v0.31.1rc0-138
 (`b52ae2aa7f`, vllm/models/qwen4_exp/nvidia/mtp.py) is the reference for the head's wiring:
@@ -29,8 +29,9 @@ selection per step. `chain(..., share_sel=True)` is the ruled form; share_sel=Fa
 A reused list is the step-0 row's positions verbatim: a later step's query attends neither its own key
 nor the earlier draft keys (they are written to the cache, not in the list).
 
-The layer is transformers' own `Qwen4ExpTextDecoderLayer` with qwen4exp_ref's cached indexer; the
-weights are read from the checkpoint's `mtp.*` (our export's per-expert bf16 `.weight` experts, or the
+The layer is the family's own decoder layer (`Qwen4ExpTextDecoderLayer`, `Qwen4MoeTextDecoderLayer`, or the dense
+`Qwen4TextDecoderLayer` - a dense MLP: a guess until a Qwen4 checkpoint or a vLLM model file shows the head; its
+tensor names are Flash-Next's, also a guess) with qwen4exp_ref's cached indexer; the weights are read from the checkpoint's `mtp.*` (our export's per-expert bf16 `.weight` experts, or the
 original's fused ones, lazily); `mtp.hyper_connection_mixer.block_inject_weight` is dropped if present
 (vLLM's mapper, mtp.py:351 / 438; neither checkpoint ships one).
 """
@@ -63,15 +64,17 @@ NORMS = ("single", "per_stream")
 
 def head_config(tc):
     """The head's layer config: the main text config with one indexed_attention layer and no PLE."""
-    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
     d = tc.to_dict()
-    d.update(num_hidden_layers=1, layer_types=["indexed_attention"], ple_layer_ids=[])
-    for k in ("_attn_implementation", "_experts_implementation", "transformers_version", "dtype"):
+    d.update(num_hidden_layers=1, layer_types=["indexed_attention"])
+    if ref.FAMILY != "qwen4":   # the dense config has no PLE keys
+        d.update(ple_layer_ids=[])
+    for k in ("_attn_implementation", "_experts_implementation", "transformers_version", "dtype", "model_type"):
         d.pop(k, None)
-    hc = Qwen4ExpTextConfig(**d)
+    hc = type(tc)(**d)
     hc._attn_implementation = "eager"
     hc._experts_implementation = tc._experts_implementation
     hc.dtype = tc.dtype
+    hc.q4_dense = getattr(tc, "q4_dense", 0)   # the head's MLP is the model's kind
     return hc
 
 
@@ -100,7 +103,6 @@ class MtpHead:
         (taken from `model` - build_streamed's - when given, else read from src)."""
         if norm not in NORMS:
             raise ValueError(f"norm {norm!r}: one of {NORMS}")
-        m = ref.mq()
         self.tc, self.norm_form = tc, norm
         self.hc = head_config(tc)
         H, hcn, eps, dt = tc.hidden_size, tc.hc_count, tc.rms_norm_eps, tc.dtype
@@ -110,10 +112,10 @@ class MtpHead:
         if not names:
             raise ValueError("no mtp.* tensors in the source")
         with torch.device("meta"):
-            self.layer = m.Qwen4ExpTextDecoderLayer(self.hc, 0)
-            self.mixer = m.Qwen4ExpTextGatedResidual(self.hc, use_combine=False)
-            self.pre_e = m.Qwen4ExpTextRMSNorm(H, eps=eps)
-            self.pre_h = m.Qwen4ExpTextRMSNorm(hcn * H, group_size=None if norm == "single" else H, eps=eps)
+            self.layer = ref.Q("TextDecoderLayer")(self.hc, 0)
+            self.mixer = ref.Q("TextGatedResidual")(self.hc, use_combine=False)
+            self.pre_e = ref.Q("TextRMSNorm")(H, eps=eps)
+            self.pre_h = ref.Q("TextRMSNorm")(hcn * H, group_size=None if norm == "single" else H, eps=eps)
             self.fc_e = torch.nn.Linear(H, H, bias=False)
             self.fc_h = torch.nn.Linear(H, H, bias=False)
         LP = P + "layers.0."
@@ -122,9 +124,11 @@ class MtpHead:
             if k.startswith(LP) and ".mlp.experts." not in k:
                 lsd[k[len(LP):]] = ref._cast(ck.get(k), dt)
         self.lazy = ref.LazyExperts(ck, self.hc, P + "layers.", keep={0}, dtype=dt)
-        lsd["mlp.experts.gate_up_proj"], lsd["mlp.experts.down_proj"] = self.lazy.tensors(0)
+        if not self.hc.q4_dense:
+            lsd["mlp.experts.gate_up_proj"], lsd["mlp.experts.down_proj"] = self.lazy.tensors(0)
         self.layer.load_state_dict(lsd, strict=True, assign=True)
-        self.layer.mlp.experts.register_forward_pre_hook(self.lazy.hook(0))
+        if not self.hc.q4_dense:
+            self.layer.mlp.experts.register_forward_pre_hook(self.lazy.hook(0))
 
         def own(mod, prefix):
             sd = {k[len(prefix):]: ref._cast(ck.get(k), dt) for k in names
@@ -143,7 +147,7 @@ class MtpHead:
             embed = ref._cast(ck.get(pre + "embed_tokens.weight"), dt)
             lm_head = ref._cast(ck.get("lm_head.weight"), dt)
         self.embed, self.lm_head = embed, lm_head
-        self.rotary = m.Qwen4ExpTextRotaryEmbedding(self.hc)
+        self.rotary = ref.Q("TextRotaryEmbedding")(self.hc)
         ref.patch_indexers(self.layer)
         self.indexer = self.layer.self_attn.indexer
         self.layer.eval()
@@ -174,10 +178,8 @@ class MtpHead:
             raise RuntimeError(f"position {pos} fed to a head cache of {past} entries")
         x = self.fuse(R, tok)[None]
         pid = torch.arange(pos, pos + T)
-        mask = m.create_causal_mask(config=self.hc, inputs_embeds=x, attention_mask=None, cache=cache,
-                                    position_ids=pid[None], allow_is_causal_skip=False)
-        full = torch.arange(0, pos + T).view(1, 1, -1).expand(3, 1, -1)
-        pe = self.rotary(x, full)
+        mask = m.create_compression_mask(config=self.hc, inputs_embeds=x, attention_mask=None, cache=cache)
+        pe = self.rotary(x, torch.arange(pos, pos + T).view(1, 1, -1).expand(3, 1, -1))   # 5.26: this call's rows
         self.indexer._q4_force = sel
         try:
             M = self.layer(x, position_embeddings=pe, attention_mask=mask, cache=cache)[0]
@@ -193,8 +195,8 @@ def truncate_cache(head: MtpHead, cache, n: int):
     src, dst = cache.layers[0], out.layers[0]
     dst.lazy_initialization(src.keys[:, :, :n], src.values[:, :, :n])
     dst.keys, dst.values = src.keys[:, :, :n], src.values[:, :, :n]
-    dst.lazy_initialization_indexer(src.indexer_keys[:, :n])
-    dst.indexer_keys = src.indexer_keys[:, :n]
+    # the cached indexer's raw keys, their RoPE rows and blocks (qwen4exp_ref.cached_indexer_forward)
+    dst._q4_raw, dst._q4_cos, dst._q4_sin = src._q4_raw[:, :n], src._q4_cos[:, :n], src._q4_sin[:, :n]
     blocks = getattr(src, "_q4_blocks", None)
     if blocks is not None:
         dst._q4_blocks = blocks[: n // head.indexer.compress_ratio]

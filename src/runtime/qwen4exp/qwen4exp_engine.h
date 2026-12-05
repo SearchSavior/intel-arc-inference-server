@@ -1,11 +1,14 @@
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -20,6 +23,7 @@
 #include "runtime/buffer_sizes.h"   // KvCache (device-free)
 #include "runtime/capture.h"
 #include "runtime/control.h"
+#include "runtime/kv_pool.h"
 #include "runtime/memory_plan.h"
 #include "runtime/pipeline_engine.h"   // PipelineOptions, PipelineLink (unchanged)
 #include "runtime/qwen4exp/qwen4exp_buffers.h"
@@ -79,12 +83,26 @@ class Qwen4ExpEngine {
   // cpu_experts (b70-decode / b70-serve --host-experts auto|gpu|cpu): Adaptive (auto) computes the host-memory
   // experts on the CPU where the startup measurement says it is faster; All (cpu) on the CPU always; Off (gpu) reads them
   // over PCIe.
-  // model.desc.seqs (b70-serve --max-num-seqs): that many requests' state - each its own buffers (the persistent group
-  // and the decode scratch at max_len), hand-off and head buffers, and captured lists on every device; select() picks
-  // the one every call below acts on. 1: one request, today's engine.
+  // model.desc.seqs (b70-serve --max-num-seqs, up to kMaxSeqs): that many requests' state - each its own buffers (the
+  // persistent group and the decode scratch at max_len), hand-off and head buffers, and captured lists on every device;
+  // select() picks the one every call below acts on. 1: one request, today's engine. Above 1 their KV is one page pool
+  // a device (the KV page pool below): each request reads and writes its positions through its page table.
+  //
+  // **The KV page pool** (several requests): every device holds one Qwen4ExpPool - its QSA layers' K / V, scales and
+  // indexer keys, the MTP head's on the last device - of pool_pages(desc, max_len) pages of kKvPage positions; ONE host
+  // runtime::KvPool hands them out, so a request's page table is the same on every device (each device's pool holds its
+  // own layers' rows of a page). A request takes the pages a call writes before it runs - a step (plain, verify, the 16-
+  // and 8-row lists: up to pos + its rows), a draft chain (up to pos + k: the head's rows), a prefill (the call's
+  // positions), load_kv (up to end) - its new table entries written to every device first, and throws with nothing
+  // written when the pool cannot cover them (never at the default pool: every request's pages at the cap). reset()
+  // gives the request's pages back, each zeroed below the positions it wrote (as a fresh request's KV is zero). Each
+  // list of the request binds the paged binaries over its table (runtime/qwen4exp/qwen4exp_capture.h), so a request
+  // alone computes what the one-request engine computes, bit for bit; snapshots keep their host layouts.
   // `drafter` (null: none): the DFlash drafter on the last device (its buffers at max_len), borrowed - it must outlive
-  // the engine; the model is loaded without the MTP head and desc.seqs is 1. Attach its draft list afterwards
-  // (control_block(devices() - 1), the embedding of device 0 and the last device's head).
+  // the engine; the model is loaded without the MTP head. Attach its draft list afterwards (control_block(devices() -
+  // 1), the embedding of device 0 and the last device's head). Several requests: a drafter session each (its ring,
+  // taps, control block and lists; TapDrafter::add_turn_sessions), so attach each request's draft list too - request
+  // r selected, its control_block(devices() - 1) (dflash::DFlashDrafter::attach_sessions).
   Qwen4ExpEngine(std::vector<l0::Context*> devices, loader::Q4LoadedModel model, uint32_t max_len,
                  bool debug_tap = false, const PipelineOptions& opt = {}, const CaptureOptions& cap = {},
                  CpuExperts::Mode cpu_experts = CpuExperts::Mode::Off, TapDrafter* drafter = nullptr);
@@ -102,6 +120,16 @@ class Qwen4ExpEngine {
   // until it ends (its scratch is shared, and between prefills lent to the expert tier).
   void bind(uint32_t seq);
   uint32_t seqs() const { return uint32_t(seqs_.size()); }
+  // The KV page pool (0 pages: one request, no pool): its pages, those free, those request `seq` holds (its positions'
+  // order, the host table), and (tests) request `seq`'s table as device `dev` holds it, its first pages_held entries.
+  uint32_t kv_pool_pages() const { return pool_ ? pool_->pages_total() : 0; }
+  uint32_t pages_free() const;
+  uint32_t pages_held(uint32_t seq) const;
+  // The bound / selected request's pages up to position `upto` (b70-serve's scheduler takes them before a prompt
+  // chunk or a step writes there): false - nothing taken - when the free pages do not cover them.
+  bool take_pages(uint32_t upto);
+  std::vector<uint32_t> pool_pages_of(uint32_t seq) const;
+  std::vector<uint32_t> read_page_table(uint32_t dev, uint32_t seq);
 
   // Zeroes every device's persistent group (control, KV, indexer keys and tails, GDN state and rings, the PLE
   // rings) and the hand-off buffers; clears a failed hand-off.
@@ -211,6 +239,25 @@ class Qwen4ExpEngine {
   // the engine until reset(). With injected() on, the sparse rows read the lists set_prefill_injector's callback writes before
   // each chunk (q4_qsa_score / _select not launched).
   void prefill(const std::vector<uint32_t>& ids, uint32_t chunk = 0);
+  // Several requests' prompt pieces in ONE pass (qwen4exp_prefill.h prefill_pass; one device): run i is request
+  // runs[i].slot's next runs[i].n ids from its pos; `last`: they end its prompt. Per run the set-up prefill() does (its
+  // buffers claimed, its pages taken, its GDN rows flushed, its pending verify dropped, its n-gram rows staged), the
+  // pass over every run's rows, then each run's state as prefill() of its ids leaves it (a run that does not end its
+  // prompt: its pos + n). A run that ends its prompt has its first id from prefill_head(slot), each before the next
+  // prefill_runs. Each slot at most once, together at most the scratch's rows; no block hook (the caller cuts each run
+  // at its snapshot points and stores after the call), no DFlash drafter, no injected selection. One run followed by
+  // its prefill_head is prefill() of the same ids at one chunk, bitwise; a run in a pass is bitwise its prefill() where
+  // its rows and the pass's are on the same side of prefill::kPfSmallMaxRows.
+  struct PrefillRunIn {
+    uint32_t slot = 0;
+    const uint32_t* ids = nullptr;
+    uint32_t n = 0;
+    bool last = false;
+  };
+  void prefill_runs(std::span<const PrefillRunIn> runs);
+  // The head of slot `slot`'s ending run of the last prefill_runs call: decode's final mixer, lm_head and the argmax
+  // from its last row (pos = the prompt's end, the first id in cur_token, as after prefill()).
+  void prefill_head(uint32_t slot);
   // The chunk rows a prompt of n ids takes: kPfC up to kPfC ids (one chunk either way; its walk leaves a wider scratch's
   // tails lent) and, on two devices, from 2 x kPfCWide to 4 x kPfCWide ids - two to four pairs the devices overlap where
   // kPfCWide rows make one or two (measured: pp 8k 3,748 -> 4,234 t/s, 12k 4,412 -> 4,695, 16k 4,845 -> 4,955; at 4k
@@ -331,6 +378,41 @@ class Qwen4ExpEngine {
   bool draft_probs() const { return mtp(); }   // every draft step ends with its probability (cli::pp's step-K choice)
   const std::vector<uint32_t>& draft_ids() const { return q().draft_ids; }
   void verify(uint32_t k);
+  // Several requests' verifies in one list (one card, the MTP head; 2..4 requests, distinct): run i is request `slot`
+  // with its pending id and k <= kMaxDraft drafts in its Control (as verify(k) reads them). The embedding, the linears,
+  // the router, the MoE (each distinct expert read once over every row) and the head's logits run once over all rows;
+  // each request's PLE block, GDN step, attention and head's KV pass on its own kVerifyRows rows (the rows past its k
+  // verify copies of its last draft, which commit never keeps). Afterwards each request is as after its own verify(k):
+  // bound or selected, verify_ids(), read_logits_into() and commit() act on its rows. rows_ids() holds every run's
+  // k + 1 argmaxes back to back, read_rows_logits_into their logits rows. A run without room for kVerifyRows rows
+  // (pos + 4 > max_len), or a lone run, takes its own verify(k).
+  struct Run {
+    uint32_t slot, k;
+  };
+  void verify_rows(const std::vector<Run>& runs);
+  // The shared 16 rows' buffers and a list for each set of 2..4 requests (one card, MTP without the CPU experts route,
+  // the rows' MoE built), and each set's draft_rows lists; a no-op otherwise. b70-serve builds them for several
+  // requests on one card.
+  void build_rows();
+  bool rows_built() const { return rows_st_ != nullptr; }
+  // Several requests' MTP drafts (each `k` steps; 2..kMaxDraftRows requests): draft step s of every request still
+  // drafting in one list - each request's head step on its own buffers, the head GEMV once over their rows - then each
+  // request's draft id from pick(the request's index in `runs`, s, its argmax) (the argmax for greedy). Each request's
+  // draft_ids() as its own draft(k)'s. Without the rows' lists, or for a lone request, each its own draft(k).
+  void draft_rows(const std::vector<Run>& runs, const std::function<uint32_t(size_t, uint32_t, uint32_t)>& pick);
+  // request m of the last draft_rows' head row at its current step (pick's sampled path), fp32 [vocab]
+  void read_draft_row_logits_into(float* host, uint32_t m);
+  const uint32_t* rows_ids() const { return rows_ids_.data(); }
+  void read_rows_logits_into(float* host, uint32_t r0, uint32_t n);
+  // probes: each launch of the runs' list (its label) and its mean us over `replays` verify_rows + commit(0)
+  std::vector<std::pair<std::string, double>> profile_rows(const std::vector<Run>& runs, uint32_t replays);
+  // cli::SlotsEngineT's names for the requests (the engine's sequence slots)
+  static constexpr uint32_t kMaxRows = kWideRows;
+  uint32_t slots() const { return seqs(); }
+  uint32_t slot_len(uint32_t) const { return max_len_; }
+  uint32_t max_rows() const { return kWideRows; }
+  bool share_page(uint32_t, uint32_t, uint32_t) { return false; }   // no prefix pages shared between requests
+  l0::Context& context() const { return stage_ctx(0); }
   const uint32_t* verify_ids() const;   // the last device's out_token[0..k]
   // `defer_projection` (the drafter): its projection of the committed rows stays pending and runs at the front of the
   // next draft_tap's submit (every other call that reads or rewrites the taps or the ring runs it first).
@@ -380,7 +462,7 @@ class Qwen4ExpEngine {
   size_t verify_list_launches(uint32_t M) const;   // every device's verify list at M
   size_t draft_list_launches(uint32_t i) const;
   // The head's KV / compressed keys of positions [first, first + count) (bf16 [count][2][256] - int8: the codes, two
-  // a word - / blocks [count][128]).
+  // a word - / blocks [count][128]); with several requests through the selected request's page table, as read_kv.
   std::vector<uint16_t> read_mtp_kv(uint32_t first, uint32_t count, bool v);
   std::vector<uint16_t> read_mtp_idx_keys(uint32_t first_block, uint32_t count);
 
@@ -422,6 +504,17 @@ class Qwen4ExpEngine {
   void drafter_project(const void* staging, uint32_t pos, uint32_t n);
   void flush_projection();   // a deferred commit's projection, now (on the last device)
   Control* hctl() const;
+  // Several requests: the selected request's pages up to position `upto` (exclusive) taken from the pool, their table
+  // entries written to every device's pool; throws naming `what` when the pool cannot cover them. Nothing with one
+  // request.
+  void need_pages(uint32_t upto, const char* what);
+  // The snapshot runs of [begin, end): kv_runs', or with several requests through the selected request's table.
+  std::vector<SnapRun> kv_runs_of(uint32_t begin, uint32_t end) const;
+  // Elements [first, first + count) of a per-position allocation on device `dev` (element i: `bytes` B at base + i
+  // bytes; a page holds `unit` of them) into `out` - with several requests through the selected request's table, an
+  // element of a page it does not hold read as zero (what the one-request engine's unwritten rows hold).
+  void read_positions(uint32_t dev, const void* base, size_t bytes, uint32_t unit, uint32_t first, uint32_t count,
+                      void* out);
 
   loader::Q4LoadedModel model_;
   uint32_t max_len_;
@@ -430,7 +523,10 @@ class Qwen4ExpEngine {
   static constexpr uint32_t kNoVerify = ~0u;
   // A request's state: its devices' stages (buffers, lists), hand-off, the MTP head's buffers (null without it) and
   // their binding into the lists, the iteration's bookkeeping.
+  static constexpr uint32_t kNoRows = 0xFFFFFFFFu;
   struct Seq {
+    uint32_t index = 0;    // its place in seqs_: its sequence in the KV page pool
+    uint32_t kv_end = 0;   // several requests: the positions [0, kv_end) its calls may have written since its reset
     // the host-RAM experts on the CPU (null: not asked for, or none in host RAM). Before st: the lists wait on its
     // events and read its host buffers, so it is destroyed after them.
     std::unique_ptr<CpuExperts> cpu;
@@ -444,16 +540,39 @@ class Qwen4ExpEngine {
     uint32_t verify_k = kNoVerify, verify_pos = 0, last_verify_m = 0;
     uint32_t wide_x0 = 0;     // the 16-row list's row 0 id (the commit list's PLE ring reads wide_cur[0])
     bool rings = false;       // the last verify was a wide-form list: its commit runs the commit list
+    uint32_t rows_at = kNoRows;   // its first row in the last verify_rows' list while its logits are read from there
     std::vector<uint32_t> draft_ids;
+    l0::CmdList* df_pending = nullptr;   // a deferred commit's projection list (its rows already in its session's control)
     [[=gs::Outside("pinned host memory: outside the device plan")]] std::unique_ptr<l0::Mem> host_rows;
     std::unique_ptr<Q4PleStage> ple;   // --n-gram-location ssd: the request's staged PLE rows (null: the table in host memory)
     std::unique_ptr<l0::SyncEvent> ple_ready;   // and the event its lists wait on before the gather (the host signals it)
+    // several requests: its buffers' group in each device's lend (Q4LendState::add_request), and whether they hold lent
+    // experts now (from its reset until its next call that uses them)
+    std::vector<uint32_t> lend_group;   // kNoGroup: the device lends nothing (every expert resident)
+    bool lent = false;
   };
+  static constexpr uint32_t kNoGroup = 0xFFFFFFFFu;
+  // Several requests: the selected request's buffers back from the expert tier, zeroed (before a call that uses them),
+  // and lent to it again (after its reset) - each alone (the table rows change under no step).
+  void claim();
+  void lend_idle();
+  void reset_request();   // reset() between them
+  // request `r`'s buffers on device `dev` (lend_regions: what it lends to the tier while idle)
+  const Qwen4ExpBuffers& seq_buffers(const Seq& r, uint32_t dev) const;
+  // Several requests: each device's KV page pool (declared before seqs_: their lists bind it, so it is destroyed after
+  // them), the host pool handing out its pages, and the lock its calls take (two requests in flight: each on its thread)
+  std::vector<std::unique_ptr<Qwen4ExpPool>> pools_;
+  std::optional<KvPool> pool_;
+  mutable std::mutex pool_mu_;
   std::vector<std::unique_ptr<Seq>> seqs_;
   uint32_t seq_ = 0;   // the selected request
-  Seq& q() const { return *seqs_[bound_engine_ == this ? bound_seq_ : seq_]; }
-  static thread_local const Qwen4ExpEngine* bound_engine_;   // bind()'s, a thread each
+  Seq& q() const { return *seqs_[bound_serial_ == serial_ ? bound_seq_ : seq_]; }
+  // bind()'s, a thread each: the engine by a serial no later engine reuses (an address can be: a thread that bound a
+  // destroyed engine would read a stale request in an engine built at the same address)
+  static thread_local uint64_t bound_serial_;
   static thread_local uint32_t bound_seq_;
+  static inline std::atomic<uint64_t> serials_{0};
+  const uint64_t serial_ = ++serials_;
   // steps hold it shared (submit), a prefill alone; the scratch's lend to the tier is taken alone too
   mutable std::shared_mutex run_mu_;
   // the engine whose prefill this thread runs (its block hook's snapshots hold run_mu_ already); null otherwise
@@ -463,6 +582,11 @@ class Qwen4ExpEngine {
   std::shared_lock<std::shared_mutex> snap_lock() const {
     return prefilling_ == this ? std::shared_lock<std::shared_mutex>() : std::shared_lock<std::shared_mutex>(run_mu_);
   }
+  // prefill_runs' ending runs whose head is still to run: the slot, its last row of the pass, its prompt's end
+  struct PassHead {
+    uint32_t slot, row, end;
+  };
+  std::vector<PassHead> pass_heads_;
   [[=gs::Outside("the debug tap, a device each: memory_use and the plan's debug_tap term count it")]]
   std::vector<std::unique_ptr<l0::Mem>> taps_;
   [[=gs::Outside("the injected selection rows, a device each: host memory, outside the device plan")]]
@@ -478,9 +602,25 @@ class Qwen4ExpEngine {
   BlockHook block_hook_;           // empty = no hook (uniform chunks)
   PrefillInjector pf_inject_;      // the injected run's lists on prefill
   bool wide_ = false;        // the 16-row list is built
+  // verify_rows: the shared rows' buffers and queue (16 rows), and its lists by the set of requests (slot order)
+  std::unique_ptr<Stage> rows_st_;
+  std::map<std::vector<uint32_t>, CapturedStep> rows_lists_;
+  // draft_rows: draft step s of a set of requests (slot order), by (the set, s)
+  std::map<std::pair<std::vector<uint32_t>, uint32_t>, CapturedStep> rows_drafts_;
+  std::vector<Run> draft_runs_;         // the last draft_rows' runs and the step it is at (read_draft_row_logits_into)
+  uint32_t draft_step_ = 0;
+  std::vector<Run> rows_runs_;          // the last verify_rows' runs, its argmaxes back to back
+  std::vector<uint32_t> rows_ids_;
   bool eight_ = false;       // the 8-row lists are built
   TapDrafter* drafter_ = nullptr;   // on the last device, borrowed
-  l0::CmdList* df_pending_ = nullptr;   // a deferred commit's projection list (its rows already in the drafter's control)
+  // The drafter for the calling request: its session selected, held against another request's drafter calls (two
+  // requests in flight: the drafter's scratch is one, so its lists run one at a time; a lone request never waits)
+  mutable std::recursive_mutex df_mu_;
+  std::unique_lock<std::recursive_mutex> df_use() const {
+    std::unique_lock lock(df_mu_);
+    drafter_->select(q().index);
+    return lock;
+  }
   // the prefill's tap staging on the last device: the drafter's window() rows of [taps][hidden] bf16
   [[=gs::Outside("the drafter's prompt tap staging: memory_use and the plan's drafter term count it")]]
   std::unique_ptr<l0::Mem> df_staging_;
@@ -502,9 +642,11 @@ class Qwen4ExpEngine {
   std::vector<ze_command_list_handle_t> pf_kv_;
   // The state at `pos` as copies into a host image of save_state's layout (the drafter's ring not among them), each
   // tagged with the layer whose walk last writes it before a later chunk does (a GDN layer's state and conv rows, a QSA
-  // layer's open block, the PLE layer's ids and ring; the MTP head's: d.layers, the chunk's tail).
+  // layer's open block, the PLE layer's ids and ring; the MTP head's: d.layers, the chunk's tail); `ple`: the PLE
+  // layer's ids and ring, written by its prologue before that layer's mixer.
   struct ShadowCopy {
     uint32_t device, layer;
+    bool ple;
     const uint8_t* dev;
     size_t at, bytes;
   };

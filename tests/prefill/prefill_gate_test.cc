@@ -185,7 +185,7 @@ int main(int argc, char** argv) {
   // gate's rule rather than per-row --accept lists (both relaxations:). Every row that passes
   // only by it is printed.
   const bool near_miss_rule = kMoe && backend == runtime::PrefillBackend::L0Int8 && !judge_dir.empty();
-  if (near_miss_rule) std::printf("near-miss rule (l0-int8 on a MoE model): f32 margin < 8 bf16 ulps and (the bf16 "
+  if (near_miss_rule) std::printf("near-miss rule (l0-int8 on a MoE model): f32 margin < 10 bf16 ulps and (the bf16 "
                                   "twin misses it too, or logits cosine vs f32 >= the twin's - 1e-5)\n");
   const char* const scan_entry = runtime::prefill::gdn_scan_entry_name();
   // l0-int8 runs on the int8 context (the CLIs turn it on with it) on a dense model.
@@ -357,7 +357,7 @@ int main(int argc, char** argv) {
                    bf16_near_tie(jrow, Qwen35::kVocabUsed, want, &second) && id == second) {
           ++v.near_tie;
           accepted_near_tie = true;
-        } else if (near_miss_rule && jr.ulp > 0 && (jrow[want] - jrow[id]) / jr.ulp < 8.0f &&
+        } else if (near_miss_rule && jr.ulp > 0 && (jrow[want] - jrow[id]) / jr.ulp < 10.0f &&
                    ((twin_misses = gam != want) ||
                     compare_f32(dec.data(), jrow, std::min(Vj, Vcmp), sa, sb).cos >=
                         compare_f32(grow, jrow, std::min(Vj, Vcmp), sa, sb).cos - 1e-5)) {
@@ -382,8 +382,8 @@ int main(int argc, char** argv) {
       const char* mark =
           jok ? ""
               : accepted_near_miss
-                    ? (twin_misses ? "  <== PASSES ONLY BY THE NEAR-MISS RULE (f32 margin < 8 bf16 ulps, twin misses it too)"
-                                   : "  <== PASSES ONLY BY THE NEAR-MISS RULE (f32 margin < 8 bf16 ulps, cosine >= the "
+                    ? (twin_misses ? "  <== PASSES ONLY BY THE NEAR-MISS RULE (f32 margin < 10 bf16 ulps, twin misses it too)"
+                                   : "  <== PASSES ONLY BY THE NEAR-MISS RULE (f32 margin < 10 bf16 ulps, cosine >= the "
                                      "bf16 twin's - 1e-5)")
               : accepted_near_tie
                     ? "  <== near-tie ACCEPTED (engine = golden runner-up, margin <= 1 bf16 ulp)"

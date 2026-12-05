@@ -20,6 +20,8 @@ class Tokenizer {
   uint32_t vocab_size() const;
   std::vector<uint32_t> encode(std::string_view text, bool add_special = false,
                                bool replace_invalid_utf8 = false) const;
+  // `text` encoded with no added token matched: a "<|im_end|>" inside it is plain text, never the added token's id.
+  std::vector<uint32_t> encode_plain(std::string_view text) const;
   // encode(text) for a text that may start as the last one `memo` saw (a conversation's next prompt). The memo keeps
   // that text, its ids and its split points (b70_tok_encode_ends); the ids through the last split point the two texts
   // share - with the longest added token's bytes after it shared too, so no longer added token can match there - are

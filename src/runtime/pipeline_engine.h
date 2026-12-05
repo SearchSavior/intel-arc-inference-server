@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -263,6 +264,12 @@ class PipelineEngine {
   // failure throws and marks the engine (reset() recovers), as a failed step does.
   // Defined in b70_prefill_host (runtime/prefill/pipeline_prefill.cc).
   void prefill(const std::vector<uint32_t>& ids, uint32_t chunk = 0);
+  // The chunk b70-serve asks for a prompt of `prompt` ids: 2048 rows, and 4096 (when the cap is 4096) from 32k on. A
+  // shorter prompt in 4096-row chunks has too few chunks for the two cards to overlap - b70-decode l0-int8 4k 3,780 ->
+  // 3,152 t/s (one chunk) - while from 32k the wider chunk wins (32k 4,186 -> 4,379).
+  uint32_t chunk_rows(size_t prompt) const {
+    return std::min<uint32_t>(prefill_chunk_cap(), prompt >= 32768 ? 4096 : 2048);
+  }
   // Everything prefill() sets up before its first chunk (each device's scratch, context,
   // and on l0-int8 its own linears' column scales). Idempotent. Refuses, by name, what has
   // no two-card walk: the composed reference attention, B70_PREFILL_PROFILE=1.

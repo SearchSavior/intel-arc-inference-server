@@ -80,8 +80,13 @@ inline float silu_t(float x) { return x / (1.0f + exp_torch(-x)); }
 #if !defined(ROUTE_K) || !defined(ROUTE_WG) || !defined(ROUTE_LN)
 #error "q4_route: ROUTE_K, ROUTE_WG and ROUTE_LN must be defined"
 #endif
-#if ROUTE_K < 1 || ROUTE_K > 15 || ROUTE_E != 2 * ROUTE_WG || ROUTE_LN < ROUTE_E + 1
-#error "q4_route: 1 <= TOP_K <= 15 (the route row's ids), two experts a lane, the row holds the shared gate"
+// ROUTE_EPL experts a lane - 2 (every Flash-Next binary: the define unset), or 1 where two a
+// lane leave fewer than TOP_K + 1 sub-groups for the threshold (256 experts top 8: 256 lanes, 16 sub-groups).
+#ifndef ROUTE_EPL
+#define ROUTE_EPL 2
+#endif
+#if ROUTE_K < 1 || ROUTE_K > 15 || ROUTE_E != ROUTE_EPL * ROUTE_WG || ROUTE_LN < ROUTE_E + 1 || (ROUTE_EPL != 1 && ROUTE_EPL != 2)
+#error "q4_route: 1 <= TOP_K <= 15 (the route row's ids), one or two experts a lane, the row holds the shared gate"
 #endif
 // ROUTE_SG 1 (the prefill's q4_route_..._P768 binary only - Ornith's moe.cl ROUTE_SG at 512 experts / top 10;
 // tests/kernels/qwen4exp_pf_glue_test.cc compares its every word with decode's binary, the form below): ONE SUB-GROUP
@@ -188,7 +193,7 @@ __kernel void q4_route(__global const float* restrict logits, __global uint* res
   __local uint n_cand;
   __local uint cand[ROUTE_E];    // the experts with p >= T, in any order
   const __global float* restrict lr = logits + (size_t)m * ROUTE_LN;
-  for (uint q = 0; q < 2; ++q) {
+  for (uint q = 0; q < ROUTE_EPL; ++q) {
     const uint e = lane + q * ROUTE_WG;
     sl[e] = rf(lr[e]);
     red[e] = sl[e];
@@ -208,8 +213,8 @@ __kernel void q4_route(__global const float* restrict logits, __global uint* res
   }
   const float mx = red[0];
   barrier(CLK_LOCAL_MEM_FENCE);
-  float ex[2];
-  for (uint q = 0; q < 2; ++q) {
+  float ex[ROUTE_EPL];
+  for (uint q = 0; q < ROUTE_EPL; ++q) {
     const uint e = lane + q * ROUTE_WG;
     ex[q] = exp_torch(sl[e] - mx);
     red[e] = ex[q];
@@ -220,12 +225,16 @@ __kernel void q4_route(__global const float* restrict logits, __global uint* res
     barrier(CLK_LOCAL_MEM_FENCE);
   }
   const float sum = red[0];
-  float p[2];
-  for (uint q = 0; q < 2; ++q) {
+  float p[ROUTE_EPL];
+  for (uint q = 0; q < ROUTE_EPL; ++q) {
     p[q] = ex[q] / sum;
     sl[lane + q * ROUTE_WG] = p[q];
   }
+#if ROUTE_EPL == 2
   const float gm = sub_group_reduce_max(fmax(p[0], p[1]));   // exact in any order
+#else
+  const float gm = sub_group_reduce_max(p[0]);
+#endif
   if (lane % SG == 0) gmax[lane / SG] = gm;
   barrier(CLK_LOCAL_MEM_FENCE);
   if (lane < ROUTE_NG) {   // T: the maximum of RANK TOP_K among the ROUTE_NG maxima
@@ -236,7 +245,7 @@ __kernel void q4_route(__global const float* restrict logits, __global uint* res
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   const float t = thr;
-  for (uint q = 0; q < 2; ++q)
+  for (uint q = 0; q < ROUTE_EPL; ++q)
     if (p[q] >= t) cand[atomic_inc(&n_cand)] = lane + q * ROUTE_WG;
   barrier(CLK_LOCAL_MEM_FENCE);
   const uint nc = n_cand;

@@ -35,29 +35,61 @@ const uint8_t* at(const void* p, size_t off) { return static_cast<const uint8_t*
 class Walk {
  public:
   Walk(l0::Context& ctx, const loader::DFlashWeights& w, DFlashBuffers& b, const CaptureOptions& opt,
-       const TpLink* tp = nullptr, uint32_t session = 0)
-      : ctx_(ctx), w_(w), d_(w.desc), b_(b), s_(b.session(session)), opt_(opt), tp_(tp),
+       const TpLink* tp = nullptr, uint32_t session = 0, const DFlashHeadSide* hs = nullptr)
+      : ctx_(ctx), w_(w), d_(w.desc), b_(b), s_(b.session(session)), opt_(opt), tp_(tp), hs_(hs),
         step_{l0::CmdList::regular(ctx), 0, {}, {}, {}} {
     if (opt_.profile) opt_.profile->events.clear();
   }
 
   // the selector's tail of a TP card's half (build_dflash_tail) - over the merged candidates in cand /
   // unary and the final norm's rows the card's draft list left in x.
-  CapturedStep tail(const l0::Mem& control) {
+  CapturedStep tail(const void* control, size_t control_bytes) {
     check_common();
-    require(tp_ == nullptr && control.size() >= sizeof(Control), "the tail is captured without a crossing");
+    require(tp_ == nullptr && control_bytes >= sizeof(Control), "the tail is captured without a crossing");
     if (d_.v2()) gemv(*w_.sel_proj, b_.x.ptr(), b_.hid->ptr());
-    select(control.ptr());
+    select(control);
     return finish(tail_launches(d_), "tail");
+  }
+  // the batched draft's tail on a TP card (build_dflash_tail_seqs): the selector over the merged candidates of every
+  // block's rows, each block's drafts into its slot's Control and its session's readback.
+  CapturedStep tail_seqs(const std::vector<const void*>& ctrls) {
+    check_common();
+    require(ctrls.size() >= 2 && ctrls.size() <= kd::kSeqs && b_.seqs && b_.sessions.size() + 1 == ctrls.size() &&
+                d_.v2() && int4() && b_.draft_rows >= kd::kSeqsRows,
+            "the batched tail is built for 2..4 slots of the int4 DFlash 2 drafter at four blocks");
+    ctrls_ = &ctrls;
+    M_ = kd::kSeqsRows;
+    gemv(*w_.sel_proj, b_.x.ptr(), b_.hid->ptr());
+    select(ctrls[0]);
+    return finish(tail_launches(d_), "batched tail");
+  }
+
+  // the head side of a split draft (build_dflash_draft_head): the exact rerank of the candidates the layers' list
+  // copied over, the selector's projection and the walk - on the head's card, over its copies of the rows
+  CapturedStep head(const DFlashTarget& t, const l0::Mem& control) {
+    check_common();
+    require(hs_ && w_.candidate_head && t.head && t.head->kind == model::WeightKind::Int8 && !tp_ &&
+                t.head->shape.N == d_.vocab && control.size() >= sizeof(Control),
+            "the split head is the candidate head's path over a full int8 target head");
+    for (const std::string& v : {kd::rerank_variant(w_.candidates, d_.hidden), kd::select_variant(d_.v2(), sh_, fold())})
+      require(std::ifstream(kernels::path(v)).good(), v + " is not compiled (" + kernels::path(v) + ")");
+    rerank(t, hs_->x->ptr(), hs_->candidate->ptr(), hs_->cand->ptr(), hs_->unary->ptr());
+    if (d_.v2()) gemv(*w_.sel_proj, hs_->x->ptr(), hs_->hid->ptr());
+    select(control.ptr(), hs_->cand->ptr(), hs_->unary->ptr(), d_.v2() ? hs_->hid->ptr() : hs_->unary->ptr());
+    return finish(head_launches(d_), "split head");
   }
 
   CapturedStep draft(const DFlashTarget& t, const l0::Mem& control) { return draft(t, control.ptr(), control.size()); }
   // the batched draft - the same walk over the row table (DFlashBuffers::seqs), block z the engine's slot
   // z: its Control ctrls[z], its session z's ring and readback. Only the block-aware launches change binary.
+  // On a TP card (`tp_`) the half's walk up to its candidates (draft()'s TP form), four blocks of kM rows: the
+  // all-reduces at the list's rows on the link's landing (the target's 32-row one).
   CapturedStep draft_seqs(const DFlashTarget& t, const std::vector<const void*>& ctrls, uint32_t rows) {
     require(ctrls.size() >= 2 && ctrls.size() <= kd::kSeqs && b_.seqs && b_.sessions.size() + 1 == ctrls.size() &&
-                !tp_ && opt_.dflash_attn_dpas && sh_.NH == kd::kQwen38.NH && d_.v2(),
-            "the batched draft is built for 2..4 slots, one card, DFlash 2 with the DPAS attention");
+                opt_.dflash_attn_dpas && sh_.NH == (tp_ ? kd::kQwen38Tp.NH : kd::kQwen38.NH) && d_.v2() &&
+                (!tp_ || rows == kd::kSeqsRows),
+            "the batched draft is built for 2..4 slots, one card (or a TP card's half at four blocks), DFlash 2 with "
+            "the DPAS attention");
     // four blocks of kM rows - the int4 drafter with the 2-bit candidate head (its binaries).
     require(rows == kd::kM || (rows == kd::kSeqsRows && b_.draft_rows >= rows && int4() && w_.candidate_head &&
                                w_.candidate_bits == 2),
@@ -100,15 +132,19 @@ class Walk {
     std::vector<std::string> need = variants;
     if (ctrls_)
       for (const std::string& v : kd::seqs_variants(M_, int4())) need.push_back(v);
-    if (M_ != kd::kM) {   // the wide forms (the linears' are gemm_sm's names at M_)
+    if (M_ != kd::kM && !tp_) {   // the wide forms (the linears' are gemm_sm's names at M_)
       need = kd::seqs_variants(M_, int4());
       need.push_back(kernels::gemm_sm_variant(M_ - 1, *kernels::small_m_tuning(d_.hidden, N, 1, 3)));
       need.push_back(kd::candidate_topk_variant(w_.candidates));
       need.push_back(kd::rerank_variant(w_.candidates, d_.hidden));
     }
+    if (M_ != kd::kM && tp_)   // a TP card's: the half's SEQS forms, its head's rows, the crossing at the list's rows
+      need = kd::tp_seqs_variants(tp_->rank);
     for (const std::string& v : need)
       require(std::ifstream(kernels::path(v)).good(),
               v + " is not compiled (" + kernels::path(v) + "): build with B70_DFLASH=ON");
+    require(!hs_ || (w_.candidate_head && !tp_ && !ctrls_ && M_ == kd::kM),
+            "the split draft is one block of the candidate head's path on one card's shapes");
     const uint32_t M = M_, H = d_.hidden;
 
     layer_ = -1;
@@ -243,19 +279,17 @@ class Walk {
         k.arg_ptr(1, b_.candidate->ptr());
         launch(k, M_ - 1);
       }
-      {
-        auto& k = kernel(tp_ ? kd::rerank_half_variant(used, tp_->rank * kd::kTpVocabHalf, w_.candidates)
-                             : kd::rerank_variant(w_.candidates, d_.hidden),
-                         "df_rerank", w_.candidates * 4);
-        k.arg_ptr(0, t.head->mem.ptr());
-        k.arg_ptr(1, t.head->scales->ptr());
-        k.arg_ptr(2, at(b_.x.ptr(), size_t(H) * 2));
-        k.arg_ptr(3, b_.candidate->ptr());
-        k.arg(4, d_.out_mult);
-        k.arg(5, d_.softcap);
-        k.arg_ptr(6, b_.cand.ptr());
-        k.arg_ptr(7, b_.unary.ptr());
-        launch(k, M_ - 1);
+      if (hs_) {   // the split draft's layers: the final norm's rows and the candidates to the head's card
+        step_.list.copy(hs_->x->ptr(), b_.x.ptr(), hs_->x->size());
+        step_.list.copy(hs_->candidate->ptr(), b_.candidate->ptr(), hs_->candidate->size());
+        return finish(draft_launches(d_, true) - head_launches(d_), "split draft's layers");
+      }
+      if (tp_) {
+        auto& k = kernel(kd::rerank_half_variant(used, tp_->rank * kd::kTpVocabHalf, w_.candidates), "df_rerank",
+                         w_.candidates * 4);
+        rerank_args(k, t, b_.x.ptr(), b_.candidate->ptr(), b_.cand.ptr(), b_.unary.ptr());
+      } else {
+        rerank(t, b_.x.ptr(), b_.candidate->ptr(), b_.cand.ptr(), b_.unary.ptr());
       }
     } else {
       // the target's head over rows 1..7 (the mask rows), at M 7
@@ -295,8 +329,30 @@ class Walk {
     return finish(draft_launches(d_, bool(w_.candidate_head)), "draft");
   }
 
+  // df_rerank(head, scales, x rows 1.., candidate, out_mult, softcap, cand, unary), grid (R): the candidates rescored
+  // exactly against the int8 head (the whole head's form; `x` the final norm's rows)
+  void rerank(const DFlashTarget& t, const void* x, const void* candidate, const void* cand, const void* unary) {
+    auto& k = kernel(kd::rerank_variant(w_.candidates, d_.hidden), "df_rerank", w_.candidates * 4);
+    rerank_args(k, t, x, candidate, cand, unary);
+  }
+  void rerank_args(l0::Kernel& k, const DFlashTarget& t, const void* x, const void* candidate, const void* cand,
+                   const void* unary) {
+    k.arg_ptr(0, t.head->mem.ptr());
+    k.arg_ptr(1, t.head->scales->ptr());
+    k.arg_ptr(2, at(x, size_t(d_.hidden) * 2));
+    k.arg_ptr(3, candidate);
+    k.arg(4, d_.out_mult);
+    k.arg(5, d_.softcap);
+    k.arg_ptr(6, cand);
+    k.arg_ptr(7, unary);
+    launch(k, M_ - 1);
+  }
+
   // df_select(ctrl, dctl, cand, unary, hid, pred, succ, out), grid (1), WG 256
   void select(const void* ctrl) {
+    select(ctrl, b_.cand.ptr(), b_.unary.ptr(), d_.v2() ? b_.hid->ptr() : b_.unary.ptr());
+  }
+  void select(const void* ctrl, const void* cand, const void* unary, const void* hid) {
     if (ctrls_) {   // df_select(seqs, ctrl0..3, cand, unary, hid, pred, succ, out0..3), grid (slots)
       l0::Kernel& k = kernel(kd::select_seqs_variant(M_, int4()), "df_select", kd::kWg);
       k.arg_ptr(0, b_.seqs->ptr());
@@ -316,12 +372,12 @@ class Walk {
       l0::Kernel& k = kernel(kd::select_variant(d_.v2(), sh_, fold()), "df_select", kd::kWg);
       k.arg_ptr(0, ctrl);
       k.arg_ptr(1, s_.dctl->ptr());
-      k.arg_ptr(2, b_.cand.ptr());
-      k.arg_ptr(3, b_.unary.ptr());
+      k.arg_ptr(2, cand);
+      k.arg_ptr(3, unary);
       // v1's build reads none of the selector's buffers: any valid pointer
-      k.arg_ptr(4, d_.v2() ? b_.hid->ptr() : b_.unary.ptr());
-      k.arg_ptr(5, d_.v2() ? w_.pred->ptr() : b_.unary.ptr());
-      k.arg_ptr(6, d_.v2() ? w_.succ->ptr() : b_.unary.ptr());
+      k.arg_ptr(4, hid);
+      k.arg_ptr(5, d_.v2() ? w_.pred->ptr() : unary);
+      k.arg_ptr(6, d_.v2() ? w_.succ->ptr() : unary);
       k.arg_ptr(7, s_.out->ptr());
       launch(k, 1);
     }
@@ -406,21 +462,24 @@ class Walk {
   }
 
  private:
-  // The kernels' shapes are z-lab/Qwen3.8-27B-DFlash2's beside Qwen3.8 (kernels::dflash::kQwen38) or
-  // incoai/Qwen3.8-Flash-Next-DFlash2's beside Flash-Next (kFlashNext); another drafter's config is refused here by
+  // The kernels' shapes are z-lab/Qwen3.8-27B-DFlash2's beside Qwen3.8 (kernels::dflash::kQwen38),
+  // incoai/Qwen3.8-Flash-Next-DFlash2's beside Flash-Next (kFlashNext) or RadixArk/Qwen4-35B-A3B-Dflash2's beside
+  // Qwen4-35B-A3B (kQwen4Moe, causal inside the block); another drafter's config is refused here by
   // name before a command is appended (its binaries are its stage's: Ornith's v1 drafter
   // has a full-attention layer and a 16-row block).
   void check_common() {
     const kd::Shape& s = sh_;
     require(d_.hidden == s.H && d_.inter == s.I && d_.q_heads == s.NH && d_.kv_heads == s.NKV && d_.head_dim == s.HD &&
                 d_.layers == 5 && d_.taps.size() == 5 && w_.target_hidden == s.H,
-            "the drafter's shapes are not z-lab/Qwen3.8-27B-DFlash2's or incoai/Qwen3.8-Flash-Next-DFlash2's (the "
-            "kernels bake them)");
+            "the drafter's shapes are not z-lab/Qwen3.8-27B-DFlash2's, incoai/Qwen3.8-Flash-Next-DFlash2's or "
+            "RadixArk/Qwen4-35B-A3B-Dflash2's (the kernels bake them)");
     require(d_.block == kd::kM, "the drafter's block is " + std::to_string(d_.block) + " rows; the lists are 8");
     for (uint32_t l = 0; l < d_.layers; ++l) {
       require(d_.window[l] == s.win, "layer " + std::to_string(l) + " is not a 2048-window sliding layer (a full "
                                      "layer needs every position's context - its stage, not this list)");
-      require(!d_.causal[l], "layer " + std::to_string(l) + " is causal: the lists are non-causal (is_causal false)");
+      require(d_.causal[l] == s.causal, "layer " + std::to_string(l) + (d_.causal[l] ? " is" : " is not") +
+                                            " causal: the lists' attention is built " +
+                                            (s.causal ? "causal" : "non-causal") + " inside the block at these shapes");
     }
     require(d_.eps == 1e-6f, "rms_norm_eps is not 1e-6 (df_prep bakes it)");
     if (d_.v2())
@@ -438,14 +497,14 @@ class Walk {
   void cross(const loader::DeviceWeight& w) {
     if (!tp_) return;
     const uint32_t s = w.kind == model::WeightKind::Int4 ? w.shape.S : 1u;
-    const std::string v = kd::tp_sum_variant(s, tp_->rank);
+    const std::string v = kd::tp_sum_variant(s, tp_->rank, M_);
     {   // tp_send(partials, peer_land, ctr, own), grid (FOLD_G, M)
       l0::Kernel& k = kernel(v, "tp_send", kd::kWg);
       k.arg_ptr(0, b_.gout.ptr());
       k.arg_ptr(1, tp_->peer_land);
       k.arg_ptr(2, tp_->send_ctr);
       k.arg_ptr(3, tp_->own);
-      launch(k, DecodeBuffers::kNormGroups, kd::kM);
+      launch(k, DecodeBuffers::kNormGroups, M_);
     }
     {   // tp_sum(mine, land, out, ctr, state, spin_limit), grid (FOLD_G, M)
       l0::Kernel& k = kernel(v, "tp_sum", kd::kWg);
@@ -455,7 +514,7 @@ class Walk {
       k.arg_ptr(3, tp_->fold_ctr);
       k.arg_ptr(4, tp_->state);
       k.arg(5, tp_->spin_limit);
-      launch(k, DecodeBuffers::kNormGroups, kd::kM);
+      launch(k, DecodeBuffers::kNormGroups, M_);
     }
   }
 
@@ -492,12 +551,20 @@ class Walk {
   bool int4() const { return w_.format == loader::DraftFormat::Int4G64; }
   // the int4 linears' split-K slices folded by their consumers (kernels::dflash::int4_folds: not at Flash-Next's shapes)
   bool fold() const { return int4() && kd::int4_folds(sh_); }
-  uint32_t attn_ks() const { return tp_ ? 4u : opt_.dflash_attn_ks; }   // a TP card's half: KS 4 (its one build)
+  // a TP card's half: KS 4 (its one build); Qwen4-35B-A3B's drafter: its one build's (kQwen4MoeAttnKs)
+  uint32_t attn_ks() const {
+    return tp_ ? 4u : &sh_ == &kd::kQwen4Moe ? kd::kQwen4MoeAttnKs : opt_.dflash_attn_ks;
+  }
   // The block-aware prep kernels' binary: the SEQS form in the batched draft.
-  std::string seqs_prep() const { return ctrls_ ? kd::prep_seqs_variant(M_, int4()) : kd::prep_variant(sh_, fold()); }
+  // A TP card's half: its heads' build (kernels::dflash::prep_seqs_variant's `heads`).
+  std::string seqs_prep() const {
+    return ctrls_ ? kd::prep_seqs_variant(M_, int4(), tp_ ? sh_.NH : 0) : kd::prep_variant(sh_, fold());
+  }
   // The row-wise prep kernels' binary: the block's, or the wide list's SEQS build - FOLD's strides
   // are its M.
-  std::string prep() const { return M_ == kd::kM ? kd::prep_variant(sh_, fold()) : kd::prep_seqs_variant(M_, int4()); }
+  std::string prep() const {
+    return M_ == kd::kM ? kd::prep_variant(sh_, fold()) : kd::prep_seqs_variant(M_, int4(), tp_ ? sh_.NH : 0);
+  }
   kd::Shape wsh() const {   // the attention's shape at the list's rows
     kd::Shape w = sh_;
     w.M = M_;
@@ -633,9 +700,11 @@ class Walk {
   uint32_t M_ = kd::kM;                                // the list's rows (kSeqsRows: four blocks)
   const CaptureOptions opt_;
   const TpLink* tp_;
+  const DFlashHeadSide* hs_;   // a split draft's head side (the layers' list copies into it, the head's list reads it)
   // The kernels' shapes: the whole drafter's, a TP card's half by its descriptor, or Flash-Next's drafter's.
   const kd::Shape& sh_ = d_.q_heads == kd::kQwen38Tp.NH && d_.inter == kd::kQwen38Tp.I ? kd::kQwen38Tp
                          : d_.hidden == kd::kFlashNext.H && d_.inter == kd::kFlashNext.I ? kd::kFlashNext
+                         : d_.hidden == kd::kQwen4Moe.H && d_.inter == kd::kQwen4Moe.I ? kd::kQwen4Moe
                                                                                          : kd::kQwen38;
   CapturedStep step_;
   const float scale_ = float(1.0 / std::sqrt(double(d_.head_dim)));
@@ -682,15 +751,49 @@ CapturedStep build_dflash_project(l0::Context& ctx, const loader::DFlashWeights&
   return Walk(ctx, w, b, opt, nullptr, session).project();
 }
 
+CapturedStep build_dflash_draft_layers(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
+                                       DFlashBuffers& b, const l0::Mem& control, const DFlashHeadSide& hs,
+                                       uint32_t session, const CaptureOptions& opt) {
+  return Walk(ctx, w, b, opt, nullptr, session, &hs).draft(t, control);
+}
+
+CapturedStep build_dflash_draft_head(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
+                                     DFlashBuffers& b, const l0::Mem& control, const DFlashHeadSide& hs,
+                                     uint32_t session, const CaptureOptions& opt) {
+  return Walk(ctx, w, b, opt, nullptr, session, &hs).head(t, control);
+}
+
 CapturedStep build_dflash_draft_tp(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
                                    DFlashBuffers& b, const l0::Mem& control, const TpLink& link,
                                    const CaptureOptions& opt) {
   return Walk(ctx, w, b, opt, &link).draft(t, control);
 }
 
+CapturedStep build_dflash_draft_tp(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
+                                   DFlashBuffers& b, const void* control, uint32_t session, const TpLink& link,
+                                   const CaptureOptions& opt) {
+  return Walk(ctx, w, b, opt, &link, session).draft(t, control, sizeof(Control));
+}
+
 CapturedStep build_dflash_tail(l0::Context& ctx, const loader::DFlashWeights& w, DFlashBuffers& b,
                                const l0::Mem& control, const CaptureOptions& opt) {
-  return Walk(ctx, w, b, opt).tail(control);
+  return Walk(ctx, w, b, opt).tail(control.ptr(), control.size());
+}
+
+CapturedStep build_dflash_tail(l0::Context& ctx, const loader::DFlashWeights& w, DFlashBuffers& b,
+                               const void* control, uint32_t session, const CaptureOptions& opt) {
+  return Walk(ctx, w, b, opt, nullptr, session).tail(control, sizeof(Control));
+}
+
+CapturedStep build_dflash_draft_tp_seqs(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
+                                        DFlashBuffers& b, const std::vector<const void*>& controls, const TpLink& link,
+                                        const CaptureOptions& opt) {
+  return Walk(ctx, w, b, opt, &link).draft_seqs(t, controls, kernels::dflash::kSeqsRows);
+}
+
+CapturedStep build_dflash_tail_seqs(l0::Context& ctx, const loader::DFlashWeights& w, DFlashBuffers& b,
+                                    const std::vector<const void*>& controls, const CaptureOptions& opt) {
+  return Walk(ctx, w, b, opt).tail_seqs(controls);
 }
 
 // project_wide: the projection list's walk (Walk::project above) with every GEMM on pf_gemm - per
@@ -702,23 +805,41 @@ CapturedStep build_dflash_tail(l0::Context& ctx, const loader::DFlashWeights& w,
 // one batched launch fill the card. The same DPAS chain per output and the same hi + lo sum: bitwise.
 bool project_wide(prefill::Context& cx, prefill::KernelCache& kc, PrefillScratch& s, const loader::DFlashWeights& w,
                   DFlashBuffers& b, const void* taps, uint32_t pos, uint32_t n, uint32_t session) {
+  // partials [0, cap x H) holds the chunk's last linear, which step_head folds: fc's rows go after it, k||v's after.
+  const size_t skip = size_t(s.chunk_cap()) * w.desc.hidden * 4;
+  require(s.partials.size() >= skip, "the prefill scratch is smaller than the wide projection's rows (not Qwen3.8's)");
+  l0::Mem& slab = s.slab_buffer();
+  return project_wide(cx, kc,
+                      TapDrafter::WideScratch{s.partials.as<uint8_t>() + skip, s.partials.size() - skip, s.x.ptr(),
+                                              s.x.size(), slab.ptr(), slab.size(), s.chunk_cap()},
+                      w, b, taps, pos, n, session);
+}
+
+bool project_wide(prefill::Context& cx, prefill::KernelCache& kc, const TapDrafter::WideScratch& s,
+                  const loader::DFlashWeights& w, DFlashBuffers& b, const void* taps, uint32_t pos, uint32_t n,
+                  uint32_t session) {
   const DFlashBuffers::Session ss = b.session(session);
   using prefill::PtrArg, prefill::arg_val;
   const model::DFlashDesc& d = w.desc;
-  const uint32_t H = d.hidden, KV = 2 * d.kv_n(), cap = s.chunk_cap(), scaled = w.format == loader::DraftFormat::Int8;
+  const uint32_t H = d.hidden, KV = 2 * d.kv_n(), cap = s.cap, scaled = w.format == loader::DraftFormat::Int8;
   const bool q4 = w.format == loader::DraftFormat::Int4G64;
-  require(n >= 1 && n <= cap, "a wide projection takes 1.." + std::to_string(cap) + " rows, not " + std::to_string(n));
+  const std::string v = kernels::dflash::proj_wide_variant(
+      H == kernels::dflash::kFlashNext.H              ? kernels::dflash::kFlashNext
+      : H == kernels::dflash::kQwen4Moe.H             ? kernels::dflash::kQwen4Moe
+      : d.kv_heads == kernels::dflash::kQwen38Tp.NKV ? kernels::dflash::kQwen38Tp   // a TP card's half
+                                                     : kernels::dflash::kQwen38);
+  if (!std::ifstream(kernels::path(v)).good()) return false;
+  require(n >= 1 && n <= cap && cap % 256 == 0,
+          "a wide projection takes 1.." + std::to_string(cap) + " rows, not " + std::to_string(n));
   require(size_t(pos) + n <= b.max_len, "positions " + std::to_string(pos) + " + " + std::to_string(n) +
                                              " are past the RoPE table");
-  // partials [0, cap x H) holds the chunk's last linear, which step_head folds: fc's rows go after it, k||v's after.
-  float* const out = s.partials.as<float>() + size_t(cap) * H;
+  float* const out = static_cast<float*>(s.partials);
   float* const kv = out + size_t(cap) * H;
-  l0::Mem& slab = s.slab_buffer();
-  require(s.partials.size() >= (size_t(cap) * (2 * H + KV)) * 4 && s.x.size() >= size_t(cap) * H * 2,
-          "the prefill scratch is smaller than the wide projection's rows (not Qwen3.8's)");
+  require(s.partials_bytes >= (size_t(cap) * (H + KV)) * 4 && s.x_bytes >= size_t(cap) * H * 2,
+          "the prefill scratch is smaller than the wide projection's rows");
   uint8_t* const tail = reinterpret_cast<uint8_t*>(kv + size_t(cap) * KV);
-  const size_t tail_bytes = s.partials.size() - size_t(cap) * (2 * H + KV) * 4;
-  const std::string v = kernels::dflash::proj_wide_variant();
+  const size_t tail_bytes = s.partials_bytes - size_t(cap) * (H + KV) * 4;
+  uint16_t* const x = static_cast<uint16_t*>(s.x);
   l0::Kernel& un = kc(v, scaled ? "df_w_slab_i8" : q4 ? "df_w_slab_q4" : "df_w_slab_bf16");
   // C [n][N] (pitch N) = A [n][K] x the N columns of `wt` (their first tile), ns columns a slab. int4: the hi and lo
   // slabs' GEMMs into t [2][pad256(n)][ns], then C = t[0] + t[1].
@@ -730,11 +851,11 @@ bool project_wide(prefill::Context& cx, prefill::KernelCache& kc, PrefillScratch
       return 0u;
     };
     uint16_t* hi = reinterpret_cast<uint16_t*>(tail);
-    float* t = slab.as<float>();
-    uint32_t ns = widest([&](size_t c) { return c * b_col <= tail_bytes && c * t_col <= slab.size(); });
+    float* t = static_cast<float*>(s.slab);
+    uint32_t ns = widest([&](size_t c) { return c * b_col <= tail_bytes && c * t_col <= s.slab_bytes; });
     if (!ns) {   // B and t share the slab
-      ns = widest([&](size_t c) { return c * (b_col + t_col) <= slab.size(); });
-      hi = slab.as<uint16_t>();
+      ns = widest([&](size_t c) { return c * (b_col + t_col) <= s.slab_bytes; });
+      hi = static_cast<uint16_t*>(s.slab);
       t = reinterpret_cast<float*>(hi + b_col / 2 * ns);
     }
     require(ns != 0, "the prefill scratch holds no 256-column slab of a " + std::to_string(K) + "-row linear");
@@ -760,14 +881,14 @@ bool project_wide(prefill::Context& cx, prefill::KernelCache& kc, PrefillScratch
   linear(w.fc->mem.ptr(), static_cast<const uint16_t*>(taps), w.fc->shape.K, H, out);
   const void* const fc_scales = scaled ? w.fc->scales->ptr() : out;   // unscaled: never read
   cx.launch(kc(v, "df_w_norm"), 1, n, 1,
-            {PtrArg(out), PtrArg(fc_scales), PtrArg(w.hidden_norm->ptr()), PtrArg(s.x.ptr()), arg_val(scaled)});
+            {PtrArg(out), PtrArg(fc_scales), PtrArg(w.hidden_norm->ptr()), PtrArg(x), arg_val(scaled)});
   const size_t ring_layer = size_t(d.window[0]) * d.kv_n() * 2, q_n = d.q_n();
   for (uint32_t l = 0; l < d.layers; ++l) {
     // the k||v rows [q_n, qkv_n) of q||k||v: n-tile-major layouts, so they are the weight from row q_n on
     const loader::DeviceWeight& qkv = w.layers[l].qkv;
     const auto* wm = static_cast<const uint8_t*>(qkv.mem.ptr()) +
                      (q4 ? q_n / 16 * (H / 64) * 136 * 4 : q_n * H * (scaled ? 1 : 2));
-    linear(wm, s.x.as<uint16_t>(), H, KV, kv);
+    linear(wm, x, H, KV, kv);
     const void* const scales = scaled ? static_cast<const void*>(qkv.scales->as<float>() + q_n) : kv;
     cx.launch(kc(v, "df_w_ctx_store"), 2 * d.kv_heads, n, 1,
               {PtrArg(kv), PtrArg(scales), PtrArg(w.qk_norm->as<float>() + (size_t(l) * 2 + 1) * d.head_dim),

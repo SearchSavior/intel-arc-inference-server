@@ -7,6 +7,9 @@
 #   tools/quantize/quantize_qwen4exp.sh status                   blocks done, s per block, the ETA, RAM, the result
 #   tools/quantize/quantize_qwen4exp.sh stop                     stop the run (TERM to its process group); start resumes
 #   tools/quantize/quantize_qwen4exp.sh selftest                 the whole pipeline on a tiny model (~5 min)
+#   tools/quantize/quantize_qwen4exp.sh dense-dry | moe-dry      the whole pipeline on a Qwen4 shape set's bf16 synthetic
+#                                                                (shapes/q4d.config.json: the dense Qwen4; q4m: Qwen4-MoE,
+#                                                                4 layers + MTP), on card CARD, 2 iterations
 #   tools/quantize/quantize_qwen4exp.sh run [--only S | --from S]   the stages in the foreground (what start runs)
 #
 # Stages of `run` (a finished stage leaves $OUT/.done-<stage>; a rerun skips it):
@@ -30,6 +33,8 @@
 #          for bit) and tools/quantize/check_gptq_export.py --lm-head quant --source (every linear packed or
 #          declared bf16; the vision tower, which the engine never loads, not counted); provenance appended to
 #          the export's README.md; the last line is "FLASH-NEXT QUANT: OK <export>" or "FLASH-NEXT QUANT: FAIL ..." (also in $OUT/RESULT)
+#   drop   after check (check.py reads them): the 102 GB of bf16 n-gram shards, the source's bytes the engine never
+#          reads, leave the export (tools/quantize/qwen4exp/drop_ngram_bf16.py; whole-shard files to ../ngram-bf16-dropped/)
 #
 # int3 experts (opt-in, lossy; the engine's `--experts int3`): BITS=3 tunes the routed experts at 3 bits, group GROUP
 # (64, or 128), with the same recipe as above - the block's dense linears int4 g64 in the same loop, symmetric,
@@ -57,7 +62,8 @@
 # both commits pin Qwen4's ngram table on the CPU and export the MTP head (tools/quantize/README.md,
 # "Qwen3.8-Flash-Next: our AutoRound export"). Installed by tools/quantize/ar_pin.sh beside VENVPY
 # (~/auto-round/.venv: torch 2.14 + XPU), with transformers 5.19.0 (the quantize run's pin,
-# tools/oracle/qwen4exp_requirements.txt) in SITE first on PYTHONPATH.
+# tools/oracle/qwen4exp_requirements.txt) in SITE first on PYTHONPATH - a Qwen4 model (model_type qwen4 / qwen4_moe)
+# on the venv's own transformers instead (5.26, the first release with the Qwen4 classes).
 #
 # Overridables (environment): MODEL (Qwen/Qwen3.8-Flash-Next or a snapshot dir), QUANT_ROOT
 # ($B70_DATA/quant), OUT (default: the run `current` points at, else QUANT_ROOT/Qwen3.8-Flash-Next-
@@ -98,9 +104,9 @@ fi
 # HEAD=bf16 (default): lm_head stays bf16 in the export and the engine builds its int8 head at load,
 # as for Qwen3.8 - no RTN int4 head; HEAD=int4 runs the head stage (RTN g64, head_rtn.py) instead.
 HEAD=${HEAD:-bf16}
-STAGES=(quant scales bf16 head ple check)
-[ "$HEAD" = bf16 ] && STAGES=(quant scales bf16 ple check)
-[ "$BITS" != 4 ] && STAGES=(quant scales check)
+STAGES=(quant scales bf16 head ple check drop)
+[ "$HEAD" = bf16 ] && STAGES=(quant scales bf16 ple check drop)
+[ "$BITS" != 4 ] && STAGES=(quant scales check drop)
 
 die() { echo "quantize_qwen4exp: $*" >&2; exit 2; }
 
@@ -111,17 +117,21 @@ snapshot() {   # MODEL -> its snapshot directory (refs/main of the HF cache entr
   echo "$e/snapshots/$(cat "$e/refs/main")"
 }
 
-env_py() {     # the latest AutoRound beside VENVPY, transformers 5.19.0 in SITE; sets PKG
+env_py() {     # the latest AutoRound beside VENVPY, transformers 5.19.0 in SITE (a Qwen4 model: the venv's own); sets PKG
   ar_resolve || exit 2
   [ -x "$VENVPY" ] || die "VENVPY=$VENVPY is not an executable python"
-  if [ ! -d "$SITE/transformers-5.19.0.dist-info" ]; then
+  local snap
+  snap=$(snapshot 2>/dev/null || true)
+  if [ -n "$snap" ] && python3 -c 'import json, sys; c = json.load(open(sys.argv[1])); t = c.get("model_type") or c.get("text_config", {}).get("model_type"); sys.exit(0 if t in ("qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text") else 1)' "$snap/config.json"; then
+    SITE=""
+  elif [ ! -d "$SITE/transformers-5.19.0.dist-info" ]; then
     local uv; uv=$(command -v uv || echo "$HOME/.local/bin/uv")
     "$uv" pip install -q --python "$VENVPY" --no-deps --target "$SITE" -r "$HERE/oracle/qwen4exp_requirements.txt"
   fi
   local here_save="$PWD"
   . "$HERE/quantize/ar_pin.sh"      # cd /tmp (ar_pin's rule: no auto-round checkout as cwd)
   cd "$here_save"
-  export PYTHONPATH="$PKG:$SITE" HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TORCHINDUCTOR_COMPILE_THREADS=4
+  export PYTHONPATH="$PKG${SITE:+:$SITE}" HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TORCHINDUCTOR_COMPILE_THREADS=4
 }
 
 mem_avail_gb() { awk '/MemAvailable/ {printf "%d", $2 / 1048576}' /proc/meminfo; }
@@ -160,6 +170,12 @@ stage_head() {
 stage_ple() {
   local ex; ex=$(export_dir)
   "$VENVPY" "$Q/ple_int8.py" "$ex" "$ex-ple-int8"
+}
+
+stage_drop() {   # last: check.py re-quantises sample rows from these shards. The bf16 n-gram shards (102 GB, the
+                 # source's bytes) leave the export; the engine reads the int8 file
+  local ex; ex=$(export_dir)
+  if [ "$BITS" != 4 ]; then "$VENVPY" "$Q/drop_ngram_bf16.py" "$ex" --no-ple; else "$VENVPY" "$Q/drop_ngram_bf16.py" "$ex" "$ex-ple-int8"; fi
 }
 
 stage_check() {
@@ -301,6 +317,26 @@ case "${1:-}" in
     env_py
     "$VENVPY" "$Q/make_tiny_vl.py" "$W/tiny" --tokenizer "$tok" --processor "$proc"
     MODEL="$W/tiny" OUT="$W/out" PLE_DIR="$W/ple" ITERS=2 NSAMPLES=8 SEQLEN=128 BATCH=4 "$SELF" run ;;
+  dense-dry|moe-dry)
+    # A Qwen4 shape set through every stage - make_synth's bf16 original of shapes/q4d.config.json (dense-dry: the dense
+    # Qwen4) or q4m.config.json (moe-dry: Qwen4-MoE, the reduced PLE base), 4 layers and the MTP head (the tokenizer's
+    # small files from $MODEL's snapshot), then `run` on it with the selftest's short settings. The last line is
+    # "FLASH-NEXT QUANT: OK <export>" (the stages' names are the family's).
+    set_name=q4d; [ "$1" = moe-dry ] && set_name=q4m
+    W="$QUANT_ROOT/$1-$(date +%Y%m%d-%H%M%S)"; mkdir -p "$W"
+    SNAP0=$(snapshot)
+    # make_synth checks its names against the reference's classes: the venv's own transformers (5.26)
+    HF_HUB_OFFLINE=1 "$VENVPY" "$Q/make_synth.py" "$W/$set_name-bf16" --form bf16 --layers 4 --mtp \
+      --tokenizer "$SNAP0" --config "$Q/shapes/$set_name.config.json"
+    # AutoRound calibrates a Qwen4ExpForConditionalGeneration through its multimodal path, which needs the processor
+    # files: the selftest's (make_tiny_vl.py --processor), from the snapshot or our export's when the snapshot has none
+    proc="$SNAP0"; [ -f "$proc/preprocessor_config.json" ] ||
+      proc=$(ls -d "$HOME"/.cache/huggingface/hub/models--urakozz--Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ/snapshots/*/ | grep -v ple-int8 | head -1)
+    for fn in preprocessor_config.json processor_config.json video_preprocessor_config.json; do
+      [ -f "$proc/$fn" ] && cp -L "$proc/$fn" "$W/$set_name-bf16/$fn"
+    done
+    [ -f "$W/$set_name-bf16/preprocessor_config.json" ] || die "$1: no preprocessor_config.json in $SNAP0 or our export's snapshot"
+    MODEL="$W/$set_name-bf16" OUT="$W/out" PLE_DIR="$W/ple" ITERS=2 NSAMPLES=8 SEQLEN=128 BATCH=4 "$SELF" run ;;
   run)
     shift
     resolve_out

@@ -132,13 +132,21 @@ struct Inkling2EngineAdapterT : server::EngineIface {
   }
 
   void prefill(const std::vector<uint32_t>& ids) override {
+    prefill_begin();
+    if constexpr (requires { Engine::chunk_rows(ids.size()); })   // pp: the prompt's chunk up to the planned width
+      prefill_end(eng.prefill(ids, std::min(chunk_, Engine::chunk_rows(ids.size()))));
+    else
+      prefill_end(eng.prefill(ids, chunk_));
+  }
+  // prefill()'s bookkeeping around the engine's prompt pass, apart: cli::SlotsEngine runs several requests' chunks as
+  // one pass (Engine::prefill_runs) between them; `first` the head's id.
+  void prefill_begin() {
     report();
     flush_commit();
     rng_seeded_ = false;
-    if constexpr (requires { Engine::chunk_rows(ids.size()); })   // pp: the prompt's chunk up to the planned width
-      next_ = eng.prefill(ids, std::min(chunk_, Engine::chunk_rows(ids.size())));
-    else
-      next_ = eng.prefill(ids, chunk_);
+  }
+  void prefill_end(uint32_t first) {
+    next_ = first;
     fresh_ = true;
     head_host_ = false;
     gen_start_ = std::chrono::steady_clock::now();
@@ -348,6 +356,32 @@ struct Inkling2EngineAdapterT : server::EngineIface {
   uint64_t spec_iterations() const { return iters_; }   // tests
   uint64_t spec_accepted() const { return accepted_; }
 
+  // Several requests (cli::SlotsEngineT over the engine's pool form): the request's first id settled from the prompt's
+  // last row now - another request's step rewrites that row before this one's first step; its generator, seeded as its
+  // own steps seed it; a row step's round counted as its own; the pending id after the batched engine committed its run.
+  void sample_first(const server::Sampling& sampling) { settle_first(sampling); }
+  void seed_rng(const server::Sampling& sampling) {
+    if (!rng_seeded_) {
+      rng_.seed(sampling.has_seed ? sampling.seed : std::random_device{}());
+      rng_seeded_ = true;
+    }
+  }
+  std::mt19937_64& rng() { return rng_; }
+  void count_round(uint32_t k, uint32_t accepted, uint32_t ids) {
+    ++iters_at_k_[k];
+    if (k > 0) {
+      ++iters_;
+      drafted_ += k;
+      accepted_ += accepted;
+    }
+    gen_tokens_ += ids;
+  }
+  void resume(uint32_t next) {
+    pending_ = false;
+    fresh_ = false;
+    next_ = next;
+  }
+
   Engine& eng;
 
  private:
@@ -356,18 +390,15 @@ struct Inkling2EngineAdapterT : server::EngineIface {
   static constexpr uint64_t kDrafterKey = 0x494E4B4453504B31ull;   // "INKDSPK1": the checkpoint's own drafter
   static constexpr uint64_t kDflashKey = 0x494E4B4446324231ull;    // "INKDF2B1": the DFlash 2 release loaded as int8
 
-  // The drafts a verify may add here: the context left after the pending id, at most kMaxK.
+  // The drafts a verify may add here: the context left after the pending id, at most kMaxK (several requests: within
+  // the pages the request holds, the engine's max_verify_k).
   uint32_t room() const {
     const uint32_t left = eng.max_len() - eng.position();
-    return left > 1 ? std::min(kMaxK, left - 1) : 0;
+    const uint32_t r = left > 1 ? std::min(kMaxK, left - 1) : 0;
+    if constexpr (requires { eng.max_verify_k(); }) return std::min(r, eng.max_verify_k());
+    return r;
   }
 
-  void seed_rng(const server::Sampling& sampling) {
-    if (!rng_seeded_) {
-      rng_.seed(sampling.has_seed ? sampling.seed : std::random_device{}());
-      rng_seeded_ = true;
-    }
-  }
   uint32_t draw(const server::Sampling& sampling, const float* row, std::span<const uint32_t> tail = {}) {
     seed_rng(sampling);
     return server::draw(server::filter_probs(row, vocab_used_, sampling, tail), rng_);

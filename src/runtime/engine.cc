@@ -203,22 +203,27 @@ Engine::Engine(l0::Context& ctx, loader::LoadedModel model, uint32_t max_len, bo
   // slot 0 of several has its own paged plain list too (step_ stays the one-slot engine's).
   if (slots() > 1) seqs_[0].plain.push_back(build(ctx, model_, buffers_, nullptr, nullptr, 1, {}, seqs_[0].bind));
   for (uint32_t q = 1; q < slots(); ++q) capture_slot(q);
+  // the 16- and 32-row lists - the MTP head's sequences on Qwen3.8 (and Ornith) with their
+  // pending delta-net rows, the int8 head (gemm_sm_i8w's wide rows) and a decode scratch of kMaxWideRows rows,
+  // and a drafter's whose batched draft takes that many rows (its rows projection the same).
+  const bool wide = slots() > 1 && (mtp_ || (drafter_ && drafter_->draft_rows_max() >= kMaxWideRows)) &&
+                    rows_bind_.pend && decode_scratch_.logits.size() >= size_t(kMaxWideRows) * Qwen35::kVocab * 4 &&
+                    model_.linears.at({loader::kTopLevel, model::LinearId::LmHead}).kind == model::WeightKind::Int8;
   if (slots() > 1) {
     // Ornith's 2..8-row lists keep the slot build (every row its state; main's binaries) - its deferred row
     // build ran the 8-row step at 20.10 ms against 19.32 (4 sequences x K 1, int8 KV, A B A B); only its 16- and
     // 32-row lists defer.
     BatchRowsBind nb = rows_bind_;
     if (model_.desc->is_moe()) nb.pend = nullptr;
+    // beside the wide lists the 2..8-row lists' attention runs on their DPAS row build too: attn_v2's row build read
+    // a run's keys once a row - 8.00 of the 8-row step's 41.15 ms (2 sequences x 4 rows, depth 4096, DFlash).
+    if (wide) {
+      nb.dpas = true;
+      nb.attn_blocks = kRowsAttnBlocks;
+    }
     for (uint32_t M = 2; M <= kMaxRows; ++M) rows_steps_.push_back(build_rows(ctx, model_, buffers_, nb, M));
   }
-  // the 16- and 32-row lists - the MTP head's sequences on Qwen3.8 (and Ornith) with their
-  // pending delta-net rows, the int8 head (gemm_sm_i8w's wide rows) and a decode scratch of kMaxWideRows rows,
-  // and a drafter's whose batched draft takes that many rows (its rows projection the same).
-  if (slots() > 1 && (mtp_ || (drafter_ && drafter_->draft_rows_max() >= kMaxWideRows)) && rows_bind_.pend &&
-      decode_scratch_.logits.size() >= size_t(kMaxWideRows) * Qwen35::kVocab * 4 &&
-      model_.linears.at({loader::kTopLevel, model::LinearId::LmHead}).kind == model::WeightKind::Int8) {
-    build_rows_wide(model_.desc->is_moe());
-  }
+  if (wide) build_rows_wide(model_.desc->is_moe());
   if (slots() > 1 && mtp_)
     for (uint32_t M = 2; M <= std::min(slots(), kMaxDraftRows); ++M)
       draft_rows_steps_.push_back(build_draft_rows(ctx, model_, buffers_, *mtp_, draft_bind_, M));
@@ -505,20 +510,17 @@ void Engine::verify_rows(const std::vector<Run>& runs) {
   flush_projection();   // the rows' tap buffer is rewritten below
   RowRuns rr;
   // The list's width first (below): whether this step's delta-net rows defer (Ornith's narrow lists do not).
-  uint32_t M = 0, deepest = 0, k_states = 0;
+  uint32_t M = 0, k_states = 0;
   for (const Run& r : runs) {
     const Seq& s = seqs_.at(r.slot);
     M += r.k + 1;
-    deepest = std::max(deepest, s.control->pos + r.k + 1);
     k_states = std::max(k_states, r.k + 1 > s.states ? 1u : 0u);
   }
-  // an 8-row step at depth on the 16-row list (kRowsWideDepth) - not on Ornith, whose padding rows cost their
-  // MoE reads: 17.9 -> 23.6 ms at depth 4096, 24.3 -> 23.7 at 30000 (four sequences, int8 KV, 2026-11-23); but an
-  // Ornith step with a run past its sequence's states goes there (its narrow lists write every row's state).
+  // an 8-row step stays on its own list at any depth: its attention is the 16-row list's DPAS row build (beside the
+  // wide lists), its linears narrower - 36.3 against 43.0 ms at depth 8000 (2 sequences x 4 rows, DFlash). An Ornith
+  // step with a run past its sequence's states goes to the 16-row list (its narrow lists write every row's state).
   const bool moe = model_.desc->is_moe();
-  const bool on16 = rows_wide_[0] && (rows_wide_from_ ? M >= rows_wide_from_
-                                                      : (M == kMaxRows && deepest >= kRowsWideDepth && !moe) ||
-                                                            (moe && k_states));
+  const bool on16 = rows_wide_[0] && (rows_wide_from_ ? M >= rows_wide_from_ : moe && k_states);
   const uint32_t W = M <= kMaxRows && !on16 ? M : M <= 16 ? 16 : kMaxWideRows;
   const bool defer = rows_bind_.pend && (W > kMaxRows || !moe);
   rows_defer_ = defer;

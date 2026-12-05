@@ -5,6 +5,9 @@
 //   b70-decode <snapshot-or-repo> --bench [--depth 4096] [--tg 256]
 //   b70-decode <snapshot-or-repo> --profile [--depth 4096] [--steps 32] [--repeats 1]
 //
+// --ids <file> --n <N> beside --bench runs both on one load: the ids first, then the engine reset to its loaded
+// state (cli/ids_before_bench.h), then the bench.
+//
 // The first two run `runtime::Engine`. The third does not: it replays an
 // *instrumented* capture and needs one event reset before every replay, which
 // is the caller's business by design (runtime/capture.h) and not something an
@@ -42,6 +45,7 @@
 #include "cli/dflash_args.h"   // --spec dflash
 #include "cli/flags.h"
 #include "cli/hardware_gate.h"
+#include "cli/ids_before_bench.h"
 #include "cli/stdout_to_stderr.h"
 #include "cli/tap_dump.h"
 #include "cli/inkling2_decode.h"
@@ -115,6 +119,9 @@ struct Flags {
                "--draft-model for the DFlash 2 drafter.")]]
   Arg<std::string> spec{"off"};   // a developer tool: the plain list unless asked (cli/spec_args.h)
   [[=Help("K", "the proposer's cap (see --spec).", "the most")]] Arg<uint32_t> spec_max;
+  [[=Help("N", "Qwen3.8-Flash-Next: the engine b70-serve --max-num-seqs N runs (N requests' state, one KV page\n"
+               "pool), its request 0 timed alone - the several-requests path against the one-request engine.")]]
+  Arg<uint32_t> max_num_seqs{1};
   [[=Help("PATH", "--spec dflash's drafter. Inkling DFlash 2: packed int4 g64 export or bf16 release (loaded as int8).")]]
   Arg<std::string> draft_model;
   // 16384 stays the default here, so bench rows stay comparable; `auto` plans the largest max_len that
@@ -143,8 +150,13 @@ struct Flags {
                           "output), auto: ram when host memory holds it, else ssd.")]]
   Arg<std::string> n_gram_location{"ssd"};
   [[=Hidden{}]] Arg<std::string> ple_table;   // --n-gram-location's name in 1.3.0, still read
+  [[=Help("DIR", "Qwen3.8-Flash-Next: keep its repacked weights in DIR (68 GB a layout, tp or one\n"
+                 "card / pp). The first load writes them; a later load of the same checkpoint and layout reads\n"
+                 "them instead of repacking (tp 70 -> 42 s). Off without it; other models load without it.")]]
+  std::string weights_cache;
   [[=Section("\ndeveloper (benchmarks and profiles):\n"),
-    =Help("", "ingest --depth synthetic ids, then time --tg generated ones; a markdown row\non stdout.")]]
+    =Help("", "ingest --depth synthetic ids, then time --tg generated ones; a markdown row\non stdout. With --ids and --n:"
+              " the greedy ids first, then the engine reset to its\nloaded state and the bench, on one load.")]]
   bool bench = false;
   [[=Help("D", "--bench / --profile: synthetic ids of context before decoding.")]] Arg<uint32_t> depth{4096};
   [[=Help("N", "--bench: ids to generate and time.")]] Arg<uint32_t> tg{256};
@@ -187,6 +199,7 @@ void usage() {
       stderr,
       "usage: b70-decode <snapshot-or-repo> --ids <file> --n <N> [--prefill] [--spec mtp|dflash]\n"
       "                                     [--max-len 16384|auto] [--parallel auto|1|pp|tp]\n"
+      "       b70-decode <snapshot-or-repo> [--ids <file> --n <N> [--prefill]] --bench [--prefill-length N] [--tg N]\n"
       "       b70-decode <Inkling snapshot-or-repo> --plan [--max-len auto] [--spec auto|off] [--kv-cache int8]\n"
       "                                     [--parallel pp]\n"
       "\n"
@@ -760,7 +773,7 @@ int generate_dflash(runtime::Engine& eng, uint32_t n, uint32_t max_k) {
 
 template <class E>
 int run_inkling_on(E& engine, const Flags& f, const std::vector<uint32_t>& ids, uint32_t n, uint32_t cap, bool draft,
-                   bool prompt_pass, uint32_t chunk);
+                   bool prompt_pass, uint32_t chunk, const std::vector<uint32_t>& first);
 
 // --dump-taps: the prompt by the prompt pass (a block hook copies each chunk's tap rows), then n plain greedy steps
 // on the full head (verify of one row: its logits readable), each step's tap row, top 64 logits (the served
@@ -852,18 +865,19 @@ int run_inkling(const std::string& path, const Flags& f) {
   // The int8 prompt pass runs on the int8 cache (its scores read the int8 keys), as on a dense model.
   const auto kv_flag = f.kv_cache.empty() ? runtime::KvCache::Bf16 : cli::parse_kv_cache_arg(f.kv_cache);
   const bool kv8 = cli::int8_pass_kv(backend, true, f.kv_cache, kv_flag) == runtime::KvCache::Int8;
-  if (int(f.bench) + int(f.profile) + int(!f.ids.empty()) != 1)
+  // --ids beside --bench: the ids first, then the engine reset and the bench, on one load
+  if (int(f.bench) + int(f.profile) + int(!f.ids.empty() && !f.bench) != 1)
     throw std::runtime_error("Choose one of --bench, --profile or --ids for Inkling decode");
-  if ((f.n.given && f.ids.empty()) || (f.tg.given && !f.bench) || (f.depth.given && !f.ids.empty()) ||
+  if ((f.n.given && f.ids.empty()) || (f.tg.given && !f.bench) || (f.depth.given && !f.ids.empty() && !f.bench) ||
       ((f.steps.given || f.repeats.given) && !f.profile) || (f.profile && ((f.spec.given && spec != "dflash") || f.spec_max.given)))
     throw std::runtime_error("Use --steps and --repeats with --profile, --tg with --bench, and --n with --ids");
   const uint32_t n = f.bench ? f.tg.value : f.profile ? f.steps.value : f.n.value;
   const uint32_t cap = f.spec_max.given ? f.spec_max.value : 7;
-  if (n == 0 || cap == 0 || cap > 7)
+  if (n == 0 || cap == 0 || cap > 7 || (f.bench && !f.ids.empty() && f.n.value == 0))
     throw std::runtime_error("Inkling requires a positive generation length and --spec-max from 1 to 7");
   if (f.profile && f.repeats.value == 0) throw std::runtime_error("Inkling --repeats must be positive");
 
-  if (!f.dump_taps.empty() && (f.ids.empty() || f.parallel == "pp" || f.parallel == "tp" || f.spec_max.given ||
+  if (!f.dump_taps.empty() && (f.ids.empty() || f.bench || f.parallel == "pp" || f.parallel == "tp" || f.spec_max.given ||
                                spec == "dflash"))
     throw std::runtime_error("--dump-taps takes --ids and --n on one card");
   const loader::Inkling2Checkpoint checkpoint(path, spec == "dflash" ? f.draft_model.value : "");
@@ -873,16 +887,19 @@ int run_inkling(const std::string& path, const Flags& f) {
   if (!f.profile && spec != "off" && !draft) std::print(stderr, "Inkling checkpoint has no mtp.safetensors. Using plain decode.\n");
   auto length = cli::parse_max_len(f.max_len.given ? f.max_len.value : "auto");
   cli::check_before_load(length, model::Inkling2Desc::trained_max_len, false);
-  std::vector<uint32_t> ids;
+  std::vector<uint32_t> ids, first;   // first: --ids beside --bench, run before the bench
   const size_t needed = f.profile ? size_t(runtime::inkling2::kRows) * (n + 2) : size_t(n);
   if (f.bench || f.profile) {
     if (depth == 0 || depth + needed > model::Inkling2Desc::trained_max_len)
       throw std::runtime_error("Inkling --depth and --tg must fit the trained context");
     ids.resize(depth);
     for (size_t i = 0; i < ids.size(); ++i) ids[i] = kBenchPrompt[i % kBenchPromptLen];
+    if (!f.ids.empty()) first = read_ids(f.ids, model::Inkling2Desc::vocab);
   } else {
     ids = read_ids(f.ids, model::Inkling2Desc::vocab);
   }
+  if (!first.empty() && !length.is_auto && first.size() + f.n.value > length.value)
+    throw std::runtime_error("Set --max-len to fit the prompt and generated tokens");
 
   if (!length.is_auto && (ids.empty() || ids.size() + needed > length.value))
     throw std::runtime_error("Set --max-len to fit the prompt and generated tokens");
@@ -916,7 +933,7 @@ int run_inkling(const std::string& path, const Flags& f) {
                                                                   kv8, int8_pass)
                         : runtime::inkling2::max_len_that_fits(desc, weights, card, reserve, draft, planned_chunk, kv8,
                                                                int8_pass);
-  if (ids.empty() || ids.size() + needed > length.value)
+  if (ids.empty() || ids.size() + needed > length.value || (!first.empty() && first.size() + f.n.value > length.value))
     throw std::runtime_error("Set --max-len to fit the prompt and generated tokens");
   if (pp_rows)
     planned_chunk = std::max(planned_chunk, runtime::inkling2::pp_prefill_rows(desc, weights, cards, reserve,
@@ -963,19 +980,19 @@ int run_inkling(const std::string& path, const Flags& f) {
   if (int8_pass)
     std::print(stderr, "Inkling prompt pass: int8 - the attention linears int8 (rotated), int8 attention scores on the "
                "int8 cache, the pass's intermediate rows in bf16; the experts as in the bf16 pass\n");
-  if (tp) return run_inkling_on(*split, f, ids, n, cap, draft, prompt_pass, chunk);
-  return pp ? run_inkling_on(*two, f, ids, n, cap, draft, prompt_pass, chunk)
-            : run_inkling_on(*one, f, ids, n, cap, draft, prompt_pass, chunk);
+  if (tp) return run_inkling_on(*split, f, ids, n, cap, draft, prompt_pass, chunk, first);
+  return pp ? run_inkling_on(*two, f, ids, n, cap, draft, prompt_pass, chunk, first)
+            : run_inkling_on(*one, f, ids, n, cap, draft, prompt_pass, chunk, first);
 }
 
 // run_inkling's loops over one card's engine or the two-card one (the same calls).
 template <class E>
 int run_inkling_on(E& engine, const Flags& f, const std::vector<uint32_t>& ids, uint32_t n, uint32_t cap, bool draft,
-                   bool prompt_pass, uint32_t chunk) {
+                   bool prompt_pass, uint32_t chunk, const std::vector<uint32_t>& first) {
   constexpr const char* kMode = std::is_same_v<E, runtime::inkling2::PpEngine>   ? " pp"
                                : std::is_same_v<E, runtime::inkling2::TpEngine> ? " tp"
                                                                                 : "";
-  const auto ingest = [&] {
+  const auto ingest = [&](const std::vector<uint32_t>& ids) {
     uint32_t next = 0;
     for (size_t i = 0; i < ids.size();) {
       const uint32_t rows = uint32_t(std::min<size_t>(runtime::inkling2::kRows, ids.size() - i));
@@ -1062,70 +1079,80 @@ int run_inkling_on(E& engine, const Flags& f, const std::vector<uint32_t>& ids, 
     }
     return 0;
   }
-  const auto prompt_start = std::chrono::steady_clock::now();
-  if constexpr (std::is_same_v<E, runtime::inkling2::PpEngine>) {
-    if (!f.prefill_chunk.given)
-      chunk = std::min(engine.prefill_rows(), runtime::inkling2::PpEngine::chunk_rows(ids.size()));
-  } else if constexpr (!std::is_same_v<E, runtime::inkling2::Engine>) {
-    if (!f.prefill_chunk.given) chunk = E::chunk_rows(ids.size());
-  }
-  uint32_t next = prompt_pass ? engine.prefill(ids, chunk) : ingest();
-  if (f.bench || prompt_pass) {   // --ids: on stderr, beside the ids
-    const double ms = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - prompt_start).count();
-    std::print(f.bench ? stdout : stderr, "Inkling{} prompt: {} ids, {:.2f} t/s, {:.2f} ms to first id ({}-row chunks)\n",
-               kMode, ids.size(), 1000. * ids.size() / ms, ms, chunk);
-  }
-  std::vector<uint32_t> output;
-  output.reserve(n);
-  namespace ri = runtime::inkling2;
-  const bool df2 = engine.dflash();
-  runtime::inkling2::DraftWindow window(
-      std::is_same_v<E, ri::PpEngine>   ? std::span<const ri::DepthCost>(df2 ? ri::kPpDflashCosts.data() : ri::kPpCosts.data(),
-                                                                         df2 ? ri::kPpDflashCosts.size() : ri::kPpCosts.size())
-      : std::is_same_v<E, ri::TpEngine> ? std::span<const ri::DepthCost>(df2 ? ri::kTpDflashCosts.data() : ri::kTpCosts.data(),
-                                                                         df2 ? ri::kTpDflashCosts.size() : ri::kTpCosts.size())
-      : df2 ? std::span<const ri::DepthCost>(ri::kOneCardDflashCosts) : std::span<const ri::DepthCost>(ri::kOneCardCosts));
-  uint32_t iterations = 0, proposed = 0, accepted = 0, plain_steps = 0;
-  std::array<uint32_t, runtime::inkling2::DraftWindow::kMaxDrafts> tested_at{}, accepted_at{};
-  const auto start = std::chrono::steady_clock::now();
-  while (output.size() < n) {
-    const auto previous = uint32_t(output.size());
-    const uint32_t drafts = draft ? window.next(std::min(cap, n - previous - 1), engine.position()) : 0;
-    next = engine.step_drafted(next, drafts, output);
-    const auto kept = uint32_t(output.size()) - previous - 1;
-    window.observe(drafts, kept);
-    // Per draft position: tested (the earlier drafts accepted) and accepted, the rate a window policy reads.
-    for (uint32_t i = 0; i < std::min(kept + 1, drafts); ++i) {
-      ++tested_at[i];
-      accepted_at[i] += i < kept;
+  // one pass: the prompt (prefilled, or by verify rows), then n ids by the drafted loop - printed (--ids) or timed
+  // (--bench). --ids beside --bench: the ids first, then the engine reset and the bench, on one load.
+  const auto pass = [&](const std::vector<uint32_t>& ids, uint32_t n, bool prefill, bool bench) {
+    const auto prompt_start = std::chrono::steady_clock::now();
+    if constexpr (std::is_same_v<E, runtime::inkling2::PpEngine>) {
+      if (!f.prefill_chunk.given)
+        chunk = std::min(engine.prefill_rows(), runtime::inkling2::PpEngine::chunk_rows(ids.size()));
+    } else if constexpr (!std::is_same_v<E, runtime::inkling2::Engine>) {
+      if (!f.prefill_chunk.given) chunk = E::chunk_rows(ids.size());
     }
-    proposed += drafts;
-    accepted += kept;
-    plain_steps += drafts == 0;
-    ++iterations;
-    if (!f.bench) {
-      for (size_t i = previous; i < output.size(); ++i) std::println("{}", output[i]);
-      std::fflush(stdout);
+    uint32_t next = prefill ? engine.prefill(ids, chunk) : ingest(ids);
+    if (bench || prefill) {   // --ids: on stderr, beside the ids
+      const double ms = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - prompt_start).count();
+      std::print(bench ? stdout : stderr, "Inkling{} prompt: {} ids, {:.2f} t/s, {:.2f} ms to first id ({}-row chunks)\n",
+                 kMode, ids.size(), 1000. * ids.size() / ms, ms, chunk);
     }
+    std::vector<uint32_t> output;
+    output.reserve(n);
+    namespace ri = runtime::inkling2;
+    const bool df2 = engine.dflash();
+    runtime::inkling2::DraftWindow window(
+        std::is_same_v<E, ri::PpEngine>   ? std::span<const ri::DepthCost>(df2 ? ri::kPpDflashCosts.data() : ri::kPpCosts.data(),
+                                                                           df2 ? ri::kPpDflashCosts.size() : ri::kPpCosts.size())
+        : std::is_same_v<E, ri::TpEngine> ? std::span<const ri::DepthCost>(df2 ? ri::kTpDflashCosts.data() : ri::kTpCosts.data(),
+                                                                           df2 ? ri::kTpDflashCosts.size() : ri::kTpCosts.size())
+        : df2 ? std::span<const ri::DepthCost>(ri::kOneCardDflashCosts) : std::span<const ri::DepthCost>(ri::kOneCardCosts));
+    uint32_t iterations = 0, proposed = 0, accepted = 0, plain_steps = 0;
+    std::array<uint32_t, runtime::inkling2::DraftWindow::kMaxDrafts> tested_at{}, accepted_at{};
+    const auto start = std::chrono::steady_clock::now();
+    while (output.size() < n) {
+      const auto previous = uint32_t(output.size());
+      const uint32_t drafts = draft ? window.next(std::min(cap, n - previous - 1), engine.position()) : 0;
+      next = engine.step_drafted(next, drafts, output);
+      const auto kept = uint32_t(output.size()) - previous - 1;
+      window.observe(drafts, kept);
+      // Per draft position: tested (the earlier drafts accepted) and accepted, the rate a window policy reads.
+      for (uint32_t i = 0; i < std::min(kept + 1, drafts); ++i) {
+        ++tested_at[i];
+        accepted_at[i] += i < kept;
+      }
+      proposed += drafts;
+      accepted += kept;
+      plain_steps += drafts == 0;
+      ++iterations;
+      if (!bench) {
+        for (size_t i = previous; i < output.size(); ++i) std::println("{}", output[i]);
+        std::fflush(stdout);
+      }
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    const char* drafter = engine.dflash() ? "DFlash 2" : "DSpark";
+    std::print(stderr, "Inkling generated {} ids in {} iterations, {:.2f} t/s, {:.2f} ms/token, {} {}\n",
+               n, iterations, n * 1000.0 / ms, ms / n, drafter, draft ? "on" : "off");
+    if (proposed)
+    {
+      std::print(stderr, "Inkling {} accepted {} of {} proposed ids ({:.1f}%), {} one-row steps; by position:",
+                 drafter, accepted, proposed, 100.0 * accepted / proposed, plain_steps);
+      for (uint32_t i = 0; i < tested_at.size() && tested_at[i]; ++i)
+        std::print(stderr, " {}/{}", accepted_at[i], tested_at[i]);
+      std::print(stderr, "\n");
+    }
+    if (bench) {
+      const char* sha = std::getenv("B70_GIT_SHA");
+      std::println("| b70-decode {} Inkling{} {} {} | {} | {} | {:.2f} | {:.2f} |",
+                   sha && *sha ? sha : "unknown", kMode, drafter, draft ? "on" : "off", ids.size(), n, n * 1000.0 / ms, ms / n);
+    }
+  };
+  if (!first.empty()) {
+    pass(first, f.n.value, true, false);
+    engine.reset();
+    std::print(stderr, "--ids done; the engine reset to its loaded state for --bench\n");
   }
-  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-  const char* drafter = engine.dflash() ? "DFlash 2" : "DSpark";
-  std::print(stderr, "Inkling generated {} ids in {} iterations, {:.2f} t/s, {:.2f} ms/token, {} {}\n",
-             n, iterations, n * 1000.0 / ms, ms / n, drafter, draft ? "on" : "off");
-  if (proposed)
-  {
-    std::print(stderr, "Inkling {} accepted {} of {} proposed ids ({:.1f}%), {} one-row steps; by position:",
-               drafter, accepted, proposed, 100.0 * accepted / proposed, plain_steps);
-    for (uint32_t i = 0; i < tested_at.size() && tested_at[i]; ++i)
-      std::print(stderr, " {}/{}", accepted_at[i], tested_at[i]);
-    std::print(stderr, "\n");
-  }
-  if (f.bench) {
-    const char* sha = std::getenv("B70_GIT_SHA");
-    std::println("| b70-decode {} Inkling{} {} {} | {} | {} | {:.2f} | {:.2f} |",
-                 sha && *sha ? sha : "unknown", kMode, drafter, draft ? "on" : "off", ids.size(), n, n * 1000.0 / ms, ms / n);
-  }
+  pass(ids, n, f.bench ? f.prefill_length.given : prompt_pass, f.bench);
   return 0;
 }
 
@@ -1154,6 +1181,9 @@ int run(int argc, char** argv) {
   const auto ple_table = cli::qwen4exp::ple_table_mode(n_gram.value);
   if (n_gram.given && !cli::qwen4exp::is_qwen4exp(path))
     throw std::runtime_error(cli::qwen4exp::ple_table_refusal(n_gram.value));
+  if (!f.weights_cache.empty() && !cli::qwen4exp::is_qwen4exp(path))   // the others load in 10-20 s, little of it repack
+    std::print(stderr, "--weights-cache: only Qwen3.8-Flash-Next's load reads repacked weights from it; ignored for this "
+               "model\n");
   if (inkling) return run_inkling(path, f);
   const std::string ids_path = f.ids;
   uint32_t n = f.n.value, depth = f.depth.value, tg = f.tg.value, steps = f.steps.value,
@@ -1196,7 +1226,9 @@ int run(int argc, char** argv) {
   // Three modes, exactly one of them. `--profile` is exclusive with `--bench`
   // for a reason that is not tidiness: a profiled list signals 774 host-visible
   // events per step, so it can never produce a bench row.
-  const int modes = int(!ids_path.empty()) + int(bench) + int(profile);
+  // --ids beside --bench is one run of each on one load (cli/ids_before_bench.h).
+  const bool ids_run = !ids_path.empty();
+  const int modes = int(ids_run && !bench) + int(bench) + int(profile);
   if (modes != 1) {
     usage();
     throw std::runtime_error("exactly one of --ids, --bench and --profile");
@@ -1274,11 +1306,11 @@ int run(int argc, char** argv) {
   const bool int8_dense = have_pp_backend && pp_backend == runtime::PrefillBackend::L0Int8 &&
                           cli::int8_context_model(path);
   if (have_pp_backend) kv_cache = cli::int8_pass_kv(pp_backend, int8_dense, f.kv_cache, kv_cache);
-  if (!synthetic && !have_n) {
+  if (ids_run && !have_n) {
     usage();
     throw std::runtime_error("--ids needs --n");
   }
-  if (!synthetic && n == 0) throw std::runtime_error("--n 0 would generate nothing");
+  if (ids_run && n == 0) throw std::runtime_error("--n 0 would generate nothing");
   if (bench && tg == 0) throw std::runtime_error("--tg 0 would time nothing");
   if (profile && steps == 0) throw std::runtime_error("--steps 0 would profile nothing");
   if (profile && repeats == 0) throw std::runtime_error("--repeats 0 would profile nothing");
@@ -1336,6 +1368,8 @@ int run(int argc, char** argv) {
   // dispatched here, beside Kolibri-1 and before the Qwen engine's pipeline and kv-cache rules (its own refusals,
   // cli/qwen4exp_decode.h: l0-int8 beside int8 KV, --spec mtp, the whole
   // model without --layers). A path that does not resolve is not this family - the flows below report it.
+  if (f.max_num_seqs.given && !fam_q4)
+    throw std::runtime_error("--max-num-seqs is for Qwen3.8-Flash-Next (its several-requests engine timed alone)");
   if (fam_q4) {
     if (dflash.on)
       throw std::runtime_error("b70-decode runs Qwen3.8-Flash-Next plain: its DFlash 2 drafter is served by b70-serve "
@@ -1359,6 +1393,7 @@ int run(int argc, char** argv) {
     qa.host_experts = host_experts;
     qa.host_experts_given = f.host_experts != "auto";
     qa.ple_table = ple_table;
+    qa.weights_cache = f.weights_cache;
     qa.pp = have_prefill_len;       // --prefill-length N already set depth = N above
     qa.pp_lengths = prefill_lens;
     qa.pp_chunk = pp_chunk;
@@ -1367,6 +1402,7 @@ int run(int argc, char** argv) {
     qa.mtp = spec_arg == "mtp";     // b70-decode decodes it plain: --spec auto (b70-serve's MTP) stays plain here
     qa.kv8 = kv_cache == runtime::KvCache::Int8;
     qa.profile = profile;
+    qa.seqs = f.max_num_seqs.value;
     return cli::qwen4exp::run_decode<StdoutToStderr>(qa);
   }
   if (have_layers)
@@ -1395,16 +1431,18 @@ int run(int argc, char** argv) {
   // one session does. That is the point of the rewind.
   const uint32_t after = bench ? tg : steps;
   const char* after_flag = bench ? "--tg " : "--steps ";
+  std::vector<uint32_t> prompt;   // --ids: the prompt (beside --bench, the run before the bench)
   const auto check_len = [&](uint32_t len) {
-    if (!synthetic && ids.size() + size_t(n) > size_t(len))
-      throw std::runtime_error("prompt (" + std::to_string(ids.size()) + " ids) + --n " +
+    if (ids_run && prompt.size() + size_t(n) > size_t(len))
+      throw std::runtime_error("prompt (" + std::to_string(prompt.size()) + " ids) + --n " +
                                std::to_string(n) + " exceeds --max-len " + std::to_string(len));
     if (synthetic && size_t(depth) + size_t(after) > size_t(len))
       throw std::runtime_error("--depth " + std::to_string(depth) + " + " + after_flag +
                                std::to_string(after) + " exceeds --max-len " +
                                std::to_string(len));
   };
-  if (!synthetic) ids = read_ids(ids_path);
+  if (ids_run) prompt = read_ids(ids_path);
+  if (!synthetic) ids = prompt;
   // auto plans under the trained context, which bounds the run already.
   if (!max_len_arg.is_auto) check_len(max_len);
   const std::string snapshot_dir = loader::resolve_snapshot(path);
@@ -1444,6 +1482,8 @@ int run(int argc, char** argv) {
     ta.chunk = pp_chunk;
     ta.backend = pp_path.backend;
     ta.mtp = mtp_on;   // --ids only (synthetic runs refused --spec above)
+    if (bench) ta.ids_first = prompt;
+    ta.ids_first_prefill = prefill;
     ta.run_mtp = [&](runtime::TpEngine& e) { return generate_mtp(e, n, mtp_auto, mtp_k, lm_head, true); };
     return cli::run_tp_decode<StdoutToStderr>(ta);
   }
@@ -1482,6 +1522,7 @@ int run(int argc, char** argv) {
     pa.chunk = pp_chunk;
     pa.pf = pp_path;
     pa.mtp = mtp_on;   // --ids only (synthetic runs refused --spec mtp above)
+    if (bench) pa.ids_first = prompt;
     pa.run_mtp = [&](runtime::PipelineEngine& e) { return generate_mtp(e, n, mtp_auto, mtp_k, lm_head); };
     return cli::run_pipeline_decode<StdoutToStderr>(pa);
   }
@@ -1502,7 +1543,7 @@ int run(int argc, char** argv) {
   }
   // the chunk cap --prefill-chunk needs (Ornith above 2048 refused by name), planned.
   if (pp_path.prefill)   // decode-only: no cap read
-    pp_path.chunk_cap = cli::planned_chunk_cap(asked_cap, *model.desc, max_len_arg, pp_path.backend);
+    pp_path.chunk_cap = cli::planned_chunk_cap(asked_cap, *model.desc, max_len_arg);
   // auto plans and re-tables the model; an explicit length is held to the
   // plan. The prefill scratch is planned only when this run prefills.
   const runtime::DrafterPlan drafter_plan = drafter_load ? drafter_load->plan : runtime::DrafterPlan{};
@@ -1552,9 +1593,13 @@ int run(int argc, char** argv) {
   }
   // every device byte this engine holds, before the first prefill.
   std::print(stderr, "{}\n", eng.memory_line().c_str());
+  if (bench && ids_run) {
+    cli::ids_before_bench(eng, prompt, n, prefill, pp_chunk);
+    pp_launches_setup = eng.prefill_launches();
+  }
   const auto t0 = std::chrono::steady_clock::now();
   size_t pp_launches = 0;
-  if (have_prefill_len || prefill) {
+  if (have_prefill_len || (prefill && !bench)) {
     runtime::prefill::profile_reset();
     eng.prefill(ids, pp_chunk);
     if (have_prefill_len) pp_launches = eng.prefill_launches() - pp_launches_setup;
@@ -1572,12 +1617,12 @@ int run(int argc, char** argv) {
                ingest_ms > 0.0 ? double(ids.size()) * 1000.0 / ingest_ms : 0.0,
                pp_chunk ? pp_chunk : eng.prefill_chunk_cap(), pp_launches, eng.pos());
   // --prefill too: the prompt pass with the MTP head or the DFlash drafter attached (--spec), which --bench refuses.
-  if (have_prefill_len || prefill)
+  if (have_prefill_len || (prefill && !bench))
     runtime::prefill::profile_report(have_prefill_len ? "--prefill-length" : "--prefill", ingest_ms);
-  if (!have_prefill_len && !prefill)
+  if (!have_prefill_len && !(prefill && !bench))
     std::print(stderr, "ingest: {:d} ids in {:.1f} ms ({:.2f} ms/token), pos {:d}\n", ids.size(),
                ingest_ms, ids.empty() ? 0.0 : ingest_ms / double(ids.size()), eng.pos());
-  if (prefill)
+  if (prefill && !bench)
     std::print(stderr, "prefill: {:d} ids, pos {:d}\n", ids.size(), eng.pos());
 
   if (!bench && mtp_on) return generate_mtp(eng, n, mtp_auto, mtp_k, lm_head);

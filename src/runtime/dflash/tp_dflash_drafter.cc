@@ -27,13 +27,15 @@ model::DFlashDesc whole_desc(model::DFlashDesc d) {
 }  // namespace
 
 TpDFlashDrafter::Half::Half(l0::Context& c, loader::DFlashWeights wt, uint32_t max_len, uint32_t max_k,
-                            const CaptureOptions& opt)
+                            const CaptureOptions& opt, uint32_t seqs)
     : ctx(c),
       w(std::move(wt)),
-      b(c, w.desc, w.target_hidden, w.candidate_head ? w.candidate_head->shape.N : 0, max_len, w.format, true, true),
+      b(c, w.desc, w.target_hidden, w.candidate_head ? w.candidate_head->shape.N : 0, max_len, w.format, true, true,
+        seqs > 1 ? seqs_rows(w.format, bool(w.candidate_head)) : kernels::dflash::kM),
       k_max(max_k),
-      project(build_dflash_project(c, w, b, opt)),
-      imm(l0::CmdList::immediate(c)) {}
+      imm(l0::CmdList::immediate(c)) {
+  project.push_back(std::make_unique<CapturedStep>(build_dflash_project(c, w, b, opt)));
+}
 
 uint32_t TpDFlashDrafter::Half::window() const {
   uint32_t win = 0;
@@ -47,25 +49,28 @@ l0::CmdList& TpDFlashDrafter::Half::projection(uint32_t pos, uint32_t n) {
                                                   " rows, not " + std::to_string(n));
   require(size_t(pos) + n <= size_t(b.max_len) + kernels::dflash::kM,
           "positions " + std::to_string(pos) + " + " + std::to_string(n) + " are past the RoPE table");
-  b.ctl()->proj_pos = pos;
-  b.ctl()->proj_n = n;
-  return project.list;
+  b.session(cur).ctl()->proj_pos = pos;
+  b.session(cur).ctl()->proj_n = n;
+  return project.at(cur)->list;
 }
 
+// the selected session's ring (every session's ring is session 0's size)
 void TpDFlashDrafter::Half::save_ring(l0::CmdList& i, void* host) const {
   auto* h = static_cast<uint8_t*>(host);
-  i.copy(h, b.ring_k.ptr(), b.ring_k.size());
-  i.copy(h + b.ring_k.size(), b.ring_v.ptr(), b.ring_v.size());
+  const DFlashBuffers::Session x = const_cast<DFlashBuffers&>(b).session(cur);
+  i.copy(h, x.ring_k->ptr(), x.ring_k->size());
+  i.copy(h + x.ring_k->size(), x.ring_v->ptr(), x.ring_v->size());
 }
 
 void TpDFlashDrafter::Half::load_ring(l0::CmdList& i, const void* host) {
   const auto* h = static_cast<const uint8_t*>(host);
-  i.copy(b.ring_k.ptr(), h, b.ring_k.size());
-  i.copy(b.ring_v.ptr(), h + b.ring_k.size(), b.ring_v.size());
+  const DFlashBuffers::Session x = b.session(cur);
+  i.copy(x.ring_k->ptr(), h, x.ring_k->size());
+  i.copy(x.ring_v->ptr(), h + x.ring_k->size(), x.ring_v->size());
 }
 
 TpDFlashDrafter::TpDFlashDrafter(std::array<l0::Context*, 2> ctx, std::array<loader::DFlashWeights, 2> halves,
-                                 uint32_t max_len, uint32_t max_k, const CaptureOptions& opt)
+                                 uint32_t max_len, uint32_t max_k, const CaptureOptions& opt, uint32_t seqs)
     : opt_(opt) {
   for (uint32_t r = 0; r < 2; ++r) {
     const loader::DFlashWeights& w = halves[r];
@@ -80,7 +85,7 @@ TpDFlashDrafter::TpDFlashDrafter(std::array<l0::Context*, 2> ctx, std::array<loa
               halves[0].candidates == halves[1].candidates,
           "the two halves are not one drafter's");
   for (uint32_t r = 0; r < 2; ++r)
-    half_[r] = std::make_unique<Half>(*ctx[r], std::move(halves[r]), max_len, max_k, opt);
+    half_[r] = std::make_unique<Half>(*ctx[r], std::move(halves[r]), max_len, max_k, opt, seqs);
   // The store's name: the whole drafter's (DFlashDrafter's key: its shapes, format and norms) - the snapshot's ring is
   // one card's layout, so a snapshot moves between one card and TP.
   const loader::DFlashWeights& w = half_[0]->w;
@@ -90,22 +95,102 @@ TpDFlashDrafter::TpDFlashDrafter(std::array<l0::Context*, 2> ctx, std::array<loa
   key_ = drafter_key(whole_desc(w.desc), w.format, norms.data(), norms.size());
 }
 
-void TpDFlashDrafter::attach(TpEngine& e) {
-  require(half_[0]->draft == nullptr, "attach() twice");
-  require(e.tap_drafter() == this, "the engine was not built with this drafter (TpEngine(..., &drafter))");
+void TpDFlashDrafter::add_sessions(uint32_t n) {
+  require(half_[0]->draft.empty(), "add_sessions() after attach()");
   for (uint32_t r = 0; r < 2; ++r) {
     Half& h = *half_[r];
-    require(e.max_len() == h.b.max_len, "the engine's max_len is not the drafter's buffers'");
+    h.b.add_sessions(h.ctx, n);
+    for (uint32_t s = uint32_t(h.project.size()); s < n; ++s)
+      h.project.push_back(std::make_unique<CapturedStep>(build_dflash_project(h.ctx, h.w, h.b, opt_, s)));
+  }
+}
+
+void TpDFlashDrafter::select(uint32_t slot) {
+  require(slot < half_[0]->project.size(), "session " + std::to_string(slot) + " of " +
+                                               std::to_string(half_[0]->project.size()));
+  for (uint32_t r = 0; r < 2; ++r) half_[r]->cur = slot;
+}
+
+const DFlashDraftOut& TpDFlashDrafter::readback() const {
+  return *const_cast<DFlashBuffers&>(half_[0]->b).session(half_[0]->cur).readback();
+}
+
+void TpDFlashDrafter::attach(TpEngine& e) {
+  require(half_[0]->draft.empty(), "attach() twice");
+  require(e.tap_drafter() == this, "the engine was not built with this drafter (TpEngine(..., &drafter))");
+  require(e.slots() == half_[0]->project.size(), "the engine's slots are not the drafter's sessions (add_sessions)");
+  for (uint32_t r = 0; r < 2; ++r) {
+    Half& h = *half_[r];
+    require(e.max_len() <= h.b.max_len, "the engine's positions are past the drafter's buffers'");
     const loader::LoadedModel& m = e.model(r);
     DFlashTarget t;
     t.embed = &m.embed;
     t.head = &m.linears.at({loader::kTopLevel, model::LinearId::LmHead});
     t.vocab_rows = model::Qwen35::kVocab;   // the whole embedding; the head is the card's half
     t.vocab_used = m.desc->vocab_used;
-    h.draft = std::make_unique<CapturedStep>(
-        build_dflash_draft_tp(h.ctx, h.w, t, h.b, e.buffers(r).control, e.link(r), opt_));
-    h.tail = std::make_unique<CapturedStep>(build_dflash_tail(h.ctx, h.w, h.b, e.buffers(r).control, opt_));
+    // one session: today's lists over the card's Control; several: each slot's over its own Control on this card
+    if (e.slots() == 1) {
+      h.draft.push_back(std::make_unique<CapturedStep>(
+          build_dflash_draft_tp(h.ctx, h.w, t, h.b, e.buffers(r).control, e.link(r), opt_)));
+      h.tail.push_back(std::make_unique<CapturedStep>(build_dflash_tail(h.ctx, h.w, h.b, e.buffers(r).control, opt_)));
+      continue;
+    }
+    std::vector<const void*> ctrls;
+    for (uint32_t s = 0; s < e.slots(); ++s) {
+      const void* control = e.slot_device_control(s, r);
+      ctrls.push_back(control);
+      h.draft.push_back(std::make_unique<CapturedStep>(
+          build_dflash_draft_tp(h.ctx, h.w, t, h.b, control, s, e.link(r), opt_)));
+      h.tail.push_back(std::make_unique<CapturedStep>(build_dflash_tail(h.ctx, h.w, h.b, control, s, opt_)));
+    }
+    // the batched draft at four blocks where the scratch is (the int4 drafter beside several slots) and the engine has
+    // the 32-row landing its all-reduces cross on
+    if (h.b.draft_rows == kernels::dflash::kSeqsRows && e.max_rows() == TpEngine::kMaxWideRows) {
+      h.seqs_draft = std::make_unique<CapturedStep>(
+          build_dflash_draft_tp_seqs(h.ctx, h.w, t, h.b, ctrls, e.link(r, true), opt_));
+      h.seqs_tail = std::make_unique<CapturedStep>(build_dflash_tail_seqs(h.ctx, h.w, h.b, ctrls, opt_));
+    }
   }
+}
+
+std::array<l0::CmdList*, 2> TpDFlashDrafter::draft_seqs(const std::vector<SeqsRun>& runs) {
+  namespace kd = kernels::dflash;
+  require(batched() && !runs.empty() && runs.size() <= kd::kSeqs,
+          "draft_seqs: " + std::to_string(runs.size()) + " runs (1.." + std::to_string(kd::kSeqs) +
+              " beside the batched draft)");
+  // DFlashDrafter::draft_rows' table, every run its own block of the 32-row list (block i at rows kM i ..)
+  constexpr uint32_t M = kd::kSeqsRows;
+  for (uint32_t r = 0; r < 2; ++r) {
+    uint32_t* t = half_[r]->b.seqs->as<uint32_t>();
+    std::fill(t, t + M + 8 * kd::kSeqs, 0u);
+    std::fill(t, t + M, 0xFFFFFFFFu);
+    uint32_t row = 0;
+    for (const SeqsRun& x : runs) {
+      require(x.slot < half_[r]->project.size() && t[M + 8 * x.slot + 1] == 0 && x.k >= 1 && x.k <= half_[r]->k_max,
+              "draft_seqs: slot " + std::to_string(x.slot) + " at k " + std::to_string(x.k) +
+                  " (outside the sessions, twice, or past the drafter's K)");
+      DFlashCtl c{};
+      set_draft_params(c, half_[r]->w.desc, x.k, x.temperature, x.seed);
+      for (uint32_t i = 0; i <= x.k; ++i) t[row + i] = x.slot;
+      uint32_t* f = t + M + 8 * x.slot;
+      f[0] = row;
+      f[1] = x.k + 1;
+      f[2] = x.pos;
+      f[3] = c.k;
+      f[4] = x.anchor;
+      std::memcpy(&f[5], &c.temperature, 4);
+      f[6] = c.seed_lo;
+      f[7] = c.seed_hi;
+      row += kd::kM;
+    }
+  }
+  return {&half_[0]->seqs_draft->list, &half_[1]->seqs_draft->list};
+}
+
+std::array<l0::CmdList*, 2> TpDFlashDrafter::merge_seqs() {
+  require(batched(), "merge_seqs without the batched draft");
+  for (uint32_t j = 0; j + 1 < kernels::dflash::kSeqsRows; ++j) merge_row(j);
+  return {&half_[0]->seqs_tail->list, &half_[1]->seqs_tail->list};
 }
 
 TapSink& TpDFlashDrafter::card(uint32_t r) {
@@ -113,14 +198,26 @@ TapSink& TpDFlashDrafter::card(uint32_t r) {
   return *half_[r];
 }
 
+bool TpDFlashDrafter::project_wide(uint32_t r, prefill::Context& cx, prefill::KernelCache& kc, PrefillScratch& s,
+                                   const void* taps, uint32_t pos, uint32_t n) {
+  require(r < 2, "card " + std::to_string(r));
+  return dflash::project_wide(cx, kc, s, half_[r]->w, half_[r]->b, taps, pos, n, half_[r]->cur);
+}
+
 std::array<l0::CmdList*, 2> TpDFlashDrafter::draft_lists(uint32_t k, float temperature, uint64_t seed) {
-  require(half_[0]->draft != nullptr, "draft before attach");
-  for (uint32_t r = 0; r < 2; ++r) set_draft_params(*half_[r]->b.ctl(), half_[r]->w.desc, k, temperature, seed);
-  return {&half_[0]->draft->list, &half_[1]->draft->list};
+  require(!half_[0]->draft.empty(), "draft before attach");
+  for (uint32_t r = 0; r < 2; ++r)
+    set_draft_params(*half_[r]->b.session(half_[r]->cur).ctl(), half_[r]->w.desc, k, temperature, seed);
+  return {&half_[0]->draft.at(half_[0]->cur)->list, &half_[1]->draft.at(half_[1]->cur)->list};
 }
 
 std::array<l0::CmdList*, 2> TpDFlashDrafter::merge() {
-  constexpr uint32_t R = kernels::dflash::kR, T = kernels::dflash::kTopK;
+  for (uint32_t j = 0; j < kernels::dflash::kR; ++j) merge_row(j);
+  return {&half_[0]->tail.at(half_[0]->cur)->list, &half_[1]->tail.at(half_[1]->cur)->list};
+}
+
+void TpDFlashDrafter::merge_row(uint32_t j) {
+  constexpr uint32_t T = kernels::dflash::kTopK;
   struct C {
     uint32_t id;
     float v;
@@ -133,17 +230,14 @@ std::array<l0::CmdList*, 2> TpDFlashDrafter::merge() {
   uint32_t* ids[2] = {half_[0]->b.cand.as<uint32_t>(), half_[1]->b.cand.as<uint32_t>()};
   float* vals[2] = {half_[0]->b.unary.as<float>(), half_[1]->b.unary.as<float>()};
   C row[2 * T];
-  for (uint32_t j = 0; j < R; ++j) {
-    for (uint32_t r = 0; r < 2; ++r)
-      for (uint32_t i = 0; i < T; ++i) row[r * T + i] = {ids[r][j * T + i], vals[r][j * T + i]};
-    std::stable_sort(row, row + 2 * T, better);
-    for (uint32_t r = 0; r < 2; ++r)
-      for (uint32_t i = 0; i < T; ++i) {
-        ids[r][j * T + i] = row[i].id;
-        vals[r][j * T + i] = row[i].v;
-      }
-  }
-  return {&half_[0]->tail->list, &half_[1]->tail->list};
+  for (uint32_t r = 0; r < 2; ++r)
+    for (uint32_t i = 0; i < T; ++i) row[r * T + i] = {ids[r][j * T + i], vals[r][j * T + i]};
+  std::stable_sort(row, row + 2 * T, better);
+  for (uint32_t r = 0; r < 2; ++r)
+    for (uint32_t i = 0; i < T; ++i) {
+      ids[r][j * T + i] = row[i].id;
+      vals[r][j * T + i] = row[i].v;
+    }
 }
 
 size_t TpDFlashDrafter::ring_bytes() const { return half_[0]->ring_bytes() + half_[1]->ring_bytes(); }

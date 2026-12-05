@@ -633,27 +633,42 @@ __kernel void kol_moe_down(__global const uint* restrict route, __global const u
 #endif  // MOE_E
 
 #if MOE_UNION
-#if M < 2 || M > 8 || MOE_E != 128 || MOE_SHARED || !WFMT || !MOE_OUT_F32 || DN_KS != 1
-#error "kol_moe union requires 2 to 8 rows and 128 routed floating-point experts"
+#if M < 2 || M > 16 || MOE_E != 128 || MOE_SHARED || !WFMT || !MOE_OUT_F32 || DN_KS != 1
+#error "kol_moe union requires 2 to 16 rows and 128 routed floating-point experts"
 #endif
 #if HIDDEN % 128 != 0 || !defined(SWIGLU_CAP_G) || !defined(SWIGLU_CAP_U)
 #error "kol_moe union finish requires a 128-wide hidden tile and softcapped SwiGLU"
 #endif
-// Compact the distinct experts. Each packed nibble is the slot of this
+// A plan item: an expert (item.x's low byte, MOE_E for none) and its rows' slots in one window of UR rows from
+// row item.x >> 8. M 9..16 (Inkling's row steps of several requests): two windows of up to 8 rows, so an expert chosen in
+// both takes two items - each row's sums are its window's DPAS operand row, which reads no other row: bitwise the
+// one-row kernels.
+#if M > 8
+#define UR 8
+#else
+#define UR M
+#endif
+#define ITEM_E(x) ((x) & 0xFFu)
+#define ITEM_R0(x) ((x) >> 8)
+// Compact the distinct experts (an expert a window). Each packed nibble is the slot of this
 // expert in one row, or 15 if that row did not select it.
 __attribute__((reqd_work_group_size(MOE_E, 1, 1)))
 __kernel void kol_moe_union_plan(__global const uint* route, __global uint2* plan) {
   const uint e = get_local_id(0);
-  uint slots = 0;
+  uint slots[(M + UR - 1) / UR], live = 0;
 #pragma unroll
-  for (uint r = 0; r < M; ++r) {
-    uint slot = 15;
-    for (uint k = 0; k < MOE_K; ++k)
-      if (route[r * RW + R_IDS + k] == e) slot = k;
-    slots |= slot << (4 * r);
+  for (uint w = 0; w < (M + UR - 1) / UR; ++w) {
+    slots[w] = 0;
+#pragma unroll
+    for (uint r = 0; r < UR; ++r) {
+      uint slot = 15;   // and past the step's rows
+      for (uint k = 0; k < MOE_K && w * UR + r < M; ++k)
+        if (route[(w * UR + r) * RW + R_IDS + k] == e) slot = k;
+      slots[w] |= slot << (4 * r);
+    }
+    live += slots[w] != (0xffffffffu >> (32 - 4 * UR));
   }
   __local uint index[MOE_E], total;
-  const bool live = slots != (0xffffffffu >> (32 - 4 * M));
   index[e] = live;
   barrier(CLK_LOCAL_MEM_FENCE);
   if (e == 0) {
@@ -666,22 +681,25 @@ __kernel void kol_moe_union_plan(__global const uint* route, __global uint2* pla
     total = n;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
-  if (live) plan[index[e]] = (uint2)(e, slots);
+  uint at = index[e];
+#pragma unroll
+  for (uint w = 0; w < (M + UR - 1) / UR; ++w)
+    if (slots[w] != (0xffffffffu >> (32 - 4 * UR))) plan[at++] = (uint2)(e | (w * UR) << 8, slots[w]);
   if (e >= total && e < M * MOE_K) plan[e] = (uint2)(MOE_E, 0);
 }
 
-// The rows of a plan item, compacted: rows[j] = row x MOE_K + slot of the j-th row (ascending) that chose the expert.
-// Constant indices only (each row compared with every place), so the list stays in registers.
-inline uint union_rows(uint slots, uint* rows) {
+// The rows of a plan item, compacted: rows[j] = row x MOE_K + slot of the j-th row (ascending) of its window from r0
+// that chose the expert. Constant indices only (each row compared with every place), so the list stays in registers.
+inline uint union_rows(uint slots, uint r0, uint* rows) {
   uint n = 0;
 #pragma unroll
-  for (uint j = 0; j < M; ++j) rows[j] = 0;
+  for (uint j = 0; j < UR; ++j) rows[j] = 0;
 #pragma unroll
-  for (uint r = 0; r < M; ++r) {
+  for (uint r = 0; r < UR; ++r) {
     const uint slot = (slots >> (4 * r)) & 15u;
 #pragma unroll
-    for (uint j = 0; j < M; ++j)
-      if (slot < MOE_K && j == n) rows[j] = r * MOE_K + slot;
+    for (uint j = 0; j < UR; ++j)
+      if (slot < MOE_K && j == n) rows[j] = (r0 + r) * MOE_K + slot;
     n += slot < MOE_K;
   }
   return n;
@@ -694,32 +712,32 @@ KOL_SG16
 __kernel void kol_moe_union_gate_up(__global const uint2* plan, __global const ushort* x,
                                    __global const uint* w, __global ushort* h) {
   const uint2 item = plan[get_group_id(1)];
-  if (item.x >= MOE_E) return;
-  uint rows[M], xo[M];
-  const uint n = union_rows(item.y, rows);
+  if (ITEM_E(item.x) >= MOE_E) return;
+  uint rows[UR], xo[UR];
+  const uint n = union_rows(item.y, ITEM_R0(item.x), rows);
 #pragma unroll
-  for (uint j = 0; j < M; ++j) xo[j] = (rows[j] / MOE_K) * HIDDEN;
+  for (uint j = 0; j < UR; ++j) xo[j] = (rows[j] / MOE_K) * HIDDEN;
   const uint lid = get_local_id(0), lane = lid % SG, sg = lid / SG;
   const uint blk = get_group_id(0), tile_idx = sg / UP_KS, q = sg % UP_KS;
   const uint n_tile = blk * 4 + tile_idx, g0 = q * (G_UP / UP_KS);
-  const __global uint* expert = w + (size_t)item.x * UP_BLK_U32;
+  const __global uint* expert = w + (size_t)ITEM_E(item.x) * UP_BLK_U32;
 #if EXPERT_DPAS
   EXPERT_TABLE(e2m1_pair)
   float acc[8];
   expert_dpas(expert + ((size_t)n_tile * G_UP + g0) * TILE_U32, x, xo, n, g0, g0 + G_UP / UP_KS, lane, e2m1_pair, acc);
 #else
-  float acc[M];
+  float acc[UR];
   tile_dot_n(expert + ((size_t)n_tile * G_UP + g0) * TILE_U32, x, xo, n, g0, g0 + G_UP / UP_KS, lane, acc);
 #endif
-  __local float red[M][4 * UP_KS][SG];
+  __local float red[UR][4 * UP_KS][SG];
 #pragma unroll
-  for (uint j = 0; j < M; ++j)
+  for (uint j = 0; j < UR; ++j)
     if (j < n) red[j][sg][lane] = acc[j];
   barrier(CLK_LOCAL_MEM_FENCE);
   for (uint stride = UP_KS / 2; stride; stride >>= 1) {
     if (q < stride)
 #pragma unroll
-      for (uint j = 0; j < M; ++j)
+      for (uint j = 0; j < UR; ++j)
         if (j < n) red[j][sg][lane] += red[j][sg + stride][lane];
     barrier(CLK_LOCAL_MEM_FENCE);
   }
@@ -729,7 +747,7 @@ __kernel void kol_moe_union_gate_up(__global const uint2* plan, __global const u
 #endif
   const uint i = blk * 32 + (tile_idx / 2) * SG + lane;
 #pragma unroll
-  for (uint j = 0; j < M; ++j) {
+  for (uint j = 0; j < UR; ++j) {
     if (j >= n) break;
 #if WFMT == 1
     const float g = red[j][sg][lane] * outer, u = red[j][sg + UP_KS][lane] * outer;
@@ -748,26 +766,26 @@ KOL_SG16
 __kernel void kol_moe_union_down(__global const uint2* plan, __global const ushort* h,
                                 __global const uint* w, __global float* expert_out) {
   const uint2 item = plan[get_group_id(1)];
-  if (item.x >= MOE_E) return;
-  uint rows[M], xo[M];
-  const uint n = union_rows(item.y, rows);
+  if (ITEM_E(item.x) >= MOE_E) return;
+  uint rows[UR], xo[UR];
+  const uint n = union_rows(item.y, ITEM_R0(item.x), rows);
 #pragma unroll
-  for (uint j = 0; j < M; ++j) xo[j] = rows[j] * INTER;
+  for (uint j = 0; j < UR; ++j) xo[j] = rows[j] * INTER;
   const uint n_tile = get_group_id(0) * 4 + get_sub_group_id(), lane = get_sub_group_local_id();
-  const __global uint* expert = w + (size_t)item.x * DN_BLK_U32;
+  const __global uint* expert = w + (size_t)ITEM_E(item.x) * DN_BLK_U32;
 #if EXPERT_DPAS
   EXPERT_TABLE(e2m1_pair)
   float acc[8];
   expert_dpas(expert + (size_t)n_tile * G_DN * TILE_U32, h, xo, n, 0, G_DN, lane, e2m1_pair, acc);
 #else
-  float acc[M];
+  float acc[UR];
   tile_dot_n(expert + (size_t)n_tile * G_DN * TILE_U32, h, xo, n, 0, G_DN, lane, acc);
 #endif
 #if WFMT == 1
   const float outer = as_float(expert[DN_BLK_U32 - 1]);
 #endif
 #pragma unroll
-  for (uint j = 0; j < M; ++j) {
+  for (uint j = 0; j < UR; ++j) {
     if (j >= n) break;
 #if WFMT == 1
     expert_out[(size_t)rows[j] * HIDDEN + n_tile * SG + lane] = acc[j] * outer;
@@ -781,21 +799,46 @@ __kernel void kol_moe_union_down(__global const uint2* plan, __global const usho
 // convolution and residual. Each channel sees all its rows and its history.
 #pragma OPENCL FP_CONTRACT OFF
 __attribute__((reqd_work_group_size(128, 1, 1)))
+// BATCH_ROWS (Inkling's row steps, the one-card finish; undefined elsewhere): rows of several requests (the row table
+// `row_table`, BROW_* words, and the requests' history stride after the arguments) - row r's convolution reads its run's
+// earlier rows, then its request's history (history + request x hist_stride); a run's values are the one-request
+// finish's.
+#if defined(BATCH_ROWS) && !(INK_MOE_FINISH_RSPLIT && !INK_MOE_TP_SUM && defined(BROW_WORDS))
+#error "kol_moe BATCH_ROWS: Inkling's one-card finish a row, with the row table's BROW_* words"
+#endif
 __kernel void kol_moe_union_finish(__global const uint* route, __global const float* expert_out,
                                   __global const float* history, __global const float* taps,
-                                  __global float* pending, __global float* residual, __global ushort* draft_tap) {
+                                  __global float* pending, __global float* residual, __global ushort* draft_tap
+#ifdef BATCH_ROWS
+                                  , __global const uint* row_table, uint hist_stride
+#endif
+                                  ) {
   const uint i = get_global_id(0);
 #if INK_MOE_FINISH_RSPLIT && !INK_MOE_TP_SUM
   // Inkling one card: grid (HIDDEN / 128, M), a work-group a row; row r's convolution inputs r - 3 .. r
   // summed again here in slot order (the serial walk's sums), so every value is the walk's: bitwise.
   const uint r = get_group_id(1);
+#ifdef BATCH_ROWS
+  const uint req = row_table[r * BROW_WORDS + BROW_SLOT];
+  uint back = 0;
+  while (back < min(r, 3u) && row_table[(r - back - 1u) * BROW_WORDS + BROW_SLOT] == req) ++back;
+  history += (size_t)req * hist_stride;
+#endif
   float x[4];
   for (uint tap = 0; tap < 4; ++tap) {
+#ifdef BATCH_ROWS
+    const int lag = (int)tap - 3, rel = (int)back + lag, t = (int)r + lag;
+    float v = 0.f;
+    if (rel < 0) {
+      v = history[(rel + 3) * HIDDEN + i];
+    } else {
+#else
     const int t = (int)r + (int)tap - 3;
     float v = 0.f;
     if (t < 0) {
       v = history[(t + 3) * HIDDEN + i];
     } else {
+#endif
       for (uint j = 0; j < MOE_K; ++j)
         v += expert_out[((size_t)t * MOE_K + j) * HIDDEN + i] * as_float(route[t * RW + R_W + j]);
     }

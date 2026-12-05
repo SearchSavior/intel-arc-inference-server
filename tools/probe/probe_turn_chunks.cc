@@ -3,7 +3,7 @@
 // (FlashSplit::Off, the test seam), on one engine.
 //
 //   probe_turn_chunks SNAPSHOT KV [depths=2048,8192,32768,131072] [rows=16,64,128,2048] [rounds=3]
-//                     [max_len=133376]
+//                     [max_len=133376] [backend=l0|l0-int8]
 //
 // tests/golden/prompts/long32k.ids tiled is prefilled (the engine's own chunks) to each depth in turn; the
 // depth's state is saved (Engine::save_state) outside timing. Per (depth, rows): a turn of the next `rows` ids
@@ -11,7 +11,9 @@
 // the host clock. Before every timed call the state is restored (load_state at the depth: the turn's own KV
 // rows are rewritten identically). Two warm-up calls an arm, then `rounds` rounds of one pair each, the arm
 // order alternating by round. Printed: each arm's median, the median paired gain (1 - auto / off) and its
-// range, and whether the rule split the chunk (runtime::prefill::flash_split_span). int8 head, no MTP.
+// range, and whether the rule split the chunk (runtime::prefill::flash_split_span). int8 head, no MTP. With
+// B70_PREFILL_PROFILE set, one more auto call a (depth, rows) prints its per-phase report. A rows entry
+// above 2,048 raises the engine's chunk cap to the largest one (4,096 is the most a dense model plans).
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -28,6 +30,7 @@
 #include "model/model_desc.h"
 #include "runtime/engine.h"
 #include "runtime/prefill/attn.h"
+#include "runtime/prefill/profile.h"
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -43,13 +46,16 @@ std::vector<uint32_t> list_of(const std::string& s) {
 }  // namespace
 
 int main(int argc, char** argv) try {
-  if (argc < 3 || argc > 7)
-    throw std::runtime_error("usage: probe_turn_chunks SNAPSHOT KV [depths] [rows] [rounds] [max_len]");
+  if (argc < 3 || argc > 8)
+    throw std::runtime_error("usage: probe_turn_chunks SNAPSHOT KV [depths] [rows] [rounds] [max_len] [backend]");
   const auto kv = runtime::parse_kv_cache(argv[2]);
   const auto depths = list_of(argc > 3 ? argv[3] : "2048,8192,32768,131072");
   const auto rowsv = list_of(argc > 4 ? argv[4] : "16,64,128,2048");
   const uint32_t rounds = argc > 5 ? std::stoul(argv[5]) : 3;
   const uint32_t max_len = argc > 6 ? std::stoul(argv[6]) : 133376;
+  runtime::PrefillBackend backend = runtime::PrefillBackend::L0;
+  if (argc > 7 && !runtime::parse_prefill_backend(argv[7], backend))
+    throw std::runtime_error("backend is l0 or l0-int8");
   std::ifstream input("tests/golden/prompts/long32k.ids");
   std::vector<uint32_t> base;
   for (uint32_t id; input >> id;) base.push_back(id);
@@ -57,10 +63,14 @@ int main(int argc, char** argv) try {
   l0::Context ctx(0);
   runtime::Engine engine(ctx, loader::load(ctx, argv[1], max_len, false, loader::LmHeadForm::Int8), max_len,
                          false, kv);
+  engine.set_prefill_backend(backend);
+  if (const uint32_t widest = *std::max_element(rowsv.begin(), rowsv.end()); widest > engine.prefill_chunk_cap())
+    engine.set_prefill_chunk_cap(widest);
   engine.prepare_prefill();
   const model::ModelDesc& d = *engine.model().desc;
   l0::Mem state(ctx, l0::MemKind::Host, engine.state_bytes());
-  std::printf("# probe_turn_chunks kv=%s max_len=%u rounds=%u\n", argv[2], max_len, rounds);
+  std::printf("# probe_turn_chunks kv=%s max_len=%u rounds=%u backend=%s cap=%u\n", argv[2], max_len, rounds,
+              runtime::prefill_backend_name(backend), engine.prefill_chunk_cap());
   for (uint32_t depth : depths) {
     std::vector<uint32_t> ids;
     for (uint32_t p = engine.pos(); p < depth; ++p) ids.push_back(base[p % base.size()]);
@@ -105,6 +115,12 @@ int main(int argc, char** argv) try {
                   med(gain), *std::min_element(gain.begin(), gain.end()), *std::max_element(gain.begin(), gain.end()),
                   size_t(std::count_if(gain.begin(), gain.end(), [](double g) { return g > 0; })), rounds);
       std::fflush(stdout);
+      if (runtime::prefill::profile_enabled()) {   // one more auto call, its phases reported (B70_PREFILL_PROFILE)
+        runtime::prefill::profile_reset();
+        const double ms = once(FlashSplit::Auto);
+        const std::string label = "depth " + std::to_string(depth) + " rows " + std::to_string(C);
+        runtime::prefill::profile_report(label.c_str(), ms);
+      }
     }
     engine.load_state(state.ptr(), depth);
   }

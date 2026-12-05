@@ -96,18 +96,22 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "the DFlash lists bind %s, which is missing from the kernel directory\n", v.c_str());
       ++bad;
     }
-  // The table's rows against every drafter's lists: Qwen3.8's above, its tp halves, Flash-Next's, Inkling's and DSpark's;
-  // the two part builds tools/probe/probe_df_attn_seqs.cc compares against are bound by name there.
+  // The table's rows against every drafter's lists: Qwen3.8's above, its tp halves, Flash-Next's, Qwen4-35B-A3B's,
+  // Inkling's and DSpark's; the two part builds tools/probe/probe_df_attn_seqs.cc compares against are bound by name there.
   std::set<std::string> all = bound;
   for (unsigned fmt : {1u, 2u})
     for (unsigned rank : {0u, 1u})
       for (unsigned c : {64u, 80u})
         for (const auto& v : kd::tp_draft_variants(fmt, rank, 2, c)) all.insert(v);
+  for (unsigned rank : {0u, 1u})   // the batched draft under tp
+    for (const auto& v : kd::tp_seqs_variants(rank)) all.insert(v);
   for (bool int8 : {false, true})
     for (const auto& v : kd::flash_next_draft_variants(int8)) all.insert(v);
   for (const auto& v : kd::flash_next_draft_variants(true, true)) all.insert(v);
+  for (const auto& v : kd::qwen4_moe_draft_variants()) all.insert(v);
   for (bool int4 : {false, true})
     for (const auto& v : kd::inkling_dflash2_variants(int4)) all.insert(v);
+  for (const auto& v : kd::inkling_dflash2_seqs_variants()) all.insert(v);
   for (unsigned rank : {0u, 1u}) {
     all.insert(kd::inkling_tp_candidate_variant(rank));
     all.insert(kd::inkling_tp_rerank_variant(rank));

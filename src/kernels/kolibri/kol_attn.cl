@@ -57,7 +57,8 @@
 #if Q_HEADS % KV_HEADS != 0
 #error "kol_attn: q-heads must be a multiple of kv-heads"
 #endif
-#if M < 1 || (!REL_BIAS && M > 4) || (REL_BIAS && M > 8)
+// M 9..16: Inkling's row steps of several requests (BATCH_ROWS) only.
+#if M < 1 || (!REL_BIAS && M > 4) || (REL_BIAS && M > 8 && !(defined(BATCH_ROWS) && M <= 16))
 #error "kol_attn: unsupported row count"
 #endif
 #if REL_BIAS && !defined(REL_DIM)
@@ -76,6 +77,24 @@
 #if SLIDING && ((RING % 64) != 0 || RING < WINDOW + M || (WINDOW + M + 63) / 64 + 1 > TGT)
 #error "kol_attn: the ring is whole 64-key blocks holding the window, and the window's blocks fit TGT"
 #endif
+// KV_PAGED (Inkling's full visits; the KV page in positions, runtime::kKvPage; undefined on every other command line):
+// kv_k / kv_v (and KV8's scales) are the visit's whole page pool and `pages` (the last argument) the request's page
+// table: position p is cache row pages[p / KV_PAGED] x KV_PAGED + p % KV_PAGED. A wave's 16 positions (KV8: the even
+// wave's 32) never cross a page, so the walk looks a page up when a wave starts in another and loads at its cache rows,
+// the V surface ending at the page's last readable row - attn_v2.cl's form: every block, wave, value and order is the
+// contiguous build's.
+// BATCH_ROWS (Inkling's row steps; undefined elsewhere): rows of several requests, the row table `rows` (runtime::
+// BatchRowTable, BROW_* words) after `attn_part` (decode) / `ctrl` (reduce). Row m's position and request come from the
+// table; the groups are the maximal runs of one request (SLIDING: its whole run - its blocks absolute from its first
+// row's window; FULL: at one stride, as attn_v2.cl's rows form), each over its own keys - the ring at kv_k / kv_v +
+// request x ring_stride elements (SLIDING), its pages from pages + kv_base / KV_PAGED (FULL). A row sees the blocks,
+// waves and orders of its request's step alone: bitwise per row. Grid z is the step's runs: work-group z takes the z-th
+// run (a request's rows, at most RUN_ROWS) alone - its pairs' registers a run's, not the step's (at 16 rows the step's
+// 48 pairs a lane spilled: four requests' 4 rows took 14.2 ms a step against 4.8 for their 2 rows at 8) - and a
+// work-group past the step's runs returns. Every run's work is the one-work-group form's: bitwise.
+#if defined(KV_PAGED) && (SLIDING || KV_PAGED % 32 != 0)
+#error "kol_attn KV_PAGED: the full layers, a page of whole 32-key wave pairs"
+#endif
 #define GQA (Q_HEADS / KV_HEADS)
 // ATTN_RSPLIT (Inkling tp's verify rows): a (kv head, block)'s rows over ATTN_RSPLIT work-groups - grid z, RROWS rows
 // each - so a launch of half the heads keeps one card's work-group count, each walking half the pairs. A pair's
@@ -87,9 +106,23 @@
 #define RROWS ((M + ATTN_RSPLIT - 1) / ATTN_RSPLIT)
 #define LPR (RROWS * GQA)
 #define PAIR_M(pr) (m0 + (pr) / GQA)
+#elif defined(BATCH_ROWS)
+#define RUN_ROWS (M < 8 ? M : 8)
+#define LPR (RUN_ROWS * GQA)
+#define PAIR_M(pr) ((pr) / GQA)   /* a row of the run, from its first (m0) */
 #else
 #define LPR NPR
 #define PAIR_M(pr) ((pr) / GQA)
+#endif
+#if defined(BATCH_ROWS) && (!defined(BROW_WORDS) || (!SLIDING && !defined(KV_PAGED)) || ATTN_RSPLIT > 1)
+#error "kol_attn BATCH_ROWS: the row table's BROW_* words; the full layers paged; not the row split"
+#endif
+#ifdef BATCH_ROWS
+#define ROWS_LIVE nr          /* the run's rows */
+#define ROW_ABS(m) (m0 + (m))  /* the step's row of the run's row m */
+#else
+#define ROWS_LIVE n_act
+#define ROW_ABS(m) (m)
 #endif
 #define HD 128
 #define OUT_N (Q_HEADS * HD)
@@ -217,7 +250,11 @@ inline void load_v(__global const ushort* restrict kv_v, uint p0, uint j, uint s
 __attribute__((reqd_work_group_size(WG, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void kol_attn_decode(__global const uint* restrict ctrl, __global const float* restrict attn_q,
+#ifdef BATCH_ROWS
+                              __global const KV_T* restrict kv_k_all, __global const KV_T* restrict kv_v_all,
+#else
                               __global const KV_T* restrict kv_k, __global const KV_T* restrict kv_v,
+#endif
 #if KV8
                               __global const ushort* restrict k_scale, __global const ushort* restrict v_scale,
 #endif
@@ -226,6 +263,12 @@ __kernel void kol_attn_decode(__global const uint* restrict ctrl, __global const
                               , __global const float* restrict relative_q,
                                 __global const float* restrict relative_table
 #endif
+#ifdef BATCH_ROWS
+                              , __global const uint* restrict rows, uint ring_stride
+#endif
+#ifdef KV_PAGED
+                              , __global const uint* restrict pages
+#endif
                               ) {
   const uint j = get_group_id(0);
   const uint blk = get_group_id(1);
@@ -233,12 +276,41 @@ __kernel void kol_attn_decode(__global const uint* restrict ctrl, __global const
   const uint sgid = lid / SG;
   const uint lane = lid % SG;
 
+#ifndef BATCH_ROWS
   const uint pos = ctrl[CTRL_POS];
+#endif
   uint n_act = ctrl[CTRL_NACT];
   if (n_act > M) n_act = M;
   if (n_act == 0) return;
 
+#ifdef BATCH_ROWS
+  // The work-group's run: the z-th of the step's maximal runs of one request, rows [m0, m0 + nr); its rows' positions.
+  // The block is live for a row when it starts at or before the row's position (SLIDING: from the run's base; a
+  // group is live iff its last row is).
+  uint m0 = 0;
+  for (uint z = get_group_id(2); z > 0 && m0 < n_act; --z) {
+    const uint req = rows[m0 * BROW_WORDS + BROW_SLOT];
+    do ++m0; while (m0 < n_act && rows[m0 * BROW_WORDS + BROW_SLOT] == req);
+  }
+  if (m0 >= n_act) return;
+  const uint req = rows[m0 * BROW_WORDS + BROW_SLOT];
+  uint nr = 1;
+  while (nr < RUN_ROWS && m0 + nr < n_act && rows[(m0 + nr) * BROW_WORDS + BROW_SLOT] == req) ++nr;
+  // A run's rows sit at consecutive positions (runtime::inkling2::Engine::rows_step), row m at its first's + m: the
+  // positions as the one-request form's pos + m, no array indexed by the group bounds (one request's 8 rows over the
+  // window visits 1.87 -> 1.66 ms a step).
+  const uint rpos = rows[m0 * BROW_WORDS + BROW_POS];
+#define RP(m) (rpos + (m))
+  bool live = false;
+  for (uint m = 0; m < nr; ++m) {
 #if SLIDING
+    if ((key_lo(RP(0)) & ~63u) + blk * 64u <= RP(m)) live = true;
+#else
+    if (blk * v2_ppw(RP(m) + 1) <= RP(m)) live = true;
+#endif
+  }
+  if (!live) return;
+#elif SLIDING
   // One group of rows, absolute 64-key blocks from base.
   const uint base = key_lo(pos) & ~63u;
   const uint s0 = 64u, s1 = 64u;
@@ -254,7 +326,9 @@ __kernel void kol_attn_decode(__global const uint* restrict ctrl, __global const
   const bool live0 = blk * s0 < pos + msplit;
   const bool live1 = msplit < n_act && blk * s1 < pos + n_act;
 #endif
+#ifndef BATCH_ROWS
   if (!live0 && !live1) return;
+#endif
 #if ATTN_RSPLIT > 1
   const uint m0 = get_group_id(2) * RROWS;
 #endif
@@ -264,7 +338,7 @@ __kernel void kol_attn_decode(__global const uint* restrict ctrl, __global const
   for (uint i = lid; i < LPR * HD; i += WG) {
     const uint pr = i / HD, d = i % HD;
     const uint m = PAIR_M(pr), qhl = pr % GQA;
-    qpack[i] = m < n_act ? attn_q[((size_t)m * Q_HEADS + j * GQA + qhl) * HD + d] : 0.0f;
+    qpack[i] = m < ROWS_LIVE ? attn_q[((size_t)ROW_ABS(m) * Q_HEADS + j * GQA + qhl) * HD + d] : 0.0f;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
 
@@ -279,6 +353,25 @@ __kernel void kol_attn_decode(__global const uint* restrict ctrl, __global const
 #endif
   uint wc = 0;
 
+#ifdef BATCH_ROWS
+  for (uint mlo = 0, mhi = 0; mlo < nr; mlo = mhi) {
+    // The group: the run's rows (FULL: at mlo's stride); its keys are its request's.
+    mhi = mlo + 1;
+#if SLIDING
+    mhi = nr;
+    const uint s = 64u, base = key_lo(RP(mlo)) & ~63u;
+    __global const KV_T* restrict kv_k = kv_k_all + (size_t)req * ring_stride;
+    __global const KV_T* restrict kv_v = kv_v_all + (size_t)req * ring_stride;
+#else
+    const uint s = v2_ppw(RP(mlo) + 1), base = 0u;
+    while (mhi < nr && v2_ppw(RP(mhi) + 1) == s) ++mhi;
+    __global const KV_T* restrict kv_k = kv_k_all;
+    __global const KV_T* restrict kv_v = kv_v_all;
+    __global const uint* restrict row_pages = pages + rows[m0 * BROW_WORDS + BROW_KVB] / KV_PAGED;
+#endif
+    const uint end = RP(mhi - 1) + 1u;
+    const uint first = key_lo(RP(mlo));   // the group's lowest visible key
+#else
   for (uint g = 0; g < 2; ++g) {
     const uint mlo = g ? msplit : 0u, mhi = g ? n_act : msplit;
     if (mlo >= mhi) continue;
@@ -287,20 +380,36 @@ __kernel void kol_attn_decode(__global const uint* restrict ctrl, __global const
 #endif
     const uint s = g ? s1 : s0;
     const uint end = pos + mhi;
+    const uint first = key_lo(pos + mlo);   // the group's lowest visible key
+#ifdef KV_PAGED
+    __global const uint* restrict row_pages = pages;
+#endif
+#endif
     const uint bstart = base + blk * s;
     if (bstart >= end) continue;
     const uint bend = min(bstart + s, end);
     const uint last = end - 1;
-    const uint first = key_lo(pos + mlo);   // the group's lowest visible key
     const uint nwaves = (bend - bstart + WAVE_P - 1) / WAVE_P;
 
     KV8_VDECL
     KREG_T kreg[PPS][PER_LANE], vreg[WAVE_P];
+#ifdef KV_PAGED
+    // A wave's cache rows: its positions plus its page's delta (uint, wrapping); lastr the page's last readable row.
+    uint pgv = bstart / KV_PAGED;
+    uint delta = row_pages[pgv] * KV_PAGED - pgv * KV_PAGED;
+    uint lastr = min(last, pgv * KV_PAGED + KV_PAGED - 1u) + delta;
+    for (uint pp = 0; pp < PPS; ++pp) {
+      const uint p = bstart + sgid + NSG * pp;
+      load_k(kv_k, KV8_ARG(k_scale) p + delta, j, p <= last && p >= first, kreg[pp]);
+    }
+    load_v(kv_v, KV8_VARG(v_scale) bstart + delta, j, sgid, 0u, lastr, vreg);
+#else
     for (uint pp = 0; pp < PPS; ++pp) {
       const uint p = bstart + sgid + NSG * pp;
       load_k(kv_k, KV8_ARG(k_scale) p, j, p <= last && p >= first, kreg[pp]);
     }
     load_v(kv_v, KV8_VARG(v_scale) bstart, j, sgid, first, last, vreg);
+#endif
     for (uint w = 0; w < nwaves; ++w, ++wc) {
       const uint p0 = bstart + w * WAVE_P;
       const uint buf = wc & 1u;
@@ -327,7 +436,11 @@ __kernel void kol_attn_decode(__global const uint* restrict ctrl, __global const
         const uint m = PAIR_M(pr);
         if (m < mlo || m >= mhi) continue;    // uniform
         const float mxp = smx[pr];
+        #ifdef BATCH_ROWS
+        const uint bound = RP(m), lo = key_lo(bound);
+#else
         const uint bound = pos + m, lo = key_lo(bound);
+#endif
         const uint p = p0 + lane;
 #if REL_BIAS
         float mine = -INFINITY;
@@ -335,7 +448,7 @@ __kernel void kol_attn_decode(__global const uint* restrict ctrl, __global const
           mine = sc_x[buf][pr][lane] * SSCALE;
           const uint distance = bound - p;
           if (distance < REL_BIAS) {
-            const __global float* r = relative_q + ((size_t)m * Q_HEADS + j * GQA + pr % GQA) * REL_DIM;
+            const __global float* r = relative_q + ((size_t)ROW_ABS(m) * Q_HEADS + j * GQA + pr % GQA) * REL_DIM;
             float bias = 0.0f;
 #pragma unroll
             for (uint d = 0; d < REL_DIM; ++d) bias = fma(r[d], relative_table[d * REL_BIAS + distance], bias);
@@ -379,7 +492,11 @@ __kernel void kol_attn_decode(__global const uint* restrict ctrl, __global const
       for (uint pr = 0; pr < LPR; ++pr) {
         const uint m = PAIR_M(pr);
         if (m < mlo || m >= mhi) continue;    // uniform
+        #ifdef BATCH_ROWS
+        const uint bound = RP(m), lo = key_lo(bound);
+#else
         const uint bound = pos + m, lo = key_lo(bound);
+#endif
         const uint p = p0 + lane;
 #if REL_BIAS
         float mine = -INFINITY;
@@ -387,7 +504,7 @@ __kernel void kol_attn_decode(__global const uint* restrict ctrl, __global const
           mine = sc_x[buf][pr][lane] * SSCALE;
           const uint distance = bound - p;
           if (distance < REL_BIAS) {
-            const __global float* r = relative_q + ((size_t)m * Q_HEADS + j * GQA + pr % GQA) * REL_DIM;
+            const __global float* r = relative_q + ((size_t)ROW_ABS(m) * Q_HEADS + j * GQA + pr % GQA) * REL_DIM;
             float bias = 0.0f;
 #pragma unroll
             for (uint d = 0; d < REL_DIM; ++d) bias = fma(r[d], relative_table[d * REL_BIAS + distance], bias);
@@ -420,18 +537,32 @@ __kernel void kol_attn_decode(__global const uint* restrict ctrl, __global const
       }
 #endif
       if (w + 1 < nwaves) {
+#ifdef KV_PAGED
+        const uint q0 = p0 + WAVE_P;
+        if (q0 / KV_PAGED != pgv) {   // uniform: the next wave starts a page
+          pgv = q0 / KV_PAGED;
+          delta = row_pages[pgv] * KV_PAGED - pgv * KV_PAGED;
+          lastr = min(last, pgv * KV_PAGED + KV_PAGED - 1u) + delta;
+        }
+        for (uint pp = 0; pp < PPS; ++pp) {
+          const uint p = q0 + sgid + NSG * pp;
+          load_k(kv_k, KV8_ARG(k_scale) p + delta, j, p <= last && p >= first, kreg[pp]);
+        }
+        load_v(kv_v, KV8_VARG(v_scale) q0 + delta, j, sgid, 0u, lastr, vreg);
+#else
         for (uint pp = 0; pp < PPS; ++pp) {
           const uint p = p0 + WAVE_P + sgid + NSG * pp;
           load_k(kv_k, KV8_ARG(k_scale) p, j, p <= last && p >= first, kreg[pp]);
         }
         load_v(kv_v, KV8_VARG(v_scale) p0 + WAVE_P, j, sgid, first, last, vreg);
+#endif
       }
     }
 #pragma unroll
     for (uint pr = 0; pr < LPR; ++pr) {
       const uint m = PAIR_M(pr), qhl = pr % GQA;
       if (m < mlo || m >= mhi) continue;
-      __global float* restrict out = attn_part + (((size_t)(j * GQA + qhl) * TGT + blk) * M + m) * PART;
+      __global float* restrict out = attn_part + (((size_t)(j * GQA + qhl) * TGT + blk) * M + ROW_ABS(m)) * PART;
       out[2 + lid] = acc[pr];
 #if ATTN_SPLIT
       if (lid == 0) { out[0] = smx[pr]; out[1] = ssm[pr]; }
@@ -453,16 +584,31 @@ __kernel void kol_attn_reduce(__global const uint* restrict ctrl, __global const
 #if GATE
                               , __global const float* restrict gate
 #endif
+#ifdef BATCH_ROWS
+                              , __global const uint* restrict rows
+#endif
                               ) {
   const uint h = get_group_id(0);
   const uint m = get_group_id(1);
   const uint d = get_local_id(0);
   __local float hmx[TGT], hsm[TGT];
+#ifndef BATCH_ROWS
   const uint pos = ctrl[CTRL_POS];
+#endif
   uint n_act = ctrl[CTRL_NACT];
   if (n_act > M) n_act = M;
   if (m >= n_act) return;
+#ifdef BATCH_ROWS
+  // the row's position and its run's first (SLIDING: the run's blocks start at that row's window)
+  const uint pm = rows[m * BROW_WORDS + BROW_POS], req = rows[m * BROW_WORDS + BROW_SLOT];
+  uint f = m;
+  while (f > 0 && rows[(f - 1) * BROW_WORDS + BROW_SLOT] == req) --f;
 #if SLIDING
+  uint nb = (pm - (key_lo(rows[f * BROW_WORDS + BROW_POS]) & ~63u)) / 64u + 1u;
+#else
+  uint nb = pm / v2_ppw(pm + 1) + 1;
+#endif
+#elif SLIDING
   uint nb = (pos + m - (key_lo(pos) & ~63u)) / 64u + 1u;
 #else
   uint nb = (pos + m) / v2_ppw(pos + m + 1) + 1;

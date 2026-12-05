@@ -22,9 +22,24 @@ struct StreamerIface {
   virtual std::string flush() = 0;
 };
 
+// One piece of a prompt a chat format builds in pieces (Qwen4, server/chat_qwen4.h): `special` pieces are the format's
+// own markers, encoded with the added tokens matched; the others are message data, encoded as plain text.
+struct PromptPiece {
+  std::string text;
+  bool special = false;
+  bool operator==(const PromptPiece&) const = default;
+};
+
 struct TokIface {
   virtual ~TokIface() = default;
   virtual std::vector<uint32_t> encode(std::string_view text) = 0;
+  // A prompt in pieces: each piece encoded on its own and the ids joined. `reuse`: the serial server's prompts, one at
+  // a time - the ids of the previous prompt's leading pieces that are unchanged are kept.
+  virtual std::vector<uint32_t> encode_pieces(const std::vector<PromptPiece>& pieces, bool reuse) {
+    (void)pieces;
+    (void)reuse;
+    throw std::logic_error("this tokenizer cannot encode a prompt in pieces");
+  }
   // The serial server's prompts, one at a time: encode(text), which may reuse the ids of the previous prompt's shared
   // start (tok::Tokenizer::encode_extending).
   virtual std::vector<uint32_t> encode_prompt(std::string_view text) { return encode(text); }
@@ -163,6 +178,10 @@ struct EngineIface {
   // The drafts the last step_many(s, k) verified: k, or fewer when the engine's drafter stopped at a draft it was
   // unsure of (Inkling's DFlash 2: the walk's confidence). The policy learns from the drafts that were verified.
   virtual uint32_t drafted(uint32_t k) { return k; }
+  // True when the engine drafts its deepest block (mtp_k()) whenever step_many asks for any drafts and verifies the
+  // count it picks itself (Flash-Next's DFlash 2 with the draft stop): the scheduler then asks each row for mtp_k(), as
+  // the one-request server does.
+  virtual bool drafts_deepest() { return false; }
 
   // `--spec mtp` with auto K, greedy requests: the drafts chosen as they are made (server::StepK).
   // chooses_drafts() == false (the default) means the server never calls step_chosen(). Otherwise step_chosen(s, k,

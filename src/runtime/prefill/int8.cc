@@ -55,7 +55,8 @@ void check_walk(const loader::DeviceWeight& w, uint32_t M, uint32_t max_k, uint3
 // All on cx's in-order list; no host wait except the instrument's.
 template <class COut>
 void walk(Context& cx, KernelCache& kc, Int8State& q, const loader::DeviceWeight& w,
-          const uint16_t* x, uint32_t M, bool silu, COut c_at, uint32_t ldc, bool resid = false) {
+          const uint16_t* x, uint32_t M, bool silu, COut c_at, uint32_t ldc, bool resid = false,
+          bool bf16_out = false) {
   const model::GemvShape& sh = w.shape;
   const std::pair<l0::Mem, l0::Mem>& sc = q.scales(cx, kc, w);   // cached after the first call
   const uint32_t Mp = pad256(M);
@@ -65,7 +66,8 @@ void walk(Context& cx, KernelCache& kc, Int8State& q, const loader::DeviceWeight
   const l0::Mem& bits = q.sign_bits(Kq);
   l0::Kernel& quant = kc(kernels::pf_quant_had_variant(sh.K), "pf_quant_had");
   l0::Kernel& requant = kc(kernels::pf_requant_rot_variant(sh.layout, sh.K != int8_padded_k(sh.K)), "pf_requant_rot");
-  l0::Kernel& gemm = kc(kernels::pf_gemm_i8_variant(silu, resid), "pf_gemm_i8");
+  l0::Kernel& gemm =
+      kc(bf16_out ? std::string("pf_gemm_i8_B16") : kernels::pf_gemm_i8_variant(silu, resid), "pf_gemm_i8");
   const uint16_t* sig = silu ? kc.silu_table(cx) : nullptr;   // the SiLU epilogue's table (SILU_SIG)
   const void* scales = sh.layout == 0 ? w.scales->ptr() : nullptr;
   const float* ws = sc.first.as<float>();
@@ -188,17 +190,24 @@ size_t linear_i8_launches(const model::GemvShape& sh, uint32_t max_k) {
 }
 
 void linear_i8(Context& cx, KernelCache& kc, PrefillScratch& s, Int8State& q,
-               const loader::DeviceWeight& w, const uint16_t* x, uint32_t M, float* out, uint16_t* resid) {
+               const loader::DeviceWeight& w, const uint16_t* x, uint32_t M, float* out, uint16_t* resid,
+               bool bf16_out) {
   check_walk(w, M, q.max_k(), std::min(q.chunk_cap(), s.chunk_cap()));
   const model::GemvShape& sh = w.shape;
   if (resid) {   // the sums folded into the bf16 residual in the store, `partials` untouched
-    require(!out, "the residual fold replaces partials, not a tensor-parallel output");
+    require(!out && !bf16_out, "the residual fold replaces partials, not a tensor-parallel or bf16 output");
     walk(cx, kc, q, w, x, M, /*silu=*/false, [resid](uint32_t n0) { return resid + n0; }, sh.N, /*resid=*/true);
     return;
   }
   require(out != nullptr || s.partials.size() >= size_t(pad256(M)) * sh.N * 4,
           "`partials` is smaller than the [pad256(M)][N] fp32 this linear writes");
   if (!out) out = s.partials.as<float>();
+  if (bf16_out) {   // the B16 epilogue's pitch is in bf16 elements
+    uint16_t* ob = reinterpret_cast<uint16_t*>(out);
+    walk(cx, kc, q, w, x, M, /*silu=*/false, [ob](uint32_t n0) { return reinterpret_cast<float*>(ob + n0); }, sh.N,
+         /*resid=*/false, /*bf16_out=*/true);
+    return;
+  }
   walk(cx, kc, q, w, x, M, /*silu=*/false, [out](uint32_t n0) { return out + n0; }, sh.N);
 }
 

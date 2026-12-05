@@ -343,6 +343,9 @@ namespace pf_moe {
 inline constexpr unsigned kTileM = 32;           // TM: rows per grouped-GEMM tile
 inline constexpr unsigned kItemM = 64;           // MI: rows per fused-GEMM work item (pf_moe_sort_mw's items)
 inline constexpr unsigned kQ4WgN = 256;          // columns per pf_moe_q4gemm work-group (16 NB WGN)
+inline constexpr unsigned kQ4AixWgN = 1024;      // the _AIX gate||up's columns per work-group (WGN 32: all of N 1024)
+inline constexpr unsigned kQ4AixMinRows = 2048;  // the _AIX gate||up replaces the gather + _SHX from this chunk up
+                                                 // (2048 rows: 1.213 against 1.225 ms; 37: 0.441 against 0.418)
 inline constexpr unsigned kNone = 0xFFFFFFFFu;   // a padding tile's block / row's token
 inline constexpr unsigned kHdrTiles = 0, kHdrSharedRow = 1, kHdrRows = 2, kHdrC = 3,
                           kHdrCount = 4;         // [kHdrCount + e]: expert e's rows

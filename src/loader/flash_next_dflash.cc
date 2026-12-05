@@ -3,8 +3,8 @@
 #include "loader/snapshot.h"
 
 // flash_next_dflash.cc - the host half of the Flash-Next DFlash 2 drafter's loader arm (flash_next_dflash.h): the
-// generic DFlash checkpoint opened at Flash-Next's shape, held to its kernels and its target, and the load format
-// resolved. No Level Zero: tests/loader/flash_next_dflash_loader_test.cc runs it on any host.
+// generic DFlash checkpoint opened at Flash-Next's shape (or Qwen4-35B-A3B's drafter's), held to its kernels and its
+// target, and the load format resolved. No Level Zero: tests/loader/flash_next_dflash_loader_test.cc runs it on any host.
 namespace loader::flash_next {
 
 DFlashCheckpoint open(const std::string& snapshot_or_repo, DraftFormat& format, bool require_packed_g64) {
@@ -16,7 +16,10 @@ DFlashCheckpoint open(const std::string& snapshot_or_repo, DraftFormat& format, 
 }
 
 void check(const model::DFlashDesc& d, const model::DFlashTargetShape& target) {
-  model::check_flash_next_dflash(d);
+  if (target.hidden == 2048)   // Qwen4-35B-A3B's (Flash-Next's is 2560)
+    model::check_qwen4_moe_dflash(d);
+  else
+    model::check_flash_next_dflash(d);
   model::check_dflash_target(d, target);
 }
 

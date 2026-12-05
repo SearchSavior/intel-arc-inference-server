@@ -79,6 +79,32 @@ CapturedStep build_dflash_project(l0::Context& ctx, const loader::DFlashWeights&
                                   const CaptureOptions& opt = {}, uint32_t session = 0);
 bool project_wide(prefill::Context& cx, prefill::KernelCache& kc, PrefillScratch& s, const loader::DFlashWeights& w,
                   DFlashBuffers& b, const void* taps, uint32_t pos, uint32_t n, uint32_t session = 0);
+// the same in TapDrafter::WideScratch (the PrefillScratch form names its partials past the rows step_head still
+// reads, its x and its slab buffer at the chunk cap); false when the drafter's hidden has no df_proj_wide binary
+bool project_wide(prefill::Context& cx, prefill::KernelCache& kc, const TapDrafter::WideScratch& s,
+                  const loader::DFlashWeights& w, DFlashBuffers& b, const void* taps, uint32_t pos, uint32_t n,
+                  uint32_t session = 0);
+
+// the draft split over two cards (Qwen3.8-Flash-Next tp: the drafter's layers beside card 0's free memory, the whole
+// int8 head the rerank reads on card 1). `DFlashHeadSide`: the head card's own rows the head's list reads - x (the
+// final norm's rows, as DFlashBuffers::x), the candidates, cand / unary / hid (DFlashBuffers' shapes).
+//   build_dflash_draft_layers  on the layers' card: build_dflash_draft's walk up to the candidates (df_candidate_select2),
+//                              then x and the candidates copied into the head side; draft_launches - head_launches.
+//   build_dflash_draft_head    on the head's card: df_rerank over the head side, (v2) the selector's projection and
+//                              df_select - drafts into `control` (the head card's), the control block and readback
+//                              read and written in `b`'s session on the layers' card. head_launches.
+// Run the layers' list, then the head's after it; the projection list stays on the layers' card. `session`: the
+// drafter session both lists bind (DFlashBuffers::session; 0 the buffers' own), `control` its request's Control on
+// that list's card; the head side's rows are scratch every session shares.
+struct DFlashHeadSide {
+  l0::Mem *x = nullptr, *candidate = nullptr, *cand = nullptr, *unary = nullptr, *hid = nullptr;
+};
+CapturedStep build_dflash_draft_layers(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
+                                       DFlashBuffers& b, const l0::Mem& control, const DFlashHeadSide& hs,
+                                       uint32_t session = 0, const CaptureOptions& opt = {});
+CapturedStep build_dflash_draft_head(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
+                                     DFlashBuffers& b, const l0::Mem& control, const DFlashHeadSide& hs,
+                                     uint32_t session = 0, const CaptureOptions& opt = {});
 
 // a `--parallel tp` card's half of the drafter (runtime::dflash::TpDFlashDrafter; `w` loaded with
 // load_drafter's tp_rank, `b` at its descriptor with host candidates, `t` the card's target: the whole embedding, its
@@ -99,5 +125,22 @@ CapturedStep build_dflash_draft_tp(l0::Context& ctx, const loader::DFlashWeights
                                    const CaptureOptions& opt = {});
 CapturedStep build_dflash_tail(l0::Context& ctx, const loader::DFlashWeights& w, DFlashBuffers& b,
                                const l0::Mem& control, const CaptureOptions& opt = {});
+// a TpEngine sequence slot's: `session` the drafter session the list binds (DFlashBuffers::session: its control block,
+// readback and ring; 0 the buffers' own), `control` the slot's runtime::Control on this card.
+CapturedStep build_dflash_draft_tp(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
+                                   DFlashBuffers& b, const void* control, uint32_t session, const TpLink& link,
+                                   const CaptureOptions& opt = {});
+CapturedStep build_dflash_tail(l0::Context& ctx, const loader::DFlashWeights& w, DFlashBuffers& b,
+                               const void* control, uint32_t session, const CaptureOptions& opt = {});
+// The batched draft under tp (TpDFlashDrafter's several slots): build_dflash_draft_seqs' four blocks of kM rows
+// (kSeqsRows, the int4 drafter with the 2-bit candidate head) at a card's half, up to its candidates as
+// build_dflash_draft_tp's - the all-reduces at 32 rows through `link` (the target's 32-row landing) - and its tail:
+// the selector over the host's merge of both halves' candidates of every block's rows, each block's drafts into its
+// slot's Control (`controls`, this card's) and its session's readback. tp_draft_launches / tail_launches launches.
+CapturedStep build_dflash_draft_tp_seqs(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
+                                        DFlashBuffers& b, const std::vector<const void*>& controls, const TpLink& link,
+                                        const CaptureOptions& opt = {});
+CapturedStep build_dflash_tail_seqs(l0::Context& ctx, const loader::DFlashWeights& w, DFlashBuffers& b,
+                                    const std::vector<const void*>& controls, const CaptureOptions& opt = {});
 
 }  // namespace runtime::dflash

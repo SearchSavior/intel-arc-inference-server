@@ -3,6 +3,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::{c_char, CStr, CString};
 use std::slice;
+use std::sync::OnceLock;
 
 use tokenizers::Tokenizer;
 
@@ -16,9 +17,11 @@ fn set_err(e: impl std::fmt::Display) -> i32 {
 }
 
 // The tokenizer, the added tokens matched on the raw text with no strip or word rule (the text splits at each before
-// any other rule runs: b70_tok_encode_ends) and the longest added token's bytes.
+// any other rule runs: b70_tok_encode_ends), the longest added token's bytes, and the same model, normalizer and
+// pre-tokenizer with no added tokens (b70_tok_encode_plain: text that never becomes an added token), built at its
+// first use - only the Qwen4 prompts read it.
 #[allow(non_camel_case_types)]
-pub struct b70_tok(Tokenizer, HashSet<u32>, u32);
+pub struct b70_tok(Tokenizer, HashSet<u32>, u32, OnceLock<Tokenizer>);
 
 #[no_mangle]
 pub extern "C" fn b70_tok_new(path: *const c_char, out: *mut *mut b70_tok) -> i32 {
@@ -59,7 +62,7 @@ pub extern "C" fn b70_tok_new(path: *const c_char, out: *mut *mut b70_tok) -> i3
             }
             let longest = added.values().map(|t| t.content.len() as u32).max().unwrap_or(0);
             unsafe {
-                *out = Box::into_raw(Box::new(b70_tok(tokenizer, splits, longest)));
+                *out = Box::into_raw(Box::new(b70_tok(tokenizer, splits, longest, OnceLock::new())));
             }
             0
         }
@@ -101,6 +104,41 @@ pub extern "C" fn b70_tok_encode(
         }
     };
     match unsafe { &*tokenizer }.0.encode(text.as_ref(), add_special != 0) {
+        Ok(encoding) => {
+            let mut ids = encoding.get_ids().to_vec();
+            ids.shrink_to_fit();
+            unsafe {
+                *out_n = ids.len();
+                *out_ids = ids.as_mut_ptr();
+            }
+            std::mem::forget(ids);
+            0
+        }
+        Err(error) => set_err(error),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn b70_tok_encode_plain(
+    tokenizer: *const b70_tok,
+    text: *const c_char,
+    len: usize,
+    out_ids: *mut *mut u32,
+    out_n: *mut usize,
+) -> i32 {
+    let bytes = unsafe { slice::from_raw_parts(text as *const u8, len) };
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => return set_err(error),
+    };
+    let t = unsafe { &*tokenizer };
+    let plain = t.3.get_or_init(|| {
+        let mut plain = Tokenizer::new(t.0.get_model().clone());
+        plain.with_normalizer(t.0.get_normalizer().cloned());
+        plain.with_pre_tokenizer(t.0.get_pre_tokenizer().cloned());
+        plain
+    });
+    match plain.encode(text, false) {
         Ok(encoding) => {
             let mut ids = encoding.get_ids().to_vec();
             ids.shrink_to_fit();

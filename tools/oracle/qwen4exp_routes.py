@@ -56,7 +56,7 @@ class RouteReplay:
 
     def apply(self, layer, out):
         logits, weights, selected = out
-        chosen = self.trace[f"route.ids.L{layer}"][self.row0:self.row0 + logits.shape[0]].long()
+        chosen = self.trace[f"route.ids.L{layer}"][self.row0:self.row0 + logits.shape[0]].long().to(selected.device)
         if chosen.shape != selected.shape:
             raise ValueError(f"L{layer}: incomplete engine route trace at {self.row0}")
         ids, w = selected.clone(), weights.clone()

@@ -98,14 +98,15 @@
 
 // BF16_DPAS 1 (Inkling's controllers; Qwen3.8's a||b and the MTP head's fc and q||k||v, ROWG too): the tile's dots on
 // the bf16 DPAS, 8 rows an operand (rows past M zero) at every M, so a verify row's sums are the one-row build's (a
-// row's sums do not depend on the operand's other rows).
+// row's sums do not depend on the operand's other rows). M 9..16 (Inkling's row steps of several requests): rows 8..
+// a second operand on the same B reads.
 // Each k16 step's two 8-k reads are the B operand as they come (lane = column, k pairs), the rows' 16 k the A
 // operand; two steps' reads in flight. Not the scalar chain's order: the f32 judge.
 #ifndef BF16_DPAS
 #define BF16_DPAS 0
 #endif
-#if BF16_DPAS && (M > 8 || (K8_PER_SG % 4) != 0 || GEMV_KMAJOR)
-#error "gemv_bf16: BF16_DPAS takes up to 8 rows, K slices of whole k32 pairs, the [n_tile][k8] order"
+#if BF16_DPAS && (M > 16 || (K8_PER_SG % 4) != 0 || GEMV_KMAJOR)
+#error "gemv_bf16: BF16_DPAS takes up to 16 rows, K slices of whole k32 pairs, the [n_tile][k8] order"
 #endif
 
 #if INK_CONTROLLER == 1
@@ -176,6 +177,9 @@ __kernel void gemv_bf16(__global const ushort* restrict w,
   }
 #if BF16_DPAS
   float8 c = (float8)(0.f);
+#if M > 8
+  float8 c2 = (float8)(0.f);
+#endif
   for (uint k16 = k8_0 / 2; k16 < (k8_0 + K8_PER_SG) / 2; k16 += 2, tile += 512) {
     ushort8 wq[4];
     __attribute__((opencl_unroll_hint)) for (uint j = 0; j < 4; ++j)
@@ -191,10 +195,25 @@ __kernel void gemv_bf16(__global const ushort* restrict w,
       if (M > 6) a.s6 = intel_sub_group_block_read_us(x + (size_t)6 * K + (k16 + j) * 16);
       if (M > 7) a.s7 = intel_sub_group_block_read_us(x + (size_t)7 * K + (k16 + j) * 16);
       c = intel_sub_group_bf16_bf16_matrix_mad_k16(a, as_int8((ushort16)(wq[2 * j], wq[2 * j + 1])), c);
+#if M > 8
+      short8 a2 = (short8)(0);
+      a2.s0 = intel_sub_group_block_read_us(x + (size_t)8 * K + (k16 + j) * 16);
+      if (M > 9) a2.s1 = intel_sub_group_block_read_us(x + (size_t)9 * K + (k16 + j) * 16);
+      if (M > 10) a2.s2 = intel_sub_group_block_read_us(x + (size_t)10 * K + (k16 + j) * 16);
+      if (M > 11) a2.s3 = intel_sub_group_block_read_us(x + (size_t)11 * K + (k16 + j) * 16);
+      if (M > 12) a2.s4 = intel_sub_group_block_read_us(x + (size_t)12 * K + (k16 + j) * 16);
+      if (M > 13) a2.s5 = intel_sub_group_block_read_us(x + (size_t)13 * K + (k16 + j) * 16);
+      if (M > 14) a2.s6 = intel_sub_group_block_read_us(x + (size_t)14 * K + (k16 + j) * 16);
+      if (M > 15) a2.s7 = intel_sub_group_block_read_us(x + (size_t)15 * K + (k16 + j) * 16);
+      c2 = intel_sub_group_bf16_bf16_matrix_mad_k16(a2, as_int8((ushort16)(wq[2 * j], wq[2 * j + 1])), c2);
+#endif
     }
   }
-  float cs[8];
+  float cs[M > 8 ? 16 : 8];
   vstore8(c, 0, cs);
+#if M > 8
+  vstore8(c2, 1, cs);
+#endif
   for (int m = 0; m < M; ++m) acc[m] = cs[m];
 #elif GEMV_KMAJOR || GEMV_AHEAD > 1
 #if GEMV_KMAJOR

@@ -488,6 +488,9 @@ struct MockBatchEngine : server::BatchEngineIface {
   std::vector<std::vector<Slot>> runs;   // per slot: the slot after each id of its last run
   std::map<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>> spec_log;   // per slot: (anchor pos, kept)
   std::vector<uint32_t> truncations;     // every truncate_to's pos
+  // an engine that commits a step's runs together (Inkling's): a snapshot commits every slot's last run, which no
+  // truncate_to can shorten after
+  bool commit_together = false;
 
   static uint64_t projection(const Slot& s, uint32_t at) {
     uint64_t h = 0x51ED27;
@@ -563,6 +566,10 @@ struct MockBatchEngine : server::BatchEngineIface {
     return cut == 0 ? 0 : std::min(remaining, cut - at % cut);
   }
   bool overlaps_prefill() override { return overlap; }
+  // the pass form (runtime::Engine::prefill_runs): a call's chunks are one pass of `pass` rows (0: no pass).
+  uint32_t pass = 0, n_passes = 1;
+  uint32_t pass_rows() override { return pass; }
+  uint32_t passes() override { return n_passes; }
   // The overlap mode's card: prefill_begin writes each chunk at once ("begin", then its "prefill s:n") but the slot
   // stays busy for `prefill_polls` prefill_ready() calls, as a card still running it; prefill_end(slot) ("end s")
   // throws what that chunk threw. Steps of other slots run meanwhile.
@@ -751,6 +758,7 @@ struct MockBatchEngine : server::BatchEngineIface {
   uint32_t spec_k() override { return spec; }
   std::vector<std::vector<uint32_t>> step_spec(const std::vector<SpecRow>& rows) override {
     if (spec == 0 && lookup == 0) throw std::logic_error("mock: step_spec with spec_k 0");
+    if (step_us != 0) std::this_thread::sleep_for(std::chrono::microseconds(step_us));
     std::vector<std::vector<uint32_t>> out;
     std::string e = "spec";
     for (const SpecRow& r : rows) {
@@ -828,6 +836,8 @@ struct MockBatchEngine : server::BatchEngineIface {
   }
   size_t kv_bytes(uint32_t n) override { return size_t(n) * sizeof(uint32_t); }
   void save_state(uint32_t i, void* host) override {
+    if (commit_together)
+      for (uint32_t x = 0; x < slot.size(); ++x) run_of(x).clear();
     std::memcpy(host, &slot.at(i).state, sizeof(uint64_t));
     if (spec && ring_in_state)
       std::memcpy(static_cast<uint8_t*>(host) + 8, slot[i].ring.data(), window * sizeof(uint64_t));

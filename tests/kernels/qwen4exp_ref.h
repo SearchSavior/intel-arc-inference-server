@@ -59,6 +59,16 @@ constexpr uint32_t kWords = 32, kIds = 0, kWeights = 16, kSharedGate = 26, kP10 
 // fp32 constants torch divides by: (float) math.sqrt(2560) (the PLE gate), (float) math.sqrt(128) (the indexer).
 constexpr float kSqrtHidden = 50.596442562694070f, kSqrtIdx = 11.313708498984761f;
 constexpr float kAttnScale = 0.0625f;   // 256 ** -0.5
+// A shape set's widths (kernels::qwen4exp::Q4Shapes', Flash-Next's by default) for the twins that depend on them.
+struct Shape {
+  uint32_t hidden = kHidden, low = kHcLow, q_heads = kQHeads, kv_heads = kKvHeads;
+  uint32_t top_k = kTopK, inter = kInter, ple_dim = kPleDim, gdn_k = 16, gdn_v = kGdnHeads;
+  uint32_t hc_n() const { return kHc * hidden; }
+  uint32_t gqa() const { return q_heads / kv_heads; }
+  uint32_t slots() const { return top_k + 1; }
+  // (float) math.sqrt(hidden): the PLE gate's divisor
+  float sqrt_hidden() const { return hidden == kHidden ? kSqrtHidden : float(std::sqrt(double(hidden))); }
+};
 
 inline float exp_torch(float x) { return eager_attn_ref::exp_torch(x); }
 inline float sigmoid_t(float x) { return 1.0f / (1.0f + exp_torch(-x)); }
@@ -125,12 +135,12 @@ inline float rstd_tree(const float* v, uint32_t n, uint32_t wg) {
 // One (1 + w) RMSNorm element: rne(x · rstd · w) - (x · rstd) first, then · w (fp32), one rounding.
 inline uint16_t norm_elem(float x, float rstd, float w) { return rne(x * rstd * w); }
 // A grouped (per-stream) norm over [4][2560] bf16: rstd per stream (256 lanes), w [10240] fp32 (1 + w).
-inline void grouped_norm(const uint16_t* in, const float* w, uint16_t* out) {
-  std::vector<float> v(kHidden);
+inline void grouped_norm(const uint16_t* in, const float* w, uint16_t* out, uint32_t hidden = kHidden) {
+  std::vector<float> v(hidden);
   for (uint32_t s = 0; s < kHc; ++s) {
-    for (uint32_t k = 0; k < kHidden; ++k) v[k] = f32(in[s * kHidden + k]);
-    const float rstd = rstd_tree(v.data(), kHidden, 256);
-    for (uint32_t k = 0; k < kHidden; ++k) out[s * kHidden + k] = norm_elem(v[k], rstd, w[s * kHidden + k]);
+    for (uint32_t k = 0; k < hidden; ++k) v[k] = f32(in[s * hidden + k]);
+    const float rstd = rstd_tree(v.data(), hidden, 256);
+    for (uint32_t k = 0; k < hidden; ++k) out[s * hidden + k] = norm_elem(v[k], rstd, w[s * hidden + k]);
   }
 }
 
@@ -144,14 +154,15 @@ inline uint16_t y_of_slices(const float* slices, uint32_t S, uint32_t M, uint32_
 }
 // q4_hc_combine_norm for one row. H [10240] bf16 in / out. Embed: H[s][k] = src[k]; Y: H[s][k] =
 // rne(f32(H) + rf(f32(src[k]) · inj[s])); None: H unchanged. Then (xn non-null) xn = grouped norm(H).
-inline void hc_combine_norm(uint16_t* H, HcSrc src, const uint16_t* y, const float* inj, const float* w, uint16_t* xn) {
+inline void hc_combine_norm(uint16_t* H, HcSrc src, const uint16_t* y, const float* inj, const float* w, uint16_t* xn,
+                            const Shape& z = Shape{}) {
   for (uint32_t s = 0; s < kHc; ++s)
-    for (uint32_t k = 0; k < kHidden; ++k) {
-      uint16_t& h = H[s * kHidden + k];
+    for (uint32_t k = 0; k < z.hidden; ++k) {
+      uint16_t& h = H[s * z.hidden + k];
       if (src == HcSrc::Embed) h = y[k];
       else if (src == HcSrc::Y) h = rne(f32(h) + rf(f32(y[k]) * inj[s]));
     }
-  if (xn) grouped_norm(H, w, xn);
+  if (xn) grouped_norm(H, w, xn, z.hidden);
 }
 // gemv_bf16 tiles [n_tile][k_octet][8 k][16 n]: element (k, n) of a {K, N} weight.
 inline size_t tile_index(uint32_t K, uint32_t k, uint32_t n) {
@@ -163,17 +174,18 @@ inline float hc_act(float down_f32) { return rf(silu_t(rf(rf(down_f32) / 4.0f)))
 inline float hc_inj(float down_f32) { return rf(2.0f * rf(sigmoid_t(rf(rf(down_f32) / 4.0f)))); }
 // q4_hc_up_mix for one row: down_f32 [324] (inject) or [320], up tiles {K 320, N 10240}, xn [10240];
 // x [2560] out; inj [4] out (inject only).
-inline void hc_up_mix(const float* down_f32, bool inject, const uint16_t* up, const uint16_t* xn, uint16_t* x, float* inj) {
-  float a[kHcLow];
-  for (uint32_t j = 0; j < kHcLow; ++j) a[j] = hc_act(down_f32[j]);
+inline void hc_up_mix(const float* down_f32, bool inject, const uint16_t* up, const uint16_t* xn, uint16_t* x, float* inj,
+                      const Shape& z = Shape{}) {
+  std::vector<float> a(z.low);
+  for (uint32_t j = 0; j < z.low; ++j) a[j] = hc_act(down_f32[j]);
   if (inject)
-    for (uint32_t s = 0; s < kInj; ++s) inj[s] = hc_inj(down_f32[kHcLow + s]);
-  for (uint32_t c = 0; c < kHidden; ++c) {
+    for (uint32_t s = 0; s < kInj; ++s) inj[s] = hc_inj(down_f32[z.low + s]);
+  for (uint32_t c = 0; c < z.hidden; ++c) {
     float p[kHc];
     for (uint32_t s = 0; s < kHc; ++s) {
-      const uint32_t n = s * kHidden + c;
+      const uint32_t n = s * z.hidden + c;
       float acc = 0.0f;
-      for (uint32_t k = 0; k < kHcLow; ++k) acc = std::fma(a[k], f32(up[tile_index(kHcLow, k, n)]), acc);
+      for (uint32_t k = 0; k < z.low; ++k) acc = std::fma(a[k], f32(up[tile_index(z.low, k, n)]), acc);
       const float g = rf(sigmoid_t(rf(acc)));
       p[s] = rf(g * f32(xn[n]));
     }
@@ -197,12 +209,13 @@ inline float i8_group_dot(const int8_t* q, const uint16_t* sc, uint32_t K, uint3
   return acc;
 }
 // q4_hc_down_i8 for one row: K = 10240, the DN_KS slices (each its own chain), then gemv_bf16's pairwise tree.
-inline void hc_down_i8(const int8_t* q, const uint16_t* sc, uint32_t N, uint32_t ks, const uint16_t* xn, float* out) {
-  const uint32_t G = kHcN / 32 / ks;
+inline void hc_down_i8(const int8_t* q, const uint16_t* sc, uint32_t N, uint32_t ks, const uint16_t* xn, float* out,
+                       const Shape& z = Shape{}) {
+  const uint32_t K = z.hc_n(), G = K / 32 / ks;
   std::vector<float> red(ks);
   for (uint32_t n = 0; n < N; ++n) {
     for (uint32_t j = 0; j < ks; ++j)
-      red[j] = i8_group_dot(q, sc, kHcN, N, n, j * G, (j + 1) * G, [&](uint32_t k) { return f32(xn[k]); });
+      red[j] = i8_group_dot(q, sc, K, N, n, j * G, (j + 1) * G, [&](uint32_t k) { return f32(xn[k]); });
     for (uint32_t stride = ks / 2; stride > 0; stride >>= 1)
       for (uint32_t j = 0; j < stride; ++j) red[j] += red[j + stride];
     out[n] = red[0];
@@ -210,21 +223,21 @@ inline void hc_down_i8(const int8_t* q, const uint16_t* sc, uint32_t N, uint32_t
 }
 // q4_hc_down_i8 _A: one row's raw sums [N] in place -> what the up-mix _A reads: a_j for n < 320, the
 // inject values for 320 <= n < 324 (N 336), the padding left raw.
-inline void hc_down_act(float* row, uint32_t N) {
-  for (uint32_t n = 0; n < N; ++n) row[n] = n < kHcLow ? hc_act(row[n]) : n < kHcLow + kInj ? hc_inj(row[n]) : row[n];
+inline void hc_down_act(float* row, uint32_t N, const Shape& z = Shape{}) {
+  for (uint32_t n = 0; n < N; ++n) row[n] = n < z.low ? hc_act(row[n]) : n < z.low + kInj ? hc_inj(row[n]) : row[n];
 }
 // q4_hc_up_mix _Q8 for one row: hc_up_mix with the up linear over int8 tiles {K 320, N 10240} and their scales.
 inline void hc_up_mix_q8(const float* down_f32, bool inject, const int8_t* up, const uint16_t* sc, const uint16_t* xn,
-                         uint16_t* x, float* inj) {
-  float a[kHcLow];
-  for (uint32_t j = 0; j < kHcLow; ++j) a[j] = hc_act(down_f32[j]);
+                         uint16_t* x, float* inj, const Shape& z = Shape{}) {
+  std::vector<float> a(z.low);
+  for (uint32_t j = 0; j < z.low; ++j) a[j] = hc_act(down_f32[j]);
   if (inject)
-    for (uint32_t s = 0; s < kInj; ++s) inj[s] = hc_inj(down_f32[kHcLow + s]);
-  for (uint32_t c = 0; c < kHidden; ++c) {
+    for (uint32_t s = 0; s < kInj; ++s) inj[s] = hc_inj(down_f32[z.low + s]);
+  for (uint32_t c = 0; c < z.hidden; ++c) {
     float p[kHc];
     for (uint32_t s = 0; s < kHc; ++s) {
-      const uint32_t n = s * kHidden + c;
-      const float acc = i8_group_dot(up, sc, kHcLow, kHcN, n, 0, kHcLow / 32, [&](uint32_t k) { return a[k]; });
+      const uint32_t n = s * z.hidden + c;
+      const float acc = i8_group_dot(up, sc, z.low, z.hc_n(), n, 0, z.low / 32, [&](uint32_t k) { return a[k]; });
       const float g = rf(sigmoid_t(rf(acc)));
       p[s] = rf(g * f32(xn[n]));
     }
@@ -244,8 +257,8 @@ inline loader::Q4PleHistory ple_history(uint32_t p, Id id, uint32_t eos = kPleEo
   return h;
 }
 // Row r of a head as the kernel dequantises it: rne(float(q) · float(s)).
-inline void ple_row(const int8_t* q, float scale, uint16_t* e) {
-  for (uint32_t i = 0; i < kPleDim; ++i) e[i] = rne(float(q[i]) * scale);
+inline void ple_row(const int8_t* q, float scale, uint16_t* e, uint32_t dim = kPleDim) {
+  for (uint32_t i = 0; i < dim; ++i) e[i] = rne(float(q[i]) * scale);
 }
 // q4_ple_block for one row. H [10240] in / out; kv [12800] the key||value GEMV's fp32 row; wk / wq / wc
 // [10240] fp32 (1 + w) (norm_key, norm_query, norm_conv); taps [10240][4] fp32 (the dilated conv's weights);
@@ -255,24 +268,25 @@ struct PleTrace {   // the intermediates, for the tests
   float s[kHc] = {}, gate[kHc] = {}, sg[kHc] = {};
 };
 inline PleTrace ple_block(uint16_t* H, const float* kv, const float* wk, const float* wq, const float* wc, const float* taps,
-                          const uint16_t* const hist[3], uint16_t* ring_out) {
+                          const uint16_t* const hist[3], uint16_t* ring_out, const Shape& z = Shape{}) {
   PleTrace t;
-  std::vector<uint16_t> key(kHcN), keyn(kHcN), qn(kHcN), gated(kHcN), gatedn(kHcN);
-  for (uint32_t c = 0; c < kHcN; ++c) key[c] = rne(kv[c]);
-  grouped_norm(key.data(), wk, keyn.data());
-  grouped_norm(H, wq, qn.data());
+  const uint32_t hidden = z.hidden, hcn = z.hc_n();
+  std::vector<uint16_t> key(hcn), keyn(hcn), qn(hcn), gated(hcn), gatedn(hcn);
+  for (uint32_t c = 0; c < hcn; ++c) key[c] = rne(kv[c]);
+  grouped_norm(key.data(), wk, keyn.data(), hidden);
+  grouped_norm(H, wq, qn.data(), hidden);
   const uint16_t eps_b = rne(1e-6f);
   for (uint32_t s = 0; s < kHc; ++s) {
     // (key_normed x query_normed).sum(-1): each product rounded, the sum fp32 (256 lanes ascending, the tree)
     std::vector<float> red(256, 0.0f);
     for (uint32_t i = 0; i < 256; ++i) {
       float acc = 0.0f;
-      for (uint32_t k = i; k < kHidden; k += 256) acc += rf(f32(keyn[s * kHidden + k]) * f32(qn[s * kHidden + k]));
+      for (uint32_t k = i; k < hidden; k += 256) acc += rf(f32(keyn[s * hidden + k]) * f32(qn[s * hidden + k]));
       red[i] = acc;
     }
     for (uint32_t stride = 128; stride > 0; stride >>= 1)
       for (uint32_t i = 0; i < stride; ++i) red[i] += red[i + stride];
-    const float sb = rf(rf(red[0]) / kSqrtHidden);
+    const float sb = rf(rf(red[0]) / z.sqrt_hidden());
     const float a = std::fabs(sb);
     const float c = a < f32(eps_b) ? f32(eps_b) : a;        // clamp_min(1e-6) in bf16
     const float r = rf(std::sqrt(c));
@@ -281,10 +295,10 @@ inline PleTrace ple_block(uint16_t* H, const float* kv, const float* wk, const f
     t.s[s] = sb;
     t.gate[s] = g;
     t.sg[s] = sg;
-    for (uint32_t k = 0; k < kHidden; ++k) gated[s * kHidden + k] = rne(sg * rf(kv[kHcN + k]));
+    for (uint32_t k = 0; k < hidden; ++k) gated[s * hidden + k] = rne(sg * rf(kv[hcn + k]));
   }
-  grouped_norm(gated.data(), wc, gatedn.data());
-  for (uint32_t c = 0; c < kHcN; ++c) {
+  grouped_norm(gated.data(), wc, gatedn.data(), hidden);
+  for (uint32_t c = 0; c < hcn; ++c) {
     const float xs[4] = {hist[0] ? f32(hist[0][c]) : 0.0f, hist[1] ? f32(hist[1][c]) : 0.0f,
                          hist[2] ? f32(hist[2][c]) : 0.0f, f32(gatedn[c])};
     float acc = 0.0f;
@@ -312,71 +326,79 @@ inline void rope64_bf16(const uint16_t* n, const float* cs, uint32_t dim, uint16
     out[i] = rne(rf(f32(n[i]) * c) + rf(rot * s));
   }
 }
-// The 128-dim head norm of q4_qsa_prep: 128 lanes each x_i^2 (a plain multiply), the tree 64 .. 1.
-inline float rstd128(const float* x) {
-  float red[kIdxDim];
-  for (uint32_t i = 0; i < kIdxDim; ++i) red[i] = x[i] * x[i];
-  for (uint32_t stride = kIdxDim / 2; stride > 0; stride >>= 1)
+// The indexer's head width: Flash-Next's 128, or a shape set's (q4_qsa.cl IDX_DIM: 128 or 256). Every function below
+// takes it as `dim` (default 128) and keeps Flash-Next's arithmetic at 128.
+constexpr uint32_t kIdxDimMax = 256;
+// The head norm of q4_qsa_prep: `dim` lanes each x_i^2 (a plain multiply), the tree dim / 2 .. 1.
+inline float rstd_idx(const float* x, uint32_t dim = kIdxDim) {
+  float red[kIdxDimMax] = {};
+  for (uint32_t i = 0; i < dim; ++i) red[i] = x[i] * x[i];
+  for (uint32_t stride = dim / 2; stride > 0; stride >>= 1)
     for (uint32_t i = 0; i < stride; ++i) red[i] += red[i + stride];
-  return 1.0f / std::sqrt(red[0] / float(kIdxDim) + kEps);
+  return 1.0f / std::sqrt(red[0] / float(dim) + kEps);
 }
-// The indexer's query heads at the row's position: q [4][128] bf16 values (q4_qsa_prep heads 0..3).
-inline void qsa_q(const float* idx_f32, const float* wq, const float* cs, float* q) {
-  for (uint32_t h = 0; h < kIdxHeads; ++h) {
-    float x[kIdxDim];
-    uint16_t n[kIdxDim], o[kIdxDim];
-    for (uint32_t i = 0; i < kIdxDim; ++i) x[i] = rf(idx_f32[h * kIdxDim + i]);
-    const float rstd = rstd128(x);
-    for (uint32_t i = 0; i < kIdxDim; ++i) n[i] = norm_elem(x[i], rstd, wq[i]);
-    rope64_bf16(n, cs, kIdxDim, o);
-    for (uint32_t i = 0; i < kIdxDim; ++i) q[h * kIdxDim + i] = f32(o[i]);
+// (float) math.sqrt(dim): torch's divisor of the score
+inline float sqrt_idx(uint32_t dim) { return dim == kIdxDim ? kSqrtIdx : float(std::sqrt(double(dim))); }
+// The indexer's query heads at the row's position: q [heads][dim] bf16 values (q4_qsa_prep's query work-groups).
+inline void qsa_q(const float* idx_f32, const float* wq, const float* cs, float* q, uint32_t heads = kIdxHeads,
+                  uint32_t dim = kIdxDim) {
+  for (uint32_t h = 0; h < heads; ++h) {
+    float x[kIdxDimMax];
+    uint16_t n[kIdxDimMax], o[kIdxDimMax];
+    for (uint32_t i = 0; i < dim; ++i) x[i] = rf(idx_f32[h * dim + i]);
+    const float rstd = rstd_idx(x, dim);
+    for (uint32_t i = 0; i < dim; ++i) n[i] = norm_elem(x[i], rstd, wq[i]);
+    rope64_bf16(n, cs, dim, o);
+    for (uint32_t i = 0; i < dim; ++i) q[h * dim + i] = f32(o[i]);
   }
 }
-// The raw key of a row: rne(idx_f32[512 .. 640)).
-inline void qsa_raw_key(const float* idx_f32, uint16_t* raw) {
-  for (uint32_t i = 0; i < kIdxDim; ++i) raw[i] = rne(idx_f32[kIdxHeads * kIdxDim + i]);
+// The raw key of a row: rne(idx_f32[heads x dim ..)) (after `heads` query heads).
+inline void qsa_raw_key(const float* idx_f32, uint16_t* raw, uint32_t heads = kIdxHeads, uint32_t dim = kIdxDim) {
+  for (uint32_t i = 0; i < dim; ++i) raw[i] = rne(idx_f32[heads * dim + i]);
 }
 // A complete block's compressed key from its 4 raw keys (positions 4b .. 4b + 3): the fp32 mean
 // (((k0 + k1) + k2) + k3) / 4 -> bf16 -> k_layernorm -> RoPE at 4b (`cs` its table row).
-inline void qsa_block_key(const uint16_t* const raw[4], const float* wk, const float* cs, uint16_t* key) {
-  float x[kIdxDim];
-  uint16_t n[kIdxDim];
-  for (uint32_t i = 0; i < kIdxDim; ++i)
+inline void qsa_block_key(const uint16_t* const raw[4], const float* wk, const float* cs, uint16_t* key,
+                          uint32_t dim = kIdxDim) {
+  float x[kIdxDimMax];
+  uint16_t n[kIdxDimMax];
+  for (uint32_t i = 0; i < dim; ++i)
     x[i] = rf((((f32(raw[0][i]) + f32(raw[1][i])) + f32(raw[2][i])) + f32(raw[3][i])) / 4.0f);
-  const float rstd = rstd128(x);
-  for (uint32_t i = 0; i < kIdxDim; ++i) n[i] = norm_elem(x[i], rstd, wk[i]);
-  rope64_bf16(n, cs, kIdxDim, key);
+  const float rstd = rstd_idx(x, dim);
+  for (uint32_t i = 0; i < dim; ++i) n[i] = norm_elem(x[i], rstd, wk[i]);
+  rope64_bf16(n, cs, dim, key);
 }
-// A block's score: sum_h relu(sum_i q[h][i] k[i]) / sqrt(128): each head's dot one fma chain (i ascending -
+// A block's score: sum_h relu(sum_i q[h][i] k[i]) / sqrt(dim): each head's dot one fma chain (i ascending -
 // bf16 x bf16 products are exact, so contraction-proof), relu (+0 for any non-positive), the heads
-// ((r0 + r1) + r2) + r3, then the division.
-inline float qsa_score(const float* q, const uint16_t* key) {
-  float r[kIdxHeads];
-  for (uint32_t h = 0; h < kIdxHeads; ++h) {
+// ((r0 + r1) + r2) + r3 (a left fold: more heads extend it), then the division.
+inline float qsa_score(const float* q, const uint16_t* key, uint32_t heads = kIdxHeads, uint32_t dim = kIdxDim) {
+  float s = 0.0f;
+  for (uint32_t h = 0; h < heads; ++h) {
     float a = 0.0f;
-    for (uint32_t i = 0; i < kIdxDim; ++i) a = std::fma(q[h * kIdxDim + i], f32(key[i]), a);
-    r[h] = a > 0.0f ? a : 0.0f;
+    for (uint32_t i = 0; i < dim; ++i) a = std::fma(q[h * dim + i], f32(key[i]), a);
+    const float r = a > 0.0f ? a : 0.0f;
+    s = h == 0 ? r : s + r;
   }
-  return (((r[0] + r[1]) + r[2]) + r[3]) / kSqrtIdx;
+  return s / sqrt_idx(dim);
 }
-// q4_qsa.cl's QSA_I4H form (the plain 128-point Hadamard first). One vector of bf16 values ->
-// 64 nibble bytes (element 2j the low nibble of byte j) and two group scales: amax / 7, codes clamp(rint(y / s)).
+// q4_qsa.cl's QSA_I4H form (the plain dim-point Hadamard first). One vector of bf16 values ->
+// dim / 2 nibble bytes (element 2j the low nibble of byte j) and dim / 64 group scales: amax / 7, codes clamp(rint(y / s)).
 constexpr uint32_t kI4Group = 64, kI4Nib = kIdxDim / 2;
-inline void qsa_fwht128(float* x) {   // stages h = 1 .. 64 ascending, (i, i + h) -> (a + c, a - c)
-  for (uint32_t h = 1; h < kIdxDim; h <<= 1)
-    for (uint32_t i = 0; i < kIdxDim; ++i)
+inline void qsa_fwht(float* x, uint32_t dim = kIdxDim) {   // stages h = 1 .. dim / 2 ascending, (i, i + h) -> (a + c, a - c)
+  for (uint32_t h = 1; h < dim; h <<= 1)
+    for (uint32_t i = 0; i < dim; ++i)
       if ((i & h) == 0) {
         const float a = x[i], c = x[i | h];
         x[i] = a + c;
         x[i | h] = a - c;
       }
 }
-inline void qsa_i4_pack(const float* in, uint8_t* nib, float* sc) {
-  float y[kIdxDim];
-  std::copy(in, in + kIdxDim, y);
-  qsa_fwht128(y);
-  int8_t code[kIdxDim];
-  for (uint32_t g = 0; g < kIdxDim / kI4Group; ++g) {
+inline void qsa_i4_pack(const float* in, uint8_t* nib, float* sc, uint32_t dim = kIdxDim) {
+  float y[kIdxDimMax];
+  std::copy(in, in + dim, y);
+  qsa_fwht(y, dim);
+  int8_t code[kIdxDimMax];
+  for (uint32_t g = 0; g < dim / kI4Group; ++g) {
     float amax = 0.0f;
     for (uint32_t i = g * kI4Group; i < (g + 1) * kI4Group; ++i) amax = std::fmax(amax, std::fabs(y[i]));
     const float s = amax / 7.0f;
@@ -384,46 +406,53 @@ inline void qsa_i4_pack(const float* in, uint8_t* nib, float* sc) {
     for (uint32_t i = g * kI4Group; i < (g + 1) * kI4Group; ++i)
       code[i] = s == 0.0f ? 0 : int8_t(std::clamp(std::nearbyint(y[i] / s), -7.0f, 7.0f));
   }
-  for (uint32_t j = 0; j < kI4Nib; ++j) nib[j] = uint8_t((code[2 * j] & 15) | ((code[2 * j + 1] & 15) << 4));
+  for (uint32_t j = 0; j < dim / 2; ++j) nib[j] = uint8_t((code[2 * j] & 15) | ((code[2 * j + 1] & 15) << 4));
 }
 inline int32_t i4_at(const uint8_t* nib, uint32_t i) {
   const int32_t v = (nib[i / 2] >> (4 * (i & 1))) & 15;
   return v >= 8 ? v - 16 : v;
 }
-// The query heads [4][128] (qsa_q's) -> idx_q's row footprint: nibbles [4][64], then fp32 scales [4][2].
-inline void qsa_q_i4(const float* q, uint8_t* row) {
-  for (uint32_t h = 0; h < kIdxHeads; ++h) {
-    float sc[2];
-    qsa_i4_pack(q + h * kIdxDim, row + h * kI4Nib, sc);
-    std::memcpy(row + kIdxHeads * kI4Nib + h * 8, sc, 8);
+// The bytes of an idx_keys slot: nibbles, then the groups' fp32 scales (72 at 128, 144 at 256).
+inline uint32_t qsa_key_slot(uint32_t dim = kIdxDim) { return dim / 2 + 4 * (dim / kI4Group); }
+// The query heads [heads][dim] (qsa_q's) -> idx_q's row footprint: nibbles [heads][dim / 2], then fp32 scales
+// [heads][dim / 64].
+inline void qsa_q_i4(const float* q, uint8_t* row, uint32_t heads = kIdxHeads, uint32_t dim = kIdxDim) {
+  const uint32_t G = dim / kI4Group;
+  for (uint32_t h = 0; h < heads; ++h) {
+    float sc[kIdxDimMax / kI4Group];
+    qsa_i4_pack(q + h * dim, row + h * (dim / 2), sc, dim);
+    std::memcpy(row + heads * (dim / 2) + h * G * 4, sc, G * 4);
   }
 }
-// A compressed key (bf16, qsa_block_key's) -> its idx_keys slot's first 72 bytes: nibbles [64], fp32 scales [2].
-inline void qsa_key_i4(const uint16_t* key, uint8_t* slot) {
-  float x[kIdxDim], sc[2];
-  for (uint32_t i = 0; i < kIdxDim; ++i) x[i] = f32(key[i]);
-  qsa_i4_pack(x, slot, sc);
-  std::memcpy(slot + kI4Nib, sc, 8);
+// A compressed key (bf16, qsa_block_key's) -> its idx_keys slot: nibbles [dim / 2], fp32 scales [dim / 64].
+inline void qsa_key_i4(const uint16_t* key, uint8_t* slot, uint32_t dim = kIdxDim) {
+  float x[kIdxDimMax], sc[kIdxDimMax / kI4Group];
+  for (uint32_t i = 0; i < dim; ++i) x[i] = f32(key[i]);
+  qsa_i4_pack(x, slot, sc, dim);
+  std::memcpy(slot + dim / 2, sc, (dim / kI4Group) * 4);
 }
-// A block's score from the packed row and slot: per head the exact group dots d0, d1,
-// ((float)d0 x (sq0 x sk0)) + ((float)d1 x (sq1 x sk1)) x 2^-7, relu, the left fold, / sqrt(128).
-inline float qsa_score_i4(const uint8_t* row, const uint8_t* slot) {
-  float ks[2], s = 0.0f;
-  std::memcpy(ks, slot + kI4Nib, 8);
-  for (uint32_t h = 0; h < kIdxHeads; ++h) {
-    float qs[2];
-    std::memcpy(qs, row + kIdxHeads * kI4Nib + h * 8, 8);
-    int32_t d[2] = {0, 0};
-    for (uint32_t i = 0; i < kIdxDim; ++i) d[i / kI4Group] += i4_at(row + h * kI4Nib, i) * i4_at(slot, i);
-    float a0 = qs[0] * ks[0];
-    a0 = float(d[0]) * a0;
-    float a1 = qs[1] * ks[1];
-    a1 = float(d[1]) * a1;
-    float a = a0 + a1;
-    a = a * 0.0078125f;
+// A block's score from the packed row and slot: per head the exact group dots d_g, the left fold of
+// (float)d_g x (sq_g x sk_g) over the groups ((d0 term) + (d1 term) at 128), x 2^-log2(dim), relu, the left fold over
+// the heads, / sqrt(dim).
+inline float qsa_score_i4(const uint8_t* row, const uint8_t* slot, uint32_t heads = kIdxHeads, uint32_t dim = kIdxDim) {
+  const uint32_t G = dim / kI4Group;
+  float ks[kIdxDimMax / kI4Group], s = 0.0f;
+  std::memcpy(ks, slot + dim / 2, G * 4);
+  for (uint32_t h = 0; h < heads; ++h) {
+    float qs[kIdxDimMax / kI4Group];
+    std::memcpy(qs, row + heads * (dim / 2) + h * G * 4, G * 4);
+    int32_t d[kIdxDimMax / kI4Group] = {};
+    for (uint32_t i = 0; i < dim; ++i) d[i / kI4Group] += i4_at(row + h * (dim / 2), i) * i4_at(slot, i);
+    float a = 0.0f;
+    for (uint32_t g = 0; g < G; ++g) {
+      float ag = qs[g] * ks[g];
+      ag = float(d[g]) * ag;
+      a = g == 0 ? ag : a + ag;
+    }
+    a = a * (1.0f / float(dim));
     s += a > 0.0f ? a : 0.0f;
   }
-  return s / kSqrtIdx;
+  return s / sqrt_idx(dim);
 }
 // The selection of row p over its n = (p + 1) / 4 complete blocks' scores: n <= 512
 // selects everything - the list 0 .. p; else the top 512 by (score desc, block asc) - EXACT ties to the lower
@@ -495,73 +524,76 @@ inline EagerHead qsa_attn_eager(const float* attn_q, const float* attn_gate, con
 }
 // The same attention in fp64 without the gate (flash's tolerance reference: o before rounding).
 inline std::vector<double> qsa_attn_fp64(const float* attn_q, const uint16_t* kv_k, const uint16_t* kv_v,
-                                         const uint32_t* list, uint32_t count, uint32_t h) {
-  const uint32_t j = h / kGqa;
+                                         const uint32_t* list, uint32_t count, uint32_t h, const Shape& z = Shape{}) {
+  const uint32_t j = h / z.gqa();
   std::vector<double> sc(count);
   double mx = -INFINITY;
   for (uint32_t i = 0; i < count; ++i) {
-    const uint16_t* k = kv_k + (size_t(list[i]) * kKvHeads + j) * kHd;
+    const uint16_t* k = kv_k + (size_t(list[i]) * z.kv_heads + j) * kHd;
     double a = 0;
     for (uint32_t d = 0; d < kHd; ++d) a += double(attn_q[h * kHd + d]) * f32(k[d]);
     sc[i] = a * kAttnScale;
     mx = std::max(mx, sc[i]);
   }
-  double z = 0;
-  for (double& s : sc) z += (s = std::exp(s - mx));
+  double sum = 0;
+  for (double& s : sc) sum += (s = std::exp(s - mx));
   std::vector<double> o(kHd, 0.0);
   for (uint32_t i = 0; i < count; ++i)
-    for (uint32_t d = 0; d < kHd; ++d) o[d] += sc[i] / z * f32(kv_v[(size_t(list[i]) * kKvHeads + j) * kHd + d]);
+    for (uint32_t d = 0; d < kHd; ++d) o[d] += sc[i] / sum * f32(kv_v[(size_t(list[i]) * z.kv_heads + j) * kHd + d]);
   return o;
 }
 
 // --- the MoE (grouped_mm) -----------------------------------------------------------------
 struct Route {
-  uint32_t ids[kTopK] = {};   // rank order: descending p, exact ties to the lower id
-  float w[kTopK] = {};        // rne(p_k / sum_k p_k), bf16 values
-  float p[kTopK] = {};
-  float p10 = 0, p11 = 0;     // p of rank 9 and rank 10 (the first not taken)
-  float sg = 0;               // rne(sigmoid(rne(logit[512])))
+  uint32_t k = kTopK;         // the top-k (a shape set's; at most 15, the route row's ids)
+  uint32_t ids[16] = {};      // rank order: descending p, exact ties to the lower id
+  float w[16] = {};           // rne(p_k / sum_k p_k), bf16 values
+  float p[16] = {};
+  float p10 = 0, p11 = 0;     // p of rank k - 1 and rank k (the first not taken)
+  float sg = 0;               // rne(sigmoid(rne(logit[E])))
 };
 // q4_route over one row of the router GEMV's fp32 output [528]: l = rf(logits) (the linear's bf16 output);
 // mx exact; ex = exp_torch(l - mx); the sum a pairwise tree over 512 (stride 256 .. 1); p = ex / sum; rank by
-// (p desc, id asc); s10 = sum_{k < 10} p_k ascending k; w_k = rf(p_k / s10); the shared gate.
-inline Route route(const float* logits) {
-  std::vector<float> l(kExperts), ex(kExperts), red(kExperts), p(kExperts);
-  for (uint32_t e = 0; e < kExperts; ++e) l[e] = rf(logits[e]);
+// (p desc, id asc); s10 = sum_{k < 10} p_k ascending k; w_k = rf(p_k / s10); the shared gate. E experts, top K
+// (a shape set's: 256 / 8 at q4m - the same chain, the tree over E).
+inline Route route(const float* logits, uint32_t E = kExperts, uint32_t K = kTopK) {
+  std::vector<float> l(E), ex(E), red(E), p(E);
+  for (uint32_t e = 0; e < E; ++e) l[e] = rf(logits[e]);
   float mx = l[0];
-  for (uint32_t e = 1; e < kExperts; ++e) mx = std::fmax(mx, l[e]);
-  for (uint32_t e = 0; e < kExperts; ++e) red[e] = ex[e] = exp_torch(l[e] - mx);
-  for (uint32_t stride = kExperts / 2; stride > 0; stride >>= 1)
+  for (uint32_t e = 1; e < E; ++e) mx = std::fmax(mx, l[e]);
+  for (uint32_t e = 0; e < E; ++e) red[e] = ex[e] = exp_torch(l[e] - mx);
+  for (uint32_t stride = E / 2; stride > 0; stride >>= 1)
     for (uint32_t e = 0; e < stride; ++e) red[e] += red[e + stride];
-  for (uint32_t e = 0; e < kExperts; ++e) p[e] = ex[e] / red[0];
-  std::vector<uint32_t> top(kTopK + 1);
-  std::vector<float> tp(kTopK + 1, 0.0f);
-  for (uint32_t k = 0; k <= kTopK; ++k) top[k] = k;
-  for (uint32_t e = 0; e < kExperts; ++e) {
+  for (uint32_t e = 0; e < E; ++e) p[e] = ex[e] / red[0];
+  std::vector<uint32_t> top(K + 1);
+  std::vector<float> tp(K + 1, 0.0f);
+  for (uint32_t k = 0; k <= K; ++k) top[k] = k;
+  for (uint32_t e = 0; e < E; ++e) {
     uint32_t rank = 0;
-    for (uint32_t j = 0; j < kExperts; ++j) rank += (p[j] > p[e] || (p[j] == p[e] && j < e)) ? 1u : 0u;
-    if (rank <= kTopK) {
+    for (uint32_t j = 0; j < E; ++j) rank += (p[j] > p[e] || (p[j] == p[e] && j < e)) ? 1u : 0u;
+    if (rank <= K) {
       top[rank] = e;
       tp[rank] = p[e];
     }
   }
   Route r;
+  r.k = K;
   float s10 = 0.0f;
-  for (uint32_t k = 0; k < kTopK; ++k) s10 += tp[k];
-  for (uint32_t k = 0; k < kTopK; ++k) {
+  for (uint32_t k = 0; k < K; ++k) s10 += tp[k];
+  for (uint32_t k = 0; k < K; ++k) {
     r.ids[k] = top[k];
     r.p[k] = tp[k];
     r.w[k] = rf(tp[k] / s10);
   }
-  r.p10 = tp[kTopK - 1];
-  r.p11 = tp[kTopK];
-  r.sg = rf(sigmoid_t(rf(logits[kExperts])));
+  r.p10 = tp[K - 1];
+  r.p11 = tp[K];
+  r.sg = rf(sigmoid_t(rf(logits[E])));
   return r;
 }
 // The route row q4_route writes.
 inline std::vector<uint32_t> route_row(const Route& r) {
   std::vector<uint32_t> w(kWords, 0u);
-  for (uint32_t k = 0; k < kTopK; ++k) {
+  for (uint32_t k = 0; k < r.k; ++k) {
     w[kIds + k] = r.ids[k];
     w[kWeights + k] = as_u32(r.w[k]);
   }
@@ -603,8 +635,8 @@ inline float split_dot(const uint32_t* blk, uint32_t K, uint32_t n, const uint16
 }
 
 // u32 words of one expert's layout-1 blocks (loader/qwen4exp_layout.h: 1,740,800 B and 870,400 B).
-inline size_t gate_up_block_words() { return size_t(2 * kInter / 16) * (kHidden / 64) * 136; }
-inline size_t down_block_words() { return size_t(kHidden / 16) * (kInter / 64) * 136; }
+inline size_t gate_up_block_words(const Shape& z = Shape{}) { return size_t(2 * z.inter / 16) * (z.hidden / 64) * 136; }
+inline size_t down_block_words(const Shape& z = Shape{}) { return size_t(z.hidden / 16) * (z.inter / 64) * 136; }
 // One bf16-tiled column n ({K, N} gemv_bf16 tiles) over `ks` K slices, each ascending, the pairwise tree.
 inline float bf16_split_dot(const uint16_t* tiles, uint32_t K, uint32_t n, const uint16_t* x, uint32_t ks) {
   const uint32_t K8 = K / 8, per = K8 / ks;
@@ -627,69 +659,93 @@ inline uint16_t silu_up(float gate_sum, float up_sum) {
 // h [11][640] bf16: slot k < 10 the routed expert ids[k] (layout-1 blocks at gu + id x the block), slot 10 the
 // shared expert: int4 layout-1 (sh_gu4) or bf16 tiles {2560, 1280} gate||up interleave16 (sh_gub).
 inline std::vector<uint16_t> gate_up(const uint32_t* ids, const uint16_t* x, const uint32_t* gu, const uint32_t* sh_gu4,
-                                     const uint16_t* sh_gub, uint32_t up_ks) {
-  std::vector<uint16_t> h(size_t(kSlots) * kInter);
-  for (uint32_t slot = 0; slot < kSlots; ++slot)
-    for (uint32_t i = 0; i < kInter; ++i) {
+                                     const uint16_t* sh_gub, uint32_t up_ks, const Shape& z = Shape{}) {
+  std::vector<uint16_t> h(size_t(z.slots()) * z.inter);
+  for (uint32_t slot = 0; slot < z.slots(); ++slot)
+    for (uint32_t i = 0; i < z.inter; ++i) {
       const uint32_t gc = moe_ref::gate_col(i), uc = moe_ref::up_col(i);
       float g, u;
-      if (slot < kTopK || sh_gu4) {
-        const uint32_t* blk = slot < kTopK ? gu + ids[slot] * gate_up_block_words() : sh_gu4;
-        g = split_dot(blk, kHidden, gc, x, up_ks);
-        u = split_dot(blk, kHidden, uc, x, up_ks);
+      if (slot < z.top_k || sh_gu4) {
+        const uint32_t* blk = slot < z.top_k ? gu + ids[slot] * gate_up_block_words(z) : sh_gu4;
+        g = split_dot(blk, z.hidden, gc, x, up_ks);
+        u = split_dot(blk, z.hidden, uc, x, up_ks);
       } else {
-        g = bf16_split_dot(sh_gub, kHidden, gc, x, up_ks);
-        u = bf16_split_dot(sh_gub, kHidden, uc, x, up_ks);
+        g = bf16_split_dot(sh_gub, z.hidden, gc, x, up_ks);
+        u = bf16_split_dot(sh_gub, z.hidden, uc, x, up_ks);
       }
-      h[size_t(slot) * kInter + i] = silu_up(g, u);
+      h[size_t(slot) * z.inter + i] = silu_up(g, u);
     }
   return h;
 }
 // q4_moe_down's epilogue for one hidden column: down[11] the fp32 down sums (slot order, the shared last):
 //   r = sum_k f32(rne(f32(rne(down_k)) · w_k)) in fp32, k ascending (the rank order), r_b = rne(r);
 //   sh_b = rne(f32(rne(down_10)) · sg); y = rne(f32(r_b) + f32(sh_b))       NOT folded into H
-inline uint16_t combine(const float* down, const float* w, float sg) {
+inline uint16_t combine(const float* down, const float* w, float sg, uint32_t top_k = kTopK) {
 #if defined(__clang__)  // g++ does not know the pragma and needs none (ISO -std=c++17: -ffp-contract=off)
 #pragma STDC FP_CONTRACT OFF
 #endif
   float sum = 0.0f;
-  for (uint32_t k = 0; k < kTopK; ++k) {
+  for (uint32_t k = 0; k < top_k; ++k) {
     const float t = rf(rf(down[k]) * w[k]);
     sum = sum + t;
   }
   const uint16_t r_b = rne(sum);
-  const uint16_t sh_b = rne(rf(down[kTopK]) * sg);
+  const uint16_t sh_b = rne(rf(down[top_k]) * sg);
   return rne(f32(r_b) + f32(sh_b));
 }
 // y [2560] bf16.
 inline std::vector<uint16_t> down(const uint32_t* ids, const float* w, float sg, const std::vector<uint16_t>& h,
-                                  const uint32_t* dn, const uint32_t* sh_dn4, const uint16_t* sh_dnb, uint32_t dn_ks) {
-  std::vector<uint16_t> out(kHidden);
-  float d[kSlots];
-  for (uint32_t n = 0; n < kHidden; ++n) {
-    for (uint32_t slot = 0; slot < kSlots; ++slot) {
-      const uint16_t* hs = h.data() + size_t(slot) * kInter;
-      if (slot < kTopK)
-        d[slot] = split_dot(dn + ids[slot] * down_block_words(), kInter, n, hs, dn_ks);
+                                  const uint32_t* dn, const uint32_t* sh_dn4, const uint16_t* sh_dnb, uint32_t dn_ks,
+                                  const Shape& z = Shape{}) {
+  std::vector<uint16_t> out(z.hidden);
+  float d[16];
+  for (uint32_t n = 0; n < z.hidden; ++n) {
+    for (uint32_t slot = 0; slot < z.slots(); ++slot) {
+      const uint16_t* hs = h.data() + size_t(slot) * z.inter;
+      if (slot < z.top_k)
+        d[slot] = split_dot(dn + ids[slot] * down_block_words(z), z.inter, n, hs, dn_ks);
       else
-        d[slot] = sh_dn4 ? split_dot(sh_dn4, kInter, n, hs, dn_ks) : bf16_split_dot(sh_dnb, kInter, n, hs, dn_ks);
+        d[slot] = sh_dn4 ? split_dot(sh_dn4, z.inter, n, hs, dn_ks) : bf16_split_dot(sh_dnb, z.inter, n, hs, dn_ks);
     }
-    out[n] = combine(d, w, sg);
+    out[n] = combine(d, w, sg, z.top_k);
   }
   return out;
+}
+
+// --- the MTP head's fusion (q4_mtp.cl) ------------------------------------------------------------------------
+// q4_mtp_norm for one row: xe = rne(e x rstd_e x w_e) over the embedding row e [hidden]; xh = rne(R x rstd x w_h)
+// over the row's whole 4-stream R [4 x hidden] (one rstd: vLLM's one norm over hc x H); every rstd q4_hc's (256
+// lanes, fma, the tree).
+inline void mtp_norm(const uint16_t* R, const uint16_t* e, const float* w_e, const float* w_h, uint16_t* xe, uint16_t* xh,
+                     const Shape& z = Shape{}) {
+  std::vector<float> v(z.hc_n());
+  for (uint32_t k = 0; k < z.hidden; ++k) v[k] = f32(e[k]);
+  const float re = rstd_tree(v.data(), z.hidden, 256);
+  for (uint32_t k = 0; k < z.hidden; ++k) xe[k] = norm_elem(v[k], re, w_e[k]);
+  for (uint32_t c = 0; c < z.hc_n(); ++c) v[c] = f32(R[c]);
+  const float rh = rstd_tree(v.data(), z.hc_n(), 256);
+  for (uint32_t c = 0; c < z.hc_n(); ++c) xh[c] = norm_elem(v[c], rh, w_h[c]);
+}
+// q4_mtp_fuse for one row: H[s x hidden + k] = rne(rf(fh[s][k]) + rf(fe[k])).
+inline void mtp_fuse(const float* fe, const float* fh, uint16_t* H, const Shape& z = Shape{}) {
+  for (uint32_t s = 0; s < kHc; ++s)
+    for (uint32_t k = 0; k < z.hidden; ++k) H[s * z.hidden + k] = rne(rf(fh[size_t(s) * z.hidden + k]) + rf(fe[k]));
 }
 
 // --- the GDN gated head with the sigmoid gate (prep_gated_head _SIG) ----------------------------------
 // prep_ref::gated_head's chain with the last factor sigmoid(z) = 1 / (1 + exp_torch(-z)):
 //   o_b = rne(gdn_o); z_b = rne(qkvz[Z_OFF + h·128 + i]) (S 1); var: 128 lanes o_f^2 (plain), the tree;
 //   n_b = rne(o_f · (1 / sqrt(var + eps))); t_b = rne(f32(w) · f32(n_b)); out = rne(f32(t_b) · sigmoid(f32(z_b)))
-inline void gated_head_sig(const float* qkvz, const float* gdn_o, const uint16_t* gated_w, uint16_t* out) {
-  for (uint32_t h = 0; h < kGdnHeads; ++h) {
+// (z: the GDN heads; z's offset in qkv||z is the q || k || v rows, (2 k + v) x 128)
+inline void gated_head_sig(const float* qkvz, const float* gdn_o, const uint16_t* gated_w, uint16_t* out,
+                           const Shape& z = Shape{}) {
+  const uint32_t z_off = (2 * z.gdn_k + z.gdn_v) * kGdnHd;
+  for (uint32_t h = 0; h < z.gdn_v; ++h) {
     float red[kGdnHd];
     uint16_t o_b[kGdnHd], z_b[kGdnHd];
     for (uint32_t i = 0; i < kGdnHd; ++i) {
       o_b[i] = rne(gdn_o[h * kGdnHd + i]);
-      z_b[i] = rne(qkvz[kZOff + h * kGdnHd + i]);
+      z_b[i] = rne(qkvz[z_off + h * kGdnHd + i]);
       red[i] = f32(o_b[i]) * f32(o_b[i]);
     }
     for (uint32_t stride = kGdnHd / 2; stride > 0; stride >>= 1)

@@ -35,6 +35,8 @@ struct Options {
   uint32_t pf_rows = runtime::qwen4exp::kPfC;   // the prefill scratch's chunk rows (Q4LoadedModel::pf_rows)
   bool kv8 = false;     // the int8 KV cache (--kv-cache int8, Qwen4ExpDesc::kv8)
   uint32_t seqs = 1;    // the requests' state the engine holds (Qwen4ExpDesc::seqs)
+  uint32_t pool_pages = 0;   // with seqs > 1, the KV page pool's pages (Qwen4ExpDesc::pool_pages; 0: the default)
+  const runtime::qwen4exp::ExpertTier* tier = nullptr;   // the expert tier (null: every expert resident)
   bool pf_int8 = false; // the l0-int8 prompt pass (--prefill-backend l0-int8, Qwen4ExpDesc::pf_int8)
 };
 
@@ -44,8 +46,8 @@ struct Rig {
   std::unique_ptr<runtime::qwen4exp::Qwen4ExpEngine> eng;
 };
 
-// The snapshot `arg` resolves to when it is a qwen4_exp checkpoint WITH its PLE int8 file, else "" (the caller
-// SKIPs, 77) - `why` says what was missing.
+// The snapshot `arg` resolves to when it is a qwen4_exp checkpoint WITH its PLE int8 file (a model with PLE layers),
+// else "" (the caller SKIPs, 77) - `why` says what was missing.
 inline std::string qwen4exp_snapshot(const std::string& arg, std::string* why = nullptr) {
   try {
     const std::string s = loader::resolve_snapshot(arg);
@@ -53,7 +55,8 @@ inline std::string qwen4exp_snapshot(const std::string& arg, std::string* why = 
       if (why) *why = s + " is not model_type qwen4_exp";
       return "";
     }
-    loader::q4_ple_dir(s);   // throws naming the converter's command when the PLE file is absent
+    if (loader::qwen4exp_checkpoint_desc(s).has_ple())
+      loader::q4_ple_dir(s);   // throws naming the converter's command when the PLE file is absent
     return s;
   } catch (const std::exception& e) {
     if (why) *why = e.what();
@@ -81,7 +84,7 @@ inline void build(Rig& r, const std::string& snap, const Options& o) {
   const model::Q4Placement p = placement(d, o);
   loader::Q4LoadedModel m = loader::load_qwen4exp(r.ctx, snap, o.max_len, p,
                                                   o.int8_head ? loader::LmHeadForm::Int8 : loader::LmHeadForm::Checkpoint,
-                                                  o.layers, o.mtp, nullptr, nullptr, o.pf_rows, o.kv8, false, o.pf_int8);
+                                                  o.layers, o.mtp, o.tier, nullptr, o.pf_rows, o.kv8, false, o.pf_int8);
   runtime::PipelineOptions po;
   po.timeout_ms = o.timeout_ms;
   po.prefill_timeout_ms = o.prefill_timeout_ms;
@@ -90,6 +93,7 @@ inline void build(Rig& r, const std::string& snap, const Options& o) {
   cap.force_per_row_moe = o.per_row_moe;
   cap.eight_rows = o.eight_rows;
   m.desc.seqs = o.seqs;
+  m.desc.pool_pages = o.pool_pages;
   r.eng = std::make_unique<runtime::qwen4exp::Qwen4ExpEngine>(r.ctx, std::move(m), o.max_len, o.debug_tap, po, cap);
 }
 

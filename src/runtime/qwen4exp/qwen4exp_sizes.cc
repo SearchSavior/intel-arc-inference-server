@@ -11,7 +11,6 @@
 
 #include "kernels/prefill/pf_kernels.h"
 #include "kernels/qwen4exp_kernels.h"
-#include "kernels/qwen4exp_kernels.h"
 #include "loader/qwen4exp_layout.h"
 #include "runtime/control.h"
 #include "runtime/prefill/gemm_l0.h"
@@ -44,6 +43,14 @@ size_t qsa_state_per_layer(const model::Qwen4ExpDesc& d, uint32_t max_len) {
          size_t(max_len / d.idx_compress) * idx_key_slot_bytes(d) +
          size_t(kIdxTail) * d.idx_dim * 2;
 }
+// A QSA layer's bytes for every request: each one's at max_len, or with several requests the pool's rows of K / V,
+// scales and keys and each one's tail ring.
+size_t qsa_layer_state(const model::Qwen4ExpDesc& d, uint32_t max_len) {
+  if (!pooled(d)) return d.seqs * qsa_state_per_layer(d, max_len);
+  const size_t rows = pool_rows(d, max_len);
+  return rows * 2 * (kv_row_bytes(d) + kv_scale_row_bytes(d)) + rows / d.idx_compress * idx_key_slot_bytes(d) +
+         size_t(d.seqs) * kIdxTail * d.idx_dim * 2;
+}
 
 std::string gb(size_t b) {
   std::string s;
@@ -64,9 +71,11 @@ PersistentSizes persistent_sizes(const model::Qwen4ExpDesc& d, const model::Q4Pl
   const uint32_t qsa = count_qsa(d, p.first(dev), p.end(dev)), gdn = p.count(dev) - qsa;
   PersistentSizes s;
   s.control = sizeof(Control);
-  s.kv = line(size_t(qsa) * max_len * 2 * kv_row_bytes(d));
-  s.kv_scale = line(size_t(qsa) * max_len * 2 * kv_scale_row_bytes(d));
-  s.idx_keys = line(size_t(qsa) * (max_len / d.idx_compress) * idx_key_slot_bytes(d));
+  // several requests: the K / V, scales and keys are the pool's (pool_sizes)
+  const size_t own = pooled(d) ? 0 : qsa;
+  s.kv = line(own * max_len * 2 * kv_row_bytes(d));
+  s.kv_scale = line(own * max_len * 2 * kv_scale_row_bytes(d));
+  s.idx_keys = line(own * (max_len / d.idx_compress) * idx_key_slot_bytes(d));
   s.idx_tail = line(size_t(qsa) * kIdxTail * d.idx_dim * 2);
   s.gdn_state = line(size_t(gdn) * gdn_state_bytes_per_layer(d));
   s.conv_ring = line(size_t(gdn) * conv_ring_bytes_per_layer(d));
@@ -82,10 +91,12 @@ size_t kv_bytes_per_pos(const model::Qwen4ExpDesc& d) {
 size_t kv_row_bytes(const model::Qwen4ExpDesc& d) { return size_t(d.kv_n()) * (d.kv8 ? 1 : 2); }
 size_t kv_scale_row_bytes(const model::Qwen4ExpDesc& d) { return d.kv8 ? size_t(d.kv_heads) * 2 : 0; }
 size_t idx_key_slot_bytes(const model::Qwen4ExpDesc& d) {
-  return size_t(d.idx_dim) / 2 + 8;   // the packed key: nibbles, then two fp32 scales (q4_qsa.cl I4_KEY_BYTES)
+  return size_t(d.idx_dim) / 2 + 4 * (d.idx_dim / 64);   // the packed key: nibbles, then a group's fp32 scale a 64
+                                                         // dims (q4_qsa.cl I4_KEY_BYTES: 72 at 128, 144 at 256)
 }
 
 size_t host_ple_bytes(const model::Qwen4ExpDesc& d, loader::Q4PleScale s) {
+  if (!d.has_ple()) return 0;
   return loader::q4_ple_table_bytes(loader::q4_ple_primes(d.ple_base, d.ple_heads, 0), d.ple_dim, s);
 }
 
@@ -97,6 +108,11 @@ size_t partials_floats(const model::Qwen4ExpDesc& d, uint32_t rows) {
     const model::Q4Linear l = d.linear(id);
     m = std::max(m, size_t(l.shape.S) * l.shape.N);
   }
+  if (d.dense())   // the MLP's gate||up and down (the MTP head's bf16 rows write one slice of the same N)
+    for (model::Q4LinearId id : {model::Q4LinearId::MlpGateUp, model::Q4LinearId::MlpDown}) {
+      const model::Q4Linear l = d.linear(id);
+      m = std::max(m, size_t(l.shape.S) * l.shape.N);
+    }
   return m * rows;
 }
 
@@ -122,12 +138,16 @@ ScratchSizes scratch_sizes(const model::Qwen4ExpDesc& d, uint32_t max_len, uint3
   s.attn_out = M * d.q_n() * 2;
   s.logits_r = M * d.router_n() * 4;
   s.routes = size_t(d.layers) * M * kRouteWords * 4;
-  s.moe_h = M * (d.top_k + 1) * d.moe_inter * 2;
+  s.moe_h = d.dense() ? M * d.dense_inter * 2 : M * (d.top_k + 1) * d.moe_inter * 2;
   s.y = M * d.hidden * 2;
-  s.ple_e = M * d.ple_e() * 2;
-  s.ple_kv = M * d.ple_kv_n() * 4;
-  s.ple_ids = line(M * d.ple_heads * 8);
-  s.ple_consts = line(size_t(kPleConsts) * 8);
+  if (d.has_ple()) {   // a model without a PLE layer: none of its rows
+    s.ple_e = M * d.ple_e() * 2;
+    s.ple_kv = M * d.ple_kv_n() * 4;
+    s.ple_ids = line(M * d.ple_heads * 8);
+    s.ple_consts = line(size_t(kPleConsts) * 8);
+  } else {   // one line each: a buffer is never allocated empty
+    s.ple_e = s.ple_kv = s.ple_ids = s.ple_consts = line(0);
+  }
   s.logits = M * d.vocab * 4;
   s.argmax_part = M * ((d.vocab + 1023) / 1024) * 2 * 4;
   return s;
@@ -142,7 +162,8 @@ size_t device_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p
                        bool injected) {
   model::validate(p, d);
   if (dev >= p.devices) throw std::out_of_range("qwen4exp::device_launches: device " + std::to_string(dev));
-  const size_t gdn = 15, qsa = 19 - (injected ? 2 : 0);
+  const size_t mlp = d.dense() ? 1 : 0;   // a dense MLP is one launch fewer than the MoE
+  const size_t gdn = 15 - mlp, qsa = 19 - (injected ? 2 : 0) - mlp;
   const bool two = p.devices == 2;
   size_t n = 0;
   if (dev == 0) n += 1;                                  // embed_gather
@@ -163,7 +184,7 @@ size_t decode_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p
 // --- the prefill chunk -----------------------------------------------------------------------------------
 namespace {
 constexpr uint32_t kPfHdrWords = (4 + 512 + 1 + 15) / 16 * 16;   // kernels::qwen4exp::pf_hdr::words()
-constexpr uint32_t kPfIdxLd = 768, kPfHcDownLd = 512;            // kernels::qwen4exp::kPfIdxLd / kPfHcDownLd
+constexpr uint32_t kPfHcDownLd = 512;   // kernels::qwen4exp::kPfHcDownLd; the indexer's pitch is pf_ld(d.idx_n())
 }  // namespace
 
 // phase 2: conv + l2norm in one launch; A / solve / W-U / A2 in one (pf_gdn_intra)
@@ -209,16 +230,19 @@ uint32_t pf_batches_dn(const model::Qwen4ExpDesc& d) {
 PrefillSizes prefill_sizes(const model::Qwen4ExpDesc& d, uint32_t max_len, uint32_t rows) {
   const size_t C = rows, T = pf_tiles(d, rows), R = T * kPfTm, qsa = std::max<uint32_t>(1u, d.qsa_before(d.layers));
   size_t pn = 0, kslab = 0;
-  for (model::Q4LinearId id : {model::Q4LinearId::GdnQkvz, model::Q4LinearId::GdnOut, model::Q4LinearId::QsaQkvg,
-                               model::Q4LinearId::QsaO}) {
+  std::vector<model::Q4LinearId> ids = {model::Q4LinearId::GdnQkvz, model::Q4LinearId::GdnOut,
+                                        model::Q4LinearId::QsaQkvg, model::Q4LinearId::QsaO};
+  if (d.dense()) ids.push_back(model::Q4LinearId::MlpDown);   // (gate||up writes h, not the partials)
+  for (model::Q4LinearId id : ids) {
     const model::Q4Linear l = d.linear(id);
     pn = std::max<size_t>(pn, pf_ld(l.shape.N));
     kslab = std::max<size_t>(kslab, size_t(l.shape.K) * kPfSlab);
   }
-  pn = std::max<size_t>(pn, pf_ld(d.ple_kv_n()));
+  if (d.has_ple()) pn = std::max<size_t>(pn, pf_ld(d.ple_kv_n()));
+  pn = std::max<size_t>(pn, size_t(d.hc) * d.hidden);   // the MTP head pass's fh rows (Qwen4-27B: past its linears)
   kslab = std::max<size_t>(kslab, size_t(d.hidden) * kPfSlab);                   // the indexer / PLE kv slabs
   kslab = std::max<size_t>(kslab, size_t(d.hc_n()) * pf_ld(d.hc_down_rows()));   // the HC down's one slab
-  kslab = std::max<size_t>(kslab, size_t(2) * kernels::qwen4exp::kHcLow * d.hc_n());   // the HC up's (past 1024 rows)
+  kslab = std::max<size_t>(kslab, size_t(2) * d.hc_low * d.hc_n());   // the HC up's (past 1024 rows)
   PrefillSizes s;
   s.ids = std::max(kPfDepth, kTpPfChunks) * C * 4;   // pp's two chunks, tp's chunks in flight
   s.H = C * d.hc_n() * 2;
@@ -228,7 +252,7 @@ PrefillSizes prefill_sizes(const model::Qwen4ExpDesc& d, uint32_t max_len, uint3
   s.inj = C * d.hc * 4;
   s.partials = C * pn * 4;
   s.slab = kslab * 2;
-  s.idx_f32 = C * kPfIdxLd * 4;
+  s.idx_f32 = C * pf_ld(d.idx_n()) * 4;
   s.idx_q = C * d.idx_heads * d.idx_dim * 4;
   s.scores = C * (max_len / d.idx_compress) * 4;
   s.lists = qsa * C * kListRow * 4;
@@ -243,13 +267,13 @@ PrefillSizes prefill_sizes(const model::Qwen4ExpDesc& d, uint32_t max_len, uint3
   s.hdr = size_t(kPfHdrWords) * 4;
   s.tiles = T * 2 * 4;
   s.row_tok = R * 4;
-  s.pair_row = C * d.top_k * 4;
+  s.pair_row = line(C * d.top_k * 4);
   s.xg = std::max(R * d.hidden * 2, 2 * C * d.hc_n() * 2);   // also the PLE gate's gated / gn rows
-  s.h = R * d.moe_inter * 2;
+  s.h = d.dense() ? C * d.dense_inter * 2 : R * d.moe_inter * 2;   // a dense MLP's h [C][I]
   s.y = C * d.hidden * 2;
-  s.w = pf_block_gu_bytes(d);   // no chunk writes it; lent memory (lend_regions), the plan's bytes kept
-  s.ple_ids = C * d.ple_heads * 8;
-  s.cnt = (C + 63) / 64 * d.experts * 4;
+  s.w = line(pf_block_gu_bytes(d));   // no chunk writes it; lent memory (lend_regions), the plan's bytes kept (a line without experts)
+  s.ple_ids = line(C * d.ple_heads * 8);   // one line without a PLE layer
+  s.cnt = line((C + 63) / 64 * d.experts * 4);
   s.items = size_t(pf_items(d, rows)) * 16;
   return s;
 }
@@ -266,12 +290,17 @@ PfDevDeviceSizes pf_dev_sizes(const model::Qwen4ExpDesc& d, uint32_t rows, bool 
   if (pair) {
     s.H1 = size_t(rows) * d.hc_n() * 2;
     s.inj1 = size_t(rows) * d.hc * 4;
-    s.y1 = size_t(rows) * d.hidden * 2;
+    s.y1 = d.dense() ? size_t(rows) * pf_ld(d.hidden) * 4 : size_t(rows) * d.hidden * 2;   // dense: down's fp32 slice
   }
   return s;
 }
 
 size_t pf_pair_bytes(const model::Qwen4ExpDesc& d, uint32_t rows) { return gs::bytes(pf_dev_sizes(d, rows, false, true)); }
+
+bool pf_moe_aix(const model::Qwen4ExpDesc& d, uint32_t C) {
+  return !d.pf_int8 && d.experts == 256 && d.hidden == 2048 && d.moe_inter == 512 &&
+         C >= kernels::pf_moe::kQ4AixMinRows;
+}
 
 size_t prefill_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, uint32_t pos,
                                uint32_t C, bool injected, bool mtp) {
@@ -289,7 +318,8 @@ size_t prefill_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Plac
   // launches, one fused GEMM a projection; the router and a||b are a slab re-lay + pf_gemm each (one
   // launch more than the GEMV)
   // (l0-int8: the routed gate||up as W4A8 - the quantiser and the int8 gather, and its GEMM beside the shared bf16 one)
-  const size_t moe = 10 + (d.pf_int8 ? 2 : 0);
+  // A dense model: gate||up's slabs (pf_gemm with the SiLU epilogue) and down's (the int8 pass is not built for it).
+  const size_t moe = d.dense() ? lin(2 * d.dense_inter) + lin(d.hidden) : 10 + (d.pf_int8 ? 2 : 0) - (pf_moe_aix(d, C) ? 1 : 0);
   const size_t gdn =
       2 * hc + dense_lin(d.qkvz_n()) + 2 + gdn_chunk_q4_launches() + dense_lin(d.linear(model::Q4LinearId::GdnOut).shape.N) + moe;
   size_t qsa =
@@ -305,7 +335,7 @@ size_t prefill_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Plac
     if (l == d.ple_layer) n += ((two && dev == 1 && l == p.first(1)) ? 0 : 1) + 1 + lin(d.ple_kv_n()) + 3;
   }
   if (two && dev == 0) n += 1;                    // combine_norm _Y_NN: the materialised H crosses
-  if (mtp && dev + 1 == p.devices) n += mtp_prefill_launches(pos, C);   // the head's pass
+  if (mtp && dev + 1 == p.devices) n += mtp_prefill_launches(d, pos, C);   // the head's pass
   return n;
 }
 size_t prefill_chunk_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t pos, uint32_t C,
@@ -356,8 +386,8 @@ std::vector<size_t> pp_layer_bytes(const model::Qwen4ExpDesc& d, uint32_t max_le
   std::vector<size_t> v(d.layers);
   for (uint32_t l = 0; l < d.layers; ++l) {
     v[l] = loader::q4_layer_bytes(d, l).total() +
-           d.seqs * (d.is_qsa(l) ? qsa_state_per_layer(d, max_len)
-                                 : gdn_state_bytes_per_layer(d) + conv_ring_bytes_per_layer(d));
+           (d.is_qsa(l) ? qsa_layer_state(d, max_len)
+                        : d.seqs * (gdn_state_bytes_per_layer(d) + conv_ring_bytes_per_layer(d)));
     if (l == d.ple_layer) v[l] += d.seqs * ple_state_bytes(d);
   }
   return v;
@@ -370,6 +400,16 @@ size_t dflash_plan_bytes(const model::DFlashDesc& d, uint32_t target_hidden, uin
          df_staging_bytes(target_hidden, uint32_t(d.taps.size()), d.max_window());
 }
 
+// a drafter session a request: every request of the pool has one (the buffers' row tables sized for kSeqs)
+static_assert(kMaxSeqs <= kernels::dflash::kSeqs, "a drafter session a request");
+size_t dflash_seqs_bytes(const model::DFlashDesc& d, uint32_t target_hidden, uint32_t head_rows, uint32_t max_len,
+                         loader::DraftFormat f, uint32_t seqs) {
+  if (seqs < 2) return 0;
+  const DrafterPlan p = runtime::dflash::drafter_plan(d, target_hidden, head_rows, f, true);
+  const runtime::dflash::DFlashSizes one = runtime::dflash::sizes(d, target_hidden, head_rows, max_len, f, true);
+  return (seqs - 1) * p.session(max_len) + runtime::dflash::rows_sizes(one, seqs).total();
+}
+
 PpBalance pp_split(const model::Qwen4ExpDesc& d, uint32_t max_len, bool int8_head, bool mtp, bool prefill,
                    const model::DFlashDesc* dflash, loader::DraftFormat df_format) {
   if (d.layers < 2) throw std::invalid_argument(d.name + ": " + std::to_string(d.layers) + " layer(s), nothing to split");
@@ -377,7 +417,10 @@ PpBalance pp_split(const model::Qwen4ExpDesc& d, uint32_t max_len, bool int8_hea
   const size_t dev0 = rope + ctl + (prefill ? prefill_state(d, 2, 0, max_len) : 0);
   const size_t dev1 = loader::q4_final_mixer_bytes(d) + loader::q4_lm_head_bytes(d, int8_head) +
                       (mtp ? loader::q4_mtp_bytes(d) : 0) +
-                      (dflash ? dflash_plan_bytes(*dflash, d.hidden, d.vocab, max_len, df_format) : 0) + rope + ctl +
+                      (dflash ? dflash_plan_bytes(*dflash, d.hidden, d.vocab, max_len, df_format) +
+                                    dflash_seqs_bytes(*dflash, d.hidden, d.vocab, max_len, df_format, d.seqs)
+                              : 0) +
+                      rope + ctl +
                       (prefill ? prefill_state(d, 2, 1, max_len) : 0);
   return pp_balance(pp_layer_bytes(d, max_len), dev0, dev1);
 }
@@ -412,7 +455,9 @@ std::vector<DevicePlan> plan(const model::Qwen4ExpDesc& d, const model::Q4Placem
       add_groups(dp, verify_sizes(d, p, dev, rows));
       if (mtp && dev + 1 == p.devices) add_groups(dp, mtp_sizes(d, max_len, rows));
     }
-    if (dp.dflash) dp.drafter = dflash_plan_bytes(*dflash, d.hidden, d.vocab, max_len, df_format);
+    if (dp.dflash)
+      dp.drafter = dflash_plan_bytes(*dflash, d.hidden, d.vocab, max_len, df_format) +
+                   dflash_seqs_bytes(*dflash, d.hidden, d.vocab, max_len, df_format, d.seqs);
     dp.link = p.devices == 2 ? link_bytes_rows(d, dev, rows) : 0;
     // every request its own (Qwen4ExpEngine's seqs): the debug tap once
     const size_t tap = debug_tap ? tap_bytes(d) : 0;
@@ -420,6 +465,7 @@ std::vector<DevicePlan> plan(const model::Qwen4ExpDesc& d, const model::Q4Placem
     dp.state *= d.seqs;
     dp.scratch = (dp.scratch - tap) * d.seqs + tap;
     dp.link *= d.seqs;
+    if (pooled(d)) add_groups(dp, pool_sizes(d, p, dev, max_len, mtp && dev + 1 == p.devices ? &d : nullptr));
     dp.decode_state = dp.state + dp.scratch + dp.link;
     dp.prefill_scratch = prefill ? prefill_state(d, p.devices, dev, max_len, pf_rows) : 0;
     if (prefill && mtp && dev + 1 == p.devices) dp.prefill_scratch += pf_dev_sizes(d, pf_rows, true, false).mtp_R;
@@ -433,11 +479,13 @@ bool fits(const std::vector<DevicePlan>& p, const std::array<size_t, kPpDevices>
   return true;
 }
 
+uint32_t min_layers(const model::Qwen4ExpDesc& d) { return d.has_ple() ? d.ple_layer + 1 : 1; }
+
 model::Qwen4ExpDesc truncated(const model::Qwen4ExpDesc& d, uint32_t layers) {
-  if (layers < d.ple_layer + 1 || layers > d.layers)
+  if (layers < min_layers(d) || layers > d.layers)
     throw std::invalid_argument("--layers " + std::to_string(layers) + ": " + d.name + " runs " +
-                                std::to_string(d.ple_layer + 1) + ".." + std::to_string(d.layers) +
-                                " layers (the PLE layer " + std::to_string(d.ple_layer) + " must be loaded)");
+                                std::to_string(min_layers(d)) + ".." + std::to_string(d.layers) + " layers" +
+                                (d.has_ple() ? " (the PLE layer " + std::to_string(d.ple_layer) + " must be loaded)" : ""));
   model::Qwen4ExpDesc t = d;
   t.layers = layers;
   return t;
@@ -466,7 +514,7 @@ uint32_t layers_that_fit(const model::Qwen4ExpDesc& d, uint32_t devices, uint32_
                          loader::DraftFormat df_format) {
   const std::array<size_t, kPpDevices> caps = {device_bytes, device_bytes};
   uint32_t best = 0;
-  for (uint32_t n = d.ple_layer + 1; n <= d.layers; ++n) {
+  for (uint32_t n = min_layers(d); n <= d.layers; ++n) {
     if (devices == 2 && n < 2) continue;
     const model::Qwen4ExpDesc t = truncated(d, n);
     const model::Q4Placement pl =
@@ -604,7 +652,7 @@ ExpertBudget expert_budget(const model::Qwen4ExpDesc& d, const model::Q4Placemen
   const size_t head = loader::q4_final_mixer_bytes(d) + loader::q4_lm_head_bytes(d, int8_head);
   b.read_non_routed = layer_reads - b.read_routed + head;
   const loader::Q4LayerBytes mb = loader::q4_mtp_layer_bytes(d);
-  b.read_mtp_step = mb.total() - mb.experts() + mb.experts() / d.experts * d.top_k + loader::q4_mtp_fc_offsets(d).total +
+  b.read_mtp_step = mb.total() - mb.experts() + (d.experts ? mb.experts() / d.experts * d.top_k : 0) + loader::q4_mtp_fc_offsets(d).total +
                     head;
   for (uint32_t dev = 0; dev < p.devices; ++dev) {
     size_t routed = 0;
@@ -695,8 +743,9 @@ ExpertTier fill_tier(const model::Qwen4ExpDesc& d, const ExpertBudget& b, const 
     }
     return o;
   };
-  // The budget's count a layer: each device's cache over its layers, at most every expert.
+  // The budget's count a layer: each device's cache over its layers, at most every expert (none without experts).
   const auto budget_n = [&](uint32_t l) {
+    if (d.experts == 0) return 0u;
     for (uint32_t dev = 0; dev < b.devices; ++dev)
       if (l >= b.first[dev] && l < b.end[dev])
         return uint32_t(std::min<size_t>(d.experts, b.cache[dev] / (size_t(b.end[dev] - b.first[dev]) * b.expert_bytes)));
@@ -782,10 +831,16 @@ void apply_tier(std::vector<DevicePlan>& p, const model::Qwen4ExpDesc& d, const 
 }
 
 // --- tensor parallel ---------------------------------------------------------------------------------
+tp::Layout tp_moe_layout(const model::Qwen4ExpDesc& one) {
+  const kernels::qwen4exp::Q4Shapes& sh = kernels::qwen4exp::shapes(one);
+  if (one.dense()) return tp::Layout{one.hidden, kTpOutSlices, kernels::qwen4exp::tp_out_fold_g(sh)};
+  return tp::Layout{one.hidden, one.top_k + 1, kernels::qwen4exp::tp_moe_fold_g(sh)};
+}
+
 TpCardSizes tp_card_sizes(const model::Qwen4ExpDesc& one, bool mtp, bool draft_ctl) {
   // the card's two layouts: out_proj / o_proj's chunks are its gemv's work-groups, the MoE's its down's
-  const tp::Layout lo{one.hidden, kTpOutSlices, kernels::qwen4exp::kTpOutFoldG};
-  const tp::Layout lm{one.hidden, one.top_k + 1, kernels::qwen4exp::kTpMoeFoldG};
+  const tp::Layout lo{one.hidden, kTpOutSlices, kernels::qwen4exp::tp_out_fold_g(kernels::qwen4exp::shapes(one))};
+  const tp::Layout lm = tp_moe_layout(one);
   TpCardSizes s;
   s.land_o = lo.total_bytes();
   s.land_m = lm.total_bytes();
@@ -795,8 +850,8 @@ TpCardSizes tp_card_sizes(const model::Qwen4ExpDesc& one, bool mtp, bool draft_c
   s.state = tp::kStateWords * 4;
   if (draft_ctl) s.dctl = sizeof(Control);
   if (mtp) {
-    const tp::Layout low{one.hidden, 1, kernels::qwen4exp::kTpWideOutChunks, kWideRows};   // the send-folded one slice
-    const tp::Layout lmw{2 * one.hidden, 1, kernels::qwen4exp::kTpWideMoeFoldG, kWideRows};   // routed || shared
+    const tp::Layout low{one.hidden, 1, one.hidden / 32, kWideRows};   // the send-folded one slice (kTpWideOutChunks)
+    const tp::Layout lmw{2 * one.hidden, 1, 2 * one.hidden / 128, kWideRows};   // routed || shared (kTpWideMoeFoldG)
     s.land_ow = low.total_bytes();
     s.land_mw = lmw.total_bytes();
     s.ctr_sow = s.ctr_fow = low.counter_bytes();
@@ -833,6 +888,21 @@ size_t tp_prefill_bytes(const model::Qwen4ExpDesc& one, uint32_t rows) {
 
 size_t tp_drafter_head_bytes(const model::Qwen4ExpDesc& one) { return loader::q4_lm_head_bytes(one, true); }
 
+namespace {
+// the split drafter's head side with its rows at `rows` (the block's kM; the batched pass's beside several requests)
+size_t split_head_bytes(const model::DFlashDesc& d, uint32_t target_hidden, uint32_t head_rows, uint32_t max_len,
+                        loader::DraftFormat f, uint32_t rows) {
+  const runtime::dflash::DFlashSizes z = runtime::dflash::sizes(d, target_hidden, head_rows, max_len, f, true, rows);
+  return loader::dflash_weight_bytes(d, target_hidden, f).codebooks + loader::dflash_linear_bytes(d.hidden, d.sel_rank, f) +
+         z.x + z.candidate + z.cand + z.unary + z.hid;
+}
+}  // namespace
+
+size_t tp_drafter_split_head_bytes(const model::DFlashDesc& d, uint32_t target_hidden, uint32_t head_rows,
+                                   uint32_t max_len, loader::DraftFormat f) {
+  return split_head_bytes(d, target_hidden, head_rows, max_len, f, kernels::dflash::kM);
+}
+
 std::vector<DevicePlan> tp_plan(const model::Qwen4ExpDesc& one, const model::Q4Placement& p, uint32_t max_len,
                                 bool int8_head, bool mtp, bool debug_tap, bool prefill, uint32_t pf_rows,
                                 const model::DFlashDesc* dflash, loader::DraftFormat df_format) {
@@ -842,16 +912,27 @@ std::vector<DevicePlan> tp_plan(const model::Qwen4ExpDesc& one, const model::Q4P
   for (uint32_t r = 0; r < model::kQ4TpCards; ++r) {
     const model::Qwen4ExpDesc c = model::q4_tp_card(one, r);
     const model::Q4Placement pc = model::Q4Placement::one(c);
-    DevicePlan dp = plan(c, pc, max_len, int8_head, false, debug_tap, prefill, pf_rows)[0];
+    // one request's plan; several requests' terms below (each request its own card state, scratch, verify rows,
+    // head buffers and crossings; the KV on the card's page pool)
+    model::Qwen4ExpDesc c1 = c;
+    c1.seqs = 1;
+    DevicePlan dp = plan(c1, pc, max_len, int8_head, false, debug_tap, prefill, pf_rows)[0];
     dp.device = r;
     if (prefill) dp.prefill_scratch += tp_prefill_bytes(one, pf_rows);
     if (mtp || dflash) {
       // Both cards verify (their halves at M rows, the GDN pending rows, the PLE rows); the head's card adds the head
       // whole, card 1 beside the drafter the drafter and the whole int8 head it reads.
       const bool head = mtp && p.holds_mtp(r);
-      if (dflash && r == 1) {
+      if (dflash) {   // split: the layers, ring and buffers on card 0; the rerank's head, the selector and the
+                      // prompt tap staging on card 1 (dflash::DFlashDrafter::attach_split, the tp prefill's taps)
+        const size_t head = tp_drafter_split_head_bytes(*dflash, one.hidden, one.vocab, max_len, df_format),
+                     staging = df_staging_bytes(one.hidden, uint32_t(dflash->taps.size()), dflash->max_window());
+        // several requests: their sessions beside the layers on card 0 (the head side's rows are every session's)
+        const size_t more = dflash_seqs_bytes(*dflash, one.hidden, one.vocab, max_len, df_format, one.seqs);
         dp.dflash = true;
-        dp.drafter = dflash_plan_bytes(*dflash, one.hidden, one.vocab, max_len, df_format) + tp_drafter_head_bytes(one);
+        dp.drafter = r == 0 ? dflash_plan_bytes(*dflash, one.hidden, one.vocab, max_len, df_format) - head - staging +
+                                  more
+                            : tp_drafter_head_bytes(one) + head + staging;
       }
       dp.mtp = head;
       dp.scratch = scratch_sizes(head ? one : c, max_len, kWideRows).total() +
@@ -869,6 +950,19 @@ std::vector<DevicePlan> tp_plan(const model::Qwen4ExpDesc& one, const model::Q4P
     }
     dp.model = dp.weights + dp.rope;
     dp.link = tp_crossing_bytes(one, mtp || dflash, mtp && r == 0);   // the verify rows' slots, card 0's draft Control
+    if (pooled(one)) {
+      // every request its own (the debug tap once); its contiguous K / V, scales and keys out, the card's pool in
+      const bool head = mtp && p.holds_mtp(r);
+      const size_t tap = debug_tap ? tap_bytes(c) : 0;
+      // (the head's buffers above are already mtp_sizes' pool form: `one` holds several requests)
+      const PersistentSizes flat = persistent_sizes(c1, pc, 0, max_len), own = persistent_sizes(c, pc, 0, max_len);
+      dp.kv -= flat.kv_total() - own.kv_total();
+      dp.kv *= one.seqs;
+      dp.state *= one.seqs;
+      dp.scratch = (dp.scratch - tap) * one.seqs + tap;
+      dp.link *= one.seqs;
+      add_groups(dp, pool_sizes(c, pc, 0, max_len, head ? &one : nullptr));
+    }
     dp.decode_state = dp.state + dp.scratch + dp.link;
     out.push_back(dp);
   }
@@ -901,7 +995,7 @@ ExpertBudget tp_expert_budget(const model::Qwen4ExpDesc& one, const model::Q4Pla
   for (uint32_t l = 0; l < one.layers; ++l) layer_reads += loader::q4_layer_read_per_token(c, l);
   b.read_non_routed = layer_reads - b.read_routed + loader::q4_final_mixer_bytes(c) + loader::q4_lm_head_bytes(c, int8_head);
   const loader::Q4LayerBytes mb = loader::q4_mtp_layer_bytes(one);
-  b.read_mtp_step = mb.total() - mb.experts() + mb.experts() / one.experts * one.top_k +
+  b.read_mtp_step = mb.total() - mb.experts() + (one.experts ? mb.experts() / one.experts * one.top_k : 0) +
                     loader::q4_mtp_fc_offsets(one).total + loader::q4_final_mixer_bytes(one) +
                     loader::q4_lm_head_bytes(one, int8_head);
   size_t routed = 0;
@@ -973,6 +1067,28 @@ size_t pf_lend_bytes(const model::Qwen4ExpDesc& c, uint32_t max_len, uint32_t ro
   return b;
 }
 
+uint32_t pf_widest_built(const model::Qwen4ExpDesc& d, bool tp, bool ple_bf16_scale,
+                         const std::function<bool(const std::string&)>& built) {
+  namespace kq = kernels::qwen4exp;
+  uint32_t widest = kPfC;
+  for (const uint32_t w : {kPfCWide, uint32_t(8192), kPfCMax}) {
+    std::vector<std::string> v =
+        tp ? kq::tp_prefill_variants(d, ple_bf16_scale, w) : kq::prefill_variants(d, ple_bf16_scale, w);
+    if (ple_bf16_scale) v.push_back(kq::pf_ple_gather_variant(true, w, true, kq::shapes(d)));   // --n-gram-location ssd
+    if (!std::all_of(v.begin(), v.end(), built)) break;
+    widest = w;
+  }
+  return widest;
+}
+
+uint32_t pf_asked_rows(uint32_t C, uint32_t widest) {
+  const uint32_t rows = pf_wide_rows(C);
+  if (rows > widest)
+    throw std::runtime_error(std::format("--prefill-chunk {:d}: this model's prompt-pass binaries are built up to {:d} rows",
+                                         C, widest));
+  return rows;
+}
+
 PfChunkChoice pf_chunk_choice(const model::Qwen4ExpDesc& d, const ExpertBudget& narrow, const ExpertBudget& wide,
                               const std::vector<uint32_t>* counts, bool tp, bool cpu) {
   if (narrow.pf_rows != kPfC || wide.pf_rows <= kPfC || pf_wide_rows(wide.pf_rows) != wide.pf_rows ||
@@ -1013,9 +1129,9 @@ PfChunkChoice pf_chunk_choice(const model::Qwen4ExpDesc& d, const ExpertBudget& 
 PfChunkChoice tp_chunk_choice(const model::Qwen4ExpDesc& d, uint32_t max_len,
                               const std::function<ExpertBudget(uint32_t rows)>& at,
                               const std::function<bool(const ExpertBudget&)>& host_fits,
-                              const std::vector<uint32_t>* counts) {
+                              const std::vector<uint32_t>* counts, uint32_t widest) {
   const ExpertBudget narrow = at(kPfC);
-  if (max_len <= kPfCLongMaxLen)
+  if (max_len <= kPfCLongMaxLen && widest >= kPfCLong)
     if (const ExpertBudget b = at(kPfCLong); host_fits(b)) return pf_chunk_choice(d, narrow, b, counts, true);
   return pf_chunk_choice(d, narrow, at(kPfCWide), counts, true);
 }
@@ -1025,9 +1141,11 @@ MtpSizes mtp_sizes(const model::Qwen4ExpDesc& d, uint32_t max_len, uint32_t rows
   const size_t R = rows;
   MtpSizes s;
   s.hctl = sizeof(Control);
-  s.kv = size_t(max_len) * 2 * kv_row_bytes(d);
-  s.kv_scale = line(size_t(max_len) * 2 * kv_scale_row_bytes(d));
-  s.idx_keys = size_t(max_len / d.idx_compress) * idx_key_slot_bytes(d);
+  // several requests: the head's K / V, scales and keys are the pool's (pool_sizes' mtp_*)
+  const size_t own = pooled(d) ? 0 : max_len;
+  s.kv = line(own * 2 * kv_row_bytes(d));
+  s.kv_scale = line(own * 2 * kv_scale_row_bytes(d));
+  s.idx_keys = line(own / d.idx_compress * idx_key_slot_bytes(d));
   s.idx_tail = size_t(kIdxTail) * d.idx_dim * 2;
   s.list = size_t(kListRow) * 4;
   s.diag = line(2 * 4);
@@ -1059,6 +1177,29 @@ VerifySizes verify_sizes(const model::Qwen4ExpDesc& d, const model::Q4Placement&
   s.gdn_pend = gdn_pend_bytes(d, p, dev);
   s.ple_gated = s.ple_gn = ple_verify_bytes(d, p, dev, rows) / 2;
   if (rows > kVerifyRows) s.wide_idx = size_t(count_qsa(d, p.first(dev), p.end(dev))) * rows * d.idx_n() * 4;
+  return s;
+}
+
+uint32_t pool_pages(const model::Qwen4ExpDesc& d, uint32_t max_len) {
+  if (!pooled(d)) return 0;
+  return d.pool_pages != 0 ? d.pool_pages : kv_pages(max_len);
+}
+
+PoolSizes pool_sizes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, uint32_t max_len,
+                     const model::Qwen4ExpDesc* head) {
+  if (!pooled(d)) throw std::invalid_argument("qwen4exp::pool_sizes: one request has no page pool");
+  if (d.seqs > kMaxSeqs)
+    throw std::invalid_argument("qwen4exp::pool_sizes: " + std::to_string(d.seqs) + " requests, at most " +
+                                std::to_string(kMaxSeqs));
+  const size_t rows = pool_rows(d, max_len), qsa = count_qsa(d, p.first(dev), p.end(dev));
+  PoolSizes s;
+  s.kv = line(qsa * rows * 2 * kv_row_bytes(d));
+  s.kv_scale = line(qsa * rows * 2 * kv_scale_row_bytes(d));
+  s.idx_keys = line(qsa * (rows / d.idx_compress) * idx_key_slot_bytes(d));
+  s.mtp_kv = line(head ? rows * 2 * kv_row_bytes(*head) : 0);
+  s.mtp_kv_scale = line(head ? rows * 2 * kv_scale_row_bytes(*head) : 0);
+  s.mtp_idx_keys = line(head ? rows / d.idx_compress * idx_key_slot_bytes(*head) : 0);
+  s.page_table = size_t(d.seqs) * kv_pages(max_len) * 4;
   return s;
 }
 
@@ -1105,8 +1246,16 @@ size_t commit_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Place
   if (head && dev + 1 == p.devices) n += 1;
   return n;
 }
-size_t draft_launches(bool select) { return 29 + (select ? 2 : 0); }
-size_t mtp_prefill_launches(uint32_t pos, uint32_t C) { return 1 + (mtp_prefill_rows(pos, C) > 0 ? 25 : 0); }
+// A dense head (the model's MLP kind): gate||up, prep_silu_mul, down for the router, q4_route and the MoE's two.
+size_t draft_launches(bool select, bool dense_head) { return 29 + (select ? 2 : 0) - (dense_head ? 1 : 0); }
+// The head's pass: combine; q4_mtp_norm, q4_mtp_fuse, the gated residual (4), pf_attn_prep, q4_qsa_prep and _ring; the
+// slab + pf_gemm pairs of fc_embedding and fc_hidden (hidden columns each), the k||v columns and the indexer - 25 at
+// Flash-Next's widths.
+size_t mtp_prefill_launches(const model::Qwen4ExpDesc& d, uint32_t pos, uint32_t C) {
+  if (mtp_prefill_rows(pos, C) == 0) return 1;
+  const size_t slabs = 2 * 2 * pf_slabs(d.hidden) + 2 * pf_slabs(2 * d.kv_n()) + 2 * pf_slabs(d.idx_n());
+  return 1 + 1 + 1 + 4 + 3 + slabs;
+}
 
 // --- prefix-cache snapshots ---------------------------------------------------------------------------
 const char* snap_tensor_name(SnapTensor t) {
@@ -1262,6 +1411,29 @@ std::vector<SnapRun> kv_runs(const model::Qwen4ExpDesc& d, const model::Q4Placem
     if (b1 > b0) runs.push_back({dev, SnapTensor::MtpIdxKeys, size_t(b0) * kb, size_t(b1 - b0) * kb, false, false});
   }
   return runs;
+}
+
+std::vector<SnapRun> paged_kv_runs(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t rows,
+                                   uint32_t begin, uint32_t end, bool mtp, const std::vector<uint32_t>& pages) {
+  if (rows % kKvPage != 0 || size_t(kv_pages(end)) > pages.size())
+    throw std::invalid_argument("runtime::qwen4exp::paged_kv_runs: " + std::to_string(rows) + " pool rows, a table of " +
+                                std::to_string(pages.size()) + " pages for positions up to " + std::to_string(end));
+  std::vector<SnapRun> out;
+  for (const SnapRun& r : kv_runs(d, p, rows, begin, end, mtp)) {
+    // the run's element (a row of K / V or scales, a block's key), its first logical index and its slice's base
+    const bool keys = r.tensor == SnapTensor::IdxKeys || r.tensor == SnapTensor::MtpIdxKeys;
+    const bool scales = r.tensor == SnapTensor::KvScale || r.tensor == SnapTensor::MtpKvScale;
+    const size_t e = keys ? idx_key_slot_bytes(d) : scales ? kv_scale_row_bytes(d) : kv_row_bytes(d);
+    const uint32_t first = keys ? begin / d.idx_compress : begin, unit = keys ? kKvPage / d.idx_compress : kKvPage;
+    const size_t base = r.offset - size_t(first) * e, count = r.bytes / e;
+    for (size_t i = first; i < first + count;) {
+      const size_t n = std::min<size_t>(first + count - i, unit - i % unit);
+      const size_t phys = size_t(pages[i / unit]) * unit + i % unit;
+      out.push_back({r.device, r.tensor, base + phys * e, n * e, false, false});
+      i += n;
+    }
+  }
+  return out;
 }
 
 size_t snap_tensor_bytes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, uint32_t max_len,

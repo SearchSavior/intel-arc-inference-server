@@ -241,6 +241,13 @@ uint32_t pp_max_len_that_fits(const model::ModelDesc& d, uint32_t split, const P
                               size_t reserve, uint32_t cap, KvCache kv = default_kv_cache(),
                               const PrefillPath& pf = pp_no_prefill(), const PpExtras& x = {});
 
+// The prefill chunk cap at an explicit max_len and split: 4096 rows (PrefillScratchDims::kCMax) when both devices'
+// plans hold its scratch, else 2048 (kCDefault); `pf.chunk_cap` is not read. --max-len auto plans its context at 4096
+// instead (b70-serve's pp). Only Qwen3.8 takes it: a MoE model's pp keeps 2048 (Ornith's pp is not timed at 4096).
+uint32_t pp_chunk_cap_that_fits(const model::ModelDesc& d, uint32_t split, uint32_t max_len, const PpWeights& w,
+                                const std::array<size_t, kPpDevices>& device_bytes, size_t reserve, KvCache kv,
+                                const PrefillPath& pf, const PpExtras& x = {});
+
 // Both auto: the split whose min-over-devices max_len is the largest, ties broken as
 // pp_auto_split breaks them at that length. {0, 0} when no split fits min(4096, cap).
 struct PpChoice {

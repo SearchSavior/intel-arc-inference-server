@@ -10,17 +10,19 @@
 namespace runtime::qwen4exp {
 
 Q4PleStage::Q4PleStage(l0::Context& ctx, loader::Q4PleReader& rd, const model::Qwen4ExpDesc& d, uint32_t rows)
-    : mem_(ctx, l0::MemKind::Host, size_t(rows) * kHeads * kDim),
+    : mem_(ctx, l0::MemKind::Host, size_t(rows) * row_bytes(d)),
       rd_(rd),
       rows_(rows),
       eos_(d.ple_eos),
+      dim_(d.ple_dim),
       mult_(loader::q4_ple_multipliers(d.vocab, d.ngram, 0, d.ple_seed)),
       sizes_(loader::q4_ple_primes(d.ple_base, d.ple_heads, 0)),
       offsets_(loader::q4_ple_offsets(sizes_)),
       ahead_(rows),
       last_(size_t(rows) * kHeads, 0) {
-  if (d.ple_heads != kHeads || d.ple_dim != kDim || rd.heads() != kHeads || rd.dim() != kDim)
-    throw std::invalid_argument("runtime::qwen4exp::Q4PleStage: the n-gram table is not 16 heads of 160");
+  if (d.ple_heads != kHeads || rd.heads() != kHeads || rd.dim() != dim_)
+    throw std::invalid_argument("runtime::qwen4exp::Q4PleStage: the n-gram table is not 16 heads of the descriptor's " +
+                                std::to_string(dim_));
   std::memset(mem_.ptr(), 0, mem_.size());
 }
 
@@ -55,7 +57,7 @@ void Q4PleStage::ahead(uint32_t pos, const uint32_t* toks, uint32_t m) {
     rd_.collect(a.ticket);
   }
   a.ids = ids_at(pos + m, toks[m], [&](uint32_t q) { return q >= pos ? toks[q - pos] : ring_[q % kRing]; });
-  a.ticket = rd_.issue(a.ids.data(), 1, static_cast<uint8_t*>(mem_.ptr()) + size_t(m) * kHeads * kDim);
+  a.ticket = rd_.issue(a.ids.data(), 1, static_cast<uint8_t*>(mem_.ptr()) + size_t(m) * kHeads * dim_);
   a.live = true;
 }
 
@@ -89,10 +91,10 @@ void Q4PleStage::begin(uint32_t pos, const uint32_t* toks, uint32_t n) {
     for (size_t i = 0; i < miss_rows_.size(); ++i) contiguous = contiguous && miss_rows_[i] == miss_rows_[0] + i;
     if (contiguous) {
       miss_ticket_ = rd_.issue(miss.data(), miss_rows_.size(),
-                               static_cast<uint8_t*>(mem_.ptr()) + size_t(miss_rows_[0]) * kHeads * kDim);
+                               static_cast<uint8_t*>(mem_.ptr()) + size_t(miss_rows_[0]) * kHeads * dim_);
       miss_rows_.clear();
     } else {
-      tmp_.resize(miss_rows_.size() * kHeads * kDim);
+      tmp_.resize(miss_rows_.size() * kHeads * dim_);
       miss_ticket_ = rd_.issue(miss.data(), miss_rows_.size(), tmp_.data());
     }
   }
@@ -117,7 +119,7 @@ void Q4PleStage::finish() {
     }
     uint8_t* base = static_cast<uint8_t*>(mem_.ptr());
     for (size_t i = 0; i < miss_rows_.size(); ++i)
-      std::memcpy(base + size_t(miss_rows_[i]) * kHeads * kDim, tmp_.data() + i * kHeads * kDim, kHeads * kDim);
+      std::memcpy(base + size_t(miss_rows_[i]) * kHeads * dim_, tmp_.data() + i * kHeads * dim_, kHeads * dim_);
   }
   if (err) std::rethrow_exception(err);
 }

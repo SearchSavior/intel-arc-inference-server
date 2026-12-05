@@ -265,7 +265,7 @@ int main(int argc, char** argv) {
         for (uint32_t h : {0u, 2u, 7u, 23u}) {
           const size_t at = (size_t(m) * Q + h) * HD;
           compare(&got[at], twin(cache, &qb[at], &rel[(m * Q + h) * REL], table, sinks[m * 64 + h], &gate[at], pos + m, h),
-                  "deep verify");
+                  "deep verify", kOneP, kOnePErr);
         }
     }
     for (uint32_t m = 0; m < M; ++m)

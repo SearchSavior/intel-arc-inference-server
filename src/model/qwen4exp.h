@@ -63,7 +63,10 @@ struct Q4Forms {
 //   Router   mlp.gate (512 rows) || shared_expert_gate (row 512), zero to 528, bf16 always
 //   PleKv    ple.key_proj || ple.value_proj, bf16 always                    2560 x 12800
 //   LmHead   lm_head, bf16 (the loader builds int8 head from it)   2560 x 248320
-enum class Q4LinearId { GdnQkvz, GdnAb, GdnOut, QsaQkvg, QsaIdx, QsaO, Router, PleKv, LmHead, kCount };
+// A dense model (Qwen4ExpDesc::dense()): every layer's MLP in place of the router and the experts -
+//   MlpGateUp  mlp.gate_proj || mlp.up_proj (Fuse::Interleave16, Qwen3.8-27B's gate||up)   2560 x 2I
+//   MlpDown    mlp.down_proj                                                                I x 2560
+enum class Q4LinearId { GdnQkvz, GdnAb, GdnOut, QsaQkvg, QsaIdx, QsaO, Router, PleKv, LmHead, MlpGateUp, MlpDown, kCount };
 struct Q4Linear {
   Q4LinearId id;
   GemvShape shape;
@@ -103,7 +106,8 @@ struct Q4Placement {
 void validate(const Q4Placement& p, const Qwen4ExpDesc& d);
 
 // card `rank`'s descriptor under tp (Qwen3.8's model::tp_card_desc rule): half the QSA q / kv heads (12 /
-// 1), half the GDN k / v heads (8 / 24), half of every expert's and the shared expert's width (320), half the
+// 1), half the GDN k / v heads (8 / 24), half of every expert's and the shared expert's width (320) - a dense model: of
+// the MLP's width and its down's split-K (row-parallel, as out_proj) -, half the
 // vocabulary (124160 rows; vocab_used the rank's real ids), half out_proj's and o_proj's split-K (4: its slices are
 // one card's slices 4r .. 4r + 3). Every width derived from these is the card's (qkv||z 8192,
 // q||gate||k||v 6656, out_proj / o_proj K 3072, the conv 5120, the KV and GDN state halves); the hyper-connections,
@@ -122,11 +126,23 @@ struct Qwen4ExpDesc {
   double rope_theta = 0;                                                    // 1e7
   uint32_t idx_heads = 0, idx_dim = 0, idx_budget = 0, idx_compress = 0;    // 4, 128, 2048, 4
   uint32_t experts = 0, top_k = 0, moe_inter = 0, shared_inter = 0;         // 512, 10, 640, 640
+  // The PLE (one layer, ple_layer zero-indexed); a model without one (the dense Qwen4, a Qwen4-MoE config listing no
+  // ple_layer_ids) has ple_layer kNoPle and every other PLE field 0.
   uint32_t ple_layer = 0, ngram = 0, ple_heads = 0, ple_dim = 0, ple_conv_taps = 0;   // 1 (zero-indexed), 3, 16, 160, 4
+  static constexpr uint32_t kNoPle = 0xffffffffu;
   uint32_t ple_dilation = 0;                            // 3 (= ngram: M:1208-1225's dilated conv)
   uint64_t ple_base = 0, ple_seed = 0;                  // 20,000,000 (a synthetic: config's value), 1234
   uint32_t ple_eos = 0, ple_pad = 0;                    // 248044, 128 (make_ngram_vocab_size_divisible_by)
   uint32_t mtp_layers = 0;                              // 1
+  // A dense model (the dense Qwen4, model_type qwen4) - each layer's MLP is gate||up / SiLU / down at
+  // intermediate_size (experts, top_k, moe_inter, shared_inter are 0); 0 on a MoE model. Its split-K cells, PROVISIONAL as the other cells: Qwen3.8-27B's measured S8 / S4 at its
+  // shape, else the nearest Flash-Next cell (gate||up S1 as qkv||z, down S8 as out_proj; under tp its half
+  // is out_proj's send-folded S4 cell). The MTP head's MLP is the
+  // model's kind (config.json gives a dense model no expert widths for a MoE head): loader::q4_mtp_desc keeps it.
+  uint32_t dense_inter = 0, dense_gu_s = 0, dense_dn_s = 0;
+  // The GDN gated norm's output gate: output_gate_type, else hidden_act (transformers' Qwen4 family) - sigmoid
+  // (Flash-Next) or silu (Qwen3.8 / Ornith's form; the dense Qwen4's class default).
+  bool gate_silu = false;
   std::vector<uint32_t> eos;                            // {248046, 248044} (generation_config.json)
   float rms_eps = 0;
   Q4Forms forms;
@@ -134,8 +150,10 @@ struct Qwen4ExpDesc {
   // rows; true = kv8_scheme.h's rotated int8 codes with one fp16 scale a position and kv head (the MTP head's too).
   bool kv8 = false;
   // Not the checkpoint's either: the requests whose state each device holds (`--max-num-seqs`; runtime::qwen4exp::plan
-  // counts each one's KV, state, scratch and hand-off at max_len).
+  // counts each one's state, scratch and hand-off; above 1 their KV is one page pool a device, runtime::qwen4exp's
+  // pool_sizes) and the pool's pages (0: one request's context, shared - runtime::qwen4exp::pool_pages).
   uint32_t seqs = 1;
+  uint32_t pool_pages = 0;
   // Not the checkpoint's either: the prompt pass's backend (`--prefill-backend l0-int8`): true = the four int4 dense
   // linears on the rotated int8 walk (runtime::qwen4exp::pf_int8_bytes), everything else as l0.
   bool pf_int8 = false;
@@ -144,8 +162,13 @@ struct Qwen4ExpDesc {
   // instead of 320, and a tp slice stays one card's). qkv||z is S 1, fixed: gdn_step and prep_gated_head read S 1
   // (prep.cl:118-123).
   uint32_t gdn_out_s = 0, qkvg_s = 0, o_s = 0;
+  // Layer l's kind from config.json's layer_types (1: QSA, 0: GDN) - Flash-Next's QSA at l % 4 == 3, any
+  // other list a config gives. At least `layers` entries (a --layers N prefix keeps the full list).
+  std::vector<uint8_t> qsa_layer;
 
-  bool is_qsa(uint32_t l) const { return l % 4 == 3; }
+  bool is_qsa(uint32_t l) const { return qsa_layer.at(l) != 0; }
+  bool dense() const { return dense_inter != 0; }
+  bool has_ple() const { return ple_layer != kNoPle; }
   uint32_t qsa_before(uint32_t l) const;               // QSA layers in [0, l)
   uint32_t gdn_before(uint32_t l) const;               // GDN layers in [0, l)
   uint32_t hc_n() const { return hc * hidden; }                        // 10240
@@ -176,16 +199,28 @@ struct Qwen4ExpDesc {
 
 // The published model, forms = ours (int4 g64 everywhere AutoRound quantises). A process-lifetime singleton.
 const Qwen4ExpDesc& qwen4exp();
-// config.json -> the descriptor: num_hidden_layers / layer_types (a prefix of the real pattern, 2..48),
-// ngram_vocab_size_base and seed read; the forms the loader found in the tensor names; everything else held
-// to qwen4exp() (check_qwen4exp_config). The text config is `text_config`, or the top level of a text-only
-// export (model_type qwen4_exp_text). Throws naming the key.
+// config.json -> the descriptor (config-driven), by family: qwen4_exp (Qwen3.8-Flash-Next) and qwen4_moe (Qwen4-Exp's
+// classes) read every width (layers and layer_types, hidden, the hyper-connections, GDN and attention heads, the
+// indexer, the experts, the PLE and its layer when ple_layer_ids names one, vocab, RoPE), ngram_vocab_size_base and
+// seed; qwen4 (the dense Qwen4) has no experts and no PLE keys, its MLP intermediate_size. The output gate, the forms
+// the loader found in the tensor names; the family's invariants and the forms this engine implements held by
+// check_qwen4exp_config. Whether the kernels are built for those widths is the capture's question
+// (kernels::qwen4exp::shapes_of). The text config is `text_config`, or the top level of a text-only export
+// (model_type <family>_text). Throws naming the key.
 Qwen4ExpDesc qwen4exp_desc(const common::json::Value& config, const Q4Forms& forms);
-// Throws std::runtime_error naming the key when config.json describes a qwen4_exp the engine is not
-// written for: every structural key of `d` (layers, layer_types, widths, heads, the indexer, the experts,
-// the PLE, HC, RoPE, the gate, norm_topk_prob, untied, no bias). Host only.
+// Throws std::runtime_error naming the key when config.json does not describe `d` or describes a qwen4_exp the
+// engine is not written for: every structural key held to `d` (layers, layer_types, widths, heads, the indexer, the
+// experts, the PLE, HC, RoPE, the output gate), and the family's invariants (indexer_kv_heads 1, indexer_budget a
+// multiple of indexer_compress_ratio, the RoPE dims within the indexer's head, hc_count > 1, num_experts > 0 and top-k
+// within them on a MoE model, no expert or PLE key on the dense one, at most one PLE layer and on a linear-attention
+// layer, the MTP's 4 verify rows <= indexer_compress_ratio) and forms (the output gate sigmoid or silu, the default
+// RoPE, norm_topk_prob, untied, no bias). Host only.
 void check_qwen4exp_config(const Qwen4ExpDesc& d, const common::json::Value& config);
-// "qwen4_exp" (the checkpoints) or "qwen4_exp_text" (a text-only export: the tiny model's spelling).
+// "qwen4_exp" (the checkpoints) or "qwen4_exp_text" (a text-only export: the tiny model's spelling), and transformers'
+// Qwen4-MoE ("qwen4_moe", the same classes) and Qwen4 ("qwen4": a dense MLP, no PLE) with their "_text" forms.
 bool is_qwen4exp_model_type(const std::string& model_type);
+// The model's name in user-facing text: "Qwen3.8-Flash-Next", "Qwen4-27B" (qwen4), "Qwen4-35B-A3B" (qwen4_moe), else
+// d.name.
+std::string q4_model_name(const Qwen4ExpDesc& d);
 
 }  // namespace model

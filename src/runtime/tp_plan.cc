@@ -4,7 +4,9 @@
 #include <stdexcept>
 #include <string>
 
+#include "kernels/kernels.h"
 #include "kernels/prefill/pf_kernels.h"
+#include "kernels/tp_kernels.h"
 #include "model/model_desc.h"
 #include "runtime/buffer_sizes.h"
 #include "runtime/prefill_chunks.h"
@@ -47,21 +49,26 @@ TpPfDeviceSizes tp_pf_device_sizes(const model::ModelDesc& card, uint32_t chunk_
   const size_t row = size_t(chunk_cap) * card.hidden;
   s.resid_b = row * 2;                                                  // chunk B's residual, bf16
   s.own = size_t(kTpPrefillChunks) * row * 4;                           // the chunks' own halves, fp32
-  s.land = size_t(kTpPrefillChunks) * kTpPrefillLandSlots * row * 4;    // their landing slots, fp32
+  s.own_b = size_t(kTpPrefillChunks) * row * 2;                         // the same rounded to bf16: what crosses
+  s.land = size_t(kTpPrefillChunks) * kTpPrefillLandSlots * row * 2;    // their landing slots, bf16
+  s.head_rows = size_t(kMaxPassRuns) * card.hidden * 2;   // counted by plan() (EnginePrefillSizes::head_rows)
   if (mtp) {
-    s.hid = (size_t(chunk_cap) + 1) * card.hidden * 2;
+    // a pass's runs each start a region with its own h_{pos-1} (prefill_runs)
+    s.hid = (size_t(chunk_cap) + kMaxPassRuns) * card.hidden * 2;
     s.hslab = size_t(2) * card.hidden * kernels::kPfSlabWidth * 2;      // fc's K: [2 x hidden][1024]
   }
-  if (n_taps) s.df_taps = TapVerifyDims::prefill_taps_bytes(card, n_taps, window);
+  // the window's rows and 255 more: a wide projection (TpTapDrafter::project_wide) reads its rows padded to 256
+  if (n_taps) s.df_taps = TapVerifyDims::prefill_taps_bytes(card, n_taps, window) + size_t(255) * n_taps * card.hidden * 2;
   return s;
 }
 
 size_t tp_prefill_extra_bytes(const model::ModelDesc& card, uint32_t chunk_cap) {
   const TpPfDeviceSizes s = tp_pf_device_sizes(card, chunk_cap, false);
-  return s.resid_b + s.own + s.land;
+  return s.resid_b + s.own + s.own_b + s.land;
 }
 
-TpCardSizes tp_card_sizes(const model::ModelDesc& card, const tp::Layout& L, bool folded, bool tap, bool drafter) {
+TpCardSizes tp_card_sizes(const model::ModelDesc& card, const tp::Layout& L, bool folded, bool tap, bool drafter,
+                          uint32_t wide_seqs) {
   TpCardSizes s;
   s.land = L.total_bytes();
   s.send_ctr = s.fold_ctr = L.counter_bytes();
@@ -70,7 +77,24 @@ TpCardSizes tp_card_sizes(const model::ModelDesc& card, const tp::Layout& L, boo
   if (folded) s.own = size_t(tp::kMRows) * card.hidden * 4;
   if (tap) s.tap = size_t(card.layers) * card.hidden * 2;
   if (drafter) s.df_slots = TapVerifyDims::gdn_spec_bytes(card);
+  if (wide_seqs) {
+    tp::Layout W = L;
+    W.mrows = kernels::kTpWideMRows;
+    s.land_w = W.total_bytes();
+    s.send_ctr_w = s.fold_ctr_w = W.counter_bytes();
+    s.own = size_t(W.mrows) * card.hidden * 4;
+    s.gdn_pend = size_t(wide_seqs) * 2 *
+                 kernels::gdn_pend_parity_bytes(card.gdn_layers, card.gdn_k_heads, card.gdn_v_heads);
+  }
   return s;
+}
+
+size_t tp_wide_rows_bytes(const model::ModelDesc& card, model::TpCrossing c, uint32_t seqs) {
+  const tp::Layout L = tp::layout(card, c);
+  const bool folded = c == model::TpCrossing::Folded;
+  return tp_card_sizes(card, L, folded, false, false, seqs).total() - tp_card_sizes(card, L, folded, false, false).total() +
+         DecodeScratchDims::sizes(0, card, DecodeScratchDims::kDeepM).total() -
+         DecodeScratchDims::sizes(0, card, DecodeScratchDims::kWideM).total();
 }
 
 size_t tp_crossing_bytes(const model::ModelDesc& card, model::TpCrossing c) {
@@ -100,6 +124,83 @@ MemoryPlan tp_card_plan(const model::ModelDesc& card, model::TpCrossing c, uint3
     p.decode_state += p.mtp_buffers + p.mtp_hidden;
   }
   return p;
+}
+
+MemoryPlan tp_plan_pool(const model::ModelDesc& card, model::TpCrossing c, const PoolShape& s, size_t model_bytes,
+                        KvCache kv, const PrefillPath& path, bool mtp, const DrafterPlan& drafter) {
+  if (s.seqs < 2 || s.seqs > SlotDims::kMaxTpSeqs)
+    throw std::invalid_argument("runtime::tp_plan_pool: " + std::to_string(s.seqs) + " sequences (2.." +
+                                std::to_string(SlotDims::kMaxTpSeqs) + " under tp)");
+  if (drafter.on() && s.seqs > SlotDims::kMaxTpDflashSeqs)
+    throw std::invalid_argument("runtime::tp_plan_pool: --spec dflash under tp serves up to " +
+                                std::to_string(SlotDims::kMaxTpDflashSeqs) + " requests (" + std::to_string(s.seqs) +
+                                " asked) - use --spec mtp for more");
+  if (s.cap == 0 || s.cap % kMaxLenQuantum != 0 || uint64_t(s.cap) > s.positions())
+    throw std::invalid_argument("runtime::tp_plan_pool: a request's cap " + std::to_string(s.cap) + " in a pool of " +
+                                std::to_string(s.positions()) + " positions");
+  const uint32_t positions = static_cast<uint32_t>(s.positions());
+  MemoryPlan p = tp_card_plan(card, c, positions, model_bytes, kv, path, mtp, drafter);
+  // the drafter reaches one request's cap; the int8 prefill widens one sequence's rows (TpEngine sizes it at the cap)
+  if (drafter.on()) p.drafter = drafter.bytes(s.cap);
+  // several requests' runs in one call stage up to two passes' rows of taps (TpEngine::prefill_runs), not one window
+  if (path.prefill && drafter.on() && drafter.window) {
+    const size_t taps = tp_pf_device_sizes(card, path.chunk_cap, false, drafter.n_taps,
+                                           std::max(drafter.window, kTpPrefillChunks * path.chunk_cap)).df_taps;
+    p.prefill_scratch = p.prefill_scratch - p.drafter_taps + taps;
+    p.drafter_taps = taps;
+  }
+  if (path.prefill && kv == KvCache::Int8) {
+    const size_t extra = PrefillScratchDims::sizes(positions, card, path.chunk_cap).kv8_raw -
+                         PrefillScratchDims::sizes(s.cap, card, path.chunk_cap).kv8_raw;
+    p.prefill_lazy -= extra;
+    p.prefill_scratch -= extra;
+  }
+  p.slot_state = SlotDims::sizes(card, s.seqs, mtp || drafter.on(), pool_table_pages(s)).total();
+  // the 16- and 32-row lists; beside a drafter its row tables, row taps and batched scratch too
+  if (mtp || drafter.on()) p.slot_state += tp_wide_rows_bytes(card, c, s.seqs);
+  if (drafter.on()) p.slot_state += drafter.rows;
+  if (mtp) {   // every further sequence's head states and hidden rows (may be negative: one sequence's 65 hh rows)
+    const int64_t more = int64_t(MtpDims::tp_sizes(positions, card, model::qwen38(), kv, s.seqs).total()) -
+                         int64_t(MtpDims::tp_sizes(positions, card, model::qwen38(), kv).total());
+    p.slot_state = size_t(int64_t(p.slot_state) + more);
+    p.mtp_buffers = size_t(int64_t(p.mtp_buffers) + more);
+  }
+  if (drafter.on()) {   // every further sequence's 8 GDN states (the slot build) and its drafter session
+    const size_t state = PersistentDims::sizes(0, card).gdn_state;
+    p.slot_state += size_t(s.seqs - 1) * TapVerifyDims::kSlots * state + size_t(s.seqs - 1) * drafter.session(s.cap);
+  }
+  p.decode_state += p.slot_state;   // tp_card_plan counted MtpBuffers at one sequence
+  p.slot_lens.assign(s.seqs, s.cap);
+  p.pool_pages = s.pages;
+  return p;
+}
+
+PoolShape tp_pool_that_fits(const model::ModelDesc& card, model::TpCrossing c, uint32_t seqs,
+                            const std::array<size_t, 2>& model_bytes, const std::array<size_t, 2>& device_bytes,
+                            size_t reserve_bytes, uint32_t limit, KvCache kv, const PrefillPath& path, bool mtp,
+                            const DrafterPlan& drafter) {
+  const uint32_t top = limit / kMaxLenQuantum * kMaxLenQuantum;
+  if (top == 0)
+    throw std::invalid_argument("tp_pool_that_fits: the cap " + std::to_string(limit) + " is below one " +
+                                std::to_string(kMaxLenQuantum) + "-position quantum");
+  const auto shape = [&](uint32_t pages) { return PoolShape{seqs, pages, std::min(pages * kKvPage, top)}; };
+  const auto fits = [&](uint32_t pages) {
+    for (uint32_t r = 0; r < model::kTpSize; ++r)
+      if (tp_plan_pool(card, c, shape(pages), model_bytes[r], kv, path, mtp, drafter).total() + reserve_bytes >
+          device_bytes[r])
+        return false;
+    return true;
+  };
+  uint32_t lo = kv_pages(std::min(kMinAutoMaxLen, top)), hi = seqs * kv_pages(top);   // every term grows with pages
+  if (!fits(lo)) return {seqs, 0, 0};
+  while (lo < hi) {   // invariant: lo fits
+    const uint32_t mid = lo + (hi - lo + 1) / 2;
+    if (fits(mid))
+      lo = mid;
+    else
+      hi = mid - 1;
+  }
+  return shape(lo);
 }
 
 uint32_t tp_max_len_that_fits(const model::ModelDesc& card, model::TpCrossing c,
@@ -136,6 +237,19 @@ uint32_t tp_max_len_that_fits(const model::ModelDesc& card, model::TpCrossing c,
       hi = mid - 1;
   }
   return lo * kMaxLenQuantum;
+}
+
+uint32_t tp_chunk_cap_that_fits(const model::ModelDesc& card, model::TpCrossing c, uint32_t max_len,
+                                const std::array<size_t, 2>& model_bytes, const std::array<size_t, 2>& device_bytes,
+                                size_t reserve_bytes, KvCache kv, const PrefillPath& path, bool mtp,
+                                const DrafterPlan& drafter) {
+  PrefillPath wide = path;
+  wide.chunk_cap = PrefillScratchDims::kCMax;
+  for (uint32_t r = 0; r < model::kTpSize; ++r)
+    if (tp_card_plan(card, c, max_len, model_bytes[r], kv, wide, mtp, drafter).total() + reserve_bytes >
+        device_bytes[r])
+      return PrefillScratchDims::kCDefault;
+  return PrefillScratchDims::kCMax;
 }
 
 }  // namespace runtime

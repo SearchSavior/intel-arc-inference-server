@@ -6,6 +6,7 @@
 //                  with auto) or off - the MTP head / the DFlash drafter stays loaded while off
 //   spec-max       that proposer's K, 1 up to the K it started with (kept while off)
 //   host-experts   auto|gpu|cpu (Qwen3.8-Flash-Next, where the CPU route was built: started with auto or cpu)
+// (prefix-cache-gb, prefill-chunk and spec-fixed-k are the server's own options: server::Server switches them.)
 // The server's speculative options for "on" are the ones it started with (their K set to the current one); "off" is
 // server::Options' defaults - what b70-serve sets for --spec off.
 #include <cstdint>
@@ -36,7 +37,7 @@ struct InPlace {
 
 // Why a flag that is not switched in place needs a restart.
 inline std::string restart_reason(const std::string& key) {
-  if (key == "kv-cache" || key == "max-len" || key == "max-num-seqs" || key == "prefix-cache-gb")
+  if (key == "kv-cache" || key == "max-len" || key == "max-num-seqs")
     return "needs a restart: it changes the memory plan";
   if (key == "parallel" || key == "pipeline-split") return "needs a restart: it decides how the model sits on the cards";
   if (key == "prefill-backend")

@@ -12,18 +12,21 @@
 #include "l0/memory.h"
 #include "l0/queue.h"
 #include "runtime/tp_engine.h"
+#include "runtime/buffers.h"
 #include "runtime/tp_plan.h"   // TpCardSizes
 
 namespace runtime {
 
 // One card's half (Engine's members for one device, PipelineEngine::Stage's shape) and its crossing buffers.
 struct TpEngine::Card {
+  // `wide_seqs`: the sequences of an engine with the 16- and 32-row lists (0: none) - their landing and counters, the
+  // folded row and the decode scratch at their rows, every sequence's pending delta-net rows.
   Card(l0::Context& c, loader::LoadedModel m, uint32_t max_len, KvCache kv, const tp::Layout& L, bool folded,
-       bool tap_on)
+       bool tap_on, uint32_t wide_seqs = 0)
       : ctx(c),
         model(std::move(m)),
         persist(c, max_len, *model.desc, kv, l0::MemKind::Device),
-        scratch(c, max_len, *model.desc),
+        scratch(c, max_len, *model.desc, wide_seqs ? DecodeScratchDims::kDeepM : DecodeScratchDims::kWideM),
         buffers(persist, scratch),
         queue(c),
         fence(queue),
@@ -35,8 +38,21 @@ struct TpEngine::Card {
         fold_ctr(c, l0::MemKind::Device, sizes(L, folded, tap_on).fold_ctr),
         state(c, l0::MemKind::Device, sizes(L, folded, tap_on).state),
         state_host(c, l0::MemKind::Host, sizes(L, folded, tap_on).state),
-        own(folded ? std::make_unique<l0::Mem>(c, l0::MemKind::Device, sizes(L, folded, tap_on).own) : nullptr),
+        own(folded ? std::make_unique<l0::Mem>(c, l0::MemKind::Device, sizes(L, folded, tap_on, wide_seqs).own)
+                   : nullptr),
         tap(tap_on ? std::make_unique<l0::Mem>(c, l0::MemKind::Device, sizes(L, folded, tap_on).tap) : nullptr),
+        land_w(wide_seqs ? std::make_unique<l0::Mem>(c, l0::MemKind::Device, sizes(L, folded, tap_on, wide_seqs).land_w,
+                                                     4096)
+                         : nullptr),
+        send_ctr_w(wide_seqs ? std::make_unique<l0::Mem>(c, l0::MemKind::Device,
+                                                         sizes(L, folded, tap_on, wide_seqs).send_ctr_w)
+                             : nullptr),
+        fold_ctr_w(wide_seqs ? std::make_unique<l0::Mem>(c, l0::MemKind::Device,
+                                                         sizes(L, folded, tap_on, wide_seqs).fold_ctr_w)
+                             : nullptr),
+        gdn_pend(wide_seqs ? std::make_unique<l0::Mem>(c, l0::MemKind::Device,
+                                                       sizes(L, folded, tap_on, wide_seqs).gdn_pend)
+                           : nullptr),
         ctl_in(l0::CmdList::regular(c)),
         ctl_out(l0::CmdList::regular(c)) {
     // every list runs between these two: the host's Control in, then the device's Control and crossing state out
@@ -49,8 +65,8 @@ struct TpEngine::Card {
     ctl_out.close();
   }
   // the card's own allocations' sizes (TpCardSizes, runtime/tp_plan.h); df_slots is made by TpEngine.
-  TpCardSizes sizes(const tp::Layout& L, bool folded, bool tap_on) const {
-    return tp_card_sizes(*model.desc, L, folded, tap_on, false);
+  TpCardSizes sizes(const tp::Layout& L, bool folded, bool tap_on, uint32_t wide_seqs = 0) const {
+    return tp_card_sizes(*model.desc, L, folded, tap_on, false, wide_seqs);
   }
   l0::Context& ctx;
   loader::LoadedModel model;
@@ -72,42 +88,34 @@ struct TpEngine::Card {
   [[=gs::Outside("host memory: the crossing state words as the last list left them")]] l0::Mem state_host;
   std::unique_ptr<l0::Mem> own;    // folded: this card's folded row
   std::unique_ptr<l0::Mem> tap;    // debug_resid
+  // the 16- and 32-row lists' landing (the other card's tp_send writes it) and counters, every sequence's pending
+  // delta-net rows (sequence q at q x two parities); null without those lists.
+  std::unique_ptr<l0::Mem> land_w, send_ctr_w, fold_ctr_w, gdn_pend;
   l0::CmdList ctl_in, ctl_out;     // the two copies run() puts around a submission
-  std::optional<CapturedStep> step;
-  // the MTP head's buffers and lists (null / empty without the head), and the link the lists were captured
-  // with (kept for deep lists).
-  TpLink link;
+  // the link every list is captured with (kept for deep lists) and the 16- and 32-row lists' (their landing and
+  // counters), the MTP head's buffers (null without the head; with several slots every slot's head states and hh
+  // rows, MtpDims::tp_sizes' `seqs`).
+  TpLink link, link_w;
   std::unique_ptr<MtpBuffers> mtp;
-  Control* hctl = nullptr;
-  std::vector<CapturedStep> drafts;                          // [kMaxDraft]
-  std::vector<CapturedStep> draft_probs;                     // [kMaxDraft]: drafts ending in draft_prob
-  std::vector<CapturedStep> verifies;                        // [M - 1], M = 1..kSlots, by the rule at row 0's key 1
-  std::vector<std::unique_ptr<CapturedStep>> verify_deep;    // [M - 1]: DPAS bound where the rule switches by depth
-  std::vector<uint32_t> verify_deep_from;
-  // with a drafter, its GDN state slots 1..7 at the card's shapes and what the tap verify lists (in
-  // `verifies` / `verify_deep`, M = 1..max_k + 1) bind.
+  // with a drafter, its GDN state slots 1..7 at the card's shapes (the tap verify lists, M = 1..max_k + 1, bind them).
   std::unique_ptr<l0::Mem> df_slots;
-  TapVerify tv;
-  // The live GDN state (slot 0, or a speculative slot after a commit) and the hh rows (row 0 = h_{pos-1}).
-  uint8_t* live_gdn() const {
-    const uint32_t live = (mtp || df_slots) ? ctl->gdn_live : 0;
-    if (live == 0) return persist.gdn_state.as<uint8_t>();
-    const uint8_t* spec = df_slots ? df_slots->as<uint8_t>() : mtp->gdn_spec.as<uint8_t>();
-    return const_cast<uint8_t*>(spec) + size_t(live - 1) * persist.gdn_state.size();
-  }
+  // several slots: their further states, rings, Controls, row tables and the page table (SlotDims::sizes).
+  std::unique_ptr<SlotBuffers> slot_bufs;
 
   // every allocation above of TpCardSizes' names (the crossing, the tap, the drafter's slots).
   size_t bytes() const { return gs::buffer_bytes<l0::Mem, TpCardSizes>(*this); }
   // Every zero_on_reset one: the crossing's landing, counters and state words, and (reset left them before)
-  // the drafter's slots.
-  void zero() {
+  // the drafter's slots; `whole` false (a slot reset of several) leaves slot 0's host Control and the drafter's slots,
+  // every slot's states (zero_slot zeroes the slot's own).
+  void zero(bool whole = true) {
     gs::zero<l0::Mem, TpCardSizes>(*this, [&](l0::Mem& m) {
+      if (!whole && &m == df_slots.get()) return;
       if (m.kind() == l0::MemKind::Shared)
         std::memset(m.ptr(), 0, m.size());
       else
         imm.fill(m.ptr(), 0u, m.size());
     });
-    std::memset(ctl_host.ptr(), 0, ctl_host.size());   // the next list copies it over the device's Control
+    if (whole) std::memset(ctl_host.ptr(), 0, ctl_host.size());   // the next list copies it over the device's
     std::memset(state_host.ptr(), 0, state_host.size());
   }
   // `lists` on the card's queue between ctl_in and ctl_out, one submission (signals fence).

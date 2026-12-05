@@ -20,6 +20,8 @@
 //        bf16 down vs rne(pf_gemm_T0) over the expert's sorted h rows -
 //      the same dpas sequence per row, so equality is the expectation, and a 1-ulp
 //      difference is a finding (not a tolerance);
+//      then the fused int4 GEMMs against the grouped ones, the _SHX and _AIX gate||up (rows from x) against
+//      the gathered form, and at a 4096-row chunk the _AIX gate||up against the gather + _SHX, bitwise and timed;
 //   5. row independence: the chunk with its tokens in REVERSE order puts
 //      every row at another position of its tiles (and in other tiles); every (token,
 //      slot)'s h (both paths), y and the combined residual are bitwise the forward run's;
@@ -34,11 +36,13 @@
 //      pitch 512 with the pad columns poisoned (NaN) every route word decode's moe_route gives on the same logits at
 //      pitch 272.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -473,6 +477,82 @@ void fused_vs_grouped(Dev& d, Layer& L, Bufs& b, const Run& r) {
     bs += std::memcmp(&h2[row * kI], &r.h_bf[row * kI], kI * 2) != 0;
   std::printf("  4b. the _SHX gate||up (shared rows from x), C %u: %zu of %u rows differ\n", r.C, bs, used);
   CHECK_EQ(bs, size_t(0));
+  // the _AIX binary: every row from x through row_tok (x's rows past C poisoned, no gathered rows at all), against the
+  // gathered form on every used row, padding rows included
+  l0::Module mix(d.ctx, kernels::path(kernels::pf_moe_q4gemm_variant(kH, kNG, true) + "_AIX"));
+  l0::Kernel gix(mix, "pf_moe_q4gemm");
+  gix.group_size(16 * (kernels::pf_moe::kQ4AixWgN / 32));
+  l0::Mem rtd = d.upload(r.row_tok), hi = d.zeros(size_t(used) * kI * 2);
+  const void* xa[7] = {itd.ptr(), xd.ptr(), L.gu.ptr(), L.gu.as<uint32_t>() + kS.gate_up_words() * kS.experts,
+                       hi.ptr(), rtd.ptr(), d.sig()};
+  for (uint32_t i = 0; i < 7; ++i) gix.arg_ptr(i, xa[i]);
+  d.run(gix, kNG / kernels::pf_moe::kQ4AixWgN, nit);
+  const std::vector<uint16_t> h3 = d.read<uint16_t>(hi, size_t(used) * kI);
+  size_t bi = 0;
+  for (size_t row = 0; row < used; ++row) bi += std::memcmp(&h3[row * kI], &r.h_bf[row * kI], kI * 2) != 0;
+  std::printf("  4b. the _AIX gate||up (every row from x through row_tok), C %u: %zu of %u rows differ\n", r.C, bi, used);
+  CHECK_EQ(bi, size_t(0));
+}
+
+// 4d. the gate||up at the prompt pass's 4096-row chunk on random routes (top 8 of 256 distinct a token): the _AIX
+// binary (every row from x through row_tok) against the gather they remove + the _SHX gate||up, h bitwise on every
+// used row, and their times (20 back-to-back launches a list, the median of 9 after a warm-up).
+void aix_4096(Dev& d, Layer& L) {
+  constexpr uint32_t C = 4096;
+  std::vector<uint32_t> route(size_t(C) * 32, 0);
+  std::mt19937 rng(4096);
+  std::vector<uint32_t> ids(256);
+  for (uint32_t t = 0; t < C; ++t) {
+    std::iota(ids.begin(), ids.end(), 0u);
+    std::shuffle(ids.begin(), ids.end(), rng);
+    for (uint32_t s = 0; s < 8; ++s) route[size_t(t) * 32 + s] = ids[s];
+  }
+  const pf_moe_ref::Sorted st = pf_moe_ref::sort(route.data(), C, kS);
+  const std::vector<uint32_t> it = pf_moe_ref::items(st, kS, C, kernels::pf_moe::kItemM);
+  const uint32_t nit = uint32_t(it.size() / 4), used = st.rows_used(), rows = uint32_t(st.row_tok.size());
+  const std::vector<uint16_t> x = random_bf16(size_t(C) * kH, -1.0f, 1.0f, 43);
+  l0::Mem xd = d.upload(x), itd = d.upload(it), hdd = d.upload(st.hdr), rtd = d.upload(st.row_tok),
+          xg = d.zeros(size_t(rows) * kH * 2), ha = d.zeros(size_t(rows) * kI * 2), hb = d.zeros(size_t(rows) * kI * 2);
+  l0::Module mpf(d.ctx, kernels::path(kernels::pf_moe_variant(256, 8, kH, kI)));
+  l0::Module msx(d.ctx, kernels::path(kernels::pf_moe_q4gemm_variant(kH, kNG, true) + "_SHX"));
+  l0::Kernel gr(mpf, "pf_moe_gather_routed"), gsx(msx, "pf_moe_q4gemm");
+  gr.group_size(64);
+  gsx.group_size(16 * (kernels::pf_moe::kQ4WgN / 32));
+  const void* ga[4] = {xd.ptr(), hdd.ptr(), rtd.ptr(), xg.ptr()};
+  for (uint32_t i = 0; i < 4; ++i) gr.arg_ptr(i, ga[i]);
+  const void* sa[8] = {itd.ptr(), xg.ptr(), L.gu.ptr(), L.gu.as<uint32_t>() + kS.gate_up_words() * kS.experts,
+                       ha.ptr(), xd.ptr(), hdd.ptr(), d.sig()};
+  for (uint32_t i = 0; i < 8; ++i) gsx.arg_ptr(i, sa[i]);
+  auto time = [&](const std::function<void(l0::CmdList&)>& add) {
+    l0::CmdList list = l0::CmdList::regular(d.ctx);
+    for (int i = 0; i < 20; ++i) add(list);
+    list.close();
+    std::vector<double> t;
+    for (int rep = 0; rep < 10; ++rep) {
+      const auto t0 = std::chrono::steady_clock::now();
+      d.q.execute(list, &d.f);
+      d.f.wait();
+      if (rep) t.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 20);
+    }
+    std::sort(t.begin(), t.end());
+    return t[t.size() / 2];
+  };
+  const double tg = time([&](l0::CmdList& l) { l.launch(gr, rows); });
+  const double ts = time([&](l0::CmdList& l) { l.launch(gsx, kNG / kernels::pf_moe::kQ4WgN, nit); });
+  const std::vector<uint16_t> h0 = d.read<uint16_t>(ha, size_t(used) * kI);
+  std::printf("  4d. C %u (%u items): gather_routed %.4f ms + _SHX gate||up %.4f ms = %.4f ms\n", C, nit, tg, ts, tg + ts);
+  l0::Module mix(d.ctx, kernels::path(kernels::pf_moe_q4gemm_variant(kH, kNG, true) + "_AIX"));
+  l0::Kernel gix(mix, "pf_moe_q4gemm");
+  gix.group_size(16 * (kernels::pf_moe::kQ4AixWgN / 32));
+  const void* xa[7] = {itd.ptr(), xd.ptr(), L.gu.ptr(), L.gu.as<uint32_t>() + kS.gate_up_words() * kS.experts,
+                       hb.ptr(), rtd.ptr(), d.sig()};
+  for (uint32_t i = 0; i < 7; ++i) gix.arg_ptr(i, xa[i]);
+  const double ti = time([&](l0::CmdList& l) { l.launch(gix, kNG / kernels::pf_moe::kQ4AixWgN, nit); });
+  const std::vector<uint16_t> h1 = d.read<uint16_t>(hb, size_t(used) * kI);
+  size_t bad = 0;
+  for (size_t r = 0; r < used; ++r) bad += std::memcmp(&h1[r * kI], &h0[r * kI], kI * 2) != 0;
+  std::printf("  4d. _AIX gate||up: %zu of %u rows differ; %.4f ms (%.3fx)\n", bad, used, ti, ti / (tg + ts));
+  CHECK_EQ(bad, size_t(0));
 }
 
 // 4c. l0-int8's W4A8 gate||up (pf_moe_w4a8.cl). The quantiser's codes and scales exactly
@@ -999,6 +1079,7 @@ int main() {
   std::puts("  4. grouped == dense, bitwise, per (token, expert):");
   for (uint32_t e : sample_experts(a)) grouped_vs_dense(d, k, L, b, a, e);
   fused_vs_grouped(d, L, b, a);
+  aix_4096(d, L);
   w4a8_check(d, L, b, a);
   // 6. the combine
   check_combine(a, resid0);

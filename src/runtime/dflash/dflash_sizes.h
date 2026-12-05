@@ -123,6 +123,9 @@ size_t project_launches(const model::DFlashDesc& d);
 // draft list without the selector (v2: its projection and the walk), plus tp_send and tp_sum before each of the two
 // folds a layer - and its tail (v2: the selector's projection and the walk; v1: the walk).
 size_t tp_draft_launches(const model::DFlashDesc& d);
+// a split draft's head side (runtime::dflash::DFlashDrafter's split form): the rerank, (v2) the selector's projection and
+// the walk; its layers' list is draft_launches less these.
+size_t head_launches(const model::DFlashDesc& d);
 size_t tail_launches(const model::DFlashDesc& d);
 
 // what a session snapshot adds with a drafter - its whole ring, ring_k then ring_v

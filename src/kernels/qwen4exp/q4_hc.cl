@@ -3,7 +3,7 @@
 // (down's 320 rows and block_inject's 4, padded; gemv_bf16.cl unchanged, fp32 out) and q4_hc_up_mix. Two families,
 // each compiled only when its defines are given:
 //
-//   q4_hc_combine_norm(ctrl, H, src, inj, norm_w, xn)        HC_SRC   grid (4 streams, M), WG 256
+//   q4_hc_combine_norm(ctrl, H, src, inj, norm_w, xn)        HC_SRC   grid (4 streams, M), WG 256 (HC_SG: 32)
 //   q4_hc_up_mix(ctrl, down_f32, up, xn, x, inj)              UP_DOWN  grid (2560 / 16, M), WG 64
 //
 // **The pending combine (vLLM's fusion, V/nvidia/hyperconnection.py:177-203).** A block's output y and its
@@ -55,6 +55,10 @@
 //   UP_BLK 1 (_B)    the up-mix reads its weights by sub-group block reads: a sub-group (16 lanes) is one stream's 16
 //                    columns, one weight tile, so a lane gets 16 k (int8) / 8 k (bf16) a read instead of one scalar
 //                    load a k at stride 16; the fma chain and its order are unchanged
+//   UP_KSL 5 (int8 _B at one row; work-group 320) the 10 k-groups over 5 sub-groups, each reading its two groups and
+//                    the row's xn before the activations; the chain run by slice 0 from SLM in group order. The
+//                    verify rows keep UP_PF 3 (one work-group of 64 a row, three groups read ahead): served, the split
+//                    form at every M ran x0.984 (verify rows 1-2 % dearer)
 //   _R<M>C16         at M >= 2 (the verify): the _R form below over all M rows in one work-group (grid (160, 1)), each
 //                    weight read once for the M rows instead of once a row
 //   DN_ACT 1 (_A)    q4_hc_down_i8's merged lanes write a_j (n < 320) and the inject value (320 <= n < 324) in place
@@ -72,10 +76,21 @@
 #if !defined(CTRL_POS) || !defined(CTRL_NACT)
 #error "q4_hc: CTRL_POS / CTRL_NACT must be defined (src/kernels/CMakeLists.txt)"
 #endif
+// The shapes are defines with Flash-Next's values as defaults (every existing binary leaves them
+// unset); a shape set's builds pass its own (kernels::qwen4exp::Q4Shapes, the _D<hidden> names).
+#ifndef HIDDEN
 #define HIDDEN 2560
+#endif
+#ifndef HC
 #define HC 4
+#endif
 #define HCN (HC * HIDDEN)
+#ifndef LOW
 #define LOW 320
+#endif
+#if HC != 4 || HIDDEN % 256 != 0 || LOW % 32 != 0
+#error "q4_hc: 4 streams (the means are written out), HIDDEN whole 256-lane rows, LOW whole 32-k groups"
+#endif
 #define PER_LANE (HIDDEN / 256)   /* 10 */
 
 #include "bf16.h"
@@ -121,6 +136,94 @@ inline uint n_rows(__global const uint* restrict ctrl) {
 //   src   HC_SRC 0: bf16 [M][2560] (the embedding row); 1: fp32 [SRC_S][M][2560]; 2: bf16 [M][2560]; 3: unread;
 //         4: bf16 [SRC_S][M][2560]
 //   inj   fp32 [M][4] (bf16 values, q4_hc_up_mix's)        H bf16 [M][4][2560]        xn bf16 [M][4][2560]
+#ifndef HC_SG
+#define HC_SG (M >= 2048)
+#endif
+#if HC_SG
+// HC_SG (the prompt pass's builds, M >= 2048): two sub-groups of 16 own the (stream, row), same grid (4, M) - sub-group
+// e the 256-lane form's lanes i = 128 e + 16 c + l (lane l, c < 8). A sub-group block read of 128 values at 256 j +
+// 128 e puts value 128 e + 16 c + l of the slice in lane l, component c, so each i's fma chain over j is the 256-lane
+// form's; the tree's stride 128 pairs the two sub-groups (SLM), 64 / 32 / 16 components inside a lane, 8 .. 1 lanes
+// (shuffles): bitwise the 256-lane form, with 256-byte block reads and writes in place of 32-byte ones, the row's H
+// kept in registers for the norm. Bench (qwen4exp_kernels_test --bench-hc-norm, 4096 rows), 256-lane form ->
+// this: Qwen4-35B-A3B's widths _S1 513 -> 453 us (458 -> 518 GB/s), _Y 473 -> 422, _E 490 -> 285, _X 334 -> 257;
+// Flash-Next's _S1 647 -> 573, _Y 587 -> 536 - about the ~530 GB/s a device copy reaches. One sub-group a (stream, row)
+// was 1.10x at Qwen4-35B-A3B's widths but 0.91x at Flash-Next's (its 2560-value row in one sub-group's registers).
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
+inline float8 bf16f8(ushort8 v) { return as_float8(convert_uint8(v) << 16); }
+inline ushort8 rne8(float8 f) {
+  const uint8 u = as_uint8(f);
+  return convert_ushort8((u + (((u >> 16) & 1u) + 0x7FFFu)) >> 16);
+}
+inline ushort8 rd8(__global const ushort* p) { return intel_sub_group_block_read_us8(p); }
+inline float8 rd8f(__global const float* p) { return as_float8(intel_sub_group_block_read8((__global const uint*)p)); }
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(32, 1, 1)))
+__kernel void q4_hc_combine_norm(__global const uint* restrict ctrl, __global ushort* restrict H,
+                                 __global const void* restrict src, __global const float* restrict inj,
+                                 __global const float* restrict norm_w, __global ushort* restrict xn) {
+  const uint s = get_group_id(0);
+  const uint m = get_group_id(1);
+  if (m >= n_rows(ctrl)) return;   // uniform
+  const uint e = get_sub_group_id(), l = get_sub_group_local_id();
+  __global ushort* restrict h = H + (size_t)m * HCN + (size_t)s * HIDDEN;
+  ushort8 hb[PER_LANE];
+  float8 acc = (float8)(0.0f);
+#if HC_SRC == 1 || HC_SRC == 2 || HC_SRC == 4
+  const float w_inj = inj[m * HC + s];
+#endif
+  for (uint j = 0; j < PER_LANE; ++j) {
+    const uint k0 = 256u * j + 128u * e;
+#if HC_SRC == 0
+    const ushort8 b = rd8((__global const ushort*)src + (size_t)m * HIDDEN + k0);
+#elif HC_SRC == 1
+    float8 ys = (float8)(0.0f);
+    for (uint q = 0; q < SRC_S; ++q) ys += rd8f((__global const float*)src + ((size_t)q * M + m) * HIDDEN + k0);
+    const ushort8 b = rne8(bf16f8(rd8(h + k0)) + bf16f8(rne8(bf16f8(rne8(ys)) * w_inj)));
+#elif HC_SRC == 4
+    float8 ys = (float8)(0.0f);
+    for (uint q = 0; q < SRC_S; ++q) ys += bf16f8(rd8((__global const ushort*)src + ((size_t)q * M + m) * HIDDEN + k0));
+    const ushort8 b = rne8(bf16f8(rd8(h + k0)) + bf16f8(rne8(bf16f8(rne8(ys)) * w_inj)));
+#elif HC_SRC == 2
+    const float8 y = bf16f8(rd8((__global const ushort*)src + (size_t)m * HIDDEN + k0));
+    const ushort8 b = rne8(bf16f8(rd8(h + k0)) + bf16f8(rne8(y * w_inj)));
+#else
+    const ushort8 b = rd8(h + k0);
+#endif
+#if HC_SRC != 3
+    intel_sub_group_block_write_us8(h + k0, b);
+#endif
+    hb[j] = b;
+    const float8 v = bf16f8(b);
+    acc = fma(v, v, acc);
+  }
+#if HC_NORM
+  __local float8 part[16];
+  __local float rs;
+  if (e == 1) part[l] = acc;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const float8 t8 = acc + part[l];   // sub-group 0's (stride 128)
+  const float4 t4 = t8.lo + t8.hi;
+  const float2 t2 = t4.lo + t4.hi;
+  float t = t2.lo + t2.hi;
+  for (uint d = 8; d > 0; d >>= 1) t += intel_sub_group_shuffle_xor(t, d);
+  if (e == 0 && l == 0) rs = 1.0f / sqrt(t / (float)HIDDEN + 1e-6f);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const float rstd = rs;
+  __global const float* restrict w = norm_w + (size_t)s * HIDDEN;
+  __global ushort* restrict o = xn + (size_t)m * HCN + (size_t)s * HIDDEN;
+  for (uint j = 0; j < PER_LANE; ++j) {
+    const uint k0 = 256u * j + 128u * e;
+    intel_sub_group_block_write_us8(o + k0, rne8(bf16f8(hb[j]) * rstd * rd8f(w + k0)));
+  }
+#else
+  (void)acc;
+  (void)norm_w;
+  (void)xn;
+#endif
+}
+#else
 __attribute__((reqd_work_group_size(WG_HC, 1, 1)))
 __kernel void q4_hc_combine_norm(__global const uint* restrict ctrl, __global ushort* restrict H,
                                  __global const void* restrict src, __global const float* restrict inj,
@@ -181,6 +284,7 @@ __kernel void q4_hc_combine_norm(__global const uint* restrict ctrl, __global us
   (void)xn;
 #endif
 }
+#endif  // HC_SG
 #endif  // HC_SRC
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -406,6 +510,67 @@ __kernel void q4_hc_up_mix(__global const uint* restrict ctrl, __global const fl
         rne_bf16((((pr[l] + pr[UP_COLS + l]) + pr[2 * UP_COLS + l]) + pr[3 * UP_COLS + l]) / 4.0f);
   }
 }
+#elif defined(UP_KSL)
+// UP_KSL (the int8 _B form, one work-group a row): UP_KSL sub-groups a (stream, 16 columns) split its 10 k-groups -
+// sub-group q takes groups q, q + UP_KSL, ... and reads them, and the row's xn value, before the 320 activations are
+// computed - so the launch has UP_KSL x 640 sub-groups. Each group's t_g and scale go to SLM and slice 0 runs the
+// chain acc = fma(t_g, s_g, acc) over g ascending: the _B form's arithmetic and order (bitwise). Measured at one row
+// (bench, A B interleaved): 2 / 5 / 10 slices 0.97x / 1.03x / 0.88x the three-groups-ahead form it replaced; in a tp
+// 4k plain step 9.6 -> 9.0 us a launch.
+#if !UP_I8 || !UP_BLK || UP_PF || (LOW / 32) % UP_KSL != 0
+#error "q4_hc_up_mix _KS: the int8 _B form without _P, UP_KSL dividing the 10 k-groups"
+#endif
+#define UP_NG (LOW / 32 / UP_KSL)
+UP_SG __attribute__((reqd_work_group_size(WG_UP * UP_KSL, 1, 1)))
+__kernel void q4_hc_up_mix(__global const uint* restrict ctrl, __global const float* restrict down_f32,
+                           __global const ushort* restrict up, __global const ushort* restrict xn,
+                           __global ushort* restrict x, __global float* restrict inj) {
+  const uint g = get_group_id(0);
+  const uint m = get_group_id(1);
+  const uint lid = get_local_id(0);
+  if (m >= n_rows(ctrl)) return;   // uniform
+  __local float a[LOW];
+  __local float tg[LOW / 32][WG_UP], sg[LOW / 32][WG_UP];
+  __local float p[WG_UP];
+  __global const float* restrict d = down_f32 + (size_t)m * UP_DOWN;
+  const uint q = lid / WG_UP, l = lid % WG_UP;   // the K slice; l: the (stream, column) lane of the _B form
+  const uint s = l / 16, ci = l % 16;
+  const uint c = g * 16 + ci, n = s * HIDDEN + c;
+  __global const uchar* restrict tile = (__global const uchar*)up + (size_t)(n / 16) * LOW * 16;
+  __global const half* restrict sc = (__global const half*)((__global const uchar*)up + (size_t)LOW * HCN);
+  uchar16 pw0[UP_NG], pw1[UP_NG];
+  float psc[UP_NG];
+  const float xv = bf16f(xn[(size_t)m * HCN + n]);   // read before the chain: its latency under the weights'
+  for (uint i = 0; i < UP_NG; ++i) {
+    const uint kg = q + i * UP_KSL;
+    pw0[i] = intel_sub_group_block_read_uc16(tile + kg * 512);
+    pw1[i] = intel_sub_group_block_read_uc16(tile + kg * 512 + 256);
+    psc[i] = vload_half((size_t)kg * HCN + n, sc);
+  }
+  for (uint jj = lid; jj < LOW; jj += WG_UP * UP_KSL) a[jj] = UP_A(d[jj]);
+#if UP_INJECT
+  if (g == 0 && lid < HC) inj[m * HC + lid] = UP_INJ(d[LOW + lid]);
+#else
+  (void)inj;
+#endif
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (uint i = 0; i < UP_NG; ++i) {
+    const uint kg = q + i * UP_KSL;
+    const float16 w0 = convert_float16(as_char16(pw0[i])), w1 = convert_float16(as_char16(pw1[i]));
+    __local const float* ak = a + kg * 32;
+    tg[kg][l] = fma8(ak + 24, w1.hi, fma8(ak + 16, w1.lo, fma8(ak + 8, w0.hi, fma8(ak, w0.lo, 0.0f))));
+    sg[kg][l] = psc[i];
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (q == 0) {
+    float acc = 0.0f;
+    for (uint kg = 0; kg < LOW / 32; ++kg) acc = fma(tg[kg][l], sg[kg][l], acc);
+    const float gv = rf(sigmoid_t(rf(acc)));
+    p[l] = rf(gv * xv);
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (lid < 16) x[(size_t)m * HIDDEN + c] = rne_bf16((((p[lid] + p[16 + lid]) + p[32 + lid]) + p[48 + lid]) / 4.0f);
+}
 #else
 UP_SG __attribute__((reqd_work_group_size(WG_UP, 1, 1)))
 __kernel void q4_hc_up_mix(__global const uint* restrict ctrl, __global const float* restrict down_f32,
@@ -497,7 +662,7 @@ __kernel void q4_hc_up_mix(__global const uint* restrict ctrl, __global const fl
   barrier(CLK_LOCAL_MEM_FENCE);
   if (lid < 16) x[(size_t)m * HIDDEN + c] = rne_bf16((((p[lid] + p[16 + lid]) + p[32 + lid]) + p[48 + lid]) / 4.0f);
 }
-#endif  // UP_ROWS
+#endif  // UP_ROWS / UP_KSL
 #endif  // UP_DOWN
 
 // ---------------------------------------------------------------------------------------------------------------

@@ -10,6 +10,7 @@
 #include "loader/qwen4exp_ple_hash.h"   // Q4PleScale (header-only)
 #include "model/dflash.h"             // DFlashDesc
 #include "model/qwen4exp.h"
+#include "runtime/buffer_sizes.h"     // kKvPage, kv_pages
 #include "runtime/memory_plan.h"
 #include "runtime/gpu_state.h"
 #include "runtime/pipeline_plan.h"     // PpBalance, pp_balance, kPpDevices
@@ -26,6 +27,10 @@
 // against ~62 GB usable, so `require_fits` refuses it by bytes, naming (the expert-offload tier);
 // the development mode `--layers N` (the first N layers, then the final mixer and the head) is planned per
 // card by `layers_that_fit`.
+namespace runtime::tp {
+struct Layout;   // runtime/tp_protocol.h
+}  // namespace runtime::tp
+
 namespace runtime::qwen4exp {
 namespace gs = runtime::gpu_state;
 
@@ -117,7 +122,7 @@ inline constexpr uint32_t kRouteWords = 32, kAttnTgt = 32, kAttnPart = 258, kPle
 //   attn_out     bf16 [M][6144]         the mixer's output into out_proj / o_proj (GDN: prep_gated_head's)
 //   logits_r     fp32 [M][528]          the router GEMV (+ the shared gate)
 //   routes       u32 [layers][M][32]    every layer's route row (the routing diagnostic)
-//   moe_h, y     bf16 [M][11][640], bf16 [M][2560]
+//   moe_h, y     bf16 [M][11][640] (a dense model: the MLP's h [M][I]), bf16 [M][2560]
 //   ple_e, ple_kv, ple_ids   bf16 [M][2560], fp32 [M][12800], u64 [M][16]   the PLE gather / projections / ids
 //   ple_consts   u64 [35]               the hash constants (multipliers, sizes, offsets)
 //   logits, argmax_part   fp32 [M][248320], fp32 [M][243][2]
@@ -161,7 +166,7 @@ inline size_t list_at(uint32_t qsa_index) { return size_t(qsa_index) * kM * kLis
 // router GEMV output fp32 [layers][M][router_n] (before q4_route's bf16 rounding; at tap_router_at).
 inline size_t tap_router_at(const model::Qwen4ExpDesc& d) { return size_t(d.layers) * kM * d.hc_n() * 2; }
 inline size_t tap_bytes(const model::Qwen4ExpDesc& d) {
-  return tap_router_at(d) + size_t(d.layers) * kM * d.router_n() * 4;
+  return tap_router_at(d) + (d.dense() ? 0 : size_t(d.layers) * kM * d.router_n() * 4);
 }
 // The injected selection (debug input): host USM [qsa layers][M][kListRow] u32 per device.
 inline size_t injected_bytes(const model::Qwen4ExpDesc& d) { return size_t(d.qsa_before(d.layers)) * kM * kListRow * 4; }
@@ -183,7 +188,8 @@ size_t link_bytes(const model::Qwen4ExpDesc& d, uint32_t dev);
 //   last device  the final mixer's combine_norm, its down GEMV, up_mix, lm_head, argmax x 2
 // 779 at 48 layers on one card (1 + 36 x 15 + 12 x 19 + 4 + 6); two cards +1 (device 0 ends with
 // combine_norm _Y_NN: the materialised H crosses; device 1 starts at its first layer's norm-only _X). `injected` (run with the reference's selections fed in): every QSA layer
-// without q4_qsa_score / _select, 2 fewer.
+// without q4_qsa_score / _select, 2 fewer. A dense model: the MLP side's router, q4_route and the two MoE launches are
+// gate||up, prep_silu_mul and down (3 for 4; the combines that materialise H fold down's slices, _S8_NN).
 size_t device_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, bool injected = false);
 size_t decode_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, bool injected = false);
 
@@ -271,7 +277,7 @@ uint32_t pf_batches_dn(const model::Qwen4ExpDesc& d);
 //   inj        fp32 [kPfC][4]                    the pending inject weights
 //   partials   fp32 [kPfC][16384]                the slab GEMMs' output (qkv||z, q||gate||k||v, out / o, the PLE kv)
 //   slab       bf16 [6144][1024]                 one slab of the widest K x 1024 (the HC down's 10240 x 512 fits)
-//   idx_f32    fp32 [kPfC][768]                  the indexer GEMM (pitch pf_ld(640))
+//   idx_f32    fp32 [kPfC][768]                  the indexer GEMM (pitch pf_ld(idx_n): 768 at 4 heads, 1280 at 8)
 //   idx_q      fp32 [kPfC][4][128]               the roped indexer queries
 //   scores     fp32 [kPfC][max_len / 4]          every row's block scores - the term that scales (268 MB at 131072)
 //   lists      u32  [qsa layers][kPfC][2064]     every QSA layer's selection rows of the LAST chunk (16.9 MB a layer)
@@ -387,6 +393,9 @@ size_t pf_pair_bytes(const model::Qwen4ExpDesc& d, uint32_t rows = kPfC);
 // C in (0, kPfCMax].
 size_t prefill_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, uint32_t pos,
                                uint32_t C, bool injected = false, bool mtp = false);
+// The MoE block's gate||up reads its rows from x through row_tok (pf_moe_q4gemm _AIX), no gather: the bf16 pass at
+// Ornith's widths (Qwen4-35B-A3B; a tensor-parallel card's halves are not built) from kQ4AixMinRows rows.
+bool pf_moe_aix(const model::Qwen4ExpDesc& d, uint32_t C);
 size_t prefill_chunk_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t pos, uint32_t C,
                               bool injected = false, bool mtp = false);
 inline constexpr size_t kPrefillHeadLaunches = 6;
@@ -493,6 +502,61 @@ static_assert(gs::snapshot_problem<SnapTensor, PersistentSizes, ScratchSizes, Mt
               gs::snapshot_problem<SnapTensor, PersistentSizes, ScratchSizes, MtpSizes, VerifySizes>());
 VerifySizes verify_sizes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev,
                          uint32_t rows = kVerifyRows);
+
+// --- several requests on the KV page pool (`--max-num-seqs` 2..kMaxSeqs) ------------------------------------------
+// With d.seqs > 1 the requests share ONE KV page pool a device (runtime/kv_pool.h: pages of kKvPage positions, the
+// same page numbers on every device of the placement - one host pool and one page table a request drive them all):
+// the device's QSA layers' K / V (int8: their scales) and compressed indexer keys, and on the MTP head's device the
+// head's, at pool_pages x kKvPage rows each - a page holds kKvPage / 4 = 512 blocks of keys. A request keeps every
+// other part of today's state its own (its Control, the open block's tails, the GDN states and conv rings, the PLE
+// rings, the head's Control, tail and R rows, its verify rows), its decode scratch, hand-off and lists; its lists read
+// the pool through its page table (the paged binaries, kernels::qwen4exp::pool_variants). persistent_sizes and
+// mtp_sizes then size a request's own K / V and keys as one 64-byte line. One request (seqs 1) keeps today's
+// contiguous KV, allocation for allocation.
+// The pool's pages: d.pool_pages, or one request's context, kv_pages(max_len), shared by the requests - any one may
+// grow into every free page, and one that finds none finishes with "length" (b70-serve's scheduler takes the pages
+// before each call). Each pool byte is an expert cache byte: a pool of every request's KV at the cap took 3.0 / 3.5 GB
+// a tp card from the experts (resident f 0.650 / 0.574 -> 0.557 / 0.465 at 4 requests, 65536), and one request on
+// that server decoded x0.78-0.85 of a --max-num-seqs 1 server's speed. The page table: u32 [seqs][kv_pages(max_len)]
+// (a request's entry i is the page of its positions [i kKvPage, (i + 1) kKvPage)).
+inline constexpr uint32_t kMaxSeqs = 4;
+inline bool pooled(const model::Qwen4ExpDesc& d) { return d.seqs > 1; }
+// 0 with one request.
+uint32_t pool_pages(const model::Qwen4ExpDesc& d, uint32_t max_len);
+// The pool's allocations on a device (Qwen4ExpPool holds one of each name): its QSA layers' (`kv`, `kv_scale`,
+// `idx_keys`), the head's (`mtp_*`, its device only) and the page table; zeroed page by page when a request gives
+// pages back (its rows below its written bound), never by a reset of the whole engine.
+struct PoolSizes {
+  [[=gs::kv, =gs::KeptOnReset("a request's reset zeroes the rows it wrote on the pages it gives back"),
+    =gs::NotSnapshotted("save_kv / load_kv copy a request's positions through its page table")]]
+  size_t kv = 0;
+  [[=gs::kv, =gs::KeptOnReset("a request's reset zeroes the rows it wrote on the pages it gives back"),
+    =gs::NotSnapshotted("save_kv / load_kv copy a request's positions through its page table")]]
+  size_t kv_scale = 0;
+  [[=gs::kv, =gs::KeptOnReset("a request's reset zeroes the rows it wrote on the pages it gives back"),
+    =gs::NotSnapshotted("save_kv / load_kv copy a request's positions through its page table")]]
+  size_t idx_keys = 0;
+  [[=gs::kv, =gs::KeptOnReset("a request's reset zeroes the rows it wrote on the pages it gives back"),
+    =gs::NotSnapshotted("save_kv / load_kv copy a request's positions through its page table")]]
+  size_t mtp_kv = 0;
+  [[=gs::kv, =gs::KeptOnReset("a request's reset zeroes the rows it wrote on the pages it gives back"),
+    =gs::NotSnapshotted("save_kv / load_kv copy a request's positions through its page table")]]
+  size_t mtp_kv_scale = 0;
+  [[=gs::kv, =gs::KeptOnReset("a request's reset zeroes the rows it wrote on the pages it gives back"),
+    =gs::NotSnapshotted("save_kv / load_kv copy a request's positions through its page table")]]
+  size_t mtp_idx_keys = 0;
+  [[=gs::state, =gs::KeptOnReset("the host pool writes a request's entries before a step reads them"),
+    =gs::NotSnapshotted("the host page pool rewrites the table")]]
+  size_t page_table = 0;
+  size_t total() const { return gs::bytes(*this); }
+};
+static_assert(gs::sizes_problem<PoolSizes, SnapTensor>().empty(), gs::sizes_problem<PoolSizes, SnapTensor>());
+// d.seqs > 1: device `dev`'s pool at pool_pages(d, max_len); `head` the MTP head's descriptor where the device holds it
+// (its KV is one card's whole even on a tp card), null elsewhere. Every member one 64-byte line it does not use.
+PoolSizes pool_sizes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, uint32_t max_len,
+                     const model::Qwen4ExpDesc* head = nullptr);
+// The pool's rows of a layer (pool_pages x kKvPage) - its K, V and scales' row count; its keys' blocks a quarter.
+inline uint32_t pool_rows(const model::Qwen4ExpDesc& d, uint32_t max_len) { return pool_pages(d, max_len) * kKvPage; }
 // What the head adds to a device's plan beyond its weights: gdn_pend, the PLE rows, (last device) MtpSizes, and the
 // decode scratch's extra rows (scratch_sizes at kVerifyRows less at 1).
 size_t mtp_device_state(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, uint32_t max_len,
@@ -513,11 +577,14 @@ size_t link_bytes_rows(const model::Qwen4ExpDesc& d, uint32_t dev, uint32_t rows
 //     the indexer, attn_prep (the head's K / V), q4_qsa_prep (its tail ring and compressed keys) - 10 + M
 //   draft step (the last device, M = 1): q4_mtp_norm, fc_embedding, fc_hidden, q4_mtp_fuse, the head's QSA layer
 //     (q4_qsa_score / _select on step 0 and, under `fresh`, on every step) and MoE, its own final mixer, lm_head,
-//     argmax x 2, the draft's probability x 2 (draft_prob.cl): 29 + (select ? 2 : 0)
+//     argmax x 2, the draft's probability x 2 (draft_prob.cl): 29 + (select ? 2 : 0); a dense head one fewer
+//     (gate||up, prep_silu_mul, down for the MoE's 4)
 //   the prefill's head pass on the last device a chunk: combine _Y_NN (the chunk's rows of R), then
 //     over the head's rows (pos - 1 .. pos + C - 2; C - 1 rows from pos 0): q4_mtp_norm _PF, fc_embedding and
 //     fc_hidden as bf16 slabs + pf_gemm (3 slabs each), q4_mtp_fuse, the attn side's gated residual (4), the k||v slab
-//     of q||gate||k||v (one slab + pf_gemm), the indexer (2), pf_attn_prep_q16, q4_qsa_prep _PF, q4_qsa_ring: 1 + 25
+//     of q||gate||k||v (one slab + pf_gemm), the indexer (2), pf_attn_prep_q16, q4_qsa_prep _PF, q4_qsa_ring: 1 + 25 at
+//     Flash-Next's widths (the fc's, k||v and indexer slabs by the descriptor's widths - the 8-head indexer's 1152
+//     columns are 2 slabs)
 size_t verify_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, uint32_t M);
 size_t verify_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t M);
 // The 16-row list (and an 8-row one, M = 5..8) on a device: the verify list's walk at M rows with two more MoE
@@ -528,9 +595,9 @@ size_t wide_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Placeme
                             uint32_t M = kWideRows, bool head = true);
 size_t commit_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev,
                               bool head = true);
-size_t draft_launches(bool select);
+size_t draft_launches(bool select, bool dense_head = false);
 inline uint32_t mtp_prefill_rows(uint32_t pos, uint32_t C) { return pos == 0 ? C - 1 : C; }
-size_t mtp_prefill_launches(uint32_t pos, uint32_t C);
+size_t mtp_prefill_launches(const model::Qwen4ExpDesc& d, uint32_t pos, uint32_t C);
 // The prefill's R rows for the head pass on the last device: bf16 [kPfC + 1][10240] (row 0 R_{pos-1}).
 inline size_t mtp_prefill_R_bytes(const model::Qwen4ExpDesc& d, uint32_t rows = kPfC) {
   return size_t(rows + 1) * d.hc_n() * 2;
@@ -589,6 +656,12 @@ size_t kv_snapshot_bytes(const model::Qwen4ExpDesc& d, uint32_t begin, uint32_t 
 std::vector<SnapRun> state_runs(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t pos, bool mtp);
 std::vector<SnapRun> kv_runs(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t max_len,
                              uint32_t begin, uint32_t end, bool mtp);
+// Several requests on the KV page pool: kv_runs' runs through a request's page table - the host layout of [begin, end)
+// as kv_runs gives it over the pool's allocations (`rows` = pool_rows), each run cut where a page ends and placed at its
+// page's rows (a page: kKvPage rows of K / V and scales, kKvPage / 4 blocks of keys). The MTP head's runs address the
+// pool's mtp_* allocations. `pages`: the request's table, covering `end`.
+std::vector<SnapRun> paged_kv_runs(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t rows,
+                                   uint32_t begin, uint32_t end, bool mtp, const std::vector<uint32_t>& pages);
 // The bytes of one device allocation a run addresses (the host test's simulated devices; the engine checks its
 // own buffers against it): persistent_sizes' groups, the PLE state, and the head's (mtp_sizes).
 size_t snap_tensor_bytes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, uint32_t max_len,
@@ -605,9 +678,17 @@ size_t snap_tensor_bytes(const model::Qwen4ExpDesc& d, const model::Q4Placement&
 // drafter_plan's candidate term), its buffers with the candidate rows, and the prompt's tap staging (df_staging_bytes).
 size_t dflash_plan_bytes(const model::DFlashDesc& d, uint32_t target_hidden, uint32_t head_rows, uint32_t max_len,
                          loader::DraftFormat f);   // its weights + buffers
-// the prefill's tap staging on the drafter's device: the drafter's window of rows of [taps][hidden] bf16
+// Beside several requests (desc.seqs > 1) the drafter's further sessions: a session a further request (its ring, taps,
+// control and readback: runtime::DrafterPlan::session at max_len) and the buffers' row tables and row taps
+// (runtime::dflash::rows_sizes) - what TapDrafter::add_turn_sessions allocates; the requests take turns, each drafting
+// its own block, so there is no batched pass and the draft scratch stays one block's. 0 with one request. plan() /
+// tp_plan() / pp_split add it to the drafter's term (under tp on card 0, beside the drafter's layers).
+size_t dflash_seqs_bytes(const model::DFlashDesc& d, uint32_t target_hidden, uint32_t head_rows, uint32_t max_len,
+                         loader::DraftFormat f, uint32_t seqs);
+// the prefill's tap staging on the drafter's device: the drafter's window of rows of [taps][hidden] bf16, and 256 rows
+// past it that the projection at prefill width reads (its GEMM's rows up to n padded to 256: the last chunk's)
 inline size_t df_staging_bytes(uint32_t hidden, uint32_t taps, uint32_t window) {
-  return size_t(window) * taps * hidden * 2;
+  return (size_t(window) + 256) * taps * hidden * 2;
 }
 
 // --- the split by bytes (the pipeline-parallel rule) ---------------------------------------------------------------------
@@ -643,13 +724,15 @@ std::vector<DevicePlan> plan(const model::Qwen4ExpDesc& d, const model::Q4Placem
                              loader::DraftFormat df_format = loader::DraftFormat::Int8);
 // Whether every device's plan + reserve fits its capacity.
 bool fits(const std::vector<DevicePlan>& p, const std::array<size_t, kPpDevices>& device_bytes, size_t reserve);
-// `--layers auto`: the largest N in [ple_layer + 1, d.layers] whose truncated model (layers [0, N), the final
+// `--layers auto`: the largest N in [min_layers(d), d.layers] whose truncated model (layers [0, N), the final
 // mixer, lm_head, with mtp the head) fits `devices` cards of `device_bytes` at max_len - on two cards under
-// the best split for that N (any split that fits); 0 when not even N = ple_layer + 1 does.
+// the best split for that N (any split that fits); 0 when not even N = min_layers(d) does.
 uint32_t layers_that_fit(const model::Qwen4ExpDesc& d, uint32_t devices, uint32_t max_len, bool int8_head, bool mtp,
                          size_t device_bytes, size_t reserve, bool prefill = false,
                          const model::DFlashDesc* dflash = nullptr,
                          loader::DraftFormat df_format = loader::DraftFormat::Int8);
+// The fewest layers a --layers N model runs: through the PLE layer (ple_layer + 1), or 1 without one.
+uint32_t min_layers(const model::Qwen4ExpDesc& d);
 // The truncated descriptor and the placement layers_that_fit plans: N layers; two cards at the pp_split
 // balance when it fits, else the first split that does.
 model::Qwen4ExpDesc truncated(const model::Qwen4ExpDesc& d, uint32_t layers);
@@ -783,6 +866,9 @@ struct TpCardSizes {
 static_assert(gs::sizes_problem<TpCardSizes, SnapTensor>().empty(), gs::sizes_problem<TpCardSizes, SnapTensor>());
 TpCardSizes tp_card_sizes(const model::Qwen4ExpDesc& one, bool mtp, bool draft_ctl);
 size_t tp_crossing_bytes(const model::Qwen4ExpDesc& one, bool mtp = false, bool draft_ctl = false);
+// The MoE link's landing layout: the 11 slots' partials (q4_moe_down's chunks), or on a dense model its down's slices
+// in out_proj's layout (the send-folded gemv's chunks: the MLP's crossing keeps its own link, as the MoE's).
+tp::Layout tp_moe_layout(const model::Qwen4ExpDesc& one);
 // a card's prefill beyond its scratch (prefill_sizes at the card's shapes): the two fold slots, fp32
 // [2][2][kPfC][hidden] (a slot's slice r is card r's partial of a row-parallel unit), and the down GEMM's fp32 rows
 // [tmax x 32][hidden] (qwen4exp_prefill.h, Q4TpPrefill). kTpPfChunks chunks in flight
@@ -835,12 +921,19 @@ inline uint32_t tp_rows_cut(uint32_t C) { return C / 2; }
 // keys and the PLE state whole, the decode (and prefill) scratch at the card's shapes - the embedding in host RAM, the final mixer and lm_head's vocabulary half on both, and with `mtp` the verify rows and GDN pending
 // rows on both and the head whole where p.holds_mtp (its buffers, and the decode scratch at one card's widths there: the
 // head's layer runs at one card's shapes); `link` the crossing. With `dflash` (the drafter in place of the head) the
-// verify rows on both cards as with the head, and on card 1 the drafter (dflash_plan_bytes) and the full-vocabulary
-// int8 head it reads (tp_drafter_head_bytes) in `drafter`.
+// verify rows on both cards as with the head, and the drafter split in `drafter`: card 0 its layers, ring and buffers
+// (dflash_plan_bytes less the head side and the staging), card 1 the full-vocabulary int8 head its rerank reads
+// (tp_drafter_head_bytes), the head side (tp_drafter_split_head_bytes) and the prompt tap staging.
 std::vector<DevicePlan> tp_plan(const model::Qwen4ExpDesc& one, const model::Q4Placement& p, uint32_t max_len,
                                 bool int8_head, bool mtp, bool debug_tap = false, bool prefill = false,
                                 uint32_t pf_rows = kPfC, const model::DFlashDesc* dflash = nullptr,
                                 loader::DraftFormat df_format = loader::DraftFormat::Int8);
+// a split drafter's head side on card 1 (dflash::DFlashDrafter::attach_split): the selector's codebooks and projection
+// moved there and the head card's rows (x, candidates, cand / unary, hid) - its layers' card holds the rest of
+// dflash_plan_bytes less these and the prompt tap staging (card 1's). Beside several requests the head card's rows are
+// every session's (dflash_seqs_bytes is card 0's).
+size_t tp_drafter_split_head_bytes(const model::DFlashDesc& d, uint32_t target_hidden, uint32_t head_rows,
+                                   uint32_t max_len, loader::DraftFormat f);
 // The drafter's target head under tp on card 1: the whole int8 head (both cards' vocabulary halves, rows and scales).
 size_t tp_drafter_head_bytes(const model::Qwen4ExpDesc& one);
 // The routed-expert budget under tp: expert_budget's fields with each card's cache over every layer, expert_bytes a
@@ -926,12 +1019,20 @@ struct PfChunkChoice {
 // length and placement form); `counts` the routing profile or null (id order, every expert alike).
 PfChunkChoice pf_chunk_choice(const model::Qwen4ExpDesc& d, const ExpertBudget& narrow, const ExpertBudget& wide,
                               const std::vector<uint32_t>* counts, bool tp, bool cpu = false);
+// The widest prompt-pass scratch (kPfC, kPfCWide, 8192, kPfCMax) whose binaries `built` reports, every narrower one's
+// too (kPfC always: prepare_prefill names a missing one). A shape set is built at fewer widths than Flash-Next
+// (src/kernels/CMakeLists.txt's add_q4_shape_set), and the planner picks no wider.
+// `tp`: a tensor-parallel card's list; `ple_bf16_scale`: the n-gram table's scale form (bf16: its staged gather too).
+uint32_t pf_widest_built(const model::Qwen4ExpDesc& d, bool tp, bool ple_bf16_scale,
+                         const std::function<bool(const std::string&)>& built);
+// The scratch rows an asked --prefill-chunk C past kPfC plans (pf_wide_rows), refused past `widest`.
+uint32_t pf_asked_rows(uint32_t C, uint32_t widest);
 // tp's chunk rows: pf_chunk_choice against kPfCLong's budget up to kPfCLongMaxLen when `host_fits`
-// it (host memory holds the experts its tier leaves there), else against kPfCWide's. `at(rows)`: the budget at the
-// startup's length and placement form (tp_expert_budget).
+// it (host memory holds the experts its tier leaves there) and `widest` (pf_widest_built) reaches it, else against
+// kPfCWide's. `at(rows)`: the budget at the startup's length and placement form (tp_expert_budget).
 PfChunkChoice tp_chunk_choice(const model::Qwen4ExpDesc& d, uint32_t max_len,
                               const std::function<ExpertBudget(uint32_t rows)>& at,
                               const std::function<bool(const ExpertBudget&)>& host_fits,
-                              const std::vector<uint32_t>* counts);
+                              const std::vector<uint32_t>* counts, uint32_t widest = kPfCMax);
 
 }  // namespace runtime::qwen4exp

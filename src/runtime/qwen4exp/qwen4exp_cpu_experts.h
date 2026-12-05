@@ -41,7 +41,9 @@
 // splits a layer's n misses between the CPU and the link to finish soonest (the CPU's share runs while the card reads
 // the rest), and the CPU-route lists run at M where an expert on the CPU plus a hand-off costs less than one over the link
 // (2026-11-25: a rule on misses a layer turned 1 row off, and forcing it on measured +7.9 % decode). While decoding,
-// the observed CPU time an expert (an EWMA; the CPU is shared) re-decides between steps; a change prints one line. b70-decode / b70-serve --host-experts: auto (the default) = Mode::Adaptive, cpu = Mode::All (every
+// the observed CPU time an expert (an EWMA; the CPU is shared) re-splits the misses between steps, the row counts that
+// hand off staying the startup measurement's (2026-12-03: a drift that turned one row off cost pp's plain step 15.2 ->
+// 22.2 ms); a change prints one line. b70-decode / b70-serve --host-experts: auto (the default) = Mode::Adaptive, cpu = Mode::All (every
 // host expert on the CPU at every M; also qwen4exp_tier_test's `cpu`), gpu = none of this (the PCIe reads).
 namespace runtime::qwen4exp {
 
@@ -55,6 +57,7 @@ class CpuExperts {
   // starts the host thread. Construct only when some layer has a mirror (has_host_experts).
   // `pool_of`: another request's route of the same engine (several requests in flight) - this one runs its experts on
   // that route's pool, one route's batch at a time: two pools pinned to the same cores spin against each other.
+  // It takes that route's startup costs (the CPU's, the link's, a hand-off's) rather than timing its own.
   CpuExperts(const std::vector<l0::Context*>& cards, const loader::Q4LoadedModel& m, Mode mode,
              const CpuExperts* pool_of = nullptr);
   ~CpuExperts();
@@ -83,6 +86,10 @@ class CpuExperts {
   void set_rows(uint32_t card, const std::vector<uint64_t>& rows);
   // After a failed or abandoned step: every event reset, every card back at its first layer.
   void reset();
+  // The engine back to the state the load left (reset_to_load): the startup measurement's CPU costs and their route,
+  // the observations since dropped (one line when the route changes). Without it a bench after a long --ids pass
+  // timed the route that pass's steps had drifted to (tp 4k: 13.6 -> 16.3 ms a token).
+  void restore_startup();
   // Between steps (b70-serve's reconfigure in place): the route for `mode` from the costs it holds (the startup
   // measurement, as auto's observations updated it); Off reads every host expert over PCIe. Silent - the caller says what changed.
   void set_mode(Mode mode);
@@ -122,6 +129,7 @@ class CpuExperts {
   uint32_t inter_ = 0, share_ = 1;
   // Costs in microseconds: an expert on the CPU at M rows, one over the link, a hand-off at M rows.
   std::array<double, kRows + 1> cpu_us_{}, hand_us_{};
+  std::array<double, kRows + 1> startup_cpu_us_{};   // cpu_us_ as measure() left it
   double pcie_us_ = 0.0;
   // The host thread's observations (written before it signals `done`; read between steps).
   std::array<double, kRows + 1> obs_cpu_{};

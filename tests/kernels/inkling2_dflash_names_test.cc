@@ -26,6 +26,8 @@ int main() {
   };
   for (bool int4 : {false, true})
     for (const std::string& v : kd::inkling_dflash2_variants(int4)) built(v);
+  for (const std::string& v : kd::inkling_dflash2_seqs_variants()) built(v);   // several requests' batched draft
+  built(kernels::gemm_sm_variant(kd::kSeqsRows - 1, *kernels::small_m_tuning(2304, kd::kInklingHeadRows, 1, 3)));
   for (unsigned rank = 0; rank < 2; ++rank) {   // tp: the head by rows
     built(kd::inkling_tp_candidate_variant(rank));
     built(kd::inkling_tp_rerank_variant(rank));
@@ -37,6 +39,11 @@ int main() {
     built(kernels::inkling2::int8(m, kd::inkling_fc_shape().first, kd::inkling_fc_shape().second));
     built(kernels::inkling2::int8(m, kd::inkling_context_kv_shape().first, kd::inkling_context_kv_shape().second));
   }
+  for (unsigned m = 9; m <= 16; ++m)   // a row step's of several requests
+    for (const auto& [K, N] : {kd::inkling_fc_shape(), kd::inkling_context_kv_shape()}) {
+      built(kernels::inkling2::int8(m, K, N));
+      built(kd::linear_variant(2, m, K, N));
+    }
   CHECK(kd::prep_variant(kd::kInkling) == "df_prep_M8_H2304_I6912_Q32KV8_D128_G16T2_R2048_V201024");
   CHECK(kd::proj_wide_variant(kd::kInkling) == "df_proj_wide_H2304_KV8_D128_R2048");
   CHECK(kd::attn_variant(kd::kInkling, 1, 4) == kd::attn_variant(kd::kQwen38, 1, 4));
@@ -45,6 +52,8 @@ int main() {
   CHECK(kd::inkling_select_variant(true) == "df_select_M8_K16_Q16_RK256_V201024_H12_CAP30");
   CHECK(kd::prep_variant(kd::kInkling, true) == "df_prep_M8_H2304_I6912_Q32KV8_D128_G16T2_R2048_V201024_F8Q4R4U4C12H12K4");
   CHECK(kd::inkling_rerank_variant() == "df_rerank_R7_K2304_U200058_C64_Q4");
+  CHECK(kd::inkling_prep_seqs_variant() == "df_prep_M32_H2304_I6912_Q32KV8_D128_G16T2_R2048_V201024_F8Q4R4U4C12H12K4_SEQS");
+  CHECK(kd::inkling_select_seqs_variant() == "df_select_M32_K16_Q16_RK256_V201024_H12_CAP30_SEQS");
   CHECK(kd::inkling_tp_candidate_variant(0) == "df_candidate_R7_N100032_U100032_K64" &&
         kd::inkling_tp_candidate_variant(1) == "df_candidate_R7_N100032_U100026_K64");
   CHECK(kd::inkling_tp_rerank_variant(0) == "df_rerank_R7_K2304_U100032_C64_Q4" &&

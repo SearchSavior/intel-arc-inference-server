@@ -4,22 +4,188 @@
 // binaries other blocks build - Qwen3.8's gdn_step_M1 / argmax, Kolibri's shared shapes - are in the list
 // too). Host only: a name the capture would ask for that no CMake line builds fails here on the Mac, not at capture
 // on the GPU machine; and nothing in the list is dead.
+// The shape sets (after `--set <name>`: src/kernels/CMakeLists.txt's B70_Q4_SET_<name>, `kernel_<name>` or
+// `missing_<name>` where no target builds it; after `--gemm-sm` the small-M block's binaries): every name the set's
+// one-card lists bind - decode, verify at M 1..4, the 8-row lists (a MoE set's) and the 16-row list, the draft step, the prompt pass and its head pass at
+// 2048 and 4096 rows, the int8 walk - is built, and every binary the set lists is bound. The descriptor is the set's
+// config (tools/quantize/qwen4exp/shapes/<name>.config.json). After `--tp-set <name>` (B70_Q4_SET_TP_<name>): every
+// name a tensor-parallel card's lists bind - decode, verify at M 1..4 each rank, the prompt pass at 2048 and 4096 rows,
+// the int8 walk - is the set's, the tp block's or the small-M block's, and every binary the tp block lists is bound.
 #include <cstdio>
+#include <fstream>
+#include <map>
 #include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
 #include "check.h"
+#include "common/json.h"
 #include "kernels/qwen4exp_kernels.h"
 #include "model/qwen4exp.h"
 
+namespace {
+namespace kq = kernels::qwen4exp;
+
+// Every name the set's one-card lists bind: bf16 KV, and a MoE set's int8 KV (--kv-cache int8) as well; a MoE set's
+// rows list's MoE.
+std::set<std::string> set_bound_kv(const model::Qwen4ExpDesc& d);
+std::set<std::string> set_bound(const model::Qwen4ExpDesc& d) {
+  std::set<std::string> b = set_bound_kv(d);
+  if (!d.dense()) {
+    model::Qwen4ExpDesc k = d;
+    k.kv8 = true;
+    for (const std::string& v : set_bound_kv(k)) b.insert(v);
+  }
+  return b;
+}
+std::set<std::string> set_bound_kv(const model::Qwen4ExpDesc& d) {
+  const kq::Q4Shapes& sh = kq::shapes(d);
+  std::set<std::string> b;
+  const auto add = [&](const std::vector<std::string>& v) { b.insert(v.begin(), v.end()); };
+  for (bool int8 : {false, true})
+    for (bool ple_bf16 : {false, true}) {
+      for (bool two : {false, true}) add(kq::decode_variants(d, int8, two, ple_bf16));
+      for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M) add(kq::verify_variants(d, M, int8, ple_bf16));
+      add(kq::wide_variants(d, int8, ple_bf16));
+      if (!d.dense())   // a MoE set's 8-row lists (a DFlash drafter's verify, with the head's KV pass for its check)
+        for (unsigned M = kq::kMtpVerifyRows + 1; M <= kq::kDfRows; ++M) add(kq::wide_variants(d, int8, ple_bf16, M));
+      add(kq::kv8_variants(kq::draft_variants(int8, sh), d.kv8));
+      for (unsigned C : {kq::kPfC, kq::kPfCWide}) {
+        add(kq::kv8_variants(kq::prefill_variants(d, ple_bf16, C), d.kv8));
+        add(kq::kv8_variants(kq::mtp_prefill_variants(C, sh), d.kv8));
+        if (d.has_ple()) b.insert(kq::pf_ple_gather_variant(true, C, true, sh));   // --n-gram-location ssd
+      }
+    }
+  add(kq::pf_int8_variants(d));
+  if (d.experts)
+    for (bool table : {false, true})   // the int8 walk's W4A8 gate||up
+      b.insert(kernels::pf_moe_w4a8_variant(d.hidden, 2 * d.moe_inter) + (table ? "_TBL" : ""));
+  if (!d.dense())   // the list over several requests' verifies (Qwen4ExpEngine::verify_rows)
+    for (bool table : {false, true}) b.insert(kq::rows_moe_variant(kq::kWideRows, table, sh));
+  return b;
+}
+
+model::Qwen4ExpDesc set_desc(const kq::Q4Shapes& sh) {
+  std::ifstream f(std::string(B70_SOURCE_DIR) + "/tools/quantize/qwen4exp/shapes/" + sh.name + ".config.json");
+  std::stringstream ss;
+  ss << f.rdbuf();
+  CHECK(!ss.str().empty());
+  return model::qwen4exp_desc(common::json::parse(ss.str()), model::Q4Forms{});
+}
+
+// Every name a tensor-parallel card's lists bind (bf16 and int8 KV): both ranks, the expert table or not, the CPU's
+// host-RAM half experts, decode and verify at M 1..4 and the 16-row list, the prompt pass at both chunk widths and PLE scale forms, the int8
+// walk.
+std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d);
+std::set<std::string> tp_bound(const model::Qwen4ExpDesc& d) {
+  std::set<std::string> b = tp_bound_kv(d);
+  model::Qwen4ExpDesc k = d;
+  k.kv8 = true;
+  for (const std::string& v : tp_bound_kv(k)) b.insert(v);
+  return b;
+}
+std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d) {
+  const kq::Q4Shapes& sh = kq::shapes(d);
+  std::set<std::string> b;
+  const auto add = [&](const std::vector<std::string>& v) { b.insert(v.begin(), v.end()); };
+  for (unsigned rank : {0u, 1u})
+    for (bool table : {false, true}) {
+      add(kq::kv8_variants(kq::tp_decode_variants(d, rank, table, 1, false), d.kv8));
+      for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M)
+        add(kq::kv8_variants(kq::tp_decode_variants(d, rank, table, M, true), d.kv8));
+    }
+  for (unsigned rank : {0u, 1u})
+    for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M) b.insert(kq::tp_moe_variant(true, rank, M, M > 1, true, sh));
+  if (!d.dense())   // the 16-row list a card (B70_VERIFY_M8), its CPU route's MoE beside
+    for (unsigned rank : {0u, 1u}) {
+      for (bool table : {false, true})
+        add(kq::kv8_variants(kq::tp_wide_variants(model::q4_tp_card(d, rank), rank, table, kq::kWideRows, sh), d.kv8));
+      b.insert(kq::tp_wide_moe_variant(kq::kWideRows, true, true, sh));
+    }
+  for (bool ple_bf16 : {false, true})
+    for (unsigned C : {kq::kPfC, kq::kPfCWide}) add(kq::kv8_variants(kq::tp_prefill_variants(d, ple_bf16, C), d.kv8));
+  add(kq::pf_int8_variants(model::q4_tp_card(d, 0)));
+  for (bool table : {false, true})   // the int8 walk's W4A8 gate||up at the card's half
+    b.insert(kernels::pf_moe_w4a8_variant(d.hidden, 2 * kq::tp_inter(sh)) + (table ? "_TBL" : ""));
+  return b;
+}
+
+int check_tp_set(const kq::Q4Shapes& sh, const std::set<std::string>& listed, const std::set<std::string>& missing,
+                 const std::set<std::string>& set_listed, const std::set<std::string>& gemm_sm) {
+  const model::Qwen4ExpDesc d = set_desc(sh);
+  const std::set<std::string> bound = tp_bound(d);
+  int bad = 0;
+  for (const std::string& v : bound)
+    if (!listed.count(v) && !set_listed.count(v) && !gemm_sm.count(v)) {
+      std::fprintf(stderr, "the %s tensor-parallel lists bind %s, which neither B70_Q4_SET_TP_%s nor B70_Q4_SET_%s lists\n",
+                   sh.name, v.c_str(), sh.name, sh.name);
+      ++bad;
+    }
+  for (const std::string& v : missing) {
+    std::fprintf(stderr, "B70_Q4_SET_TP_%s lists %s, which no CMake line builds\n", sh.name, v.c_str());
+    ++bad;
+  }
+  for (const std::string& v : listed)
+    if (!bound.count(v)) {
+      std::fprintf(stderr, "B70_Q4_SET_TP_%s lists %s, which no %s tensor-parallel list binds\n", sh.name, v.c_str(),
+                   sh.name);
+      ++bad;
+    }
+  std::printf("%s tp: %zu bound names, %zu tp binaries\n", sh.name, bound.size(), listed.size() + missing.size());
+  return bad;
+}
+
+int check_set(const kq::Q4Shapes& sh, const std::set<std::string>& listed, const std::set<std::string>& missing,
+              const std::set<std::string>& gemm_sm) {
+  const model::Qwen4ExpDesc d = set_desc(sh);
+  CHECK(kq::shapes_of(d) == &sh && d.dense() == (sh.dense != 0) && d.has_ple() == (sh.ple_heads != 0));
+  const std::set<std::string> bound = set_bound(d);
+  int bad = 0;
+  for (const std::string& v : bound)
+    if (!listed.count(v) && !gemm_sm.count(v)) {
+      std::fprintf(stderr, "the %s lists bind %s, which B70_Q4_SET_%s does not list\n", sh.name, v.c_str(), sh.name);
+      ++bad;
+    }
+  for (const std::string& v : missing) {
+    std::fprintf(stderr, "B70_Q4_SET_%s lists %s, which no CMake line builds\n", sh.name, v.c_str());
+    ++bad;
+  }
+  for (const std::string& v : listed)
+    if (!bound.count(v)) {
+      std::fprintf(stderr, "B70_Q4_SET_%s lists %s, which no %s list binds\n", sh.name, v.c_str(), sh.name);
+      ++bad;
+    }
+  std::printf("%s: %zu bound names, %zu set binaries\n", sh.name, bound.size(), listed.size() + missing.size());
+  return bad;
+}
+}  // namespace
+
 int main(int argc, char** argv) {
-  namespace kq = kernels::qwen4exp;
-  std::set<std::string> built;
+  // Flash-Next's binaries, then each `--set <name>`'s, then `--gemm-sm` the small-M block's.
+  std::set<std::string> built, gemm_sm;
+  std::map<std::string, std::set<std::string>> listed, missing, tp_listed, tp_missing;
+  std::string set;
+  bool sm = false, tp = false;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
+    if ((a == "--set" || a == "--tp-set") && i + 1 < argc) {
+      tp = a == "--tp-set";
+      set = argv[++i];
+      (tp ? tp_listed : listed)[set];
+      continue;
+    }
+    if (a == "--gemm-sm") {
+      sm = true;
+      continue;
+    }
+    if (a.rfind("missing_", 0) == 0) {
+      CHECK(!set.empty() && !sm);
+      (tp ? tp_missing : missing)[set].insert(a.substr(8));
+      continue;
+    }
     CHECK(a.rfind("kernel_", 0) == 0);
-    built.insert(a.substr(7));
+    (sm ? gemm_sm : set.empty() ? built : tp ? tp_listed[set] : listed[set]).insert(a.substr(7));
   }
   CHECK(!built.empty());
   // The descriptor's shapes and PROVISIONAL split-K cells are the names' (qkvz S1, q||gate||k||v S2, out / o S8).
@@ -47,6 +213,39 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "%s is in B70_Q4EXP_DECODE_KERNELS but nothing binds it\n", b.c_str());
       return 1;
     }
+  // The shape sets' binaries.
+  int bad = 0;
+  for (const auto& [name, names] : listed) {
+    const kq::Q4Shapes* sh = nullptr;
+    for (const kq::Q4Shapes* s : kq::kShapeSets)
+      if (s != &kq::kFlashNext && name == s->name) sh = s;
+    CHECK(sh != nullptr);
+    bad += check_set(*sh, names, missing[name], gemm_sm);
+  }
+  for (const auto& [name, names] : tp_listed) {
+    const kq::Q4Shapes* sh = nullptr;
+    for (const kq::Q4Shapes* s : kq::kShapeSets)
+      if (s != &kq::kFlashNext && name == s->name) sh = s;
+    CHECK(sh != nullptr);
+    bad += check_tp_set(*sh, names, tp_missing[name], listed[name], gemm_sm);
+  }
+  if (bad) return 1;
+  CHECK(kq::shapes_of(d) == &kq::kFlashNext && kq::qsa_variant(1) == "q4_qsa_M1_T512_W1024_I4H");
+  // The shape sets' indexer names: the heads, and the dim off 128.
+  CHECK(kq::qsa_variant(1, false, kq::kQwen4Dense) == "q4_qsa_M1_T512_W1024_H16D256_I4H" &&
+        kq::qsa_variant(1, false, kq::kQwen4Moe) == "q4_qsa_M1_T512_W1024_I4H");
+  // The GDN gated head by the set's output gate: Flash-Next's sigmoid builds (_SIG), a silu set Qwen3.8 / Ornith's.
+  {
+    kq::Q4Shapes silu = kq::kFlashNext;
+    silu.gate_silu = true;
+    CHECK(kq::gated_head_q4_variant(1) == "prep_gated_head_M1_SIG" && kq::gated_head_q4_variant(1, silu) == "prep_gated_head_M1");
+    CHECK(kq::pf_gated_head_q4_variant() == "pf_gated_head_SIG_OB" && kq::pf_gated_head_q4_variant(silu) == "pf_gated_head_OB");
+    CHECK(kq::tp_gated_head_q4_variant(2) == "prep_gated_head_M2_GK8V24_SIG" &&
+          kq::tp_gated_head_q4_variant(2, true) == "prep_gated_head_M2_GK8V24");
+    silu.gdn_v_heads = 32;
+    CHECK(kq::gated_head_q4_variant(3, silu) == "prep_gated_head_M3_GK16V32");
+    CHECK(bound.count("prep_gated_head_M1_SIG") && !bound.count("prep_gated_head_M1"));   // Flash-Next's list unchanged
+  }
   // The names carry their shapes (a host / device disagreement names a binary that does not exist).
   CHECK(kq::hc_combine_norm_variant(1, kq::HcSrc::Slices, 4, true) == "q4_hc_combine_norm_M1_S4");
   CHECK(kq::hc_combine_norm_variant(1, kq::HcSrc::Y, 0, false) == "q4_hc_combine_norm_M1_Y_NN");
@@ -57,6 +256,9 @@ int main(int argc, char** argv) {
   CHECK(kq::hc_up_mix_variant(1, true) == "q4_hc_up_mix_M1_I_Q8_B");
   CHECK(kq::hc_up_mix_variant(1, true, false) == "q4_hc_up_mix_M1_I_B");   // the kernels test's bf16 comparison
   CHECK(kq::attn_prep_q4_variant(1, 1) == "attn_prep_M1_Q24KV2_S1");
+  // the sets' HC names carry the hidden width and the low rank off 320 (q4m's down rows: 256 + 4 padded to 272)
+  CHECK(kq::hc_down_variant(true, kq::kQwen4Moe) == "q4_hc_down_i8_M1_N272_KS32_D2048L256" &&
+        kq::hc_down_variant(false, kq::kQwen4Dense) == "q4_hc_down_i8_M1_N320_KS32_D5120");
   std::printf("qwen4exp_variant_names_test OK: %zu bound names, %zu binaries\n", bound.size(), built.size());
   return 0;
 }

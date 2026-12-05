@@ -1,6 +1,8 @@
 #pragma once
 #include <cstdint>
 #include <memory>
+#include <utility>
+#include <vector>
 
 #include "l0/context.h"
 #include "l0/memory.h"
@@ -30,13 +32,18 @@ class CmdList;
 // descriptor (one card's widths: the head's layer runs whole), the persistent groups for `d` (the card's halves).
 namespace runtime::qwen4exp {
 
+struct Qwen4ExpPool;
+
 struct Qwen4ExpBuffers {
   Qwen4ExpBuffers(l0::Context& ctx, const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t device,
                   uint32_t max_len, bool mtp = false, const model::Qwen4ExpDesc* scratch = nullptr,
                   uint32_t mtp_rows = kVerifyRows, l0::MemKind control_kind = l0::MemKind::Shared);
 
   // --- persistent: zeroed by zero() (Qwen4ExpEngine::reset) -------------------------------------------------
-  l0::Mem control;      // runtime::Control: shared memory (tp: device memory with a host mirror, the card's)
+  l0::Mem control;      // runtime::Control: shared memory (tp, one card and pp: device memory with a host mirror)
+  // one card and pp: the host's copy of `control` (host memory, Qwen4ExpEngine's stage): every list captured over these
+  // buffers copies it in first and back last, so no Shared page migrates between the host and a step
+  void* control_host = nullptr;
   l0::Mem kv;           // bf16 [its QSA layers][K | V][max_len][2][256] (int8 codes with desc.kv8)
   l0::Mem kv_scale;     // desc.kv8: fp16 [its QSA layers][K | V][max_len][2] (one line without)
   l0::Mem idx_keys;     // packed int4 [its QSA layers][max_len / 4][idx_key_slot_bytes]
@@ -64,10 +71,16 @@ struct Qwen4ExpBuffers {
   // and the event its lists wait on right before the gather (the host signals it once the step's rows have landed, so
   // the embedding and layer 0 run while the last reads finish); null: no wait.
   ze_event_handle_t ple_ready = nullptr;
+  // Several requests (pooled(desc)): the device's KV page pool, which holds this request's K / V, scales and keys (its
+  // own kv, kv_scale and idx_keys are one line each), and this request's page table in it (device memory: u32
+  // [kv_pages(max_len)], the entry of positions [i kKvPage, (i + 1) kKvPage) at i). Null with one request.
+  const Qwen4ExpPool* pool = nullptr;
+  const uint32_t* pages = nullptr;
 
   bool holds(uint32_t layer) const { return layer >= placement.first(device) && layer < placement.end(device); }
   bool holds_ple() const { return holds(desc.ple_layer); }
-  // Layer `layer`'s rows on this device (it must live here and be of the kind asked).
+  // Layer `layer`'s rows on this device (it must live here and be of the kind asked) - with a pool, the layer's whole
+  // pool rows (the lists read a request's positions through `pages`).
   void* k_layer(uint32_t layer) const;        // [max_len][2][256]
   void* v_layer(uint32_t layer) const;
   void* k_scale_layer(uint32_t layer) const;  // desc.kv8: [max_len][2]
@@ -90,6 +103,11 @@ struct Qwen4ExpBuffers {
   size_t bytes(gs::Group g) const;
   // Every zero_on_reset buffer (control, then n_active = 1 is the caller's; the KV, keys, tails, GDN state, rings).
   void zero(l0::CmdList& imm);
+  // Several requests: what an idle request's buffers lend to the expert tier (Q4LendState::add_request), largest first -
+  // its GDN state and conv rings, the verify's pending GDN rows and the decode scratch's working rows; not its Control,
+  // routes, logits, selection rows, PLE ids or hash constants (read after a step, or written once at construction).
+  // A request zeroes them before it uses them again.
+  std::vector<std::pair<void*, size_t>> lend_regions() const;
 };
 
 // the MTP head's buffers on the last device (runtime/qwen4exp/qwen4exp_sizes.h MtpSizes).
@@ -109,10 +127,14 @@ struct Qwen4ExpMtpBuffers {
   l0::Mem routes;     // u32 [kMaxDraft][32]: draft step i's route row (the head's MoE)
   const model::Qwen4ExpDesc& desc;
   uint32_t max_len;
-  void* k() const { return kv.ptr(); }
-  void* v() const { return static_cast<uint8_t*>(kv.ptr()) + size_t(max_len) * kv_row_bytes(desc); }
-  void* k_scale() const { return kv_scale.ptr(); }
-  void* v_scale() const { return static_cast<uint8_t*>(kv_scale.ptr()) + size_t(max_len) * kv_scale_row_bytes(desc); }
+  // Several requests: the device's pool, which holds the head's K / V, scales and keys (the request's page table is
+  // its last device's Qwen4ExpBuffers::pages); null with one request.
+  const Qwen4ExpPool* pool = nullptr;
+  void* k() const;
+  void* v() const;
+  void* k_scale() const;
+  void* v_scale() const;
+  void* keys() const;   // [max_len / 4][idx_key_slot_bytes] (with a pool, its whole rows)
   void* hh_row(uint32_t r) const { return static_cast<uint8_t*>(hh.ptr()) + size_t(r) * desc.hc_n() * 2; }
   size_t bytes() const;
   size_t bytes(gs::Group g) const;
@@ -123,6 +145,43 @@ static_assert(gs::buffers_problem<l0::Mem, Qwen4ExpBuffers, PersistentSizes, Scr
               gs::buffers_problem<l0::Mem, Qwen4ExpBuffers, PersistentSizes, ScratchSizes, VerifySizes>());
 static_assert(gs::buffers_problem<l0::Mem, Qwen4ExpMtpBuffers, MtpSizes>().empty(),
               gs::buffers_problem<l0::Mem, Qwen4ExpMtpBuffers, MtpSizes>());
+
+// Several requests: one device's KV page pool (runtime/qwen4exp/qwen4exp_sizes.h's pool_sizes allocates exactly these)
+// - its QSA layers' K / V, scales and compressed keys at `rows` rows (pool_rows: pool_pages x kKvPage; keys a quarter),
+// laid out as Qwen4ExpBuffers lays one request's at max_len, the MTP head's (the device holding it; `head` its
+// descriptor: one card's widths on a tp card too) and the page table, u32 [seqs][cap_pages]. Zeroed whole at
+// construction; after that each request's reset zeroes the rows it wrote on the pages it gives back (the engine's).
+struct Qwen4ExpPool {
+  Qwen4ExpPool(l0::Context& ctx, const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t device,
+               uint32_t max_len, const model::Qwen4ExpDesc* head);
+  l0::Mem kv, kv_scale, idx_keys, mtp_kv, mtp_kv_scale, mtp_idx_keys, page_table;
+  const model::Qwen4ExpDesc& desc;
+  const model::Qwen4ExpDesc* head;
+  model::Q4Placement placement;
+  uint32_t device, rows, cap_pages;
+  // QSA layer `layer`'s whole rows (it must live on this device), and the head's.
+  void* k_layer(uint32_t layer) const;
+  void* v_layer(uint32_t layer) const;
+  void* k_scale_layer(uint32_t layer) const;
+  void* v_scale_layer(uint32_t layer) const;
+  void* idx_keys_layer(uint32_t layer) const;
+  void* mtp_k() const { return mtp_kv.ptr(); }
+  void* mtp_v() const { return static_cast<uint8_t*>(mtp_kv.ptr()) + size_t(rows) * kv_row_bytes(*head); }
+  void* mtp_k_scale() const { return mtp_kv_scale.ptr(); }
+  void* mtp_v_scale() const {
+    return static_cast<uint8_t*>(mtp_kv_scale.ptr()) + size_t(rows) * kv_scale_row_bytes(*head);
+  }
+  // request `seq`'s page table (device memory)
+  uint32_t* table(uint32_t seq) const { return page_table.as<uint32_t>() + size_t(seq) * cap_pages; }
+  size_t bytes(gs::Group g) const;
+  // Rows [0, n) of page `page` of every K / V, scale and key allocation here (the head's too) zeroed on `imm` - a key
+  // block is zeroed when any of its four positions is.
+  void zero_rows(l0::CmdList& imm, uint32_t page, uint32_t n) const;
+  // the pool's allocation a snapshot run of tensor t addresses (Kv, KvScale, IdxKeys, MtpKv, MtpKvScale, MtpIdxKeys)
+  const l0::Mem* snap_mem(SnapTensor t) const;
+};
+static_assert(gs::buffers_problem<l0::Mem, Qwen4ExpPool, PoolSizes>().empty(),
+              gs::buffers_problem<l0::Mem, Qwen4ExpPool, PoolSizes>());
 
 // The allocation a snapshot run of tensor t addresses - the buffer whose sizes member claims t: b's, else
 // the head's (mtp: null without it, or off its device); null when neither holds it.

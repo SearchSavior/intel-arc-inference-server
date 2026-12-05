@@ -75,11 +75,21 @@ inline std::string moe(unsigned m, common::ExpertFpFormat format) { return name(
 inline std::string prefill_expert(common::ExpertFpFormat format, bool gate_up) {
   return prefill_name("prefill_expert", {wfmt(format), gate_up});
 }
+// Two cards' int8 prompt pass: the NVFP4 gate||up on the s4 g64 copy (pf_moe_w4a8.cl INK_S4, n its columns: `pp`'s
+// 2,304, `tp`'s 1,152), with that binary's int8 row quantiser and gather; the copy from ink_int8_K2304's ink_s4_weight.
+inline std::string prefill_expert_s4(unsigned n) { return prefill_name("prefill_expert_s4", {n}); }
+inline constexpr unsigned kPrefillExpertS4WgN = 64;    // its columns a work-group (NB 2 x 16 x WGN 2)
+inline constexpr unsigned kPrefillExpertS4Step = 256;  // the s4 copy's k a step (its S4_GK)
 // The expert GEMM's work item (the sort's MI) and work-group: 4 x 4 sub-groups, 64 rows by 32 columns each.
 inline constexpr unsigned kPrefillExpertRows = 256, kPrefillExpertGroup = 256;
 inline constexpr std::string_view kPrefillSort = variant(kPrefillVariants, "prefill_sort");
 inline constexpr std::string_view kPrefillMoe = variant(kPrefillVariants, "prefill_moe");
 inline std::string attn(unsigned m, bool local) { return name("attn", {m, local, kPartitions}); }
+// A row step's experts' union with its finish over each row's request (several requests' rows, M 2..16); its attention
+// is prefill_attn's `_PAIR_ROWS` (`_KV8_PAIR_ROWS`), one build for every row count.
+inline std::string moe_rows(unsigned m, common::ExpertFpFormat format) { return name("moe_rows", {m, wfmt(format)}); }
+// The 16-row step's embedding (ink_embed_norm): its ids in Control::wide_cur (argmax(16) writes wide_out).
+inline constexpr std::string_view kWideGlue = variant(kVariants, "wide_glue");
 inline std::string prefill_attn(bool local) { return prefill_name("prefill_attn", {local}); }
 // The bound form is prefill_attn's `_PAIR`: a kv head's three q heads, two sub-groups each, on
 // 16 rows - grid (ceil(rows / 16), kv heads, 1).
@@ -114,7 +124,7 @@ inline std::string tp_o_proj(unsigned m) { return name("tp_o_proj", {m}); }
 inline std::string tp_attn(unsigned m, bool local) { return name("tp_attn", {m, local, kPartitions}); }
 inline std::string tp_moe(unsigned m, common::ExpertFpFormat format) { return name("tp_moe", {m, wfmt(format)}); }
 // The verify rows (m > 1) cross on the bf16 wire (tp.cl TP_WIRE_BF16): half the bytes, the order kept, not bitwise the
-// fp32 wire. One row keeps the fp32 wire.
+// fp32 wire. One row keeps the fp32 wire. A 16-row step crosses on its own landing laid out for 16 rows (TP_MROWS 16).
 inline std::string tp_cross(unsigned m, unsigned rank) { return name("tp_cross", {m, rank, kTpFoldG}); }
 inline constexpr std::string_view kTpPrep = variant(kVariants, "tp_prep");
 inline constexpr std::string_view kTpGlue = variant(kVariants, "tp_glue");
@@ -146,4 +156,6 @@ inline constexpr unsigned kTpHeadHalf = D::head_rows / 2;
 inline constexpr std::string_view kTpDraftHead = variant(kVariants, "tp_draft_head");
 inline constexpr std::string_view kTpDraftFold = variant(kVariants, "tp_draft_fold");
 inline std::string tp_draft_recurrent(unsigned rank) { return name("tp_draft_recurrent", {rank}); }
+// ... its candidate merge at the batched draft's 31 rows (DF_ROWS 31)
+inline std::string tp_draft_recurrent_seqs(unsigned rank) { return name("tp_draft_recurrent_seqs", {rank}); }
 }  // namespace kernels::inkling2

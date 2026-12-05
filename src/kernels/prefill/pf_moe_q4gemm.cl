@@ -71,6 +71,20 @@
 #ifndef SH_X
 #define SH_X 0
 #endif
+// A_IDX 1 (the _AIX gate||up binary): every A row is read from the chunk's x through the sort's row table (`A` is x
+// [C][K], `row_tok` the extra argument after `out`: sorted row r is token row_tok[r], NONE a zero row), so the gather's
+// copy of the rows (pf_moe_gather_routed, q4_pf_gather_routed) is not written. A 2D block read cannot gather (one
+// sub-group block read a row and 32 k ran 12x slower), so the work-group stages each 64-k group of its item's 64 rows
+// in local memory as the DPAS A register image ([8-row block][k16][row][lane]): lane j reads row j / A_LPR's share of
+// the group one group ahead and stores it, and every sub-group reads its af[a] with one 256-byte local block read.
+// Three buffers and the split barrier (MS > 1's): group g + 1's store goes to the buffer group g - 2's DPAS read, which
+// every sub-group finished before it arrived at g - 1. The staging is paid once a work-group, so the work-group spans
+// the whole N (WGN 32 at N 1024): at a 4096-row chunk (Ornith's widths, random top-8 routes) gather + gate||up took
+// 2.461 ms, this 2.069 ms (WGN 16: 2.122, WGN 8: 2.346); at 2048 rows 1.225 against 1.213, at 37 rows 0.418 against
+// 0.441. The same A words, the same chain: bitwise the gathered form.
+#ifndef A_IDX
+#define A_IDX 0
+#endif
 // SILU_SIG 1 (with SILU_EPI): the SiLU read from pf_gemm.cl's table (`sig`, the last argument), bitwise.
 #ifndef SILU_SIG
 #define SILU_SIG 0
@@ -91,6 +105,13 @@
 #endif
 #if (PF_W || AK16) && !NODB
 #error "pf_moe_q4gemm: PF_W and AK16 build on NODB"
+#endif
+#if A_IDX
+#define A_LPR (16 * WGN / (8 * NA))  /* staging lanes a row */
+#define A_KPL (64 / A_LPR)           /* k a staging lane (of a 64-k group) */
+#if !NODB || !AK16 || SH_X || MS > 1 || WFMT != 0 || NA != 8 || (A_KPL != 32 && A_KPL != 16 && A_KPL != 8)
+#error "pf_moe_q4gemm: A_IDX builds on the int4 E1 plan (NODB, AK16), 64-row sub-groups, 8, 16 or 32 of them"
+#endif
 #endif
 #if PF_W
 enum LSC_LDCC { LSC_LDCC_DEFAULT, LSC_LDCC_L1UC_L3UC, LSC_LDCC_L1UC_L3C, LSC_LDCC_L1C_L3UC, LSC_LDCC_L1C_L3C };
@@ -171,6 +192,9 @@ __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const ushort* restrict A,
                             __global const uint* restrict W, __global const uint* restrict W_sh,
                             __global ushort* restrict out
+#if A_IDX
+                            , __global const uint* restrict row_tok
+#endif
 #if SH_X
                             , __global const ushort* restrict XC, __global const uint* restrict hdr
 #endif
@@ -314,12 +338,48 @@ __kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const 
       Wb + ((size_t)((nb + 16u * (uint)b) / 16u) * G + (gg)) * TILE_U32 + pf_off, 0, LSC_LDCC_L1C_L3C);
   for (uint d = 1; d < PF_W && d < G; ++d) { PREFETCH_GROUP(d) }
 #endif
+#if A_IDX
+  // lane j of the work-group stages row j / A_LPR's k [A_KPL (j % A_LPR), + A_KPL) of each group: image offset
+  // ((blk 4 + kk) 8 + r) 16 + k % 16 for row 8 blk + r, k = 16 kk + k % 16
+  __local ushort a_slm[3][R * GROUP];
+  const uint a_row = get_local_id(0) / A_LPR, a_k = A_KPL * (get_local_id(0) % A_LPR);
+  const uint a_tok = a_row < rows ? row_tok[row0 + a_row] : NONE;
+  const __global uint* restrict a_src = (const __global uint*)(A + (size_t)(a_tok == NONE ? 0u : a_tok) * K + a_k);
+  const uint a_dst = (((a_row / 8u) * 4u + a_k / 16u) * 8u + a_row % 8u) * 16u + a_k % 16u;
+#if A_KPL == 32
+  uint16 a_next;
+#define A_STAGE(gg) a_next = a_tok == NONE ? (uint16)(0u) : vload16(0, a_src + (gg) * (GROUP / 2u))
+#define A_STORE(bf)                                         \
+  *(__local uint8*)(a_slm[bf] + a_dst) = a_next.lo;         \
+  *(__local uint8*)(a_slm[bf] + a_dst + 128u) = a_next.hi
+#elif A_KPL == 16
+  uint8 a_next;
+#define A_STAGE(gg) a_next = a_tok == NONE ? (uint8)(0u) : vload8(0, a_src + (gg) * (GROUP / 2u))
+#define A_STORE(bf) *(__local uint8*)(a_slm[bf] + a_dst) = a_next
+#else
+  uint4 a_next;
+#define A_STAGE(gg) a_next = a_tok == NONE ? (uint4)(0u) : vload4(0, a_src + (gg) * (GROUP / 2u))
+#define A_STORE(bf) *(__local uint4*)(a_slm[bf] + a_dst) = a_next
+#endif
+  A_STAGE(0u);
+  A_STORE(0);
+  if (G > 1) { A_STAGE(1u); }
+  barrier(CLK_LOCAL_MEM_FENCE);
+#endif
 #if NODB
   for (uint g = 0; g < G; ++g) {
 #if PF_W
     if (g + PF_W < G) { PREFETCH_GROUP(g + PF_W) }
 #endif
     LOAD_GROUP(g, wq, sc)
+#if A_IDX
+    if (g + 1 < G) {
+      A_STORE((g + 1) % 3u);
+      if (g + 2 < G) { A_STAGE(g + 2); }
+    }
+    intel_work_group_barrier_arrive(CLK_LOCAL_MEM_FENCE);
+    __local const ushort* restrict a_buf = a_slm[g % 3u];
+#endif
 #else
   LOAD_GROUP(0u, wq, sc)
   for (uint g = 0; g < G; ++g) {
@@ -339,7 +399,7 @@ __kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const 
           intel_sub_group_2d_block_read_16b_32r16x2c((__global void*)(Ab + (size_t)(32 * r) * K + k0),
                                                      a_w - (int)(2u * k0), 32, a_p, (int2)(0, 0), afrag[r]);
 #endif
-#if PF_A
+#if PF_A && !A_IDX
       if (k0 + 32u < K) {   // the next 32-k step's A
 #pragma unroll
         for (int r = 0; r < NA / 4; ++r)
@@ -351,7 +411,12 @@ __kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const 
 #pragma unroll
       for (int ks = 0; ks < 2; ++ks) {
         short8 af[NA];
-#if AK16
+#if A_IDX
+#pragma unroll
+        for (int a = 0; a < NA; ++a)
+          if (a < 4 || full)
+            af[a] = as_short8(intel_sub_group_block_read_us8(a_buf + ((uint)a * 4u + 2u * (uint)h + (uint)ks) * 128u));
+#elif AK16
         ushort afrag[NA / 4][32];   // this k16 half's A: 32 rows x 16 k a block (x 16 ks: the surface stays >= 64 B)
 #pragma unroll
         for (int r = 0; r < NA / 4; ++r)
@@ -388,7 +453,7 @@ __kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const 
         }
       }
     }
-#if MS > 1
+#if MS > 1 || A_IDX
     intel_work_group_barrier_wait(CLK_LOCAL_MEM_FENCE);
 #endif
 #if WFMT == 0 && !NODB
@@ -402,6 +467,8 @@ __kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const 
   }
 #undef LOAD_GROUP
 #undef PREFETCH_GROUP
+#undef A_STAGE
+#undef A_STORE
 #if MS > 1
 #undef UNIT_LOAD
   if (rows == 0) return;   // past the barriers

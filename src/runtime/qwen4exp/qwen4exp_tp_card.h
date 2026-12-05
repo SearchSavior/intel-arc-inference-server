@@ -40,8 +40,8 @@ struct Qwen4ExpTpEngine::Card {
         imm(l0::CmdList::immediate(c)),
         ctl_host(c, l0::MemKind::Host, sizeof(Control)),
         ctl(ctl_host.as<Control>()),
-        lo{one.hidden, kTpOutSlices, kernels::qwen4exp::kTpOutFoldG},
-        lm{one.hidden, one.top_k + 1, kernels::qwen4exp::kTpMoeFoldG},
+        lo{one.hidden, kTpOutSlices, kernels::qwen4exp::tp_out_fold_g(kernels::qwen4exp::shapes(one))},
+        lm(tp_moe_layout(one)),
         land_o(c, l0::MemKind::Device, tp_card_sizes(one, mtp, false).land_o, 4096),
         land_m(c, l0::MemKind::Device, tp_card_sizes(one, mtp, false).land_m, 4096),
         ctr_so(c, l0::MemKind::Device, tp_card_sizes(one, mtp, false).ctr_so),
@@ -80,7 +80,7 @@ struct Qwen4ExpTpEngine::Card {
   // Shared page migrates between a step's lists (0.24 ms of host reads and ~0.37 ms of executes a tp step).
   [[=gs::Outside("host memory: the host's copy of the card's Control")]] l0::Mem ctl_host;
   Control* ctl;
-  tp::Layout lo, lm;   // out_proj / o_proj's crossing, the MoE's
+  tp::Layout lo, lm;   // out_proj / o_proj's crossing, the MoE's (a dense model: its down's, out_proj's layout)
   l0::Mem land_o, land_m, ctr_so, ctr_fo, ctr_sm, ctr_fm, slots, state;
   [[=gs::Outside("host memory: the crossing state words as the last list left them")]] l0::Mem state_host;
   l0::CmdList ctl_in, ctl_out;   // the two copies run() puts around a list

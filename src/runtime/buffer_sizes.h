@@ -424,8 +424,10 @@ struct MtpDims {
   // index) and its hh rows (hh_rows).
   static MtpSizes sizes(uint32_t max_len, const model::ModelDesc& desc, KvCache kv = default_kv_cache(), uint32_t slots = kSlots, uint32_t seqs = 1);
   // a tensor-parallel card's - the GDN state slots at the card's shapes (`card`, model::tp_card_desc), the
-  // head's KV layer at the head's own (`head`: the one-card descriptor - the MTP head is whole on each card). One sequence, kSlots.
-  static MtpSizes tp_sizes(uint32_t max_len, const model::ModelDesc& card, const model::ModelDesc& head, KvCache kv);
+  // head's KV layer at the head's own (`head`: the one-card descriptor - the MTP head is whole on each card); `seqs` as
+  // sizes' (a TpEngine's sequence slots).
+  static MtpSizes tp_sizes(uint32_t max_len, const model::ModelDesc& card, const model::ModelDesc& head, KvCache kv,
+                           uint32_t seqs = 1);
   // MtpBuffers::hh's rows. One sequence: kM + 1 (row 0 = h_{pos-1}, rows 1..M the
   // verify rows' hidden). `seqs` > 1: each sequence's kM + 1 rows (sequence q's from row
   // q x (kM + 1)), then the row lists' saved hidden rows (kWideRowsM since the rows'
@@ -472,7 +474,12 @@ struct SlotSizes {
 static_assert(gs::sizes_problem<SlotSizes, EngineSnap>().empty(), gs::sizes_problem<SlotSizes, EngineSnap>());
 struct SlotDims {
   static constexpr uint32_t kMaxSeqs = 4;         // the sequences of one card
-  // All zero at seqs = 1. Throws std::invalid_argument outside [1, kMaxSeqs]. `kv_pages`: the page table's entries -
+  // the sequences of a tensor-parallel pair (runtime::TpEngine): the row lists' 8 rows hold 8 plain rows, and each
+  // card holds half of every sequence's KV
+  static constexpr uint32_t kMaxTpSeqs = 8;
+  // ... beside the DFlash drafter (runtime::TpTapDrafter's sessions; each slot drafts on its own lists)
+  static constexpr uint32_t kMaxTpDflashSeqs = 4;
+  // All zero at seqs = 1. Throws std::invalid_argument outside [1, kMaxTpSeqs] (one card's engine holds kMaxSeqs). `kv_pages`: the page table's entries -
   // every sequence's table as long as the per-request cap, runtime::pool_table_pages. Without MTP a further slot holds one GDN state (
   // beside a drafter too - its committed rows stay pending, EngineSizes::gdn_pend).
   static SlotSizes sizes(const model::ModelDesc& desc, uint32_t seqs, bool mtp, uint32_t kv_pages = 0);
@@ -544,6 +551,8 @@ struct EngineDims {
 // non-empty, strictly ascending and every entry < desc.layers. Host only (tests/runtime/dflash_engine_host_test).
 std::vector<std::vector<uint32_t>> tap_sites(const model::ModelDesc& desc, const std::vector<uint32_t>& layers);
 
+// The most runs one prompt pass carries (Engine::prefill_runs): a card's sequence slots.
+inline constexpr uint32_t kMaxPassRuns = 8;
 // `Engine::prefill`'s MTP hidden rows, bf16 [chunk_cap + 1][hidden],
 // allocated on the first prefill of an engine that carries the head.
 size_t mtp_prefill_hidden_bytes(const model::ModelDesc& desc, uint32_t chunk_cap);
@@ -551,9 +560,12 @@ size_t mtp_prefill_hidden_bytes(const model::ModelDesc& desc, uint32_t chunk_cap
 // each: the MTP head's hidden rows (mtp_prefill_hidden_bytes; row 0 carries the last chunk's row into the next - a
 // restore's prefill starts again from the head's hh row 0) and a drafter's tap staging (TapVerifyDims::
 // prefill_taps_bytes; written for the chunk's rows before they are projected).
+// A prompt pass of several runs (Engine::prefill_runs) holds one more MTP hidden row a run (each run's row 0 is its
+// own h_{pos-1}), and without the head one normed head row a run (head_rows).
 struct EnginePrefillSizes {
   [[=gs::scratch]] size_t mtp_hid = 0;
   [[=gs::scratch]] size_t df_taps = 0;
+  [[=gs::scratch]] size_t head_rows = 0;
 };
 static_assert(gs::sizes_problem<EnginePrefillSizes, EngineSnap>().empty(),
               gs::sizes_problem<EnginePrefillSizes, EngineSnap>());

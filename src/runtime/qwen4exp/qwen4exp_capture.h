@@ -1,4 +1,5 @@
 #pragma once
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -89,6 +90,13 @@ namespace runtime::qwen4exp {
 // Wide: the 16-row verify list (M = kWideRows) and the 8-row ones (M = 5..kDfRows); WideCommit: their commit list -
 // the accepted rows' ring writes.
 enum class ListKind { Decode, Verify, Draft, GdnFlush, Wide, WideCommit };
+struct MtpBinding;
+// A request's rows in a verify over several requests (ListSpec::runs): its buffers (Control, state, KV through its page
+// table, its own verify scratch) and its head's.
+struct RowRun {
+  Qwen4ExpBuffers* b = nullptr;
+  const MtpBinding* mtp = nullptr;
+};
 struct ListSpec {
   ListKind kind = ListKind::Decode;
   uint32_t M = 1;        // Verify: 1..kVerifyRows; Wide: kWideRows or 5..kDfRows; Decode / Draft: 1
@@ -116,6 +124,13 @@ struct ListSpec {
   // list has no head's KV pass and needs no MtpBinding.
   void* df_taps = nullptr;
   const std::vector<uint32_t>* df_layers = nullptr;
+  // Verify over several requests (one card, the MTP head): `runs`, each kVerifyRows rows (a request's pending id and
+  // its drafts), back to back from row 0 of the buffers build() is given; M is kWideRows (the Control's n_active the
+  // runs' rows, the hyper-connections idle past them; the binaries are the 16-row list's). The
+  // embedding, the hyper-connections, every linear, the router, the MoE (the union read) and the head's logits run once
+  // over every row; each run's PLE block, GDN step, attention (its pages, its indexer) and head's KV pass run at
+  // kVerifyRows rows on its own buffers - the launches of its own verify list, so each run is bitwise its own verify.
+  std::span<const RowRun> runs;
 };
 // The head's pieces the Verify / Draft lists bind (the last device).
 struct MtpBinding {

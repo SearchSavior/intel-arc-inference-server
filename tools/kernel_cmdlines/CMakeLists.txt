@@ -14,6 +14,7 @@ set(B70_KERNEL_DIR /kernels)
 get_filename_component(_kc_tree "${TREE}" ABSOLUTE)
 function(add_ocloc_kernel NAME)
   cmake_parse_arguments(K "" "SOURCE" "DEFINES;DEPENDS;OPTIONS" ${ARGN})
+  set_property(GLOBAL PROPERTY B70_OCLOC_ARGS_${NAME} "${ARGN}")
   get_filename_component(src "${K_SOURCE}" NAME)
   string(REPLACE ";" " " d "${K_DEFINES}")
   string(REPLACE ";" " " o "${K_OPTIONS}")
@@ -21,6 +22,8 @@ function(add_ocloc_kernel NAME)
   # checkout: spell the tree's root as <tree>, so two trees compare by what they build, not where they sit.
   string(REPLACE "${_kc_tree}" "<tree>" o "${o}")
   file(APPEND ${CMAKE_BINARY_DIR}/kernels.txt "${NAME} | ${src} | ${d} | ${o}\n")
+  add_custom_target(kernel_${NAME})   # the TARGET guards and b70_variant's builder check see it
 endfunction()
 file(WRITE ${CMAKE_BINARY_DIR}/kernels.txt "")
+include(${TREE}/cmake/kernel_table.cmake)   # b70_variant (the variant tables), after the stub
 add_subdirectory(${TREE}/src/kernels kernels)

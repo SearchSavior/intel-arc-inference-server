@@ -232,15 +232,24 @@ inline runtime::PoolShape settle_pool(l0::Context& ctx, loader::LoadedModel& m, 
 // - max_len (and every request slot) is planned
 // at 2048 and 4096 is taken only when the plan at those lengths has room for it
 // (runtime::prefill_chunk_cap_that_fits, or runtime::plan_pool beside --max-num-seqs). Qwen3.8's
-// hooked prefill keeps 2048-row chunks over a prompt's last 6144+ positions (runtime::kPrefillTail),
-// so a prefix-cache hit after a turn still restarts at most 2047 rows back. There is no
+// hooked prefill runs its 4096-row chunks to the prompt's end on both prompt passes (runtime/prefill_chunks.h),
+// so a prefix-cache hit after a turn restarts at most 4095 rows back. There is no
 // environment variable or server flag for it: the engine side chooses.
 //
 // One case since 2026-11-24 reverses that: --max-len auto on the bf16 prompt pass (l0) plans at
-// 4096 (the four-argument form below) - Qwen3.8 one card, MTP on: max_len 157,184 at 2048 against 133,120 at 4096,
-// prompts 4k 1,850 -> 1,974 t/s (+6.7 %), 30k 1,586 -> 1,685 (+6.2 %). The full context stays with l0-int8 (its int8
+// 4096 (the three-argument form below) - Qwen3.8 one card, MTP on: max_len 157,184 at 2048 against 133,120 at 4096,
+// prompts 4k 1,850 -> 1,974 t/s (+6.7 %), 30k 1,586 -> 1,685 (+6.2 %). The longer context stays with l0-int8 (its int8
 // cache), two cards, or an explicit --max-len N (4096 only when it fits beside N, as before). Ornith already ran
-// 4096-row chunks at its auto context; Kolibri-1, Flash-Next and the two-card modes settle elsewhere, unchanged.
+// 4096-row chunks at its auto context; Kolibri-1 and Flash-Next settle elsewhere, unchanged. Qwen3.8's two-card
+// servers plan 4096 too (b70_serve.cc; both keep the full 262,144 context at it, tp_plan_test / pp_serve_plan_test):
+// tp at 4096 rows a card for one request (served cold first token 16k 6.06 -> 5.69 s, 32k 13.28 -> 12.31 s, 4k and
+// decode level), pp 4096-row chunks from 32k ids on (runtime::PipelineEngine::chunk_rows).
+// The int8 prompt pass (l0-int8) under --max-len auto plans at 4096 the same way, and runs the 4096-row chunks to
+// a prompt's end: its weights' requant runs once a chunk. Qwen3.8 one card, the default
+// server (DFlash drafter, int8 cache): max_len 262,144 -> 245,504, cold prompts' first token 4k 1.49 -> 1.33 s,
+// 16k 6.20 -> 5.57 s, 32k 13.61 -> 12.45 s, decode level; the full 262,144 is --max-len 262144 (at 2048-row chunks).
+// The bf16 pass runs its 4096-row chunks to the end too (it kept 2048-row ones over the last 6,144+ positions):
+// the default server's cold first token 4k 2.18 -> 2.04 s, 16k 8.55 -> 8.51, 32k 18.64 -> 18.87 s, decode level.
 inline uint32_t planned_chunk_cap(uint32_t asked) {
   return asked != 0 ? asked : runtime::PrefillScratchDims::kCDefault;
 }
@@ -252,10 +261,9 @@ inline uint32_t planned_chunk_cap(uint32_t asked, const model::ModelDesc& d) {
   return cap;
 }
 // The same for a one-card settle (one engine, its slots or its page pool; b70-serve, --parallel replica's cards,
-// b70-decode): `a` and `backend` decide the 2026-11-24 rule above.
-inline uint32_t planned_chunk_cap(uint32_t asked, const model::ModelDesc& d, const MaxLenArg& a,
-                                  runtime::PrefillBackend backend) {
-  if (asked != 0 || !a.is_auto || backend != runtime::PrefillBackend::L0) return planned_chunk_cap(asked, d);
+// b70-decode): `a` decides the rule above, on either prompt pass.
+inline uint32_t planned_chunk_cap(uint32_t asked, const model::ModelDesc& d, const MaxLenArg& a) {
+  if (asked != 0 || !a.is_auto) return planned_chunk_cap(asked, d);
   runtime::check_prefill_chunk_cap(d, runtime::PrefillScratchDims::kCMax);
   return runtime::PrefillScratchDims::kCMax;
 }
@@ -293,8 +301,11 @@ inline runtime::PrefillPath settle_chunk_cap(l0::Context& ctx, const loader::Loa
     }
     // planned_chunk_cap's 2026-11-24 rule: auto sized the context for 4096 (so it fits), and says so.
     const bool sized = path.chunk_cap == runtime::PrefillScratchDims::kCMax;
-    why = sized ? "the context was sized for 4096-row chunks, the faster prompt pass; --prefill-backend l0-int8 "
-                  "(the int8 cache) or two cards give the longer context"
+    why = sized ? path.backend == runtime::PrefillBackend::L0Int8
+                      ? "the context was sized for 4096-row chunks, the faster prompt pass; an explicit --max-len "
+                        "gives the longer context"
+                      : "the context was sized for 4096-row chunks, the faster prompt pass; --prefill-backend l0-int8 "
+                        "(the int8 cache) or two cards give the longer context"
           : cap == runtime::PrefillScratchDims::kCMax ? "the plan at this max_len has room for it"
                                                       : "4096 would not fit beside this max_len";
   }

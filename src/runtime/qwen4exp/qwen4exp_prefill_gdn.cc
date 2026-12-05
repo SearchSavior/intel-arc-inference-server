@@ -41,8 +41,11 @@ void gdn_chunk_q4(prefill::Context& cx, prefill::KernelCache& kc, const GdnChunk
           "a buffer is missing");
   const char* const scan_entry = prefill::gdn_scan_entry_name();   // gdn.cc's (gdn.h)
   const uint32_t kKHeads = b.k_heads, kVHeads = b.v_heads, kConvDim = (2 * kKHeads + kVHeads) * kHd;
-  require((kKHeads == 16 && kVHeads == kq::kGdnHeads) || (kKHeads == kq::kTpGdnK && kVHeads == kq::kTpGdnV),
-          "the GDN heads are one card's (16 / 48) or a tensor-parallel card's (8 / 24)");
+  bool set_heads = false;   // a shape set's heads (Flash-Next's and q4d's 16 / 48, q4m's 16 / 32)
+  for (const kq::Q4Shapes* s : kq::kShapeSets)   // or a tensor-parallel card's half of them
+    set_heads |= (kKHeads == s->gdn_k_heads && kVHeads == s->gdn_v_heads) ||
+                 (2 * kKHeads == s->gdn_k_heads && 2 * kVHeads == s->gdn_v_heads);
+  require(set_heads, "the GDN heads are a shape set's (16 / 48, 16 / 32) or a tensor-parallel card's (8 / 24, 8 / 16)");
   require(kConvDim % kConvWg == 0, "the conv channels are whole work-groups");
   const uint32_t nch = (C + kGdnChunk - 1) / kGdnChunk;
   const uint32_t conv_groups = kConvDim / kConvWg;
@@ -79,9 +82,10 @@ void gdn_chunk_q4(prefill::Context& cx, prefill::KernelCache& kc, const GdnChunk
   cx.launch(kc(scan, scan_entry), kVHeads, v16 ? 2 * kStateColChunks : kStateColChunks, 1,
             {PtrArg(b.xb), PtrArg(b.w), PtrArg(b.u), PtrArg(b.A2), PtrArg(b.g), PtrArg(b.state), PtrArg(b.o), arg_val(C)});
   prefill::profile_wait(cx, Phase::kGdnScan);
-  // 10 - the gated head with the SIGMOID gate, one sub-group a (position, head), 8 heads a work-group, on the bf16 o
-  //      (pf_gated_head _SIG_OB, bitwise _SIG): the mixer's last launch, y post-gate.
-  cx.launch(kc(kernels::pf_gated_head_variant(kKHeads, kVHeads) + "_SIG_OB" + pb, "pf_gated_head_sg"), kVHeads / 8, C, 1,
+  // 10 - the gated head with the model's gate (sigmoid: pf_gated_head _SIG_OB, bitwise _SIG; silu: _OB), one sub-group
+  //      a (position, head), 8 heads a work-group, on the bf16 o: the mixer's last launch, y post-gate.
+  const std::string head = kernels::pf_gated_head_variant(kKHeads, kVHeads) + (b.gate_silu ? "_OB" : "_SIG_OB") + pb;
+  cx.launch(kc(head, "pf_gated_head_sg"), kVHeads / 8, C, 1,
             {PtrArg(b.qkvz), PtrArg(b.o), PtrArg(gated_w), PtrArg(b.y), arg_val(C)});
   prefill::profile_wait(cx, Phase::kGdnHead);
 }

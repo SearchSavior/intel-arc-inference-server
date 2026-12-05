@@ -15,6 +15,14 @@
 //       steps at positions 0, 1, 2, steps 1 and 2 on step 0's list - against chain(R_i, [t_i], 3):
 //       every step's logits cosine >= 0.9999 (PROPOSED), its id tie-aware equal (golden_decision; the comparison
 //       stops at the first legitimate divergence), the last step's pre-mixer H cosine >= 0.9999 (PROPOSED);
+//       with mtp_single.f32.safetensors beside it (the fixture's --dtype fp32 --R-from: the head in fp32 on the same R
+//       and t_i) the reference is the fp32 chain and the bar the bf16 chain's distance from it, as the golden test's
+//       baseline: the engine's worst step logits cosine and worst pre-mixer H cosine at least the bf16 chain's, and
+//       every engine id within the bf16 chain's largest shift of fp32's top-8 logits (bf16 ulps of the top) below
+//       fp32's top (each chain compared up to where its own draft parts from fp32's) - on real weights the head's bf16
+//       rounding alone moves a step's logits that far (Qwen4-35B-A3B's RTN export: the bf16 chain at cosine 0.9746
+//       against fp32, its top-8 logits shifted up to 31.9 ulps, median 1.0; the engine at 0.9935, its one id apart
+//       0.96 ulp below fp32's top);
 //   M2  (F5) verify rows are decode rows: from S0 (a prompt prefilled - a short one, and 2100 ids so
 //       the selection is active) the reference is 4 plain steps (verify(0) + commit(0)); for k = 1..3 the restored S0
 //       verifies the true greedy drafts at M = k + 1 and row r is BITWISE step r: logits, route rows, every QSA
@@ -32,7 +40,8 @@
 // `gemm_sm` arm (the default) under rules as ruled 2026-11-03 for a context without an f32 judge (none
 // exists for the synthetics): N4 - every verify row's logits cosine >= 0.99999 against the plain step's; N6 - the ids
 // (a verify row's argmax, the 8 after commit, M3's 64) identical to the plain run's or first differing at a near-tie
-// by the golden tie rule (tests/server/greedy_tie.h, widened to ids within 3 bf16 ulps of the top: tie_set; the
+// by the golden tie rule (tests/server/greedy_tie.h, widened to ids within 3 bf16 ulps of the top - Qwen4-35B-A3B's
+// real weights: its measured spread, set_bars - tie_set; the
 // comparison stops there). Routes, selections, K / V and the GDN states are printed (differing rows, cosine), not
 // gated: they follow from the rows' last bits. The cost line of each arm is the speed before / after.
 //   wide  the 16-row verify list (the gemm_sm arm only; its linears have no gemv rows), from S0 of the short and the
@@ -127,6 +136,77 @@ void fill(E& e, const Ids& ids) {
 }
 
 // --- M1 -----------------------------------------------------------------------------------------------------------
+// M1 against the fp32 chain `f`, the bf16 chain `b` (same R and t_i) the bar.
+struct ChainDist {
+  double cos = 1.0, h = 1.0;
+  double shift = 0;    // the largest |logit - fp32's| over fp32's top 8, in bf16 ulps of fp32's top
+  double id_gap = 0;   // the largest gap of an id taken below fp32's top, the same unit
+  uint32_t steps = 0, parted = 0;
+};
+int run_m1_f32(rq::Qwen4ExpEngine& e, const golden::Golden& b, const golden::Golden& f, const char* norm) {
+  const uint32_t V = e.vocab(), HN = e.model().desc.hc_n(), K = 3;
+  const uint32_t S = uint32_t(f.dim("R", 2, 0));
+  CHECK_EQ(uint32_t(b.dim("R", 2, 0)), S);
+  CHECK(std::memcmp(b.bf16("R", size_t(S) * HN), f.bf16("R", size_t(S) * HN), size_t(S) * HN * 2) == 0);
+  const uint16_t* R = f.bf16("R", size_t(S) * HN);
+  const int32_t* tok = f.i32("tokens", S);
+  const float* flg = f.f32("logits", size_t(S) * K * V);
+  const int32_t* fids = f.i32("draft", size_t(S) * K);
+  const uint16_t* fM = f.bf16("M", size_t(S) * HN);
+  const float* blg = b.f32("logits", size_t(S) * K * V);
+  const int32_t* bids = b.i32("draft", size_t(S) * K);
+  const uint16_t* bM = b.bf16("M", size_t(S) * HN);
+  ChainDist de, db;   // the engine's, the bf16 chain's
+  // one chain's step against fp32's: logits `q`, id `got`; false once the chain parts from fp32's
+  const auto step = [&](ChainDist& d, const float* q, uint32_t got, uint32_t i, uint32_t s) {
+    const float* ref = flg + (size_t(i) * K + s) * V;
+    d.cos = std::min(d.cos, cosine(q, ref, V));
+    ++d.steps;
+    std::vector<uint32_t> top(V);
+    for (uint32_t v = 0; v < V; ++v) top[v] = v;
+    const uint32_t used = e.model().desc.vocab_used;
+    std::partial_sort(top.begin(), top.begin() + 8, top.begin() + used, [&](uint32_t a, uint32_t b) { return ref[a] > ref[b]; });
+    const double u = golden::bf16_ulp_at(ref[top[0]]);
+    for (uint32_t t = 0; t < 8; ++t) d.shift = std::max(d.shift, std::fabs(double(q[top[t]]) - ref[top[t]]) / u);
+    d.id_gap = std::max(d.id_gap, (double(ref[top[0]]) - ref[got]) / u);
+    if (got == uint32_t(fids[size_t(i) * K + s])) return true;
+    ++d.parted;
+    return false;
+  };
+  std::vector<float> q(V);
+  for (uint32_t i = 0; i < S; ++i) {
+    bool same = true;
+    for (uint32_t s = 0; s < K && same; ++s)
+      same = step(db, blg + (size_t(i) * K + s) * V, uint32_t(bids[size_t(i) * K + s]), i, s);
+    if (same) db.h = std::min(db.h, cosine_bf16(bM + size_t(i) * HN, fM + size_t(i) * HN, HN));
+    e.reset();
+    e.prefill({uint32_t(tok[i])});   // pos 1: the head's step 0 at position 0 on an empty head cache
+    e.write_mtp_R(std::vector<uint16_t>(R + size_t(i) * HN, R + size_t(i + 1) * HN));
+    e.set_token(uint32_t(tok[i]));
+    e.draft(K);
+    same = true;
+    for (uint32_t s = 0; s < K && same; ++s) {
+      e.read_draft_logits_into(q.data(), s);
+      same = step(de, q.data(), e.draft_ids()[s], i, s);
+    }
+    if (same) {
+      const std::vector<uint16_t> H = e.read_draft_H();
+      de.h = std::min(de.h, cosine_bf16(H.data(), fM + size_t(i) * HN, HN));
+    }
+  }
+  const bool ok = de.cos >= db.cos && de.h >= db.h && de.id_gap <= db.shift;
+  const auto print = [&](const char* who, const ChainDist& d) {
+    std::printf("M1 %s against the fp32 chain, %s: %u samples x %u steps (%u compared, %u chains parted): logits cosine "
+                "min %.6f, pre-mixer H cosine min %.6f, fp32's top-8 logits shifted up to %.1f bf16 ulps, ids taken up to "
+                "%.2f ulps below fp32's top\n", norm, who, S, K, d.steps, d.parted, d.cos, d.h, d.shift, d.id_gap);
+  };
+  print("engine", de);
+  print("bf16 chain", db);
+  std::printf("M1 %s: the engine %s the bf16 chain's distance from fp32%s\n", norm, ok ? "within" : "past",
+              ok ? " - PASS" : " - FAIL");
+  return ok ? 0 : 1;
+}
+
 int run_m1(qwen4exp_rig::Rig& rig, const std::string& snap, qwen4exp_rig::Options o, const std::string& fixdir) {
   int bad = 0, ran = 0;
   for (const char* norm : {"single"}) {
@@ -139,6 +219,12 @@ int run_m1(qwen4exp_rig::Rig& rig, const std::string& snap, qwen4exp_rig::Option
     qwen4exp_rig::build(rig, snap, o);
     rq::Qwen4ExpEngine& e = *rig.eng;
     const golden::Golden g(path);
+    const std::string fpath = fixdir + "/mtp_" + norm + ".f32.safetensors";
+    if (golden::exists(fpath)) {
+      bad += run_m1_f32(e, g, golden::Golden(fpath), norm);
+      ++ran;
+      continue;
+    }
     const uint32_t V = e.vocab(), HN = e.model().desc.hc_n(), K = 3;
     const uint32_t S = uint32_t(g.dim("R", 2, 0));
     const uint16_t* R = g.bf16("R", size_t(S) * HN);
@@ -267,14 +353,35 @@ greedy_tie::Result tie_verdict(rq::Qwen4ExpEngine& e, const Ids& prompt, size_t 
 // 1.374 ulp below the top (prompt 2100, W3 and M3) and 2.661 (prompt 120, M3, before any sparse selection - so not the
 // int4 indexer: the gemm_sm verify rows' rounding). A divergence passes when the id taken is within kTieSetUlps of the
 // plain row's top-1; greedy_tie's rule (the runner-up within 1 ulp) is the first case of it.
-constexpr double kTieSetUlps = 3.0;
+//
+// Qwen4-35B-A3B on real weights takes its bars from its own measured precision spread instead (its RTN export: the
+// bf16 CPU golden against an fp32 card golden on the same weights, tools/oracle/qwen4exp_ref.py): bf16 rounding alone
+// moves fp32's top-8 logits of a decision row by up to 28.9 bf16 ulps of the top (median 7; q4exp_short, 13.8 on
+// q4exp_4k) and leaves a decision row's logits at cosine 0.936 - 0.999 (median 0.986 on q4exp_short, 0.988 on
+// q4exp_4k). A verify / speculative id within that shift of the plain row's top is as far as the reference's own
+// rounding moves it (the speculative run parts from plain at id 40 of prompt 120, rank 5, 13.8 ulps below the top, after
+// gemm_sm rows bitwise to 7 digits: the 35B's routing flips on last-bit differences - half its expert sets differ
+// between bf16 and fp32), and the 16-row list's rows past 2048 positions (the M-row and one-row int4 scores selecting
+// apart, as on Flash-Next) are held to the median decision row's cosine. Every other model keeps the bars above.
+struct Bars {
+  double tie_ulps = 3.0;    // kTieSetUlps
+  double wide_cos = 0.998;  // W1
+};
+Bars g_bars;
+void set_bars(const model::Qwen4ExpDesc& d, const std::string& snapdir) {
+  if (d.name != "qwen4-35b-a3b" || golden::exists(snapdir + "/qwen4exp_synth.json")) return;
+  g_bars.tie_ulps = 29.0;
+  g_bars.wide_cos = 0.986;
+  std::printf("bars: Qwen4-35B-A3B's measured bf16-vs-fp32 spread - ids within %.0f bf16 ulps of the top, the 16-row "
+              "list's rows at cosine >= %.3f\n", g_bars.tie_ulps, g_bars.wide_cos);
+}
 bool tie_set(const greedy_tie::Result& r) {
-  return r.v != greedy_tie::Verdict::Diverged || (r.cand_rank < 8 && r.cand_gap <= kTieSetUlps);
+  return r.v != greedy_tie::Verdict::Diverged || (r.cand_rank < 8 && r.cand_gap <= g_bars.tie_ulps);
 }
 const char* verdict_name(const greedy_tie::Result& r) {
   return r.v == greedy_tie::Verdict::Same ? "identical"
          : r.v == greedy_tie::Verdict::Tie ? "a near-tie"
-         : tie_set(r)                      ? "within the 3-ulp tie set"
+         : tie_set(r)                      ? "within the tie set (bars)"
                                            : "DIVERGED";
 }
 double cos_u16(const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) {
@@ -426,6 +533,9 @@ int run_m3(qwen4exp_rig::Rig& rig, const std::string& snap, qwen4exp_rig::Option
     e.reset();
     fill(e, prompt);
     const Ids with_head = e.generate(64);
+    // the first ids of both runs, every arm: which engine leaves the other arm's ids (the dense head's M3 gemm_sm miss)
+    std::printf("M3 [%s] prompt %zu: first ids plain %u %u %u %u, with the head %u %u %u %u\n", arm, len, plain[pi][0],
+                plain[pi][1], plain[pi][2], plain[pi][3], with_head[0], with_head[1], with_head[2], with_head[3]);
     if (with_head != plain[pi]) {
       std::fprintf(stderr, "M3 prompt %zu: generate() with the head is not the plain engine's\n", len);
       ++bad;
@@ -747,10 +857,10 @@ int run_wide(rq::Qwen4ExpEngine& e, const Ids& base, uint32_t W = rq::kWideRows)
     }
     // >= 0.998 since the int4 Hadamard indexer (fa067c3c, 2026-11-22): past 2048 positions the M-row and one-row
     // queries' int4 scores select apart; measured 0.9982488 (16 rows) / 0.9986121 (8 rows) at 2100, 1.0 at 120.
-    const bool w1 = worst >= 0.998 && diverged == 0;
+    const bool w1 = worst >= g_bars.wide_cos && diverged == 0;
     std::printf("W1 prompt %zu (pos %u): rows 0..3 %s the 4-row list's; %u rows' logits worst cosine %.7f against "
-                "the plain steps (>= 0.998), argmax %u near-tie(s), %u diverged%s\n", len, n,
-                same4 ? "bitwise" : "NOT bitwise", W, worst, ties, diverged, w1 ? "" : " - FAIL");
+                "the plain steps (>= %.3f), argmax %u near-tie(s), %u diverged%s\n", len, n,
+                same4 ? "bitwise" : "NOT bitwise", W, worst, g_bars.wide_cos, ties, diverged, w1 ? "" : " - FAIL");
     bad += !w1;
     // W2 / W3: drafts 0..j - 1 true (rows 0..j), junk past them
     const auto after_commit = [&](uint32_t j, int junk_after) {
@@ -887,7 +997,7 @@ int main(int argc, char** argv) {
   const std::string fixdir = argc > 2 ? argv[2] : "";
   qwen4exp_rig::Options o;
   o.max_len = kMaxLen;
-  bool m1 = false, m2 = false, m3 = false, cost = false, wide = false, eight = false, seqs = false;
+  bool m1 = false, m2 = false, m3 = false, cost = false, wide = false, eight = false, seqs = false, auto_only = false;
   for (int i = 4; i < argc; ++i) {
     const std::string x = argv[i];
     if (x == "m1") m1 = true;
@@ -897,6 +1007,7 @@ int main(int argc, char** argv) {
     else if (x == "wide") wide = true;
     else if (x == "eight") eight = true;
     else if (x == "seqs") seqs = true;
+    else if (x == "arm:auto") auto_only = true;   // the default (gemm_sm) arm alone: its engines the process's first
     else if (x == "pp2") o.devices = 2;
     else if (x.rfind("pp2:", 0) == 0) {
       o.devices = 2;
@@ -912,8 +1023,8 @@ int main(int argc, char** argv) {
     } else if (x == "rows") {
       o.per_row_moe = true;
     } else {
-      std::fprintf(stderr, "qwen4exp_mtp_test: unknown flag %s (m1 m2 m3 cost wide eight seqs pp2[:split] layers:N int8 kv8 "
-                   "ingest rows)\n", x.c_str());
+      std::fprintf(stderr, "qwen4exp_mtp_test: unknown flag %s (m1 m2 m3 cost wide eight seqs arm:auto pp2[:split] "
+                   "layers:N int8 kv8 ingest rows)\n", x.c_str());
       return 2;
     }
   }
@@ -923,6 +1034,7 @@ int main(int argc, char** argv) {
     return 77;
   }
   const model::Qwen4ExpDesc pre = loader::qwen4exp_checkpoint_desc(snapdir, o.layers);
+  set_bars(pre, snapdir);
   const Ids base = qwen4exp_rig::read_ids(argc > 3 ? argv[3] : "", pre.vocab);
   CHECK(!base.empty());
   qwen4exp_rig::Rig rig;
@@ -931,6 +1043,7 @@ int main(int argc, char** argv) {
     if (m1) bad += run_m1(rig, snapdir, o, fixdir);
     // the gemv arm (the earlier binding, bitwise gates) then the gemm_sm arm (the default)
     for (const runtime::LinearForce arm : {runtime::LinearForce::Gemv, runtime::LinearForce::Auto}) {
+      if (auto_only && arm == runtime::LinearForce::Gemv) continue;
       o.force_linear = arm;
       const bool bitwise = arm == runtime::LinearForce::Gemv;
       if ((m2 || cost || wide || eight) && !((wide || eight) && !m2 && !cost && bitwise)) {

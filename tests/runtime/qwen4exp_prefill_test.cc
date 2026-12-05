@@ -1145,7 +1145,7 @@ int run_gdn() {
     c->n_active = 1;
     l0::Module m_gdn(ctx, kernels::path(kq::gdn_variant(1)));
     l0::Kernel k_gdn = m_gdn.kernel("gdn_step");
-    l0::Module m_gh(ctx, kernels::path(kq::gated_head_sig_variant(1)));
+    l0::Module m_gh(ctx, kernels::path(kq::gated_head_q4_variant(1)));
     l0::Kernel k_gh = m_gh.kernel("prep_gated_head");
     const void* gw_dev = static_cast<const uint8_t*>(ds.ptr()) + loader::kQwen38Small.gdn_off_gated_norm;
     for (uint32_t p = 0; p < P; ++p) {

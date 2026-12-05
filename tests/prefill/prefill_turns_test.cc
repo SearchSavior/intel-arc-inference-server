@@ -14,7 +14,7 @@
 //   B70_FORCED_JUDGE=<dir>  judges both runs: rows the judge rejects (row j decides forced id j, the one-bf16-ulp
 //                           near-tie rule), each with its margin, and the logits cosine to the judge (min /
 //                           median). PASS per depth: the split run is rejected at no more rows than the OFF run,
-//                           or every split rejection is within kNearMissUlp (8) bf16 ulp and its cosine distances
+//                           or every split rejection is within kNearMissUlp (10) bf16 ulp and its cosine distances
 //                           are within kCosSlack (2) x the OFF run's (forced_judge.h's near-miss numbers).
 // Without a judge dir the runs are printed (ids, the first difference, the logits cosine split vs OFF) and the
 // test SKIPs (77) - it never passes unjudged. The rule must split every turn at these depths (checked).

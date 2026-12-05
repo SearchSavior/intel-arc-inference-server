@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
-"""Qwen3.8's f32 judges of the forced contexts (tests/server/spec_judge.h), on the CPU.
+"""Qwen3.8's f32 judges of the forced contexts (tests/server/spec_judge.h), on the CPU or a GPU.
 
-    qwen_forced.py run <snapshot> --ctx DIR [--ctx DIR ...] --out DIR --out-i8head DIR
+    qwen_forced.py run <snapshot> --ctx DIR [--ctx DIR ...] --out DIR --out-i8head DIR [--device cpu|xpu]
                    [--memory-gib 64] [--chunk-rows 256] [--i8head-re REGEX] [--pfi8-re REGEX] [--kv8] [--match REGEX] [--done FILE] [--work DIR] [--dry-run]
     qwen_forced.py plan --ctx DIR [--ctx DIR ...] [--pfi8-re REGEX] [--match REGEX] [--done FILE]
+
+--device xpu: each streamed layer's f32 weights are moved to that GPU and the layer runs there (device.py pins and
+checks the fp32 math); the hidden rows stay on the card between layers. The weights cross PCIe once a group, as the
+layer-major forward reads them once. --memory-gib 40 there: the estimate's head term counts the host's bf16 + f32
+head copies (~28 GiB on Qwen3.8), the card holds the f32 head and one logits block (~7 GB); 6 contexts: 92 s against
+171 s on the CPU.
 
 A context is tests/golden/forced_judge.h's dump: <key>.prompt.ids and <key>.force.ids (B70_DUMP_FORCED). Its judge
 is <out>/<key>.golden.safetensors in ornith_ref.py --lean's format: `logits` f32 [1 + gen][V] (row 0 = the prompt's
@@ -410,7 +416,7 @@ class Int8Pass:
         wq = self.wq.get(mod)
         if wq is None:
             wq = self.wq[mod] = I8.fq_w(mod.weight.float())
-        out = torch.empty(x.shape[0], mod.out_features, dtype=x.dtype)
+        out = torch.empty(x.shape[0], mod.out_features, dtype=x.dtype, device=x.device)
         keep = ~m
         if bool(keep.any()):
             out[keep] = mod(x[keep])
@@ -424,10 +430,10 @@ class Int8Pass:
         return _rows_m(lambda xb, mb: self.lin(mod, xb, mb), x, self.mask)
 
 
-def _anc_index(trie, s):
+def _anc_index(trie, s, device=None):
     import torch
-    parts = [torch.arange(a, b) for a, b in trie.seg_anc[s]]
-    return torch.cat(parts) if parts else torch.zeros(0, dtype=torch.long)
+    parts = [torch.arange(a, b, device=device) for a, b in trie.seg_anc[s]]
+    return torch.cat(parts) if parts else torch.zeros(0, dtype=torch.long, device=device)
 
 
 def attention(A, h, trie, cos, sin, M, q8=None, kv8=False):
@@ -449,18 +455,18 @@ def attention(A, h, trie, cos, sin, M, q8=None, kv8=False):
         I8 = _load("int8_sim")
         k, v = I8.kv8_fq(k), I8.kv8_fq(v)
     nH, nKV = q.shape[0], k.shape[0]
-    out = torch.empty(nH, N, hd, dtype=q.dtype)
+    out = torch.empty(nH, N, hd, dtype=q.dtype, device=q.device)
     for s in range(len(trie.seg_start)):
         a, L = trie.seg_start[s], trie.seg_len[s]
-        anc = _anc_index(trie, s)
+        anc = _anc_index(trie, s, q.device)
         P = anc.numel()
-        idx = torch.cat([anc, torch.arange(a, a + L)])
+        idx = torch.cat([anc, torch.arange(a, a + L, device=q.device)])
         K = k[:, idx].repeat_interleave(nH // nKV, dim=0)        # repeat_kv's order: kv head j serves q heads j*g..
         Vv = v[:, idx].repeat_interleave(nH // nKV, dim=0)
         for r0 in range(0, L, Q_BLOCK):
             r1 = min(L, r0 + Q_BLOCK)
             sc = torch.matmul(q[:, a + r0:a + r1], K[:, :P + r1].transpose(1, 2)) * A.scaling
-            own = torch.ones(r1 - r0, r1, dtype=torch.bool).triu(r0 + 1)   # own key j > own query r: masked
+            own = torch.ones(r1 - r0, r1, dtype=torch.bool, device=q.device).triu(r0 + 1)   # own key j > own query r: masked
             sc[:, :, P:].masked_fill_(own, float("-inf"))
             p = torch.softmax(sc, dim=-1, dtype=torch.float32)
             out[:, a + r0:a + r1] = torch.matmul(p, Vv[:, :P + r1])
@@ -486,11 +492,11 @@ def gdn(G, h, trie, M, q8=None, initial_state=None, prefix=0, return_state=False
     a_ = _rows(G.in_proj_a, h)
     w = G.conv1d.weight.squeeze(1)                              # [conv_dim, K]
     Kc = w.shape[1]
-    par = torch.tensor(trie.parent + [-1])                      # index N: "above a root" (sticky)
+    par = torch.tensor(trie.parent + [-1], device=h.device)     # index N: "above a root" (sticky)
     par[par < 0] = N
     conv = qkv * w[:, Kc - 1]
-    anc = torch.arange(N)
-    xz = torch.cat([qkv, torch.zeros(1, qkv.shape[1], dtype=qkv.dtype)], 0)
+    anc = torch.arange(N, device=h.device)
+    xz = torch.cat([qkv, torch.zeros(1, qkv.shape[1], dtype=qkv.dtype, device=h.device)], 0)
     for j in range(1, Kc):
         anc = par[anc]
         conv = conv + xz[anc] * w[:, Kc - 1 - j]
@@ -506,7 +512,7 @@ def gdn(G, h, trie, M, q8=None, initial_state=None, prefix=0, return_state=False
     if G.num_v_heads // G.num_k_heads > 1:
         query = query.repeat_interleave(G.num_v_heads // G.num_k_heads, dim=1)
         key = key.repeat_interleave(G.num_v_heads // G.num_k_heads, dim=1)
-    core = torch.empty(N, G.num_v_heads, G.head_v_dim, dtype=value.dtype)
+    core = torch.empty(N, G.num_v_heads, G.head_v_dim, dtype=value.dtype, device=h.device)
     states, left = {}, list(trie.n_children)
     for s in range(len(trie.seg_start)):
         a, L, ps = trie.seg_start[s], trie.seg_len[s], trie.seg_parent[s]
@@ -583,13 +589,13 @@ def chunked_layer(lay, X, trie, cos, sin, M, chunk_rows, i8_mask, kv8=False):
             K = k if K is None else torch.cat([K, k], dim=1)
             V = v if V is None else torch.cat([V, v], dim=1)
             nH, nKV = q.shape[1], K.shape[0]
-            out = torch.empty(nH, L, hd, dtype=h.dtype)
+            out = torch.empty(nH, L, hd, dtype=h.dtype, device=h.device)
             for head in range(nH):
                 kv = head // (nH // nKV)
                 for r0 in range(0, L, Q_BLOCK):
                     r1 = min(L, r0 + Q_BLOCK)
                     sc = (q[0, head, r0:r1] @ K[kv, :a + r1].t()) * A.scaling
-                    own = torch.ones(r1 - r0, r1, dtype=torch.bool).triu(r0 + 1)
+                    own = torch.ones(r1 - r0, r1, dtype=torch.bool, device=h.device).triu(r0 + 1)
                     sc[:, a:].masked_fill_(own, float("-inf"))
                     out[head, r0:r1] = torch.softmax(sc, -1) @ V[kv, :a + r1]
             mix = q8.rows(A.o_proj, out.transpose(0, 1).reshape(L, -1) * torch.sigmoid(gate.reshape(L, -1)))
@@ -605,32 +611,34 @@ def chunked_layer(lay, X, trie, cos, sin, M, chunk_rows, i8_mask, kv8=False):
     return Y
 
 
-def trie_forward(model, trie, load_layer=None, unload_layer=None, work=None, log=print, chunk_rows=0, kv8=False):
+def trie_forward(model, trie, load_layer=None, unload_layer=None, work=None, log=print, chunk_rows=0, kv8=False,
+                 device="cpu"):
     """The final hidden state (after the last norm) of every trie position, f32 [N, H]. `load_layer(i)` makes layer
     i's weights present (streamed runs), `unload_layer(i)` drops them; `work`: a directory for the per-layer
-    checkpoint (resume); `kv8`: the int8 KV cache's K / V."""
+    checkpoint (resume); `kv8`: the int8 KV cache's K / V; `device`: where each layer's f32 weights are moved and the
+    layer runs (the embedding and the rotary tables are computed on the host, as before, and moved)."""
     import torch
     from transformers.models.qwen3_5 import modeling_qwen3_5 as M
     tok = torch.tensor(trie.tok)
     pos = torch.tensor(trie.depth)
-    i8_mask = torch.tensor(trie.i8, dtype=torch.bool) if any(trie.i8) else None
+    i8_mask = torch.tensor(trie.i8, dtype=torch.bool, device=device) if any(trie.i8) else None
     fp = trie.fingerprint() + (f"-chunk{chunk_rows}" if chunk_rows else "") + ("-kv8" if kv8 else "")
     start, X = 0, None
     ck = os.path.join(work, "hidden.pt") if work else None
     if ck and os.path.exists(ck):
-        c = torch.load(ck, weights_only=True)
+        c = torch.load(ck, weights_only=True, map_location=device)
         if c.get("fingerprint") == fp:
             start, X = int(c["next_layer"]), c["X"]
             log(f"resumed at layer {start} from {ck}")
     if X is None:
-        X = _rows(lambda t: model.model.embed_tokens(t).float(), tok)
-    cos, sin = model.model.rotary_emb(X[:1], pos[None])            # [1, N, rot dim] f32
+        X = _rows(lambda t: model.model.embed_tokens(t).float(), tok).to(device)
+    cos, sin = (t.to(device) for t in model.model.rotary_emb(X[:1].cpu(), pos[None]))   # [1, N, rot dim] f32
     layers = model.model.layers
     for i in range(start, len(layers)):
         t = time.time()
         if load_layer:
             load_layer(i)
-        lay = layers[i].float()
+        lay = layers[i].float().to(device)
         with torch.no_grad():
             if chunk_rows:
                 X = chunked_layer(lay, X, trie, cos, sin, M, chunk_rows, i8_mask, kv8)
@@ -643,7 +651,7 @@ def trie_forward(model, trie, load_layer=None, unload_layer=None, work=None, log
             os.replace(ck + ".tmp", ck)
         log(f"  layer {i} ({layers[i].block_type}): {time.time() - t:.0f} s")
     with torch.no_grad():
-        return _rows(lambda x: model.model.norm.float()(x), X)
+        return _rows(lambda x: model.model.norm.float().to(device)(x), X)
 
 
 def head_weight(w, form):
@@ -664,7 +672,7 @@ def write_outputs(final, jobs, w_bf16, outs, meta, log=print):
         if not ks:
             continue
         t = time.time()
-        W = head_weight(w_bf16, form)
+        W = head_weight(w_bf16, form).to(final.device)
         os.makedirs(outs[form], exist_ok=True)
         i = 0
         while i < len(ks):
@@ -676,7 +684,7 @@ def write_outputs(final, jobs, w_bf16, outs, meta, log=print):
             nodes = sorted(nodes)
             where = {n: r for r, n in enumerate(nodes)}
             with torch.no_grad():
-                lg = final[torch.tensor(nodes)] @ W.t()               # [rows, V] f32
+                lg = final[torch.tensor(nodes, device=final.device)] @ W.t()   # [rows, V] f32
             for k in blk:
                 j = jobs[k]
                 path = os.path.join(outs[form], k + ".golden.safetensors")
@@ -686,7 +694,7 @@ def write_outputs(final, jobs, w_bf16, outs, meta, log=print):
                         os.remove(path)
                     os.link(same, path)
                     continue
-                rows = lg[torch.tensor([where[n] for n in j["rows"]])].contiguous()
+                rows = lg[torch.tensor([where[n] for n in j["rows"]], device=lg.device)].cpu().contiguous()
                 md = dict(meta, n_prompt=str(j["n_prompt"]), gen=str(len(j["force"])), lm_head=form,
                           pfi8_prompt=str(j["pfi8"]))
                 save_file({"logits": rows, "tokens": torch.tensor(j["force"], dtype=torch.int32)}, path + ".tmp",
@@ -752,6 +760,8 @@ def cmd_run(a):
         return
     import resource
     import torch
+    if a.device != "cpu":
+        _load("device").setup(a.device)
     torch.set_grad_enabled(False)
     t0 = time.time()
     print(f"torch {torch.__version__}, threads {torch.get_num_threads()}", flush=True)
@@ -765,12 +775,13 @@ def cmd_run(a):
         layers[i].to_empty(device="meta")
     meta = {"snapshot": os.path.abspath(a.snapshot), "dtype": "f32", "lean": "1", "dump_kv": "False",
             "vocab_used": str(a.vocab_used), "model": "qwen3.8 (tools/oracle/qwen_forced.py: f32)",
-            "pfi8_re": a.pfi8_re or "", "kv": "int8 rotkv" if a.kv8 else "bf16"}
+            "pfi8_re": a.pfi8_re or "", "kv": "int8 rotkv" if a.kv8 else "bf16",
+            "device": _load("device").describe(torch.device(a.device))}
     for trie, jobs, chunk, peak in groups:
         work = os.path.join(a.work, trie.fingerprint() + f"-chunk{chunk}") if a.work else None
         if work:
             os.makedirs(work, exist_ok=True)
-        final = trie_forward(model, trie, load_layer, unload_layer, work, chunk_rows=chunk, kv8=a.kv8,
+        final = trie_forward(model, trie, load_layer, unload_layer, work, chunk_rows=chunk, kv8=a.kv8, device=a.device,
                              log=lambda s: print(s + f" (wall {time.time() - t0:.0f} s)", flush=True))
         write_outputs(final, jobs, model.lm_head.weight, {"bf16": a.out, "int8": a.out_i8head}, meta,
                       log=lambda s: print(s, flush=True))
@@ -794,6 +805,8 @@ def main():
             p.add_argument("--vocab-used", type=int, default=248077)
             p.add_argument("--dry-run", action="store_true")
             p.add_argument("--kv8", action="store_true", help="K / V through the int8 KV cache (int8_sim.kv8_fq)")
+            p.add_argument("--device", default="cpu", help="cpu, or a GPU (xpu): each layer's f32 math there "
+                           "(device.py); --memory-gib then budgets the card")
         if name == "plan":
             p.add_argument("--snapshot", help="config for the memory estimate (default Qwen3.8)")
         p.add_argument("--memory-gib", type=float, default=64, help="peak cap, also bounded by the cgroup cap")

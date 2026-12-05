@@ -106,6 +106,12 @@ void check_chunks() {
         h[2].end() == 13144 && !h[2].hook);
   const std::vector<PpChunk> u = runtime::pp_prefill_chunks(6144, 7000, 4096, false);
   CHECK(u.size() == 2 && u[0].rows == 4096 && u[1].rows == 2904);
+  // Qwen3.8's cut on both prompt passes (tail 0, one card and pp alike): a hooked 32k prompt (+64) in 4096-row
+  // chunks to its end, a hook at every 4096 - a follow-up turn restarts at most 4095 positions back.
+  const std::vector<PpChunk> q = runtime::pp_prefill_chunks(0, 32832, 4096, true);
+  CHECK_EQ(q.size(), size_t{9});
+  for (size_t j = 0; j < 8; ++j) CHECK(q[j].rows == 4096 && q[j].hook);
+  CHECK(q[8].rows == 64 && !q[8].hook);
   // A width that is not whole blocks (3000) is cut at the 4096 multiples too.
   const std::vector<PpChunk> w = runtime::pp_prefill_chunks(0, 9000, 3000, true);
   CHECK(w.size() == 5 && w[0].rows == 3000 && !w[0].hook && w[1].rows == 1096 && w[1].hook &&
@@ -117,7 +123,7 @@ void check_chunks() {
           CHECK(c.rows <= 4096);
           if (c.hook) CHECK_EQ(c.end() % 4096, 0u);
         }
-  // Qwen3.8's tail (runtime::kPrefillTail, 6144). A hooked 32k prompt runs 4096-row chunks to
+  // The tail rule at 6144 (runtime::kPrefillTail). A hooked 32k prompt runs 4096-row chunks to
   // 26624 = (32768 - 6144) rounded down to a block (the last of them 2048 rows), then 2048-row chunks, so the
   // hooks land 2048 apart over the tail: a follow-up turn that leaves the prompt at 32767 restarts at 30720.
   const uint32_t tail = runtime::kPrefillTail;

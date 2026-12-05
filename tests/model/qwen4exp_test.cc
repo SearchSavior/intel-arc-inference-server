@@ -7,8 +7,12 @@
 // value, and make_synth.py's 4-layer synthetic (layers 4, ngram_vocab_size_base 1000, a
 // quantization_config) the same way.
 #include <cstdio>
+#include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "check.h"
 #include "common/json.h"
@@ -89,6 +93,15 @@ void refused_by(const std::string& cfg, const char* key, F fn) {
 void refused(const std::string& cfg, const std::string& from, const std::string& to, const char* key) {
   refused_by(replaced(cfg, from, to), key,
              [](const common::json::Value& c) { model::check_qwen4exp_config(model::qwen4exp(), c); });
+}
+
+// tools/quantize/qwen4exp/shapes/<name>.config.json: the shape configs transformers' Qwen4Config / Qwen4MoeConfig wrote.
+std::string shape_config(const char* name) {
+  std::ifstream f(std::string(B70_SOURCE_DIR) + "/tools/quantize/qwen4exp/shapes/" + name + ".config.json");
+  std::stringstream ss;
+  ss << f.rdbuf();
+  CHECK(!ss.str().empty());
+  return ss.str();
 }
 
 template <class F>
@@ -174,6 +187,7 @@ int main() {
   refused(real, "\"moe_intermediate_size\": 640", "\"norm_topk_prob\": false, \"moe_intermediate_size\": 640",
           "norm_topk_prob");
   refused(real, "\"output_gate_type\": \"sigmoid\"", "\"output_gate_type\": \"silu\"", "output_gate_type");
+  refused(real, "\"output_gate_type\": \"sigmoid\"", "\"output_gate_type\": \"gelu\"", "output_gate_type");
   refused(real, "\"hc_count\": 4", "\"hc_count\": 2", "hc_count");
   refused(real, "\"indexer_budget\": 2048", "\"indexer_budget\": 1024", "indexer_budget");
   refused(real, "\"indexer_kv_heads\": 1", "\"indexer_kv_heads\": 2", "indexer_kv_heads");
@@ -209,8 +223,115 @@ int main() {
                [](const common::json::Value& c) { model::qwen4exp_desc(c, Q4Forms{}); });
     refused_by(replaced(real, "\"model_type\": \"qwen4_exp\"", "\"model_type\": \"qwen3_5_moe\""), "model_type",
                [](const common::json::Value& c) { model::qwen4exp_desc(c, Q4Forms{}); });
+    // Every width read. An 8-head indexer: index_qk_proj 1152.
+    const auto desc = [](const std::string& c) { return model::qwen4exp_desc(common::json::parse(c), Q4Forms{}); };
+    const Qwen4ExpDesc h8 = desc(replaced(synth4_config(), "\"indexer_n_heads\": 4", "\"indexer_n_heads\": 8"));
+    CHECK(h8.idx_heads == 8 && h8.idx_n() == 1152 && h8.linear(Q4LinearId::QsaIdx).shape.N == 1152 && h8.hidden == 2560);
+    CHECK(h8.name == "qwen4_exp" && s4.name == d.name);
+    // A qwen4_exp at hidden 2048, 16 / 2 heads, GDN 16 / 32, 256 x 512 top 8, PLE 16 x 128, 40 layers.
+    std::string g2 = real_config(40, 1000);
+    for (const auto& [from, to] : std::vector<std::pair<std::string, std::string>>{
+             {"\"hidden_size\": 2560", "\"hidden_size\": 2048"}, {"\"num_attention_heads\": 24", "\"num_attention_heads\": 16"},
+             {"\"linear_num_value_heads\": 48", "\"linear_num_value_heads\": 32"}, {"\"num_experts\": 512", "\"num_experts\": 256"},
+             {"\"num_experts_per_tok\": 10", "\"num_experts_per_tok\": 8"},
+             {"\"moe_intermediate_size\": 640", "\"moe_intermediate_size\": 512"},
+             {"\"shared_expert_intermediate_size\": 640", "\"shared_expert_intermediate_size\": 512"},
+             {"\"ple_embed_dim\": 2560", "\"ple_embed_dim\": 2048"}, {"\"indexer_n_heads\": 4", "\"indexer_n_heads\": 8"}})
+      g2 = replaced(g2, from, to);
+    const Qwen4ExpDesc s2 = desc(g2);
+    CHECK(s2.layers == 40 && s2.hidden == 2048 && s2.hc_n() == 8192 && s2.q_heads == 16 && s2.gqa() == 8);
+    CHECK(s2.gdn_v_heads == 32 && s2.conv_rows() == 8192 && s2.experts == 256 && s2.top_k == 8 && s2.moe_inter == 512);
+    CHECK(s2.router_n() == 272 && s2.ple_heads == 16 && s2.ple_dim == 128 && s2.ple_kv_n() == 8192 + 2048);
+    CHECK(s2.qsa_before(40) == 10 && s2.is_qsa(39) && !s2.is_qsa(38));
+    // layer_types read as given: QSA every fifth layer.
+    std::string lt5 = real_config(10, 1000);
+    lt5 = replaced(lt5, "\"linear_attention\", \"linear_attention\", \"linear_attention\", \"full_attention\", "
+                        "\"linear_attention\", \"linear_attention\", \"linear_attention\", \"full_attention\", "
+                        "\"linear_attention\", \"linear_attention\"",
+                   "\"linear_attention\", \"linear_attention\", \"linear_attention\", \"linear_attention\", "
+                   "\"full_attention\", \"linear_attention\", \"linear_attention\", \"linear_attention\", "
+                   "\"linear_attention\", \"full_attention\"");
+    const Qwen4ExpDesc s5 = desc(lt5);
+    CHECK(s5.is_qsa(4) && s5.is_qsa(9) && !s5.is_qsa(3) && s5.qsa_before(9) == 1 && s5.gdn_before(10) == 8);
+    // The family's invariants, by key.
+    const auto refused_desc = [&](const std::string& from, const std::string& to, const char* key) {
+      refused_by(replaced(synth4_config(), from, to), key, [](const common::json::Value& c) { model::qwen4exp_desc(c, Q4Forms{}); });
+    };
+    // a MoE family has experts (the dense family is model_type qwen4)
+    refused_desc("\"num_experts\": 512", "\"num_experts\": 0", "num_experts");
+    refused_desc("\"ple_layer_ids\": [2]", "\"ple_layer_ids\": [4]", "ple_layer_ids");   // layer 3: QSA
+    refused_desc("\"ple_layer_ids\": [2]", "\"ple_layer_ids\": [2, 3]", "ple_layer_ids");
+    // ple_layer_ids [] (or absent): a model without the per-layer embedding, its PLE keys not read
+    const Qwen4ExpDesc np = desc(replaced(synth4_config(), "\"ple_layer_ids\": [2]", "\"ple_layer_ids\": []"));
+    CHECK(!np.has_ple() && np.ple_heads == 0 && np.ple_layer == Qwen4ExpDesc::kNoPle && np.name == "qwen4_exp");
+    CHECK(d.has_ple() && !d.gate_silu && s4.has_ple());
+    refused_desc("\"indexer_budget\": 2048", "\"indexer_budget\": 2050", "indexer_budget");
+    refused_desc("\"hc_count\": 4", "\"hc_count\": 1", "hc_count");
+    refused_desc("\"indexer_budget\": 2048, \"indexer_compress_ratio\": 4",
+                 "\"indexer_budget\": 2048, \"indexer_compress_ratio\": 2", "indexer_compress_ratio");
+    // index_share_for_mtp_iteration only changes a draft step's selection (the verify selects afresh): read, not refused
+    CHECK(desc(replaced(synth4_config(), "\"split_ngram_parts\"", "\"index_share_for_mtp_iteration\": true, \"split_ngram_parts\""))
+              .layers == 4);
     CHECK(model::is_qwen4exp_model_type("qwen4_exp") && model::is_qwen4exp_model_type("qwen4_exp_text") &&
           !model::is_qwen4exp_model_type("qwen3_5_moe"));
+    // transformers' Qwen4-MoE (Qwen4-Exp's classes): its wrapper type, architecture and text type read as one member
+    CHECK(model::is_qwen4exp_model_type("qwen4_moe") && model::is_qwen4exp_model_type("qwen4_moe_text") &&
+          model::is_qwen4exp_model_type("qwen4") && model::is_qwen4exp_model_type("qwen4_text") &&
+          !model::is_qwen4exp_model_type("qwen4_moe_exp"));
+    std::string moe = replaced(real, "\"model_type\": \"qwen4_exp\"", "\"model_type\": \"qwen4_moe\"");
+    moe = replaced(moe, "\"model_type\": \"qwen4_exp_text\"", "\"model_type\": \"qwen4_moe_text\"");
+    const Qwen4ExpDesc m = desc(replaced(moe, "Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"));
+    CHECK(m.model_type == "qwen4_moe" && m.architecture == "Qwen4MoeForConditionalGeneration" &&
+          m.name == "qwen4-35b-a3b" && model::q4_model_name(m) == "Qwen4-35B-A3B");
+    CHECK(model::q4_model_name(d) == "Qwen3.8-Flash-Next" && model::q4_model_name(s4) == "Qwen3.8-Flash-Next");
+    CHECK(m.hidden == d.hidden && m.layers == d.layers);
+    refused_by(moe, "architectures", [](const common::json::Value& c) { model::qwen4exp_desc(c, Q4Forms{}); });
+  }
+
+  // --- the two Qwen4 shape configs (transformers' own classes wrote them) ---------------------------------
+  {
+    const auto desc = [](const std::string& c) { return model::qwen4exp_desc(common::json::parse(c), Q4Forms{}); };
+    const auto refused_cfg = [&](const std::string& cfg, const std::string& from, const std::string& to, const char* key) {
+      refused_by(replaced(cfg, from, to), key, [](const common::json::Value& c) { model::qwen4exp_desc(c, Q4Forms{}); });
+    };
+    // q4d: the dense Qwen4 (the 27B guess) - no experts, no PLE, the silu gate, the class's 16 x 256 indexer
+    const std::string q4d = shape_config("q4d");
+    const Qwen4ExpDesc dn = desc(q4d);
+    CHECK(dn.model_type == "qwen4" && dn.name == "qwen4-27b" && model::q4_model_name(dn) == "Qwen4-27B");
+    CHECK(dn.dense() && !dn.has_ple() && dn.gate_silu && dn.layers == 64 && dn.hidden == 5120 && dn.hc_low == 320);
+    CHECK(dn.dense_inter == 17408 && dn.experts == 0 && dn.top_k == 0 && dn.moe_inter == 0 && dn.ple_heads == 0);
+    CHECK(dn.q_heads == 24 && dn.kv_heads == 4 && dn.gqa() == 6 && dn.gdn_k_heads == 16 && dn.gdn_v_heads == 48);
+    CHECK(dn.idx_heads == 16 && dn.idx_dim == 256 && dn.idx_n() == 4352 && dn.rope_dims == 64 && dn.qsa_before(64) == 16);
+    const model::Q4Linear gu = dn.linear(Q4LinearId::MlpGateUp), dw = dn.linear(Q4LinearId::MlpDown);
+    CHECK(gu.shape.K == 5120 && gu.shape.N == 34816 && gu.shape.S == 8 && gu.kind == model::WeightKind::Int4);
+    CHECK(gu.fuse == model::Fuse::Interleave16 && gu.parts.size() == 2 && gu.parts[0] == "mlp.gate_proj" &&
+          gu.parts[1] == "mlp.up_proj");
+    CHECK(dw.shape.K == 17408 && dw.shape.N == 5120 && dw.shape.S == 4 && dw.parts[0] == "mlp.down_proj");
+    const Qwen4ExpDesc c1 = model::q4_tp_card(dn, 1);
+    CHECK(c1.dense_inter == 8704 && c1.dense_dn_s == 2 && c1.q_heads == 12 && c1.kv_heads == 2 && c1.gdn_v_heads == 24);
+    // a dense config with an expert or PLE key, a gate outside sigmoid / silu, no or a ragged intermediate_size
+    refused_cfg(q4d, "\"intermediate_size\": 17408", "\"intermediate_size\": 17408, \"ple_layer_ids\": [2]", "ple_layer_ids");
+    refused_cfg(q4d, "\"intermediate_size\": 17408", "\"intermediate_size\": 17408, \"num_experts\": 8", "num_experts");
+    refused_cfg(q4d, "\"output_gate_type\": null", "\"output_gate_type\": \"gelu\"", "output_gate_type");
+    refused_cfg(q4d, "\"intermediate_size\": 17408,", "", "intermediate_size");
+    refused_cfg(q4d, "\"intermediate_size\": 17408", "\"intermediate_size\": 17400", "intermediate_size");
+    CHECK(!desc(replaced(q4d, "\"output_gate_type\": null", "\"output_gate_type\": \"sigmoid\"")).gate_silu);
+    // q4m: Qwen/Qwen4-35B-A3B's own config.json (snapshot c06f0c19, Apache-2.0) - 256 experts top 8, HC low rank 256,
+    // PLE 16 x 128 on layer 1, the n-gram table at base 10,000,000 padded to 512; its `mtp` block,
+    // mtp_use_dedicated_embeddings and mamba_ssm_dtype are not the engine's keys, and norm_topk_prob,
+    // number_of_conv_states and seed are absent (transformers' defaults: true, 3 with a PLE layer, 1234)
+    const std::string q4m = shape_config("q4m");
+    const Qwen4ExpDesc mo = desc(q4m);
+    CHECK(mo.model_type == "qwen4_moe" && mo.name == "qwen4-35b-a3b" && !mo.dense() && mo.has_ple() && !mo.gate_silu);
+    CHECK(mo.layers == 40 && mo.hidden == 2048 && mo.hc_low == 256 && mo.hc_down_rows() == 272 && mo.q_heads == 16);
+    CHECK(mo.kv_heads == 2 && mo.gdn_v_heads == 32 && mo.experts == 256 && mo.top_k == 8 && mo.moe_inter == 512);
+    CHECK(mo.shared_inter == 512 && mo.router_n() == 272 && mo.idx_heads == 4 && mo.idx_dim == 128);
+    CHECK(mo.ple_layer == 1 && mo.ple_heads == 16 && mo.ple_dim == 128 && mo.trained_max_len == 1048576);
+    CHECK(mo.ple_base == 10000000 && mo.ple_pad == 512 && mo.ple_seed == 1234 && mo.ngram == 3 && mo.ple_conv_taps == 4);
+    CHECK(mo.ple_eos == 248044 && mo.mtp_layers == 1 && mo.rope_theta == 1e7 && mo.rope_dims == 64);
+    CHECK(mo.vocab == 248320 && mo.qsa_before(40) == 10 && mo.is_qsa(3) && !mo.is_qsa(2));
+    refused_cfg(q4m, "\"ple_layer_ids\": [\n      2\n    ]", "\"ple_layer_ids\": [2, 6]", "ple_layer_ids");
+    CHECK(!desc(replaced(q4m, "\"ple_layer_ids\": [\n      2\n    ]", "\"ple_layer_ids\": []")).has_ple());
   }
 
   // --- placements (Kolibri's rules) -----------------------------------------------------------------

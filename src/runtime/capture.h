@@ -316,7 +316,7 @@ CapturedStep build_stage_verify_taps(l0::Context& ctx, const loader::LoadedModel
 // its slot's h_{pos-1} (the slot's hh row 0) at a run's first row, the saved hidden of row m - 1 otherwise - into
 // `hin`, and the head's front over `hin` with `hctl` (n_active = M, cur_token the rows' ids) and its attn_prep at
 // `head_rows` (each row's position - 1 and its slot's KV base, in the head's KV layer). So one list serves every shape
-// of M rows: M = 2..8, one list each. rows_launches(d, head) launches.
+// of M rows: M = 2..8, one list each. rows_launches(d, head, M) launches.
 struct BatchRowsBind {
   void* rows = nullptr;                 // runtime::BatchRowTable, shared
   void* control = nullptr;              // the list's Control, shared
@@ -346,6 +346,10 @@ struct BatchRowsBind {
   // the 16- and 32-row lists' key blocks a run (attn_verify_dpas' TGT and its reduce's,
   // at most DecodeScratch::kAttnV2Blocks) - 0: kAttnV2Blocks; runtime::Engine binds kRowsAttnBlocks.
   uint32_t attn_blocks = 0;
+  // the 2..8-row lists' attention on DPAS as well (the 16- and 32-row lists' always): a run's rows read its
+  // sequence's keys once instead of once a row. Bound where the engine has the wide lists (their binaries,
+  // attn_blocks theirs); false: attn_v2's row build.
+  bool dpas = false;
   // the 16- and 32-row lists' MoE block reads each routed expert once for the rows routed to it (moe.cl
   // MOE_UNION: every row bitwise the per-row block's); false: the per-row block. runtime::Engine binds it on a MoE model.
   bool moe_union = false;
@@ -354,7 +358,7 @@ struct BatchRowsBind {
 CapturedStep build_rows(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b, const BatchRowsBind& br,
                         uint32_t M, ProfileEvents* prof = nullptr);
 // decode_launches(d), or with the head verify_launches(d) + 1 (the gather).
-size_t rows_launches(const model::ModelDesc& d, bool head);
+size_t rows_launches(const model::ModelDesc& d, bool head, uint32_t M);
 
 // build_draft_rows: the MTP head's draft list (build_draft's walk) at M rows of DIFFERENT sequences - one draft index
 // of M slots in one replay, the head's weights and lm_head read once for all of them (second form).
@@ -394,14 +398,17 @@ struct TpLink {
   void* land = nullptr;             // this card's landing buffer (its folds read it)
   void* send_ctr = nullptr;         // device, tp::Layout::counter_bytes() each
   void* fold_ctr = nullptr;
-  void* own = nullptr;              // folded: this card's folded row, fp32 [kM][hidden]
+  void* own = nullptr;              // folded: this card's folded row, fp32 [landing rows][hidden]
   void* state = nullptr;            // shared, tp::kStateWords: the first failure
   uint32_t spin_limit = 0;
   uint32_t vocab_used = 0;          // the real rows of this card's head half (its first id: rank x rows)
   const model::ModelDesc* head = nullptr;   // the MTP head's descriptor (the one-card one), or null
 };
+// `slot` (every tp builder): the sequence slot's state on this card, SlotBind's contract - all null binds exactly the
+// list a one-sequence TpEngine captures; set, the slot's Control, GDN states, conv ring, head Control, hh rows and KV
+// pages (the paged twins, kernels::kv_paged).
 CapturedStep build_tp(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b, const TpLink& link,
-                      l0::Mem* debug_resid = nullptr);
+                      l0::Mem* debug_resid = nullptr, const SlotBind& slot = {});
 // decode_launches(d) (tp_res_fold in place of each prep_res_fold) + in the slices form one tp_send per row-parallel
 // linear (2 a layer; the folded form's is the linear's tail): Qwen3.8's card 774 folded, 902 slices.
 size_t tp_launches(const model::ModelDesc& d, bool folded);
@@ -425,9 +432,9 @@ size_t tp_launches(const model::ModelDesc& d, bool folded);
 // tp.cl's argmax into hctl (out_token, out_value, cur_token, pos + 1). The host merges the two cards' winners into
 // both hctl.cur_token[0] before the next draft list (TpEngine::draft). draft_launches(head) launches.
 CapturedStep build_tp_verify(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b, const MtpBuffers& mtp,
-                             const TpLink& link, uint32_t M, const CaptureOptions& opt = {});
+                             const TpLink& link, uint32_t M, const CaptureOptions& opt = {}, const SlotBind& slot = {});
 CapturedStep build_tp_draft(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b, const MtpBuffers& mtp,
-                            const TpLink& link, uint32_t i, bool prob = false);
+                            const TpLink& link, uint32_t i, bool prob = false, const SlotBind& slot = {});
 // tp_launches(d, true) + the head's 10-launch KV fill: Qwen3.8's card 784 at every M.
 size_t tp_verify_launches(const model::ModelDesc& d);
 
@@ -440,8 +447,33 @@ size_t tp_verify_launches(const model::ModelDesc& d);
 // residual: after every fold both cards hold the same residual bitwise (TpEngine's T1), so each card copies every
 // row's taps into its own drafter half's buffer and nothing crosses for them. No MTP head. tp_launches(d, true)
 // launches (the taps are copies). `opt` as build_verify_taps' (the deep list: CaptureOptions::force_attn; `profile` at
-// `profile_m`: per-launch events, the probe's crossings' share).
+// `profile_m`: per-launch events, the probe's crossings' share). A slot's (`slot.gdn_spec` set) binds its own
+// tv.slots - 1 speculative states in place of tv.gdn_spec.
 CapturedStep build_tp_verify_taps(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b, const TapVerify& tv,
-                                  const TpLink& link, uint32_t M, const CaptureOptions& opt = {});
+                                  const TpLink& link, uint32_t M, const CaptureOptions& opt = {},
+                                  const SlotBind& slot = {});
+
+// --- rows of different sequences under tensor parallel ----------------------------------------------------------
+//
+// build_tp_rows: build_rows' contract on one TP card - build_tp's walk at M = 2..8 rows (the crossings at M rows) with
+// the per-sequence sites bound to their row builds at the card's shapes (gdn_step_rows over the card's state and ring
+// pools, attn_prep / decode attention v2 row builds over the paged KV), tp.cl's argmax at M rows into the binding's
+// Control (each row's winner of the card's half and its value: the host merges, TpEngine), and with `br.mtp` the
+// head's KV fill over the rows at its own (one-card) shapes after the gather. tp_rows_launches(d, head, M) launches.
+// At 16 and 32 rows build_rows' wide lists on the card (the deferred delta-net rows over `br.pend`, the attention on
+// DPAS in groups of 8, ids through Control::wide_cur / deep_cur), each row-parallel linear followed by tp_send and
+// the crossings on `link`'s landing laid out for 32 rows (kernels::kTpWideMRows); the card's decode scratch holds the
+// head's rows at 32 (DecodeScratchDims::kDeepM rows: its 24 q heads are two cards' 12).
+// build_tp_draft_rows: build_draft_rows' contract on one TP card at M = 2..kTpDraftRows rows - the head whole at its own
+// shapes, its lm_head the card's int8 vocabulary half into `dr.logits` (fp32 [M][half rows]) and tp.cl's argmax at M
+// rows into dr.hctl (out_token, out_value): the host merges the two cards' winners of every row before the next draft
+// index. draft_launches(head) launches. `prof` (probes only, TpEngine::profile_rows): per-launch events, an observer.
+CapturedStep build_tp_rows(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b, const BatchRowsBind& br,
+                           const TpLink& link, uint32_t M, ProfileEvents* prof = nullptr);
+CapturedStep build_tp_draft_rows(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b,
+                                 const MtpBuffers& mtp, const DraftRowsBind& dr, const TpLink& link, uint32_t M);
+// tp_launches(d, true), with the head its 8-launch KV fill and the gather; past 8 rows a tp_send after each
+// row-parallel linear (2 a layer) and the attention's further 8-row groups (the capture counts those).
+size_t tp_rows_launches(const model::ModelDesc& d, bool head, uint32_t M = DecodeScratchDims::kM);
 
 }  // namespace runtime

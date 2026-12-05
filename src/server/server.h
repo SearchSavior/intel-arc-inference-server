@@ -42,7 +42,9 @@ struct Reconfigured {
 struct Options;
 // Applies `settings` (a JSON object, its keys b70-serve's flags without "--") to the engine and to `opts`' speculative
 // fields (spec_lookup .. spec_mtp_lookup, mtp_auto, mtp_adaptive, lookup_adaptive) - nothing else of `opts`. The server
-// calls it with no request running and re-derives its speculative state after it.
+// calls it with no request running and re-derives its speculative state after it. The server switches the keys of its
+// own options itself and never passes them: prefix-cache-gb, and on a server of several requests prefill-chunk and
+// spec-fixed-k.
 using Reconfigure = std::function<Reconfigured(const nlohmann::json& settings, Options& opts)>;
 // The reconfigure route answers loopback clients only: 127.0.0.0/8, ::1 and their IPv4-mapped form.
 bool is_loopback(const std::string& address);
@@ -118,6 +120,10 @@ struct Options {
   // POST /v1/control/reconfigure's settings (b70-serve sets it where its engine switches some in place); empty: the
   // route answers that this server switches nothing in place.
   Reconfigure reconfigure;
+  // --prefill-chunk, a server of several requests only (SchedulerOptions::prefill_rows): the most prompt ids a prefill
+  // call gives one request and the rows of a prompt pass, a multiple of 64 up to the engine's planned width; 0 = the
+  // engine's own.
+  uint32_t prefill_chunk = 0;
 };
 
 struct BatchEngineIface;
@@ -181,7 +187,9 @@ class Server {
   Outcome generate(const Request& r, const std::shared_ptr<SessionStore>& store,
                    const std::function<void(const Delta&)>& emit,
                    const std::function<bool()>& gone);
-  std::string render_prompt(const Request& r);
+  // The request's prompt text; a format that builds it in pieces (Qwen4) also returns them in `pieces` (else empty: the
+  // text is encoded whole).
+  std::string render_prompt(const Request& r, std::vector<PromptPiece>& pieces);
   // the scheduler path - submit (throws BadRequest, or Busy when the queue is full), then wait for the
   // request's deltas; `emit` returns false, or `gone` (polled while nothing arrives) true, when the client is gone (the
   // request is then cancelled).
@@ -201,10 +209,23 @@ class Server {
   void wait_stored();   // the previous streamed request's request-end store, done
   bool bind();
   void handle(const httplib::Request& request, httplib::Response& response, bool chat);
-  void tokenize(const httplib::Request& request, httplib::Response& response);
-  void detokenize(const httplib::Request& request, httplib::Response& response);
+  // POST /tokenize: text or a chat body -> the ids a request would prefill.
+  void you_make_me_wanna_meow(const httplib::Request& request, httplib::Response& response);
+  // POST /detokenize: ids -> their text, special tokens kept.
+  void you_make_me_wanna_hiss(const httplib::Request& request, httplib::Response& response);
   void reconfigure(const httplib::Request& request, httplib::Response& response);
   void reset_to_load(const httplib::Request& request, httplib::Response& response);
+  // The keys of the server's own options in a reconfigure's settings (prefix-cache-gb; with several requests
+  // prefill-chunk and spec-fixed-k), applied to opts_ or refused into `done`; the other keys stay in `settings`.
+  void own_settings(nlohmann::json& settings, Reconfigured& done);
+  // A server of several requests: the scheduler (and the prefix cache per slot) over opts_; the restart after a
+  // control route stops it, puts the engine back to its loaded state and starts it again, the cache empty.
+  void start_scheduler();
+  void restart_scheduler();
+  // A server of several requests: the control route's turn - the requests submitted before it finish, those after it
+  // wait for end_turn(). With `if_idle` it is not taken (false) while a request runs or another turn is held.
+  bool batch_turn(bool if_idle);
+  void end_turn();
   // The speculative state the options and the engine decide (the constructor's checks, lookup inside DFlash / MTP,
   // the per-step draft choice) - at construction and after a reconfigure.
   void configure_spec();

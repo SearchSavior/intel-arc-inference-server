@@ -31,6 +31,7 @@
 #include <utility>
 #include <vector>
 
+#include "cli/ids_before_bench.h"
 #include "cli/max_len.h"
 #include "cli/pipeline_args.h"
 #include "cli/pipeline_settle.h"
@@ -65,6 +66,7 @@ struct PipelineDecodeArgs {
   // run_mtp (b70-decode's greedy speculative loop) generates instead of the plain loop.
   bool mtp = false;
   std::function<int(runtime::PipelineEngine&)> run_mtp;
+  std::vector<uint32_t> ids_first;   // --ids beside --bench: the prompt run first (cli/ids_before_bench.h), by `prefill`
 };
 
 template <class Redirect>
@@ -131,16 +133,19 @@ int run_pipeline_decode(const PipelineDecodeArgs& a) {
   }
   for (uint32_t i = 0; i < runtime::kPpDevices; ++i)
     std::print(stderr, "{}\n", eng.memory_line(i).c_str());
+  if (!a.ids_first.empty()) ids_before_bench(eng, a.ids_first, a.n, a.prefill, a.chunk);
 
+  // the run's own prompt: prefilled under --prefill (--ids) or --prefill-length (--bench)
+  const bool own_prefill = a.bench ? a.bench_prefill : a.prefill;
   const auto t0 = std::chrono::steady_clock::now();
-  if (prefill)
+  if (own_prefill)
     eng.prefill(a.ids, a.chunk);
   else
     eng.ingest(a.ids);
   const double ingest_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   const uint32_t chunk = a.chunk ? a.chunk : eng.prefill_chunk_cap();
-  if (prefill) {
+  if (own_prefill) {
     const runtime::PipelineEngine::PrefillStats& st = eng.last_prefill();
     std::print(stderr,
                "pp: {:d} ids in {:.1f} ms ({:.2f} t/s) -- --parallel pp, {:d} chunks of {:d}, the first "

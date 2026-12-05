@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "cli/ids_before_bench.h"
 #include "cli/max_len.h"
 #include "cli/pipeline_args.h"
 #include "l0/context.h"
@@ -55,6 +56,8 @@ struct TpDecodeArgs {
   bool bench_prefill = false;   // --prefill-length: print the pp row
   uint32_t chunk = 0;           // --prefill-chunk (0: the cap)
   bool mtp = false;             // --spec mtp / auto
+  std::vector<uint32_t> ids_first;   // --ids beside --bench: the prompt run first (cli/ids_before_bench.h)
+  bool ids_first_prefill = false;    // ... through the prefill (--prefill)
   std::function<int(runtime::TpEngine&)> run_mtp;   // b70_decode.cc's generate_mtp
 };
 
@@ -128,13 +131,16 @@ int run_tp_decode(const TpDecodeArgs& a) {
     notice_int8_prefill(eng.prefill_backend(), card);
   }
   for (uint32_t r = 0; r < 2; ++r) std::print(stderr, "{}\n", eng.memory_line(r).c_str());
+  if (!a.ids_first.empty()) ids_before_bench(eng, a.ids_first, a.n, a.ids_first_prefill, a.chunk);
 
+  // the run's own prompt: prefilled under --prefill (--ids) or --prefill-length (--bench)
+  const bool prefill = a.bench ? a.bench_prefill : a.prefill;
   const size_t launches0 = eng.prefill_launches();
   const auto t0 = std::chrono::steady_clock::now();
-  if (a.prefill) eng.prefill(a.ids, a.chunk);
+  if (prefill) eng.prefill(a.ids, a.chunk);
   else eng.ingest(a.ids);
   const double ingest_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-  if (a.prefill)
+  if (prefill)
     std::print(stderr,
                "pp: {:d} ids in {:.1f} ms ({:.2f} t/s) -- both cards, first prefill launch to the first generated id in "
                "cur_token; chunk {:d}, {:d} L0 launches (both cards), pos {:d}\n",

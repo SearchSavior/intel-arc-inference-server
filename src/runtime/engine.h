@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -111,6 +112,25 @@ class Engine {
   // **Defined in b70_prefill_host, not in b70_runtime** -- see PrefillEngine
   // above. A binary that never calls this links exactly what it linked before.
   void prefill(const std::vector<uint32_t>& ids, uint32_t chunk = 0);
+  // Several sequence slots' prompt rows in ONE prompt pass (prefill::step_pass). A run is slot `slot`'s next `n`
+  // ids from its pos, one chunk of its prompt; `last`: they end its prompt. Per run the set-up prefill() does for a
+  // chunk (the slot's pages taken, its pending projection flushed, its live GDN slot normalised), the pass over every
+  // run's rows, then per run the MTP head's KV and the drafter's projection, each on its own slot. A run that ends its
+  // prompt has its last row normed into its own head row for prefill_head(slot); a run that does not leaves its
+  // slot at pos + n. At most kMaxPassRuns runs, each slot at most once, together at most the chunk cap; no block hook
+  // (the scheduler cuts each run at its snapshot points and stores after the call). One run followed by its
+  // prefill_head is prefill() of the same ids, bitwise.
+  struct PrefillRunIn {
+    uint32_t slot = 0;
+    const uint32_t* ids = nullptr;
+    uint32_t n = 0;
+    bool last = false;
+  };
+  void prefill_runs(std::span<const PrefillRunIn> runs);
+  // The head of slot `slot`'s ending run of the last prefill_runs call: lm_head and the argmax from its head row
+  // into the slot's Control (pos = the prompt's end, cur_token[0] the first id, as after prefill()), its logits row in
+  // prefill_scratch()->logits. Selects the slot. The heads share the logits row: each is read before the next runs.
+  void prefill_head(uint32_t slot);
   // Everything prefill() sets up before its first chunk, done now: the prefill
   // scratch and Context, and on the l0-int8 backend every int4 linear's rotated
   // column scales (one pf_colmax_rot pass per linear). Idempotent;
@@ -146,9 +166,6 @@ class Engine {
   // (PrefillPath::dense_bf16). Off by default: every chunk unpacks them. Bitwise either way; no effect on a dense
   // model. Once made they stay for the engine's life.
   void set_prefill_dense_bf16(bool on) { pf_dense_bf16_ = on; }
-  // the positions at a hooked prefill's end cut at kBlock under a 4096-row chunk
-  // (runtime::prefill_chunk_rows' `tail`): Qwen3.8 kPrefillTail, a MoE model 0.
-  uint32_t prefill_tail() const { return runtime::prefill_tail(model_.desc->is_moe()); }
 
   // one line summing the device memory this engine holds --
   //   memory: model <GB>, kv <GB>, decode state <GB>, prefill scratch <GB>, int8 <GB>,
@@ -213,8 +230,7 @@ class Engine {
   // every chunk ends at a block end or at the prompt end: chunk rows are
   // min(chunk, S - pos % S, remaining), S = chunk rounded up to whole kBlocks
   // (runtime/prefill_chunks.h) - kBlock itself up to 2048 rows, 4096 at a 4096-row chunk
-  // (the hook then fires at every second block end), and kBlock again over
-  // the last prefill_tail() positions of the call. S follows the call's
+  // (the hook then fires at every second block end) to the prompt's end. S follows the call's
   // `chunk`, not the cap: prefill(ids, 1024) at cap 4096 still hooks every 2048. Without one (an empty function, the
   // default), chunking is exactly as before. If the hook throws, the exception propagates
   // with pos == end_pos: the state holds exactly the chunks written.
@@ -424,12 +440,7 @@ class Engine {
   // - fewer, longer key walks: the 32-row step 67.9 / 74.4 / 86.4 ms at 32 blocks, 59.6 / 64.7 / 76.4 at 8, 55.8 /
   // 60.8 / 72.4 at 4 (depth 4k / 12k / 30k, 4 sequences, int8 KV, interleaved; 64 and 128 blocks slower still).
   static constexpr uint32_t kRowsAttnBlocks = 4;
-  // a step of 8 rows whose deepest row is at kRowsWideDepth or past it runs the 16-row list (its DPAS
-  // attention; rows 8.. padding) - 4 sequences x K 1, int8 KV: 43.9 -> 44.7 ms at 4k (kept on its own list), 52.2 ->
-  // 49.9 at 12k, 68.8 -> 61.4 at 30k; a 4-row step loses on the 16-row list at every depth (37.7 -> 43.3 at 4k, 46.3 ->
-  // 60.5 at 30k); 5..7 rows not measured (their own lists).
-  static constexpr uint32_t kRowsWideDepth = 8192;
-  // Tests and probes: every step of m..8 rows on the 16-row list (0: the rule above).
+  // Tests and probes: every step of m..8 rows on the 16-row list (0: a step on the narrowest list that holds it).
   void probe_rows_wide_from(uint32_t m) { rows_wide_from_ = m; }
   // tests and probes: the 16- and 32-row lists built again with the MoE union read or the per-row MoE block
   // (BatchRowsBind::moe_union; the engine's own: union on a MoE model). Only where the wide lists exist.
@@ -551,7 +562,14 @@ class Engine {
   // defined in engine_prefill.cc: the prefill tail of the drafter's ring - the n staged tap rows
   // (pf_own_.df_taps rows 0..n-1) at positions pos .. pos + n - 1, projected at prefill width (TapDrafter::project_wide)
   // or, where the drafter has no such path, 8 rows a replay.
-  void drafter_project_staged(uint32_t pos, uint32_t n);
+  // `row`: the staging row the n rows start at (a pass's run).
+  void drafter_project_staged(uint32_t pos, uint32_t n, uint32_t row = 0);
+  // prefill_runs' ending runs: each slot's prompt end and head row, for prefill_head (row null: none pending).
+  struct PassHead {
+    uint32_t end = 0;
+    const void* row = nullptr;
+  };
+  std::vector<PassHead> pass_heads_;
 
   l0::Context& ctx_;
   loader::LoadedModel model_;

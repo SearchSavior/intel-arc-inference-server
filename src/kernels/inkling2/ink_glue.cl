@@ -245,18 +245,51 @@ __kernel void ink_controller_blend(__global const float* input, __global const f
   out[i] = (1.f - tanh(forget[i])) * input[i] + tanh(gain[i]) * message[i];
 }
 
+// BATCH_ROWS (the decode build of Inkling's row steps; undefined elsewhere): rows of several requests - the row table
+// `rows` (runtime::BatchRowTable, BROW_* words; a request's rows one run) and the requests' history stride after the
+// arguments. ink_post_conv's row reads its run's earlier rows, then its request's history (history + request x
+// hist_stride); ink_commit_conv commits each run (grid z: a row, the run's first acts) - its accepted rows the table's
+// BROW_ACC word, the step's rows Control::n_active - into its request's histories (k / v + request x kv_stride, attn /
+// mlp + request x h_stride). A run's values are the one-request kernels'.
+#if defined(BATCH_ROWS) && (INK_PREFILL || !defined(BROW_WORDS) || !defined(BROW_ACC))
+#error "ink_glue BATCH_ROWS: the decode build, with the row table's BROW_* words"
+#endif
+#ifdef BATCH_ROWS
+// How many rows of row r's run come before it, up to the convolution's 3.
+inline uint run_back(__global const uint* rows, uint r) {
+  const uint req = rows[r * BROW_WORDS + BROW_SLOT];
+  uint back = 0;
+  while (back < min(r, 3u) && rows[(r - back - 1u) * BROW_WORDS + BROW_SLOT] == req) ++back;
+  return back;
+}
+#endif
+
 // A static post-sublayer convolution over current rows and three committed
 // rows. Weights are chronological [channel][4], the newest tap last.
 __kernel void ink_post_conv(__global const float* input, __global const float* history,
                             __global const float* taps, __global const float* residual,
-                            __global float* out, __global ushort* draft_tap PF_ROW0_ARG) {
+                            __global float* out, __global ushort* draft_tap PF_ROW0_ARG
+#ifdef BATCH_ROWS
+                            , __global const uint* rows, uint hist_stride
+#endif
+                            ) {
   const uint i = get_global_id(0), r = get_global_id(1) + PF_ROW0;
   float sum = 0.f;
+#ifdef BATCH_ROWS
+  const uint back = run_back(rows, r);
+  history += (size_t)rows[r * BROW_WORDS + BROW_SLOT] * hist_stride;
+  for (uint tap = 0; tap < 4; ++tap) {
+    const int lag = (int)tap - 3, t = (int)back + lag;
+    const float x = t < 0 ? history[(t + 3) * H + i] : input[((int)r + lag) * H + i];
+    sum += taps[i * 4 + tap] * x;
+  }
+#else
   for (uint tap = 0; tap < 4; ++tap) {
     const int t = (int)r + (int)tap - 3;
     const float x = t < 0 ? history[(t + 3) * H + i] : input[t * H + i];
     sum += taps[i * 4 + tap] * x;
   }
+#endif
   const size_t at = (size_t)r * H + i;
   const float value = (input[at] + sum) / sqrt(5.f) + (residual ? residual[at] : 0.f);
   out[at] = value;
@@ -266,6 +299,25 @@ __kernel void ink_post_conv(__global const float* input, __global const float* h
 // One launch shifts all four three-row histories at every visit. Each
 // work-item owns a channel, so the accepted prefix can be applied in place. A non-null `accepted` holds the
 // accepted rows on the device (a drafted round's ink_accept) in place of `committed`.
+#ifdef BATCH_ROWS
+__kernel void ink_commit_conv(__global const float* pending, __global float* k, __global float* v,
+                              __global float* attn, __global float* mlp, __global const uint* ctrl,
+                              __global const uint* table, uint kv_stride, uint h_stride) {
+  const uint r = get_group_id(2), rows = ctrl[CTRL_NACT];
+  if (r >= rows) return;
+  const uint req = table[r * BROW_WORDS + BROW_SLOT];
+  if (r > 0 && table[(r - 1) * BROW_WORDS + BROW_SLOT] == req) return;   // not its run's first row
+  const uint committed = table[r * BROW_WORDS + BROW_ACC];
+  const uint visit = get_group_id(1), i = get_global_id(0);
+  const uint kv = INK_KV_N;
+  const uint width = i < 2 * kv ? kv : H;
+  const uint offset = i < kv ? 0 : i < 2 * kv ? kv : i < 2 * kv + H ? 2 * kv : 2 * kv + H;
+  const uint d = i - offset;
+  __global float* history = i < kv ? k + (size_t)req * kv_stride : i < 2 * kv ? v + (size_t)req * kv_stride
+                          : i < 2 * kv + H ? attn + (size_t)req * h_stride : mlp + (size_t)req * h_stride;
+  history += (size_t)visit * 3 * width;
+  pending += (size_t)rows * (visit * 2 * (kv + H) + offset) + (size_t)r * width;   // the run's rows
+#else
 __kernel void ink_commit_conv(__global const float* pending, __global float* k, __global float* v,
                               __global float* attn, __global float* mlp, uint rows, uint committed,
                               __global const uint* accepted) {
@@ -278,6 +330,7 @@ __kernel void ink_commit_conv(__global const float* pending, __global float* k, 
   __global float* history = i < kv ? k : i < 2 * kv ? v : i < 2 * kv + H ? attn : mlp;
   history += (size_t)visit * 3 * width;
   pending += (size_t)rows * (visit * 2 * (kv + H) + offset);
+#endif
   float next[3];
   for (uint t = 0; t < 3; ++t) {
     const uint row = t + committed;
@@ -287,15 +340,17 @@ __kernel void ink_commit_conv(__global const float* pending, __global float* k, 
 }
 
 #if INK_PREFILL
+// `rows` the request's rows, from row `row0` of the chunk's raw rows (their stride `pitch`): a prompt pass of several
+// requests commits each one's histories from its own last rows.
 __attribute__((reqd_work_group_size(WG, 1, 1)))
 __kernel void ink_prefill_commit_conv(__global const float* pending, __global float* k, __global float* v,
-                                     __global float* attn, __global float* mlp, uint rows) {
+                                     __global float* attn, __global float* mlp, uint rows, uint pitch, uint row0) {
   const uint i = get_global_id(0), kv = INK_KV_N;
   const uint width = i < 2 * kv ? kv : H;
   const uint offset = i < kv ? 0 : i < 2 * kv ? kv : i < 2 * kv + H ? 2 * kv : 2 * kv + H;
   const uint d = i - offset;
   __global float* history = i < kv ? k : i < 2 * kv ? v : i < 2 * kv + H ? attn : mlp;
-  pending += (size_t)rows * offset;
+  pending += (size_t)pitch * offset + (size_t)row0 * width;
   float next[3];
   for (uint t = 0; t < 3; ++t) {
     const uint row = t + rows;

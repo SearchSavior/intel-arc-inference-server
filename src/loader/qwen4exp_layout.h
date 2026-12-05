@@ -39,6 +39,8 @@
 //                     then {640, 2560} (9,830,400 B)
 //   ple (layer 1)     key||value bf16 tiles {2560, 12800}, then norm_key, norm_query, norm_conv fp32 (1 + w)
 //                     [10240] each, then the conv taps fp32 [10240][4] (Q4PleOffsets): 65,822,720 B
+//   a dense model: no router, routed or shared experts - the MLP's gate||up {2560, 2I} (cols_interleave16)
+//                     and down {I, 2560}, int4 layout 0 (Qwen3.8-27B's) or bf16 tiles (the MTP head's)
 //
 // Top level: embed bf16 [vocab][hidden] 1,271,398,400 B (device 0, gathered); the final mixer (down {10240,
 // 320} + up + norm: 13,148,160 B) and lm_head (bf16 tiles 1,271,398,400 B, or int8 + fp32 row
@@ -162,10 +164,11 @@ struct Q4LayerBytes {
   size_t gdn_qkvz = 0, gdn_ab = 0, gdn_out = 0, gdn_small = 0;   // GDN layers
   size_t qsa_qkvg = 0, qsa_idx = 0, qsa_o = 0, qsa_small = 0;    // QSA layers
   size_t router = 0, gate_up = 0, down = 0, shared_gate_up = 0, shared_down = 0;
+  size_t mlp_gate_up = 0, mlp_down = 0;                          // a dense model
   size_t ple = 0;                                                // the PLE layer
   size_t total() const {
     return hc_attn + hc_mlp + gdn_qkvz + gdn_ab + gdn_out + gdn_small + qsa_qkvg + qsa_idx + qsa_o + qsa_small + router +
-           gate_up + down + shared_gate_up + shared_down + ple;
+           gate_up + down + shared_gate_up + shared_down + mlp_gate_up + mlp_down + ple;
   }
   size_t experts() const { return gate_up + down; }
   size_t shared() const { return shared_gate_up + shared_down; }
@@ -187,11 +190,16 @@ inline Q4LayerBytes q4_layer_bytes_of(const model::Qwen4ExpDesc& d, bool qsa, bo
     b.gdn_out = q4_linear_bytes(d, Q4LinearId::GdnOut);
     b.gdn_small = q4_gdn_small(d).gdn_block_bytes;
   }
-  b.router = q4_linear_bytes(d, Q4LinearId::Router);
-  b.gate_up = q4_gate_up_block_bytes(d) * d.experts;
-  b.down = q4_down_block_bytes(d) * d.experts;
-  b.shared_gate_up = q4_shared_gate_up_bytes(d);
-  b.shared_down = q4_shared_down_bytes(d);
+  if (d.dense()) {
+    b.mlp_gate_up = q4_linear_bytes(d, Q4LinearId::MlpGateUp);
+    b.mlp_down = q4_linear_bytes(d, Q4LinearId::MlpDown);
+  } else {
+    b.router = q4_linear_bytes(d, Q4LinearId::Router);
+    b.gate_up = q4_gate_up_block_bytes(d) * d.experts;
+    b.down = q4_down_block_bytes(d) * d.experts;
+    b.shared_gate_up = q4_shared_gate_up_bytes(d);
+    b.shared_down = q4_shared_down_bytes(d);
+  }
   if (ple) b.ple = q4_ple_offsets(d).total;
   return b;
 }
@@ -241,7 +249,7 @@ inline size_t q4_layer_read_per_token(const model::Qwen4ExpDesc& d, uint32_t lay
   const Q4LayerBytes b = q4_layer_bytes(d, layer);
   return b.hc_attn + b.hc_mlp + b.gdn_qkvz + b.gdn_ab + b.gdn_out + b.gdn_small + b.qsa_qkvg + b.qsa_idx + b.qsa_o +
          b.qsa_small + b.router + size_t(d.top_k) * (q4_gate_up_block_bytes(d) + q4_down_block_bytes(d)) + b.shared() +
-         b.ple;
+         b.mlp_gate_up + b.mlp_down + b.ple;
 }
 
 }  // namespace loader

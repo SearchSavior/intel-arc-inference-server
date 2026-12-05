@@ -49,13 +49,33 @@ class DFlashDrafter final : public TapDrafter {
   bool samples() const override { return w_.desc.v2(); }
   bool project_wide(prefill::Context& cx, prefill::KernelCache& kc, PrefillScratch& s, const void* taps, uint32_t pos,
                     uint32_t n) override;
+  bool project_wide(prefill::Context& cx, prefill::KernelCache& kc, const WideScratch& s, const void* taps, uint32_t pos,
+                    uint32_t n) override;
   // the same beside any target (runtime::PipelineEngine's device 1) - runtime/tap_drafter.h.
   void attach_target(l0::Context& ctx, const loader::LoadedModel& target, const l0::Mem& control, uint32_t max_len) override;
   // the same beside a target given by its parts (Qwen3.8-Flash-Next: device 0's embedding, the last device's head)
   void attach_target(l0::Context& ctx, const DFlashTarget& target, const l0::Mem& control, uint32_t max_len);
+  // after attach_target, beside a target of several requests (add_turn_sessions): sessions 1.. draft lists, session s's
+  // over its request's Control `controls[s - 1]` on attach_target's device. Once.
+  void attach_sessions(l0::Context& ctx, const DFlashTarget& target, const std::vector<const l0::Mem*>& controls);
   const DFlashDraftOut& draft_with(const std::function<void(l0::CmdList&)>& replay, uint32_t k, float temperature,
                                    uint64_t seed) override;
+  // the draft split over two cards (Qwen3.8-Flash-Next tp): the drafter built on `layers`' card (its weights, ring,
+  // taps and projection there), the selector's codebooks and projection moved to `head`'s card beside the target's
+  // int8 head (`target.head`, read by the rerank); the layers' list over `layers_control`, the head's over
+  // `head_control` (its drafts land there). Once, in place of attach_target. A pair of lists a session: session s's
+  // over its request's Controls `layers_control[s]` / `head_control[s]` (one each without add_turn_sessions).
+  void attach_split(l0::Context& layers, l0::Context& head, const DFlashTarget& target,
+                    const std::vector<const l0::Mem*>& layers_control, const std::vector<const l0::Mem*>& head_control,
+                    uint32_t max_len);
+  // the split draft: `layers` runs the layers' list on its card, then `head` the head's list on the other - each
+  // waits for its list
+  const DFlashDraftOut& draft_with(const std::function<void(l0::CmdList&)>& layers,
+                                   const std::function<void(l0::CmdList&)>& head, uint32_t k, float temperature,
+                                   uint64_t seed) override;
+  bool split() const override { return head_ != nullptr; }
   void add_sessions(l0::Context& ctx, uint32_t n) override;
+  void add_turn_sessions(l0::Context& ctx, uint32_t n) override;
   void select(uint32_t slot) override;
   uint32_t sessions() const { return uint32_t(b_.sessions.size()) + 1; }
 
@@ -103,8 +123,14 @@ class DFlashDrafter final : public TapDrafter {
   uint64_t key_ = 0;
   CapturedStep project_;
   std::unique_ptr<CapturedStep> draft_;
+  // the split form: the head card's rows and its list
+  std::vector<std::unique_ptr<l0::Mem>> head_mem_;
+  DFlashHeadSide hs_;
+  std::unique_ptr<CapturedStep> head_;
+  std::vector<CapturedStep> heads_;   // the further sessions' head lists
   Engine* engine_ = nullptr;
-  // the selected session, the further sessions' projection lists and the further slots' draft lists.
+  // the selected session, the further sessions' projection lists and the further slots' draft lists (split: their
+  // layers' lists).
   uint32_t cur_ = 0;
   std::vector<CapturedStep> projects_;
   std::vector<CapturedStep> drafts_;

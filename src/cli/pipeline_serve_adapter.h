@@ -57,6 +57,11 @@
 #include "server/spec_accept.h"
 #include "server/step_k.h"
 
+namespace cli {
+template <class E> class SlotsEngineT;   // cli/slots_engine.h
+template <class E> struct SlotsTraits;
+}
+
 namespace cli::pp {
 
 // whether an engine has the tap drafter's calls (runtime::PipelineEngine does; Qwen4ExpEngine and the
@@ -170,8 +175,17 @@ struct PipelineEngineAdapterT : server::EngineIface {
 
   // EngineAdapter's measurement lines: the previous request's, when the next one starts.
   void prefill(const std::vector<uint32_t>& ids) override {
-    begin_request();
-    eng.prefill(ids);
+    prefill_begin();
+    if constexpr (requires { eng.chunk_rows(ids.size()); })   // pp: the prompt's chunk by its length
+      eng.prefill(ids, eng.chunk_rows(ids.size()));
+    else
+      eng.prefill(ids);
+    prefill_end();
+  }
+  // prefill()'s bookkeeping around the engine's prompt pass, apart: cli::SlotsEngine runs several slots' chunks in
+  // one call (TpEngine::prefill_runs) between them.
+  void prefill_begin() { begin_request(); }
+  void prefill_end() {
     first_ = true;
     first_host_ = false;
     gen_start_ = std::chrono::steady_clock::now();
@@ -473,6 +487,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
   uint32_t drafted(uint32_t k) override { return df_ ? std::min(k, verified_) : k; }
   // the DFlash round's stop (stop_count) on or off
   void set_draft_stop(bool on) { stop_ = on; }
+  bool drafts_deepest() override { return df_ && stop_; }
 
   // --- prompt lookup inside DFlash (EngineAdapter::step_drafts_or_many) ----------------
   // Lookup drafts d_1..d_k (k <= --spec-max and max_verify_k) go into both cards' cur_token[1..k] and through the tap
@@ -847,6 +862,9 @@ struct PipelineEngineAdapterT : server::EngineIface {
   uint32_t vocab_used;
 
  private:
+  // the batched step over several slots reads and writes a slot's sampler and counters (EngineAdapter's are public)
+  template <class E> friend class cli::SlotsEngineT;
+  template <class E> friend struct cli::SlotsTraits;
   uint32_t V_;
   float* rows_ = nullptr;   // the engine's pinned rows: q [kMaxDraft][V] then p [kMaxDraft + 1][V]
   std::mt19937_64 rng;

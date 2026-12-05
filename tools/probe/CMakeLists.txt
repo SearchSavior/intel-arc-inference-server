@@ -603,6 +603,24 @@ if(B70_MTP AND B70_VERIFY_M8 AND B70_KV8)
   target_link_libraries(probe_pool_speed PRIVATE b70_prefill_host b70_runtime b70_loader b70_l0 b70_model)
   add_dependencies(probe_pool_speed ${BS_KERNELS} ${BS_PF_KERNELS})
 endif()
+# --- probe_qwen_rows_step: Qwen3.8 one card, a row step of several requests beside the DFlash drafter against one
+# request's round (the parts of a round, and the row lists' kernels) ---
+if(B70_MTP AND B70_VERIFY_M8 AND B70_KV8)
+  add_executable(probe_qwen_rows_step probe_qwen_rows_step.cc)
+  target_include_directories(probe_qwen_rows_step PRIVATE ${CMAKE_SOURCE_DIR}/src)
+  target_link_libraries(probe_qwen_rows_step PRIVATE b70_dflash_runtime b70_prefill_host b70_runtime b70_loader b70_l0
+    b70_model)
+  add_dependencies(probe_qwen_rows_step ${BS_KERNELS} ${BS_PF_KERNELS})
+endif()
+# --- probe_tp_rows_step: Qwen3.8 on --parallel tp, a row step of several requests (DFlash or MTP) against one
+# request's round (the parts of a round) ---
+if(B70_MTP AND B70_VERIFY_M8 AND B70_KV8)
+  add_executable(probe_tp_rows_step probe_tp_rows_step.cc)
+  target_include_directories(probe_tp_rows_step PRIVATE ${CMAKE_SOURCE_DIR}/src)
+  target_link_libraries(probe_tp_rows_step PRIVATE b70_dflash_runtime b70_prefill_host b70_runtime b70_loader b70_l0
+    b70_model)
+  add_dependencies(probe_tp_rows_step ${BS_KERNELS} ${BS_PF_KERNELS})
+endif()
 # --- probe_kv_paged_attn: the decode attention's paged twin against the contiguous one ---
 if(B70_MTP AND B70_VERIFY_M8 AND B70_KV8)
   add_executable(probe_kv_paged_attn probe_kv_paged_attn.cc)
@@ -1803,6 +1821,26 @@ foreach(name IN LISTS B70_INKLING_PREFILL_KERNELS)
     add_dependencies(probe_ink_attn_depth kernel_${name})
   endif()
 endforeach()
+# a row step's attention (rows<R>x<N>): kol_attn's row form at 4 / 8 / 16 rows (one fma chain a head and row, the row
+# steps' form before the DPAS one) beside the DPAS row forms.
+foreach(MM 4 8 16)
+  foreach(_v "F|WINDOW=0;RING=0;KV_PAGED=2048" "F_KV8|WINDOW=0;RING=0;KV_PAGED=2048;KV8=1" "W1024_R4096|WINDOW=1024;RING=4096")
+    string(REPLACE "|" ";" _v "${_v}")
+    list(GET _v 0 _tag)
+    list(SUBLIST _v 1 -1 _defs)
+    set(_n kol_attn_M${MM}_T32_Q24KV8_REL16E1024_SINK_GATE_${_tag}_ROWS)
+    add_ocloc_kernel(${_n} SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/kolibri/kol_attn.cl
+                     DEFINES CTRL_POS=0 CTRL_NACT=1 M=${MM} TGT=32 Q_HEADS=24 KV_HEADS=8 REL_BIAS=1024 REL_DIM=16
+                             SINK_TOK=1 SINK_PITCH=64 GATE=1 ATTN_SPLIT=1 ${_defs} BATCH_ROWS=1 BROW_WORDS=8 BROW_POS=0
+                             BROW_KVB=1 BROW_SLOT=4 BROW_ACC=6)
+    add_dependencies(probe_ink_attn_depth kernel_${_n})
+  endforeach()
+endforeach()
+foreach(name IN LISTS B70_INKLING_KERNELS)
+  if(name MATCHES "^kol_pf_flash_attn_Q24KV8_.*_PAIR_ROWS$")
+    add_dependencies(probe_ink_attn_depth kernel_${name})
+  endif()
+endforeach()
 # Inkling: the bf16 full PAIR form's K / V operand reads - ROW the rows a lane (before PAIR_K2D / PAIR_V2D,
 # kol_pf_attn.cl), K2D / V2D each 2D read alone; the production build has both.
 foreach(_v "ROW|PAIR_K2D=0" "K2D|PAIR_K2D=1" "V2D|PAIR_V2D=1")
@@ -1966,3 +2004,19 @@ if(B70_Q4EXP)
   add_dependencies(probe_hc_fin ${PHF_TARGETS} kernel_pf_gemm_T0_HCFIN kernel_pf_gemm_T0_HCFIN_R kernel_pf_gemm_T0_SILU
                    kernel_pf_gemm_T0_SILU_R)
 endif()
+
+# --- probe_ink_pool_step: Inkling one card, a lone request's decode on the one-request engine against the pool's.
+add_executable(probe_ink_pool_step probe_ink_pool_step.cc)
+target_include_directories(probe_ink_pool_step PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(probe_ink_pool_step PRIVATE b70_inkling2_runtime)
+foreach(name IN LISTS B70_INKLING_KERNELS B70_INKLING_PREFILL_KERNELS)
+  add_dependencies(probe_ink_pool_step kernel_${name})
+endforeach()
+
+# --- probe_ink_rows_step: Inkling one card, a row step of several requests against one request's round (DFlash 2).
+add_executable(probe_ink_rows_step probe_ink_rows_step.cc)
+target_include_directories(probe_ink_rows_step PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(probe_ink_rows_step PRIVATE b70_inkling2_runtime)
+foreach(name IN LISTS B70_INKLING_KERNELS B70_INKLING_PREFILL_KERNELS)
+  add_dependencies(probe_ink_rows_step kernel_${name})
+endforeach()

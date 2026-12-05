@@ -1,0 +1,5 @@
+config.json: RadixArk/Qwen4-35B-A3B-Dflash2 @ cb9d9b2, config.json key for key but its artifact record (2026-12-05).
+model.safetensors (0.79 GB bf16, 81 tensors, header read 2026-12-05): fc [2048, 10240] (5 taps x 2048), no embed_tokens /
+lm_head (the target's), candidate_selector.{hidden_projection [256, 2048], predecessor_codebook / successor_codebook
+[248320, 256]}, per layer q [2048, 2048] / k / v [256, 2048] / o [2048, 2048], q_norm / k_norm, gate / up [6144, 2048] / down,
+the two norms, attention_conv / mlp_conv (base_kernel [2, 2, 2048], kernel_projection [512, 2048]); hidden_norm, norm.

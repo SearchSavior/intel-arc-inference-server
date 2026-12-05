@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <stdexcept>
 
+#include "runtime/batch_rows.h"
 #include "runtime/control.h"
 #include "kernels/dflash_dims.h"
 #include "runtime/dflash/dflash_control.h"
@@ -19,7 +20,7 @@ using L = loader::Inkling2WeightLayout;
 
 MemoryComponents Sizes::memory() const {
   MemoryComponents m;
-  m.model = weights.model + weights.layers + weights.prompt_int8 + weights.candidate_head;
+  m.model = weights.model + weights.layers + weights.prompt_int8 + weights.prompt_experts + weights.candidate_head;
   m.kv = gs::bytes(persistent, gs::Group::Kv);
   m.decode_state = gs::bytes(persistent, gs::Group::State) + gs::bytes(scratch) + handoff.landing + gs::bytes(tp);
   m.prefill_scratch = gs::bytes(prefill) + gs::bytes(prefill_b) + handoff.prefill_landing + handoff.prefill_outbox +
@@ -68,6 +69,12 @@ Sizes sizes(const D& d, const L& layout, uint32_t max_len, bool draft, uint32_t 
     out.weights.prompt_int8 = layers * int8_layer_bytes(tp);
     out.prefill.int8_rows = rows * D::q_n;
     out.prefill.int8_scales = rows * sizeof(float);
+    if (tp.on() || !stage.whole()) {
+      uint32_t fp4 = 0;
+      for (uint32_t l = 0; l < D::layers; ++l) fp4 += share.layers[l] && d.expert_format[l] == common::ExpertFpFormat::Nvfp4;
+      out.weights.prompt_experts = size_t(fp4) * D::experts * s4_expert_bytes(tp);
+      out.prefill.int8_sorted_scales = out.prefill.expert_rows / sizeof(uint32_t) * sizeof(float);
+    }
   }
   auto& p = out.persistent;
   const size_t kv_row = tp.kv_n() * 2;
@@ -176,6 +183,100 @@ std::array<Sizes, 2> tp_sizes(const D& d, const L& layout, uint32_t max_len, boo
   for (uint32_t r = 0; r < 2; ++r)
     out[r] = sizes(d, tp_weights(d, layout, r).layout, max_len, draft, prefill_rows, kv8, int8_pass, {}, Tp{r, 2});
   return out;
+}
+
+Sizes pool_sizes(const D& d, const L& layout, const PoolShape& pool, bool draft, uint32_t prefill_rows, bool kv8,
+                 bool int8_pass, const Tp& tp) {
+  Sizes out = sizes(d, layout, pool.cap, draft, prefill_rows, kv8, int8_pass, {}, tp);
+  const uint32_t n = pool.seqs;
+  auto& p = out.persistent;
+  const size_t full = stage_share(d, layout, {}).full, positions = pool.positions();
+  p.full_k = p.full_v = full * positions * (kv8 ? tp.kv_n() : tp.kv_n() * 2);
+  if (kv8) p.full_k_scale = p.full_v_scale = full * positions * tp.kv_heads() * 2;
+  p.control = (n + 1) * sizeof(Control);   // a request's each, and the row step's
+  p.ring_k *= n;
+  p.ring_v *= n;
+  p.conv_k *= n;
+  p.conv_v *= n;
+  p.conv_attn *= n;
+  p.conv_mlp *= n;
+  p.page_table = size_t(n) * kv_pages(pool.cap) * sizeof(uint32_t);
+  p.row_table = sizeof(BatchRowTable);
+  // the verify scratch a row (every term sizes() gives at kRows rows) at the row step's kStepRows
+  auto& sc = out.scratch;
+  for (size_t ScratchSizes::*f : {&ScratchSizes::residual, &ScratchSizes::block_bank, &ScratchSizes::messages,
+                                  &ScratchSizes::controller, &ScratchSizes::inputs, &ScratchSizes::projections,
+                                  &ScratchSizes::full_taps, &ScratchSizes::attention_parts, &ScratchSizes::attn_output,
+                                  &ScratchSizes::routes, &ScratchSizes::expert_union, &ScratchSizes::expert_hidden,
+                                  &ScratchSizes::expert_output, &ScratchSizes::pending_conv, &ScratchSizes::logits,
+                                  &ScratchSizes::argmax_parts, &ScratchSizes::draft_taps, &ScratchSizes::glue_parts})
+    sc.*f = sc.*f / kRows * kStepRows;
+  if (tp.on()) {   // the 16-row step's part, and its crossings' own landing and counters
+    const runtime::tp::Layout wide{D::hidden, 1, kTpFoldG, kStepRows};
+    out.tp.tp_part = out.tp.tp_part / kRows * kStepRows;
+    out.tp.tp_landing_wide = wide.total_bytes();
+    out.tp.tp_send_ctr_wide = out.tp.tp_sum_ctr_wide = wide.counter_bytes();
+  }
+  // the row table's host image, the 16-row step's ids (Control::wide_cur / wide_out's images); the drafter's two
+  // tables' (the batched draft's, the rows commit's)
+  sc.step_io = (n + 1) * sizeof(StepIo) + sizeof(BatchRowTable) + 2 * kStepRows * sizeof(uint32_t) +
+               (draft ? 2 * kSeqsTableBytes : 0);
+  if (draft) {
+    namespace kd = kernels::dflash;
+    auto& x = out.draft;
+    const size_t R = kDraftSeqsRows - 1, chunks = (D::head_rows + kd::kTopkChunk - 1) / kd::kTopkChunk;
+    const size_t hid = x.markov - 2 * (kRows - 1) * kd::kTopK * 4 - (kRows - 1) * chunks * kd::kTopK * 2 * 4;
+    x.draft_control *= n;
+    x.context_mix = x.context_mix / kRows * kStepRows;   // the rows commit's context over a row step's rows
+    x.draft_ring_k *= n;
+    x.draft_ring_v *= n;
+    x.block_hidden *= kDraftSeqs;
+    x.block_projections *= kDraftSeqs;
+    x.draft_parts *= kDraftSeqs;
+    x.markov = hid * kDraftSeqs + 2 * R * kd::kTopK * 4 + R * chunks * kd::kTopK * 2 * 4;
+    x.draft_logits = R * D::head_rows * 4;
+    x.seqs = 2 * kSeqsTableBytes;
+    // the candidate head's chunk parts and candidates at the batched draft's rows (the verify's working set after)
+    sc.head_candidates = std::max(sc.head_candidates, (kCandidateParts + kCandidateIds) / kRows * kDraftSeqsRows);
+  }
+  return out;
+}
+
+namespace {
+// pool_that_fits' bisection: every term grows with the pages (the KV, and the cap-sized terms while the cap does).
+template <class Fits>
+PoolShape largest_pool(uint32_t seqs, uint32_t limit, Fits fits) {
+  const uint32_t top = std::min(limit, D::trained_max_len) / kMaxLenQuantum * kMaxLenQuantum;
+  const auto shape = [&](uint32_t pages) { return PoolShape{seqs, pages, std::min(pages * kKvPage, top)}; };
+  uint32_t lo = kv_pages(std::min(kMinAutoMaxLen, top)), hi = seqs * kv_pages(top);
+  if (!fits(shape(lo))) return {seqs, 0, 0};
+  while (lo < hi) {   // invariant: lo fits
+    const uint32_t mid = lo + (hi - lo + 1) / 2;
+    if (fits(shape(mid))) lo = mid;
+    else hi = mid - 1;
+  }
+  return shape(lo);
+}
+}  // namespace
+
+PoolShape pool_that_fits(const D& d, const L& layout, uint32_t seqs, size_t capacity, size_t reserve, uint32_t limit,
+                         bool draft, uint32_t prefill_rows, bool kv8, bool int8_pass) {
+  if (capacity < reserve) return {seqs, 0, 0};
+  return largest_pool(seqs, limit, [&](const PoolShape& s) {
+    return pool_sizes(d, layout, s, draft, prefill_rows, kv8, int8_pass).memory().total() <= capacity - reserve;
+  });
+}
+
+PoolShape tp_pool_that_fits(const D& d, const L& layout, uint32_t seqs, size_t capacity, size_t reserve,
+                            uint32_t limit, bool draft, uint32_t prefill_rows, bool kv8, bool int8_pass) {
+  if (capacity < reserve) return {seqs, 0, 0};
+  const std::array<L, 2> cards{tp_weights(d, layout, 0).layout, tp_weights(d, layout, 1).layout};
+  return largest_pool(seqs, limit, [&](const PoolShape& s) {
+    for (uint32_t r = 0; r < 2; ++r)
+      if (pool_sizes(d, cards[r], s, draft, prefill_rows, kv8, int8_pass, Tp{r, 2}).memory().total() > capacity - reserve)
+        return false;
+    return true;
+  });
 }
 
 std::array<Sizes, 2> pp_sizes(const D& d, const L& layout, uint32_t max_len, bool draft, uint32_t prefill_rows, bool kv8,

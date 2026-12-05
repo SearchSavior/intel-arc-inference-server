@@ -168,5 +168,29 @@ int main(int argc, char** argv) {
     std::printf("max_len with the drafter, %s cache: one card %u, tp %u\n", kv8 ? "int8" : "bf16", solo_len, tp_len);
     CHECK(tp_len > solo_len);
   }
+
+  // The int8 prompt pass on two cards: each card's NVFP4 layers' gate||up as rotated s4 blocks beside the NVFP4 ones
+  // (one card keeps none); every pass and cache holds the 64k floor and its own largest context at 4,096-row chunks.
+  uint32_t fp4 = 0;
+  for (uint32_t l = 0; l < D::layers; ++l) fp4 += d.expert_format[l] == common::ExpertFpFormat::Nvfp4;
+  const auto tp8 = ink::tp_sizes(d, one, len, true, rows, true, true);
+  for (uint32_t r = 0; r < 2; ++r) {
+    CHECK_EQ(tp8[r].weights.prompt_experts, size_t(fp4) * D::experts * ink::s4_expert_bytes(ink::Tp{r, 2}));
+    CHECK(tp8[r].prefill.int8_sorted_scales > 0 && tp8[r].prefill_b.int8_sorted_scales > 0);
+    CHECK_EQ(tp[r].weights.prompt_experts, 0u);
+    std::printf("card %u, l0-int8: the s4 expert copy %.2f GB (%u NVFP4 layers)\n", r,
+                tp8[r].weights.prompt_experts / 1e9, fp4);
+  }
+  CHECK_EQ(ink::sizes(d, one, len, true, rows, true, true).weights.prompt_experts, 0u);
+  for (const auto& [kv8, int8_pass] : {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}})
+    for (const bool draft : {true, false}) {
+      const uint32_t fits = ink::tp_max_len_that_fits(d, one, capacity, reserve, draft, ink::kPrefillRows, kv8, int8_pass);
+      std::printf("tp, %s, %s cache, drafter %s: %u positions\n", int8_pass ? "l0-int8" : "l0", kv8 ? "int8" : "bf16",
+                  draft ? "on" : "off", fits);
+      CHECK(fits >= 65536);
+      for (const uint32_t at : {65536u, fits})
+        for (const auto& c : ink::tp_sizes(d, one, at, draft, ink::kPrefillRows, kv8, int8_pass))
+          CHECK(c.memory().total() <= capacity - reserve);
+    }
   std::printf("inkling2_tp_plan_test: PASS\n");
 }

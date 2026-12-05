@@ -86,9 +86,10 @@ void check_prefill() {
   }
   CHECK(threw);
   // The prefill plan: the one-card scratch term at the card's shapes plus the TP buffers (one 2048-row residual,
-  // two own halves, four landing slots: 2048 x 5120 x 26 B), and auto gives a shorter context with it.
+  // two own halves in fp32 and their bf16 copies, four bf16 landing slots: 2048 x 5120 x 22 B), and auto gives a
+  // shorter context with it.
   const model::ModelDesc& d = model::tp_card_desc(model::qwen38(), model::TpCrossing::Folded);
-  CHECK_EQ(runtime::tp_prefill_extra_bytes(d, 2048), size_t(2048) * 5120 * 26);
+  CHECK_EQ(runtime::tp_prefill_extra_bytes(d, 2048), size_t(2048) * 5120 * 22);
   runtime::PrefillPath pf;
   const runtime::MemoryPlan with = runtime::tp_card_plan(d, model::TpCrossing::Folded, 32768, size_t(10) << 30,
                                                          runtime::KvCache::Bf16, pf);
@@ -156,7 +157,8 @@ int main() {
         CHECK_EQ(mp.kv, pc.kv_k + pc.kv_v);
         CHECK(mp.decode_state > runtime::tp_crossing_bytes(d, c));
       }
-    // a drafter's prefill tap staging on a card is its window's rows (TpPfCard::df_taps), not a chunk's.
+    // a drafter's prefill tap staging on a card is its window's rows (TpPfCard::df_taps) and the wide projection's
+    // padding to 256, not a chunk's.
     {
       runtime::DrafterPlan dr;
       dr.weights = 1;
@@ -164,7 +166,7 @@ int main() {
       dr.window = 4096;
       const runtime::MemoryPlan mp = runtime::tp_card_plan(d, c, 16384, size_t(11e9), runtime::KvCache::Bf16,
                                                            runtime::PrefillPath{}, false, dr);
-      CHECK_EQ(mp.drafter_taps, runtime::TapVerifyDims::prefill_taps_bytes(d, 5, 4096));
+      CHECK_EQ(mp.drafter_taps, runtime::TapVerifyDims::prefill_taps_bytes(d, 5, 4096) + size_t(255) * 5 * d.hidden * 2);
     }
     const runtime::tp::Layout L = runtime::tp::layout(d, c);
     CHECK_EQ(L.s_msg, c == model::TpCrossing::Slices ? 2u : 1u);

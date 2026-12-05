@@ -28,6 +28,8 @@
 //      `conv_ring`, `gdn_o` and `y` all bit-identical. No fp atomic exists in
 //      any of the ten kernels; this is the standing proof.
 //   7. the packed-A2 walk against the earlier A2 / scan pair, BIT-IDENTICAL.
+//   8. the walk on the qkv||z partials as bf16 words (the _PB front and head, a chunk past
+//      kPfSmallMaxRows rows) against the walk on fp32 - BIT-IDENTICAL.
 //      After every `gdn_chunk` call of several walks (2 x 2048, one call of 100,
 //      37 and 1, 200 as 77 + 77 + 46), `pf_gdn_A2`'s fp32 tile is made from the
 //      same scratch and packed on the host (runtime/prefill/gdn_a2_pack.h): every
@@ -234,7 +236,7 @@ struct Walk {
 
 Walk run_chunked(Dev& d, runtime::PrefillScratch& s, l0::Mem& d_qkvz,
                  l0::Mem& d_ab, l0::Mem& d_small, l0::Mem& d_state, l0::Mem& d_ring,
-                 l0::Mem& d_y, uint32_t positions, uint32_t width) {
+                 l0::Mem& d_y, uint32_t positions, uint32_t width, const l0::Mem* qkvz_b16 = nullptr) {
   d.imm.fill(d_state.ptr(), 0u, d_state.size());
   d.imm.fill(d_ring.ptr(), 0u, d_ring.size());
   Walk r;
@@ -245,12 +247,16 @@ Walk run_chunked(Dev& d, runtime::PrefillScratch& s, l0::Mem& d_qkvz,
   d.cx.reset_launches();
   for (uint32_t p = 0; p < positions; p += width) {
     const uint32_t C = std::min(width, positions - p);
+    // qkvz_b16: the partials as bf16 words (the GEMM's bf16 C), read by the _PB front and head
+    const void* qkvz = qkvz_b16 ? static_cast<const void*>(static_cast<const uint16_t*>(qkvz_b16->ptr()) +
+                                                           size_t(p) * G::kQkvzN)
+                                : static_cast<const void*>(static_cast<const float*>(d_qkvz.ptr()) +
+                                                           size_t(p) * G::kQkvzN);
     runtime::prefill::gdn_chunk(
-        d.cx, d.kc, s, p, C,
-        static_cast<const float*>(d_qkvz.ptr()) + size_t(p) * G::kQkvzN,
+        d.cx, d.kc, s, p, C, qkvz,
         static_cast<const float*>(d_ab.ptr()) + size_t(p) * kAbWalk,
         d_state.as<float>(), d_ring.as<uint16_t>(), d_small.ptr(), d_y.as<uint16_t>(), runtime::PrefillBackend::L0,
-        false, true);
+        qkvz_b16 != nullptr, true);
     d.cx.wait();
     // gdn_o and y are per-chunk scratch; harvest before the next call.
     const std::vector<float> o = read_walk_o(d, s, C);
@@ -596,6 +602,22 @@ int main(int argc, char** argv) {
     std::printf("case 7: pf_gdn_A2_hilo + pf_gdn_scan_dpas_split == pf_gdn_A2 (packed on the host) "
                 "+ pf_gdn_scan_dpas_split_staged, bit-identical (packed A2, gdn_state, gdn_o; "
                 "%zu words over 5 walks)\n", words);
+  }
+
+  // --- 8. the qkv||z partials as bf16 words (a chunk past kPfSmallMaxRows) ------
+  {
+    std::vector<uint16_t> b16(f.qkvz.size());
+    for (size_t i = 0; i < b16.size(); ++i) b16[i] = common::f32_to_bf16(f.qkvz[i]);
+    l0::Mem d_qkvz_b16 = pf_harness::upload(d.ctx, d.imm, b16);
+    CHECK(runtime::prefill::qkvz_bf16(s.desc(), kC));
+    const Walk a = run_chunked(d, s, d_qkvz, d_ab, d_small, d_state, d_ring, d_y, kC, kC);
+    const Walk b = run_chunked(d, s, d_qkvz, d_ab, d_small, d_state, d_ring, d_y, kC, kC, &d_qkvz_b16);
+    CHECK(std::memcmp(a.state.data(), b.state.data(), a.state.size() * 4) == 0);
+    CHECK(std::memcmp(a.ring.data(), b.ring.data(), a.ring.size() * 2) == 0);
+    CHECK(std::memcmp(a.o.data(), b.o.data(), a.o.size() * 4) == 0);
+    CHECK(std::memcmp(a.y.data(), b.y.data(), a.y.size() * 2) == 0);
+    std::printf("case 8: %u positions on bf16 qkv||z partials (_PB front and head) == on fp32, bit-identical "
+                "(state, ring, gdn_o, y)\n", kC);
   }
 
   // --- the guard rails -------------------------------------------------------

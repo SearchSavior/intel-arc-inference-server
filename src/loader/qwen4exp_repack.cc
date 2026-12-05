@@ -99,7 +99,7 @@ model::Q4Forms q4_forms(const SafetensorsSet& st, const Qwen4ExpDesc& d) {
   const std::string d0 = Qwen4ExpDesc::layer_prefix(0) + "linear_attn.in_proj_qkv";
   const std::string s0 = Qwen4ExpDesc::layer_prefix(0) + "mlp.shared_expert.gate_proj";
   f.dense = form_of(d0, "dense projection");
-  f.shared = form_of(s0, "shared expert");
+  f.shared = d.dense() ? f.dense : form_of(s0, "shared expert");
   // The model's dense projections and shared experts are int4 g64 (AutoRound's block); only the MTP head's layer is
   // bf16 (q4_mtp_desc).
   const auto int4_only = [](Q4Form form, const std::string& name, const char* what) {
@@ -109,14 +109,18 @@ model::Q4Forms q4_forms(const SafetensorsSet& st, const Qwen4ExpDesc& d) {
                                "AutoRound-GPTQ)");
   };
   int4_only(f.dense, d0, "dense projections");
-  int4_only(f.shared, s0, "shared experts");
+  if (!d.dense()) int4_only(f.shared, s0, "shared experts");
   for (uint32_t l = 0; l < d.layers; ++l) {
     const std::string lp = Qwen4ExpDesc::layer_prefix(l);
     if (d.is_qsa(l))
       for (const char* n : kQsaDense) agree(st, lp + n, f.dense, "dense projection", d0.c_str());
     else
       for (const char* n : kGdnDense) agree(st, lp + n, f.dense, "dense projection", d0.c_str());
-    for (const char* m : kMlp) agree(st, lp + "mlp.shared_expert." + m, f.shared, "shared expert", s0.c_str());
+    for (const char* m : kMlp)
+      if (d.dense())   // a dense model: the MLP rows read with the dense projections
+        agree(st, lp + "mlp." + m, f.dense, "dense projection", d0.c_str());
+      else
+        agree(st, lp + "mlp.shared_expert." + m, f.shared, "shared expert", s0.c_str());
   }
   // The main model's routed experts: int4 g64 only.
   for (uint32_t l = 0; l < d.layers; ++l) {
@@ -161,7 +165,10 @@ std::vector<std::string> q4_expected_names(const Qwen4ExpDesc& d, const model::Q
     const std::string b = Qwen4ExpDesc::layer_prefix(l);
     hc_names(v, b + "attn_hyper_connection", true);
     hc_names(v, b + "mlp_hyper_connection", true);
-    moe_names(v, d, b, true, sq);
+    if (d.dense())
+      for (const char* m : kMlp) lin(v, b + "mlp." + m, dq);
+    else
+      moe_names(v, d, b, true, sq);
     if (!d.is_qsa(l)) {
       for (const char* n : {"linear_attn.A_log", "linear_attn.dt_bias", "linear_attn.conv1d.weight",
                             "linear_attn.norm.weight", "linear_attn.in_proj_a.weight", "linear_attn.in_proj_b.weight"})
@@ -186,7 +193,10 @@ std::vector<std::string> q4_expected_names(const Qwen4ExpDesc& d, const model::Q
     hc_names(v, "mtp.hyper_connection_mixer", false);
     hc_names(v, b + "attn_hyper_connection", true);
     hc_names(v, b + "mlp_hyper_connection", true);
-    moe_names(v, d, b, f.mtp_experts == Q4Form::Int4, false);
+    if (d.dense())   // the head's MLP is the model's kind, bf16 (q4_mtp_desc)
+      for (const char* m : kMlp) lin(v, b + "mlp." + m, false);
+    else
+      moe_names(v, d, b, f.mtp_experts == Q4Form::Int4, false);
     qsa_names(v, b, false);
   }
   return v;
@@ -220,6 +230,8 @@ Q4LayerBytes Q4HostLayer::bytes() const {
   b.down = down.size() * 4;
   b.shared_gate_up = shared_gate_up;   // one allocation, split where q4_shared_gate_up_bytes says
   b.shared_down = shared.size() - shared_gate_up;
+  b.mlp_gate_up = mlp_gate_up.bytes();
+  b.mlp_down = mlp_down.bytes();
   b.ple = ple.size();
   return b;
 }
@@ -332,6 +344,8 @@ void Q4Checkpoint::dense(const Qwen4ExpDesc& d, const std::string& lp, Q4LinearI
     case Q4LinearId::GdnOut:
     case Q4LinearId::QsaO: part_n = {d.hidden}; break;
     case Q4LinearId::QsaIdx: part_n = {d.idx_n()}; break;
+    case Q4LinearId::MlpGateUp: part_n = {d.dense_inter, d.dense_inter}; break;
+    case Q4LinearId::MlpDown: part_n = {d.hidden}; break;
     default: throw std::logic_error("Q4Checkpoint::dense: not a per-layer dense row");
   }
   out.clear();
@@ -348,7 +362,18 @@ void Q4Checkpoint::dense(const Qwen4ExpDesc& d, const std::string& lp, Q4LinearI
     }
     out.words.resize(size_t(sh.K / 8) * sh.N);
     out.scales.resize(size_t(sh.K / 64) * sh.N);
-    common::repack_int4_layout0_cols(sh.K, sh.N, common::cols_concat(parts), out.words.data(), out.scales.data());
+    // gate||up: Qwen3.8-27B's 16-column interleave (prep_silu_mul's gflat / uflat), the rest in column order
+    common::repack_int4_layout0_cols(sh.K, sh.N,
+                                     fl.fuse == model::Fuse::Interleave16 ? common::cols_interleave16(parts[0], parts[1])
+                                                                          : common::cols_concat(parts),
+                                     out.words.data(), out.scales.data());
+    return;
+  }
+  if (fl.fuse == model::Fuse::Interleave16) {   // the MTP head's bf16 gate||up
+    const LinearSrc g = bf16(lp + fl.parts[0], sh.K, part_n[0]), u = bf16(lp + fl.parts[1], sh.K, part_n[1]);
+    out.tiles.resize(size_t(sh.N) * sh.K);
+    tiled_interleave16(g.weight, u.weight, part_n[0], sh.K, out.tiles.data());
+    L.src_bf16_bytes += size_t(sh.N) * sh.K * 2;
     return;
   }
   // bf16: the parts' [N_i][K] rows stacked in column order, zero rows to the padded N (a||b), then tiles.
@@ -477,6 +502,12 @@ void Q4Checkpoint::moe(const Qwen4ExpDesc& d, const std::string& lp, bool mtp, Q
   }
 }
 
+void Q4Checkpoint::ffn(const Qwen4ExpDesc& d, const std::string& lp, bool mtp, Q4HostLayer& L) {
+  if (!d.dense()) return moe(d, lp, mtp, L);
+  dense(d, lp, Q4LinearId::MlpGateUp, L.mlp_gate_up, L);
+  dense(d, lp, Q4LinearId::MlpDown, L.mlp_down, L);
+}
+
 void Q4Checkpoint::qsa(const Qwen4ExpDesc& d, const std::string& lp, Q4HostLayer& L) {
   dense(d, lp, Q4LinearId::QsaQkvg, L.qsa_qkvg, L);
   dense(d, lp, Q4LinearId::QsaIdx, L.qsa_idx, L);
@@ -524,7 +555,7 @@ void Q4Checkpoint::repack_layer(uint32_t layer, Q4HostLayer& out) {
     }
     out.src_bf16_bytes += (size_t(d_.conv_rows()) * d_.conv_taps + 2 * d_.gdn_v_heads + d_.gdn_head) * 2;
   }
-  moe(d_, lp, false, out);
+  ffn(d_, lp, false, out);
   if (layer == d_.ple_layer) {
     const std::string pp = lp + "ple.";
     const Q4PleOffsets o = q4_ple_offsets(d_);
@@ -554,7 +585,7 @@ void Q4Checkpoint::repack_mtp(Q4HostLayer& out) {
   hc(lp + "attn_hyper_connection", true, out.hc_attn, out);
   hc(lp + "mlp_hyper_connection", true, out.hc_mlp, out);
   qsa(m, lp, out);
-  moe(m, lp, true, out);
+  ffn(m, lp, true, out);
 }
 
 const uint16_t* Q4Checkpoint::embed() {
@@ -622,6 +653,14 @@ size_t Q4Checkpoint::skip_layers_from(uint32_t from) {
     if (l >= from && consumed_.insert(name).second) ++n;
   }
   return n;
+}
+
+void Q4Checkpoint::cached_layers(uint32_t end) {
+  const std::string p = d_.prefix + "layers.";
+  for (const auto& [name, info] : set_.tensors()) {
+    (void)info;
+    if (starts_with(name, p) && uint32_t(std::stoul(name.substr(p.size()))) < end) consumed_.insert(name);
+  }
 }
 
 size_t Q4Checkpoint::skip_prefix(const std::string& pre) {

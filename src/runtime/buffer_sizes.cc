@@ -292,9 +292,9 @@ MtpSizes MtpDims::sizes(uint32_t max_len, const model::ModelDesc& desc,
     throw std::invalid_argument("runtime::MtpDims::sizes: " + std::to_string(slots) +
                                 " GDN state slots is outside [" + std::to_string(kSlots) + ", " +
                                 std::to_string(kMaxSlots) + "]");
-  if (seqs == 0 || seqs > SlotDims::kMaxSeqs || (seqs > 1 && slots != kSlots))
+  if (seqs == 0 || seqs > SlotDims::kMaxTpSeqs || (seqs > 1 && slots != kSlots))
     throw std::invalid_argument("runtime::MtpDims::sizes: " + std::to_string(seqs) +
-                                " sequences (1.." + std::to_string(SlotDims::kMaxSeqs) +
+                                " sequences (1.." + std::to_string(SlotDims::kMaxTpSeqs) +
                                 ", each with kSlots GDN states)");
   MtpSizes s{};
   s.hctl = sizeof(Control);
@@ -308,8 +308,9 @@ MtpSizes MtpDims::sizes(uint32_t max_len, const model::ModelDesc& desc,
   return s;
 }
 
-MtpSizes MtpDims::tp_sizes(uint32_t max_len, const model::ModelDesc& card, const model::ModelDesc& head, KvCache kv) {
-  MtpSizes s = sizes(max_len, card, kv);
+MtpSizes MtpDims::tp_sizes(uint32_t max_len, const model::ModelDesc& card, const model::ModelDesc& head, KvCache kv,
+                           uint32_t seqs) {
+  MtpSizes s = sizes(max_len, card, kv, kSlots, seqs);
   s.kv_k = kv_layout(max_len, head, 1, kv).bytes();   // the head's layer at its own kv heads
   s.kv_v = s.kv_k;
   return s;
@@ -330,9 +331,9 @@ constexpr size_t kCtl = sizeof(Control), kTable = size_t{DecodeScratchDims::kWid
 }  // namespace
 
 SlotSizes SlotDims::sizes(const model::ModelDesc& desc, uint32_t seqs, bool mtp, uint32_t kv_pages) {
-  if (seqs == 0 || seqs > kMaxSeqs)
+  if (seqs == 0 || seqs > kMaxTpSeqs)
     throw std::invalid_argument("runtime::SlotDims::sizes: " + std::to_string(seqs) + " sequence slots is outside [1, " +
-                                std::to_string(kMaxSeqs) + "]");
+                                std::to_string(kMaxTpSeqs) + "]");
   SlotSizes s;
   if (seqs == 1) return s;
   const size_t more = seqs - 1;
@@ -381,7 +382,11 @@ EngineSizes EngineDims::sizes(const model::ModelDesc& desc, KvCache kv, uint32_t
 
 EnginePrefillSizes engine_prefill_sizes(const model::ModelDesc& desc, uint32_t chunk_cap, bool mtp, uint32_t n_taps) {
   EnginePrefillSizes s;
-  if (mtp) s.mtp_hid = mtp_prefill_hidden_bytes(desc, chunk_cap);
+  const size_t row = size_t{desc.hidden} * kBf16;
+  if (mtp)
+    s.mtp_hid = mtp_prefill_hidden_bytes(desc, chunk_cap) + (kMaxPassRuns - 1) * row;
+  else
+    s.head_rows = kMaxPassRuns * row;
   if (n_taps) s.df_taps = TapVerifyDims::prefill_taps_bytes(desc, n_taps, chunk_cap);
   return s;
 }

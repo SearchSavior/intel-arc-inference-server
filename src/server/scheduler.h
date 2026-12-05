@@ -14,6 +14,8 @@
 //          at most `chunk` ids while other rows are decoding (the whole rest otherwise);
 //        Admission::Batched - every granted prompt, whole, in one call (one
 //          admission prefill for a burst; it stalls the decoding rows for that call);
+//        an engine with prompt passes (BatchEngineIface::pass_rows()) - every prefilling request's next rows in
+//          one call, the call's rows shared max-min among them (pack_pass), so the prompts of a burst end together;
 //   4. one decode step over every decoding slot; per row, server.cc's per-id rules: EOS
 //      (unless ignore_eos or min_tokens not reached) ends the request without emitting it,
 //      otherwise the id goes to on_token (which may end it: a stop string on the text),
@@ -87,9 +89,18 @@ namespace server {
 
 enum class Admission { Interleave, Batched };
 
+// A prompt pass's sharing (Scheduler's pack_pass): each request's share of a pass is a multiple of kPassRowAlign
+// rows and at least kMinPassRun, unless its whole next cut is smaller. kMinPassRun: the smallest multiple of 64 at
+// which a pass full of minimum runs pays at most 5 % of the pass in per-run costs (a further run's own GDN chains
+// and attention ~3.7 ms on Qwen3.8 one card, 352 launches; a 2,048-row pass 1,094 ms: 10 runs of 192, 3.0 %).
+inline constexpr uint32_t kPassRowAlign = 64, kMinPassRun = 192;
+
 struct SchedulerOptions {
   Admission admission = Admission::Interleave;
   uint32_t chunk = 512;          // Interleave: prompt ids per tick while rows decode (decide)
+  // --prefill-chunk: the most prompt ids a prefill call gives one request, and the rows of a prompt pass (an engine
+  // with pass_rows()); 0 = the engine's own cut and pass.
+  uint32_t prefill_rows = 0;
   double burst_hold_s = 0.005;   // Batched: admission waits this long after the first arrival
   size_t queue_depth = 4;        // requests waiting beyond the free slots; more get nullptr
   std::vector<uint32_t> eos_ids;
@@ -193,6 +204,10 @@ class Job {
   // reason it ends the request - both settled when the first step returns it.
   std::optional<uint32_t> first;
   std::optional<Finish::Reason> first_ends;
+  // every id passed to on_token (a pooled engine's request): a paused request resumes as the prompt followed by them.
+  std::vector<uint32_t> kept;
+  bool resumed = false;   // granted again after a pause (Scheduler::pause)
+  uint32_t granted_steps = 0;   // the steps taken before the latest grant (a resumed request's)
 };
 
 // Per slot: the scheduler's prefix-cache calls. PrefixSlots is the implementation
@@ -295,6 +310,7 @@ class Scheduler {
   void grant(const std::shared_ptr<Job>& job, uint32_t slot);
   BatchEngineIface::Chunk next_chunk(const Job& job, bool cut);
   bool prefill_plan(PrefillCall& call);
+  void pack_pass(PrefillCall& call);   // a pass engine's call over call.jobs (oldest first)
   void prefill_done(PrefillCall& call, std::exception_ptr error);
   void peek_first(const std::shared_ptr<Job>& job);
   bool overlapped_prefills(bool after_step);   // join the finished chunks, start the next ones
@@ -315,9 +331,15 @@ class Scheduler {
   int oldest_idle(uint32_t keep) const;
   uint32_t cache_held(uint32_t slot) const;
   bool pooled(uint32_t slot) const;
+  bool same_pool(uint32_t a, uint32_t b) const;
   void evict(uint32_t slot, uint32_t upto = UINT32_MAX);   // upto: the ids of its session the new request continues
   bool make_room(uint32_t slot, uint32_t upto, uint32_t extra = 0);
   bool grow(const std::shared_ptr<Job>& job, uint32_t upto, bool end = true);
+  // a full pool with no idle session left: the newest decoding request on the slot's card leaves it - its state and KV
+  // into the prefix store (a request end's snapshot), its pages back, itself at the head of the queue; its grant
+  // resumes it by a restore of its prompt and every id it kept. False (nothing done) without a prefix store or with
+  // no other decoding request on the card.
+  bool pause(uint32_t slot);
   double now() const;
 
   BatchEngineIface& engine_;

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""A synthetic Qwen3.8-Flash-Next (`qwen4_exp`) checkpoint at the REAL widths.
+"""A synthetic Qwen4-family checkpoint (Qwen3.8-Flash-Next `qwen4_exp`, Qwen4-MoE `qwen4_moe`, the dense Qwen4
+`qwen4`) at a config's widths.
 
     make_synth.py <out-dir> --form ours --tokenizer <dir> [--config <config.json>] [--layers 4]
                   [--ple-base 1000] [--mtp] [--seed 0]
@@ -22,6 +23,14 @@ tensor named, typed and shaped as the export of `form` names it (`tools/oracle/q
                 the padded total for the reduced base, split_ngram_parts 128) and the three I64 tensors
                 computed by the formula (qwen4exp_facts.layer_multipliers / head_table)
   --mtp         the head's `mtp.*` (bf16, per-expert `.weight` experts)
+  a dense model (a config without experts - num_experts absent or 0: shapes/q4d.config.json, the Qwen4-27B guess,
+                written by transformers' Qwen4Config; it has no PLE): every layer's (and the head's) MLP is
+                mlp.gate_proj / up_proj / down_proj at intermediate_size, int4 g64 in `ours` (the head's bf16), no
+                router or experts.
+  --form bf16   the original's form, the quant pipeline's input (tools/quantize/quantize_qwen4exp.sh dense-dry /
+                moe-dry): every linear `.weight` bf16, a MoE model's routed experts fused per layer as the original
+                ships them (`mlp.experts.gate_up_proj` [E][2I][H] gate rows first, `mlp.experts.down_proj` [E][H][I]),
+                the head's too; no quantization_config
 
 The packer is tools/quantize/kolibri/make_synth.py's pack_rtn_g64 at group g (64): per (column n, g-row group
 of K) scale = f16(max|w| / 8), q = clamp(round(w / f32(scale)) + 8, 0, 15) (round half to even), element
@@ -74,7 +83,7 @@ _ref = None
 
 
 def ref():
-    """tools/oracle/qwen4exp_ref.py (needs transformers 5.24 for text_config; imported on use)."""
+    """tools/oracle/qwen4exp_ref.py (needs transformers at its pin for text_config; imported on use)."""
     global _ref
     if _ref is None:
         _ref = _load(os.path.join(ORACLE, "qwen4exp_ref.py"), "q4synth_ref")
@@ -118,16 +127,24 @@ def text_of(cfg: dict) -> dict:
     return cfg["text_config"] if "text_config" in cfg else cfg
 
 
-def extra_bf16(form: str) -> dict:
-    """The extra_config bits-16 rules of the export (the rows it keeps bf16)."""
+def extra_bf16(form: str, dense: bool = False) -> dict:
+    """The extra_config bits-16 rules of the export (the rows it keeps bf16). A dense model has no router: its
+    `mlp.gate` rule would also name the quantised mlp.gate_proj, so it is left out."""
     keep = [".*embed_tokens.*", ".*hyper_connection.*", ".*in_proj_a.*", ".*in_proj_b.*", ".*indexer.*",
             ".*mlp\\.gate.*", ".*shared_expert_gate.*", ".*ple.*", ".*mtp.*", ".*visual.*", ".*lm_head.*"]
+    if dense:
+        keep = [k for k in keep if k not in (".*mlp\\.gate.*", ".*shared_expert_gate.*")]
     return {k: {"bits": 16, "data_type": "float"} for k in keep}
 
 
+def dense_width(t: dict) -> int:
+    """intermediate_size when the text config has no experts, else 0."""
+    return 0 if t.get("num_experts") else int(t["intermediate_size"])
+
+
 def synth_config(src: dict, layers: int, form: str, ple_base: int) -> dict:
-    if form != "ours":
-        raise ValueError(f"--form {form!r}: ours")
+    if form not in ("ours", "bf16"):
+        raise ValueError(f"--form {form!r}: ours or bf16")
     d = json.loads(json.dumps(src))
     t = text_of(d)
     real = list(t["layer_types"])
@@ -135,11 +152,15 @@ def synth_config(src: dict, layers: int, form: str, ple_base: int) -> dict:
         raise ValueError(f"--layers {layers}: 2..{len(real)} (the PLE layer is one-indexed layer 2: N >= 2)")
     t["num_hidden_layers"] = layers
     t["layer_types"] = real[:layers]
-    t["ngram_vocab_size_base"] = int(ple_base)
+    if t.get("ple_layer_ids"):   # the dense Qwen4 has no PLE layer, and its config none of the n-gram keys
+        t["ngram_vocab_size_base"] = int(ple_base)
+    if form == "bf16":
+        d.pop("quantization_config", None)
+        return d
     d["quantization_config"] = {
         "quant_method": "auto-round", "packing_format": "auto_round:auto_gptq", "bits": 4, "group_size": 64,
         "sym": True, "data_type": "int", "iters": 0, "block_name_to_quantize": "model.language_model.layers",
-        "autoround_version": AR_OURS, "extra_config": extra_bf16(form)}
+        "autoround_version": AR_OURS, "extra_config": extra_bf16(form, bool(dense_width(t)))}
     return d
 
 
@@ -152,9 +173,10 @@ class Shape:
         self.HC = self.hc * self.H
         self.low = t["hc_lowrank"]
         self.V = vocab or t["vocab_size"]
-        self.E = experts or t["num_experts"]
-        self.I = t["moe_intermediate_size"]
-        self.SI = t["shared_expert_intermediate_size"]
+        self.dense = dense_width(t)                                       # 0 on a MoE model
+        self.E = 0 if self.dense else experts or t["num_experts"]
+        self.I = t.get("moe_intermediate_size", 0)
+        self.SI = t.get("shared_expert_intermediate_size", 0)
         self.kh, self.vh, self.hd = t["linear_num_key_heads"], t["linear_num_value_heads"], t["linear_key_head_dim"]
         self.conv = (2 * self.kh + self.vh) * self.hd                     # 10240
         self.z = self.vh * t["linear_value_head_dim"]                      # 6144
@@ -162,10 +184,11 @@ class Shape:
         self.qh, self.kvh, self.ad = t["num_attention_heads"], t["num_key_value_heads"], t["head_dim"]
         self.idx = (t["indexer_n_heads"] + t["indexer_kv_heads"]) * t["indexer_head_dim"]   # 640
         self.idd = t["indexer_head_dim"]
-        self.ple_e = t["ple_embed_dim"]
-        self.heads = (t["ngram_size"] - 1) * t["heads_per_ngram"]
-        self.pdim = self.ple_e // self.heads
-        self.ptaps = t["ple_conv_kernel_size"]
+        if t.get("ple_layer_ids"):   # a model with a PLE layer (the dense Qwen4 has none, nor its keys)
+            self.ple_e = t["ple_embed_dim"]
+            self.heads = (t["ngram_size"] - 1) * t["heads_per_ngram"]
+            self.pdim = self.ple_e // self.heads
+            self.ptaps = t["ple_conv_kernel_size"]
 
 
 def hc_specs(base: str, s: Shape, inject: bool) -> list:
@@ -197,6 +220,12 @@ def moe_dense_specs(b: str, s: Shape) -> list:
             (b + "mlp.shared_expert.down_proj.weight", (s.H, s.SI))]
 
 
+def mlp_specs(b: str, s: Shape) -> list:
+    """A dense model's MLP."""
+    return [(b + "mlp.gate_proj.weight", (s.dense, s.H)), (b + "mlp.up_proj.weight", (s.dense, s.H)),
+            (b + "mlp.down_proj.weight", (s.H, s.dense))]
+
+
 def expert_specs(b: str, s: Shape, e: int) -> list:
     return [(f"{b}mlp.experts.{e}.gate_proj.weight", (s.I, s.H)), (f"{b}mlp.experts.{e}.up_proj.weight", (s.I, s.H)),
             (f"{b}mlp.experts.{e}.down_proj.weight", (s.H, s.I))]
@@ -211,13 +240,14 @@ def ple_specs(b: str, s: Shape, rows_per: int, parts: int) -> list:
 
 
 def quantised(name: str, form: str) -> bool:
-    """Whether `form`'s export packs this `.weight` (the routed experts and the dense rows)."""
-    if name.startswith("mtp."):
+    """Whether `form`'s export packs this `.weight` (the routed experts and the dense rows; nothing in bf16, the
+    original's form)."""
+    if form != "ours" or name.startswith("mtp."):
         return False
     if ".mlp.experts." in name:
         return True
     return (any(f"self_attn.{n}." in name for n in QSA_LINEARS) or any(f"linear_attn.{n}." in name for n in GDN_LINEARS)
-            or ".mlp.shared_expert." in name)
+            or ".mlp.shared_expert." in name or any(f".mlp.{n}." in name for n in MLP))
 
 
 # ------------------------------------------------------------------------------------------------
@@ -262,7 +292,7 @@ def layer_tensors(t: dict, s: Shape, i: int, form: str, seed: int, prefix: str =
     kind = "qsa" if mtp else ("gdn" if t["layer_types"][i] == "linear_attention" else "qsa")
     out: dict = {}
     specs = hc_specs(b + "attn_hyper_connection", s, True) + hc_specs(b + "mlp_hyper_connection", s, True)
-    specs += moe_dense_specs(b, s) + (gdn_specs(b, s) if kind == "gdn" else qsa_specs(b, s))
+    specs += (mlp_specs(b, s) if s.dense else moe_dense_specs(b, s)) + (gdn_specs(b, s) if kind == "gdn" else qsa_specs(b, s))
     ple_layers = {x - 1 for x in t.get("ple_layer_ids") or []}
     if not mtp and i in ple_layers:
         sizes, offsets, total, padded, mult = ple_tables(t)
@@ -279,6 +309,16 @@ def layer_tensors(t: dict, s: Shape, i: int, form: str, seed: int, prefix: str =
             out[name] = draw(name, shape, g).to(torch.bfloat16)
         else:
             put(out, name, draw(name, shape, g), form)
+    if form == "bf16" and s.E:   # the original's fused experts (the same draws, stacked)
+        gu = torch.empty(s.E, 2 * s.I, s.H, dtype=torch.bfloat16)
+        dn = torch.empty(s.E, s.H, s.I, dtype=torch.bfloat16)
+        for e in range(s.E):
+            (gn, gsh), (un, ush), (dname, dsh) = expert_specs(b, s, e)
+            gu[e, : s.I] = draw(gn, gsh, g).to(torch.bfloat16)
+            gu[e, s.I:] = draw(un, ush, g).to(torch.bfloat16)
+            dn[e] = draw(dname, dsh, g).to(torch.bfloat16)
+        out[b + "mlp.experts.gate_up_proj"], out[b + "mlp.experts.down_proj"] = gu, dn
+        return out
     for e in range(s.E):                               # one expert's three matrices at a time
         for name, shape in expert_specs(b, s, e):
             w = draw(name, shape, g)
@@ -370,7 +410,7 @@ def make(out: str, form: str, tokenizer: str | None = None, config: str | None =
 
 
 def check_names(out: str, mtp: bool) -> None:
-    """The written names against qwen4exp_ref.expected_names, both ways (needs transformers 5.24)."""
+    """The written names against qwen4exp_ref.expected_names, both ways (needs transformers at its pin)."""
     r = ref()
     with open(os.path.join(out, "config.json"), encoding="utf-8") as f:
         raw = json.load(f)
@@ -388,7 +428,7 @@ def check_names(out: str, mtp: bool) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("out")
-    ap.add_argument("--form", choices=("ours",), required=True)
+    ap.add_argument("--form", choices=("ours", "bf16"), required=True)
     ap.add_argument("--tokenizer", required=True, help="the original snapshot's small files (tokenizer.json, config.json, ...)")
     ap.add_argument("--config", help="the original's config.json (default: <tokenizer>/config.json)")
     ap.add_argument("--layers", type=int, default=4)

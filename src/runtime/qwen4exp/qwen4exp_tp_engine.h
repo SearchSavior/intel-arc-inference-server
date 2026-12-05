@@ -1,5 +1,8 @@
 #pragma once
 #include <array>
+#include <atomic>
+#include <deque>
+#include <mutex>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -16,6 +19,7 @@
 #include "loader/qwen4exp_loader.h"
 #include "runtime/capture.h"
 #include "runtime/control.h"
+#include "runtime/kv_pool.h"
 #include "runtime/buffer_sizes.h"   // KvCache
 #include "runtime/qwen4exp/qwen4exp_buffers.h"
 #include "runtime/qwen4exp/qwen4exp_capture.h"   // MtpBinding
@@ -56,12 +60,17 @@
 // cross-device event between the two lists); the host merges the two winners. A plain step is verify(0) + commit (the
 // GDN slots), as on one card.
 //
-// the DFlash drafter (`drafter`, in place of the head; whole on card 1, its target the full int8 head
-// card 1 also holds - the caller builds it from both halves): the verify lists at M = 1..4 without the head's KV pass,
-// card 1's also writing the drafter's taps (the mean of H's four streams after each tap layer - H is replicated, so
-// card 1 alone taps every layer); draft_tap runs the drafter on card 1 and its drafts go into both Controls; commit
-// projects the committed rows into the drafter's ring (deferred into the next draft's submit); the prefill taps the
-// prompt's last window() positions on card 1 a chunk at a time and projects them; the snapshots carry the ring.
+// the DFlash drafter (`drafter`, in place of the head; split, dflash::DFlashDrafter::attach_split: its layers, ring and
+// taps on card 0, its rerank over the full int8 head and its selector on card 1 - the caller builds the head from both
+// halves): the verify lists at M = 1..4 without the head's KV pass, card 0's also writing the drafter's taps (the mean
+// of H's four streams after each tap layer - H is replicated, so card 0 alone taps every layer); draft_tap runs the
+// drafter's layers on card 0, then its head on card 1, and its drafts go into both Controls; commit projects the
+// committed rows into the drafter's ring on card 0 (deferred into the next draft's submit); the prefill taps the
+// prompt's last window() positions on card 1 (its rows of the gated residuals split by rows) into a staging there,
+// copies each chunk's rows into card 0's prefill scratch in one copy and projects them there; the snapshots carry the
+// ring. Several requests: a drafter session each (its ring, taps, control block and lists on both cards;
+// TapDrafter::add_turn_sessions), attached as a pair of Controls a request (request r selected, its control_block(0)
+// and (1)); every drafter call selects the calling request's session under run_mu_.
 //
 // The 16-row verify list (prompt lookup's long runs, Qwen4ExpEngine's contract): each card's list at 16 rows - its
 // halves at the card's shapes, the replicated rows as one card's 16-row list - over its own two crossings (landings laid
@@ -80,6 +89,16 @@
 // bounded wait on both; the prompt's last row runs prefill_head_tp on both cards and the host merges the two heads as a
 // decode step's. Leaves pos += ids.size() and the first generated id pending, the state decode continues from (to the
 // prefill's cosine bar against decode's fill, not bitwise: the K halves are summed apart).
+//
+// Several requests (model.desc.seqs 2..kMaxSeqs, b70-serve --parallel tp --max-num-seqs): each request its own pair of
+// cards' state - Card (buffers, Control, crossings, lists), the head's buffers and draft event, its CPU route (one
+// CPU pool) and staged PLE rows, its iteration's bookkeeping - and every call acts on the selected request (select;
+// bind for a thread), as Qwen4ExpEngine's requests. Their KV is one page pool a card (Qwen4ExpEngine's KV page pool:
+// each card's half of the K / V heads, the indexer keys whole, the head's on card 1), one host runtime::KvPool for both,
+// so a request's page table is the same on both cards (read_page_table). Two requests' lists never run on the cards at
+// once (each pair's crossings spin on the other card): a step, a draft chain and a prompt hold run_mu_, so requests on
+// their own threads take turns a step at a time; reset and the snapshot calls hold it too (reset releases a waiting
+// prompt list, the snapshots share the copy lists), so they never run beside another request's prompt.
 namespace runtime::qwen4exp {
 
 struct Q4TpPrefillState;   // runtime/qwen4exp/qwen4exp_tp_prefill.cc
@@ -100,6 +119,21 @@ class Qwen4ExpTpEngine {
   ~Qwen4ExpTpEngine();
   Qwen4ExpTpEngine(const Qwen4ExpTpEngine&) = delete;
   Qwen4ExpTpEngine& operator=(const Qwen4ExpTpEngine&) = delete;
+
+  // The request every other call acts on (0 after construction); bind(seq): the calling thread's calls act on `seq`.
+  void select(uint32_t seq);
+  uint32_t selected() const { return seq_; }
+  void bind(uint32_t seq);
+  uint32_t seqs() const { return uint32_t(seqs_.size()); }
+  // The KV page pool (0 pages: one request): Qwen4ExpEngine's calls.
+  uint32_t kv_pool_pages() const { return pool_ ? pool_->pages_total() : 0; }
+  uint32_t pages_free() const;
+  uint32_t pages_held(uint32_t seq) const;
+  // The bound / selected request's pages up to position `upto` (b70-serve's scheduler takes them before a prompt
+  // chunk or a step writes there): false - nothing taken - when the free pages do not cover them.
+  bool take_pages(uint32_t upto);
+  std::vector<uint32_t> pool_pages_of(uint32_t seq) const;
+  std::vector<uint32_t> read_page_table(uint32_t card, uint32_t seq);
 
   void reset();
   // reset() and the expert tier back to the load's: the prefill scratch's lent experts as the load left them
@@ -138,8 +172,8 @@ class Qwen4ExpTpEngine {
   // --n-gram-location ssd: Qwen4ExpEngine's (one staging both cards read, card 0's ids compared).
   void check_ple_ids(bool on) { ple_check_ = on; }
   std::pair<uint64_t, uint64_t> ple_id_checks() const { return {ple_checked_, ple_mismatched_}; }
-  // The host-memory experts on the CPU (null: not asked for, or none in host memory) - b70-serve's in-place switch.
-  CpuExperts* cpu_experts() { return cpu_.get(); }
+  // The selected request's host-memory experts on the CPU (null: not asked for, or none in host memory).
+  CpuExperts* cpu_experts() { return q().cpu.get(); }
 
   // --- prefill (b70_qwen4exp_prefill) ---------------------------------------------------------------
   // Runs `ids` from pos in chunks of `chunk` (0 = prefill_chunk(ids.size())) on both cards, then the head on the last
@@ -192,14 +226,14 @@ class Qwen4ExpTpEngine {
   float* host_rows(size_t floats);
   // MTP: on iff the model was loaded with its head.
   static constexpr uint32_t kMaxDraft = runtime::qwen4exp::kMaxDraft;
-  bool mtp() const { return mtp_ != nullptr; }
+  bool mtp() const { return q().mtp != nullptr; }
   uint32_t max_verify_k() const;
   // `more(i, p)` (greedy; Qwen4ExpEngine::draft's): p merged from the two halves' softmax max and
   // normaliser; false stops drafting there.
   void draft(uint32_t k, const std::function<uint32_t(uint32_t i)>& pick = {},
              const std::function<bool(uint32_t i, float p)>& more = {});
   bool draft_probs() const { return mtp(); }
-  const std::vector<uint32_t>& draft_ids() const { return draft_ids_; }
+  const std::vector<uint32_t>& draft_ids() const { return q().draft_ids; }
   void verify(uint32_t k);
   const uint32_t* verify_ids() const;
   // The 16-row list: verify(kWideK) checks 15 drafts set by set_draft_input (i up to kWideK - 1), verify_ids() then
@@ -232,7 +266,11 @@ class Qwen4ExpTpEngine {
   bool tap_samples() const { return drafter_ && drafter_->samples(); }
   uint64_t drafter_key() const { return drafter_ ? drafter_->key() : 0; }
   const l0::Mem& control_block(uint32_t card) const;   // card 1's: the drafter's draft list binds it
-  size_t drafter_bytes() const;   // the drafter's weights, buffers and prompt tap staging on card 1
+  size_t drafter_bytes() const;   // the drafter's weights and buffers (both cards) and its prompt tap staging (card 1)
+  // Card `card`'s device bytes in tp_plan's terms: its model half, every request's KV and decode state (buffers,
+  // crossings, the head's on card 1) and with several requests the card's KV page pool once. Not the prefill scratch
+  // (prepare_prefill holds it to the plan itself) nor the drafter (drafter_bytes(), both cards).
+  MemoryComponents memory_use(uint32_t card) const;
 
  private:
   struct Card;
@@ -242,9 +280,9 @@ class Qwen4ExpTpEngine {
   void profile_report_tp(size_t ids, double wall_ms);   // B70_PREFILL_PROFILE: each card's kernel time of a prefill
   void require_mtp(const char* what) const;
   void require_spec(const char* what) const;   // the head or the drafter
-  bool spec_on() const { return mtp_ != nullptr || drafter_ != nullptr; }
-  // n staged tap rows at `staging` (card 1, [row][tap][hidden]) at positions pos .. pos + n - 1 into the drafter's
-  // ring, 8 rows a replay of its projection list (the prefill calls it).
+  bool spec_on() const { return q().mtp != nullptr || drafter_ != nullptr; }
+  // n staged tap rows at `staging` (on card 0, [row][tap][hidden]) at positions pos .. pos + n - 1 into the
+  // drafter's ring, 8 rows a replay of its projection list (the prefill calls it where the wide projection is not built).
   void drafter_project(const void* staging, uint32_t pos, uint32_t n);
   void flush_projection();   // a deferred commit's projection, now (card 1)
   void step_plain();    // one decode step: both cards' M = 1 lists
@@ -259,42 +297,87 @@ class Qwen4ExpTpEngine {
   void expert_check();
   CapturedStep build_card(uint32_t r, ProfileEvents* prof, const CpuExperts* cpu = nullptr);
 
+  // Several requests: the selected request's pages up to `upto` taken, their entries written to both cards' tables;
+  // its snapshot runs of [begin, end) (one card's host layout) through its table.
+  void need_pages(uint32_t upto, const char* what);
+  std::vector<SnapRun> kv_runs_of(uint32_t begin, uint32_t end) const;
+
   loader::Q4LoadedModel model_;
   uint32_t max_len_;
   Q4TpOptions opt_;
-  // before cards_ - their lists wait on its events and read its host buffers, so it is destroyed after them.
-  std::unique_ptr<CpuExperts> cpu_;
-  // --n-gram-location ssd: the staged PLE rows both cards' gathers read (before cards_: destroyed after their lists), the
-  // prompt chunks' slots (host; lazy)
-  std::unique_ptr<Q4PleStage> ple_;
-  std::unique_ptr<l0::SyncEvent> ple_ready_;   // the event both cards' lists wait on before the gather
+  // the prompt chunks' staged PLE rows (--n-gram-location ssd; host; lazy)
   [[=gs::Outside("--n-gram-location ssd: the prompt chunks' staged PLE rows, host memory outside the device plan")]]
   std::vector<std::unique_ptr<l0::Mem>> ple_chunks_;
   bool ple_check_ = false;
   uint64_t ple_checked_ = 0, ple_mismatched_ = 0;
-  std::array<std::unique_ptr<Card>, 2> cards_;
+  // Several requests: the cards' descriptors the pools are laid out for, each card's KV page pool (before seqs_: the
+  // lists bind it), the host pool and its lock.
+  std::deque<model::Qwen4ExpDesc> card_descs_;
+  std::vector<std::unique_ptr<Qwen4ExpPool>> pools_;
+  std::optional<KvPool> pool_;
+  mutable std::mutex pool_mu_;
+  static constexpr uint32_t kNoVerify = ~0u;
+  // A request: its cards, the head's buffers, binding and draft event, the iteration's bookkeeping.
+  struct Seq {
+    uint32_t index = 0;    // its sequence in the KV page pool
+    // several requests: its cards' buffers' group in each card's lend (Q4LendState::add_request; kNoGroup: the card
+    // lends nothing), and whether they hold lent experts now (from its reset until its next call that uses them)
+    std::vector<uint32_t> lend_group;
+    bool lent = false;
+    uint32_t kv_end = 0;   // several requests: the positions [0, kv_end) it may have written since its reset
+    // before cards - their lists wait on its events and read its host buffers, so it is destroyed after them.
+    std::unique_ptr<CpuExperts> cpu;
+    // --n-gram-location ssd: the staged PLE rows both cards' gathers read (before cards: destroyed after their lists)
+    std::unique_ptr<Q4PleStage> ple;
+    std::unique_ptr<l0::SyncEvent> ple_ready;   // the event both cards' lists wait on before the gather
+    std::array<std::unique_ptr<Card>, 2> cards;
+    bool broken = false;
+    std::vector<uint32_t> draft_ids;
+    std::unique_ptr<Qwen4ExpMtpBuffers> mtp;   // the head's buffers on card 1
+    MtpBinding mtp_bind;
+    std::unique_ptr<l0::SyncEvent> draft_ev;
+    uint32_t verify_k = kNoVerify, verify_pos = 0, last_verify_m = 0;
+    bool rings = false;       // the last verify was a wide-form list: its commit runs the commit list
+    uint32_t wide_x0 = 0;     // its row 0 id (the commit list's PLE ring reads wide_cur[0])
+    l0::CmdList* df_pending = nullptr;   // a deferred commit's projection list
+    [[=gs::Outside("pinned host memory: outside the device plan")]] std::unique_ptr<l0::Mem> host_rows;
+  };
+  std::vector<std::unique_ptr<Seq>> seqs_;
+  uint32_t seq_ = 0;   // the selected request
+  Seq& q() const { return *seqs_[bound_serial_ == serial_ ? bound_seq_ : seq_]; }
+  // bind()'s, a thread each: the engine by a serial no later engine reuses (an address can be: a thread that bound a
+  // destroyed engine would read a stale request in an engine built at the same address)
+  static thread_local uint64_t bound_serial_;
+  static thread_local uint32_t bound_seq_;
+  static inline std::atomic<uint64_t> serials_{0};
+  const uint64_t serial_ = ++serials_;
+  // held by every call that runs lists on both cards (a step, a draft chain, a prompt), by reset and the snapshot
+  // calls: one request's at a time (recursive: a prompt's block hooks save from inside it)
+  std::recursive_mutex run_mu_;
+  // the drafter for the calling request: run_mu_ held, its session selected
+  std::unique_lock<std::recursive_mutex> df_use() {
+    std::unique_lock lock(run_mu_);
+    drafter_->select(q().index);
+    return lock;
+  }
+  static constexpr uint32_t kNoGroup = 0xFFFFFFFFu;
+  // Several requests: the selected request's buffers back from the expert tier, zeroed (before a call that uses them),
+  // and lent to it again (after its reset), under run_mu_ (the table rows change under no step).
+  void claim();
+  void lend_idle();
   SideThread side_;   // card 1's executes
-  bool broken_ = false;
   size_t words_checked_ = 0;
   double last_tok_per_s_ = 0.0, last_gen_ms_ = 0.0;
   BlockHook block_hook_;
-  std::vector<uint32_t> draft_ids_;
-  // the head's buffers on card 1, its binding, the draft steps' event, the iteration's bookkeeping.
-  std::unique_ptr<Qwen4ExpMtpBuffers> mtp_;
-  MtpBinding mtp_bind_;
-  std::unique_ptr<l0::SyncEvent> draft_ev_;
-  static constexpr uint32_t kNoVerify = ~0u;
-  uint32_t verify_k_ = kNoVerify, verify_pos_ = 0, last_verify_m_ = 0;
   bool wide_ = false;        // the 16-row list is built
   bool eight_ = false;       // the 8-row lists are built
-  bool rings_ = false;       // the last verify was a wide-form list: its commit runs the commit list
-  TapDrafter* drafter_ = nullptr;      // on card 1, borrowed
-  l0::CmdList* df_pending_ = nullptr;  // a deferred commit's projection list
-  // the prefill's tap staging on card 1: the drafter's window() rows of [taps][hidden] bf16
+  TapDrafter* drafter_ = nullptr;      // split over the cards (layers on card 0), borrowed
+  // the prefill's tap staging on card 1: the drafter's window() rows of [taps][hidden] bf16. Each chunk's rows go to
+  // card 0 by card 1's copy engine writing card 0's memory: 4.3 ms for 1,639 rows, where card 0 reading card 1's took
+  // ~23 ms; card 1's walk writing its taps straight into card 0's memory cost the walk 123 ms of a 4,505-id prompt
+  // (858 -> 981 ms of kernels).
   [[=gs::Outside("the drafter's prompt tap staging: the plan's drafter term counts it")]]
   std::unique_ptr<l0::Mem> df_staging_;
-  uint32_t wide_x0_ = 0;     // its row 0 id (the commit list's PLE ring reads wide_cur[0])
-  [[=gs::Outside("pinned host memory: outside the device plan")]] std::unique_ptr<l0::Mem> host_rows_;
   // One one-card snapshot run's pieces on the cards: (card, device pointer, host offset within the run, bytes).
   struct Piece {
     uint32_t card;

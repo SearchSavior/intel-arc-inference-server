@@ -170,8 +170,11 @@ void require(bool ok, const std::string& what) {
 // card's vocabulary half and whose argmax is tp.cl's (the host merges the two cards' winners).
 // `TpVerifyTaps` is build_tp_verify_taps' - the TP walk at M rows over a tap drafter's GDN slots, the taps
 // copied from the card's own (folded) residual, no MTP head.
+// `TpRows` is build_tp_rows' - Rows' list on a TP card (the TP walk with the per-sequence sites bound to their row
+// builds, the head's KV fill at its own shapes); `TpDraftRows` is build_tp_draft_rows' - DraftRows' walk with
+// TpDraft's tail (the card's vocabulary half, tp.cl's argmax).
 enum class Mode { Plain, Verify, Draft, Stage, StageVerify, StageDraft, VerifyTaps, StageVerifyTaps, Rows, DraftRows, Tp,
-                  TpVerify, TpDraft, TpVerifyTaps, GdnFlush };
+                  TpVerify, TpDraft, TpVerifyTaps, GdnFlush, TpRows, TpDraftRows };
 
 class Capture {
  public:
@@ -261,6 +264,25 @@ class Capture {
     sb_.hctl = dr.hctl;
     sb_.pages = dr.pages;
   }
+  // one TP card's row list at M rows (the binding's head buffers, or none).
+  Capture(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b, const BatchRowsBind& br, const TpLink& link,
+          uint32_t cap_m, ProfileEvents* prof = nullptr)
+      : Capture(ctx, m, b, nullptr, prof, cap_m, br.mtp, Mode::TpRows) {
+    br_ = &br;
+    tp_ = &link;
+    sb_.control = br.control;
+    sb_.hctl = br.hctl;
+    sb_.pages = br.pages;
+  }
+  // one TP card's row draft list at M rows.
+  Capture(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b, const MtpBuffers& mtp,
+          const DraftRowsBind& dr, const TpLink& link, uint32_t cap_m)
+      : Capture(ctx, m, b, nullptr, nullptr, cap_m, &mtp, Mode::TpDraftRows) {
+    dr_ = &dr;
+    tp_ = &link;
+    sb_.hctl = dr.hctl;
+    sb_.pages = dr.pages;
+  }
 
   // the test / probe override of runtime::gemv_kind (runtime/gemv_kind.h).
   // the test / probe override of the verify-attention rule (runtime/verify_attn.h).
@@ -291,9 +313,13 @@ class Capture {
       check_taps();
     else if (mode_ == Mode::Rows)
       check_rows();
-    else if (mode_ == Mode::Tp)
+    else if (mode_ == Mode::TpRows) {
       check_tp();
-    else if (mode_ == Mode::TpVerify || mode_ == Mode::TpDraft) {
+      check_rows();
+      if (mtp_) check_tp_head();
+    } else if (mode_ == Mode::Tp)
+      check_tp();
+    else if (mode_ == Mode::TpVerify || mode_ == Mode::TpDraft || mode_ == Mode::TpDraftRows) {
       check_tp();
       check_mtp();
       check_tp_head();
@@ -305,7 +331,7 @@ class Capture {
     if (mode_ == Mode::StageDraft)
       require(stage_ != nullptr && stage_->has_head(d_),
               "a stage's draft list runs on the device that holds the head");
-    if (mode_ == Mode::Draft || mode_ == Mode::StageDraft || mode_ == Mode::DraftRows || mode_ == Mode::TpDraft) {
+    if (mode_ == Mode::Draft || mode_ == Mode::StageDraft || draft_rows() || mode_ == Mode::TpDraft) {
       layer_ = head_layer();
       draft();
       if (prob_) draft_prob();
@@ -372,7 +398,7 @@ class Capture {
       layer_ = head_layer();
       head_kv_fill(hh());
     }
-    if (mode_ == Mode::Rows && mtp_) {
+    if (rows() && mtp_) {
       // the rows' hidden saved (each slot's commit takes its row's from there), then every row's head input
       // gathered - its slot's h_{pos-1} at a run's first row, the saved row before it otherwise (capture.h,
       // build_rows) - and the head's KV fill over them.
@@ -399,9 +425,13 @@ class Capture {
     require(mode_ != Mode::TpVerify || step_.kernel_count == tp_verify_launches(d_),
             "the TP verify list has " + std::to_string(step_.kernel_count) + " launches, not tp_verify_launches()'s " +
                 std::to_string(tp_verify_launches(d_)));
-    require(mode_ != Mode::Rows || step_.kernel_count == rows_launches(d_, mtp_ != nullptr) + split_launches_,
+    require(mode_ != Mode::TpRows || step_.kernel_count == tp_rows_launches(d_, mtp_ != nullptr, kCapM) + split_launches_,
+            "the TP row list has " + std::to_string(step_.kernel_count) + " launches, not tp_rows_launches()'s " +
+                std::to_string(tp_rows_launches(d_, mtp_ != nullptr, kCapM)) + " (+ " +
+                std::to_string(split_launches_) + " for the attention's 8-row groups)");
+    require(mode_ != Mode::Rows || step_.kernel_count == rows_launches(d_, mtp_ != nullptr, kCapM) + split_launches_,
             "the row list has " + std::to_string(step_.kernel_count) + " launches, not rows_launches()'s " +
-                std::to_string(rows_launches(d_, mtp_ != nullptr)) + " (+ " + std::to_string(split_launches_) +
+                std::to_string(rows_launches(d_, mtp_ != nullptr, kCapM)) + " (+ " + std::to_string(split_launches_) +
                 " for the attention's halves and the MoE union's combine)");
 
     require(gdn == d_.gdn_layers && fa == d_.fa_layers,
@@ -451,8 +481,8 @@ class Capture {
              : std::vector<std::string>{pg(kernels::attn_v2_variant(kCapM, DecodeBuffers::kAttnV2Blocks, d_.fa_q_heads, d_.fa_kv_heads))};
     // a row list binds the `_ROWS` pair (attn_pair_rows), not the production one - which at M = 5..8 over
     // int8 KV nothing builds (B70_KV8's decode block stops at M = 4).
-    if (mode_ == Mode::Rows)
-      attn_bins = {pg(kernels::attn_v2_rows_variant(attn_rows_group(), rows_blocks(), kv8_, d_.fa_q_heads,
+    if (rows())
+      attn_bins = {pg(kernels::attn_v2_rows_variant(attn_rows_group(d_), rows_blocks(), kv8_, d_.fa_q_heads,
                                                     d_.fa_kv_heads))};
     // the 16- and 32-row lists' attention on DPAS (attn_pair_rows), partials for 32 rows and paged.
     if (rows_dpas()) {
@@ -460,9 +490,11 @@ class Capture {
                                                                                    d_.fa_kv_heads)));
       attn_bins.push_back(pg(kernels::attn_v2_rows_variant(DecodeScratchDims::kM, rows_blocks(), kv8_, d_.fa_q_heads,
                                                          d_.fa_kv_heads)));
+      // its partials: ROWS_W (32) rows at the list's key blocks, the padding rows' too
       require(sb_.pages != nullptr && br_->seqs > 0 &&
-                  b_.attn_part.size() >= DecodeScratchDims::sizes(b_.max_len, d_, DecodeScratchDims::kWideRowsM).attn_part,
-              "a row list past 8 rows needs the paged KV, its sequence count and the partials of 32 rows");
+                  b_.attn_part.size() >= size_t(d_.fa_q_heads) * rows_blocks() * DecodeScratchDims::kWideRowsM *
+                                             (Qwen35::kFaHeadDim + 2) * kFp32,
+              "a row list on DPAS needs the paged KV, its sequence count and the partials of 32 rows");
     }
     // attn_part is sized by DecodeScratchDims::sizes: v2's fixed 32 blocks per row (64 rows only on an engine
     // that builds the deep lists).
@@ -473,8 +505,7 @@ class Capture {
     // an M >= 2 list of v2 binds attn_verify_dpas + the v2 binary's reduce where the measured rule
     // (runtime/verify_attn.h) says so; M = 1 and the row builds never switch.
     {
-      const bool rows = mode_ == Mode::Rows;
-      vattn_ = !rows
+      vattn_ = !rows()
                    ? verify_attn_kind(kCapM, vattn_keys_, kv8_, d_.fa_q_heads, d_.fa_kv_heads, opt_.force_attn)
                    : VerifyAttn::V2;
       if (vattn_ == VerifyAttn::Dpas) {
@@ -570,7 +601,8 @@ class Capture {
     // the one-card wide list (DecodeScratchDims::kWideM rows) needs no slot a row - it binds the
     // DEFERRED GDN build, which keeps the state once whatever M.
     // the deep lists (32 / 64 rows) too, with the chain's scratch.
-    require(kCapM <= mtp_->slots ||
+    // a row draft list's rows are sequences, not GDN states (a TP pair's up to kTpDraftRows).
+    require(kCapM <= mtp_->slots || mode_ == Mode::TpDraftRows ||
                 ((kCapM == DecodeScratchDims::kWideM || (deep() && sb_.gdn_x && sb_.conv_x)) && mode_ == Mode::Verify &&
                  sb_.gdn_pend),
             "an MTP verify list has at most MtpBuffers::slots rows (the wide and deep lists: the deferred GDN build)");
@@ -582,10 +614,10 @@ class Capture {
             "a draft list is M = 1 with draft index < kMaxK");
     // a row draft list - its table, Control, rows and logits; the main cache's form. a MoE
     // head too (Ornith's: moe.cl routes each row on its own, the head's route rows its layer slot's M rows).
-    require(mode_ != Mode::DraftRows ||
+    require(!draft_rows() ||
                 (dr_ != nullptr && dr_->hctl && dr_->head_rows && dr_->dh && dr_->logits &&
                  stage_ == nullptr),
-            "a row draft list needs its head Control, row table, hidden rows and logits rows (one card)");
+            "a row draft list needs its head Control, row table, hidden rows and logits rows (one card or a TP card)");
     // an engine with sequence slots holds every further sequence's kSlots states after them.
     require(mtp_->gdn_spec.size() ==
                 gdn_state_stride() * d_.gdn_layers * ((mtp_->slots - 1) + size_t(mtp_->slots) * (mtp_->seqs - 1)),
@@ -611,8 +643,8 @@ class Capture {
   void attn_pair(void* ctrl, const KvLayer& kv, const model::ModelDesc& ad) {
     // the main layers' pair over the row table (a row list's head runs none); a row draft list's
     // head over its own table.
-    if (mode_ == Mode::Rows || mode_ == Mode::DraftRows) {
-      attn_pair_rows(ctrl, kv);
+    if (rows() || draft_rows()) {
+      attn_pair_rows(ctrl, kv, ad);
       return;
     }
     require(&ad == &d_ || vattn_ == VerifyAttn::V2, "the head's attention runs v2 (its lists are M = 1)");
@@ -706,7 +738,7 @@ class Capture {
     // The head's KV fill: its buffers in the main cache's form and length, its table and Control, the gather.
     require(m_.mtp != nullptr, "a row list with the head needs the loaded MTP head");
     require(mtp_->max_len == b_.max_len && mtp_->kv_lay.form == b_.kv_lay.form && mtp_->kv_lay.layers == 1 &&
-                mtp_->kv_lay.layer_rows() == kv_stride_,
+                mtp_->kv_lay.layer_rows() == head_kv_stride(),
             "the head's KV is not one layer of the main cache's form and length");
     require(br_->head_rows != nullptr && br_->hctl != nullptr && br_->gctl != nullptr && br_->table != nullptr &&
                 br_->saved != nullptr && br_->hin != nullptr,
@@ -804,6 +836,20 @@ class Capture {
   // chunk a sequence at most (grid dimension 2; a chunk past the table's returns).
   void gdn_step_rows(uint32_t layer, uint32_t g) {
     const bool wide = kCapM > DecodeScratchDims::kM;
+    if (wide) {   // the 16- and 32-row build's prep launch first (gdn_step.cl, GDN_PREP), its words after the qkv rows
+      l0::Kernel& p = kernel(kernels::gdn_step_rows_wide_variant(d_.gdn_layers, d_.gdn_k_heads, d_.gdn_v_heads),
+                             "gdn_rows_prep", kWgGdn);
+      p.arg_ptr(0, ctrl());
+      p.arg_ptr(1, b_.partials.ptr());
+      p.arg_ptr(2, b_.ab_out.ptr());
+      p.arg_ptr(3, small_of(layer).gdn.ptr());
+      p.arg_ptr(4, ring0() + size_t(g) * conv_ring_stride());
+      p.arg_ptr(5, (br_->ring_pool ? static_cast<const uint8_t*>(br_->ring_pool) : ring0()) +
+                       size_t(g) * conv_ring_stride());
+      p.arg_ptr(6, br_->rows);
+      p.arg_ptr(7, gdn_prep());
+      launch(p, d_.gdn_k_heads, DecodeScratchDims::kWideRowsM);
+    }
     const std::string v = kernels::gdn_step_rows_variant(kCapM, d_.gdn_layers, d_.gdn_k_heads, d_.gdn_v_heads);
     l0::Kernel& k = kernel(wide ? kernels::gdn_step_rows_wide_variant(d_.gdn_layers, d_.gdn_k_heads, d_.gdn_v_heads)
                            : br_->pend ? kernels::gdn_step_rows_defer_variant(kCapM, d_.gdn_layers, d_.gdn_k_heads,
@@ -826,12 +872,25 @@ class Capture {
     if (br_->pend)
       k.arg_ptr(10, static_cast<uint8_t*>(br_->pend) +
                         size_t(g) * kernels::gdn_pend_layer_bytes(d_.gdn_k_heads, d_.gdn_v_heads));
+    if (wide) k.arg_ptr(11, gdn_prep());   // the prep launch's words (above)
     launch(k, d_.gdn_v_heads, kGdnStateChunks, wide ? br_->seqs : 1);
   }
+  // the wide row step's prep words (gdn_step.cl GDN_PREP: qf, kf, the head scalars, v) in `partials` past the qkv||z
+  // rows it reads - free until out_proj writes there after the step.
+  uint8_t* gdn_prep() {
+    const size_t qkvz = size_t(DecodeScratchDims::kWideRowsM) * d_.shape(LinearId::QkvZ).N * kFp32;
+    const size_t words = size_t(DecodeScratchDims::kWideRowsM) *
+                         (2 * size_t(d_.gdn_k_heads) * Qwen35::kGdnHeadDim + 2 * d_.gdn_v_heads) +
+                         size_t(DecodeScratchDims::kWideRowsM) * d_.gdn_v_heads * Qwen35::kGdnHeadDim / 2;
+    require(b_.partials.size() >= qkvz + words * kFp32, "the wide row step's GDN prep words do not fit in partials");
+    return static_cast<uint8_t*>(b_.partials.ptr()) + qkvz;
+  }
 
-  // attn_prep's (or attn_prep_kv8's) row build over one KV layer; `s1` the MTP head's QKV_S 1 build.
-  void attn_prep_rows(void* ctrl, const void* fa_small, const KvLayer& kv, bool s1, void* rows) {
-    l0::Kernel& k = kernel(pg(kernels::attn_prep_rows_variant(kCapM, s1, kv8_, d_.fa_q_heads, d_.fa_kv_heads)),
+  // attn_prep's (or attn_prep_kv8's) row build over one KV layer; `s1` the MTP head's QKV_S 1 build. `ad`: the
+  // descriptor whose heads the cache holds (the walk's, or the MTP head's own under TP).
+  void attn_prep_rows(void* ctrl, const void* fa_small, const KvLayer& kv, bool s1, void* rows,
+                      const model::ModelDesc& ad) {
+    l0::Kernel& k = kernel(pg(kernels::attn_prep_rows_variant(kCapM, s1, kv8_, ad.fa_q_heads, ad.fa_kv_heads)),
                            kv8_ ? "attn_prep_kv8" : "attn_prep", kWgAttn);
     k.arg_ptr(0, ctrl);
     k.arg_ptr(1, b_.partials.ptr());
@@ -848,7 +907,7 @@ class Capture {
     }
     k.arg_ptr(i++, rows);
     if (sb_.pages) k.arg_ptr(i, sb_.pages);
-    launch(k, d_.fa_q_heads + d_.fa_kv_heads, kCapM);
+    launch(k, ad.fa_q_heads + ad.fa_kv_heads, kCapM);
   }
 
   // Decode attention v2's row build (bf16 or its kv8 twin): the layer's whole cache, each group at its slot's base.
@@ -862,23 +921,23 @@ class Capture {
   // each run bitwise the one-sequence DPAS verify of its rows - writing the groups' partials, the padding rows' too
   // (attn_verify_dpas.cl, BATCH_ROWS). The 8 v2 launches an 8-row group ran one after another were 21 of the 32-row
   // step's 76 ms at depth 4096.
-  bool rows_dpas() const { return mode_ == Mode::Rows && kCapM > DecodeScratchDims::kM; }
+  bool rows_dpas() const { return rows() && (kCapM > DecodeScratchDims::kM || br_->dpas); }
   // the row lists' key blocks a run (BatchRowsBind::attn_blocks); every other list kAttnV2Blocks.
   uint32_t rows_blocks() const {
-    return mode_ == Mode::Rows && br_->attn_blocks ? br_->attn_blocks : DecodeBuffers::kAttnV2Blocks;
+    return rows() && br_->attn_blocks ? br_->attn_blocks : DecodeBuffers::kAttnV2Blocks;
   }
-  uint32_t attn_rows_group() const {
+  uint32_t attn_rows_group(const model::ModelDesc& ad) const {
     if (rows_dpas()) return DecodeScratchDims::kM;   // the DPAS launch's groups (its reduce needs no q SLM)
-    const size_t gqa = d_.fa_q_heads / d_.fa_kv_heads, wave = 16;
+    const size_t gqa = ad.fa_q_heads / ad.fa_kv_heads, wave = 16;
     uint32_t mh = kCapM;
     while (mode_ == Mode::Rows && mh % 2 == 0 && mh * gqa * (Qwen35::kFaHeadDim + 2 * wave) * kFp32 > 65536) mh /= 2;
     return mh;
   }
-  void attn_pair_rows(void* ctrl, const KvLayer& kv) {
-    const uint32_t mh = attn_rows_group();
+  void attn_pair_rows(void* ctrl, const KvLayer& kv, const model::ModelDesc& ad) {
+    const uint32_t mh = attn_rows_group(ad);
     const uint32_t T = rows_blocks();
-    const std::string v = pg(kernels::attn_v2_rows_variant(mh, T, kv8_, d_.fa_q_heads, d_.fa_kv_heads));
-    const size_t q_row = size_t(d_.fa_q_heads) * Qwen35::kFaHeadDim;
+    const std::string v = pg(kernels::attn_v2_rows_variant(mh, T, kv8_, ad.fa_q_heads, ad.fa_kv_heads));
+    const size_t q_row = size_t(ad.fa_q_heads) * Qwen35::kFaHeadDim;
     if (rows_dpas()) {
       require(mh == DecodeScratchDims::kM, "the row lists' DPAS attention writes groups of 8 rows");
       l0::Kernel& k = kernel(kernels::kv_paged(kernels::attn_verify_dpas_rows_variant(T, kv8_, d_.fa_q_heads,
@@ -905,7 +964,7 @@ class Capture {
       split_launches_ += r0 > 0 ? (rows_dpas() ? 1 : 2) : 0;
       uint8_t* const table = static_cast<uint8_t*>(rows_table()) + size_t(r0) * kBatchRowWords * 4;
       uint8_t* const part = static_cast<uint8_t*>(b_.attn_part.ptr()) +
-                            (r0 / mh) * size_t(d_.fa_q_heads) * T * mh * (Qwen35::kFaHeadDim + 2) * kFp32;
+                            (r0 / mh) * size_t(ad.fa_q_heads) * T * mh * (Qwen35::kFaHeadDim + 2) * kFp32;
       if (!rows_dpas()) {
         l0::Kernel& k = kernel(v, kv8_ ? "attn_decode_v2_kv8" : "attn_decode_v2", kWgAttn);
         uint32_t i = 0;
@@ -918,7 +977,7 @@ class Capture {
         k.arg_ptr(i++, part);
         k.arg_ptr(i++, table);
         if (sb_.pages) k.arg_ptr(i, sb_.pages);
-        launch(k, d_.fa_kv_heads, DecodeBuffers::kAttnV2Blocks);
+        launch(k, ad.fa_kv_heads, DecodeBuffers::kAttnV2Blocks);
       }
       {
         l0::Kernel& k = kernel(v, kv8_ ? "attn_reduce_v2_kv8" : "attn_reduce_v2", kWgAttn);
@@ -927,7 +986,7 @@ class Capture {
         k.arg_ptr(2, static_cast<uint8_t*>(b_.attn_gate.ptr()) + r0 * q_row * kFp32);
         k.arg_ptr(3, static_cast<uint8_t*>(b_.attn_out.ptr()) + r0 * q_row * kBf16);
         k.arg_ptr(4, table);
-        launch(k, d_.fa_q_heads, mh);
+        launch(k, ad.fa_q_heads, mh);
       }
     }
   }
@@ -941,8 +1000,8 @@ class Capture {
   // The wide and deep lists (16 / 32 / 64 rows, Qwen3.8 one card) bind their bf16 GEMVs' ROWG builds, kRowG
   // rows a group.
   static constexpr uint32_t kRowG = 8;
-  // the 16- and 32-row lists across sequences too.
-  bool wide_rowg() const { return (mode_ == Mode::Verify || mode_ == Mode::Rows) && kCapM >= DecodeScratchDims::kWideM; }
+  // the 16- and 32-row lists across sequences too (one card's and a TP card's).
+  bool wide_rowg() const { return (mode_ == Mode::Verify || rows()) && kCapM >= DecodeScratchDims::kWideM; }
   // a DPAS list's blocks by M (verify_attn_blocks: 8 at M = 8), the probe's count over it.
   uint32_t attn_tgt() const {
     if (vattn_ != VerifyAttn::Dpas) return DecodeBuffers::kAttnV2Blocks;
@@ -1152,14 +1211,17 @@ class Capture {
     // except gate||up under the 2x8 work-group: one slice, and mlp() binds the SiLU's _S1 build. Only the
     // variant, the entry, the work-group and the grid differ. Past 16 rows the int4 rows bind gemm_sm_wide (the
     // same arguments, output and grid; its own work-group).
-    const kernels::SmallMTuning* t = small_m(s.K, s.N, s.S, s.layout);
+    const uint32_t key_s = tp_main() && id == LinearId::GateUp ? kernels::tp_gate_up_s(kCapM, s.S) : s.S;
+    const kernels::SmallMTuning* t = small_m(s.K, s.N, key_s, s.layout);
     if (t)
       require(kernels::gemm_sm_out_s(*t) == s.S || id == LinearId::GateUp,
               "gemm_sm writes another split-K S than the consumer folds (only gate||up's SiLU has an S 1 build)");
     // a row-parallel linear's crossing. The folded form's tp_send is the linear's tail (gemv /
     // gemm_sm TP_FOLD_SEND, kernels::tp_fold_send_variant); the slices form keeps tp_send after it.
     const bool cross = tp_main() && layer != loader::kTopLevel && loader::tp_row_parallel(id);
-    const bool fold_send = cross && tp_->folded;
+    // the 16- and 32-row lists send with tp_send after the linear (their landing's 32 rows; the linears at 32 rows
+    // are gemm_sm_wide, which has no send tail).
+    const bool fold_send = cross && tp_->folded && kCapM <= kernels::kTpMRows;
     if (fold_send)
       require(s.S == tp_s_ && (!t || !t->wg), "the folded tp_send tail is grid split-K at the crossing's " +
                                                    std::to_string(tp_s_) + " slices");
@@ -1210,21 +1272,29 @@ class Capture {
     k.arg(6, tp_->spin_limit);
     launch(k, DecodeBuffers::kNormGroups, kCapM);
   }
+  // a list past the 8-row landing crosses on the 32-row one (TpLink's landing and counters are then those), its wire
+  // in bf16: the 32-row step's sends and folds were 16.0 of its 46.1 ms (8.4 GB/s over 655 KB a crossing).
   std::string tp_cross() const {
-    return kernels::tp_cross_variant(kCapM, d_.hidden, DecodeBuffers::kNormGroups, tp_s_, tp_->folded, tp_->rank);
+    const bool wide = kCapM > kernels::kTpMRows;
+    return kernels::tp_cross_variant(kCapM, d_.hidden, DecodeBuffers::kNormGroups, tp_s_, tp_->folded, tp_->rank,
+                                     wide ? kernels::kTpWideMRows : kernels::kTpMRows, wide && tp_->folded);
   }
   void check_tp() {
     require(tp_ != nullptr && tp_->peer_land && tp_->land && tp_->send_ctr && tp_->fold_ctr && tp_->state &&
                 (!tp_->folded || tp_->own) && tp_->spin_limit != 0 && tp_->rank < model::kTpSize,
             "a TP list needs both landing buffers, the counters, the state words, the spin bound (and the folded "
             "row for the folded form)");
-    // a tap verify list takes up to its slots' rows, and per-launch events (the crossings' share).
-    require(mode_ == Mode::TpVerifyTaps || prof_ == nullptr, "a TP list other than a tap verify list has no profiling "
-            "events");
+    // a tap verify list and a row list take per-launch events (the crossings' share).
+    require(mode_ == Mode::TpVerifyTaps || mode_ == Mode::TpRows || prof_ == nullptr,
+            "a TP list other than a tap verify or row list has no profiling events");
     require(mode_ == Mode::TpVerify       ? kCapM <= MtpBuffers::kSlots
             : mode_ == Mode::TpVerifyTaps ? kCapM <= DecodeBuffers::kM
+            : mode_ == Mode::TpRows       ? kCapM <= DecodeBuffers::kM || kCapM == 16 ||
+                                          kCapM == DecodeScratchDims::kWideRowsM
+            : mode_ == Mode::TpDraftRows  ? kCapM <= kTpDraftRows
                                           : kCapM == 1,
-            "a TP list is M = 1 (an MTP verify list M <= 4, a tap verify list M <= 8)");
+            "a TP list is M = 1 (an MTP verify list M <= 4, a tap verify list M <= 8, a row list M <= 8, 16 or 32, a "
+            "row draft list M <= " + std::to_string(kTpDraftRows) + ")");
     tp_s_ = d_.shape(LinearId::Down).S;
     require(d_.shape(LinearId::OutProj).S == tp_s_ && d_.shape(LinearId::OProj).S == tp_s_,
             "the row-parallel linears of a TP card share one S");
@@ -1245,10 +1315,9 @@ class Capture {
                 b_.x.size() >= M * 2 * h.hidden * kBf16 &&
                 b_.partials.size() >= M * size_t(m_.mtp->qkv.shape.N) * kFp32,
             "the card's decode scratch does not hold the MTP head's " + std::to_string(kCapM) + " rows");
-    if (mode_ == Mode::TpDraft)
-      require(b_.x.size() >= size_t(m_.mtp->down->shape.K) * kBf16 &&
-                  b_.partials.size() >= size_t(m_.mtp->gate_up->shape.N) * kFp32,
-              "the card's decode scratch does not hold the MTP head's intermediate");
+    if (mode_ == Mode::TpDraft || mode_ == Mode::TpDraftRows)
+      require(b_.x.size() >= M * m_.mtp->down->shape.K * kBf16 && b_.partials.size() >= M * m_.mtp->gate_up->shape.N * kFp32,
+              "the card's decode scratch does not hold the MTP head's intermediate at " + std::to_string(kCapM) + " rows");
     require(m_.linears.at({loader::kTopLevel, LinearId::LmHead}).kind == model::WeightKind::Int8,
             "a TP card's draft head is the int8 vocabulary half (loader::load_tp, LmHeadForm::Int8)");
   }
@@ -1258,7 +1327,12 @@ class Capture {
   size_t head_kv_stride() const {
     return size_t(b_.max_len) * hd().fa_kv_heads * Qwen35::kFaHeadDim * (kv8_ ? 1 : kBf16);
   }
-  bool tp_main() const { return mode_ == Mode::Tp || mode_ == Mode::TpVerify || mode_ == Mode::TpVerifyTaps; }
+  bool tp_main() const {
+    return mode_ == Mode::Tp || mode_ == Mode::TpVerify || mode_ == Mode::TpVerifyTaps || mode_ == Mode::TpRows;
+  }
+  // a row list (one card's or a TP card's) and a row draft list (the same).
+  bool rows() const { return mode_ == Mode::Rows || mode_ == Mode::TpRows; }
+  bool draft_rows() const { return mode_ == Mode::DraftRows || mode_ == Mode::TpDraftRows; }
   uint32_t gemv(uint32_t layer, LinearId id, const void* x) { return gemv(layer, id, x, b_.partials); }
 
   // the gemm_sm row this list binds for a shape, or null (gemv / gemv_i8w): the rule
@@ -1583,7 +1657,7 @@ class Capture {
     } else {
       gemv_bf16(layer, LinearId::AB, b_.x.ptr(), b_.ab_out);
     }
-    if (mode_ == Mode::Rows) gdn_step_rows(layer, g); else gdn_step(layer, g);   // the BATCH_ROWS build
+    if (rows()) gdn_step_rows(layer, g); else gdn_step(layer, g);   // the BATCH_ROWS build
     // prep_gated_head(qkvz_partials, gdn_o, gated_w, x_out) - prep.cl,
     // grid (48 v-heads, M), WG 128. `gated_w` is the GDN block's RMSNormGated
     // weight: plain `w`, and bf16 - the kernel takes it as `const ushort*`, so
@@ -1617,8 +1691,8 @@ class Capture {
     // - src/kernels/attn.cl, grid (24 q-heads + 4 kv-heads, M), WG 256.
     // `fa_small` is the layer's FA block (q_norm ‖ k_norm, fp32 1+w) - the same
     // `SmallTensors::gdn` allocation the GDN layers use for their own block.
-    if (mode_ == Mode::Rows)   // the row build over the main rows
-      attn_prep_rows(ctrl(), small_of(layer).gdn.ptr(), kv, false, br_->rows);
+    if (rows())   // the row build over the main rows
+      attn_prep_rows(ctrl(), small_of(layer).gdn.ptr(), kv, false, br_->rows, d_);
     else if (kv8_) {
       // kv8.cl's attn_prep_kv8 - attn_prep's chain, then q rotated (attn_q stays
       // fp32) and K, V rotated and quantised into the int8 rows + scales. Two more args.
@@ -1874,14 +1948,16 @@ class Capture {
   void* ctrl() const { return sb_.control ? sb_.control : b_.control.ptr(); }
   uint8_t* state0() const { return static_cast<uint8_t*>(sb_.gdn_state ? sb_.gdn_state : b_.gdn_state.ptr()); }
   uint8_t* ring0() const { return static_cast<uint8_t*>(sb_.conv_ring ? sb_.conv_ring : b_.conv_ring.ptr()); }
-  // a slot's tap verify list binds its own states too (stage lists keep theirs).
+  // a slot's tap verify list binds its own states too, one card's and a tp card's (stage lists keep theirs).
   uint8_t* spec0() const {
-    return static_cast<uint8_t*>(sb_.gdn_spec && (!tv_ || mode_ == Mode::VerifyTaps) && !gdn_spec_ ? sb_.gdn_spec
-                                                                                                   : spec_mem().ptr());
+    return static_cast<uint8_t*>(
+        sb_.gdn_spec && (!tv_ || mode_ == Mode::VerifyTaps || mode_ == Mode::TpVerifyTaps) && !gdn_spec_
+            ? sb_.gdn_spec
+            : spec_mem().ptr());
   }
   void* hctl() const { return sb_.hctl ? sb_.hctl : mtp_->hctl.ptr(); }
   // The row table decode attention's row build reads: a row list's main rows, a row draft list's head rows.
-  void* rows_table() const { return mode_ == Mode::DraftRows ? dr_->head_rows : br_->rows; }
+  void* rows_table() const { return draft_rows() ? dr_->head_rows : br_->rows; }
   uint8_t* hh() const { return static_cast<uint8_t*>(sb_.hh ? sb_.hh : mtp_->hh.ptr()); }
 
   // what a tap drafter's verify list needs - its slots (one whole gdn_state each, slot 0
@@ -1916,7 +1992,7 @@ class Capture {
   // tap buffer, one device copy per row (5 x M <= 40 on Qwen3.8's drafter; copies are commands, not
   // launches, exactly as the residual tap above).
   void tap_copy(uint32_t site) {
-    const bool rows = mode_ == Mode::Rows && br_->taps;   // a row list beside a drafter
+    const bool rows = this->rows() && br_->taps;   // a row list beside a drafter
     if (mode_ != Mode::VerifyTaps && mode_ != Mode::StageVerifyTaps && mode_ != Mode::TpVerifyTaps && !rows) return;
     l0::Mem& taps = rows ? *br_->taps : *tv_->taps;
     const size_t row = size_t(d_.hidden) * kBf16, n = rows ? br_->tap_layers.size() : tv_->layers.size();
@@ -2049,8 +2125,8 @@ class Capture {
               b_.resid.ptr(), at(h.norms, loader::mtp_norm_off(hd_, loader::kMtpNormInput)), b_.x.ptr());
     head_gemv(h.qkv, b_.x.ptr(), b_.partials.ptr());
     const KvLayer kv = head_kv();
-    if (mode_ == Mode::Rows || mode_ == Mode::DraftRows)   // the head's rows over its own table
-      attn_prep_rows(hctl(), h.fa.ptr(), kv, true, mode_ == Mode::Rows ? br_->head_rows : dr_->head_rows);
+    if (rows() || draft_rows())   // the head's rows over its own table
+      attn_prep_rows(hctl(), h.fa.ptr(), kv, true, rows() ? br_->head_rows : dr_->head_rows, hd_);
     else if (kv8_) {   // the head's KV in the main cache's form
       l0::Kernel& k = kernel(pg(kernels::attn_prep_s1_kv8_variant(kCapM, hd_.fa_q_heads, hd_.fa_kv_heads)),
                              "attn_prep_kv8", kWgAttn);
@@ -2104,7 +2180,7 @@ class Capture {
     const loader::MtpHead& h = *m_.mtp;
     const model::ModelDesc& hd_ = hd();   // the head's own shapes under TP
     const uint32_t G = DecodeBuffers::kNormGroups, H = hd_.hidden;
-    void* const dh = mode_ == Mode::DraftRows ? dr_->dh : mtp_->dh.ptr();   // the rows' chain hidden
+    void* const dh = draft_rows() ? dr_->dh : mtp_->dh.ptr();   // the rows' chain hidden
     head_front(dh);
     attn_pair(hctl(), head_kv(), hd_);
     head_gemv(h.o, b_.attn_out.ptr(), b_.partials.ptr());
@@ -2137,12 +2213,13 @@ class Capture {
                 b_.x.ptr());
     }
     step_.list.copy(dh, b_.x.ptr(), size_t(H) * kBf16 * kCapM);
-    float* logits = mode_ == Mode::DraftRows ? static_cast<float*>(dr_->logits)
+    float* logits = draft_rows() ? static_cast<float*>(dr_->logits)
                                              : mtp_->logits.as<float>() + size_t(draft_i_) * Qwen35::kVocab;
     const loader::DeviceWeight& lm = m_.linears.at({loader::kTopLevel, LinearId::LmHead});
-    if (mode_ == Mode::TpDraft) {
+    if (mode_ == Mode::TpDraft || mode_ == Mode::TpDraftRows) {
       // the card's int8 vocabulary half and tp.cl's argmax over it into hctl (out_token, out_value,
-      // cur_token, pos + 1) - the host merges the two cards' winners before the next draft list (TpEngine::draft).
+      // cur_token, pos + 1) - the host merges the two cards' winners before the next draft list (TpEngine::draft;
+      // a row draft list's M rows, TpEngine::draft_rows).
       gemv_i8w(lm, b_.x.ptr(), logits);
       const uint32_t rows = lm.shape.N;
       const std::string v = kernels::tp_argmax_variant(kCapM, rows, tp_->vocab_used, tp_->rank * rows);
@@ -2284,26 +2361,46 @@ size_t tp_launches(const model::ModelDesc& d, bool folded) {
   return decode_launches(d) + (folded ? 0 : 2 * size_t(d.layers));
 }
 size_t tp_verify_launches(const model::ModelDesc& d) { return tp_launches(d, true) + 8; }
+size_t tp_rows_launches(const model::ModelDesc& d, bool head, uint32_t M) {
+  // past 8 rows: each row-parallel linear's own tp_send (2 a layer) and the delta-net step's prep launch
+  return tp_launches(d, true) + (M > DecodeBuffers::kM ? 2 * size_t(d.layers) + d.gdn_layers : 0) + (head ? 9 : 0);
+}
+
+CapturedStep build_tp_rows(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b, const BatchRowsBind& br,
+                           const TpLink& link, uint32_t M, ProfileEvents* prof) {
+  if (M < 2 || (M > DecodeBuffers::kM && M != 16 && M != DecodeScratchDims::kWideRowsM))
+    throw std::runtime_error("runtime::build_tp_rows: M " + std::to_string(M) + " is outside [2, " +
+                             std::to_string(DecodeBuffers::kM) + "] and not 16 or 32");
+  return Capture(ctx, m, b, br, link, M, prof).run();
+}
+
+CapturedStep build_tp_draft_rows(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b,
+                                 const MtpBuffers& mtp, const DraftRowsBind& dr, const TpLink& link, uint32_t M) {
+  if (M < 2 || M > kTpDraftRows)
+    throw std::runtime_error("runtime::build_tp_draft_rows: M " + std::to_string(M) + " is outside [2, " +
+                             std::to_string(kTpDraftRows) + "]");
+  return Capture(ctx, m, b, mtp, dr, link, M).run();
+}
 
 CapturedStep build_tp(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b, const TpLink& link,
-                      l0::Mem* debug_resid) {
-  return Capture(ctx, m, b, debug_resid, link).run();
+                      l0::Mem* debug_resid, const SlotBind& slot) {
+  return Capture(ctx, m, b, debug_resid, link).slot(slot).run();
 }
 
 CapturedStep build_tp_verify(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b, const MtpBuffers& mtp,
-                             const TpLink& link, uint32_t M, const CaptureOptions& opt) {
+                             const TpLink& link, uint32_t M, const CaptureOptions& opt, const SlotBind& slot) {
   if (M == 0 || M > mtp.slots || M > MtpBuffers::kSlots)
     throw std::runtime_error("runtime::build_tp_verify: M " + std::to_string(M) + " is outside [1, " +
                              std::to_string(MtpBuffers::kSlots) + "]");
-  return Capture(ctx, m, b, mtp, link, M, Mode::TpVerify, 0).options(opt).run();
+  return Capture(ctx, m, b, mtp, link, M, Mode::TpVerify, 0).options(opt).slot(slot).run();
 }
 
 CapturedStep build_tp_draft(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b, const MtpBuffers& mtp,
-                            const TpLink& link, uint32_t i, bool prob) {
+                            const TpLink& link, uint32_t i, bool prob, const SlotBind& slot) {
   if (i >= MtpBuffers::kMaxK)
     throw std::runtime_error("runtime::build_tp_draft: draft index " + std::to_string(i) + " is outside [0, " +
                              std::to_string(MtpBuffers::kMaxK) + ")");
-  return Capture(ctx, m, b, mtp, link, 1, Mode::TpDraft, i).prob(prob).run();
+  return Capture(ctx, m, b, mtp, link, 1, Mode::TpDraft, i).prob(prob).slot(slot).run();
 }
 
 size_t decode_launches(const model::ModelDesc& d) {
@@ -2315,7 +2412,10 @@ size_t decode_launches(const model::ModelDesc& d) {
 size_t verify_launches(const model::ModelDesc& d) { return decode_launches(d) + 8; }
 
 // the row list - the decode list, and with the head its KV fill plus the gather (capture.h, build_rows).
-size_t rows_launches(const model::ModelDesc& d, bool head) { return head ? verify_launches(d) + 1 : decode_launches(d); }
+size_t rows_launches(const model::ModelDesc& d, bool head, uint32_t M) {
+  // past 8 rows the delta-net step's prep launch a layer
+  return (head ? verify_launches(d) + 1 : decode_launches(d)) + (M > DecodeScratchDims::kM ? d.gdn_layers : 0);
+}
 
 // head_front 8, the attention pair 2, o 1, the post norm pair 2, the FFN (gate||up,
 // SiLU, down: 3; a MoE head's router, route, gate||up, down: 4), the final norm pair 2,
@@ -2368,11 +2468,11 @@ CapturedStep build_verify_taps(l0::Context& ctx, const loader::LoadedModel& m, D
 }
 
 CapturedStep build_tp_verify_taps(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b, const TapVerify& tv,
-                                  const TpLink& link, uint32_t M, const CaptureOptions& opt) {
+                                  const TpLink& link, uint32_t M, const CaptureOptions& opt, const SlotBind& slot) {
   if (M == 0 || M > tv.slots || M > DecodeBuffers::kM)
     throw std::runtime_error("runtime::build_tp_verify_taps: M " + std::to_string(M) + " is outside [1, " +
                              std::to_string(tv.slots) + "] (TapVerify::slots)");
-  return Capture(ctx, m, b, tv, link, M).options(opt).run();
+  return Capture(ctx, m, b, tv, link, M).options(opt).slot(slot).run();
 }
 
 CapturedStep build_gdn_flush(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b, const SlotBind& slot) {

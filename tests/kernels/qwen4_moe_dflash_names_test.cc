@@ -1,0 +1,45 @@
+// host: every binary Qwen4-35B-A3B's DFlash 2 drafter lists bind (kernels::dflash::qwen4_moe_draft_variants: the bf16
+// release loaded as int8, the 2-bit candidate head) is a compiled file in the build's kernel directory - its CMake block
+// plus the df_select / df_candidate binaries Qwen3.8's drafter block builds (the same 248320-row head and selector) and
+// Ornith's 2048 x 512 int8 row and 2-bit head at 7 rows; the target's taps kernel at hidden 2048. And the names carry
+// what their code bakes: df_prep at hidden 2048 / FF 6144 / 16 / 2 heads, the causal reduce, the fc at K 10240. No device.
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <string>
+
+#include "check.h"
+#include "kernels/dflash_kernels.h"
+#include "kernels/kernels.h"
+#include "kernels/qwen4exp_kernels.h"
+
+int main() {
+  namespace kd = kernels::dflash;
+  size_t n = 0;
+  auto built = [&](const std::string& v) {
+    if (!std::ifstream(kernels::path(v)).good()) {
+      std::fprintf(stderr, "not compiled: %s (%s)\n", v.c_str(), kernels::path(v).c_str());
+      std::exit(1);
+    }
+    ++n;
+  };
+  const std::vector<std::string> v = kd::qwen4_moe_draft_variants();
+  for (const std::string& s : v) built(s);
+  built(kernels::qwen4exp::tap_mean_variant(kernels::qwen4exp::kQwen4Moe));
+  CHECK(kd::prep_variant(kd::kQwen4Moe) == "df_prep_M8_H2048_I6144_Q16KV2_D128_G16T2_R2048_V248320");
+  CHECK(kd::proj_wide_variant(kd::kQwen4Moe) == "df_proj_wide_H2048_KV2_D128_R2048");
+  CHECK(kd::attn_variant(kd::kQwen4Moe, 1, 4) == "df_attn_M8_Q16KV2_D128_R2048_W2048_P128_H1_B4_C");
+  CHECK(kd::attn_dpas_variant(kd::kQwen4Moe, kd::kQwen4MoeAttnKs) ==
+        "df_attn_M8_Q16KV2_D128_R2048_W2048_P128_dpas_k2_g256_blk");
+  CHECK(kd::select_variant(true, kd::kQwen4Moe) == "df_select_M8_K16_Q16_RK256_V248320");
+  for (const char* want : {"gemm_sm_i8w_M8_K10240_N2048_wg", "gemm_sm_i8w_M8_K2048_N12288_wg",
+                           "gemm_sm_i8w_M8_K2048_N512", "gemm_sm_M7_K2048_N248320_S1_L3",
+                           "df_candidate_R7_N248320_U248077_K64", "df_rerank_R7_K2048_U248077_C64_Q4"}) {
+    bool found = false;
+    for (const std::string& s : v) found = found || s == want;
+    if (!found) std::fprintf(stderr, "not bound: %s\n", want);
+    CHECK(found);
+  }
+  std::printf("qwen4_moe_dflash_names_test: %zu bindings, every binary compiled: OK\n", n);
+  return 0;
+}

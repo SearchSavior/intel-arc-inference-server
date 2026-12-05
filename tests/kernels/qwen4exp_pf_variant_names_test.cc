@@ -55,7 +55,7 @@ int main(int argc, char** argv) {
   CHECK_EQ(kq::pf_router_variant(), std::string("pf_moe_router_K2560_N528"));
   CHECK_EQ(kq::pf_gemm_gu_variant(), std::string("pf_moe_gemm_K2560_N1280_SILU"));
   CHECK_EQ(kq::pf_gemm_dn_variant(), std::string("pf_moe_gemm_K640_N2560"));
-  CHECK_EQ(kq::pf_gated_head_sig_variant(), std::string("pf_gated_head_SIG_OB"));
+  CHECK_EQ(kq::pf_gated_head_q4_variant(), std::string("pf_gated_head_SIG_OB"));
   CHECK_EQ(kq::pf_flash_q4_variant(), std::string("pf_flash_attn_Q24KV2"));
   CHECK_EQ(kq::pf_attn_prep_q4_variant(), std::string("pf_attn_prep_q16_Q24KV2"));
   CHECK_EQ(kq::pf_gate_q4_variant(), std::string("pf_attn_Q24KV2"));

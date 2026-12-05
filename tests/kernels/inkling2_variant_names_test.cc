@@ -3,6 +3,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <utility>
 #include "check.h"
 #include "kernels/inkling2_kernels.h"
 #include "kernels/prefill/pf_kernels.h"
@@ -38,6 +39,14 @@ int main() {
     want.insert(ink::attn(m, true));
     want.insert(ink::attn(m, false));
     want.insert(ink::attn(m, false) + "_KV8");
+    // several requests: a request's own lists (its pages), a row step's (the rows of several requests)
+    want.insert(ink::attn(m, false) + "_PAGED");
+    want.insert(ink::attn(m, false) + "_KV8_PAGED");
+    if (m > 1) {
+      for (const std::string& v : {ink::moe_rows(m, common::ExpertFpFormat::Nvfp4),
+                                   ink::moe_rows(m, common::ExpertFpFormat::Mxfp8)})
+        want.insert(v);
+    }
     want.insert(ink::bf16_linear(m, ink::D::hidden, ink::D::kv_n));   // the drafter's context k / v
     want.insert(kernels::gemm_sm_variant(m, *kernels::small_m_tuning(ink::D::hidden, ink::D::head_rows, 1, 3)));
     want.insert(ink::int8(m, ink::D::hidden, 512));                     // the candidate head's rescore
@@ -55,16 +64,40 @@ int main() {
       for (const std::string& v : {ink::tp_attn(m, true), ink::tp_attn(m, false), ink::tp_attn(m, false) + "_KV8"})
         want.insert(v + "_RS2");
     for (unsigned rank = 0; rank < 2; ++rank) want.insert(ink::tp_cross(m, rank));
+    // several requests under tp: a request's own lists (its pages; the row split at 2..8 rows), a row step's
+    for (const std::string& v : {ink::tp_attn(m, false), ink::tp_attn(m, false) + "_KV8"}) {
+      want.insert(v + "_PAGED");
+      if (m > 1) want.insert(v + "_RS2_PAGED");
+    }
     want.insert(ink::bf16_linear(m, ink::D::hidden, ink::D::kv_n / 2));   // the drafter's context k / v under tp
   }
+  // the row steps of 9..16 rows (one card and tp): their linears, controllers, ids' glue and argmax, the row forms, the
+  // crossings on their 16-row landing
+  for (unsigned m = 9; m <= 16; ++m) {
+    for (const auto& [k, n] : {std::pair{ink::D::q_n, ink::D::hidden}, std::pair{ink::D::hidden, ink::D::head_rows}})
+      want.insert(ink::int8(m, k, n));
+    want.insert(kernels::gemv_i8w_variant(m, ink::D::hidden, ink::kTapColumns));
+    for (const std::string& v : {ink::qkv(m), ink::controller(m, true), ink::controller(m, false), ink::argmax(m),
+                                 ink::moe_rows(m, common::ExpertFpFormat::Nvfp4),
+                                 ink::moe_rows(m, common::ExpertFpFormat::Mxfp8), ink::tp_qkv(m), ink::tp_o_proj(m),
+                                 ink::tp_moe(m, common::ExpertFpFormat::Nvfp4), ink::tp_moe(m, common::ExpertFpFormat::Mxfp8),
+                                 ink::tp_cross(m, 0), ink::tp_cross(m, 1)})
+      want.insert(v);
+  }
+  want.emplace(ink::kWideGlue);
   want.emplace(ink::kTpPrep);
   want.insert(std::string(ink::kTpPrep) + "_KV8");
+  for (const char* form : {"_PAGED", "_KV8_PAGED", "_ROWS", "_KV8_ROWS"}) want.insert(std::string(ink::kTpPrep) + form);
+  want.insert(std::string(ink::kTpGlue) + "_ROWS");
   want.emplace(ink::kTpGlue);   // the prompt pass's tp builds are outside this list
   for (const auto& [k, n] : ink::kTpDraftBf16Linears) want.insert(ink::bf16_linear(8, k, n));
   for (auto n : {ink::kTpDraftPrep, ink::kTpDraftWindow, ink::kTpDraftGlobal, ink::kTpDraftGlobalDpas, ink::kTpDraftHead,
                  ink::kTpDraftFold})
     want.emplace(n);
-  for (unsigned rank = 0; rank < 2; ++rank) want.insert(ink::tp_draft_recurrent(rank));
+  for (unsigned rank = 0; rank < 2; ++rank) {
+    want.insert(ink::tp_draft_recurrent(rank));
+    want.insert(ink::tp_draft_recurrent_seqs(rank));   // the batched draft's 31-row candidate merge
+  }
   want.insert(ink::attn_post());
   want.emplace(ink::kHeadCandidates);
   want.insert(ink::head_candidates());
@@ -74,6 +107,9 @@ int main() {
   want.emplace(ink::kSplitGlue);   // the decode glue a row over several work-groups
   want.emplace(std::string(ink::kPrep) + "_FUSED");
   want.emplace(std::string(ink::kPrep) + "_FUSED_KV8");
+  for (const char* form : {"_FUSED_PAGED", "_FUSED_KV8_PAGED", "_FUSED_ROWS", "_FUSED_KV8_ROWS"})
+    want.insert(std::string(ink::kPrep) + form);
+  want.insert(std::string(ink::kGlue) + "_ROWS");
   want.insert(ink::route());
   want.insert(ink::route() + "_M1_FUSED");
   want.insert(ink::route_select());
@@ -81,7 +117,15 @@ int main() {
   for (const auto& [k, n] : ink::kDraftBf16Linears) want.insert(ink::bf16_linear(8, k, n));
   want.insert(ink::int8(1, 256, ink::D::head_rows));
   for (auto n : {ink::kDraftPrep, ink::kDraftWindow, ink::kGlue, ink::kPrep, ink::kDraftGlobal, ink::kDraftGlobalDpas, ink::kDraftRecurrent}) want.emplace(n);
-  for (const char* form : {"_PAIR_VERIFY", "_KV8_PAIR_VERIFY"}) want.insert(ink::prefill_attn(false) + form);   // deep verify
+  want.insert(std::string(ink::kDraftRecurrent) + "_SEQS");   // several requests' batched draft
+  for (const char* form : {"_PAIR_VERIFY", "_KV8_PAIR_VERIFY", "_PAIR_VERIFY_PAGED", "_KV8_PAIR_VERIFY_PAGED"})
+    want.insert(ink::prefill_attn(false) + form);   // deep verify
+  for (const bool local : {true, false})   // a row step's attention, one card and tp
+    for (const char* form : {"_PAIR_ROWS", "_KV8_PAIR_ROWS"}) {
+      if (local && form[1] == 'K') continue;   // the rings stay bf16
+      want.insert(ink::prefill_attn(local) + form);
+      want.insert(ink::tp_prefill_attn(local) + form);
+    }
   CHECK(same("decode", want, ink::kVariants));
 
   // The prompt pass, one card and tp.
@@ -97,6 +141,15 @@ int main() {
     prompt.emplace(prep);
     prompt.insert(std::string(prep) + "_KV8");
   }
+  for (const char* form : {"_PAGED", "_KV8_PAGED"}) {
+    prompt.insert(std::string(ink::kPrefillPrep) + form);
+    prompt.insert(std::string(ink::kTpPrefillPrep) + form);
+  }
+  for (const char* form : {"_PAIR_PAGED", "_KV8_PAIR_PAGED", "_KV8_I8S_PAIR_PAGED"})
+    prompt.insert(ink::tp_prefill_attn(false) + form);
+  for (const char* form : {"_PAIR_PAGED", "_KV8_PAIR_PAGED", "_KV8_I8S_PAIR_PAGED", "_PAIR_SPLIT_PAGED",
+                           "_KV8_PAIR_SPLIT_PAGED", "_KV8_I8S_PAIR_SPLIT_PAGED"})
+    prompt.insert(ink::prefill_attn(false) + form);   // several requests: a prompt into a request's pages
   for (bool local : {false, true}) {
     prompt.insert(ink::prefill_attn(local));   // the 8-row form: inkling2_pf_attn_test's yardstick for the pair
     prompt.insert(ink::prefill_attn(local) + "_PAIR");
@@ -109,6 +162,7 @@ int main() {
   prompt.emplace(ink::kDraftContextPrefill);
   prompt.emplace(ink::kTpDraftContextPrefill);
   for (unsigned k : {ink::D::hidden, 3072u, 1536u}) prompt.insert("ink_int8_K" + std::to_string(k));   // the int8 pass
+  for (unsigned n : {ink::D::inter, 2 * ink::D::inter}) prompt.insert(ink::prefill_expert_s4(n));   // two cards' s4 experts
   for (unsigned sn : {2u, 4u}) prompt.insert(kernels::pf_gemm_small_variant(2, 2, sn, false) + (sn == 2 ? "_INK" : ""));
   for (const std::string& n : {kernels::pf_gemm_variant(false), std::string("pf_gemm_T0_CS"), std::string("pf_ink_slab"),
                                kernels::pf_gemm_i8_variant(false)})

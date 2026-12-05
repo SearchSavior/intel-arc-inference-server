@@ -299,7 +299,7 @@ __kernel void pf_colmax_rot(__global const uint* restrict qw, __global const hal
 #ifndef RES_AHEAD
 #define RES_AHEAD 4
 #endif
-// B16_EPI (Qwen3.8-Flash-Next's qkv||z past 1024 rows, pf_gemm_T0_B16's contract): the plain epilogue's value, stored
+// B16_EPI (Qwen3.8's and Qwen3.8-Flash-Next's qkv||z past 1024 rows, pf_gemm_T0_B16's contract): the plain epilogue's value, stored
 // as rne_bf16 at bf16 pitch ldc.
 #ifndef B16_EPI
 #define B16_EPI 0

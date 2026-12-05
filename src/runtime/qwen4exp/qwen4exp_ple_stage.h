@@ -19,8 +19,10 @@ namespace runtime::qwen4exp {
 
 class Q4PleStage {
  public:
-  static constexpr uint32_t kHeads = 16, kDim = 160, kRing = 16;
-  // The staging rows [rows][16][160] in host memory on `ctx` (every card of the context reads them).
+  static constexpr uint32_t kHeads = 16, kRing = 16;
+  // The staging rows [rows][16][dim] in host memory on `ctx` (every card of the context reads them); dim the
+  // descriptor's PLE head width (160 on Flash-Next).
+  static size_t row_bytes(const model::Qwen4ExpDesc& d) { return size_t(kHeads) * d.ple_dim; }
   Q4PleStage(l0::Context& ctx, loader::Q4PleReader& rd, const model::Qwen4ExpDesc& d, uint32_t rows);
   ~Q4PleStage();
   Q4PleStage(const Q4PleStage&) = delete;
@@ -66,7 +68,7 @@ class Q4PleStage {
 
   l0::Mem mem_;
   loader::Q4PleReader& rd_;
-  uint32_t rows_, eos_;
+  uint32_t rows_, eos_, dim_;
   std::array<uint64_t, 3> mult_;
   std::vector<uint64_t> sizes_, offsets_;
   std::array<uint32_t, kRing> ring_{};

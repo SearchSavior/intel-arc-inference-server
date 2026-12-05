@@ -7,9 +7,31 @@
 #define LIVE_ROWS 200058
 #pragma OPENCL FP_CONTRACT OFF
 
+// SEQS (the DFlash 2 drafter's batched draft; undefined elsewhere): ink_draft_embed's rows are blocks of several
+// requests, read from the row table `seqs` (df_prep.cl's: uint [M + 8 SEQS], per row its block or SEQ_NONE, then per
+// block row0, rows, pos, K, anchor, ...) - each block's first row its anchor, every other row the mask.
+#ifdef SEQS
+#ifndef M
+#error "ink_draft SEQS: M (the table's rows) must be defined"
+#endif
+#define SEQ_NONE 0xFFFFFFFFu
+#endif
+
 // Row zero uses the target's embedding norm on the anchor. Mask rows use
 // the dedicated learned mask vector in mtp.safetensors.
 __attribute__((reqd_work_group_size(WG, 1, 1)))
+#ifdef SEQS
+__kernel void ink_draft_embed(__global const uint* seqs, __global const ushort* embedding,
+                              __global const float* embed_norm, __global const ushort* mask,
+                              __global float* hidden, float eps) {
+  const uint row = get_group_id(0), lane = get_local_id(0), z = seqs[row];
+  if (z == SEQ_NONE || row != seqs[M + 8 * z]) {
+    for (uint i = lane; i < H; i += WG) hidden[(size_t)row * H + i] = bf16f(mask[i]);
+    return;
+  }
+  const __global ushort* src = embedding + (size_t)seqs[M + 8 * z + 4] * H;
+  hidden += (size_t)row * H;
+#else
 __kernel void ink_draft_embed(__global const uint* ctrl, __global const ushort* embedding,
                               __global const float* embed_norm, __global const ushort* mask,
                               __global float* hidden, float eps) {
@@ -19,6 +41,7 @@ __kernel void ink_draft_embed(__global const uint* ctrl, __global const ushort* 
     return;
   }
   const __global ushort* src = embedding + (size_t)ctrl[CTRL_CUR] * H;
+#endif
   __local float sums[WG];
   float ss = 0.f;
   for (uint i = lane; i < H; i += WG) { float x = bf16f(src[i]); ss += x * x; }
@@ -207,7 +230,9 @@ __kernel void ink_draft_pick(__global const float* sum, __global uint* previous)
 // card's first row on, exact in fp32), zeros elsewhere - and after the all-reduce both cards merge the two lists by
 // df_topk's order (the larger value, the lower id on a tie): the whole head's top 16, then out_mult as
 // df_topk_stage2 applies it (softcap 0: the selector caps).
-#define DF_ROWS 7
+#ifndef DF_ROWS
+#define DF_ROWS 7   // the draft rows (31: the batched draft's four blocks less the anchor row)
+#endif
 #define DF_TOPK 16
 __kernel void ink_df_topk_tp(__global const uint* cand, __global const float* unary, __global float* row) {
   const uint x = get_global_id(0), mine = TP_RANK * DF_ROWS * DF_TOPK * 2;

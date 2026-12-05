@@ -227,6 +227,43 @@ class Run(unittest.TestCase):
         self.assertTrue(math.isclose(rec["gen_tps"], 100.0))
 
 
+    def test_concurrency(self):
+        # --concurrency 3: three copies of the set in flight together, every request recorded with its copy, each
+        # sampled request carrying its own seed; the table adds the total over the run's wall time
+        sent = []
+
+        def fake_stream(url, body, timeout):
+            sent.append((body["max_tokens"], body.get("seed"), body["temperature"]))
+            n = body["max_tokens"] if body.get("ignore_eos") else 30
+            return {"first": 1.0, "last": 1.0 + n / 100, "ids": n, "reasoning_ids": 0, "reasoning_end": None,
+                    "finish": "length" if body.get("ignore_eos") else "tool_calls", "text": "def f(): pass",
+                    "reasoning": ""}
+
+        models = mock.MagicMock()
+        models.__enter__.return_value.read.return_value = b'{"data": [{"id": "m"}]}'
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(served_bench, "post_stream", fake_stream), \
+                mock.patch.object(served_bench.urllib.request, "urlopen", return_value=models), \
+                mock.patch("sys.stdout") as out:
+            path = os.path.join(d, "r.jsonl")
+            rc = served_bench.main(["--only", "code-lru,t1_define-box", "--out", path, "--concurrency", "3",
+                                    "--temperature", "0.7"])
+            with open(path, encoding="utf-8") as f:
+                recs = [json.loads(line) for line in f]
+            printed = "".join(c.args[0] for c in out.write.call_args_list if c.args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(sorted((r["copy"], r["name"]) for r in recs),
+                         sorted((c, n) for c in range(3) for n in ("code-lru", "t1_define-box")))
+        seeds = sorted(x[1] for x in sent[1:])   # the warm-up is greedy, unseeded
+        self.assertEqual(seeds, [0, 1, 1000, 1001, 2000, 2001])
+        self.assertTrue(all(x[2] == 0.7 for x in sent[1:]))
+        self.assertIn("total: 3 requests at once, " + str(3 * (256 + 30)) + " answer ids", printed)
+        self.assertTrue(math.isclose(served_bench.total_tps(recs, 2.0), 3 * (256 + 30) / 2.0))
+
+    def test_server_log_with_concurrency_refused(self):
+        with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            served_bench.main(["--server-log", "/tmp", "--concurrency", "2"])
+
+
 class Prompts(unittest.TestCase):
     def test_committed_sets(self):
         p = load_prompts(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))

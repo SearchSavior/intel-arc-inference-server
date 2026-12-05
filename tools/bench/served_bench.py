@@ -2,7 +2,7 @@
 """The README's code, prose and tool-call speeds, measured against a running b70-serve (stdlib only).
 
     python3 tools/bench/served_bench.py [--url http://localhost:8000] [--max-tokens 256] [--only NAME,...]
-        [--server-log DIR] [--out requests.jsonl]
+        [--server-log DIR] [--out requests.jsonl] [--concurrency N] [--temperature T]
     python3 tools/bench/served_bench.py --table requests.jsonl
 
 Sends the committed prompts one request at a time as /v1/chat/completions, greedy (temperature 0), thinking off,
@@ -31,12 +31,18 @@ line of each request then also gives the stream's figure.
 An answer whose text is largely a repeat of itself (more than REPEAT_LIMIT of its 16-token windows already appeared
 earlier in it) is a loop, not work a user would read: it is printed with a warning and left out of the table, which
 says how many were left out. A speculative proposer accepts a loop almost whole, so one loop would inflate a figure.
+--concurrency N sends N copies of the set together, a server serving several requests at once (b70-serve
+--max-num-seqs): N clients, each walking the set in order on its own, so N requests are in flight for the whole run;
+each request's speed is its own as above, and the table adds the total - every request's answer ids over the run's
+wall time (its first request sent to its last answer's end), what the server gives all its clients together.
+--temperature T samples (T > 0, the request's seed its copy and prompt index) instead of the greedy run.
 Prints one line a request, then the table: code, prose and tool calls each as the geometric mean over its requests
 with the slowest and fastest request in brackets. --out writes one JSON line a request (with its answer's text and
 its reasoning's); --table
 prints the table again from such a file.
 """
 import argparse
+import threading
 import glob
 import json
 import math
@@ -183,10 +189,20 @@ def summary(records):
     return out
 
 
-def table(records):
+def total_tps(records, wall):
+    """Every request's answer ids over the wall time of a run of several requests at once."""
+    ids = sum(r.get("completion_tokens") or 0 for r in records)
+    return ids / wall if wall > 0 else None
+
+
+def table(records, wall=None, concurrency=1):
     s = summary(records)
     cell = lambda t: "-" if t is None else f"{t[0]:.1f} ({t[1]:.1f}-{t[2]:.1f}, {t[3]} requests)"   # noqa: E731
     lines = ["| code | prose | tool calls |", "|---:|---:|---:|", "| " + " | ".join(cell(s[n]) for n in SETS) + " |"]
+    if concurrency > 1 and wall:
+        ids = sum(r.get("completion_tokens") or 0 for r in records)
+        lines.append(f"total: {concurrency} requests at once, {ids} answer ids in {wall:.1f} s = "
+                     f"{total_tps(records, wall):.1f} t/s")
     if any(s["looped"].values()):
         lines.append("left out as loops: " + ", ".join(f"{n} {s['looped'][n]}" for n in SETS))
     if any(s["short"].values()):
@@ -207,10 +223,12 @@ def post_stream(url, body, timeout):
         return stream_times(r, time.monotonic)
 
 
-def request_body(model, sname, extra, max_tokens):
+def request_body(model, sname, extra, max_tokens, temperature=0.0, seed=None):
     """The request: code and prose run to max_tokens past the end of answer, tool calls stop at it."""
-    b = {"model": model, "max_tokens": max_tokens, "temperature": 0,
+    b = {"model": model, "max_tokens": max_tokens, "temperature": temperature,
          "stream": True, "stream_options": {"include_usage": True}}
+    if temperature > 0 and seed is not None:
+        b["seed"] = seed
     if sname != "toolcall":
         b["ignore_eos"] = True
     b.update(extra)
@@ -228,39 +246,70 @@ def run(a):
 
     url = base + "/v1/chat/completions"
     post_stream(url, request_body(model, prompts[0][0], prompts[0][2], 16), a.timeout)   # warm-up: the first request after a load pays once
-    records = []
-    for sname, name, extra in prompts:
-        before = set(glob.glob(os.path.join(a.server_log, "*.json"))) if a.server_log else set()
-        body = request_body(model, sname, extra, a.max_tokens)
+    n = max(1, a.concurrency)
+    lock = threading.Lock()
+    copies = [[] for _ in range(n)]
+    start = time.monotonic()
+
+    def walk(copy):
+        for i, (sname, name, extra) in enumerate(prompts):
+            rec = one(a, url, model, sname, name, extra, copy, i, lock)
+            copies[copy].append(rec)
+
+    if n == 1:
+        walk(0)
+    else:
+        threads = [threading.Thread(target=walk, args=(c,)) for c in range(n)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    wall = time.monotonic() - start
+    records = [r for c in copies for r in c]
+    if a.out:
+        with open(a.out, "w", encoding="utf-8") as f:
+            f.writelines(json.dumps(r) + "\n" for r in records)
+    print(table(records, wall, n))
+    return 0 if len(records) == n * len(prompts) and all(r["gen_tps"] or too_short(r["completion_tokens"])
+                                                          for r in records) else 1
+
+
+def one(a, url, model, sname, name, extra, copy, index, lock):
+    """One request of the set (its reasoning resent as the module comment says); its record, its line printed."""
+    before = set(glob.glob(os.path.join(a.server_log, "*.json"))) if a.server_log else set()
+    body = request_body(model, sname, extra, a.max_tokens, a.temperature, 1000 * copy + index)
+    s = post_stream(url, body, a.timeout)
+    r, probed = s["reasoning_ids"], False
+    for _ in range(3):   # the answer's ids after the reasoning
+        if not r or not (s["finish"] == "length" and (sname == "toolcall" or s["ids"] - r < a.max_tokens)):
+            break
+        if r == s["ids"] and probed:   # cut inside a longer reasoning than the probe's: on two cards `tp` the
+            r *= 2                     # halves' sums can part greedy runs of one prompt; ask for more
+        elif r == s["ids"]:   # the answer did not begin: how long is the reasoning?
+            probe = dict(body, max_tokens=REASONING_LIMIT)
+            probe.pop("ignore_eos", None)
+            r, probed = post_stream(url, probe, a.timeout)["reasoning_ids"], True
+        if r >= REASONING_LIMIT:
+            print(f"{sname}/{name}: its reasoning ran past {REASONING_LIMIT} ids", flush=True)
+            break
+        body["max_tokens"] = a.max_tokens + r
         s = post_stream(url, body, a.timeout)
-        r, probed = s["reasoning_ids"], False
-        for _ in range(3):   # the answer's ids after the reasoning
-            if not r or not (s["finish"] == "length" and (sname == "toolcall" or s["ids"] - r < a.max_tokens)):
-                break
-            if r == s["ids"] and probed:   # cut inside a longer reasoning than the probe's: on two cards `tp` the
-                r *= 2                     # halves' sums can part greedy runs of one prompt; ask for more
-            elif r == s["ids"]:   # the answer did not begin: how long is the reasoning?
-                probe = dict(body, max_tokens=REASONING_LIMIT)
-                probe.pop("ignore_eos", None)
-                r, probed = post_stream(url, probe, a.timeout)["reasoning_ids"], True
-            if r >= REASONING_LIMIT:
-                print(f"{sname}/{name}: its reasoning ran past {REASONING_LIMIT} ids", flush=True)
-                break
-            body["max_tokens"] = a.max_tokens + r
-            s = post_stream(url, body, a.timeout)
-            r = s["reasoning_ids"]
-        ids = None if s["ids"] is None else s["ids"] - s["reasoning_ids"]
-        share = repeated_share(s["text"])
-        rec = {"set": sname, "name": name, "completion_tokens": ids, "reasoning_ids": s["reasoning_ids"],
-               "stream_tps": answer_tps(s["ids"], s["reasoning_ids"], s["first"], s["last"], s["reasoning_end"]),
-               "repeated": round(share, 3), "text": s["text"], "reasoning": s["reasoning"]}
-        rec["gen_tps"] = rec["stream_tps"]
-        if a.server_log:
-            new = sorted(set(glob.glob(os.path.join(a.server_log, "*.json"))) - before)
-            rec["gen_tps"] = server_record_tps(new[-1]) if new else None
-        records.append(rec)
-        fmt = lambda v: "-" if v is None else f"{v:.1f}"   # noqa: E731
-        print(f"{sname}/{name}: {ids} ids" + (f" after {s['reasoning_ids']} reasoning ids" if s["reasoning_ids"] else "")
+        r = s["reasoning_ids"]
+    ids = None if s["ids"] is None else s["ids"] - s["reasoning_ids"]
+    share = repeated_share(s["text"])
+    rec = {"set": sname, "name": name, "completion_tokens": ids, "reasoning_ids": s["reasoning_ids"],
+           "stream_tps": answer_tps(s["ids"], s["reasoning_ids"], s["first"], s["last"], s["reasoning_end"]),
+           "repeated": round(share, 3), "text": s["text"], "reasoning": s["reasoning"]}
+    if a.concurrency > 1:
+        rec["copy"] = copy
+    rec["gen_tps"] = rec["stream_tps"]
+    if a.server_log:   # (one request at a time: the newest record is this request's)
+        new = sorted(set(glob.glob(os.path.join(a.server_log, "*.json"))) - before)
+        rec["gen_tps"] = server_record_tps(new[-1]) if new else None
+    fmt = lambda v: "-" if v is None else f"{v:.1f}"   # noqa: E731
+    with lock:
+        print(("" if a.concurrency <= 1 else f"[{copy}] ") + f"{sname}/{name}: {ids} ids"
+              + (f" after {s['reasoning_ids']} reasoning ids" if s["reasoning_ids"] else "")
               + f", {fmt(rec['gen_tps'])} t/s"
               + (f" (the stream's times: {fmt(rec['stream_tps'])})" if a.server_log else "")
               + f", repeated {share:.2f}"
@@ -269,11 +318,7 @@ def run(a):
         if share > REPEAT_LIMIT:
             print(f"warning: {sname}/{name} repeats itself ({share:.0%} of its {REPEAT_N}-token windows appeared "
                   f"earlier), left out of the table:\n{s['text']}", flush=True)
-    if a.out:
-        with open(a.out, "w", encoding="utf-8") as f:
-            f.writelines(json.dumps(r) + "\n" for r in records)
-    print(table(records))
-    return 0 if all(r["gen_tps"] or too_short(r["completion_tokens"]) for r in records) else 1
+    return rec
 
 
 def main(argv=None):
@@ -285,8 +330,12 @@ def main(argv=None):
     ap.add_argument("--out", help="write one JSON line a request here")
     ap.add_argument("--table", metavar="FILE", help="print the table from a file --out wrote, then stop")
     ap.add_argument("--timeout", type=float, default=1800)
+    ap.add_argument("--concurrency", type=int, default=1, help="N copies of the set sent together (N clients)")
+    ap.add_argument("--temperature", type=float, default=0.0, help="sample at T (a seed a request) instead of greedy")
     ap.add_argument("--root", default=ROOT, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
+    if a.server_log and a.concurrency > 1:
+        ap.error("--server-log times one request at a time; with --concurrency the stream's times are the requests'")
     if a.table:
         with open(a.table, encoding="utf-8") as f:
             print(table([json.loads(line) for line in f if line.strip()]))

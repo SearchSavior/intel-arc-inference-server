@@ -1,15 +1,22 @@
+#include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <random>
+#include <string>
 #include <vector>
 
 #include "check.h"
 #include "kernels/inkling2_kernels.h"
 #include "l0/cmdlist.h"
+#include "l0/fence.h"
 #include "l0/kernel.h"
 #include "l0/memory.h"
 #include "l0/module.h"
+#include "l0/queue.h"
 #include "loader/expert_fp.h"
 
 namespace {
@@ -46,10 +53,335 @@ float dot(const loader::ExpertFpMatrix& w, uint32_t n, const uint16_t* x) {
     sum += common::bf16_to_f32(w.block_bf16(n, k)) * common::bf16_to_f32(x[k]);
   return sum * w.outer_scale();
 }
+
+// ---- the two-card int8 pass's gate||up: the rotated s4 copy (ink_s4_weight) and pf_moe_w4a8.cl INK_S4 -------------
+constexpr uint32_t kG = D::hidden / 64, kFpTile = 144, kS4Tile = 136;
+size_t fp4_block(uint32_t N) { return size_t(N / 16) * kG * kFpTile + 1; }
+size_t s4_block(uint32_t N) { return size_t(N / 16) * kG * kS4Tile + 1; }
+// `experts` random NVFP4 blocks of K hidden x N: every code, block scales over a 2^5 range (E4M3 0x28..0x50),
+// outer scale 0.375 + e / 8.
+std::vector<uint32_t> random_nvfp4(uint32_t N, uint32_t experts, std::mt19937& rng) {
+  std::vector<uint32_t> w(fp4_block(N) * experts);
+  for (uint32_t e = 0; e < experts; ++e) {
+    uint32_t* b = w.data() + e * fp4_block(N);
+    for (size_t t = 0; t < size_t(N / 16) * kG; ++t) {
+      uint32_t* tile = b + t * kFpTile;
+      for (uint32_t i = 0; i < 128; ++i) tile[i] = uint32_t(rng());
+      for (uint32_t i = 128; i < kFpTile; ++i)
+        tile[i] = (0x28u + rng() % 0x29u) | (0x28u + rng() % 0x29u) << 8 | (0x28u + rng() % 0x29u) << 16 |
+                  (0x28u + rng() % 0x29u) << 24;
+    }
+    b[fp4_block(N) - 1] = std::bit_cast<uint32_t>(.375f + float(e) / 8.f);
+  }
+  return w;
+}
+// Expert block b's value at (n, k) without its outer scale.
+float fp4_value(const uint32_t* b, uint32_t n, uint32_t k) {
+  const uint32_t* tile = b + (size_t(n / 16) * kG + k / 64) * kFpTile;
+  const uint32_t lane = n % 16, kk = k % 64;
+  const float scale = common::e4m3_to_f32(uint8_t((tile[128 + (kk / 16) * 4 + lane / 4] >> (8 * (lane % 4))) & 255u));
+  return common::e2m1_to_f32(uint8_t((tile[(kk / 8) * 16 + lane] >> (4 * (kk % 8))) & 15u)) * scale;
+}
+// The s4 copy's code (-8..7) at (n, k) and its group's step.
+int s4_code(const uint32_t* b, uint32_t n, uint32_t k, float* step) {
+  const uint32_t* tile = b + (size_t(n / 16) * kG + k / 64) * kS4Tile;
+  const uint32_t lane = n % 16, kk = k % 64;
+  *step = common::f16_to_f32(uint16_t(tile[128 + lane / 2] >> (16 * (lane % 2))));
+  return int((tile[(kk / 8) * 16 + lane] >> (4 * (kk % 8))) & 15u) - 8;
+}
+l0::Mem upload_to(l0::Context& ctx, l0::CmdList& list, const void* p, size_t bytes) {
+  l0::Mem mem(ctx, l0::MemKind::Device, bytes);
+  list.copy(mem.ptr(), p, bytes);
+  return mem;
+}
+// ink_s4_weight over `experts` blocks.
+void make_s4(l0::Context& ctx, l0::CmdList& list, const l0::Mem& fp4, const l0::Mem& s4, uint32_t N, uint32_t experts,
+             uint32_t gk) {
+  l0::Module module(ctx, kernels::path("ink_int8_K2304"));
+  auto k = module.kernel("ink_s4_weight");
+  k.group_size(16);
+  k.arg_ptr(0, fp4.ptr());
+  k.arg_ptr(1, s4.ptr());
+  k.arg(2, N);
+  k.arg(3, gk);
+  list.launch(k, N, experts);
+}
+struct S4Gemm {
+  std::string name;
+  uint32_t N, gk, wg_n, group;
+};
+// The engine's binary at `pp`'s and `tp`'s columns.
+std::vector<S4Gemm> s4_gemms(uint32_t N) {
+  return {{ink::prefill_expert_s4(N), N, ink::kPrefillExpertS4Step, ink::kPrefillExpertS4WgN, ink::kPrefillExpertGroup}};
+}
+struct S4Kernels {
+  l0::Module rot, module;
+  l0::Kernel quant, gather, gemm;
+  S4Kernels(l0::Context& ctx, const S4Gemm& g)
+      : rot(ctx, kernels::path("ink_int8_K2304")), module(ctx, kernels::path(g.name)), quant(rot.kernel("ink_quant_rot")),
+        gather(module.kernel("pf_moe_gather_i8g")), gemm(module.kernel("pf_moe_w4a8")) {
+    quant.group_size(16 * D::hidden / 256);
+    gather.group_size(64);
+    gemm.group_size(g.group);
+  }
+};
+// ink_int8.cl's R_K on one column: the signs, then an orthonormal Walsh-Hadamard transform a 256 block.
+void rotate(std::vector<double>& v) {
+  for (uint32_t k = 0; k < v.size(); ++k)
+    if (((k * 2654435761u) >> 15) & 1u) v[k] = -v[k];
+  for (size_t b = 0; b < v.size(); b += 256) {
+    for (uint32_t h = 1; h < 256; h <<= 1)
+      for (uint32_t i = 0; i < 256; ++i)
+        if (!(i & h)) {
+          const double a = v[b + i], c = v[b + i + h];
+          v[b + i] = a + c;
+          v[b + i + h] = a - c;
+        }
+    for (uint32_t i = 0; i < 256; ++i) v[b + i] /= 16.0;
+  }
+}
+
+// The copy: every rotated value within half a step of its code (or clamped at the grid's ends), each step's squared
+// error no more than the max / 7 grid's, the outer scale carried; then the GEMM (rows rotated and quantised a row, two
+// experts' items) against its host twin over the device's codes (within one bf16 step) and against the NVFP4 sums.
+void check_s4(l0::Context& ctx, l0::CmdList& list, const S4Gemm& g) {
+  constexpr uint32_t K = D::hidden, E = 2, M = 96;
+  const uint32_t N = g.N;
+  std::mt19937 rng(11 + N);
+  const auto w = random_nvfp4(N, E, rng);
+  auto wd = upload_to(ctx, list, w.data(), w.size() * 4);
+  l0::Mem sd(ctx, l0::MemKind::Device, s4_block(N) * E * 4);
+  make_s4(ctx, list, wd, sd, N, E, g.gk);
+  std::vector<uint32_t> s4(s4_block(N) * E);
+  list.copy(s4.data(), sd.ptr(), s4.size() * 4);
+  double cerr = 0, cref = 0;
+  uint32_t bad = 0;
+  std::vector<double> col(K);
+  for (uint32_t e = 0; e < E; ++e) {
+    const uint32_t* fb = w.data() + e * fp4_block(N);
+    const uint32_t* sb = s4.data() + e * s4_block(N);
+    CHECK_EQ(sb[s4_block(N) - 1], fb[fp4_block(N) - 1]);
+    for (uint32_t n = 0; n < N; ++n) {
+      for (uint32_t k = 0; k < K; ++k) col[k] = fp4_value(fb, n, k);
+      rotate(col);
+      for (uint32_t g0 = 0; g0 < K; g0 += g.gk) {
+        double amax = 0;
+        for (uint32_t k = g0; k < g0 + g.gk; ++k) amax = std::max(amax, std::fabs(col[k]));
+        const float st7 = common::f16_to_f32(common::f32_to_f16(float(amax) / 7.f));
+        double sse = 0, sse7 = 0;
+        float step = 0.f;
+        for (uint32_t k = g0; k < g0 + g.gk; ++k) {
+          const double v = col[k];
+          const int q = s4_code(sb, n, k, &step);
+          const double d = double(q) * step - v;
+          const bool edge = (q == 7 && v > 7 * step) || (q == -8 && v < -8 * step);
+          if (!edge && std::fabs(d) > 0.5 * step + 1e-6 * amax && bad++ < 8)
+            std::fprintf(stderr, "s4 expert %u column %u k %u value %g code %d step %g\n", e, n, k, v, q, step);
+          const double d7 = std::clamp(std::nearbyint(v / st7), -8.0, 7.0) * st7 - v;
+          sse += d * d;
+          sse7 += d7 * d7;
+          cerr += d * d;
+          cref += v * v;
+        }
+        if (sse > sse7 * (1 + 1e-4) + 1e-30 && bad++ < 8)
+          std::fprintf(stderr, "s4 expert %u column %u k %u error %g above max / 7's %g\n", e, n, g0, sse, sse7);
+      }
+    }
+  }
+  CHECK_EQ(bad, 0u);
+
+  std::vector<uint16_t> x(M * K);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  for (auto& v : x) v = common::f32_to_bf16(nd(rng) * (rng() % 50 == 0 ? 8.f : 1.f));
+  std::vector<uint32_t> row_tok(M), hdr(8, 0);
+  for (uint32_t r = 0; r < M; ++r) row_tok[r] = r;
+  hdr[2] = M;
+  const std::array<uint32_t, 8> items{0, 0, 64, 0, 1, 64, 32, 0};
+  auto xd = upload_to(ctx, list, x.data(), x.size() * 2), td = upload_to(ctx, list, row_tok.data(), M * 4),
+       hd = upload_to(ctx, list, hdr.data(), hdr.size() * 4), id = upload_to(ctx, list, items.data(), sizeof(items));
+  l0::Mem xq(ctx, l0::MemKind::Device, M * K), xs(ctx, l0::MemKind::Device, M * 4), xg(ctx, l0::MemKind::Device, M * K),
+      xsg(ctx, l0::MemKind::Device, M * 4), out(ctx, l0::MemKind::Device, size_t(M) * N * 2);
+  S4Kernels k(ctx, g);
+  k.quant.arg_ptr(0, xd.ptr());
+  k.quant.arg_ptr(1, xq.ptr());
+  k.quant.arg_ptr(2, xs.ptr());
+  list.launch(k.quant, M);
+  k.gather.arg_ptr(0, xq.ptr());
+  k.gather.arg_ptr(1, xs.ptr());
+  k.gather.arg_ptr(2, hd.ptr());
+  k.gather.arg_ptr(3, td.ptr());
+  k.gather.arg_ptr(4, xg.ptr());
+  k.gather.arg_ptr(5, xsg.ptr());
+  list.launch(k.gather, M);
+  k.gemm.arg_ptr(0, id.ptr());
+  k.gemm.arg_ptr(1, xg.ptr());
+  k.gemm.arg_ptr(2, xsg.ptr());
+  k.gemm.arg_ptr(3, sd.ptr());
+  k.gemm.arg_ptr(4, nullptr);
+  k.gemm.arg_ptr(5, out.ptr());
+  list.launch(k.gemm, N / g.wg_n, 2);
+  std::vector<int8_t> q(M * K);
+  std::vector<float> sc(M);
+  std::vector<uint16_t> y(size_t(M) * N);
+  list.copy(q.data(), xg.ptr(), q.size());
+  list.copy(sc.data(), xsg.ptr(), sc.size() * 4);
+  list.copy(y.data(), out.ptr(), y.size() * 2);
+  double err2 = 0, ref2 = 0;
+  uint32_t off = 0;
+  for (uint32_t r = 0; r < M; ++r) {
+    const uint32_t e = r < 64 ? 0 : 1;
+    const uint32_t* fb = w.data() + e * fp4_block(N);
+    const uint32_t* sb = s4.data() + e * s4_block(N);
+    const float outer = std::bit_cast<float>(fb[fp4_block(N) - 1]);
+    for (uint32_t n = 0; n < N; ++n) {
+      float acc = 0.f;
+      double exact = 0.0;
+      for (uint32_t g0 = 0; g0 < K; g0 += g.gk) {
+        int32_t t = 0;
+        float step = 0.f;
+        for (uint32_t kk = g0; kk < g0 + g.gk; ++kk) t += int32_t(q[r * K + kk]) * s4_code(sb, n, kk, &step);
+        acc = std::fma(float(t), step, acc);
+      }
+      for (uint32_t kk = 0; kk < K; ++kk) exact += double(fp4_value(fb, n, kk)) * common::bf16_to_f32(x[r * K + kk]);
+      exact *= outer;
+      acc *= sc[r] * outer;
+      const float got = common::bf16_to_f32(y[size_t(r) * N + n]);
+      if (std::fabs(got - acc) > std::fabs(acc) / 128.f + 1e-6f && off++ < 8)
+        std::fprintf(stderr, "s4 gemm row %u column %u got %.6g twin %.6g\n", r, n, got, acc);
+      err2 += (double(got) - exact) * (double(got) - exact);
+      ref2 += exact * exact;
+    }
+  }
+  const double rel = std::sqrt(err2 / ref2);
+  std::printf("%s: the copy %.4f relative RMS against the NVFP4 values; %u of %u outside one bf16 step of the twin; "
+              "relL2 against the NVFP4 sums %.4f\n",
+              g.name.c_str(), std::sqrt(cerr / cref), off, M * N, rel);
+  CHECK_EQ(off, 0u);
+  CHECK(rel < 0.25);
+}
+
+// --bench: a 4k chunk's gate||up at one layer (4,096 tokens x 8 routes = 256 rows on each of the 128 experts; and a
+// 2,048-row chunk's 128), today's NVFP4 form (kol_pf_gather + pf_moe_q4gemm) against the s4 copy's (ink_quant_rot +
+// pf_moe_gather_i8g + pf_moe_w4a8), each also the GEMM alone; 10 launch sets a list, 3 warm-up replays, 3 rounds of 5
+// replays interleaved, the median round.
+double median3(std::vector<double> v) {
+  std::sort(v.begin(), v.end());
+  return v[v.size() / 2];
+}
+int bench(l0::Context& ctx) {
+  constexpr uint32_t K = D::hidden, E = D::experts, L = 10;
+  auto list = l0::CmdList::immediate(ctx);
+  l0::Queue queue(ctx);
+  l0::Fence fence(queue);
+  for (const uint32_t N : {2304u, 1152u}) {
+    std::mt19937 rng(5);
+    const auto w = random_nvfp4(N, E, rng);
+    auto wd = upload_to(ctx, list, w.data(), w.size() * 4);
+    l0::Mem sd(ctx, l0::MemKind::Device, s4_block(N) * E * 4);
+    for (const uint32_t per : {256u, 128u}) {
+      const uint32_t C = per * E / D::top_k, S = per * E;
+      std::vector<uint16_t> x(size_t(C) * K);
+      std::normal_distribution<float> nd(0.f, 1.f);
+      for (auto& v : x) v = common::f32_to_bf16(nd(rng));
+      std::vector<uint32_t> row_tok(S), hdr(8, 0), items(4 * E);
+      for (uint32_t e = 0; e < E; ++e) {
+        for (uint32_t i = 0; i < per; ++i) row_tok[e * per + i] = (i * (C / per) + e) % C;
+        items[4 * e] = e;
+        items[4 * e + 1] = e * per;
+        items[4 * e + 2] = per;
+      }
+      hdr[2] = S;
+      auto xd = upload_to(ctx, list, x.data(), x.size() * 2), td = upload_to(ctx, list, row_tok.data(), S * 4),
+           hd = upload_to(ctx, list, hdr.data(), hdr.size() * 4), id = upload_to(ctx, list, items.data(), items.size() * 4);
+      l0::Mem xb(ctx, l0::MemKind::Device, size_t(S) * K * 2), xq(ctx, l0::MemKind::Device, size_t(C) * K),
+          xs(ctx, l0::MemKind::Device, size_t(C) * 4), xg(ctx, l0::MemKind::Device, size_t(S) * K),
+          xsg(ctx, l0::MemKind::Device, size_t(S) * 4), out(ctx, l0::MemKind::Device, size_t(S) * N * 2);
+      l0::Module gm(ctx, kernels::path(std::string(N == 2304 ? ink::kPrefillMoe : ink::kTpPrefillMoe)));
+      auto gather = gm.kernel("kol_pf_gather");
+      gather.group_size(64);
+      gather.arg_ptr(0, xd.ptr());
+      gather.arg_ptr(1, hd.ptr());
+      gather.arg_ptr(2, td.ptr());
+      gather.arg_ptr(3, xb.ptr());
+      const auto fp4_name = N == 2304 ? ink::prefill_expert(ExpertFpFormat::Nvfp4, true)
+                                      : ink::tp_prefill_expert(ExpertFpFormat::Nvfp4, true);
+      l0::Module fm(ctx, kernels::path(fp4_name));
+      auto fp4 = fm.kernel("pf_moe_q4gemm");
+      fp4.group_size(ink::kPrefillExpertGroup);
+      fp4.arg_ptr(0, id.ptr());
+      fp4.arg_ptr(1, xb.ptr());
+      fp4.arg_ptr(2, wd.ptr());
+      fp4.arg_ptr(3, nullptr);
+      fp4.arg_ptr(4, out.ptr());
+      const auto replay = [&](l0::CmdList& l) {
+        const auto t0 = std::chrono::steady_clock::now();
+        queue.execute(l, &fence);
+        fence.wait();
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e3 / L;
+      };
+      const auto time = [&](std::vector<l0::CmdList*> lists) {
+        for (int i = 0; i < 3; ++i)
+          for (auto* l : lists) replay(*l);
+        std::vector<std::vector<double>> rounds(lists.size());
+        for (int r = 0; r < 3; ++r) {
+          std::vector<double> sum(lists.size(), 0.0);
+          for (int i = 0; i < 5; ++i)
+            for (size_t j = 0; j < lists.size(); ++j) sum[j] += replay(*lists[j]);
+          for (size_t j = 0; j < lists.size(); ++j) rounds[j].push_back(sum[j] / 5);
+        }
+        std::vector<double> m;
+        for (auto& r : rounds) m.push_back(median3(r));
+        return m;
+      };
+      auto a_full = l0::CmdList::regular(ctx), a_gemm = l0::CmdList::regular(ctx);
+      for (uint32_t i = 0; i < L; ++i) {
+        a_full.launch(gather, S);
+        a_full.launch(fp4, N / 128, E);
+        a_gemm.launch(fp4, N / 128, E);
+      }
+      a_full.close();
+      a_gemm.close();
+      for (const auto& g : s4_gemms(N)) {
+        make_s4(ctx, list, wd, sd, N, E, g.gk);
+        S4Kernels k(ctx, g);
+        k.quant.arg_ptr(0, xd.ptr());
+        k.quant.arg_ptr(1, xq.ptr());
+        k.quant.arg_ptr(2, xs.ptr());
+        k.gather.arg_ptr(0, xq.ptr());
+        k.gather.arg_ptr(1, xs.ptr());
+        k.gather.arg_ptr(2, hd.ptr());
+        k.gather.arg_ptr(3, td.ptr());
+        k.gather.arg_ptr(4, xg.ptr());
+        k.gather.arg_ptr(5, xsg.ptr());
+        k.gemm.arg_ptr(0, id.ptr());
+        k.gemm.arg_ptr(1, xg.ptr());
+        k.gemm.arg_ptr(2, xsg.ptr());
+        k.gemm.arg_ptr(3, sd.ptr());
+        k.gemm.arg_ptr(4, nullptr);
+        k.gemm.arg_ptr(5, out.ptr());
+        auto b_full = l0::CmdList::regular(ctx), b_gemm = l0::CmdList::regular(ctx);
+        for (uint32_t i = 0; i < L; ++i) {
+          b_full.launch(k.quant, C);
+          b_full.launch(k.gather, S);
+          b_full.launch(k.gemm, N / g.wg_n, E);
+          b_gemm.launch(k.gemm, N / g.wg_n, E);
+        }
+        b_full.close();
+        b_gemm.close();
+        const auto m = time({&a_full, &b_full, &a_gemm, &b_gemm});
+        std::printf("bench N %u, %u rows an expert (%u-row chunk): NVFP4 gather + GEMM %.3f ms, %s quantiser + gather + "
+                    "GEMM %.3f ms (%.3fx); GEMM alone %.3f / %.3f ms (%.3fx)\n",
+                    N, per, C, m[0], g.name.c_str(), m[1], m[1] / m[0], m[2], m[3], m[3] / m[2]);
+      }
+    }
+  }
+  return 0;
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   l0::Context ctx(0);
+  if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) return bench(ctx);
   auto list = l0::CmdList::immediate(ctx);
   const auto upload = [&](const auto& v) {
     l0::Mem mem(ctx, l0::MemKind::Device, v.size() * sizeof(v[0]));
@@ -131,5 +463,7 @@ int main() {
   std::array<uint32_t, 32> single{};
   list.copy(single.data(), rd.ptr(), sizeof(single));
   for (uint32_t i = 0; i < 2 * D::top_k; ++i) CHECK_EQ(route[1][i], single[i]);
+  for (const uint32_t N : {2304u, 1152u})
+    for (const auto& g : s4_gemms(N)) check_s4(ctx, list, g);
   std::puts("Inkling prompt expert GEMMs match the decoded-weight twin and routing matches decode");
 }

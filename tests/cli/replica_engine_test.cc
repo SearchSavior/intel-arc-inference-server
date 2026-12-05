@@ -509,6 +509,8 @@ struct SlotsCard : server::BatchEngineIface {
     return ids;
   }
   uint32_t row_budget(uint32_t active) override { return active <= 1 ? 0 : budget; }
+  uint32_t window = 0;   // lookup inside the drafter (Inkling's slots)
+  uint32_t dflash_window() override { return window; }
   uint32_t block() override { return slot[0]->blk; }
   size_t state_bytes() override { return slot[0]->state_bytes(); }
   size_t kv_bytes(uint32_t n) override { return slot[0]->kv_bytes(n); }
@@ -567,6 +569,15 @@ void test_slots_per_card() {
   CHECK(c1.sampled_last == std::vector<bool>({true, false}));
   std::printf("slots per card: 4 requests on 2 x 2 slots as alone; one step call per card on its thread; grants "
               "0, 2, 1, 3; the first id peeked on the card's thread; the sampling reaches the prompt's last chunk\n");
+}
+
+// Lookup inside the drafter on cards of several slots: the cards' window is the engine's.
+void test_slots_lookup_window() {
+  SlotsCard c0(2), c1(2);
+  c0.window = c1.window = 16;
+  cli::ReplicaEngine eng({{nullptr, 8, &c0}, {nullptr, 8, &c1}}, /*hooked=*/false, /*wide_stride=*/true);
+  CHECK_EQ(eng.dflash_window(), 16U);
+  std::printf("slots lookup window: cards of several slots report their drafter's lookup window\n");
 }
 
 // Routing: a continuation goes to the slot (card) holding its prefix even when the other card has more free slots;
@@ -712,8 +723,139 @@ void test_pool_per_card() {
               "turn continues on its card\n");
 }
 
+// One KV page pool shared by single-sequence cards (Qwen3.8-Flash-Next's requests of one engine,
+// cli::ReplicaEngine::SharedPool), a host model of it: pages of the mock's block, taken on a card's own thread.
+struct HostPool {
+  std::mutex mu;
+  uint32_t total = 0, blk = 0;
+  uint32_t held[2] = {0, 0};
+  uint32_t free() {
+    std::lock_guard<std::mutex> lock(mu);
+    return total - held[0] - held[1];
+  }
+  bool take(uint32_t card, uint32_t upto) {
+    std::lock_guard<std::mutex> lock(mu);
+    const uint32_t want = (upto + blk - 1) / blk;
+    if (want <= held[card]) return true;
+    if (want - held[card] > total - held[0] - held[1]) return false;
+    held[card] = want;
+    return true;
+  }
+};
+thread_local uint32_t t_card = 0;   // the card a worker thread runs (set by Card::on_thread)
+struct PoolCard : CardMock {
+  HostPool* pool = nullptr;
+  uint32_t idx = 0;
+  void reset() override {
+    CardMock::reset();
+    std::lock_guard<std::mutex> lock(pool->mu);
+    pool->held[idx] = 0;   // the request's pages back to the pool
+  }
+};
+
+void test_shared_pool() {
+  HostPool hp;
+  hp.blk = 4;
+  hp.total = 16;   // one request's context: 64 positions of 4
+  PoolCard c0, c1;
+  for (uint32_t i = 0; i < 2; ++i) {
+    PoolCard& c = i ? c1 : c0;
+    setup(c, 64);
+    c.pool = &hp;
+    c.idx = i;
+  }
+  cli::ReplicaEngine::SharedPool sp{[&] { return hp.total; }, [&] { return hp.free(); },
+                                    [&](uint32_t c) {
+                                      std::lock_guard<std::mutex> lock(hp.mu);
+                                      return hp.held[c];
+                                    },
+                                    [&](uint32_t upto) { return hp.take(t_card, upto); }};
+  cli::ReplicaEngine eng({{&c0, 8, nullptr, 0, [] { t_card = 0; }}, {&c1, 8, nullptr, 0, [] { t_card = 1; }}},
+                         /*hooked=*/true, /*wide_stride=*/true, sp);
+  CHECK(eng.pool_shared());
+  CHECK_EQ(eng.kv_pool_pages(), 16u);   // the pool once, not a card's each
+  CHECK_EQ(eng.card_pool_pages(1), 16u);
+  MallocAlloc alloc;
+  server::PrefixSlots cache(eng, 1 << 20, alloc);
+  Scheduler s(eng, SchedulerOptions{}, &cache);
+  // A on card 0 ends and keeps its pages as an idle session; B (another prompt) needs more than the rest: card 0's
+  // idle session leaves the pool for it, so B gets every id it asked for, as alone
+  Out a, b;
+  CHECK(s.submit(req(P(51, 30), 12, a)) != nullptr);
+  drain(s);
+  CHECK(a.ids == alone(P(51, 30), 12));
+  CHECK(hp.held[a.fin.slot] > 8);
+  CHECK(s.submit(req(P(52, 30), 12, b)) != nullptr);
+  drain(s);
+  CHECK(b.fin.slot != a.fin.slot);   // the empty card, whose free pages alone do not cover B
+  CHECK_EQ(b.fin.completion_tokens, 12u);
+  CHECK(b.ids == alone(P(52, 30), 12));
+  CHECK(hp.held[0] + hp.held[1] <= hp.total);
+  std::printf("shared pool: one pool across the cards, counted once; a request on one card takes the pages of the "
+              "other card's idle session, as alone\n");
+}
+
+// Two pools, each shared by two single-sequence cards (--parallel replica of two pooled engines: Card::pool, the
+// scheduler's pool_group): each pool counted once, a card's free pages its pool's, and a request takes pages only from
+// its own pool's idle sessions - the other pool's idle session keeps its pages.
+thread_local HostPool* t_pool = nullptr;
+void test_pool_groups() {
+  HostPool hp[2];
+  PoolCard c[4];
+  for (uint32_t g = 0; g < 2; ++g) {
+    hp[g].blk = 4;
+    hp[g].total = 16;
+  }
+  std::vector<cli::ReplicaEngine::Card> cards;
+  std::vector<cli::ReplicaEngine::SharedPool> pools;
+  for (uint32_t i = 0; i < 4; ++i) {
+    setup(c[i], 64);
+    c[i].pool = &hp[i / 2];
+    c[i].idx = i % 2;
+    cards.push_back({&c[i], 8, nullptr, 0, [i, p = &hp[i / 2]] {
+                       t_card = i % 2;
+                       t_pool = p;
+                     },
+                     i / 2});
+  }
+  for (uint32_t g = 0; g < 2; ++g)
+    pools.push_back({[p = &hp[g]] { return p->total; }, [p = &hp[g]] { return p->free(); },
+                     [p = &hp[g], g](uint32_t card) {
+                       std::lock_guard<std::mutex> lock(p->mu);
+                       return p->held[card - 2 * g];
+                     },
+                     [](uint32_t upto) { return t_pool->take(t_card, upto); }});
+  cli::ReplicaEngine eng(cards, /*hooked=*/true, /*wide_stride=*/true, std::move(pools));
+  CHECK(!eng.pool_shared());
+  CHECK(eng.pool_group(0) == 0 && eng.pool_group(1) == 0 && eng.pool_group(2) == 1 && eng.pool_group(3) == 1);
+  CHECK_EQ(eng.kv_pool_pages(), 32u);   // each pool once
+  CHECK_EQ(eng.card_pool_pages(3), 16u);
+  MallocAlloc alloc;
+  server::PrefixSlots cache(eng, 1 << 20, alloc);
+  Scheduler s(eng, SchedulerOptions{}, &cache);
+  // one long request on each pool, both left as idle sessions; then two more long ones: each needs its own pool's idle
+  // session's pages, never the other pool's
+  Out a, b, x, y;
+  CHECK(s.submit(req(P(61, 30), 12, a)) != nullptr);
+  CHECK(s.submit(req(P(62, 30), 12, b)) != nullptr);
+  drain(s);
+  CHECK(a.ids == alone(P(61, 30), 12) && b.ids == alone(P(62, 30), 12));
+  CHECK(eng.pool_group(a.fin.slot) != eng.pool_group(b.fin.slot));   // the emptier pool for the second
+  CHECK(s.submit(req(P(63, 30), 12, x)) != nullptr);
+  CHECK(s.submit(req(P(64, 30), 12, y)) != nullptr);
+  drain(s);
+  CHECK_EQ(x.fin.completion_tokens, 12u);
+  CHECK_EQ(y.fin.completion_tokens, 12u);
+  CHECK(x.ids == alone(P(63, 30), 12) && y.ids == alone(P(64, 30), 12));
+  for (uint32_t g = 0; g < 2; ++g) CHECK(hp[g].held[0] + hp[g].held[1] <= hp[g].total);
+  std::printf("pool groups: two pools of two cards, each counted once; long requests take their own pool's idle "
+              "sessions' pages, as alone\n");
+}
+
 int main() {
   test_pool_per_card();
+  test_shared_pool();
+  test_pool_groups();
   test_two_at_once();
   test_card_failure();
   test_restore_across_cards();
@@ -722,6 +864,7 @@ int main() {
   test_cards_must_agree();
   test_cards_do_not_wait();
   test_slots_per_card();
+  test_slots_lookup_window();
   test_slots_affinity();
   test_slots_chunk_step_alternate();
   test_slots_row_failure();

@@ -73,7 +73,8 @@ size_t gdn_chunk_launches(const model::ModelDesc& d, PrefillBackend b, bool one_
 // GEMV at 4k); a tensor-parallel card: one pf_ab_proj launch into ab_out.
 bool ab_on_gemm(const model::ModelDesc& d);
 
-// A MoE model's (Ornith) qkv||z partials at a chunk of more than kPfSmallMaxRows rows (pf_gemm): stored as the bf16
+// A MoE model's (Ornith) and Qwen3.8's at 16 / 48 heads (one card, a pipeline stage) qkv||z partials at a chunk of
+// more than kPfSmallMaxRows rows (pf_gemm, pf_gemm_i8): stored as the bf16
 // words pf_gdn_front and pf_gated_head round them to (linear_l0's `bf16_out`, gdn_chunk's `partials_bf16`) -
 // bitwise, half the bytes. Shorter chunks keep fp32 (pf_gemm_q4 / pf_gemm_small have no bf16 C).
 bool qkvz_bf16(const model::ModelDesc& d, uint32_t C);

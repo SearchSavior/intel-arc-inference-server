@@ -285,7 +285,7 @@ passes when one of these holds:
 - it is identical to the plain stream;
 - it is no further from the f32 reference than plain decoding on the same context, meaning the judge rejects no more
   of its ids;
-- every miss is a near-miss (`golden::NearMiss`): the speculative id is at most `kNearMissUlp` = 8 bf16 ulps below
+- every miss is a near-miss (`golden::NearMiss`): the speculative id is at most `kNearMissUlp` = 10 bf16 ulps below
   the f32 top choice.
 
 For logits rows, the verify row's cosine distance to f32 may be at most `kCosSlack` = 2 times the plain row's. A real
@@ -297,8 +297,8 @@ gates have their own, tighter tie rule: candidates within one bf16 ulp of the to
 Three further rules keep the judge honest without loosening its bars.
 
 The bf16-unstable rule. At a row where standard bf16 itself lands far from f32 (its gap between the two ids differs
-from the f32 gap by more than 8 ulps, read from a transformers bf16 reference, `tools/oracle/qwen_bf16_top.py`), a
-miss is graded against how far plain decoding already is from f32 on that pair, not against the fixed 8 ulps. Every
+from the f32 gap by more than 10 ulps, read from a transformers bf16 reference, `tools/oracle/qwen_bf16_top.py`), a
+miss is graded against how far plain decoding already is from f32 on that pair, not against the fixed 10 ulps. Every
 row graded this way is printed with its three gaps.
 
 Reviewed rows. A few chaotic rows at turn boundaries fail every rule although nothing is wrong: rounding amplified

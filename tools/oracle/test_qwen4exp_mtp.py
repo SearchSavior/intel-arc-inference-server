@@ -93,6 +93,9 @@ class Independent:
         load(self.attn_hc, L + "attn_hyper_connection.")
         load(self.mlp_hc, L + "mlp_hyper_connection.")
         load(self.attn, L + "self_attn.")
+        # the indexer as the head's (transformers 5.26's keeps its compressed keys in the cache's compressed states,
+        # which a truncated copy cannot rebuild; the indexer itself is held to transformers' by test_qwen4exp_ref)
+        ref.patch_indexers(self.attn)
         E = tc.num_experts
         gu = torch.stack([torch.cat([tensors[f"{L}mlp.experts.{e}.gate_proj.weight"],
                                      tensors[f"{L}mlp.experts.{e}.up_proj.weight"]]) for e in range(E)]).to(BF)
@@ -117,9 +120,8 @@ class Independent:
         h = F.linear(self.pre_h(R).view(T, self.hcn, self.H), self.fc_h).flatten(-2)       # mtp.py:299-306
         Hs = h + e.unsqueeze(-2).expand(T, self.hcn, self.H).flatten(-2)                   # unit injection
         Hs = Hs[None]
-        mask = m.create_causal_mask(config=self.hc, inputs_embeds=Hs, attention_mask=None, cache=cache,
-                                    position_ids=torch.arange(pos, pos + T)[None], allow_is_causal_skip=False)
-        pe = self.rotary(Hs, torch.arange(0, pos + T).view(1, 1, -1).expand(3, 1, -1))
+        mask = m.create_compression_mask(config=self.hc, inputs_embeds=Hs, attention_mask=None, cache=cache)
+        pe = self.rotary(Hs, torch.arange(pos, pos + T).view(1, 1, -1).expand(3, 1, -1))
         x, H0, inj = self.attn_hc(Hs)
         y, _ = self.attn(x, pe, attention_mask=mask, cache=cache)
         Hs = H0 + (y.unsqueeze(-2) * inj.unsqueeze(-1)).flatten(-2)
@@ -160,8 +162,8 @@ def _truncate_plain(cache, n, hc):
     src, dst = cache.layers[0], out.layers[0]
     dst.lazy_initialization(src.keys[:, :, :n], src.values[:, :, :n])
     dst.keys, dst.values = src.keys[:, :, :n].clone(), src.values[:, :, :n].clone()
-    dst.lazy_initialization_indexer(src.indexer_keys[:, :n])
-    dst.indexer_keys = src.indexer_keys[:, :n].clone()
+    dst._q4_raw, dst._q4_cos, dst._q4_sin = (t[:, :n].clone() for t in (src._q4_raw, src._q4_cos, src._q4_sin))
+    dst._q4_blocks = src._q4_blocks[: n // hc.indexer_compress_ratio].clone()
     return out
 
 

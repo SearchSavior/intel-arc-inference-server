@@ -35,6 +35,9 @@ struct MtpCost {
   // Qwen3.8-Flash-Next under --parallel tp: its verify rows read each card's halves of their experts (and cross twice a
   // layer), the head drafts whole on the second card. In units of tp's plain step with the head loaded.
   static MtpCost tp_flash_next();
+  // Qwen4-35B-A3B on one card (the MTP head): b70-serve's fixed table - its ids depend on K, so its rounds are not
+  // timed (b70_serve.cc fixed_round_costs).
+  static MtpCost qwen4_35b_one_card();
   // Qwen3.8-Flash-Next with its DFlash 2 drafter on --parallel pp or one card: the verify rows (the 4-row lists, then
   // the 8-row ones) and one drafter pass whatever K, as b70-serve measures them at load; the prior only: the server
   // serves on its own measured costs (LiveCost).
@@ -184,6 +187,10 @@ class LiveCost {
   void seed_wide(uint32_t pos, double v16_ms, double v32_ms);
   void verify(uint32_t pos, uint32_t rows, double ms);   // rows 1..kWideRows
   void draft(uint32_t pos, uint32_t k, double ms);
+  // From here on no round's time enters it: at() and row_cost() are the prior and the seeds, the same on every run (an
+  // engine whose verify rows are not bitwise its plain step's writes other ids at another K, so a K chosen on
+  // measured times would make a request's output differ from run to run).
+  void hold();
   MtpCost at(uint32_t pos) const;
   RowCost row_cost(uint32_t pos) const;   // the several-requests deal's table at pos
 
@@ -206,6 +213,7 @@ class LiveCost {
   std::vector<std::pair<uint32_t, MtpCost>> prior_;
   RowCost row_prior_;
   std::array<Depth, kDepths> d_{};
+  bool held_ = false;
   mutable std::mutex mu_;
 };
 

@@ -35,6 +35,15 @@ std::vector<uint32_t> Tokenizer::encode(std::string_view text, bool add_special,
   return out;
 }
 
+std::vector<uint32_t> Tokenizer::encode_plain(std::string_view text) const {
+  uint32_t* ids = nullptr;
+  size_t n = 0;
+  if (b70_tok_encode_plain(h_, text.data(), text.size(), &ids, &n) != 0) fail("encode_plain");
+  std::vector<uint32_t> out(ids, ids + n);
+  b70_tok_free_buf(ids, n, 1);
+  return out;
+}
+
 std::vector<uint32_t> Tokenizer::encode_extending(std::string_view text, Memo& memo) const {
   const size_t shared = size_t(std::mismatch(text.begin(), text.end(), memo.text.begin(), memo.text.end()).first -
                                text.begin());

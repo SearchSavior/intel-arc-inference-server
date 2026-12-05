@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <stdexcept>
 #include <memory>
 #include <vector>
 
@@ -10,6 +11,7 @@
 #include "l0/context.h"
 #include "loader/loader.h"
 #include "l0/memory.h"
+#include "runtime/buffer_sizes.h"
 #include "runtime/dflash/dflash_control.h"   // DFlashDraftOut: a plain struct, no link dependency
 
 // a speculative proposer fed by the target's own hidden states - DFlash. The Engine
@@ -93,6 +95,15 @@ class TapDrafter : public TapSink {
                              uint32_t max_len) = 0;
   virtual const dflash::DFlashDraftOut& draft_with(const std::function<void(l0::CmdList&)>& replay, uint32_t k,
                                                   float temperature, uint64_t seed) = 0;
+  // The draft split over two cards (runtime::dflash::DFlashDrafter::attach_split): `layers` runs the layers' list on
+  // the drafter's card, `head` the head's list on the other, each waiting for it. split() says which form is attached.
+  virtual bool split() const { return false; }
+  virtual const dflash::DFlashDraftOut& draft_with(const std::function<void(l0::CmdList&)>& layers,
+                                                  const std::function<void(l0::CmdList&)>& head, uint32_t k,
+                                                  float temperature, uint64_t seed) {
+    (void)layers, (void)head, (void)k, (void)temperature, (void)seed;
+    throw std::logic_error("runtime::TapDrafter: this drafter has no split form");
+  }
   // The prefill tail at prefill width: rows 0..n-1 of `taps` (bf16 [row][tap][hidden], the engine's staging - its
   // rows up to n padded to 256 are read) are positions pos .. pos + n - 1, projected into the ring on `cx`'s list
   // in one pass over the weights, in the chunk's dead scratch `s` (x, the slab, partials past the rows step_head
@@ -100,6 +111,20 @@ class TapDrafter : public TapSink {
   // projection()'s within the GEMM's summation order, not bitwise. False, with nothing appended, when it is not
   // built for the drafter - the caller projects through projection().
   virtual bool project_wide(prefill::Context& cx, prefill::KernelCache& kc, PrefillScratch& s, const void* taps,
+                            uint32_t pos, uint32_t n) = 0;
+  // The same in dead scratch a walk other than Qwen3.8's names (Qwen3.8-Flash-Next's): fp32 `partials` (the fc
+  // rows [cap][hidden], the k||v rows [cap][2 kv_n], then room for the weights' slabs), bf16 `x` [cap][hidden] and
+  // `slab`, `cap` a multiple of 256 at or above n.
+  struct WideScratch {
+    void* partials = nullptr;
+    size_t partials_bytes = 0;
+    void* x = nullptr;
+    size_t x_bytes = 0;
+    void* slab = nullptr;
+    size_t slab_bytes = 0;
+    uint32_t cap = 0;
+  };
+  virtual bool project_wide(prefill::Context& cx, prefill::KernelCache& kc, const WideScratch& s, const void* taps,
                             uint32_t pos, uint32_t n) = 0;
   // False when the drafter drafts greedily only (a DFlash v1 drafter: its sampled q is a full-vocabulary softmax
   // the readback cannot carry) - a sampled request then decodes plainly.
@@ -110,6 +135,12 @@ class TapDrafter : public TapSink {
   // the one every call above acts on (Engine::select forwards; reset() then zeroes that session only). One session
   // (never added to) is today's drafter.
   virtual void add_sessions(l0::Context& ctx, uint32_t n) = 0;
+  // The same sessions beside a target whose requests take turns, each drafting and verifying its own block
+  // (Qwen3.8-Flash-Next): no row lists and no batched draft.
+  virtual void add_turn_sessions(l0::Context& ctx, uint32_t n) {
+    (void)ctx, (void)n;
+    throw std::logic_error("runtime::TapDrafter: this drafter has no sessions a request");
+  }
   virtual void select(uint32_t slot) = 0;
   // Engine::verify_rows beside the drafter: every row list copies its rows' taps into rows_taps()
   // ([8][taps][hidden] bf16, row r at row r), and the committed rows of several slots go into their own sessions' rings
@@ -154,10 +185,20 @@ class TapDrafter : public TapSink {
 // card(r) is card r's half as a TapSink: its tap buffer (TpEngine's tap verify lists write it from the card's own
 // residual), its projection list (the committed rows into its half of the ring) and reset. The snapshot's ring is ONE
 // card's layout (both halves gathered by KV head; ring_bytes() of it), so a snapshot moves between one card and TP.
+// project_wide(r, ...) is TapDrafter::project_wide for card r's half (its k||v heads into its ring half), on card r's
+// prefill context.
+// Beside a TpEngine's sequence slots (TpEngine's constructor calls add_sessions(n) before the engine attaches the
+// drafter): a session per slot on both halves - its ring, taps, control block, readback and lists, the weights and the
+// scratch shared - and select(q) makes slot q's the one every call above acts on (card(r)'s TapSink calls too). The
+// slots draft one after another; rows_taps(r) is card r's buffer of the row lists' taps ([8][taps][hidden] bf16, row
+// i at row i), from which a slot's committed rows are copied into its session's taps before its projection.
 class TpTapDrafter {
  public:
+  static constexpr uint32_t kMaxSlots = SlotDims::kMaxTpDflashSeqs;   // a TpEngine's slots beside the drafter
   virtual ~TpTapDrafter() = default;
   virtual TapSink& card(uint32_t r) = 0;
+  virtual bool project_wide(uint32_t r, prefill::Context& cx, prefill::KernelCache& kc, PrefillScratch& s,
+                            const void* taps, uint32_t pos, uint32_t n) = 0;
   virtual std::array<l0::CmdList*, 2> draft_lists(uint32_t k, float temperature, uint64_t seed) = 0;
   virtual std::array<l0::CmdList*, 2> merge() = 0;
   virtual const dflash::DFlashDraftOut& readback() const = 0;
@@ -166,6 +207,22 @@ class TpTapDrafter {
   virtual void save_ring(void* host) const = 0;
   virtual void load_ring(const void* host) = 0;
   virtual uint64_t key() const = 0;
+  virtual void add_sessions(uint32_t n) = 0;
+  virtual void select(uint32_t slot) = 0;
+  virtual l0::Mem& rows_taps(uint32_t r) = 0;
+  // The batched draft beside several slots (TpEngine::draft_tap_rows), where built (batched()): every run's block in
+  // ONE draft list a card - draft_seqs fills both halves' row tables and returns the lists (each card's half up to its
+  // candidates), merge_seqs merges both halves' candidates of every row and returns the tails (each block's drafts into
+  // its slot's Control and its session's readback). A run's slot, K, position, anchor (its pending id), temperature
+  // and seed - draft_lists' arguments.
+  struct SeqsRun {
+    uint32_t slot = 0, k = 0, pos = 0, anchor = 0;
+    float temperature = 0.0f;
+    uint64_t seed = 0;
+  };
+  virtual bool batched() const = 0;
+  virtual std::array<l0::CmdList*, 2> draft_seqs(const std::vector<SeqsRun>& runs) = 0;
+  virtual std::array<l0::CmdList*, 2> merge_seqs() = 0;
 };
 
 }  // namespace runtime

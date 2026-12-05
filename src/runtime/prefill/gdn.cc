@@ -161,6 +161,12 @@ static std::atomic<const char*> g_scan_launched{nullptr};
 static bool dense_bundle(const model::ModelDesc& d) {
   return !d.is_moe() && d.gdn_k_heads == kernels::kRefGdnKHeads && d.gdn_v_heads == kernels::kRefGdnVHeads;
 }
+// Qwen3.8's tensor-parallel card (8 / 24 heads): the scan at 16 state columns a work-group (_OB_V16: 192 work-groups a
+// chunk, 96 left part of the card idle) on the one-card scan's bf16 o, which the sub-group head reads (_OB) - bitwise
+// the plain scan and head.
+static bool tp_scan_v16(const model::ModelDesc& d) {
+  return !d.is_moe() && d.gdn_k_heads * 2 == kernels::kRefGdnKHeads && d.gdn_v_heads * 2 == kernels::kRefGdnVHeads;
+}
 // Phase 2: a MoE model's launches 2-3 are one and, on l0, 5-8 one. Qwen3.8's one-card
 // walk (not a pipeline stage's) binds the same one-launch 5-8 (pf_gdn_intra at 16 / 48 heads) on both backends.
 static bool intra_one_launch(const model::ModelDesc& d, PrefillBackend b, bool one_card) {
@@ -170,7 +176,9 @@ size_t gdn_chunk_launches(const model::ModelDesc& d, PrefillBackend b, bool one_
   return kGdnChunkLaunches - (d.is_moe() || dense_bundle(d) ? 1 : 0) - (intra_one_launch(d, b, one_card) ? 3 : 0);
 }
 bool ab_on_gemm(const model::ModelDesc& d) { return runtime::prefill_ab_on_gemm(d); }
-bool qkvz_bf16(const model::ModelDesc& d, uint32_t C) { return d.is_moe() && C > kPfSmallMaxRows; }
+bool qkvz_bf16(const model::ModelDesc& d, uint32_t C) {
+  return (d.is_moe() || dense_bundle(d)) && C > kPfSmallMaxRows;
+}
 
 const char* gdn_scan_entry_name() { return gdn_scan_entry(); }
 const char* gdn_scan_launched_entry() { return g_scan_launched.load(); }
@@ -185,7 +193,8 @@ void gdn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, ui
                const void* qkvz_partials, const float* ab_out, float* gdn_state,
                uint16_t* conv_ring, const void* small, uint16_t* y, PrefillBackend backend,
                bool partials_bf16, bool one_card) {
-  require(!partials_bf16 || s.desc().is_moe(), "bf16 qkv||z partials are a MoE model's (pf_gdn_front)");
+  require(!partials_bf16 || s.desc().is_moe() || dense_bundle(s.desc()),
+          "bf16 qkv||z partials are read by pf_gdn_front: a MoE model's or Qwen3.8's 16 / 48 heads");
   require(C > 0, "C must be > 0");
   require(C <= s.chunk_cap(),
           "C = " + std::to_string(C) + " exceeds the scratch's chunk cap " +
@@ -215,7 +224,8 @@ void gdn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, ui
   const std::string conv = kernels::pf_gdn_conv_variant(k_heads, heads);
   const bool dense = dense_bundle(d);
   const std::string wy = kernels::pf_gdn_wy_variant(k_heads, heads) + (dense ? "_WB" : "");
-  const std::string scan = kernels::pf_gdn_scan_variant(k_heads, heads) + (dense ? "_OB" : "");
+  const bool v16 = tp_scan_v16(d);
+  const std::string scan = kernels::pf_gdn_scan_variant(k_heads, heads) + (dense ? "_OB" : v16 ? "_OB_V16" : "");
 
   //  1 - lift the ring's three older slots (pos-3..pos-1) into a flat seed.
   cx.launch(kc(conv, "pf_gdn_seed"), conv_groups, 1, 1,
@@ -291,7 +301,7 @@ void gdn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, ui
     profile_wait(cx, Phase::kGdnA2);
   }
   //  9 - the sequential chunk-to-chunk state scan; the only writer of gdn_state.
-  cx.launch(kc(scan, scan_entry), heads, kStateColChunks, 1,
+  cx.launch(kc(scan, scan_entry), heads, v16 ? 2 * kStateColChunks : kStateColChunks, 1,
             {PtrArg(p_xb), PtrArg(p_w), PtrArg(p_u), PtrArg(p_A2), PtrArg(p_g),
              PtrArg(gdn_state), PtrArg(p_o), arg_val(C)});
   g_scan_launched.store(scan_entry);     // the dispatch proof, after the append
@@ -299,8 +309,8 @@ void gdn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, ui
   // 10 - the gated head. It belongs to the mixer, not to the caller. A MoE model's (Ornith) and Qwen3.8's
   //      one-card walk run one sub-group a (position, head), 8 heads a work-group, on the bf16 o the scan wrote
   //      (pf_gated_head.cl).
-  if (d.is_moe() || dense)
-    cx.launch(kc.get(kernels::pf_gated_head_variant(k_heads, heads) + (partials_bf16 ? "_PB" : dense ? "_OB" : ""),
+  if (d.is_moe() || dense || v16)
+    cx.launch(kc.get(kernels::pf_gated_head_variant(k_heads, heads) + (partials_bf16 ? "_PB" : dense || v16 ? "_OB" : ""),
                      "pf_gated_head_sg"),
               heads / 8, C, 1,
               {PtrArg(qkvz_partials), PtrArg(p_o), PtrArg(gated_w), PtrArg(y), arg_val(C)});

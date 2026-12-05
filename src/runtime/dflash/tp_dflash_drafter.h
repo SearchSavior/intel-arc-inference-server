@@ -28,41 +28,62 @@
 //
 // Lifetime: load both halves (loader::load_drafter(ctx_r, path, card r's model, format, ..., tp_rank r)) ->
 // TpDFlashDrafter d(ctxs, halves, max_len, max_k) -> runtime::TpEngine e(..., &d) -> d.attach(e). It must outlive e.
+// Beside the engine's sequence slots (add_sessions, TpTapDrafter's): each session's draft, tail and projection lists on
+// both halves, bound to its slot's Control and its own ring; and with `seqs` > 1 slots (the int4 drafter) the batched
+// draft and its tail on each half - every slot's block of up to 8 rows at rows 8 x i of one 32-row list
+// (build_dflash_draft_tp_seqs, its all-reduces on the target's 32-row landing), the merge of both halves' candidates
+// of every row, the selector over them (build_dflash_tail_seqs).
 namespace runtime::dflash {
 
 class TpDFlashDrafter final : public TpTapDrafter {
  public:
+  // `seqs`: the engine's sequence slots (the batched draft's scratch at four blocks beside several).
   TpDFlashDrafter(std::array<l0::Context*, 2> ctx, std::array<loader::DFlashWeights, 2> halves, uint32_t max_len,
-                  uint32_t max_k, const CaptureOptions& opt = {});
+                  uint32_t max_k, const CaptureOptions& opt = {}, uint32_t seqs = 1);
   // Captures each card's draft and tail lists against the engine's card (its target, Control and crossing). Once.
   void attach(TpEngine& e);
 
   TapSink& card(uint32_t r) override;
+  bool project_wide(uint32_t r, prefill::Context& cx, prefill::KernelCache& kc, PrefillScratch& s, const void* taps,
+                    uint32_t pos, uint32_t n) override;
   std::array<l0::CmdList*, 2> draft_lists(uint32_t k, float temperature, uint64_t seed) override;
   std::array<l0::CmdList*, 2> merge() override;
-  const DFlashDraftOut& readback() const override { return *half_[0]->b.readback(); }
+  const DFlashDraftOut& readback() const override;
   bool samples() const override { return true; }   // DFlash 2 (the TP lists are built for it)
   size_t ring_bytes() const override;
   void save_ring(void* host) const override;
   void load_ring(const void* host) override;
   uint64_t key() const override { return key_; }
+  void add_sessions(uint32_t n) override;
+  void select(uint32_t slot) override;
+  l0::Mem& rows_taps(uint32_t r) override { return *half_.at(r)->b.rows_taps; }
+  bool batched() const override { return half_[0]->seqs_draft != nullptr; }
+  std::array<l0::CmdList*, 2> draft_seqs(const std::vector<SeqsRun>& runs) override;
+  std::array<l0::CmdList*, 2> merge_seqs() override;
 
   // Tests and probes.
   const loader::DFlashWeights& weights(uint32_t r) const { return half_.at(r)->w; }
   DFlashBuffers& buffers(uint32_t r) { return half_.at(r)->b; }
-  const CapturedStep& draft_step(uint32_t r) const { return *half_.at(r)->draft; }
-  const CapturedStep& tail_step(uint32_t r) const { return *half_.at(r)->tail; }
-  const CapturedStep& project_step(uint32_t r) const { return half_.at(r)->project; }
+  const CapturedStep& draft_step(uint32_t r) const { return *half_.at(r)->draft.at(0); }
+  const CapturedStep& tail_step(uint32_t r) const { return *half_.at(r)->tail.at(0); }
+  const CapturedStep& project_step(uint32_t r) const { return *half_.at(r)->project.at(0); }
 
  private:
   struct Half final : TapSink {
-    Half(l0::Context& c, loader::DFlashWeights w, uint32_t max_len, uint32_t max_k, const CaptureOptions& opt);
+    Half(l0::Context& c, loader::DFlashWeights w, uint32_t max_len, uint32_t max_k, const CaptureOptions& opt,
+         uint32_t seqs);
     uint32_t max_k() const override { return k_max; }
     const std::vector<uint32_t>& tap_layers() const override { return w.desc.taps; }
-    l0::Mem& taps() override { return b.taps; }
+    l0::Mem& taps() override { return *b.session(cur).taps; }
     uint32_t window() const override;
     l0::CmdList& projection(uint32_t pos, uint32_t n) override;
-    void reset(l0::CmdList& imm) override { b.zero(imm); }
+    // one session: the whole drafter half (today's); several: the selected session's ring, taps and control
+    void reset(l0::CmdList& imm) override {
+      if (b.sessions.empty())
+        b.zero(imm);
+      else
+        b.zero_session(imm, cur);
+    }
     size_t bytes() const override { return w.bytes + b.bytes(); }
     size_t ring_bytes() const override { return b.ring_k.size() + b.ring_v.size(); }
     void save_ring(l0::CmdList& imm, void* host) const override;
@@ -73,11 +94,16 @@ class TpDFlashDrafter final : public TpTapDrafter {
     loader::DFlashWeights w;
     DFlashBuffers b;
     uint32_t k_max;
-    CapturedStep project;
-    std::unique_ptr<CapturedStep> draft, tail;
+    // per session: its projection, draft and tail lists (session 0's: today's), and the selected session
+    std::vector<std::unique_ptr<CapturedStep>> project, draft, tail;
+    std::unique_ptr<CapturedStep> seqs_draft, seqs_tail;   // the batched draft and its tail (several slots)
+    uint32_t cur = 0;
     mutable l0::CmdList imm;
   };
   std::array<std::unique_ptr<Half>, 2> half_;
+  // One row's merge of both halves' top kTopK (merge, merge_seqs): their candidates' best kTopK by exact score into
+  // both halves' cand / unary row j.
+  void merge_row(uint32_t j);
   CaptureOptions opt_;
   uint64_t key_ = 0;
 };

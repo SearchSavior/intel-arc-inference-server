@@ -365,6 +365,24 @@ inline __global ushort* pend_at(__global uchar* p, uint par) { return (__global 
 #endif
 #endif
 
+// GDN_PREP (with WIDE_ROWS): the 16- and 32-row steps in two launches. gdn_rows_prep - a work-group a (k-head, row) -
+// runs section 1's conv1d + SiLU for the row's channels of that k-head (its q, its k, its V_PER_K heads' v), the conv
+// ring's write, the row's two l2norms (section 3a's terms, tree and rounding) and its heads' decay and beta, into
+// `prep`; then gdn_step reads them instead of computing them. Every work-group of the one-launch build ran that part
+// for its head and column chunk - each k-head's q / k conv and norms 4 x V_PER_K times (3.3 of the 32-row step's
+// 10.75 ms on one card). A row's conv window is section 1's: its run's earlier rows from the qkv partials (their
+// raw bf16), the positions before its run from the ring (below position 0: 0). The values are the one-launch build's,
+// bit for bit. `prep` (fp32 words): qf [WIDE_ROWS][KHEADS][DIM], kf the same, {decay, beta} [WIDE_ROWS][HEADS], then
+// v as bf16 [WIDE_ROWS][HEADS][DIM].
+#ifdef GDN_PREP
+#ifndef WIDE_ROWS
+#error "gdn_step GDN_PREP: the 16- and 32-row steps' build (WIDE_ROWS)"
+#endif
+#define PREP_KF (WIDE_ROWS * (HEADS / V_PER_K) * DIM)
+#define PREP_S (2 * PREP_KF)
+#define PREP_V (2 * (PREP_S + WIDE_ROWS * HEADS * 2))   /* in ushorts */
+#endif
+
 // ---------------------------------------------------------------------------
 // NORMS_BATCHED: the SPEC_SLOTS builds at M >= 2, and (verify-cost-m8) every DEFERRED build
 // ---------------------------------------------------------------------------
@@ -406,6 +424,22 @@ inline void band_sum(__local float (*r)[CHUNK_V], uint lane, float* x0, float* x
 }
 #endif
 
+#if defined(DEFERRED) && defined(BATCH_ROWS) && defined(WIDE_ROWS)
+// LANE_BANDS (the 16- and 32-row steps of several sequences): a work-item's k band is its LANE and its two columns
+// 32c + sgid and 32c + sgid + 16, so a column's 16 band partials sit in one sub-group and its tree is a butterfly of
+// shuffles - no SLM and no barrier a row (32 rows 11.32 -> 10.73 ms a step, 16 rows 5.97 -> 5.39; the 8-row step
+// lost, 4.41 -> 4.66, and keeps the band tree). Each step adds a value and its xor partner's, so after the stride-8 step lane s holds
+// band s + band s + 8 (s < 8) or its commuted twin, after stride 4 band_sum's a[s] at stride 4, and so on: every lane
+// ends with band_sum's a[0], bit for bit (IEEE addition commutes). The per-band fma chains (ascending kk) are band_sum's
+// inputs unchanged, so every value is the band-tree kernel's.
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#define LANE_BANDS 1
+inline float band_xor(float x) {
+  for (uint stride = SG / 2; stride > 0; stride >>= 1) x += intel_sub_group_shuffle_xor(x, stride);
+  return x;
+}
+#endif
+
 #include "bf16.h"
 
 // silu(x) = x / (1 + exp(-x)), plain `exp` (not `native_exp`) - prep.cl's.
@@ -433,6 +467,9 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
 #endif
 #ifdef DEFERRED
                        , __global uchar* restrict pend
+#endif
+#ifdef GDN_PREP
+                       , __global const float* restrict prep
 #endif
 #ifdef ROW0
                        , __global float* restrict state_x, __global ushort* restrict conv_x
@@ -478,6 +515,9 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
 #else
   uint n_act = ctrl[CTRL_NACT];
 #endif
+#ifdef GDN_PREP
+  uint row0 = 0;                           // the chunk's first row in the list (prep's row index)
+#endif
 #ifdef WIDE_ROWS
   {   // this work-group's chunk of whole runs (header, WIDE_ROWS); uniform across the work-group
     const uint n_tot = min(n_act, (uint)WIDE_ROWS), z = get_group_id(2);
@@ -498,6 +538,9 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
     qkvz_partials += (size_t)c0 * QKVZ_N;   // QKVZ_S 1: the partials are [rows][QKVZ_N]
     ab_out += (size_t)c0 * AB_STRIDE;
     gdn_o += (size_t)c0 * HEADS * DIM;
+#ifdef GDN_PREP
+    row0 = c0;
+#endif
   }
 #endif
   if (n_act > M) n_act = M;                // the compiled variant is the ceiling
@@ -523,7 +566,18 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
   for (uint i = lid; i < min(n_rep, (uint)REP_ROWS) * DIM; i += WG_GDN)
     rep_k[i / DIM][i % DIM] = bf16f(pend_at(pend, par)[((i / DIM) * KHEADS + kh) * DIM + i % DIM]);
 #endif
+#ifdef GDN_PREP
+  // section 1 and 3a ran in gdn_rows_prep (header, GDN_PREP): the rows' v of this head, their qf / kf
+  for (uint i = lid; i < n_act * DIM; i += WG_GDN) {
+    const uint m = i / DIM, d = i % DIM;
+    xs[2][m][d] = ((const __global ushort*)prep)[PREP_V + ((size_t)(row0 + m) * HEADS + h) * DIM + d];
+    rq[m][d] = prep[((size_t)(row0 + m) * (HEADS / V_PER_K) + kh) * DIM + d];
+    rk[m][d] = prep[PREP_KF + ((size_t)(row0 + m) * (HEADS / V_PER_K) + kh) * DIM + d];
+  }
+  for (uint cid = lid; cid < 0u; cid += WG_GDN) {
+#else
   for (uint cid = lid; cid < CH_PER_WG; cid += WG_GDN) {
+#endif
     const uint which = cid >> 7;           // 0 = q, 1 = k, 2 = v
     const uint i = cid & (DIM - 1);
     const uint ch = which == 0 ? (Q_OFF + kh * DIM + i)
@@ -608,7 +662,11 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
   // 2. This work-item's 8x2 state tile into registers. `sbase` is the tile's
   // first cell; +DIM steps one k-row, +SG the column pair's second column.
   // -------------------------------------------------------------------------
+#ifdef LANE_BANDS
+  const size_t sbase = (size_t)h * DIM * DIM + (size_t)(lane * BAND_K) * DIM + (c * CHUNK_V + sgid);
+#else
   const size_t sbase = (size_t)h * DIM * DIM + (size_t)(sgid * BAND_K) * DIM + (c * CHUNK_V + lane);
+#endif
   float S[BAND_K][VPW];
 #ifdef SPEC_SLOTS
   const uint live = ctrl[CTRL_LIVE] % N_SLOTS;
@@ -673,7 +731,7 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
   __global ushort* restrict pw = pend_at(pend, par ^ 1u);   // this step's rows' inputs
 #endif
 
-#ifdef NORMS_BATCHED
+#if defined(NORMS_BATCHED) && !defined(GDN_PREP)
   // 3a. Every row's l2norm (header, NORMS_BATCHED): section 3's terms, tree and rounding, row by row in SLM.
   for (uint m = 0; m < n_act; ++m) {
     if (lid < DIM) {
@@ -720,10 +778,15 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
   // barriers; one more barrier at each run's start keeps rep_k / rep_red and the rows' SLM buffers apart between runs.
   float dec[M], bet[M];
   for (uint m = 0; m < n_act; ++m) {
+#ifdef GDN_PREP
+    dec[m] = prep[PREP_S + ((size_t)(row0 + m) * HEADS + h) * 2];
+    bet[m] = prep[PREP_S + ((size_t)(row0 + m) * HEADS + h) * 2 + 1];
+#else
     const ushort a_b = rne_bf16(ab_out[(size_t)m * AB_STRIDE + h]);
     const ushort b_b = rne_bf16(ab_out[(size_t)m * AB_STRIDE + B_OFF + h]);
     bet[m] = 1.0f / (1.0f + exp(-bf16f(b_b)));
     dec[m] = exp(negA * softplus_f32(bf16f(a_b) + dt_bias));
+#endif
   }
   for (uint m0 = 0; m0 < n_act;) {
     uint m1 = m0 + 1;
@@ -744,6 +807,85 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
       for (uint i = lid; i < min(n_rep, (uint)REP_ROWS) * DIM; i += WG_GDN)
         rep_k[i / DIM][i % DIM] = bf16f(pr[((i / DIM) * KHEADS + kh) * DIM + i % DIM]);
       barrier(CLK_LOCAL_MEM_FENCE);
+#ifdef LANE_BANDS
+      for (uint r = 0; r < n_rep; ++r) {
+        if (r > 0 && r % REP_ROWS == 0) {
+          barrier(CLK_LOCAL_MEM_FENCE);
+          for (uint i = lid; i < min(n_rep - r, (uint)REP_ROWS) * DIM; i += WG_GDN)
+            rep_k[i / DIM][i % DIM] = bf16f(pr[((r + i / DIM) * KHEADS + kh) * DIM + i % DIM]);
+          barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        const float decay = ps[(r * HEADS + h) * 2], beta = ps[(r * HEADS + h) * 2 + 1];
+        for (uint kk = 0; kk < BAND_K; ++kk) {
+          S[kk][0] *= decay;
+          S[kk][1] *= decay;
+        }
+        float p0 = 0.0f, p1 = 0.0f;
+        for (uint kk = 0; kk < BAND_K; ++kk) {
+          const float kfv = rep_k[r % REP_ROWS][lane * BAND_K + kk];
+          p0 = fma(S[kk][0], kfv, p0);
+          p1 = fma(S[kk][1], kfv, p1);
+        }
+        const float kv0 = band_xor(p0), kv1 = band_xor(p1);
+        const __global ushort* restrict pv = pr + PEND_V_OFF + (r * HEADS + h) * DIM + c * CHUNK_V;
+        const float d0 = (bf16f(pv[sgid]) - kv0) * beta;
+        const float d1 = (bf16f(pv[sgid + SG]) - kv1) * beta;
+        for (uint kk = 0; kk < BAND_K; ++kk) {
+          const float kfv = rep_k[r % REP_ROWS][lane * BAND_K + kk];
+          S[kk][0] = fma(kfv, d0, S[kk][0]);
+          S[kk][1] = fma(kfv, d1, S[kk][1]);
+        }
+      }
+      for (uint kk = 0; kk < BAND_K; ++kk) {
+        st[sbase + (size_t)kk * DIM] = S[kk][0];
+        st[sbase + (size_t)kk * DIM + SG] = S[kk][1];
+      }
+    }
+    __global ushort* restrict pw = pend_at(sp, par ^ 1u);
+    if (c == 0)   // the run's rows' recurrence inputs, at the run's row index (header, DEFERRED)
+      for (uint m = m0; m < m1; ++m) {
+        const uint q = m - m0;
+        if (lid < DIM) pw[PEND_V_OFF + (q * HEADS + h) * DIM + lid] = xs[2][m][lid];
+        else if (h % V_PER_K == 0) pw[(q * KHEADS + kh) * DIM + lid - DIM] = (ushort)(as_uint(rk[m][lid - DIM]) >> 16);
+        if (lid == 0) {
+          __global float* restrict psw = (__global float*)pw + PEND_S_OFF + (q * HEADS + h) * 2;
+          psw[0] = dec[m];
+          psw[1] = bet[m];
+        }
+      }
+    for (uint m = m0; m < m1; ++m) {   // the DEFERRED loop's operations on S, row by row, the trees in the sub-group
+      for (uint kk = 0; kk < BAND_K; ++kk) {
+        S[kk][0] *= dec[m];
+        S[kk][1] *= dec[m];
+      }
+      float p0 = 0.0f, p1 = 0.0f;
+      for (uint kk = 0; kk < BAND_K; ++kk) {
+        const float kfv = rk[m][lane * BAND_K + kk];
+        p0 = fma(S[kk][0], kfv, p0);
+        p1 = fma(S[kk][1], kfv, p1);
+      }
+      const float kv0 = band_xor(p0), kv1 = band_xor(p1);
+      const float d0 = (bf16f(xs[2][m][c * CHUNK_V + sgid]) - kv0) * bet[m];
+      const float d1 = (bf16f(xs[2][m][c * CHUNK_V + sgid + SG]) - kv1) * bet[m];
+      for (uint kk = 0; kk < BAND_K; ++kk) {
+        const float kfv = rk[m][lane * BAND_K + kk];
+        S[kk][0] = fma(kfv, d0, S[kk][0]);
+        S[kk][1] = fma(kfv, d1, S[kk][1]);
+      }
+      float r0 = 0.0f, r1 = 0.0f;
+      for (uint kk = 0; kk < BAND_K; ++kk) {
+        const float qfv = rq[m][lane * BAND_K + kk];
+        r0 = fma(qfv, S[kk][0], r0);
+        r1 = fma(qfv, S[kk][1], r1);
+      }
+      const float o0 = band_xor(r0), o1 = band_xor(r1);
+      if (lane == 0) {
+        __global float* restrict op = gdn_o + ((size_t)m * HEADS + h) * DIM + c * CHUNK_V;
+        op[sgid] = o0;
+        op[sgid + SG] = o1;
+      }
+    }
+#else
       for (uint r = 0; r < n_rep; ++r) {
         if (r > 0 && r % REP_ROWS == 0) {
           barrier(CLK_LOCAL_MEM_FENCE);
@@ -849,6 +991,7 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
         op[lane + SG] = o1;
       }
     }
+#endif
     m0 = m1;
   }
 #elif defined(DEFERRED)
@@ -1098,3 +1241,80 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
   }
 #endif
 }
+
+#ifdef GDN_PREP
+// The rows' conv, norms and head scalars (header, GDN_PREP): work-group (k-head kh, row m) of the list, grid
+// (KHEADS, WIDE_ROWS); a row past n_active returns.
+__attribute__((reqd_work_group_size(WG_GDN, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void gdn_rows_prep(__global const uint* restrict ctrl, __global const float* restrict qkvz_partials,
+                            __global const float* restrict ab_out, __global const float* restrict gdn_small,
+                            __global ushort* restrict conv_ring, __global ushort* restrict ring_pool,
+                            __global const uint* restrict rows, __global float* restrict prep) {
+  const uint kh = get_group_id(0), m = get_group_id(1), lid = get_local_id(0);
+  const uint n_tot = min(ctrl[CTRL_NACT], (uint)WIDE_ROWS);
+  if (m >= n_tot) return;                  // uniform
+  uint r0 = m;                             // the row's run's first row
+  while (!run_start(rows, r0)) --r0;
+  const uint pm = rows[m * BROW_WORDS + BROW_POS];
+  __global ushort* ring = ring_at(conv_ring, ring_pool, rows[m * BROW_WORDS + BROW_SLOT]);
+  __local ushort xq[DIM], xk[DIM];
+  __local float sq[DIM], sk[DIM];
+  for (uint cid = lid; cid < (2 + V_PER_K) * DIM; cid += WG_GDN) {
+    const uint which = cid < DIM ? 0u : cid < 2 * DIM ? 1u : 2u, i = cid % DIM;
+    const uint hv = kh * V_PER_K + (cid - 2 * DIM) / DIM;   // which 2: the v-head
+    const uint ch = which == 0 ? (Q_OFF + kh * DIM + i) : which == 1 ? (K_OFF + kh * DIM + i) : (V_OFF + hv * DIM + i);
+    const __global float* restrict w = gdn_small + (size_t)ch * CONV_TAPS;
+    float win[3];                          // positions pm - 3, pm - 2, pm - 1
+    for (uint t = 0; t < 3; ++t) {
+      const uint back = 3 - t;
+      if (m >= r0 + back)                  // the run's own earlier row: its raw bf16 from the partials
+        win[t] = bf16f(rne_bf16(qkvz_partials[(size_t)(m - back) * QKVZ_N + ch]));
+      else {
+        const int p = (int)pm - (int)back;
+        win[t] = p < 0 ? 0.0f : bf16f(ring[((size_t)((uint)p % RING)) * CONV_ROWS + ch]);
+      }
+    }
+    const ushort raw_b = rne_bf16(qkvz_partials[(size_t)m * QKVZ_N + ch]);
+    ring[((size_t)(pm % RING)) * CONV_ROWS + ch] = raw_b;
+    float acc = 0.0f;
+    acc = fma(w[0], win[0], acc);
+    acc = fma(w[1], win[1], acc);
+    acc = fma(w[2], win[2], acc);
+    acc = fma(w[3], bf16f(raw_b), acc);
+    const ushort x = rne_bf16(silu_f32(acc));
+    if (which == 0) xq[i] = x;
+    else if (which == 1) xk[i] = x;
+    else ((__global ushort*)prep)[PREP_V + ((size_t)m * HEADS + hv) * DIM + i] = x;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (lid < DIM) {
+    const float t = bf16f(xq[lid]);
+    sq[lid] = t * t;
+  } else {
+    const float t = bf16f(xk[lid - DIM]);
+    sk[lid - DIM] = t * t;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (uint stride = DIM / 2; stride > 0; stride >>= 1) {
+    if (lid < stride) sq[lid] += sq[lid + stride];
+    else if (lid >= DIM && lid - DIM < stride) sk[lid - DIM] += sk[lid - DIM + stride];
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  const float inv_q = 1.0f / sqrt(sq[0] + 1e-6f);   // never rsqrt
+  const float inv_k = 1.0f / sqrt(sk[0] + 1e-6f);
+  if (lid < DIM)
+    prep[((size_t)m * (HEADS / V_PER_K) + kh) * DIM + lid] = bf16f(rne_bf16(bf16f(xq[lid]) * inv_q)) * Q_SCALE;
+  else
+    prep[PREP_KF + ((size_t)m * (HEADS / V_PER_K) + kh) * DIM + lid - DIM] =
+        bf16f(rne_bf16(bf16f(xk[lid - DIM]) * inv_k));
+  if (lid < V_PER_K) {
+    const uint hv = kh * V_PER_K + lid;
+    const ushort a_b = rne_bf16(ab_out[(size_t)m * AB_STRIDE + hv]);
+    const ushort b_b = rne_bf16(ab_out[(size_t)m * AB_STRIDE + B_OFF + hv]);
+    const float negA = gdn_small[NEGA_OFF + hv], dt_bias = gdn_small[DTBIAS_OFF + hv];
+    prep[PREP_S + ((size_t)m * HEADS + hv) * 2] = exp(negA * softplus_f32(bf16f(a_b) + dt_bias));
+    prep[PREP_S + ((size_t)m * HEADS + hv) * 2 + 1] = 1.0f / (1.0f + exp(-bf16f(b_b)));
+  }
+}
+#endif

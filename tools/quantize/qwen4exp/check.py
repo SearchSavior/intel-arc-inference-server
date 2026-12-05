@@ -73,12 +73,14 @@ def spec_table(t: dict, s: MS.Shape, mtp: bool) -> dict:
     out[P + "embed_tokens.weight"] = (s.V, s.H)
     out["lm_head.weight"] = (s.V, s.H)
     ple_layers = {x - 1 for x in t.get("ple_layer_ids") or []}
-    sizes, offsets, total, padded, _ = MS.ple_tables(t)
-    parts = t.get("split_ngram_parts", 512)
+    if ple_layers:
+        sizes, offsets, total, padded, _ = MS.ple_tables(t)
+        parts = t.get("split_ngram_parts", 512)
 
     def layer(b, kind, ple):
         sp = MS.hc_specs(b + "attn_hyper_connection", s, True) + MS.hc_specs(b + "mlp_hyper_connection", s, True)
-        sp += MS.moe_dense_specs(b, s) + (MS.gdn_specs(b, s) if kind == "gdn" else MS.qsa_specs(b, s))
+        sp += (MS.mlp_specs(b, s) if s.dense else MS.moe_dense_specs(b, s)) + \
+            (MS.gdn_specs(b, s) if kind == "gdn" else MS.qsa_specs(b, s))   # a dense model's MLP
         for e in range(s.E):
             sp += MS.expert_specs(b, s, e)
         if ple:
@@ -167,6 +169,7 @@ def check_ple(ckpt: str, ple_dir: str, t: dict, sample: int, seed: int) -> list:
             errs.append(f"{ple_dir}: {n} is absent or differs from the formula")
     _, base, shards, tm = PI.ple_source(ckpt)
     rows_per = int(tm[shards[0]][1]["shape"][0])
+    dim = int(tm[shards[0]][1]["shape"][1])   # 160 on Flash-Next (ple_embed_dim / heads: shape sets differ)
     sdts = {pm[f"ple.h{h}.s"][1]["dtype"] for h in range(len(sizes)) if f"ple.h{h}.s" in pm}
     if len(sdts) != 1 or not sdts <= {"BF16", "F32"}:
         errs.append(f"{ple_dir}: scale dtypes {sorted(sdts)} - one of BF16 / F32 expected")
@@ -175,8 +178,8 @@ def check_ple(ckpt: str, ple_dir: str, t: dict, sample: int, seed: int) -> list:
     rng = random.Random(seed)
     for h, (n, o) in enumerate(zip(sizes, offsets)):
         qe, se = pm.get(f"ple.h{h}.q"), pm.get(f"ple.h{h}.s")
-        if qe is None or se is None or qe[1]["shape"] != [n, 160] or qe[1]["dtype"] != "I8" or se[1]["shape"] != [n]:
-            errs.append(f"{ple_dir}: ple.h{h}.q / .s absent or not I8 [{n}][160] / [{n}]")
+        if qe is None or se is None or qe[1]["shape"] != [n, dim] or qe[1]["dtype"] != "I8" or se[1]["shape"] != [n]:
+            errs.append(f"{ple_dir}: ple.h{h}.q / .s absent or not I8 [{n}][{dim}] / [{n}]")
             continue
         q, sv = PI.mmap_of(qe), PI.mmap_of(se)
         rows = sorted({0, n - 1} | {rng.randrange(n) for _ in range(sample)})

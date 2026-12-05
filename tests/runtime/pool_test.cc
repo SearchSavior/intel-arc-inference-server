@@ -28,7 +28,7 @@
 //       around its rows and slot 0's first 16 KV rows (the padding rows read position 0 of slot 0) unchanged; W3 B1 by
 //       the f32 judge - the four requests decoded together at K 7 (32 rows) and K 3 (16 rows), the drafts each one's
 //       own plain stream (S4's), against each alone, S4's rule and tag; W4 the same at K 1 (8 rows) on the
-//       16-row list (Engine::probe_rows_wide_from - what an 8-row step at depth runs).
+//       16-row list (Engine::probe_rows_wide_from).
 //   `--mtp off` (pool_nomtp_test): the engine without the head - one GDN state a slot (SlotBuffers' states): S1 and
 //   S2 with plain steps, S3's isolation over a plain four-row step, S4 / S5 plain rows only; no S6.
 //   S6  the batched drafts (Engine::draft_rows: one head pass per draft index for several slots): slots 0..2 at K 3 /
