@@ -155,7 +155,8 @@ struct Flags {
   [[=Help("S", "speculative decoding: auto, off, mtp, dflash. auto: the model's MTP head\n"
                "(Qwen3.8, Qwen3.8-Flash-Next, Ornith); Qwen3.8's DFlash 2 drafter instead when it\n"
                "is in the HF cache and a card serves at most 4 requests; Qwen3.8-Flash-Next's on\n"
-               "--parallel pp with one request; Inkling 2 Mini's DFlash 2\n"
+               "--parallel pp with one request; Qwen4-35B-A3B's on one card with one request;\n"
+               "Inkling 2 Mini's DFlash 2\n"
                "drafter when downloaded, else its DSpark drafter; off for Kolibri-1. The startup\n"
                "log says which. dflash (Qwen3.8) runs the DFlash drafter and (one card, tp,\n"
                "replica) also copies earlier repeats (prompt lookup). Greedy output unchanged.")]]
@@ -1222,11 +1223,26 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     std::print(stderr, "card 1: {}\n", engine1.memory_line().c_str());
     const std::array<runtime::qwen4exp::Qwen4ExpEngine*, 2> engines = {&engine, &engine1};
     const uint32_t per = engine.seqs();   // each card's requests: one, or several on its KV page pool
+    const std::unique_ptr<PinnedAlloc> prefix_alloc =
+        make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/true);
+    // several requests a card with the rows lists: each card its one-card scheduler (cli::SlotsEngineT) - a step of
+    // the card's requests one verify over all their rows, their prompt pieces one pass - else a request a thread
+    if (per > 1)
+      for (runtime::qwen4exp::Qwen4ExpEngine* e : engines) e->build_rows();
+    const bool rows = per > 1 && engine.rows_built() && engine1.rows_built();
+    using Q4Slots = cli::SlotsEngineT<runtime::qwen4exp::Qwen4ExpEngine>;
+    std::vector<std::unique_ptr<Q4Slots>> slots;
     std::vector<std::unique_ptr<Q4Adapter>> adapters;
     std::vector<cli::ReplicaEngine::Card> cards;
     std::vector<cli::ReplicaEngine::SharedPool> pools;
     for (uint32_t g = 0; g < 2; ++g) {
       runtime::qwen4exp::Qwen4ExpEngine& e = *engines[g];
+      if (rows) {
+        slots.push_back(std::make_unique<Q4Slots>(e, tokenizer.vocab_used(), a.mtp_k, /*lookup=*/false,
+                                                  options.prefix_cache_bytes != 0));
+        cards.push_back({nullptr, e.model().pf_rows, slots.back().get()});
+        continue;
+      }
       if (per > 1) pools.push_back(q4_shared_pool(e, g * per));
       for (uint32_t r = 0; r < per; ++r) {
         if (per > 1) e.select(r);   // the adapter's host rows are its request's
@@ -1236,26 +1252,29 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
       }
       if (per > 1) e.select(0);
     }
+    auto& first = rows ? slots[0]->adapter(0) : *adapters[0];
     std::optional<server::LiveCost> live;   // every request times its rounds into one (the table is the prior)
     if (a.mtp_k > 0) {
-      measure_round_costs(live, *adapters[0], options, server::RowCost{.dflash = false, .v16 = 4.2});
+      measure_round_costs(live, first, options, server::RowCost{.dflash = false, .v16 = 4.2});
       for (auto& ad : adapters) ad->set_live_costs(&*live);
+      for (auto& sl : slots) sl->set_live_costs(&*live);
     }
-    q4_mtp_lookup(options, adapters[0]->mtp_lookup(), a.mtp_k);
+    q4_mtp_lookup(options, first.mtp_lookup(), a.mtp_k);
     cq::chat_options(options, eos, files->model_type);
-    const std::unique_ptr<PinnedAlloc> prefix_alloc =
-        make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/true);
     cli::ReplicaEngine requests(cards, options.prefix_cache_bytes != 0, /*wide_stride=*/true, std::move(pools));
     cli::InPlace in = g_in_place;
-    in.set_proposer = [&adapters](uint32_t k, bool on) {
+    in.set_proposer = [&adapters, &slots](uint32_t k, bool on) {
       for (auto& ad : adapters) ad->set_spec(on ? k : 0, false, false, false);
+      for (auto& sl : slots) sl->set_spec(on ? k : 0);
     };
     options.reconfigure = cli::reconfigure<Flags>(std::move(in), options);
     std::print(stderr, "experts: the host-memory experts read once on card 0 in {:.0f} ms, card 1 in {:.0f} ms\n",
                engine.read_host_experts(), engine1.read_host_experts());
     options.parallel_desc = "replica - the model on each of 2 cards, " + std::to_string(per) + " request" +
-                            (per > 1 ? "s on its KV page pool" : "") + " a card";
-    server::Server server({tokenizer, chat_template, *adapters[0]}, options, &requests);
+                            (per > 1 ? "s on its KV page pool" : "") + " a card" +
+                            (rows ? " (a step of a card's requests one verify over their rows, their prompt pieces one "
+                                    "pass)" : "");
+    server::Server server({tokenizer, chat_template, first}, options, &requests);
     std::print(stderr, "b70-serve: {} on http://{}:{:d}, max_len {:d}, eos ", options.served_model.c_str(),
                options.host.c_str(), options.port, s.max_len);
     print_eos(eos);
@@ -2195,15 +2214,18 @@ int run(int argc, char** argv) {
     }
   }
   if (spec_arg == "auto" && is_q4 && !dflash.have_model) {
-    // the cached DFlash 2 drafter is Flash-Next's (hidden 2560): Qwen4-35B-A3B (2048) refused it at load. Qwen4-35B-A3B
-    // keeps its MTP head under auto: its own drafter, one card served against MTP (same text), golden code x1.20 but
-    // prose x0.93, cjk x0.77 and tool calls x0.78 (3.28 / 1.46 / 1.33 / 1.88 ids a verify against MTP's 2.91 / 1.57 /
-    // 1.78 / 2.49)
-    const bool flash_next = cli::qwen4exp::model_name(path) == "Qwen3.8-Flash-Next";
-    const std::string drafter = flash_next ? cli::qwen4exp::cached_drafter("Qwen3.8-Flash-Next") : "";
+    // each model's own drafter (cached_drafter looks per model: Flash-Next's is hidden 2560, Qwen4-35B-A3B's 2048).
+    // Qwen4-35B-A3B takes its drafter on one card with one request (served against MTP, same text: golden code x1.54,
+    // tool calls x1.05, prose x0.98, cjk x0.90); --parallel auto on two cards stays tp with the head.
+    const std::string q4_name = cli::qwen4exp::model_name(path);
+    const bool flash_next = q4_name == "Qwen3.8-Flash-Next";
+    const bool q4_moe = q4_name == "Qwen4-35B-A3B";
+    const std::string drafter = flash_next || q4_moe ? cli::qwen4exp::cached_drafter(q4_name) : "";
     cli::Parallel q4_mode = pipe.mode;
     if (pipe.mode == cli::Parallel::Auto && q4_seqs) {
       q4_mode = cli::Parallel::Pp;
+    } else if (q4_moe && pipe.mode == cli::Parallel::Auto) {
+      q4_mode = get_hardware().cards == 2 ? cli::Parallel::Tp : cli::Parallel::One;
     } else if (pipe.mode == cli::Parallel::Auto && !have_q4_layers && !drafter.empty()) {
       cli::qwen4exp::DecodeArgs qa;
       qa.max_len = max_len_arg;
@@ -2211,12 +2233,14 @@ int run(int argc, char** argv) {
       q4_files.emplace(loader::resolve_snapshot(path), qa);
       if (get_hardware().cards == 2) q4_mode = cli::Parallel::Tp;
     }
-    const std::string why = cli::qwen4exp::auto_keeps_head(drafter, q4_mode);
+    const std::string why = cli::qwen4exp::auto_keeps_head(drafter, q4_mode, q4_name, max_num_seqs);
     auto_dflash = why.empty();
     if (auto_dflash) {
       dflash.model = drafter;
       dflash.have_model = true;
       std::print(stderr, "spec: auto -> dflash (the DFlash 2 drafter {} from the HF cache)\n", drafter);
+    } else if (q4_moe) {
+      std::print(stderr, "spec: auto -> mtp ({})\n", why);
     } else if (!flash_next) {
       std::print(stderr, "spec: auto -> mtp (the MTP head; no DFlash drafter for {})\n", cli::qwen4exp::model_name(path));
     } else if (pipe.mode == cli::Parallel::Auto && !q4_seqs && !have_q4_layers && drafter.empty()) {

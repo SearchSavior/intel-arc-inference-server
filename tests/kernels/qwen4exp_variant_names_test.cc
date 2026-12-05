@@ -102,6 +102,7 @@ std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d) {
       for (bool table : {false, true})
         add(kq::kv8_variants(kq::tp_wide_variants(model::q4_tp_card(d, rank), rank, table, kq::kWideRows, sh), d.kv8));
       b.insert(kq::tp_wide_moe_variant(kq::kWideRows, true, true, sh));
+      b.insert(kq::hc_combine_norm_variant(kq::kWideRows, kq::HcSrc::Slices, 1, true, sh));   // the replicated rows' fold
     }
   for (bool ple_bf16 : {false, true})
     for (unsigned C : {kq::kPfC, kq::kPfCWide}) add(kq::kv8_variants(kq::tp_prefill_variants(d, ple_bf16, C), d.kv8));

@@ -443,26 +443,30 @@ class Walk {
     prefill::profile_wait(cx_, Phase::kNorm);
     // layer pending_layer_'s output is H now (under tp the MoE's partials arrive as the fold)
     if ((src == HcSrc::Y || tp_ || (src == HcSrc::Slices && d_.dense())) && pending_layer_ >= 0) {
-      if (taps_) tap(uint32_t(pending_layer_));
+      if (taps_ && !kq::taps_at_read(sh())) tap(uint32_t(pending_layer_));
       pending_layer_ = -1;
     }
   }
   // The drafter's tap of layer l (Q4PfTaps), when it is one of its layers: tap_mean(H, out, rows, stride) - grid
-  // (hidden / 256, C - r0).
+  // (hidden / 256, C - r0); read at the next layer's attention input (kq::taps_at_read), layer l + 1's x rows copied.
   void tap(uint32_t l) {
     const std::vector<uint32_t>& t = *taps_->layers;
     const auto it = std::find(t.begin(), t.end(), l);
     if (it == t.end() || taps_->r0 >= C_) return;
-    launch(kc_(kq::tap_mean_variant(sh()), "tap_mean"), d_.hidden / kq::kTapMeanWg, C_ - taps_->r0, 1,
-           {PtrArg(static_cast<const uint8_t*>(H_()) + size_t(taps_->r0) * d_.hc_n() * 2),
+    const bool read = kq::taps_at_read(sh());
+    launch(kc_(kq::tap_mean_variant(sh(), read ? 1 : 0), "tap_mean"), d_.hidden / kq::kTapMeanWg, C_ - taps_->r0, 1,
+           {PtrArg(read ? static_cast<const uint8_t*>(x_()) + size_t(taps_->r0) * d_.hidden * 2
+                        : static_cast<const uint8_t*>(H_()) + size_t(taps_->r0) * d_.hc_n() * 2),
             PtrArg(static_cast<uint8_t*>(taps_->dst) + size_t(it - t.begin()) * d_.hidden * 2), arg_val(C_ - taps_->r0),
             arg_val(taps_->stride)});
   }
   // the taps this device's chunk launches (the layers it holds whose output a combine here materialises)
   size_t taps_here() const {
     if (!taps_ || taps_->r0 >= C_) return 0;
+    const bool read = kq::taps_at_read(sh());
     size_t n = 0;
-    for (uint32_t l : *taps_->layers) n += l >= part_.first && l < part_.end && l + 1 < d_.layers ? 1 : 0;
+    for (uint32_t l : *taps_->layers)
+      n += read ? l + 1 >= part_.first && l + 1 < part_.end : l >= part_.first && l < part_.end && l + 1 < d_.layers;
     return n;
   }
   // A gated residual: combine_norm -> xn; the down||inject slab + pf_gemm -> down_f32 (pitch 512); then the up-mix:
@@ -535,6 +539,7 @@ class Walk {
     require(L.hc_attn && L.hc_mlp && loaded_mlp(L), "layer " + std::to_string(l) + " is not fully loaded");
     if (l == d_.ple_layer) ple(L);
     hc(*L.hc_attn);
+    if (taps_ && kq::taps_at_read(sh()) && l > 0) tap(l - 1);   // layer l - 1's tap: this read
     if (d_.is_qsa(l))
       qsa(l, L);
     else

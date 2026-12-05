@@ -120,7 +120,9 @@ struct ListSpec {
   // Verify or Wide, one card or pp, with the DFlash drafter in place of the MTP head (runtime/tap_drafter.h): after the
   // combine that materialises layer l's output, for each l in `df_layers` this device holds, tap_mean writes the mean
   // of H's four streams of the list's M rows into `df_taps` (bf16 [rows][df_layers.size()][hidden], row r at its
-  // offset, tap t at t x hidden; device 0's straight into the drafter's device's memory, before its hand-off). Such a
+  // offset, tap t at t x hidden; device 0's straight into the drafter's device's memory, before its hand-off) - or,
+  // where the taps are read at the next layer's attention input (kernels::qwen4exp::taps_at_read), the device holding
+  // layer l + 1 copies that layer's x rows there. Such a
   // list has no head's KV pass and needs no MtpBinding.
   void* df_taps = nullptr;
   const std::vector<uint32_t>* df_layers = nullptr;

@@ -307,7 +307,7 @@ class Walk {
       need = kq::verify_variants(d_, M_, int8, bf16s, lkind());
     else
       need = kq::kv8_variants(kq::draft_variants(int8, sh()), d_.kv8);
-    if (df) need.push_back(kq::tap_mean_variant(sh()));
+    if (df) need.push_back(kq::tap_mean_variant(sh(), kq::taps_at_read(sh()) ? 1 : 0));
     if (b_->pool)   // several requests: the paged twin of every binary that reads or writes the KV
       for (const std::string& v : kq::paged_twins(need, sh())) need.push_back(v);
     for (const std::string& v : need)   // a missing binary is named before a command is appended
@@ -368,11 +368,12 @@ class Walk {
                                            : kq::tp_decode_variants(d_, rank, tbl, M_, spec_.kind == ListKind::Verify,
                                                                     spec_.opt.force_per_row_moe);
     if (wide())   // the one-card wide-form binaries of the replicated rows (16 or 5..8 rows)
-      for (const std::string& v : {kq::embed_variant(M_), kq::wide_qsa_variant(M_), kq::wide_ple_variant(M_),
-                                   kq::route_variant(M_), kq::hc_combine_norm_variant(M_, HcSrc::Slices, 1, true)})
+      for (const std::string& v : {kq::embed_variant(M_, sh()), kq::wide_qsa_variant(M_, sh()), kq::route_variant(M_, sh()),
+                                   kq::hc_combine_norm_variant(M_, HcSrc::Slices, 1, true, sh())})
         need.push_back(v);
+    if (wide() && sh().ple_heads) need.push_back(kq::wide_ple_variant(M_, sh()));
     if (spec_.kind == ListKind::Draft) need.push_back(kernels::draft_prob_variant(c.vocab, c.vocab_used));
-    if (df) need.push_back(kq::tap_mean_variant(sh()));
+    if (df) need.push_back(kq::tap_mean_variant(sh(), kq::taps_at_read(sh()) ? 1 : 0));
     if (spec_.kind != ListKind::Decode && part_.mtp)
       for (const std::string& v : spec_.kind == ListKind::Draft
                                       ? kq::draft_variants(true, sh())
@@ -455,29 +456,34 @@ class Walk {
     if ((src == HcSrc::Y || (src == HcSrc::Slices && d_.dense())) && pending_layer_ >= 0) {   // layer pending_layer_'s output is H now
       if (tap_)
         step_.list.copy(at(*tap_, size_t(pending_layer_) * kM * d_.hc_n() * 2), b_->H.ptr(), size_t(kM) * d_.hc_n() * 2);
-      if (spec_.df_taps) df_tap(uint32_t(pending_layer_));
+      if (spec_.df_taps && !kq::taps_at_read(sh())) df_tap(uint32_t(pending_layer_));
       pending_layer_ = -1;
     }
   }
   // The drafter's tap of layer l (when it is one of df_layers): tap_mean(H, out, rows, out_stride) - grid (hidden, M),
-  // the M rows' mean of the four streams into tap slot t of each row.
+  // the M rows' mean of the four streams into tap slot t of each row; where the taps are read at the next layer's
+  // attention input (kq::taps_at_read), layer l + 1's x rows copied (_HC1).
   void df_tap(uint32_t l) {
     const std::vector<uint32_t>& t = *spec_.df_layers;
     const auto it = std::find(t.begin(), t.end(), l);
     if (it == t.end()) return;
-    l0::Kernel& k = kernel(kq::tap_mean_variant(sh()), "tap_mean", kq::kTapMeanWg);
-    k.arg_ptr(0, b_->H.ptr());
+    const bool read = kq::taps_at_read(sh());
+    l0::Kernel& k = kernel(kq::tap_mean_variant(sh(), read ? 1 : 0), "tap_mean", kq::kTapMeanWg);
+    k.arg_ptr(0, read ? b_->x.ptr() : b_->H.ptr());
     k.arg_ptr(1, static_cast<uint8_t*>(spec_.df_taps) + size_t(it - t.begin()) * d_.hidden * 2);
     k.arg<uint32_t>(2, M_);
     k.arg<uint32_t>(3, uint32_t(t.size()) * d_.hidden);
     launch(k, d_.hidden / kq::kTapMeanWg, M_);
   }
   // the drafter's tap layers whose output this device's list materialises (its layers, the last one's only off the
-  // last device: the final mixer's combine is not tapped)
+  // last device: the final mixer's combine is not tapped); read at the next layer's attention input, those whose next
+  // layer it holds
   size_t df_taps_here() const {
     if (!spec_.df_taps) return 0;
+    const bool read = kq::taps_at_read(sh());
     size_t n = 0;
-    for (uint32_t l : *spec_.df_layers) n += l >= part_.first && l < part_.end && l + 1 < d_.layers ? 1 : 0;
+    for (uint32_t l : *spec_.df_layers)
+      n += read ? l + 1 >= part_.first && l + 1 < part_.end : l >= part_.first && l < part_.end && l + 1 < d_.layers;
     return n;
   }
   // A gated residual: combine_norm (what is pending) -> xn; the down||inject GEMV -> down_f32; q4_hc_up_mix -> x
@@ -596,6 +602,7 @@ class Walk {
         ple(L);
     }
     hc(*L.hc_attn, true);
+    if (spec_.df_taps && kq::taps_at_read(sh()) && l > 0) df_tap(l - 1);   // layer l - 1's tap: this read
     if (d_.is_qsa(l))
       qsa(l, L);
     else

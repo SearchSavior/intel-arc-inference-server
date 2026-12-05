@@ -26,6 +26,7 @@ int main() {
   const std::vector<std::string> v = kd::qwen4_moe_draft_variants();
   for (const std::string& s : v) built(s);
   built(kernels::qwen4exp::tap_mean_variant(kernels::qwen4exp::kQwen4Moe));
+  built(kernels::qwen4exp::tap_mean_variant(kernels::qwen4exp::kQwen4Moe, 1));
   CHECK(kd::prep_variant(kd::kQwen4Moe) == "df_prep_M8_H2048_I6144_Q16KV2_D128_G16T2_R2048_V248320");
   CHECK(kd::proj_wide_variant(kd::kQwen4Moe) == "df_proj_wide_H2048_KV2_D128_R2048");
   CHECK(kd::attn_variant(kd::kQwen4Moe, 1, 4) == "df_attn_M8_Q16KV2_D128_R2048_W2048_P128_H1_B4_C");

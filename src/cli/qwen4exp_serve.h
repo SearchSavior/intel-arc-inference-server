@@ -86,14 +86,21 @@ inline std::string cached_drafter(const std::string& model) {
   return "";
 }
 
-// b70-serve's --spec auto on Qwen3.8-Flash-Next: the DFlash 2 drafter (`drafter`, what cached_drafter found; empty:
-// none) on --parallel pp and tp, where it serves faster than the head with one request (and with --max-num-seqs, a
-// drafter session a request) - `mode` the parallel mode the server runs (--parallel auto resolved). "" when auto takes
-// the drafter, else why it keeps the head.
-inline std::string auto_keeps_head(const std::string& drafter, Parallel mode) {
-  if (mode != Parallel::Pp && mode != Parallel::Tp) return "the head is faster on one card";
+// b70-serve's --spec auto: the DFlash 2 drafter (`drafter`, what cached_drafter(model) found; empty: none) where it
+// serves faster than the head - Qwen3.8-Flash-Next's on --parallel pp and tp with one request (and with
+// --max-num-seqs, a drafter session a request); Qwen4-35B-A3B's on one card with one request (served against MTP, same
+// text: golden code x1.54, tool calls x1.05, prose x0.98). `mode` the parallel mode the server runs (--parallel auto
+// resolved), `seqs` --max-num-seqs. "" when auto takes the drafter, else why it keeps the head.
+inline std::string auto_keeps_head(const std::string& drafter, Parallel mode, const std::string& model = "Qwen3.8-Flash-Next",
+                                   uint32_t seqs = 1) {
+  if (model == "Qwen4-35B-A3B") {
+    if (mode != Parallel::One || seqs > 1)
+      return "the DFlash 2 drafter serves one card, one request; the head serves pp, tp, replica and several requests";
+  } else if (mode != Parallel::Pp && mode != Parallel::Tp) {
+    return "the head is faster on one card";
+  }
   if (drafter.empty())
-    return std::string("no DFlash 2 drafter in the HF cache; hf download ") + kPackedDrafter + " adds it";
+    return std::string("no DFlash 2 drafter in the HF cache; hf download ") + drafter_repo(model) + " adds it";
   return "";
 }
 

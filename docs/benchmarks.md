@@ -286,18 +286,22 @@ Prefill, t/s:
 
 | setup | 4k prompt | 32k prompt |
 |---|---:|---:|
-| one card, served (llama-benchy, cold) | 7,881 | 7,912 |
+| one card, served (llama-benchy, cold), DFlash 2 | 7,089 | 7,888 |
+| one card, served (llama-benchy, cold), MTP | 7,881 | 7,912 |
 | one card, served, `--prefill-backend l0-int8` (opt-in) | 7,651 | 8,050 |
 
-Generation with MTP, t/s (several requests: the total; llama-benchy tg128 after 4k / 32k / 128k tokens of context,
-median of 3):
+Generation, t/s (several requests: the total; llama-benchy tg128 after 4k / 32k / 128k tokens of context,
+median of 3). One card with one request runs the DFlash 2 drafter (`--spec auto` once
+`RadixArk/Qwen4-35B-A3B-Dflash2` is downloaded); the other rows, and one card without the drafter, run MTP. Code is
+3 of its 5 tasks on both proposers (code-queue and code-cli repeat themselves and are left out):
 
 | setup | code | prose | tool calls | llama-benchy |
 |---|---:|---:|---:|---:|
-| 1 request, one card | 164 (159-167) | 142 (128-154) | 191 (154-275) | 176 / 157 / 137 |
-| 4 requests, one card | 274 | 226 | 160 | |
-| 2 requests, two cards `replica` (one a card) | 382 (184-199 a request) | 322 (146-174) | 375 (178-197) | 317 (4k); prefill 12,723 at 4k (6,466 a request) |
-| 8 requests, two cards `replica` | 372 | 327 | 248 | |
+| 1 request, one card, DFlash 2 | 269 (249-288) | 140 (88-186) | 190 (115-298) | 194 / 182 / 162 |
+| 1 request, one card, MTP | 164 (159-167) | 142 (128-154) | 191 (154-275) | 176 / 157 / 137 |
+| 4 requests, one card, MTP | 274 | 226 | 160 | |
+| 2 requests, two cards `replica` (one a card), MTP | 382 (184-199 a request) | 322 (146-174) | 375 (178-197) | 317 (4k); prefill 12,723 at 4k (6,466 a request) |
+| 8 requests, two cards `replica`, MTP | 372 | 327 | 248 | |
 
 The next ids with MTP off (`b70-decode`, one card): 129 t/s with the bf16 cache,
 128 with `--kv-cache int8`. Four requests sent together on one card (`--max-num-seqs 4`) write

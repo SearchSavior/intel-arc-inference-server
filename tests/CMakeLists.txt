@@ -4199,11 +4199,17 @@ if(B70_Q4EXP AND B70_MTP)
       foreach(mode pp tp)   # pp writes the rows tp reads: in this order
         add_test(NAME qwen4exp_tp_shape_${set}_${mode}_test COMMAND qwen4exp_tp_test ${_q4x}/ckpt
           ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode} ${CMAKE_BINARY_DIR}/qwen4exp_tp_${set}_rows.f32 4)
-        add_test(NAME qwen4exp_tp_mtp_shape_${set}_${mode}_test COMMAND qwen4exp_tp_mtp_test ${_q4x}/ckpt
-          ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode} unused 0)
-        set_tests_properties(qwen4exp_tp_shape_${set}_${mode}_test qwen4exp_tp_mtp_shape_${set}_${mode}_test
+        set_tests_properties(qwen4exp_tp_shape_${set}_${mode}_test
           PROPERTIES LABELS "checkpoint;qwen4exp;shapes;tp" SKIP_RETURN_CODE 77 TIMEOUT 3600)
       endforeach()
+      # the MTP head under tp: plain writes the ids mtp reads (in this order); wide the 16-row verify list
+      foreach(mode plain mtp wide)
+        add_test(NAME qwen4exp_tp_mtp_shape_${set}_${mode}_test COMMAND qwen4exp_tp_mtp_test ${_q4x}/ckpt
+          ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode} ${CMAKE_BINARY_DIR}/qwen4exp_tp_mtp_${set}_ids.u32 0)
+        set_tests_properties(qwen4exp_tp_mtp_shape_${set}_${mode}_test
+          PROPERTIES LABELS "checkpoint;qwen4exp;shapes;tp" SKIP_RETURN_CODE 77 TIMEOUT 3600)
+      endforeach()
+      set_tests_properties(qwen4exp_tp_mtp_shape_${set}_mtp_test PROPERTIES DEPENDS qwen4exp_tp_mtp_shape_${set}_plain_test)
     endif()
   endforeach()
   # several requests on the KV page pool (the ours synthetic, the MTP head): a lone request bitwise the one-request

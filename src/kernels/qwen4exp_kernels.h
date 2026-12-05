@@ -362,10 +362,17 @@ inline std::string embed_variant(unsigned M, const Q4Shapes& sh = kFlashNext) { 
   return embed_gather_variant(M, sh.hidden);
 }
 // The DFlash 2 drafter's taps (tap_mean.cl): the mean of H's four streams of a list's rows into the drafter's tap rows -
-// the verify lists' and the prompt chunks' (the row count and the out row stride are launch arguments).
-inline std::string tap_mean_variant(const Q4Shapes& sh = kFlashNext) {
-  return "tap_mean_H" + std::to_string(sh.hidden) + "_HC" + std::to_string(sh.hc);
+// the verify lists' and the prompt chunks' (the row count and the out row stride are launch arguments). `streams` 1:
+// a copy of one hidden row (taps_at_read's x rows).
+inline std::string tap_mean_variant(const Q4Shapes& sh = kFlashNext, unsigned streams = 0) {
+  return "tap_mean_H" + std::to_string(sh.hidden) + "_HC" + std::to_string(streams ? streams : sh.hc);
 }
+// Where the drafter's tap of layer l is read. Flash-Next's drafter (incoai/Qwen3.8-Flash-Next-DFlash2) was trained
+// on the mean of layer l's output streams. Qwen4-35B-A3B's (RadixArk/Qwen4-35B-A3B-Dflash2) on SGLang's capture: layer
+// l + 1's attention read, x after its gated residual mixes the four streams (sglang qwen4_exp.py _prepare_attn_stage
+// at target_layer_id + 1). Offline greedy acceptance of that drafter, expected tokens a K = 7 block against the mean:
+// code 3.82 / 2.54, prose 2.42 / 1.88, tool calls 5.55 / 2.79 and 4.52 / 2.87.
+inline bool taps_at_read(const Q4Shapes& sh) { return &sh == &kQwen4Moe; }
 inline constexpr unsigned kTapMeanWg = 256;
 inline std::string argmax1_variant(unsigned M) { return argmax_stage1_variant(M, kVocabUsed); }   // argmax_stage1_M1
 inline std::string argmax2_variant() { return argmax_stage2_variant(); }

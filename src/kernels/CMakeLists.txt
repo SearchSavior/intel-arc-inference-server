@@ -4537,6 +4537,9 @@ function(add_q4_shape_set_tp HIDDEN LOW QH KVH GK GV E K INTER PLEH SILU)
       q4_tp_kernel(tp_cross_M16_K${_h2}_G${_fold2}_S1_X_R${R}_sum SOURCE ${TP_CL}
                    DEFINES TP_CROSS=1 M=16 K=${_h2} FOLD_G=${_fold2} S_LOC=1 FOLDED=0 RANK=${R} TP_SUM=1 TP_MROWS=16)
     endforeach()
+    # the combine of tp_sum's one slice at 16 rows (one card's 16-row list folds 8 slices: _S8)
+    q4_tp_kernel(q4_hc_combine_norm_M16_S1${_h} SOURCE ${Q4_CL}/q4_hc.cl
+                 DEFINES ${CTRL_DEFINES} M=16 ${_hd} HC_SRC=1 SRC_S=1 HC_NORM=1)
     q4_tp_bind(gemm_sm_M16_K${HIDDEN}_N${_qkvz}_S1_L0_mg)
     q4_tp_bind(gemm_sm_M16_K${HIDDEN}_N${_qkvg}_S2_L0_mg)
     q4_tp_bind(gemm_sm_M16_K${_q}_N${HIDDEN}_S1_L0_wg_mg_tp)   # o_proj / out_proj with the send
@@ -5689,6 +5692,8 @@ b70_variant(dflash ROLE rerank 2048 248077 64 0 NAME df_rerank_R7_K2048_U248077_
                  SOURCE ${DF_DIR}/df_rerank.cl DEFINES K=2048 USED=248077 C=64 N=248320 ${_q4m_rr_km})
 if(DFLASH_Q4M_BUILT)
   add_ocloc_kernel(tap_mean_H2048_HC4 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tap_mean.cl DEFINES H=2048 HC=4)
+  # its drafter's taps are the next layer's attention read (kernels::qwen4exp::taps_at_read): one row copied
+  add_ocloc_kernel(tap_mean_H2048_HC1 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tap_mean.cl DEFINES H=2048 HC=1)
   set(_q4m_small_m "")
   foreach(kn "2048;2560" "2048;2048" "2048;12288" "6144;2048" "10240;2048" "2048;256")
     list(GET kn 0 _k)

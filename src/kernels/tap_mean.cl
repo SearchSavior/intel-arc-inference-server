@@ -8,7 +8,8 @@
 //
 // One work-item a hidden column of one row, grid (H, rows) - the row count and the stride are launch arguments, so
 // one binary serves the verify lists and the prompt chunks. The mean's division by HC is exact in fp32 (HC a power of
-// two), so the fp32 sum then one bf16 rounding is the kernel's arithmetic.
+// two), so the fp32 sum then one bf16 rounding is the kernel's arithmetic. HC 1 copies one bf16 row (exact): the
+// taps read at the next layer's attention input (kernels::qwen4exp::taps_at_read), `in` its x rows.
 #include "bf16.h"
 
 #ifndef HC

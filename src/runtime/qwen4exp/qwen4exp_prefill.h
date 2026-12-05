@@ -344,7 +344,8 @@ std::vector<Q4LendState::Region> lend_tail_regions(const std::vector<Q4WalkBytes
 // the DFlash drafter's taps of a chunk (one card or pp, and tp's card 1; the drafter in place of the MTP head): after
 // the combine that materialises layer l's output, for each l in `layers` the device holds, tap_mean writes the mean of
 // H's four streams of the chunk's rows [r0, C) into `dst` (that row r0's [taps][hidden] in the drafter's staging,
-// bf16, tap t at t x hidden, rows at `stride` elements; device 0's straight into the drafter's device's memory).
+// bf16, tap t at t x hidden, rows at `stride` elements; device 0's straight into the drafter's device's memory) - or,
+// read at the next layer's attention input (kernels::qwen4exp::taps_at_read), layer l + 1's x rows from its device.
 // r0 >= C: none.
 struct Q4PfTaps {
   void* dst = nullptr;
