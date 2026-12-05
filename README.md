@@ -23,7 +23,7 @@ first-token times: [docs/benchmarks.md](docs/benchmarks.md).
 
 | model | setup | prefill | code | prose | tool calls | llama-benchy |
 |---|---|---:|---:|---:|---:|---:|
-| Qwen4-35B-A3B | one card, DFlash 2 | 7,089 (4k) | 269 | 140 | 190 | 194 (4k) |
+| Qwen4-35B-A3B | one card, DFlash 2 | 7,888 (32k) | 269 | 140 | 190 | 194 (4k) |
 | Qwen4-35B-A3B | two cards `replica`, 2 requests, MTP | 12,723 (4k) | 382 | 322 | 375 | 317 (4k) |
 | Qwen3.8-Flash-Next | two cards `tp`, DFlash 2 | **6,295** (32k, int8) | **174** | **90** | **148** | 74 (32k) |
 | Qwen3.8-Flash-Next | two cards `tp`, DFlash 2, PCIe 5.0 + DDR5 + AVX-512 (projected) | ~6,500-7,000 (32k, int8) | ~193-207 | ~95-102 | ~156-168 | ~79-85 (32k) |
