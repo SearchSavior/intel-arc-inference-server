@@ -197,7 +197,7 @@ int main(int argc, char** argv) {
   a.pipe.mode = mode == "tp" ? cli::Parallel::Tp : cli::Parallel::Pp;
   a.pipe.devices = mode == "tp" ? 1 : 2;
   const model::Qwen4ExpDesc full = loader::qwen4exp_checkpoint_desc(a.path, 0, false);
-  const Ids text = cq::read_ids(argv[2], full.vocab);
+  const Ids text = cq::read_ids(argv[2], full.vocab, model::q4_model_name(full));
   for (const uint32_t D : depths)
     if (size_t(D) + 4 * (256 + 32 + 4 * 4) + 64 > text.size()) {
       std::fprintf(stderr, "depth %u: the ids file has %zu ids, too few for the tails\n", D, text.size());
@@ -208,7 +208,7 @@ int main(int argc, char** argv) {
   std::vector<l0::Context*> ctx = {&c0, &c1};
   const std::array<size_t, runtime::kPpDevices> dev{c0.memory_bytes(), c1.memory_bytes()};
   const loader::Q4PleHost ple(loader::q4_ple_dir(loader::resolve_snapshot(a.path)));
-  const cq::Settled s = cq::settle(full, a, dev, a.path, ple);
+  const cq::Settled s = cq::settle(full, a, dev, a.path, &ple);
   loader::Q4LoadedModel model = [&] {
     cli::StdoutToStderr redirect;
     return loader::load_qwen4exp(ctx, a.path, s.max_len, s.placement, a.lm_head, 0, true, s.tier ? &*s.tier : nullptr,
