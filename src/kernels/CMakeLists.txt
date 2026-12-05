@@ -47,6 +47,13 @@ function(add_gemv_variant M K N S L)
                                       (K EQUAL 3072 AND N EQUAL 2560 AND (S EQUAL 2 OR S EQUAL 4)) OR
                                       (K EQUAL 6144 AND N EQUAL 2560 AND (S EQUAL 4 OR S EQUAL 8))))
     list(APPEND extra_defs GEMV_BLOCK2D=8 GEMV_DEQ_SHIFT=1 GEMV_AHEAD=2)
+  # Qwen4-35B-A3B's one-card M = 1 linears (probe_gemv --variants' pgv_* cells, byte-identical): out_proj / o_proj the
+  # 2D read 14.4 -> 8.9 us; qkv||z and q||gate||k||v (Ornith's q||k||v too) also two k-groups in flight, 28.9 -> 26.5
+  # and 19.8 -> 19.0 us
+  elseif(L EQUAL 0 AND M EQUAL 1 AND K EQUAL 4096 AND N EQUAL 2048 AND S EQUAL 8)
+    list(APPEND extra_defs GEMV_BLOCK2D=8 GEMV_DEQ_SHIFT=1)
+  elseif(L EQUAL 0 AND M EQUAL 1 AND K EQUAL 2048 AND ((N EQUAL 12288 AND S EQUAL 1) OR (N EQUAL 9216 AND S EQUAL 2)))
+    list(APPEND extra_defs GEMV_BLOCK2D=8 GEMV_DEQ_SHIFT=1 GEMV_AHEAD=2)
   endif()
   # an optional TP builds the shape's cell with tp_send folded in (GEMV_TP_SEND), named _TP.
   set(suffix)
@@ -1586,11 +1593,20 @@ function(add_q4_decode_rows MM)
                    DEFINES ${CTRL_DEFINES} M=${MM} TGT=32 ${Q4_LIST_DEFINES})
   # q4_moe.cl: the 512-expert softmax route (two experts a lane), the 11-slot block by the shared expert's form:
   # int4 (_SH4) for the model's layers, bf16 (_SHB) for the MTP head's layer (its draft step, M = 1, direct).
-  # UP_KS / DN_KS PROVISIONAL (kernels::qwen4exp::kUpKs / kDnKs).
+  # UP_KS / DN_KS: kernels::qwen4exp::kUpKs / kDnKs.
   add_ocloc_kernel(q4_route_M${MM}_E512_T10_N528_L256 SOURCE ${Q4_CL}/q4_moe.cl
                    DEFINES M=${MM} ROUTE_E=512 ROUTE_K=10 ROUTE_WG=256 ROUTE_LN=528)
   add_ocloc_kernel(q4_moe_M${MM}_E512_T10_D2560_I640_SH4 SOURCE ${Q4_CL}/q4_moe.cl
                    DEFINES M=${MM} MOE_E=512 MOE_K=10 HIDDEN=2560 INTER=640 UP_KS=4 DN_KS=2 SHARED_BF16=0)
+  if(MM EQUAL 1)   # the kernels test's --bench-moe flash-next: the K splits that divide 40 / 10 k-groups
+    foreach(_ks "2;2" "8;2" "4;1" "2;1" "8;1" "1;1")
+      list(GET _ks 0 _uk)
+      list(GET _ks 1 _dk)
+      add_ocloc_kernel(q4_moe_M1_E512_T10_D2560_I640_SH4_UK${_uk}_DK${_dk} SOURCE ${Q4_CL}/q4_moe.cl
+                       DEFINES M=1 MOE_E=512 MOE_K=10 HIDDEN=2560 INTER=640 UP_KS=${_uk} DN_KS=${_dk} SHARED_BF16=0)
+      set_property(GLOBAL APPEND PROPERTY B70_Q4_MOE_KS_KERNELS kernel_q4_moe_M1_E512_T10_D2560_I640_SH4_UK${_uk}_DK${_dk})
+    endforeach()
+  endif()
   if(MM EQUAL 1)
     add_ocloc_kernel(q4_moe_M1_E512_T10_D2560_I640_SHB SOURCE ${Q4_CL}/q4_moe.cl
                      DEFINES M=1 MOE_E=512 MOE_K=10 HIDDEN=2560 INTER=640 UP_KS=4 DN_KS=2 SHARED_BF16=1)
@@ -3949,7 +3965,12 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
       set(_epl ROUTE_EPL=1)
     endif()
     set(_moe E${E}_T${K}_D${HIDDEN}_I${INTER})
-    set(_md MOE_E=${E} MOE_K=${K} HIDDEN=${HIDDEN} INTER=${INTER} UP_KS=4 DN_KS=2)
+    # the in-work-group K splits (kernels::qwen4exp::Q4Shapes::moe_up_ks / moe_dn_ks): q4m's 2 / 1, else 4 / 2
+    if(E EQUAL 256 AND HIDDEN EQUAL 2048)
+      set(_md MOE_E=${E} MOE_K=${K} HIDDEN=${HIDDEN} INTER=${INTER} UP_KS=2 DN_KS=1)
+    else()
+      set(_md MOE_E=${E} MOE_K=${K} HIDDEN=${HIDDEN} INTER=${INTER} UP_KS=4 DN_KS=2)
+    endif()
   endif()
   set(_p "")
   if(PLEH GREATER 0)
@@ -4077,6 +4098,13 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
     else()
       q4_set_kernel(q4_qsa_attn_M${MM}_T32${_a} SOURCE ${Q4_CL}/q4_qsa_attn.cl
                     DEFINES ${_c} M=${MM} TGT=32 ${Q4_LIST_DEFINES} ${_aq})
+      if(MM EQUAL 1)   # the kernels test's --bench-qsa-tgt: the one-row attention over more slices
+        foreach(_t 64 128)
+          q4_set_test_kernel(q4_qsa_attn_M1_T${_t}${_a} SOURCE ${Q4_CL}/q4_qsa_attn.cl
+                             DEFINES ${_c} M=1 TGT=${_t} ${Q4_LIST_DEFINES} ${_aq})
+          set_property(GLOBAL APPEND PROPERTY B70_Q4_MOE_KS_KERNELS kernel_q4_qsa_attn_M1_T${_t}${_a})
+        endforeach()
+      endif()
     endif()
     # --kv-cache int8 (a MoE set): the writers (kv8.cl, the int4 S2 and the head's S1) and the attention over the int8
     # rows (KV8=1) - Flash-Next's int8 KV block at the set's heads
@@ -4110,6 +4138,22 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
         q4_set_kernel(q4_moe_M1_${_moe}_SH4_TBL SOURCE ${Q4_CL}/q4_moe.cl DEFINES M=1 ${_md} SHARED_BF16=0 Q4_EXPERT_TABLE=1)
         q4_set_kernel(q4_moe_M1_${_moe}_SHB SOURCE ${Q4_CL}/q4_moe.cl DEFINES M=1 ${_md} SHARED_BF16=1)
         q4_set_bind(q4_expert_check)
+        # the kernels test's --bench-moe: the one-row block at other in-work-group K splits (_UK<up>_DK<down>)
+        if(E GREATER 0)
+          foreach(_ks "4;2" "2;2" "8;2" "16;2" "4;1" "4;4" "8;4" "8;1" "1;1" "1;2")
+            list(GET _ks 0 _uk)
+            list(GET _ks 1 _dk)
+            math(EXPR _ru "${HIDDEN} / 64 % ${_uk}")
+            math(EXPR _rd "${INTER} / 64 % ${_dk}")
+            if(NOT _ru EQUAL 0 OR NOT _rd EQUAL 0)   # a split that does not divide the k-groups (Flash-Next's 40 / 10)
+              continue()
+            endif()
+            q4_set_test_kernel(q4_moe_M1_${_moe}_SH4_UK${_uk}_DK${_dk} SOURCE ${Q4_CL}/q4_moe.cl
+                               DEFINES M=1 MOE_E=${E} MOE_K=${K} HIDDEN=${HIDDEN} INTER=${INTER} UP_KS=${_uk}
+                                       DN_KS=${_dk} SHARED_BF16=0)
+            set_property(GLOBAL APPEND PROPERTY B70_Q4_MOE_KS_KERNELS kernel_q4_moe_M1_${_moe}_SH4_UK${_uk}_DK${_dk})
+          endforeach()
+        endif()
       elseif(MM GREATER 4)
         q4_set_kernel(q4_moe_M${MM}_${_moe}_SH4_U_PL SOURCE ${Q4_CL}/q4_moe_union.cl
                       DEFINES M=${MM} ${_md} SHARED_BF16=0 UNION_PLAN=1)
@@ -4675,7 +4719,8 @@ add_subdirectory(prefill)
 # ==== The qwen4_exp shape sets on the KV page pool (`--max-num-seqs` 2..4) ==== (begin) ====
 # Additive only: each paged twin is its contiguous binary's command line (as add_ocloc_kernel recorded it) plus
 # -DKV_PAGED, named kernels::kv_paged's `_PG<page>` - the pool block's rule above, at a set's heads: the decode / verify
-# rows 1..4 and the 16-row list (attn_prep, its MTP head's _S1, q4_qsa_attn, the indexer), the prompt pass's indexer at
+# rows 1..4, the 16-row list and a drafter's 8-row lists 5..8 where the set builds them (attn_prep, its MTP head's _S1,
+# q4_qsa_attn, the indexer), the prompt pass's indexer at
 # its chunk widths (2048, 4096), its writer, dense flash and sparse flash, the MTP head's kv-only writer, and a MoE set's
 # tensor-parallel card at half the heads (rows 1..4); with KV8 (a MoE set, B70_KV8) each of those writers and readers'
 # int8 KV form too (the prompt pass's writer and sparse flash also as _I8S). A twin another block builds (a shared
@@ -4713,6 +4758,11 @@ function(add_q4_shape_set_pool SET QH KVH IDX TPQ TPKV KV8)
     list(APPEND _rows 2 3 4)
     if(B70_VERIFY_M8)
       list(APPEND _rows 16)
+      # the drafter's 8-row verify lists (M = 5..8) where the set builds them (q4m: its DFlash 2 drafter)
+      get_property(_v8 GLOBAL PROPERTY B70_OCLOC_ARGS_q4_qsa_attn_M8_T32${_a})
+      if(_v8 AND NOT _a STREQUAL "")
+        list(APPEND _rows 5 6 7 8)
+      endif()
     endif()
   endif()
   foreach(MM IN LISTS _rows)
@@ -4722,12 +4772,12 @@ function(add_q4_shape_set_pool SET QH KVH IDX TPQ TPKV KV8)
         add_paged_twin(${n}_KV8 ${_p})
       endif()
     endforeach()
-    if(MM EQUAL 16)
-      add_paged_twin(q4_qsa_M16_T512_W1024${IDX}_PF_I4H_LD${ARGN} ${_p})
+    if(MM GREATER 4)
+      add_paged_twin(q4_qsa_M${MM}_T512_W1024${IDX}_PF_I4H_LD${ARGN} ${_p})
     else()
       add_paged_twin(q4_qsa_M${MM}_T512_W1024${IDX}_I4H ${_p})
     endif()
-    if(TPQ GREATER 0 AND B70_TP AND NOT MM EQUAL 16)
+    if(TPQ GREATER 0 AND B70_TP AND MM LESS 5)
       foreach(n attn_prep_M${MM}_Q${TPQ}KV${TPKV} q4_qsa_attn_M${MM}_T32_Q${TPQ}KV${TPKV})
         add_paged_twin(${n} ${_p})
         if(KV8)

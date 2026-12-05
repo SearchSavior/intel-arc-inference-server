@@ -222,6 +222,21 @@ __kernel void q4_pf_sparse_attn(__global const Q_T* restrict Q, __global const K
       t_[r] = r < nh ? Q[((size_t)m * Q_HEADS + hb + r) * HD + 16u * (kk) + l] : (ushort)0;  \
     qa = as_short8(vload8(0, t_));                                                           \
   }
+#if GQA <= 8 && !KV8
+  // The bf16 GQA <= 8 forms read Q's A operands from local memory, staged once: Q does not change over the walk, so
+  // its 128 scalar loads above were hoisted out of it into registers beside o's 128 and spilled 1216 - 1536 bytes a
+  // thread (and that kernel's scratch writes faulted card 0 in tp once the 16-row decode list's kernels had run on
+  // the card: a repeat request then a 31k prompt). The barriers in the walk keep these reads in it. Same values.
+  __local short8 Qa[HD / 16][16];   // [dim atom][lane]
+  for (uint kk = s; kk < HD / 16; kk += 2) {
+    short8 qa;
+    Q_ATOM(kk, qa)
+    Qa[kk][l] = qa;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+#undef Q_ATOM
+#define Q_ATOM(kk, qa) qa = Qa[kk][l];
+#endif
 #if KV8_I8S_QIN
   // the sub-group's heads quantised from the bf16 q (component r = head hb + r; 0 past nh): lane l reads the dim pairs
   // 32 kk + 2 l, + 1 of each head, the A operands' layout below, and the head's amax is the sub-group's

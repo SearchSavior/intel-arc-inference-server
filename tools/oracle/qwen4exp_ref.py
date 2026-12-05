@@ -778,14 +778,15 @@ def patch_indexers(model_or_layers) -> list:
 
 def build_streamed(snapshot: str, tc, ple: "PleTable | None" = None, keep_dense=(), keep_experts=(),
                    own_indexer: bool = False, expert_override=(), device=None, bf16_from: str | None = None,
-                   bf16_groups: "dict[int, set[str]] | None" = None):
+                   bf16_groups: "dict[int, set[str]] | None" = None, hc8: bool = False):
     """The family's ForCausalLM on meta; embed / lm_head / final mixer resident; decoder layers streamed;
     routed experts lazy (MoE); the PLE table by mmap (a model with a PLE layer); QSA indexers cached (own_indexer: transformers' own
     per-query recomputation instead - hfcheck's other arm). Returns (model, prefetcher, lazy experts).
     device: where the weights are materialised and the forward runs (None: the CPU); the PLE rows are read on the
     host and moved.
     bf16_from / bf16_groups: an int4 export's linears of the named groups (BF16_GROUPS) in the named layers read from
-    the bf16 original `bf16_from` instead (forced --bf16: which group's int4 error carries the logits' KL)."""
+    the bf16 original `bf16_from` instead (forced --bf16: which group's int4 error carries the logits' KL).
+    hc8: the hyper-connection mixers' linears as the engine's int8 form (int8_sim.hc8_state; --hc int8, fp32 judges)."""
     ck = Ckpt(snapshot)
     src = Ckpt(bf16_from) if bf16_from else None
     bf16_groups = bf16_groups or {}
@@ -814,6 +815,8 @@ def build_streamed(snapshot: str, tc, ple: "PleTable | None" = None, keep_dense=
             rest.append(key)
     checked: set = set()
     resident = layer_state(ck, rest, tc.dtype, checked, device)
+    hc_form = _load("int8_sim").hc8_state if hc8 else (lambda sd: sd)
+    resident = hc_form(resident)
     lazy = LazyExperts(ck, tc, pre + "layers.", keep_experts, override=expert_override, device=device,
                        bf16_from=src, bf16_layers=[i for i, g in bf16_groups.items() if "routed" in g])
     if lazy.override:
@@ -830,7 +833,7 @@ def build_streamed(snapshot: str, tc, ple: "PleTable | None" = None, keep_dense=
         bad = [k for k in sd if not k.startswith(lp)]
         if bad:
             raise RuntimeError(f"layer {i}: {bad[:3]} outside {lp}")
-        out = {k[len(lp):]: v for k, v in sd.items()}
+        out = hc_form({k[len(lp):]: v for k, v in sd.items()})
         if not getattr(tc, "q4_dense", 0):
             out["mlp.experts.gate_up_proj"], out["mlp.experts.down_proj"] = lazy.tensors(i)
         return out
@@ -1234,8 +1237,8 @@ def cmd_run(a) -> None:
     dtype = {"bf16": torch.bfloat16, "fp32": torch.float32}[a.dtype]
     tc = text_config(a.snapshot, a.layers, a.experts, dtype=dtype)
     require_cacheable(tc)
-    if a.lm_head == "int8" and dtype != torch.float32:
-        die("--lm-head int8 is a quantisation-aware fp32 judge: use --dtype fp32")
+    if (a.lm_head == "int8" or a.hc == "int8") and dtype != torch.float32:
+        die("--lm-head int8 / --hc int8 are quantisation-aware fp32 judges: use --dtype fp32")
     used = a.vocab_used if a.vocab_used is not None else min(248077, tc.vocab_size) if a.state_dump else tc.vocab_size
     if not 1 <= used <= tc.vocab_size:
         die(f"--vocab-used {used}: expected 1..{tc.vocab_size}")
@@ -1269,7 +1272,8 @@ def cmd_run(a) -> None:
         force = trace["tokens"].tolist()
         replay = route_module.RouteReplay(trace, tc.num_hidden_layers, tc.num_experts_per_tok,
                                                     tc.norm_topk_prob)
-    model, pf, lazy = build_streamed(a.snapshot, tc, ple, expert_override=a.expert_override, device=dev)
+    model, pf, lazy = build_streamed(a.snapshot, tc, ple, expert_override=a.expert_override, device=dev,
+                                     hc8=a.hc == "int8")
     if a.lm_head == "int8":
         with torch.no_grad():
             model.lm_head.weight = torch.nn.Parameter(
@@ -1437,8 +1441,8 @@ def cmd_forced(a) -> None:
     dtype = {"bf16": torch.bfloat16, "fp32": torch.float32}[a.dtype]
     tc = text_config(a.snapshot, a.layers, a.experts, dtype=dtype)
     require_cacheable(tc)
-    if a.lm_head == "int8" and dtype != torch.float32:
-        die("--lm-head int8 is a quantisation-aware fp32 judge: use --dtype fp32")
+    if (a.lm_head == "int8" or a.hc == "int8") and dtype != torch.float32:
+        die("--lm-head int8 / --hc int8 are quantisation-aware fp32 judges: use --dtype fp32")
     jobs = []
     for pf_ in sorted(f for f in os.listdir(a.dir) if f.endswith(".prompt.ids")):
         k = pf_[: -len(".prompt.ids")]
@@ -1467,7 +1471,7 @@ def cmd_forced(a) -> None:
     if groups:
         print(f"bf16 from the original: {' '.join(a.bf16)}")
     model, pf, lazy = build_streamed(a.snapshot, tc, ple, expert_override=a.expert_override, device=dev,
-                                     bf16_from=a.bf16_from, bf16_groups=groups)
+                                     bf16_from=a.bf16_from, bf16_groups=groups, hc8=a.hc == "int8")
     if a.lm_head == "int8":
         with torch.no_grad():
             model.lm_head.weight = torch.nn.Parameter(
@@ -1976,6 +1980,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--act-tail", type=int, default=256, help="keep H / mixer / moe from row T - A (-1: all)")
     r.add_argument("--dtype", choices=["bf16", "fp32"], default="bf16")
     r.add_argument("--lm-head", choices=["bf16", "int8"], default="bf16", help="int8-aware fp32 reference head")
+    r.add_argument("--hc", choices=["bf16", "int8"], default="bf16",
+                   help="the hyper-connection mixers as the checkpoint's bf16 or the engine's int8 g32 (fp32 only)")
     r.add_argument("--vocab-used", type=int, help="usable output ids (state dump: 248077, capped at config vocab)")
     r.add_argument("--cycle", type=int, default=0, help="cycle prompt ids to this many positions (prefill gate: 4500)")
     r.add_argument("--state-dump", action="store_true", help="save prompt-boundary state and last-chunk decisions")
@@ -2016,6 +2022,8 @@ def build_parser() -> argparse.ArgumentParser:
     fo.add_argument("--max-prompt", type=int, default=131072, help="prompt + forced ids, at most")
     fo.add_argument("--dtype", choices=["bf16", "fp32"], default="fp32")
     fo.add_argument("--lm-head", choices=["bf16", "int8"], default="bf16", help="int8-aware fp32 reference head")
+    fo.add_argument("--hc", choices=["bf16", "int8"], default="bf16",
+                    help="the hyper-connection mixers as the checkpoint's bf16 or the engine's int8 g32 (fp32 only)")
     fo.add_argument("--expert-override", action="append", default=[],
                     help="a file of chosen layers' routed experts (f32, dequantised) replacing the checkpoint's")
     fo.add_argument("--device", default="cpu", help="cpu, or a GPU (xpu): the fp32 math there (device.py)")

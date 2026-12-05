@@ -72,7 +72,9 @@ inline constexpr unsigned kHcWg = 256, kUpMixWg = 64, kPrepWg = 128, kPleWg = 16
 // the low rank's k-groups (up_mix_ksl: 5 of Flash-Next's 10), at the verify rows kUpMixWg (src/kernels/CMakeLists.txt);
 // the bf16 _B comparison form kUpMixWg
 inline constexpr unsigned kAttnWg = 256, kPleCheckWg = 64;
-inline constexpr unsigned kUpKs = 4, kDnKs = 2;   // q4_moe K splits, PROVISIONAL (to be swept)
+// q4_moe K splits, Flash-Next's. --bench-moe flash-next: UP_KS / DN_KS 1 / 1 79.3 -> 67.0 us a one-row block; not taken
+// alone: the CPU expert route (src/cpu/expert_q4.cc) sums in this order, bitwise.
+inline constexpr unsigned kUpKs = 4, kDnKs = 2;
 inline constexpr unsigned kArgmaxChunk = 1024, kArgmaxWg = 256, kEmbedWg = 256;
 inline constexpr unsigned kSlots = kTopK + 1;     // 10 routed + the shared expert (slot 10)
 inline constexpr unsigned kAttnPart = kHd + 2;    // {mx, sm, acc[256]} per (q head, slice, row)
@@ -89,6 +91,8 @@ struct Q4Shapes {
   unsigned experts, top_k, inter, ple_heads, ple_dim, vocab;
   unsigned dense = 0;   // a dense model's intermediate_size (experts, top_k, inter 0); 0 on a MoE set
   bool gate_silu = false;   // the GDN output gate: silu (prep_gated_head / pf_gated_head _OB), else sigmoid (_SIG)
+  // q4_moe's / q4_moe_union's in-work-group K splits (UP_KS / DN_KS: src/kernels/CMakeLists.txt's add_q4_shape_set)
+  unsigned moe_up_ks = kUpKs, moe_dn_ks = kDnKs;
   constexpr unsigned idx_n() const { return (idx_heads + 1) * idx_dim; }
   // The derived widths (model::Qwen4ExpDesc's, GDN heads x 128): 10240, 16384, 13312, 6144, 12800 at Flash-Next's.
   constexpr unsigned hc_n() const { return hc * hidden; }
@@ -108,7 +112,9 @@ inline constexpr Q4Shapes kQwen4Dense{"q4d", 5120, 4, 320, 24, 4, 256, 16, 48, 1
 // q4m: Qwen4-MoE at the leaked Qwen4-35B-A3B config's widths - hidden 2048, attention 16 / 2, GDN 16 / 32, 256 experts
 // top 8 x 512, hyper-connections 4 / 256, PLE 16 x 128, Flash-Next's 4 x 128 indexer, the sigmoid gate
 // (tools/quantize/qwen4exp/shapes/q4m.config.json).
-inline constexpr Q4Shapes kQwen4Moe{"q4m", 2048, 4, 256, 16, 2, 256, 16, 32, 4, 128, 256, 8, 512, 16, 128, kVocab};
+// Its MoE K splits 2 / 1 (kernels test --bench-moe, 40 one-row blocks over distinct experts: gate||up 30.0 -> 21.6 us,
+// down 16.3 -> 12.2, bitwise q4ref at each split).
+inline constexpr Q4Shapes kQwen4Moe{"q4m", 2048, 4, 256, 16, 2, 256, 16, 32, 4, 128, 256, 8, 512, 16, 128, kVocab, 0, false, 2, 1};
 inline constexpr const Q4Shapes* kShapeSets[] = {&kFlashNext, &kQwen4Dense, &kQwen4Moe};
 // The HC down||inject rows (the low rank + the 4 inject rows, padded to 16-column tiles): 336 at Flash-Next's, 272 at
 // q4m's 256.
@@ -175,8 +181,8 @@ inline constexpr unsigned route_lanes(const Q4Shapes& s) { return s.experts / 2 
 static_assert(route_lanes(kFlashNext) == kRouteLanes && route_lanes(kQwen4Moe) == 256 && router_n(kFlashNext) == kRouterN);
 
 // The slots (top_k + 1) and the expert width are the shape set's (Flash-Next's in the comments).
-inline constexpr unsigned moe_gate_up_wg() { return 64 * kUpKs; }                         // 256
-inline constexpr unsigned moe_down_wg(const Q4Shapes& sh = kFlashNext) { return 16 * sh.slots() * kDnKs; }   // 352
+inline constexpr unsigned moe_gate_up_wg(const Q4Shapes& sh = kFlashNext) { return 64 * sh.moe_up_ks; }   // 256
+inline constexpr unsigned moe_down_wg(const Q4Shapes& sh = kFlashNext) { return 16 * sh.slots() * sh.moe_dn_ks; }   // 352
 inline constexpr unsigned moe_down_union_wg(const Q4Shapes& sh = kFlashNext) { return 16 * sh.slots(); }   // 176: q4_moe_union.cl
 inline constexpr unsigned moe_gate_up_groups(const Q4Shapes& sh = kFlashNext) {   // 220
   return sh.slots() * (2 * sh.inter / 16 / 4);
@@ -306,6 +312,7 @@ inline constexpr unsigned kTpMoeFoldG = tp_moe_fold_g();   // 160
 inline constexpr unsigned tp_moe_gate_up_groups(const Q4Shapes& sh = kFlashNext) {   // 110
   return sh.slots() * (2 * tp_inter(sh) / 16 / 4);
 }
+inline constexpr unsigned tp_moe_gate_up_wg() { return 64 * kUpKs; }   // add_q4_shape_set_tp's UP_KS 4 at every set
 inline constexpr unsigned tp_moe_down_wg(const Q4Shapes& sh = kFlashNext) { return 16 * sh.slots() * 1; }   // 176: DN_KS 1
 inline std::string tp_gated_head_q4_variant(unsigned M = 1, bool silu = false, const Q4Shapes& sh = kFlashNext) {
   return prep_gated_head_variant(M, sh.gdn_k_heads / 2, sh.gdn_v_heads / 2) + (silu ? "" : "_SIG");
@@ -1170,14 +1177,15 @@ inline std::vector<std::string> mtp_prefill_variants(unsigned C = kPfC, const Q4
 // each at its command line plus -DKV_PAGED, the request's page table a last argument. Flash-Next's set: the decode /
 // verify rows 1 (and 2..4 with `mtp`, 5..8 and 16 with `m8`), the prompt pass's indexer at every chunk width, its
 // writers, dense flash and sparse flash, `kv8`'s int8 forms, `tp` a card's 12 / 1 heads. Another set (`sh`): the same
-// at its heads, its 16-row list without the 8-row ones (a set has no drafter). tests/kernels/
+// at its heads, its 16-row list, and the 8-row ones only where it has a drafter (q4m; its tp card lists 1..4 rows).
+// tests/kernels/
 // qwen4exp_pool_names_test.cc holds it equal to the block's list (B70_Q4EXP_POOL_KERNELS, B70_Q4EXP_POOL_KERNELS_<set>).
 inline std::vector<std::string> pool_variants(bool kv8, bool tp, bool mtp, bool m8, const Q4Shapes& sh = kFlashNext) {
   std::vector<std::string> v;
   const auto add = [&](const std::string& n) { v.push_back(kernels::kv_paged(n)); };
   std::vector<unsigned> rows{1};
   if (mtp) rows.insert(rows.end(), {2u, 3u, 4u});
-  if (mtp && m8 && &sh == &kFlashNext) rows.insert(rows.end(), {5u, 6u, 7u, 8u});
+  if (mtp && m8 && (&sh == &kFlashNext || &sh == &kQwen4Moe)) rows.insert(rows.end(), {5u, 6u, 7u, 8u});
   if (mtp && m8) rows.push_back(kWideRows);
   for (const unsigned M : rows) {
     const std::vector<std::string> one = {attn_prep_q4_variant(M, 2, sh), attn_prep_q4_variant(M, 1, sh),

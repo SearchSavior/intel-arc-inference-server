@@ -1,14 +1,16 @@
-// DFlash 2 beside several Qwen3.8-Flash-Next requests on the KV page pool (pp or tp, two requests): each request
+// DFlash 2 beside several Qwen3.8-Flash-Next or Qwen4-35B-A3B requests on the KV page pool (pp or tp, and one card for
+// Qwen4-35B-A3B; two requests): each request
 // drafts with its own drafter session (its ring, taps, control block and lists; the weights and scratch shared), so a
 // request's greedy rounds beside the other's - interleaved on one thread, and in flight on two threads - are bitwise
 // its rounds alone: the same ids AND the same drafts a round (greedy verify keeps the ids whatever the drafts are, so
 // the drafts are what shows a session's ring or taps written by the other request). Request 1 starts from a snapshot
 // of request 0's (the prefix cache's hit: the state and the drafter's ring moved between sessions), restored while
 // request 0 decodes. The drafter's sessions take the plan's bytes (dflash_seqs_bytes).
-//   qwen4exp_dflash_seqs_test <checkpoint> <drafter> <prompt.ids> pp|tp [weights-cache-dir]
+//   qwen4exp_dflash_seqs_test <checkpoint> <drafter> <prompt.ids> one|pp|tp [weights-cache-dir]
 // The real checkpoint and drafter (the drafter taps target layers 5..45, so no synthetic checkpoint carries it), planned
 // and loaded as b70-serve does (cli::qwen4exp::settle with the drafter, max_len 16384, --host-experts gpu). One card
-// runs the same engine as pp (Qwen4ExpEngine; Flash-Next does not fit one card). SKIP 77 without the files.
+// runs the same engine as pp (Qwen4ExpEngine; Flash-Next does not fit one card, Qwen4-35B-A3B does). SKIP 77 without
+// the files.
 #include <algorithm>
 #include <array>
 #include <barrier>
@@ -173,7 +175,7 @@ int run(E& e, runtime::dflash::DFlashDrafter& d, const model::DFlashDesc& dd, lo
 
 int main(int argc, char** argv) {
   if (argc < 5) {
-    std::fprintf(stderr, "usage: %s <checkpoint> <drafter> <prompt.ids> pp|tp [weights-cache-dir]\n", argv[0]);
+    std::fprintf(stderr, "usage: %s <checkpoint> <drafter> <prompt.ids> one|pp|tp [weights-cache-dir]\n", argv[0]);
     return 2;
   }
   namespace cq = cli::qwen4exp;
@@ -184,7 +186,7 @@ int main(int argc, char** argv) {
     return 77;
   }
   const std::string mode = argv[4];
-  CHECK(mode == "pp" || mode == "tp");
+  CHECK(mode == "one" || mode == "pp" || mode == "tp");
   loader::DraftFormat f{};
   std::optional<loader::DFlashCheckpoint> ck;
   try {
@@ -195,9 +197,9 @@ int main(int argc, char** argv) {
   }
   cq::DecodeArgs a;
   a.path = snap;
-  a.pipe.mode = mode == "tp" ? cli::Parallel::Tp : cli::Parallel::Pp;
-  a.pipe.devices = mode == "tp" ? 1 : 2;
-  a.pp_given = true;
+  a.pipe.mode = mode == "tp" ? cli::Parallel::Tp : mode == "pp" ? cli::Parallel::Pp : cli::Parallel::One;
+  a.pipe.devices = mode == "pp" ? 2 : 1;
+  a.pp_given = mode == "pp";
   a.lm_head = loader::LmHeadForm::Int8;
   a.prefill = true;
   a.seqs = 2;
@@ -211,15 +213,16 @@ int main(int argc, char** argv) {
   const Ids base = qwen4exp_rig::read_ids(argv[3], full.vocab);
   CHECK(base.size() >= 3000);
   const loader::Q4PleHost ple(loader::q4_ple_dir(snap));
-  a.cards = cli::hardware_gate().cards;
-  if (a.cards < 2) {
+  a.cards = mode == "one" ? 1 : cli::hardware_gate().cards;
+  if (a.cards < 2 && mode != "one") {
     std::printf("SKIP: two cards\n");
     return 77;
   }
   auto c0 = std::make_unique<l0::Context>(0u);
-  auto c1 = std::make_unique<l0::Context>(*c0, 1u);
-  std::vector<l0::Context*> ctx = {c0.get(), c1.get()};
-  const std::array<size_t, runtime::kPpDevices> dev{c0->memory_bytes(), c1->memory_bytes()};
+  auto c1 = mode == "one" ? nullptr : std::make_unique<l0::Context>(*c0, 1u);
+  std::vector<l0::Context*> ctx = {c0.get()};
+  if (c1) ctx.push_back(c1.get());
+  const std::array<size_t, runtime::kPpDevices> dev{c0->memory_bytes(), (c1 ? c1 : c0)->memory_bytes()};
   const cq::Settled s = cq::settle(full, a, dev, a.path, &ple);
   loader::Q4LoadedModel model = loader::load_qwen4exp(
       ctx, a.path, s.max_len, s.placement, a.lm_head, 0, false, s.tier ? &*s.tier : nullptr,

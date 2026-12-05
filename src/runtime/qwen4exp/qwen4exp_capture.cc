@@ -1059,7 +1059,7 @@ class Walk {
         tpm ? kq::tp_moe_variant(tbl, tp_->moe->rank, M_, un, cpu, sh()) : kq::moe_variant(M_, shb, tbl, un, cpu, sh());
     {
       // q4_moe_gate_up(route, x, w_gu, w_sh_gu, h), grid (11 x 20, M) - tp: the card's half, 11 x 10
-      l0::Kernel& k = kernel(mv, "q4_moe_gate_up", kq::moe_gate_up_wg());
+      l0::Kernel& k = kernel(mv, "q4_moe_gate_up", tpm ? kq::tp_moe_gate_up_wg() : kq::moe_gate_up_wg(sh()));
       if (tbl) k.indirect_host();   // the host-memory experts are reached through the table row
       k.arg_ptr(0, rt);
       k.arg_ptr(1, b_->x.ptr());
@@ -1148,7 +1148,7 @@ class Walk {
     }
     {
       // q4_moe_gate_up(plan, x, w_gu, w_sh_gu, h), grid (11 x 20, M)
-      l0::Kernel& k = kernel(mv, "q4_moe_gate_up", kq::moe_gate_up_wg());
+      l0::Kernel& k = kernel(mv, "q4_moe_gate_up", tpm ? kq::tp_moe_gate_up_wg() : kq::moe_gate_up_wg(sh()));
       if (tbl) k.indirect_host();
       k.arg_ptr(0, plan);
       k.arg_ptr(1, b_->x.ptr());

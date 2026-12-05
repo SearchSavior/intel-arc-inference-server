@@ -98,9 +98,10 @@ class _DictCkpt:
 
 
 class MtpHead:
-    def __init__(self, src, tc, norm: str = "single", model=None, embed=None, lm_head=None):
+    def __init__(self, src, tc, norm: str = "single", model=None, embed=None, lm_head=None, hc8: bool = False):
         """src: a snapshot dir or a {name: tensor} dict holding `mtp.*`; embed / lm_head: the main model's
-        (taken from `model` - build_streamed's - when given, else read from src)."""
+        (taken from `model` - build_streamed's - when given, else read from src); hc8: the layer's and the
+        mixer's hyper-connection linears as the engine's int8 form (int8_sim.hc8_state, an fp32 judge)."""
         if norm not in NORMS:
             raise ValueError(f"norm {norm!r}: one of {NORMS}")
         self.tc, self.norm_form = tc, norm
@@ -123,6 +124,8 @@ class MtpHead:
         for k in names:
             if k.startswith(LP) and ".mlp.experts." not in k:
                 lsd[k[len(LP):]] = ref._cast(ck.get(k), dt)
+        hc_form = ref._load("int8_sim").hc8_state if hc8 else (lambda sd: sd)
+        lsd = hc_form(lsd)
         self.lazy = ref.LazyExperts(ck, self.hc, P + "layers.", keep={0}, dtype=dt)
         if not self.hc.q4_dense:
             lsd["mlp.experts.gate_up_proj"], lsd["mlp.experts.down_proj"] = self.lazy.tensors(0)
@@ -133,7 +136,7 @@ class MtpHead:
         def own(mod, prefix):
             sd = {k[len(prefix):]: ref._cast(ck.get(k), dt) for k in names
                   if k.startswith(prefix) and not k.endswith("block_inject_weight.weight")}
-            mod.load_state_dict(sd, strict=True, assign=True)
+            mod.load_state_dict(hc_form(sd), strict=True, assign=True)
             return mod.eval()
         own(self.mixer, P + "hyper_connection_mixer.")
         self.pre_e.load_state_dict({"weight": ref._cast(ck.get(P + "pre_fc_norm_embedding.weight"), dt)}, assign=True)

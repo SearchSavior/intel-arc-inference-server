@@ -23,8 +23,8 @@ first-token times: [docs/benchmarks.md](docs/benchmarks.md).
 
 | model | setup | prefill | code | prose | tool calls | llama-benchy |
 |---|---|---:|---:|---:|---:|---:|
-| Qwen4-35B-A3B | one card, DFlash 2 | 7,888 (32k) | 269 | 140 | 190 | 194 (4k) |
-| Qwen4-35B-A3B | two cards `replica`, 2 requests, MTP | 12,723 (4k) | 382 | 322 | 375 | 317 (4k) |
+| Qwen4-35B-A3B | one card, DFlash 2 | 7,889 (32k) | 289 | 179 | 191 | 197 (4k) |
+| Qwen4-35B-A3B | two cards `replica`, 2 requests, DFlash 2 | 12,967 (4k) | 579 | 355 | 359 | 340 (4k) |
 | Qwen3.8-Flash-Next | two cards `tp`, DFlash 2 | **6,295** (32k, int8) | **174** | **90** | **148** | 74 (32k) |
 | Qwen3.8-Flash-Next | two cards `tp`, DFlash 2, PCIe 5.0 + DDR5 + AVX-512 (projected) | ~6,500-7,000 (32k, int8) | ~193-207 | ~95-102 | ~156-168 | ~79-85 (32k) |
 | Inkling 2 Mini | one card, DFlash 2 | 5,164 (4k, int8) | 211 | 153 | 231 | 180 (4k) |
@@ -43,7 +43,8 @@ Inkling 2 Mini runs its own release:
 
 - **[Qwen4-35B-A3B](https://huggingface.co/urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ)** - MoE, 256 experts (8 a
   token), linear attention beside sparse attention, MTP head: Qwen3.8-Flash-Next's design at a smaller width, with the
-  [DFlash 2 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) for faster writing on one card. One card,
+  [DFlash 2 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) for faster writing (one card, `pp` and
+  `replica` with one request a card; `--spec dflash` also under `tp` and with several requests). One card,
   its n-gram table read from the model's drive (a fast NVMe); 262,144 tokens of context, 524,288 with
   `--kv-cache int8`. On two cards `tp`, `pp`, or `replica` for up to 8 requests (MTP).
 - **[Qwen3.8-Flash-Next](https://huggingface.co/urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ)** - MoE, 512
@@ -63,7 +64,7 @@ The host needs Linux with the `xe` kernel driver (the container uses the host's 
 from kernel 7.4). The image brings the rest:
 
 ```sh
-docker pull urakozz/intel-arc-inference-server:1.4.1
+docker pull urakozz/intel-arc-inference-server:1.4.2
 
 # the engine never downloads; fetch the model into the Hugging Face cache once
 # Qwen4-35B-A3B, about 41 GB with its n-gram table, and its drafter
@@ -91,8 +92,8 @@ from Intel's graphics PPA `ppa:kobuk-team/intel-graphics` or the distro) and the
 1.34.0 or newer); glibc 2.43 or newer. See the tarball's own README.md for details.
 
 ```sh
-tar -xzf intel-inference-server-1.4.1-linux-x86_64.tar.gz
-./intel-inference-server-1.4.1/bin/b70-serve urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ \
+tar -xzf intel-inference-server-1.4.2-linux-x86_64.tar.gz
+./intel-inference-server-1.4.2/bin/b70-serve urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ \
     --prefix-split-last --kv-cache int8
 ```
 
@@ -112,13 +113,13 @@ ctest --test-dir build
 # an OpenAI-compatible server on port 8000 (built from source: ./build/src/cli/b70-serve in place of $B70);
 # GET /health answers 503 while the model loads, 200 once it serves
 B70="docker run --rm --device /dev/dri --group-add $(getent group render | cut -d: -f3) \
-    -v $HOME/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 urakozz/intel-arc-inference-server:1.4.1"
+    -v $HOME/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 urakozz/intel-arc-inference-server:1.4.2"
 
 # Qwen4-35B-A3B on one card: its DFlash drafter (the default once downloaded, else its MTP head), 262,144 tokens of
 # context
 $B70 urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ --parallel 1 --prefix-split-last
-# --kv-cache int8 for 524,288 tokens; --prefill-backend l0-int8 for the faster prompt pass (opt-in); --parallel tp or
-# pp on two cards (MTP). Reasoning effort per request (reasoning_effort): xhigh, high (the default), low or off; earlier
+# --kv-cache int8 for 524,288 tokens; --prefill-backend l0-int8 for the faster prompt pass (opt-in); --parallel pp
+# (the drafter) or tp (MTP) on two cards. Reasoning effort per request (reasoning_effort): xhigh, high (the default), low or off; earlier
 # turns' reasoning is kept in the prompt unless chat_template_kwargs.preserve_thinking is false
 
 # Qwen3.8-Flash-Next on two cards: every layer split over both, the experts in host RAM computed on the CPU (the

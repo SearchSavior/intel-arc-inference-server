@@ -26,7 +26,8 @@
 //                          the int8 head pre-selecting 64 candidates a row; the planner carries the drafter's weights,
 //                          buffers and prompt tap staging on the last device (under tp card 1, with the whole int8
 //                          head the drafter reads). Qwen4-35B-A3B: its bf16 release (RadixArk/Qwen4-35B-A3B-Dflash2,
-//                          int8 at load) on one card, one request at a time (--parallel auto stays on one card)
+//                          int8 at load) on one card, pp, tp (K <= 3: no 8-row lists at a tp card's widths) and
+//                          replica (a drafter a card), with --max-num-seqs a drafter session a request
 //   --kv-cache int8        the QSA layers' KV (and the head's) rotated int8 with fp16 scales
 //   --max-num-seqs 2..4    several requests on --parallel 1, pp (auto picks pp then) or tp: their KV on one page pool a
 //                          card (Qwen4ExpDesc::seqs, planned: every request's pages at the cap), each request its own
@@ -88,14 +89,16 @@ inline std::string cached_drafter(const std::string& model) {
 
 // b70-serve's --spec auto: the DFlash 2 drafter (`drafter`, what cached_drafter(model) found; empty: none) where it
 // serves faster than the head - Qwen3.8-Flash-Next's on --parallel pp and tp with one request (and with
-// --max-num-seqs, a drafter session a request); Qwen4-35B-A3B's on one card with one request (served against MTP, same
-// text: golden code x1.54, tool calls x1.05, prose x0.98). `mode` the parallel mode the server runs (--parallel auto
-// resolved), `seqs` --max-num-seqs. "" when auto takes the drafter, else why it keeps the head.
+// --max-num-seqs, a drafter session a request); Qwen4-35B-A3B's with one request a card on one card, pp and replica
+// (served against MTP, same text - one card: golden code x1.54, tool calls x1.05, prose x0.98; pp: code x1.53, tool
+// calls x1.04, prose x1.01; replica: code x1.71, tool calls x1.02, prose x1.03). `mode` the parallel mode the server
+// runs (--parallel auto resolved), `seqs` --max-num-seqs. "" when auto takes the drafter, else why it keeps the head.
 inline std::string auto_keeps_head(const std::string& drafter, Parallel mode, const std::string& model = "Qwen3.8-Flash-Next",
                                    uint32_t seqs = 1) {
   if (model == "Qwen4-35B-A3B") {
-    if (mode != Parallel::One || seqs > 1)
-      return "the DFlash 2 drafter serves one card, one request; the head serves pp, tp, replica and several requests";
+    if (mode == Parallel::Tp || (mode == Parallel::Replica ? seqs > 2 : seqs > 1))
+      return "auto takes the DFlash 2 drafter with one request a card on one card, pp and replica; the head serves tp "
+             "and several requests a card (--spec dflash runs the drafter there)";
   } else if (mode != Parallel::Pp && mode != Parallel::Tp) {
     return "the head is faster on one card";
   }

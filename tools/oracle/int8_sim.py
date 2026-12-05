@@ -190,6 +190,25 @@ def int8_head_weight(w: torch.Tensor) -> torch.Tensor:
     return q.float() * s[:, None]
 
 
+def int8_g32_weight(w: torch.Tensor) -> torch.Tensor:
+    """A hyper-connection mixer linear as the engine holds it (loader::quantise_int8_g32_tiled), as an f32 weight:
+    per output row and 32 k, s = f16_rne(max|w| / 127) (subnormals kept), q = clamp(rint(w / s), +-127) (0 for a
+    zero scale), w = q x s - q4_hc.cl's per-group sums times the scale, up to the f32 summation order."""
+    N, K = w.shape
+    g = w.float().reshape(N, K // 32, 32)
+    s = (g.abs().amax(-1, keepdim=True) / 127.0).to(torch.float16).float()
+    q = torch.where(s == 0, torch.zeros_like(g), torch.clamp(torch.round(g / torch.where(s == 0, 1.0, s)), -127, 127))
+    return (q * s).reshape(N, K)
+
+
+HC_LINEARS = ("input_mix_weight_down.weight", "input_mix_weight_up.weight", "block_inject_weight.weight")
+
+
+def hc8_state(sd: dict) -> dict:
+    """A state dict with its hyper-connection mixer linears replaced by int8_g32_weight (fp32 judges only)."""
+    return {k: int8_g32_weight(v).to(v.device) if k.endswith(HC_LINEARS) else v for k, v in sd.items()}
+
+
 # kv8.h kSignWords: bit j of word j / 32 set when s[j] = -1 (the rotation probe's hadamard(256, 0)).
 KV8_SIGN_WORDS = (0xA197D809, 0xA6850592, 0xB205A73E, 0x20AFA769, 0x45C2CF64, 0xBEAEAACB, 0x75F39ADD, 0x2385A70C)
 KV8_HD = 256

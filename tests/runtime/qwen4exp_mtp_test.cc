@@ -144,7 +144,8 @@ struct ChainDist {
   uint32_t steps = 0, parted = 0;
 };
 int run_m1_f32(rq::Qwen4ExpEngine& e, const golden::Golden& b, const golden::Golden& f, const char* norm) {
-  const uint32_t V = e.vocab(), HN = e.model().desc.hc_n(), K = 3;
+  const model::Qwen4ExpDesc& d = e.model().desc;
+  const uint32_t V = e.vocab(), HN = d.hc_n(), K = 3;
   const uint32_t S = uint32_t(f.dim("R", 2, 0));
   CHECK_EQ(uint32_t(b.dim("R", 2, 0)), S);
   CHECK(std::memcmp(b.bf16("R", size_t(S) * HN), f.bf16("R", size_t(S) * HN), size_t(S) * HN * 2) == 0);
@@ -173,26 +174,49 @@ int run_m1_f32(rq::Qwen4ExpEngine& e, const golden::Golden& b, const golden::Gol
     ++d.parted;
     return false;
   };
+  // one sample's distances into the chain's
+  const auto merge = [](ChainDist& d, const ChainDist& p) {
+    d.cos = std::min(d.cos, p.cos), d.h = std::min(d.h, p.h), d.shift = std::max(d.shift, p.shift);
+    d.id_gap = std::max(d.id_gap, p.id_gap), d.steps += p.steps, d.parted += p.parted;
+  };
   std::vector<float> q(V);
   for (uint32_t i = 0; i < S; ++i) {
+    ChainDist pe, pb;   // this sample's
     bool same = true;
     for (uint32_t s = 0; s < K && same; ++s)
-      same = step(db, blg + (size_t(i) * K + s) * V, uint32_t(bids[size_t(i) * K + s]), i, s);
-    if (same) db.h = std::min(db.h, cosine_bf16(bM + size_t(i) * HN, fM + size_t(i) * HN, HN));
+      same = step(pb, blg + (size_t(i) * K + s) * V, uint32_t(bids[size_t(i) * K + s]), i, s);
+    if (same) pb.h = cosine_bf16(bM + size_t(i) * HN, fM + size_t(i) * HN, HN);
     e.reset();
     e.prefill({uint32_t(tok[i])});   // pos 1: the head's step 0 at position 0 on an empty head cache
     e.write_mtp_R(std::vector<uint16_t>(R + size_t(i) * HN, R + size_t(i + 1) * HN));
     e.set_token(uint32_t(tok[i]));
     e.draft(K);
     same = true;
+    std::string per_step;   // each step's logits cosine against fp32's
     for (uint32_t s = 0; s < K && same; ++s) {
       e.read_draft_logits_into(q.data(), s);
-      same = step(de, q.data(), e.draft_ids()[s], i, s);
+      char c[24];
+      std::snprintf(c, sizeof c, " %.6f", cosine(q.data(), flg + (size_t(i) * K + s) * V, V));
+      per_step += c;
+      same = step(pe, q.data(), e.draft_ids()[s], i, s);
+      if (!d.dense()) {   // the head's routed experts at this step, ascending (a route flip against fp32's)
+        std::vector<uint32_t> rt = e.read_draft_routes(s);
+        rt.resize(d.top_k);
+        std::sort(rt.begin(), rt.end());
+        std::string ids;
+        for (uint32_t x : rt) ids += " " + std::to_string(x);
+        std::printf("  engine sample %u step %u routes%s\n", i, s, ids.c_str());
+      }
     }
     if (same) {
       const std::vector<uint16_t> H = e.read_draft_H();
-      de.h = std::min(de.h, cosine_bf16(H.data(), fM + size_t(i) * HN, HN));
+      pe.h = cosine_bf16(H.data(), fM + size_t(i) * HN, HN);
     }
+    // a chain stops at its first id apart from fp32's: its later steps and its H are not compared
+    std::printf("M1 %s sample %u: engine logits cosine by step%s, H %.6f%s; bf16 chain min %.6f over %u, H %.6f%s\n",
+                norm, i, per_step.c_str(), pe.h, pe.parted ? " (parted)" : "", pb.cos, pb.steps, pb.h,
+                pb.parted ? " (parted)" : "");
+    merge(de, pe), merge(db, pb);
   }
   const bool ok = de.cos >= db.cos && de.h >= db.h && de.id_gap <= db.shift;
   const auto print = [&](const char* who, const ChainDist& d) {

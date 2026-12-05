@@ -286,26 +286,32 @@ Prefill, t/s:
 
 | setup | 4k prompt | 32k prompt |
 |---|---:|---:|
-| one card, served (llama-benchy, cold), DFlash 2 | 7,089 | 7,888 |
+| one card, served (llama-benchy, cold), DFlash 2 | 7,132 | 7,889 |
 | one card, served (llama-benchy, cold), MTP | 7,881 | 7,912 |
 | one card, served, `--prefill-backend l0-int8` (opt-in) | 7,651 | 8,050 |
 
 Generation, t/s (several requests: the total; llama-benchy tg128 after 4k / 32k / 128k tokens of context,
-median of 3). One card with one request runs the DFlash 2 drafter (`--spec auto` once
-`RadixArk/Qwen4-35B-A3B-Dflash2` is downloaded); the other rows, and one card without the drafter, run MTP. Code is
+median of 3). One card with one request and `replica` (one request a card) run the DFlash 2 drafter (`--spec auto` once
+`RadixArk/Qwen4-35B-A3B-Dflash2` is downloaded); the other rows, and either without the drafter, run MTP. Code is
 3 of its 5 tasks on both proposers (code-queue and code-cli repeat themselves and are left out):
 
 | setup | code | prose | tool calls | llama-benchy |
 |---|---:|---:|---:|---:|
-| 1 request, one card, DFlash 2 | 269 (249-288) | 140 (88-186) | 190 (115-298) | 194 / 182 / 162 |
+| 1 request, one card, DFlash 2 | 289 (248-335) | 179 (163-190) | 191 (111-298) | 197 / 182 / 162 |
 | 1 request, one card, MTP | 164 (159-167) | 142 (128-154) | 191 (154-275) | 176 / 157 / 137 |
 | 4 requests, one card, MTP | 274 | 226 | 160 | |
-| 2 requests, two cards `replica` (one a card), MTP | 382 (184-199 a request) | 322 (146-174) | 375 (178-197) | 317 (4k); prefill 12,723 at 4k (6,466 a request) |
+| 2 requests, two cards `replica` (one a card), DFlash 2 | 579 (252-337 a request) | 355 (159-191) | 359 (108-290) | 340 (4k); prefill 12,967 at 4k (6,569 a request) |
 | 8 requests, two cards `replica`, MTP | 372 | 327 | 248 | |
 
-The next ids with MTP off (`b70-decode`, one card): 129 t/s with the bf16 cache,
-128 with `--kv-cache int8`. Four requests sent together on one card (`--max-num-seqs 4`) write
-1.12x the total of the same four sent one at a time.
+The drafter against MTP on the same server and text (served golden and tool-call sets, one request at a time, the
+DFlash 2 drafter's t/s over MTP's): `pp` code 337 against 220 (x1.53), prose 153 against 151 (x1.01), tool calls x1.04
+(geomean of 36); `replica` (one request a card) code 345 against 201 (x1.71), prose 151 against 146 (x1.03), tool calls
+x1.02 (the golden code answer repeats its Python and Go programs, which favours the drafter; tool calls are the
+plainer measure). `--spec auto` takes the drafter there; under `tp` (up to 3 drafts a round: no 8-row verify lists at a `tp`
+card's widths) and with several requests a card it keeps MTP.
+
+The next ids with MTP off (`b70-decode`, one card, 4k prompt): 144 t/s with the bf16 cache. Four requests sent
+together on one card (`--max-num-seqs 4`) write 1.12x the total of the same four sent one at a time.
 
 At `--max-len auto` one card plans 262,144 tokens with the bf16 cache and 524,288 with `--kv-cache int8`; at 262,144
 the card holds 28.3 of its 32.5 GB, the model 19.5 GB of it. The n-gram table is read from

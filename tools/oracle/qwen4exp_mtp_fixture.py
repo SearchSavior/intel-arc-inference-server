@@ -4,7 +4,7 @@ engine-format head, both pre_fc_norm_hidden forms.
 
     python3 tools/oracle/qwen4exp_mtp_fixture.py <checkpoint> <out dir>
         [--samples 8] [--ids prompt.ids] [--R model|random] [--layers N] [--ple int8:<dir>|bf16] [--seed 7]
-        [--dtype bf16|fp32] [--R-from <fixture>]
+        [--dtype bf16|fp32] [--R-from <fixture>] [--hc int8]
 
 Per sample i: R_i (bf16 [10240], the main model's pre-mixer 4-stream H of prompt row i under --R model - the
 reference's own forward of the first `samples` prompt ids, layer-streamed - or a seeded normal draw under --R
@@ -21,6 +21,9 @@ shared arms stay bf16 (loader::q4_mtp_desc).
 --dtype fp32 --R-from <out dir of a bf16 run>/mtp_single.safetensors: the head in fp32 on the bf16 run's own R and
 t_i (no main-model forward) - the head's precision spread on the same inputs, the bar the engine's M1 is held to on
 real weights (qwen4exp_mtp_test reads mtp_single.f32.safetensors beside the bf16 file). Writes mtp_<norm>.f32.safetensors.
+--hc int8 (with --dtype fp32): the head's hyper-connection mixers as the engine's int8 form - the fp32 chain the
+engine's arithmetic is judged against when its int8 mixers are counted as the format, not as error. Writes
+mtp_<norm>.hc8.f32.safetensors.
 
 Writes <out dir>/mtp_single.safetensors and mtp_per_stream.safetensors:
   R       BF16 [S][10240]     the head's step-0 R
@@ -76,7 +79,10 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--dtype", choices=("bf16", "fp32"), default="bf16")
     ap.add_argument("--R-from", dest="R_from", default="", help="a fixture whose R and tokens the head runs on")
+    ap.add_argument("--hc", choices=("bf16", "int8"), default="bf16", help="the head's mixers bf16 or int8 (fp32 only)")
     a = ap.parse_args()
+    if a.hc == "int8" and a.dtype != "fp32":
+        ref.die("--hc int8 is a quantisation-aware fp32 chain: use --dtype fp32")
     torch.manual_seed(a.seed)
     tc = ref.text_config(a.checkpoint, a.layers, dtype={"bf16": torch.bfloat16, "fp32": torch.float32}[a.dtype])
     S = a.samples
@@ -107,7 +113,7 @@ def main() -> None:
     # RTN-quantises (loader::rtn_int4_g64), so the head here quantises them the same way
     int4 = "mtp.layers.0.mlp.experts.0.gate_proj.qweight" in set(ref.Ckpt(a.checkpoint).keys())
     for norm in mtp.NORMS:
-        head = mtp.MtpHead(a.checkpoint, tc, norm=norm, model=model)
+        head = mtp.MtpHead(a.checkpoint, tc, norm=norm, model=model, hc8=a.hc == "int8")
         if not int4:
             mtp.engine_format(head)
         V = head.lm_head.shape[0]
@@ -121,11 +127,12 @@ def main() -> None:
                 logits[i, s] = res["logits"][s][0].float()
             draft[i] = res["tokens"][0].to(torch.int32)
             M[i] = res["M"][0].to(torch.bfloat16)
-        path = os.path.join(a.out, f"mtp_{norm}{'.f32' if a.dtype == 'fp32' else ''}.safetensors")
+        form = (".hc8" if a.hc == "int8" else "") + (".f32" if a.dtype == "fp32" else "")
+        path = os.path.join(a.out, f"mtp_{norm}{form}.safetensors")
         save_file({"R": R.contiguous(), "tokens": toks.to(torch.int32).contiguous(), "logits": logits.contiguous(),
                    "draft": draft.contiguous(), "M": M.contiguous()}, path,
                   metadata={"source": "tools/oracle/qwen4exp_mtp_fixture.py", "norm": norm, "dtype": a.dtype,
-                            "R": f"from {a.R_from}" if a.R_from else a.R,
+                            "R": f"from {a.R_from}" if a.R_from else a.R, "hc": a.hc,
                             "selection": "reuse", "experts": "the export's int4" if int4 else "rtn_int4_g64 dequantised"})
         print(f"{path}: {S} samples x {K} steps, drafts {draft.tolist()}")
 

@@ -161,6 +161,7 @@ class Walk {
       require(L.hc_attn && L.hc_mlp && loaded_mlp(L), "layer " + std::to_string(l) + " is not fully loaded");
       if (l == d_.ple_layer) ple(L);
       hc(*L.hc_attn);
+      if (taps_ && kq::taps_at_read(sh()) && l > 0) tap(l - 1);   // layer l - 1's tap: this read
       if (d_.is_qsa(l))
         qsa(l, L);
       else
@@ -196,6 +197,8 @@ class Walk {
         ple(L);
       }
       hc(*L.hc_attn);
+      // layer l - 1's tap: this read, this card's rows (the taps lie on card 1's own rows under the split)
+      if (taps_ && kq::taps_at_read(sh()) && l > 0) tap(l - 1);
     } else {
       hc(*L.hc_mlp);
     }

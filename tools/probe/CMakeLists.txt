@@ -336,9 +336,12 @@ add_dependencies(probe_gemv ${PROBE_GEMV_LOADS_TARGETS})
 # `probe_gemv --variants K N S <kernel>...`: a Flash-Next tp card's half-width GEMVs and their
 # one-card shapes, built from src/kernels/gemv.cl with the load knobs that keep the arithmetic: `pgv_base` is the
 # production define set, `d` the 2D block read + xor/shift dequant, `aA` GEMV_AHEAD=A k-groups in flight.
+# Qwen4-35B-A3B's one-card qkv||z, q||gate||k||v and out_proj / o_proj at each split-K S.
 set(PGV_GEMV_CL ${CMAKE_SOURCE_DIR}/src/kernels/gemv.cl)
 set(PGV_TARGETS "")
-foreach(row IN ITEMS "2560 8192 1" "2560 16384 1" "2560 6656 2" "2560 13312 2" "3072 2560 2" "6144 2560 4")
+foreach(row IN ITEMS "2560 8192 1" "2560 16384 1" "2560 6656 2" "2560 13312 2" "3072 2560 2" "6144 2560 4"
+                     "2048 12288 1" "2048 12288 2" "2048 12288 4" "2048 9216 1" "2048 9216 2" "2048 9216 4"
+                     "4096 2048 2" "4096 2048 4" "4096 2048 8" "4096 2048 16")
   separate_arguments(f UNIX_COMMAND "${row}")
   list(GET f 0 K)
   list(GET f 1 N)
