@@ -1,15 +1,17 @@
 // Muse Glimmer 1.5 end to end on one card (runtime::muse::MuseEngine): the release's checkpoint, a prompt's ids a
 // token at a time through the captured step, then greedy ids from the card's own control block, timed.
 //
-//   muse_decode_test <snapshot> <prompt.ids> [s4-bias|exact] [gen] [expected ids ...]
+//   muse_decode_test <snapshot> <prompt.ids> [gen] [expected ids ...]
 //
-// Prints the generated ids and the decode's ms a token; with expected ids, fails unless the generated ones start with
+// Prints the prompt's ms a token (each id one replay plus its host round trip), the first 16 generated ids and the
+// decode's ms a token in blocks of 128 (the global layers' attention grows with the position); with expected ids, fails unless the generated ones start with
 // them. Exits 77 (skip) when the snapshot is not there. MUSE_GOLDEN=<muse_ref.py run's --out> compares the residual
 // stream after the embedding and after each layer, every prompt row, with the reference's `embed` / `resid.L<i>`:
 // the share of bf16 words that differ and the worst row's cosine, a diagnostic (it fails nothing).
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -26,7 +28,7 @@
 
 int main(int argc, char** argv) {
   if (argc < 3) {
-    std::fprintf(stderr, "usage: %s <snapshot> <prompt.ids> [s4-bias|exact] [gen] [expected ids ...]\n", argv[0]);
+    std::fprintf(stderr, "usage: %s <snapshot> <prompt.ids> [gen] [expected ids ...]\n", argv[0]);
     return 2;
   }
   const std::string snap = argv[1];
@@ -43,24 +45,24 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "muse_decode_test: no ids in %s\n", argv[2]);
     return 2;
   }
-  const loader::MuseWeightForm form =
-      argc > 3 && std::string(argv[3]) == "s4-bias" ? loader::MuseWeightForm::S4Bias : loader::MuseWeightForm::Exact;
-  const uint32_t gen = argc > 4 ? uint32_t(std::atoi(argv[4])) : 8;
+  const uint32_t gen = argc > 3 ? uint32_t(std::atoi(argv[3])) : 8;
   std::vector<uint32_t> want;
-  for (int i = 5; i < argc; ++i) want.push_back(uint32_t(std::atoi(argv[i])));
+  for (int i = 4; i < argc; ++i) want.push_back(uint32_t(std::atoi(argv[i])));
 
   l0::Context ctx(0);
   const char* golden = std::getenv("MUSE_GOLDEN");
-  runtime::muse::MuseEngine e(ctx, snap, form, 8192, golden != nullptr);
+  runtime::muse::MuseEngine e(ctx, snap, 8192, golden != nullptr);
   const uint32_t H = e.desc().hidden, NL = e.desc().layers;
   std::vector<std::vector<uint16_t>> taps;
-  std::printf("loaded %u layers, %s form, %.2f GB of weights\n", e.desc().layers, loader::muse_weight_form_name(form),
-              double(e.weight_bytes()) / 1e9);
+  std::printf("loaded %u layers, %.2f GB of weights\n", e.desc().layers, double(e.weight_bytes()) / 1e9);
   uint32_t next = 0;
+  const auto t0 = std::chrono::steady_clock::now();
   for (uint32_t p = 0; p < ids.size(); ++p) {
     next = e.step(ids[p], p);
     if (golden) taps.push_back(e.taps());
   }
+  std::printf("prompt: %zu ids at %.2f ms an id\n", ids.size(),
+              1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / double(ids.size()));
   if (golden) {
     loader::MappedFile f(golden);
     uint64_t hlen = 0;
@@ -107,16 +109,22 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 5; ++i) std::printf(" %u (%.4f)", ix[i], lg[ix[i]]);
     std::printf("\n");
   }
-  double sec = 0;
+  double total = 0;
   std::vector<uint32_t> out{next};
-  if (gen > 1) {
-    const std::vector<uint32_t> more = e.generate(gen - 1, &sec);
+  for (uint32_t done = 1; done < gen;) {
+    const uint32_t n = std::min(128u, gen - done);
+    double sec = 0;
+    const std::vector<uint32_t> more = e.generate(n, &sec);
     out.insert(out.end(), more.begin(), more.end());
+    std::printf("decode: positions %zu..%zu at %.2f ms a token\n", ids.size() + done - 1, ids.size() + done + n - 2,
+                1e3 * sec / n);
+    total += sec;
+    done += n;
   }
   std::printf("ids:");
-  for (uint32_t x : out) std::printf(" %u", x);
-  std::printf("\n");
-  if (gen > 1) std::printf("decode: %.2f ms a token (%u tokens)\n", 1e3 * sec / (gen - 1), gen - 1);
+  for (size_t i = 0; i < out.size() && i < 16; ++i) std::printf(" %u", out[i]);
+  std::printf(out.size() > 16 ? " ...\n" : "\n");
+  if (gen > 1) std::printf("decode: %.2f ms a token over %u tokens\n", 1e3 * total / (gen - 1), gen - 1);
   for (size_t i = 0; i < want.size(); ++i)
     if (i >= out.size() || out[i] != want[i]) {
       std::fprintf(stderr, "muse_decode_test: id %zu is %u, expected %u\n", i, i < out.size() ? out[i] : 0, want[i]);

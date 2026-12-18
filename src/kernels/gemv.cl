@@ -61,11 +61,9 @@
 #ifndef GEMV_XBCAST
 #define GEMV_XBCAST 0
 #endif
-// GEMV_FQ4 (Muse Glimmer 1.5, loader/muse15_layout.h): the layout-0 words hold the release's unsigned codes q, and
-// w = (q + o) * s per group of 256 k. 1 (s4-bias form): `scales` the f16 s [K/256][N] and `fbias` the fp32
-// (o + 8) * s [K/256][N]; a 64-k group adds s x sum(x (q - 8)) + b x sum(x). 2 (exact form): `scales` the f16 s and
-// `foffs` the f16 o [K/256][N]; each weight is bf16((q + o) x s) made in registers - Fq4Packed::bf16_at's arithmetic,
-// the trained bf16 weight.
+// GEMV_FQ4 (Muse Glimmer 1.5, loader/muse15_layout.h): the layout-0 words hold the release's unsigned codes q, `scales`
+// the f16 s and `foffs` the f16 o [K/256][N] (w = (q + o) * s per group of 256 k); each weight is bf16((q + o) x s)
+// made in registers - Fq4Packed::bf16_at's arithmetic, the trained bf16 weight - and a group's sum is the product.
 #ifndef GEMV_FQ4
 #define GEMV_FQ4 0
 #endif
@@ -190,7 +188,7 @@ inline float dot8(uint word, ushort8 xv) {
 #endif
 }
 
-#if GEMV_FQ4 == 2
+#if GEMV_FQ4
 // The weight of code q: bf16((q + o) x s), round to nearest even (finite values), as fp32.
 inline float fq4w(uint q, float o, float s) {
   const uint u = as_uint(((float)q + o) * s);
@@ -251,9 +249,7 @@ __attribute__((reqd_work_group_size(WG_N, 1, 1)))
 #endif
 __kernel void gemv(__global const uint* restrict w,
                    __global const half* restrict scales,
-#if GEMV_FQ4 == 1
-                   __global const float* restrict fbias,
-#elif GEMV_FQ4 == 2
+#if GEMV_FQ4
                    __global const half* restrict foffs,
 #endif
                    __global const ushort* restrict x,
@@ -293,9 +289,7 @@ __kernel void gemv(__global const uint* restrict w,
   for (uint ga = G_FIRST(g0); ga < g1; ga += G_STRIDE) {
     uint wva[GEMV_AHEAD][8];
     float scalea[GEMV_AHEAD];
-#if GEMV_FQ4 == 1
-    float biasa[GEMV_AHEAD];
-#elif GEMV_FQ4 == 2
+#if GEMV_FQ4
     float offa[GEMV_AHEAD];
 #endif
 #if GEMV_XBCAST
@@ -316,10 +310,7 @@ __kernel void gemv(__global const uint* restrict w,
       __global const uint* wp = w + (size_t)(g * 8) * N + n;
       for (int j = 0; j < 8; ++j) wv[j] = wp[(size_t)j * N];
 #endif
-#if GEMV_FQ4 == 1
-      scalea[a] = (float)scales[(size_t)(g / 4) * N + n];
-      biasa[a] = fbias[(size_t)(g / 4) * N + n];
-#elif GEMV_FQ4 == 2
+#if GEMV_FQ4
       scalea[a] = (float)scales[(size_t)(g / 4) * N + n];
       offa[a] = (float)foffs[(size_t)(g / 4) * N + n];
 #else
@@ -356,21 +347,13 @@ __kernel void gemv(__global const uint* restrict w,
       __attribute__((opencl_unroll_hint)) for (int j = 0; j < 8; ++j)
         for (int m = 0; m < M; ++m) gacc[m] += dot8_xb(wv[j], xfa[m], j);
 #else
-#if GEMV_FQ4 == 1
-      float xsum[M];
-      for (int m = 0; m < M; ++m) xsum[m] = 0.f;
-#endif
       for (int j = 0; j < 8; ++j) {
         for (int m = 0; m < M; ++m) {
           ushort8 xv = vload8(0, x + (size_t)m * K + g * GROUP + j * 8);
-#if GEMV_FQ4 == 2
+#if GEMV_FQ4
           gacc[m] += dot8_ex(wv[j], xv, offa[a], scale);
 #else
           gacc[m] += dot8(wv[j], xv);
-#endif
-#if GEMV_FQ4 == 1
-          xsum[m] += ((bf16f(xv.s0) + bf16f(xv.s1)) + (bf16f(xv.s2) + bf16f(xv.s3))) +
-                     ((bf16f(xv.s4) + bf16f(xv.s5)) + (bf16f(xv.s6) + bf16f(xv.s7)));
 #endif
         }
       }
@@ -378,10 +361,8 @@ __kernel void gemv(__global const uint* restrict w,
 #if GEMV_KSL_ORDER
       for (int m = 0; m < M; ++m) term[g - g0][sg % SG_PER_WG][m][lane] = gacc[m];
       term_scale[g - g0][sg % SG_PER_WG][lane] = scale;
-#elif GEMV_FQ4 == 2
+#elif GEMV_FQ4
       for (int m = 0; m < M; ++m) acc[m] += gacc[m];
-#elif GEMV_FQ4 == 1
-      for (int m = 0; m < M; ++m) acc[m] += gacc[m] * scale + biasa[a] * xsum[m];
 #else
       for (int m = 0; m < M; ++m) acc[m] += gacc[m] * scale;
 #endif

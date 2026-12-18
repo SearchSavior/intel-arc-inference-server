@@ -26,22 +26,20 @@ std::vector<std::string> muse_expected_names(const model::Muse15Desc& d);
 // Whether `name` is the vision tower's or its projector's (not read by a text-only load).
 bool muse_is_vision_name(const std::string& name);
 
-// One linear on the card, in one of the forms (muse15_layout.h): `codes` and `scale`, then `bias` (S4Bias) or
-// `offset` (Exact).
+// One linear on the card (muse15_layout.h).
 struct MuseHostLinear {
   std::vector<uint32_t> codes;   // [K/8][N]
   std::vector<uint16_t> scale;   // f16 [K/256][N]
-  std::vector<float> bias;       // fp32 [K/256][N], (o + 8) * s
   std::vector<uint16_t> offset;  // f16 [K/256][N]
   size_t bytes() const {
-    return codes.size() * 4 + scale.size() * 2 + bias.size() * 4 + offset.size() * 2;
+    return codes.size() * 4 + scale.size() * 2 + offset.size() * 2;
   }
 };
 
-// Sizes `out` for a K x N linear in form `f` (zeroed).
-void muse_linear_init(MuseWeightForm f, uint32_t K, uint32_t N, MuseHostLinear& out);
+// Sizes `out` for a K x N linear (zeroed).
+void muse_linear_init(uint32_t K, uint32_t N, MuseHostLinear& out);
 // Writes `part`'s rows into `out` (sized by muse_linear_init for N rows) at rows n0..n0 + part.N.
-void muse_repack_rows(MuseWeightForm f, const common::Fq4Packed& part, uint32_t N, uint32_t n0, MuseHostLinear& out);
+void muse_repack_rows(const common::Fq4Packed& part, uint32_t N, uint32_t n0, MuseHostLinear& out);
 
 // The sliding layers' RoPE table fp32 [max_len][2][head_dim / 2], cos at [p][0][i], sin at [p][1][i], NOT rounded to
 // bf16 (the qat recipe rotates in fp32): inv[i] = 1 / powf(theta, float(2i) / head_dim), ang = float(p) x inv[i].
@@ -62,7 +60,7 @@ struct MuseEmbedSrc {
 class MuseCheckpoint {
  public:
   // `set` must outlive this object (its mmaps are the repack's source).
-  MuseCheckpoint(const model::Muse15Desc& d, const SafetensorsSet& set, MuseWeightForm form);
+  MuseCheckpoint(const model::Muse15Desc& d, const SafetensorsSet& set);
 
   // Throws naming up to five unexpected text tensors, else the first missing one. Before any repack.
   void check_names() const;
@@ -86,7 +84,6 @@ class MuseCheckpoint {
 
   model::Muse15Desc d_;
   const SafetensorsSet& set_;
-  MuseWeightForm form_;
   std::set<std::string> consumed_;
 };
 

@@ -8,11 +8,11 @@
 //
 //   1. muse_expected_names == the file's text names; check_names passes, refuses a missing and an extra text tensor
 //      by name, and leaves the vision tensor alone;
-//   2. in both forms, every linear's codes against its part's (row order q | k | v | g, gate | up) and the release's
-//      scale words, bit for bit; in the s4-bias form (o + 8) * s, in the exact form the offset words;
+//   2. every linear's codes against its part's (row order q | k | v | g, gate | up) and the release's scale and
+//      offset words, bit for bit;
 //   3. the zero-centred gains bf16(1 + w), the final norm's plain w, the embedding's pointers into the release;
 //   4. nothing unconsumed after a full walk;
-//   5. the real model's bytes on the card in each form.
+//   5. the real model's bytes on the card.
 #include <unistd.h>
 
 #include <algorithm>
@@ -37,7 +37,6 @@ namespace {
 
 namespace fs = std::filesystem;
 namespace sw = safetensors_writer;
-using loader::MuseWeightForm;
 using model::Muse15Desc;
 using model::MuseLinearId;
 
@@ -129,9 +128,9 @@ void same(uint32_t ours, uint32_t theirs, const std::string& what, size_t n, siz
 
 // Linear `out` (N rows) against its parts' sources, part i at rows n0_i.
 void check_linear(const loader::SafetensorsSet& set, const std::string& prefix, const model::MuseLinear& w,
-                  const loader::MuseHostLinear& out, MuseWeightForm f) {
+                  const loader::MuseHostLinear& out) {
   const uint32_t K = w.K, N = w.N, G = K / 256;
-  CHECK_EQ(out.bytes(), loader::muse_linear_bytes(f, K, N));
+  CHECK_EQ(out.bytes(), loader::muse_linear_bytes(K, N));
   uint32_t n0 = 0;
   for (const std::string& part : w.parts) {
     const common::Fq4Packed s = src(set, prefix + part);
@@ -146,15 +145,7 @@ void check_linear(const loader::SafetensorsSet& set, const std::string& prefix, 
         const uint16_t sw = s.scale[size_t(n) * G + g], ow = s.offset[size_t(n) * G + g];
         const size_t at = size_t(g) * N + n0 + n;
         same(out.scale[at], sw, prefix + part + " scale", n, g * 256);
-        if (f == MuseWeightForm::Exact) {
-          same(out.offset[at], ow, prefix + part + " offset", n, g * 256);
-          continue;
-        }
-        const float b = (common::f16_to_f32(ow) + 8.0f) * common::f16_to_f32(sw);
-        uint32_t ob, wb;
-        std::memcpy(&ob, &out.bias[at], 4);
-        std::memcpy(&wb, &b, 4);
-        same(ob, wb, prefix + part + " bias", n, g * 256);
+        same(out.offset[at], ow, prefix + part + " offset", n, g * 256);
       }
     n0 += s.N;
   }
@@ -190,27 +181,27 @@ int main() {
       if (!loader::muse_is_vision_name(n)) text.push_back(n);
     std::sort(exp.begin(), exp.end());
     CHECK(exp == text);
-    loader::MuseCheckpoint(d, set, MuseWeightForm::Exact).check_names();
+    loader::MuseCheckpoint(d, set).check_names();
   }
   {
     sw::Tensors missing = ts;
     missing.erase("model.language_model.layers.1.mlp.up_proj.weight_offset");
     sw::write_checkpoint(dir / "missing", missing);
     const loader::SafetensorsSet set((dir / "missing").string() + "/");
-    CHECK(throws_naming([&] { loader::MuseCheckpoint(d, set, MuseWeightForm::Exact).check_names(); },
+    CHECK(throws_naming([&] { loader::MuseCheckpoint(d, set).check_names(); },
                         "model.language_model.layers.1.mlp.up_proj.weight_offset"));
     sw::Tensors extra = ts;
     extra["model.language_model.layers.0.self_attn.q_norm.weight"] = ts.at("model.language_model.norm.weight");
     sw::write_checkpoint(dir / "extra", extra);
     const loader::SafetensorsSet set2((dir / "extra").string() + "/");
-    CHECK(throws_naming([&] { loader::MuseCheckpoint(d, set2, MuseWeightForm::Exact).check_names(); },
+    CHECK(throws_naming([&] { loader::MuseCheckpoint(d, set2).check_names(); },
                         "model.language_model.layers.0.self_attn.q_norm.weight"));
   }
 
-  // 2-4. every form, every layer
-  for (MuseWeightForm f : {MuseWeightForm::S4Bias, MuseWeightForm::Exact}) {
+  // 2-4. every layer
+  {
     const loader::SafetensorsSet set((dir / "good").string() + "/");
-    loader::MuseCheckpoint ck(d, set, f);
+    loader::MuseCheckpoint ck(d, set);
     const std::vector<MuseLinearId> ids = d.layer_linears();
     for (uint32_t l = 0; l < d.layers; ++l) {
       loader::MuseHostLayer layer;
@@ -218,10 +209,10 @@ int main() {
       const std::string p = Muse15Desc::layer_prefix(l);
       size_t bytes = layer.norms.size() * 4;
       for (size_t i = 0; i < ids.size(); ++i) {
-        check_linear(set, p, d.linear(ids[i]), layer.lin[i], f);
+        check_linear(set, p, d.linear(ids[i]), layer.lin[i]);
         bytes += layer.lin[i].bytes();
       }
-      CHECK_EQ(bytes, loader::muse_layer_bytes(d, f));
+      CHECK_EQ(bytes, loader::muse_layer_bytes(d));
       const char* norms[] = {"input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm",
                              "post_feedforward_layernorm"};
       for (int j = 0; j < 4; ++j) {
@@ -235,7 +226,7 @@ int main() {
     }
     loader::MuseHostLinear head;
     ck.lm_head(head);
-    check_linear(set, "", d.linear(MuseLinearId::LmHead), head, f);
+    check_linear(set, "", d.linear(MuseLinearId::LmHead), head);
     const std::vector<float> fn = ck.final_norm();
     const uint16_t* w = reinterpret_cast<const uint16_t*>(set.data(set.tensors().at("model.language_model.norm.weight")));
     for (uint32_t i = 0; i < d.hidden; ++i) CHECK_EQ(fn[i], common::bf16_to_f32(w[i]));
@@ -249,12 +240,10 @@ int main() {
 
   // 5. the real model on the card
   const Muse15Desc& real = model::muse15();
-  CHECK_EQ(loader::muse_layer_bytes(real, MuseWeightForm::S4Bias), size_t(253407232));
-  CHECK_EQ(loader::muse_weight_bytes(real, MuseWeightForm::S4Bias), size_t(14574566656));
-  CHECK_EQ(loader::muse_layer_bytes(real, MuseWeightForm::Exact), size_t(249626624));
-  CHECK_EQ(loader::muse_weight_bytes(real, MuseWeightForm::Exact), size_t(14367468544));
+  CHECK_EQ(loader::muse_layer_bytes(real), size_t(249626624));
+  CHECK_EQ(loader::muse_weight_bytes(real), size_t(14367468544));
 
   fs::remove_all(dir);
-  std::printf("muse15_repack_test: ok (both forms, %u layers, bit for bit)\n", d.layers);
+  std::printf("muse15_repack_test: ok (%u layers, bit for bit)\n", d.layers);
   return 0;
 }

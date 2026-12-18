@@ -16,7 +16,7 @@
 #include "loader/muse15_repack.h"
 #include "model/muse15.h"
 
-// Muse Glimmer 1.5's decode on one card, one token a step: the release's checkpoint uploaded in one weight form
+// Muse Glimmer 1.5's decode on one card, one token a step: the release's checkpoint uploaded in its card layout
 // (loader/muse15_layout.h), and ONE captured list a step replays -
 //
 //   muse_embed (ctrl's current token) -> muse_norm_q
@@ -35,8 +35,7 @@ class MuseEngine {
   // Loads `snapshot` (config.json read by model::muse15_desc: its layer count may be a prefix of the 52) onto
   // `ctx`'s card. `taps`: the list also copies the residual stream after the embedding and after each layer (the
   // reference's `embed` and `resid.L<i>`), read by taps().
-  MuseEngine(l0::Context& ctx, const std::string& snapshot, loader::MuseWeightForm form, uint32_t max_len,
-             bool taps = false);
+  MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t max_len, bool taps = false);
 
   // Runs `id` at position `pos` through the model; returns the greedy next id.
   uint32_t step(uint32_t id, uint32_t pos);
@@ -52,7 +51,7 @@ class MuseEngine {
 
  private:
   struct Linear {
-    std::unique_ptr<l0::Mem> codes, scale, side;   // side: the fp32 bias (S4Bias) or the f16 offset (Exact)
+    std::unique_ptr<l0::Mem> codes, scale, offset;
     uint32_t K = 0, N = 0, S = 1;
   };
   struct Layer {
@@ -71,7 +70,6 @@ class MuseEngine {
   l0::Fence fence_;
   l0::CmdList imm_;
   model::Muse15Desc d_;
-  loader::MuseWeightForm form_;
   uint32_t max_len_;
   size_t weight_bytes_ = 0;
 

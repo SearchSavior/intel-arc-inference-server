@@ -14,10 +14,9 @@
 namespace runtime::muse {
 namespace {
 
-using loader::MuseWeightForm;
 using model::MuseLinearId;
 
-// Each linear's split-K slices: the fastest of muse_gemv_test's on the card (exact form, us): q|k|v|g 73.6 at 8,
+// Each linear's split-K slices: the fastest of muse_gemv_test's on the card (us): q|k|v|g 73.6 at 8,
 // o_proj 33.7 at 4, gate|up 322.2 at 4, down 164.6 at 4, lm_head 1791.1 at 4.
 uint32_t slices(MuseLinearId id) { return id == MuseLinearId::QkvG ? 8 : 4; }
 
@@ -46,8 +45,7 @@ MuseEngine::Linear MuseEngine::upload(const loader::MuseHostLinear& h, uint32_t 
   w.S = S;
   w.codes = up(h.codes.data(), h.codes.size() * 4);
   w.scale = up(h.scale.data(), h.scale.size() * 2);
-  w.side = form_ == MuseWeightForm::S4Bias ? up(h.bias.data(), h.bias.size() * 4)
-                                           : up(h.offset.data(), h.offset.size() * 2);
+  w.offset = up(h.offset.data(), h.offset.size() * 2);
   weight_bytes_ += h.bytes();
   return w;
 }
@@ -61,14 +59,12 @@ l0::Kernel& MuseEngine::kernel(const std::string& bin, const char* entry) {
   return kers_.emplace(key, mod->kernel(entry)).first->second;
 }
 
-MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, MuseWeightForm form, uint32_t max_len,
-                       bool taps)
+MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t max_len, bool taps)
     : ctx_(ctx),
       q_(ctx),
       fence_(q_),
       imm_(l0::CmdList::immediate(ctx)),
       d_(model::muse15_desc(common::json::parse(slurp(snapshot + "/config.json")))),
-      form_(form),
       max_len_(max_len),
       list_(l0::CmdList::regular(ctx)) {
   const std::string dir = snapshot.ends_with("/") ? snapshot : snapshot + "/";
@@ -76,7 +72,7 @@ MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, MuseWeight
     return loader::muse_is_vision_name(n);
   };
   const loader::SafetensorsSet set(dir, vision);   // the vision shard is not opened
-  loader::MuseCheckpoint ck(d_, set, form);
+  loader::MuseCheckpoint ck(d_, set);
   ck.check_names();
   const std::vector<MuseLinearId> ids = d_.layer_linears();
   layers_.resize(d_.layers);
@@ -130,13 +126,13 @@ MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, MuseWeight
 }
 
 void MuseEngine::gemv(l0::CmdList& list, Linear& w, const void* x) {
-  const std::string bin = "gemv_fq4_F" + std::to_string(int(form_) + 1) + "_M1_K" + std::to_string(w.K) + "_N" +
-                          std::to_string(w.N) + "_S" + std::to_string(w.S);
+  const std::string bin =
+      "gemv_fq4_M1_K" + std::to_string(w.K) + "_N" + std::to_string(w.N) + "_S" + std::to_string(w.S);
   l0::Kernel& k = kernel(bin, "gemv");
   k.group_size(64);
   k.arg_ptr(0, w.codes->ptr());
   k.arg_ptr(1, w.scale->ptr());
-  k.arg_ptr(2, w.side->ptr());
+  k.arg_ptr(2, w.offset->ptr());
   k.arg_ptr(3, x);
   k.arg_ptr(4, part_->ptr());
   list.launch(k, w.N / 64, w.S);

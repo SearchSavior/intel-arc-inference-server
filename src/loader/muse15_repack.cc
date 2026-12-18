@@ -55,8 +55,7 @@ std::vector<float> muse_rope_table(const Muse15Desc& d, uint32_t max_len) {
   return t;
 }
 
-MuseCheckpoint::MuseCheckpoint(const Muse15Desc& d, const SafetensorsSet& set, MuseWeightForm form)
-    : d_(d), set_(set), form_(form) {}
+MuseCheckpoint::MuseCheckpoint(const Muse15Desc& d, const SafetensorsSet& set) : d_(d), set_(set) {}
 
 void MuseCheckpoint::check_names() const {
   const std::vector<std::string> exp = muse_expected_names(d_);
@@ -115,27 +114,22 @@ const uint16_t* MuseCheckpoint::bf16(const std::string& name, uint64_t elems) {
   return reinterpret_cast<const uint16_t*>(p);
 }
 
-void muse_linear_init(MuseWeightForm f, uint32_t K, uint32_t N, MuseHostLinear& out) {
+void muse_linear_init(uint32_t K, uint32_t N, MuseHostLinear& out) {
   const size_t G = K / 256;
   out.codes.assign(size_t(K / 8) * N, 0);
   out.scale.assign(G * N, 0);
-  out.bias.assign(f == MuseWeightForm::S4Bias ? G * N : 0, 0);
-  out.offset.assign(f == MuseWeightForm::Exact ? G * N : 0, 0);
+  out.offset.assign(G * N, 0);
 }
 
-void muse_repack_rows(MuseWeightForm f, const common::Fq4Packed& part, uint32_t N, uint32_t n0, MuseHostLinear& out) {
+void muse_repack_rows(const common::Fq4Packed& part, uint32_t N, uint32_t n0, MuseHostLinear& out) {
   const uint32_t K = part.K, G = K / 256;
   for (uint32_t n = 0; n < part.N; ++n) {
     const uint8_t* row = part.codes + size_t(n) * (K / 2);
     for (uint32_t r = 0; r < K / 8; ++r) std::memcpy(&out.codes[size_t(r) * N + n0 + n], row + 4 * r, 4);
     for (uint32_t g = 0; g < G; ++g) {
       const size_t src = size_t(n) * G + g, dst = size_t(g) * N + n0 + n;
-      const float s = common::f16_to_f32(part.scale[src]), o = common::f16_to_f32(part.offset[src]);
       out.scale[dst] = part.scale[src];
-      if (f == MuseWeightForm::S4Bias)
-        out.bias[dst] = (o + 8.0f) * s;
-      else
-        out.offset[dst] = part.offset[src];
+      out.offset[dst] = part.offset[src];
     }
   }
 }
@@ -144,14 +138,14 @@ void muse_repack_rows(MuseWeightForm f, const common::Fq4Packed& part, uint32_t 
 // q and g q_n, k and v kv_n; a single-part linear all of it.
 void MuseCheckpoint::linear(const std::string& prefix, const MuseLinear& w, MuseHostLinear& out) {
   const uint32_t K = w.K, N = w.N;
-  muse_linear_init(form_, K, N, out);
+  muse_linear_init(K, N, out);
   uint32_t n0 = 0;
   for (size_t i = 0; i < w.parts.size(); ++i) {
     uint32_t pn = N;
     if (w.id == MuseLinearId::QkvG) pn = (i == 1 || i == 2) ? d_.kv_n() : d_.q_n();
     if (w.id == MuseLinearId::GateUp) pn = d_.inter;
     const Packed p = packed(prefix + w.parts[i], K, pn);
-    muse_repack_rows(form_, common::Fq4Packed{K, pn, p.codes, p.scale, p.offset}, N, n0, out);
+    muse_repack_rows(common::Fq4Packed{K, pn, p.codes, p.scale, p.offset}, N, n0, out);
     n0 += pn;
   }
   if (n0 != N)
