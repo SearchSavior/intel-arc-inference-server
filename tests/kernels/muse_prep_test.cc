@@ -1,0 +1,368 @@
+// muse_prep.cl on the card against its chains on the host (the qat recipe of tools/oracle/muse_ref.py), one row at
+// the real widths. The host repeats each kernel's sums in its order (a work-item's elements ascending, then the
+// work-group's pairwise tree), so every kernel without a transcendental is held bit for bit: the embedding, the norm
+// and its int8 activation, q|k|v|g's head norms, query scale, RoPE and - on a global layer - common/fq4.h's 4-bit K/V
+// round trip, the post norm and residual add. The gate and SwiGLU (exp) and the head (tanh) are held to the host's
+// within one int8 step / 1e-6 relative.
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "check.h"
+#include "common/bf16.h"
+#include "common/fq4.h"
+#include "kernels/kernels.h"
+#include "l0/cmdlist.h"
+#include "l0/context.h"
+#include "l0/fence.h"
+#include "l0/kernel.h"
+#include "l0/memory.h"
+#include "l0/module.h"
+#include "l0/queue.h"
+
+namespace {
+
+constexpr uint32_t H = 6656, I = 19968, QH = 32, KVH = 2, HD = 128, QN = QH * HD, KVN = KVH * HD,
+                   QKVG = 2 * QN + 2 * KVN, V = 202048, WG = 512, RING = 4096;
+constexpr float RMS_EPS = 1e-5f, POST_EPS = 1e-8f;
+
+using common::bf16_to_f32;
+using common::f32_to_bf16;
+float rf(float f) { return bf16_to_f32(f32_to_bf16(f)); }
+float sigm(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+
+// The kernels' sum of v[0..n): work-item l adds v[l], v[l + wg], ... ascending, then the pairwise tree.
+float wg_sum(const std::vector<float>& v, uint32_t wg) {
+  std::vector<float> t(wg, 0.0f);
+  for (uint32_t l = 0; l < wg; ++l)
+    for (size_t k = l; k < v.size(); k += wg) t[l] += v[k];
+  for (uint32_t s = wg / 2; s > 0; s >>= 1)
+    for (uint32_t l = 0; l < s; ++l) t[l] += t[l + s];
+  return t[0];
+}
+float rstd_of(const std::vector<float>& x, uint32_t wg, float eps) {
+  std::vector<float> sq(x.size());
+  for (size_t i = 0; i < x.size(); ++i) sq[i] = x[i] * x[i];
+  return 1.0f / std::sqrt(wg_sum(sq, wg) / float(x.size()) + eps);
+}
+// common::act_int8 on fp32 values that are bf16 already: rne(c * s).
+std::vector<uint16_t> quant(const std::vector<float>& y) {
+  std::vector<uint16_t> b(y.size()), out(y.size());
+  for (size_t i = 0; i < y.size(); ++i) b[i] = f32_to_bf16(y[i]);
+  std::vector<int8_t> c(y.size());
+  const uint16_t s = common::act_int8(b.data(), uint32_t(b.size()), c.data());
+  for (size_t i = 0; i < y.size(); ++i) out[i] = common::act_int8_value(b[i], c[i], s);
+  return out;
+}
+float lin_out(const std::vector<float>& part, uint32_t ns, uint32_t N, uint32_t n) {
+  float a = 0.0f;
+  for (uint32_t s = 0; s < ns; ++s) a += part[size_t(s) * N + n];
+  return rf(a);
+}
+
+std::mt19937 rng(15);
+std::vector<float> normal(size_t n, float sd) {
+  std::normal_distribution<float> nd(0.0f, sd);
+  std::vector<float> v(n);
+  for (auto& x : v) x = nd(rng);
+  return v;
+}
+std::vector<uint16_t> bf(const std::vector<float>& v) {
+  std::vector<uint16_t> b(v.size());
+  for (size_t i = 0; i < v.size(); ++i) b[i] = f32_to_bf16(v[i]);
+  return b;
+}
+std::vector<float> gains(size_t n) {   // bf16(1 + w) for small w
+  std::vector<float> g = normal(n, 0.1f);
+  for (auto& x : g) x = rf(rf(x) + 1.0f);
+  return g;
+}
+
+struct Dev {
+  l0::Context ctx{0};
+  l0::Queue q{ctx};
+  l0::Fence f{q};
+  l0::CmdList imm = l0::CmdList::immediate(ctx);
+  std::vector<l0::Mem> mems;
+  template <class T>
+  void* up(const std::vector<T>& v) {
+    mems.emplace_back(ctx, l0::MemKind::Device, std::max<size_t>(v.size() * sizeof(T), 4));
+    if (!v.empty()) imm.copy(mems.back().ptr(), v.data(), v.size() * sizeof(T));
+    return mems.back().ptr();
+  }
+  void* zeros(size_t bytes) {
+    std::vector<uint8_t> z(bytes, 0);
+    return up(z);
+  }
+  template <class T>
+  std::vector<T> down(const void* p, size_t n) {
+    std::vector<T> v(n);
+    imm.copy(v.data(), p, n * sizeof(T));
+    return v;
+  }
+  void run(l0::Kernel& k, uint32_t gx, uint32_t gy) {
+    l0::CmdList list = l0::CmdList::regular(ctx);
+    list.launch(k, gx, gy);
+    list.close();
+    q.execute(list, &f);
+    f.wait();
+  }
+};
+
+size_t bad = 0;
+void same16(const std::vector<uint16_t>& got, const std::vector<uint16_t>& want, const char* what) {
+  size_t n = 0;
+  for (size_t i = 0; i < want.size(); ++i)
+    if (got[i] != want[i] && n++ < 5)
+      std::fprintf(stderr, "%s[%zu]: card 0x%04X, host 0x%04X\n", what, i, got[i], want[i]);
+  if (n) std::fprintf(stderr, "%s: %zu of %zu differ\n", what, n, want.size());
+  bad += n;
+}
+// The gate / SwiGLU outputs: the card's exp may move a value one bf16 ulp, so a code one step: within the larger
+// step, and the same steps nearly everywhere.
+void near_q(const std::vector<uint16_t>& got, const std::vector<uint16_t>& want, const char* what) {
+  float amax = 0;
+  for (uint16_t w : want) amax = std::max(amax, std::fabs(bf16_to_f32(w)));
+  const float step = amax / 127.0f * 1.01f;
+  size_t diff = 0, far = 0;
+  for (size_t i = 0; i < want.size(); ++i) {
+    const float d = std::fabs(bf16_to_f32(got[i]) - bf16_to_f32(want[i]));
+    diff += d != 0;
+    far += d > step;
+  }
+  std::printf("%s: %zu of %zu one step apart, %zu further\n", what, diff, want.size(), far);
+  if (far || diff > want.size() / 100) ++bad;
+}
+
+}  // namespace
+
+int main() {
+  Dev dev;
+  const uint32_t ctrl_pos = 3000, ns = 2;
+  std::vector<uint32_t> ctrl(32, 0);
+  ctrl[0] = ctrl_pos;   // CTRL_POS
+  ctrl[1] = 1;          // CTRL_NACT
+  void* d_ctrl = dev.up(ctrl);
+
+  for (int sliding = 1; sliding >= 0; --sliding) {
+    const std::string bin = sliding ? "muse_prep_M1_W2048" : "muse_prep_M1_W0";
+    l0::Module mod(dev.ctx, kernels::path(bin));
+
+    if (sliding) {
+      // --- the embedding: an int4 row through the weightless norm
+      const uint32_t rows = 4, id = 2;
+      std::vector<uint8_t> codes(size_t(rows) * H / 2);
+      for (auto& c : codes) c = uint8_t(rng());
+      std::vector<uint16_t> sc(size_t(rows) * H / 256), of(sc.size());
+      std::uniform_real_distribution<float> us(1e-3f, 2e-2f), uo(-15.0f, 0.0f);
+      for (size_t i = 0; i < sc.size(); ++i) {
+        sc[i] = common::f32_to_f16_rne(us(rng));
+        of[i] = common::f32_to_f16_rne(uo(rng));
+      }
+      const common::Fq4Packed emb{H, rows, codes.data(), sc.data(), of.data()};
+      std::vector<float> e(H);
+      for (uint32_t k = 0; k < H; ++k) e[k] = bf16_to_f32(emb.bf16_at(id, k));
+      const float r = rstd_of(e, WG, RMS_EPS);
+      std::vector<uint16_t> want(H);
+      for (uint32_t k = 0; k < H; ++k) want[k] = f32_to_bf16(e[k] * r);
+      void* d_h = dev.zeros(H * 2);
+      l0::Kernel k = mod.kernel("muse_embed");
+      k.group_size(WG);
+      k.arg_ptr(0, dev.up(std::vector<uint32_t>{id}));
+      k.arg_ptr(1, dev.up(codes));
+      k.arg_ptr(2, dev.up(sc));
+      k.arg_ptr(3, dev.up(of));
+      k.arg_ptr(4, d_h);
+      dev.run(k, 1, 1);
+      same16(dev.down<uint16_t>(d_h, H), want, "embed");
+    }
+
+    // --- the input norm and its int8 activation
+    {
+      const std::vector<uint16_t> h = bf(normal(H, 1.0f));
+      const std::vector<float> g = gains(H);
+      std::vector<float> x(H);
+      for (uint32_t k = 0; k < H; ++k) x[k] = bf16_to_f32(h[k]);
+      const float r = rstd_of(x, WG, RMS_EPS);
+      for (uint32_t k = 0; k < H; ++k) x[k] = rf(x[k] * r * g[k]);
+      void* d_xq = dev.zeros(H * 2);
+      l0::Kernel k = mod.kernel("muse_norm_q");
+      k.group_size(WG);
+      k.arg_ptr(0, dev.up(h));
+      k.arg_ptr(1, dev.up(g));
+      k.arg_ptr(2, d_xq);
+      dev.run(k, 1, 1);
+      same16(dev.down<uint16_t>(d_xq, H), quant(x), "norm_q");
+    }
+
+    // --- q|k|v|g
+    {
+      const std::vector<float> part = normal(size_t(ns) * QKVG, 2.0f);
+      std::vector<float> rope(size_t(ctrl_pos + 1) * HD);
+      for (uint32_t i = 0; i < HD / 2; ++i) {
+        const float a = float(ctrl_pos) * std::pow(5e5f, -float(2 * i) / 128.0f);
+        rope[size_t(ctrl_pos) * HD + i] = std::cos(a);
+        rope[size_t(ctrl_pos) * HD + HD / 2 + i] = std::sin(a);
+      }
+      const size_t kv_rows = sliding ? RING : ctrl_pos + 1, row = sliding ? ctrl_pos & (RING - 1) : ctrl_pos;
+      std::vector<float> wq(QN);
+      std::vector<uint16_t> wk(KVN), wv(KVN), wg(QN);
+      for (uint32_t w = 0; w < QH + 2 * KVH; ++w) {
+        const bool is_q = w < QH, is_k = !is_q && w < QH + KVH;
+        const uint32_t col = is_q ? w * HD : is_k ? QN + (w - QH) * HD : QN + KVN + (w - QH - KVH) * HD;
+        std::vector<float> x(HD);
+        for (uint32_t d = 0; d < HD; ++d) x[d] = lin_out(part, ns, QKVG, col + d);
+        if (is_q || is_k) {
+          const float r = rstd_of(x, HD, RMS_EPS);   // a 128-wide tree, one element a work-item
+          for (auto& v : x) v = rf(v * r);
+          if (is_q)
+            for (auto& v : x) v = rf(v * 3.87f);
+          if (sliding) {
+            std::vector<float> y(HD);
+            for (uint32_t d = 0; d < HD; ++d) {
+              const uint32_t i = d % 64;
+              const float c = rope[size_t(ctrl_pos) * HD + i], s = rope[size_t(ctrl_pos) * HD + 64 + i];
+              y[d] = d < 64 ? rf(x[i] * c - x[i + 64] * s) : rf(x[i] * s + x[i + 64] * c);
+            }
+            x = y;
+          }
+        }
+        std::vector<uint16_t> xb = bf(x), out(HD);
+        if (!sliding && !is_q) {
+          if (is_k)
+            common::kv_fq4_qdq_k(xb.data(), HD, out.data());
+          else
+            common::kv_fq4_qdq_v(xb.data(), HD, out.data());
+          xb = out;
+        }
+        for (uint32_t d = 0; d < HD; ++d) {
+          if (is_q)
+            wq[w * HD + d] = x[d];
+          else if (is_k)
+            wk[(w - QH) * HD + d] = xb[d];
+          else
+            wv[(w - QH - KVH) * HD + d] = xb[d];
+        }
+      }
+      for (uint32_t n = 0; n < QN; ++n) wg[n] = f32_to_bf16(lin_out(part, ns, QKVG, QN + 2 * KVN + n));
+      void* d_q = dev.zeros(QN * 4);
+      void* d_k = dev.zeros(kv_rows * KVN * 2);
+      void* d_v = dev.zeros(kv_rows * KVN * 2);
+      void* d_g = dev.zeros(QN * 2);
+      l0::Kernel k = mod.kernel("muse_attn_prep");
+      k.group_size(HD);
+      k.arg_ptr(0, d_ctrl);
+      k.arg_ptr(1, dev.up(part));
+      k.arg(2, ns);
+      k.arg_ptr(3, dev.up(rope));
+      k.arg_ptr(4, d_q);
+      k.arg_ptr(5, d_k);
+      k.arg_ptr(6, d_v);
+      k.arg_ptr(7, d_g);
+      dev.run(k, QH + 2 * KVH + QH, 1);
+      const std::vector<float> gq = dev.down<float>(d_q, QN);
+      std::vector<uint16_t> gqb(QN), wqb(QN);
+      for (uint32_t i = 0; i < QN; ++i) {
+        std::memcpy(&gqb[i], reinterpret_cast<const char*>(&gq[i]) + 2, 2);
+        wqb[i] = f32_to_bf16(wq[i]);
+        CHECK(gq[i] == bf16_to_f32(gqb[i]));   // a bf16 value
+      }
+      same16(gqb, wqb, sliding ? "q (sliding)" : "q (global)");
+      const std::vector<uint16_t> gk = dev.down<uint16_t>(d_k, kv_rows * KVN), gv = dev.down<uint16_t>(d_v, kv_rows * KVN);
+      same16(std::vector<uint16_t>(gk.begin() + row * KVN, gk.begin() + (row + 1) * KVN), wk, sliding ? "k (ring)" : "k (4-bit)");
+      same16(std::vector<uint16_t>(gv.begin() + row * KVN, gv.begin() + (row + 1) * KVN), wv, sliding ? "v (ring)" : "v (4-bit)");
+      same16(dev.down<uint16_t>(d_g, QN), wg, "gate");
+    }
+    if (!sliding) continue;
+
+    // --- o x sigmoid(g)
+    {
+      const std::vector<uint16_t> o = bf(normal(QN, 0.5f)), g = bf(normal(QN, 2.0f));
+      std::vector<float> y(QN);
+      for (uint32_t i = 0; i < QN; ++i) y[i] = rf(rf(sigm(bf16_to_f32(g[i]))) * bf16_to_f32(o[i]));
+      void* d_xq = dev.zeros(QN * 2);
+      l0::Kernel k = mod.kernel("muse_gate_q");
+      k.group_size(WG);
+      k.arg_ptr(0, dev.up(o));
+      k.arg_ptr(1, dev.up(g));
+      k.arg_ptr(2, d_xq);
+      dev.run(k, 1, 1);
+      near_q(dev.down<uint16_t>(d_xq, QN), quant(y), "gate_q");
+    }
+
+    // --- the post norm, the residual add, the next norm
+    {
+      const std::vector<float> part = normal(size_t(ns) * H, 3.0f), post = gains(H), next = gains(H);
+      const std::vector<uint16_t> h = bf(normal(H, 4.0f));
+      std::vector<float> a(H), hn(H);
+      for (uint32_t k = 0; k < H; ++k) a[k] = lin_out(part, ns, H, k);
+      const float ra = rstd_of(a, WG, POST_EPS);
+      std::vector<uint16_t> wh(H);
+      for (uint32_t k = 0; k < H; ++k) {
+        hn[k] = rf(bf16_to_f32(h[k]) + rf(a[k] * ra * post[k]));
+        wh[k] = f32_to_bf16(hn[k]);
+      }
+      const float rh = rstd_of(hn, WG, RMS_EPS);
+      std::vector<float> z(H);
+      for (uint32_t k = 0; k < H; ++k) z[k] = rf(hn[k] * rh * next[k]);
+      void* d_h = dev.up(h);
+      void* d_xq = dev.zeros(H * 2);
+      l0::Kernel k = mod.kernel("muse_post_add_q");
+      k.group_size(WG);
+      k.arg_ptr(0, dev.up(part));
+      k.arg(1, ns);
+      k.arg_ptr(2, dev.up(post));
+      k.arg_ptr(3, d_h);
+      k.arg_ptr(4, dev.up(next));
+      k.arg_ptr(5, d_xq);
+      dev.run(k, 1, 1);
+      same16(dev.down<uint16_t>(d_h, H), wh, "post_add h");
+      same16(dev.down<uint16_t>(d_xq, H), quant(z), "post_add xq");
+    }
+
+    // --- SwiGLU
+    {
+      const std::vector<float> part = normal(size_t(ns) * 2 * I, 1.5f);
+      std::vector<float> y(I);
+      for (uint32_t i = 0; i < I; ++i) {
+        const float g = lin_out(part, ns, 2 * I, i), u = lin_out(part, ns, 2 * I, I + i);
+        y[i] = rf(g * sigm(g) * u);
+      }
+      void* d_xq = dev.zeros(I * 2);
+      l0::Kernel k = mod.kernel("muse_swiglu_q");
+      k.group_size(WG);
+      k.arg_ptr(0, dev.up(part));
+      k.arg(1, ns);
+      k.arg_ptr(2, d_xq);
+      dev.run(k, 1, 1);
+      near_q(dev.down<uint16_t>(d_xq, I), quant(y), "swiglu_q");
+    }
+
+    // --- the soft-capped head
+    {
+      const std::vector<float> part = normal(size_t(ns) * V, 40.0f);
+      void* d_l = dev.zeros(size_t(V) * 4);
+      l0::Kernel k = mod.kernel("muse_head");
+      k.group_size(256);
+      k.arg_ptr(0, dev.up(part));
+      k.arg(1, ns);
+      k.arg_ptr(2, d_l);
+      dev.run(k, (V + 255) / 256, 1);
+      const std::vector<float> got = dev.down<float>(d_l, V);
+      double worst = 0;
+      for (uint32_t n = 0; n < V; ++n) {
+        const float want = std::tanh(lin_out(part, ns, V, n) * 0.19611613513818404f / 20.0f) * 20.0f;
+        worst = std::max(worst, std::fabs(double(got[n]) - want) / std::max(1e-3, std::fabs(double(want))));
+      }
+      std::printf("head: worst relative difference %.2e\n", worst);
+      if (worst > 1e-6) ++bad;
+    }
+  }
+  CHECK_EQ(bad, size_t(0));
+  std::puts("muse_prep_test OK");
+  return 0;
+}

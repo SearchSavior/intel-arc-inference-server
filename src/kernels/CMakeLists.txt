@@ -1709,6 +1709,19 @@ b70_variant(kolibri ROLE attn 1 0 ${ATTN_V2_TGT} NAME kol_attn_M1_T${ATTN_V2_TGT
 # (kernels::kolibri::decode_variants; kolibri_variant_names_test), and the sampled rows' candidates.
 b70_write_variant_table(kolibri kernels::kolibri kDecodeVariants B70_KOLIBRI_DECODE_KERNELS)
 # ==== Kolibri-1 decode ============================================ (end) ====
+# Muse Glimmer 1.5's kernels between the GEMVs (muse/muse_prep.cl), a sliding layer's build (RoPE, the 4096-row ring)
+# and a global one's (NoPE, the 4-bit K/V round trip, the cache by position); and its decode attention, kol_attn.cl
+# at 32 / 2 heads - the 2048-key window including the query in 34 blocks of 64, the global layers over every key.
+set(MUSE_PREP_DEFINES ${CTRL_DEFINES} M=1 HIDDEN=6656 INTER=19968 Q_HEADS=32 KV_HEADS=2 VOCAB=202048
+    RMS_EPS=1e-5f POST_EPS=1e-8f QK_SCALE=3.87f)
+add_ocloc_kernel(muse_prep_M1_W2048 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_prep.cl
+                 DEFINES ${MUSE_PREP_DEFINES} WINDOW=2048 RING=4096)
+add_ocloc_kernel(muse_prep_M1_W0 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_prep.cl
+                 DEFINES ${MUSE_PREP_DEFINES} WINDOW=0 RING=0)
+add_ocloc_kernel(muse_attn_M1_T34_Q32KV2_W2048_R4096 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_attn.cl
+                 DEFINES ${CTRL_DEFINES} M=1 TGT=34 Q_HEADS=32 KV_HEADS=2 WINDOW=2048 RING=4096)
+add_ocloc_kernel(muse_attn_M1_T${ATTN_V2_TGT}_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_attn.cl
+                 DEFINES ${CTRL_DEFINES} M=1 TGT=${ATTN_V2_TGT} Q_HEADS=32 KV_HEADS=2 WINDOW=0 RING=0)
 
 # ==== Kolibri-1 prefill ==== (begin) ====
 # Additive only, as Kolibri's block: no existing source is edited, so every binary above (and in prefill/)
