@@ -107,12 +107,12 @@ function(add_gemv_variant M K N S L)
   add_ocloc_kernel(gemv_M${M}_K${K}_N${N}_S${S}_L${L}${suffix} SOURCE ${GEMV_CL}
                    DEFINES M=${M} K=${K} N=${N} S=${S} LAYOUT=${L} ${extra_defs})
 endfunction()
-# Muse Glimmer 1.5's M = 1 linears in its weight forms (gemv.cl's GEMV_FQ4: 1 the bf16 table, 2 s4 with the
-# group bias, 3 the release's scale and offset made into each bf16 weight in registers; loader/muse15_layout.h): q|k|v|g, o_proj, gate|up, down and lm_head, each at every split S of 1, 2, 4, 8
+# Muse Glimmer 1.5's M = 1 linears in its weight forms (gemv.cl's GEMV_FQ4: 1 s4 with the group bias, 2 the
+# release's scale and offset made into each bf16 weight in registers; loader/muse15_layout.h): q|k|v|g, o_proj, gate|up, down and lm_head, each at every split S of 1, 2, 4, 8
 # that divides K / 64. muse_gemv_test checks and times every one.
 function(add_muse_gemv_variant F K N S)
   set(defs GEMV_FQ4=${F})
-  if(F EQUAL 2)
+  if(F EQUAL 1)
     list(APPEND defs GEMV_DEQ_SHIFT=1)
   endif()
   add_ocloc_kernel(gemv_fq4_F${F}_M1_K${K}_N${N}_S${S} SOURCE ${GEMV_CL}
@@ -128,7 +128,7 @@ foreach(_shape IN LISTS B70_MUSE_GEMV_SHAPES)
   foreach(_s 1 2 4 8)
     math(EXPR _r "${_g} % ${_s}")
     if(_r EQUAL 0)
-      foreach(_f 1 2 3)
+      foreach(_f 1 2)
         add_muse_gemv_variant(${_f} ${_k} ${_n} ${_s})
         list(APPEND B70_MUSE_GEMV_KERNELS kernel_gemv_fq4_F${_f}_M1_K${_k}_N${_n}_S${_s})
       endforeach()

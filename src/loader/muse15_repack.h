@@ -26,16 +26,15 @@ std::vector<std::string> muse_expected_names(const model::Muse15Desc& d);
 // Whether `name` is the vision tower's or its projector's (not read by a text-only load).
 bool muse_is_vision_name(const std::string& name);
 
-// One linear on the card, in one of the forms (muse15_layout.h): `codes` always, then `table` (Table), `scale` and
-// `bias` (S4Bias) or `scale` and `offset` (Exact).
+// One linear on the card, in one of the forms (muse15_layout.h): `codes` and `scale`, then `bias` (S4Bias) or
+// `offset` (Exact).
 struct MuseHostLinear {
   std::vector<uint32_t> codes;   // [K/8][N]
-  std::vector<uint16_t> table;   // bf16 [K/256][N][16]
   std::vector<uint16_t> scale;   // f16 [K/256][N]
   std::vector<float> bias;       // fp32 [K/256][N], (o + 8) * s
   std::vector<uint16_t> offset;  // f16 [K/256][N]
   size_t bytes() const {
-    return codes.size() * 4 + table.size() * 2 + scale.size() * 2 + bias.size() * 4 + offset.size() * 2;
+    return codes.size() * 4 + scale.size() * 2 + bias.size() * 4 + offset.size() * 2;
   }
 };
 

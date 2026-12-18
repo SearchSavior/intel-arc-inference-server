@@ -103,8 +103,7 @@ const uint16_t* MuseCheckpoint::bf16(const std::string& name, uint64_t elems) {
 void muse_linear_init(MuseWeightForm f, uint32_t K, uint32_t N, MuseHostLinear& out) {
   const size_t G = K / 256;
   out.codes.assign(size_t(K / 8) * N, 0);
-  out.table.assign(f == MuseWeightForm::Table ? G * N * 16 : 0, 0);
-  out.scale.assign(f == MuseWeightForm::Table ? 0 : G * N, 0);
+  out.scale.assign(G * N, 0);
   out.bias.assign(f == MuseWeightForm::S4Bias ? G * N : 0, 0);
   out.offset.assign(f == MuseWeightForm::Exact ? G * N : 0, 0);
 }
@@ -117,15 +116,11 @@ void muse_repack_rows(MuseWeightForm f, const common::Fq4Packed& part, uint32_t 
     for (uint32_t g = 0; g < G; ++g) {
       const size_t src = size_t(n) * G + g, dst = size_t(g) * N + n0 + n;
       const float s = common::f16_to_f32(part.scale[src]), o = common::f16_to_f32(part.offset[src]);
-      if (f == MuseWeightForm::Table) {
-        for (uint32_t c = 0; c < 16; ++c) out.table[dst * 16 + c] = common::f32_to_bf16((float(c) + o) * s);
-      } else {
-        out.scale[dst] = part.scale[src];
-        if (f == MuseWeightForm::S4Bias)
-          out.bias[dst] = (o + 8.0f) * s;
-        else
-          out.offset[dst] = part.offset[src];
-      }
+      out.scale[dst] = part.scale[src];
+      if (f == MuseWeightForm::S4Bias)
+        out.bias[dst] = (o + 8.0f) * s;
+      else
+        out.offset[dst] = part.offset[src];
     }
   }
 }

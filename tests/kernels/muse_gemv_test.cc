@@ -3,7 +3,7 @@
 //
 // The weights are a random packed fractional_q4 linear repacked by loader::muse_repack_rows; the activation row is the
 // qat recipe's: a bf16 row through common::act_int8, the GEMV reading act_int8_value's bf16(c x s). The reference is
-// double: the table and exact forms sum the trained bf16 weights (Fq4Packed::bf16_at), the s4-bias form the fp32
+// double: the exact form sums the trained bf16 weights (Fq4Packed::bf16_at), the s4-bias form the fp32
 // (q + o) x s it multiplies by. Bound: 1e-4 of the row's sum of |w x| (fp32 accumulation over up to 19,968 k).
 //
 // Timing as gemv_harness.h's: one list of launches cycling through enough copies of the weights to miss L2, the
@@ -109,7 +109,7 @@ int main() {
   for (const Shape& sh : shapes) {
     const Src src = random_src(sh.K, sh.N, sh.K * 7919u + sh.N);
     const std::vector<uint16_t> x = act_row(sh.K);
-    for (MuseWeightForm f : {MuseWeightForm::Table, MuseWeightForm::S4Bias, MuseWeightForm::Exact}) {
+    for (MuseWeightForm f : {MuseWeightForm::S4Bias, MuseWeightForm::Exact}) {
       loader::MuseHostLinear lin;
       loader::muse_linear_init(f, sh.K, sh.N, lin);
       loader::muse_repack_rows(f, src.view(), sh.N, 0, lin);
@@ -117,19 +117,16 @@ int main() {
       reference(src.view(), x, f, ref, mag);
       const size_t wbytes = lin.bytes();
       const int NB = std::max(2, int((72u << 20) / wbytes) + 1);
-      const void* side = f == MuseWeightForm::Table ? static_cast<const void*>(lin.table.data())
-                                                    : static_cast<const void*>(lin.scale.data());
-      const size_t side_bytes = f == MuseWeightForm::Table ? lin.table.size() * 2 : lin.scale.size() * 2;
       std::vector<l0::Mem> wb, sb, bb;
       for (int i = 0; i < NB; ++i) {
         wb.emplace_back(ctx, l0::MemKind::Device, lin.codes.size() * 4);
         imm.copy(wb.back().ptr(), lin.codes.data(), lin.codes.size() * 4);
-        sb.emplace_back(ctx, l0::MemKind::Device, side_bytes);
-        imm.copy(sb.back().ptr(), side, side_bytes);
+        sb.emplace_back(ctx, l0::MemKind::Device, lin.scale.size() * 2);
+        imm.copy(sb.back().ptr(), lin.scale.data(), lin.scale.size() * 2);
         if (f == MuseWeightForm::S4Bias) {
           bb.emplace_back(ctx, l0::MemKind::Device, lin.bias.size() * 4);
           imm.copy(bb.back().ptr(), lin.bias.data(), lin.bias.size() * 4);
-        } else if (f == MuseWeightForm::Exact) {
+        } else {
           bb.emplace_back(ctx, l0::MemKind::Device, lin.offset.size() * 2);
           imm.copy(bb.back().ptr(), lin.offset.data(), lin.offset.size() * 2);
         }
@@ -148,7 +145,7 @@ int main() {
           int a = 0;
           k.arg_ptr(a++, wb[i].ptr());
           k.arg_ptr(a++, sb[i].ptr());
-          if (f != MuseWeightForm::Table) k.arg_ptr(a++, bb[i].ptr());
+          k.arg_ptr(a++, bb[i].ptr());
           k.arg_ptr(a++, xb.ptr());
           k.arg_ptr(a++, ob.ptr());
         };
