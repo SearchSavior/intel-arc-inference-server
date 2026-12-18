@@ -1720,6 +1720,9 @@ add_ocloc_kernel(muse_prep_M1_W0 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pr
                  DEFINES ${MUSE_PREP_DEFINES} WINDOW=0 RING=0)
 add_ocloc_kernel(muse_attn_M1_T34_Q32KV2_W2048_R4096 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_attn.cl
                  DEFINES ${CTRL_DEFINES} M=1 TGT=34 Q_HEADS=32 KV_HEADS=2 WINDOW=2048 RING=4096)
+# argmax.cl over the 202,048 logits (every id a token)
+add_ocloc_kernel(muse_argmax_stage1_M1 SOURCE ${ARGMAX_CL} DEFINES ${CTRL_DEFINES} VOCAB=202048 VOCAB_USED=202048 M=1)
+add_ocloc_kernel(muse_argmax_stage2 SOURCE ${ARGMAX_CL} DEFINES ${CTRL_DEFINES} VOCAB=202048 VOCAB_USED=202048)
 add_ocloc_kernel(muse_attn_M1_T${ATTN_V2_TGT}_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_attn.cl
                  DEFINES ${CTRL_DEFINES} M=1 TGT=${ATTN_V2_TGT} Q_HEADS=32 KV_HEADS=2 WINDOW=0 RING=0)
 

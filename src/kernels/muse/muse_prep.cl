@@ -3,7 +3,8 @@
 // row m of M; a linear's split-K partials are gemv.cl's fp32 [nslices][M][N], summed in slice order and rounded to
 // bf16 once (the linear's bf16 output).
 //
-//   muse_embed(ids, codes, scale, offset, h)              grid (1, M), WG 512   the int4 row, the weightless norm
+//   muse_embed(ctrl, codes, scale, offset, h)             grid (1, M), WG 512   the int4 row of ctrl's current token,
+//                                                                               the weightless norm
 //   muse_norm_q(h, gain, xq)                              grid (1, M), WG 512   a centred norm, the int8 activation
 //   muse_attn_prep(ctrl, part, ns, rope, q, k, v, g)      grid (68, M), WG 128  q|k|v|g: the head norms, the query
 //                                                                               scale, RoPE or the 4-bit K/V
@@ -122,12 +123,12 @@ inline float lin_out(__global const float* part, uint ns, uint N, uint m, uint n
 #define VPT_Q ((Q_N + WG - 1) / WG)
 
 __attribute__((reqd_work_group_size(WG, 1, 1)))
-__kernel void muse_embed(__global const uint* restrict ids, __global const uchar* restrict codes,
+__kernel void muse_embed(__global const uint* restrict ctrl, __global const uchar* restrict codes,
                          __global const half* restrict scale, __global const half* restrict offset,
                          __global ushort* restrict h) {
   __local float tmp[WG];
   const uint m = get_group_id(1), l = get_local_id(0);
-  const size_t row = ids[m];
+  const size_t row = ctrl[CTRL_CUR + m];
   float e[VPT_H], ss = 0.0f;
   for (uint i = 0; i < VPT_H; ++i) {
     const uint k = l + i * WG;
