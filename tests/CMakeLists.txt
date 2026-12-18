@@ -1008,6 +1008,20 @@ target_include_directories(dequant_fixture_test PRIVATE ${CMAKE_SOURCE_DIR}/src 
 target_link_libraries(dequant_fixture_test PRIVATE b70_loader)
 add_test(NAME dequant_fixture_test COMMAND dequant_fixture_test ${CMAKE_SOURCE_DIR}/tests/golden/dequant_fixture.safetensors)
 
+# Muse Glimmer 1.5's numerics on the host (common/fq4.h) against tools/oracle/muse_fixture.py's own outputs: the
+# packed fractional_q4 dequant, the per-token int8 activation codes and the 4-bit K/V round trip, bit for bit.
+add_executable(muse_fq4_fixture_test loader/muse_fq4_fixture_test.cc)
+target_include_directories(muse_fq4_fixture_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse_fq4_fixture_test PRIVATE b70_loader)
+add_test(NAME muse_fq4_fixture_test COMMAND muse_fq4_fixture_test ${CMAKE_SOURCE_DIR}/tests/loader/muse_fq4_fixture.safetensors)
+set_tests_properties(muse_fq4_fixture_test PROPERTIES LABELS muse)
+# model::Muse15Desc against the release's config.json and qat_quantization_spec.json (tests/model/muse15/).
+add_executable(muse15_test model/muse15_test.cc)
+target_include_directories(muse15_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse15_test PRIVATE b70_muse_model)
+add_test(NAME muse15_test COMMAND muse15_test ${CMAKE_SOURCE_DIR}/tests/model/muse15)
+set_tests_properties(muse15_test PROPERTIES LABELS muse)
+
 # the GDN a||b in the checkpoint's form (loader/ab.h) - the int4 checkpoint's
 # a||b repacked exactly with its zero padding, its bf16 prefill copy, the bf16 row
 # untouched - on a fixture the test writes at a 2048-wide a/b shape. Host only.
@@ -5765,7 +5779,8 @@ set(B70_HOST_TESTS
   kolibri_pf_variant_names_test kolibri_plan_test kolibri_ref_test kolibri_server_test kolibri_session_test
   kolibri_spec_plan_test kolibri_variant_names_test kv8_sim_test kv8_test kv_pool_test lm_head_int8_test
   lookup_in_dflash_test lookup_server_test loop_guard_test memory_plan_test metrics_test minja_ext_test model_desc_test
-  moe_ref_test mtp_lookup_server_test mtp_server_test no_truncation_test openai_test pcie_link_test pf_moe_ref_test
+  moe_ref_test mtp_lookup_server_test mtp_server_test muse15_test muse_fq4_fixture_test no_truncation_test openai_test
+  pcie_link_test pf_moe_ref_test
   pipeline_args_test pool_plan_test prefix_cache_size_test prefix_cache_test prefix_disk_test prefix_server_test
   probe_offload_kernel_drift_test prompt_lookup_test protocol_test quant_test qwen35_test qwen38_dspine_desc_test
   qwen4_moe_dflash_desc_test qwen4exp_f32_judge_test qwen4exp_pf_ref_test qwen4exp_plan_test qwen4exp_ple_reader_test
