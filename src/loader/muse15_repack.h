@@ -43,6 +43,10 @@ void muse_linear_init(MuseWeightForm f, uint32_t K, uint32_t N, MuseHostLinear& 
 // Writes `part`'s rows into `out` (sized by muse_linear_init for N rows) at rows n0..n0 + part.N.
 void muse_repack_rows(MuseWeightForm f, const common::Fq4Packed& part, uint32_t N, uint32_t n0, MuseHostLinear& out);
 
+// The sliding layers' RoPE table fp32 [max_len][2][head_dim / 2], cos at [p][0][i], sin at [p][1][i], NOT rounded to
+// bf16 (the qat recipe rotates in fp32): inv[i] = 1 / powf(theta, float(2i) / head_dim), ang = float(p) x inv[i].
+std::vector<float> muse_rope_table(const model::Muse15Desc& d, uint32_t max_len);
+
 struct MuseHostLayer {
   MuseHostLinear lin[4];      // Muse15Desc::layer_linears() order: QkvG, OProj, GateUp, Down
   std::vector<float> norms;   // fp32 [4][hidden]: bf16(1 + w) of input, post-attention, pre-MLP, post-MLP

@@ -1,5 +1,6 @@
 #include "loader/muse15_repack.h"
 
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 
@@ -39,6 +40,20 @@ std::vector<std::string> muse_expected_names(const Muse15Desc& d) {
 }
 
 bool muse_is_vision_name(const std::string& name) { return name.starts_with("model.vision_"); }
+
+std::vector<float> muse_rope_table(const Muse15Desc& d, uint32_t max_len) {
+  const uint32_t half = d.head_dim / 2;
+  std::vector<float> inv(half), t(size_t(max_len) * 2 * half);
+  for (uint32_t i = 0; i < half; ++i)
+    inv[i] = 1.0f / std::pow(float(d.rope_theta), float(2 * i) / float(d.head_dim));
+  for (uint32_t p = 0; p < max_len; ++p)
+    for (uint32_t i = 0; i < half; ++i) {
+      const float ang = float(p) * inv[i];
+      t[(size_t(p) * 2 + 0) * half + i] = float(std::cos(double(ang)));
+      t[(size_t(p) * 2 + 1) * half + i] = float(std::sin(double(ang)));
+    }
+  return t;
+}
 
 MuseCheckpoint::MuseCheckpoint(const Muse15Desc& d, const SafetensorsSet& set, MuseWeightForm form)
     : d_(d), set_(set), form_(form) {}
