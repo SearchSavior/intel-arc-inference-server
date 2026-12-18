@@ -919,4 +919,9 @@ Without `MUSE_ET`, or without torchao, the two ExecuTorch tests skip and the oth
 200000, so the prompts are encoded with `--bos` (prose: 43 ids). Measured 2026-12-18 on a 4-core CPU with 15 GiB of RAM:
 the prose prompt and 8 greedy ids in 1,019 s (prompt pass 134 s, about 110 s per id, mostly the layers' dequant), peak RSS
 12.9 GiB; prompt perplexity 12.07, continuation " The town had learned to live" (ids 589 13587 2064 18951 328 8123 517 2858).
+The same command on a 20-core AVX-512 CPU (torch 2.16.0+cpu, 10 threads) takes 630 s and gives perplexity 12.87 and
+" By noon the tide would turn. The" (4719 79192 290 76693 1808 4651 26 589): the bf16 GEMMs sum in another order there,
+and the first decision is close in both (here 4719 at 17.84, 589 at 17.40). Judge an engine against a golden made on the
+same machine, with the f32 judge for the rows it leaves undetermined: `--mode f32 --force` on those 8 ids picks the same
+id on 7 rows, and on row 6 its own top two (1574 at 18.033, 341 at 18.017) are 0.016 apart where both bf16 runs pick 26.
 The golden file holds `embed`, `mixer.L*`, `mlp.L*`, `resid.L*` (prompt rows), `logits` (every row), `tokens` and `nll`.
