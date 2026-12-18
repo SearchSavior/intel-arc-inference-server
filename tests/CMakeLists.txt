@@ -737,6 +737,15 @@ if(B70_TP AND B70_Q4EXP)   # the tp cards' qkv||z (_KS4)
   add_dependencies(gemv_test kernel_gemv_M1_K5120_N8192_S1_L1_KS4 kernel_gemv_M1_K2560_N8192_S1_L0_KS4)
 endif()
 add_test(NAME gemv_test COMMAND gemv_test)
+# Muse Glimmer 1.5's decode linears in both weight forms on the card: checked against a double reference and timed.
+add_executable(muse_gemv_test kernels/muse_gemv_test.cc)
+target_include_directories(muse_gemv_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
+  ${CMAKE_SOURCE_DIR}/tests/kernels)
+target_link_libraries(muse_gemv_test PRIVATE b70_l0 b70_muse_loader)
+b70_target_kernel_dir(muse_gemv_test)
+add_dependencies(muse_gemv_test ${B70_MUSE_GEMV_KERNELS})
+add_test(NAME muse_gemv_test COMMAND muse_gemv_test)
+set_tests_properties(muse_gemv_test PROPERTIES LABELS muse_gpu)
 
 add_executable(gemv_bf16_test kernels/gemv_bf16_test.cc)
 target_include_directories(gemv_bf16_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/tests/kernels)

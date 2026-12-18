@@ -8,9 +8,9 @@
 //
 //   1. muse_expected_names == the file's text names; check_names passes, refuses a missing and an extra text tensor
 //      by name, and leaves the vision tensor alone;
-//   2. in both forms, every linear's codes against its part's (row order q | k | v | g, gate | up), and in the table
+//   2. in every form, every linear's codes against its part's (row order q | k | v | g, gate | up), and in the table
 //      form every entry against common::Fq4Packed::bf16_at - the trained bf16 weight - bit for bit; in the s4-bias
-//      form the release's scale word and (o + 8) * s;
+//      form the release's scale word and (o + 8) * s, in the exact form its scale and offset words;
 //   3. the zero-centred gains bf16(1 + w), the final norm's plain w, the embedding's pointers into the release;
 //   4. nothing unconsumed after a full walk;
 //   5. the real model's bytes on the card in each form.
@@ -144,12 +144,16 @@ void check_linear(const loader::SafetensorsSet& set, const std::string& prefix, 
         const size_t g = size_t(k / 256) * N + n0 + n;
         if (f == MuseWeightForm::Table) same(out.table[g * 16 + q], s.bf16_at(n, k), prefix + part + " table", n, k);
       }
-    if (f == MuseWeightForm::S4Bias)
+    if (f != MuseWeightForm::Table)
       for (uint32_t n = 0; n < s.N; ++n)
         for (uint32_t g = 0; g < G; ++g) {
           const uint16_t sw = s.scale[size_t(n) * G + g], ow = s.offset[size_t(n) * G + g];
           const size_t at = size_t(g) * N + n0 + n;
           same(out.scale[at], sw, prefix + part + " scale", n, g * 256);
+          if (f == MuseWeightForm::Exact) {
+            same(out.offset[at], ow, prefix + part + " offset", n, g * 256);
+            continue;
+          }
           const float b = (common::f16_to_f32(ow) + 8.0f) * common::f16_to_f32(sw);
           uint32_t ob, wb;
           std::memcpy(&ob, &out.bias[at], 4);
@@ -207,8 +211,8 @@ int main() {
                         "model.language_model.layers.0.self_attn.q_norm.weight"));
   }
 
-  // 2-4. both forms, every layer
-  for (MuseWeightForm f : {MuseWeightForm::Table, MuseWeightForm::S4Bias}) {
+  // 2-4. every form, every layer
+  for (MuseWeightForm f : {MuseWeightForm::Table, MuseWeightForm::S4Bias, MuseWeightForm::Exact}) {
     const loader::SafetensorsSet set((dir / "good").string() + "/");
     loader::MuseCheckpoint ck(d, set, f);
     const std::vector<MuseLinearId> ids = d.layer_linears();
@@ -253,8 +257,10 @@ int main() {
   CHECK_EQ(loader::muse_layer_bytes(real, MuseWeightForm::S4Bias), size_t(253407232));
   CHECK_EQ(loader::muse_weight_bytes(real, MuseWeightForm::Table), size_t(17266842112));
   CHECK_EQ(loader::muse_weight_bytes(real, MuseWeightForm::S4Bias), size_t(14574566656));
+  CHECK_EQ(loader::muse_layer_bytes(real, MuseWeightForm::Exact), size_t(249626624));
+  CHECK_EQ(loader::muse_weight_bytes(real, MuseWeightForm::Exact), size_t(14367468544));
 
   fs::remove_all(dir);
-  std::printf("muse15_repack_test: ok (both forms, %u layers, codes and tables bit for bit)\n", d.layers);
+  std::printf("muse15_repack_test: ok (three forms, %u layers, codes and tables bit for bit)\n", d.layers);
   return 0;
 }

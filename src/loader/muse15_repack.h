@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "common/fq4.h"
 #include "loader/muse15_layout.h"
 #include "loader/safetensors.h"
 #include "model/muse15.h"
@@ -25,15 +26,23 @@ std::vector<std::string> muse_expected_names(const model::Muse15Desc& d);
 // Whether `name` is the vision tower's or its projector's (not read by a text-only load).
 bool muse_is_vision_name(const std::string& name);
 
-// One linear on the card, in one of the two forms (muse15_layout.h): `codes` always, then `table` (Table) or
-// `scale` and `bias` (S4Bias).
+// One linear on the card, in one of the forms (muse15_layout.h): `codes` always, then `table` (Table), `scale` and
+// `bias` (S4Bias) or `scale` and `offset` (Exact).
 struct MuseHostLinear {
   std::vector<uint32_t> codes;   // [K/8][N]
   std::vector<uint16_t> table;   // bf16 [K/256][N][16]
   std::vector<uint16_t> scale;   // f16 [K/256][N]
   std::vector<float> bias;       // fp32 [K/256][N], (o + 8) * s
-  size_t bytes() const { return codes.size() * 4 + table.size() * 2 + scale.size() * 2 + bias.size() * 4; }
+  std::vector<uint16_t> offset;  // f16 [K/256][N]
+  size_t bytes() const {
+    return codes.size() * 4 + table.size() * 2 + scale.size() * 2 + bias.size() * 4 + offset.size() * 2;
+  }
 };
+
+// Sizes `out` for a K x N linear in form `f` (zeroed).
+void muse_linear_init(MuseWeightForm f, uint32_t K, uint32_t N, MuseHostLinear& out);
+// Writes `part`'s rows into `out` (sized by muse_linear_init for N rows) at rows n0..n0 + part.N.
+void muse_repack_rows(MuseWeightForm f, const common::Fq4Packed& part, uint32_t N, uint32_t n0, MuseHostLinear& out);
 
 struct MuseHostLayer {
   MuseHostLinear lin[4];      // Muse15Desc::layer_linears() order: QkvG, OProj, GateUp, Down

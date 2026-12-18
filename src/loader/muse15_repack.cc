@@ -100,40 +100,48 @@ const uint16_t* MuseCheckpoint::bf16(const std::string& name, uint64_t elems) {
   return reinterpret_cast<const uint16_t*>(p);
 }
 
+void muse_linear_init(MuseWeightForm f, uint32_t K, uint32_t N, MuseHostLinear& out) {
+  const size_t G = K / 256;
+  out.codes.assign(size_t(K / 8) * N, 0);
+  out.table.assign(f == MuseWeightForm::Table ? G * N * 16 : 0, 0);
+  out.scale.assign(f == MuseWeightForm::Table ? 0 : G * N, 0);
+  out.bias.assign(f == MuseWeightForm::S4Bias ? G * N : 0, 0);
+  out.offset.assign(f == MuseWeightForm::Exact ? G * N : 0, 0);
+}
+
+void muse_repack_rows(MuseWeightForm f, const common::Fq4Packed& part, uint32_t N, uint32_t n0, MuseHostLinear& out) {
+  const uint32_t K = part.K, G = K / 256;
+  for (uint32_t n = 0; n < part.N; ++n) {
+    const uint8_t* row = part.codes + size_t(n) * (K / 2);
+    for (uint32_t r = 0; r < K / 8; ++r) std::memcpy(&out.codes[size_t(r) * N + n0 + n], row + 4 * r, 4);
+    for (uint32_t g = 0; g < G; ++g) {
+      const size_t src = size_t(n) * G + g, dst = size_t(g) * N + n0 + n;
+      const float s = common::f16_to_f32(part.scale[src]), o = common::f16_to_f32(part.offset[src]);
+      if (f == MuseWeightForm::Table) {
+        for (uint32_t c = 0; c < 16; ++c) out.table[dst * 16 + c] = common::f32_to_bf16((float(c) + o) * s);
+      } else {
+        out.scale[dst] = part.scale[src];
+        if (f == MuseWeightForm::S4Bias)
+          out.bias[dst] = (o + 8.0f) * s;
+        else
+          out.offset[dst] = part.offset[src];
+      }
+    }
+  }
+}
+
 // The parts' rows stacked in MuseLinear::parts order (q | k | v | g, gate | up), each part's N its share of w.N:
 // q and g q_n, k and v kv_n; a single-part linear all of it.
 void MuseCheckpoint::linear(const std::string& prefix, const MuseLinear& w, MuseHostLinear& out) {
-  const uint32_t K = w.K, N = w.N, G = K / d_.group;
-  out.codes.assign(size_t(K / 8) * N, 0);
-  out.table.clear();
-  out.scale.clear();
-  out.bias.clear();
-  if (form_ == MuseWeightForm::Table)
-    out.table.assign(size_t(G) * N * 16, 0);
-  else {
-    out.scale.assign(size_t(G) * N, 0);
-    out.bias.assign(size_t(G) * N, 0);
-  }
+  const uint32_t K = w.K, N = w.N;
+  muse_linear_init(form_, K, N, out);
   uint32_t n0 = 0;
   for (size_t i = 0; i < w.parts.size(); ++i) {
     uint32_t pn = N;
     if (w.id == MuseLinearId::QkvG) pn = (i == 1 || i == 2) ? d_.kv_n() : d_.q_n();
     if (w.id == MuseLinearId::GateUp) pn = d_.inter;
     const Packed p = packed(prefix + w.parts[i], K, pn);
-    for (uint32_t n = 0; n < pn; ++n) {
-      const uint8_t* row = p.codes + size_t(n) * (K / 2);
-      for (uint32_t r = 0; r < K / 8; ++r) std::memcpy(&out.codes[size_t(r) * N + n0 + n], row + 4 * r, 4);
-      for (uint32_t g = 0; g < G; ++g) {
-        const size_t src = size_t(n) * G + g, dst = size_t(g) * N + n0 + n;
-        const float s = common::f16_to_f32(p.scale[src]), o = common::f16_to_f32(p.offset[src]);
-        if (form_ == MuseWeightForm::Table) {
-          for (uint32_t c = 0; c < 16; ++c) out.table[dst * 16 + c] = common::f32_to_bf16((float(c) + o) * s);
-        } else {
-          out.scale[dst] = p.scale[src];
-          out.bias[dst] = (o + 8.0f) * s;
-        }
-      }
-    }
+    muse_repack_rows(form_, common::Fq4Packed{K, pn, p.codes, p.scale, p.offset}, N, n0, out);
     n0 += pn;
   }
   if (n0 != N)
