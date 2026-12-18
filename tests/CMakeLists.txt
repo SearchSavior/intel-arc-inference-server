@@ -754,6 +754,15 @@ b70_target_kernel_dir(muse_prep_test)
 add_dependencies(muse_prep_test kernel_muse_prep_M1_W2048 kernel_muse_prep_M1_W0)
 add_test(NAME muse_prep_test COMMAND muse_prep_test)
 set_tests_properties(muse_prep_test PROPERTIES LABELS muse_gpu)
+# Its decode attention (kol_attn.cl at 32 / 2 heads) against a double softmax: the window wrapping the ring, not yet
+# full, and a global layer.
+add_executable(muse_attn_test kernels/muse_attn_test.cc)
+target_include_directories(muse_attn_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse_attn_test PRIVATE b70_l0)
+b70_target_kernel_dir(muse_attn_test)
+add_dependencies(muse_attn_test kernel_muse_attn_M1_T34_Q32KV2_W2048_R4096 kernel_muse_attn_M1_T${ATTN_V2_TGT}_Q32KV2_F)
+add_test(NAME muse_attn_test COMMAND muse_attn_test)
+set_tests_properties(muse_attn_test PROPERTIES LABELS muse_gpu)
 
 add_executable(gemv_bf16_test kernels/gemv_bf16_test.cc)
 target_include_directories(gemv_bf16_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/tests/kernels)
