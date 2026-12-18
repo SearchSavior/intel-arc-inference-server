@@ -3,8 +3,9 @@
 // row m of M; a linear's split-K partials are gemv.cl's fp32 [nslices][M][N], summed in slice order and rounded to
 // bf16 once (the linear's bf16 output).
 //
-//   muse_embed(ctrl, codes, scale, offset, h)             grid (1, M), WG 512   the int4 row of ctrl's current token,
-//                                                                               the weightless norm
+//   muse_embed(ids, codes, scale, offset, h)              grid (1, M), WG 512   row m's int4 embedding row, the
+//                                                                               weightless norm (decode: ids is the
+//                                                                               control block's current tokens)
 //   muse_norm_q(h, gain, xq)                              grid (1, M), WG 512   a centred norm, the int8 activation
 //   muse_attn_prep(ctrl, part, ns, rope, q, k, v, g)      grid (68, M), WG 128  q|k|v|g: the head norms, the query
 //                                                                               scale, RoPE or the 4-bit K/V
@@ -13,6 +14,8 @@
 //                                                                               next norm and its int8 activation
 //   muse_swiglu_q(part, ns, xq)                           grid (1, M), WG 512   gate|up's SwiGLU, its int8 activation
 //   muse_head(part, ns, logits)                           grid (VOCAB / 256, M), WG 256   the soft-capped logits
+//   muse_dequant(codes, scale, offset, w, K, N)           grid (N / 256, K / 8), WG 256  a linear's bf16 weights
+//                                                                               [K][N] for the prompt pass's GEMM
 //
 // Roundings (the reference's, bf16 mode):
 //   * a norm: rstd = 1 / sqrt(sum(x^2) / n + eps) in fp32, y = rne(x * rstd * gain) - one rounding (F.rms_norm in
@@ -123,12 +126,12 @@ inline float lin_out(__global const float* part, uint ns, uint N, uint m, uint n
 #define VPT_Q ((Q_N + WG - 1) / WG)
 
 __attribute__((reqd_work_group_size(WG, 1, 1)))
-__kernel void muse_embed(__global const uint* restrict ctrl, __global const uchar* restrict codes,
+__kernel void muse_embed(__global const uint* restrict ids, __global const uchar* restrict codes,
                          __global const half* restrict scale, __global const half* restrict offset,
                          __global ushort* restrict h) {
   __local float tmp[WG];
   const uint m = get_group_id(1), l = get_local_id(0);
-  const size_t row = ctrl[CTRL_CUR + m];
+  const size_t row = ids[m];
   float e[VPT_H], ss = 0.0f;
   for (uint i = 0; i < VPT_H; ++i) {
     const uint k = l + i * WG;
@@ -310,4 +313,15 @@ __kernel void muse_head(__global const float* restrict part, uint ns, __global f
   const uint n = get_global_id(0), m = get_group_id(1);
   if (n >= VOCAB) return;
   logits[(size_t)m * VOCAB + n] = tanh(lin_out(part, ns, VOCAB, m, n) * MULT / CAP) * CAP;
+}
+
+// One layout-0 word (8 codes of column n) a work-item: w[k][n] = bf16((q + o) * s), gemv.cl's GEMV_FQ4 weight.
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void muse_dequant(__global const uint* restrict codes, __global const half* restrict scale,
+                           __global const half* restrict offset, __global ushort* restrict w, uint K, uint N) {
+  const uint n = get_global_id(0), r = get_global_id(1);
+  const uint word = codes[(size_t)r * N + n];
+  const size_t g = (size_t)(r / 32) * N + n;
+  const float s = vload_half(g, scale), o = vload_half(g, offset);
+  for (uint i = 0; i < 8; ++i) w[(size_t)(8 * r + i) * N + n] = rne_bf16(((float)((word >> (4 * i)) & 0xFu) + o) * s);
 }

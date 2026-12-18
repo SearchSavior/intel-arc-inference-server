@@ -3,7 +3,8 @@
 //
 //   muse_decode_test <snapshot> <prompt.ids> [gen] [expected ids ...]
 //
-// Prints the prompt's ms a token (each id one replay plus its host round trip), the first 16 generated ids and the
+// The prompt runs through MuseEngine::prefill (MUSE_STEPPED=1, or MUSE_GOLDEN: one id a decode step). Prints the
+// prompt's time and ids a second, the first 16 generated ids and the
 // decode's ms a token in blocks of 128 (the global layers' attention grows with the position); with expected ids, fails unless the generated ones start with
 // them. Exits 77 (skip) when the snapshot is not there. MUSE_GOLDEN=<muse_ref.py run's --out> compares the residual
 // stream after the embedding and after each layer, every prompt row, with the reference's `embed` / `resid.L<i>`:
@@ -56,13 +57,19 @@ int main(int argc, char** argv) {
   std::vector<std::vector<uint16_t>> taps;
   std::printf("loaded %u layers, %.2f GB of weights\n", e.desc().layers, double(e.weight_bytes()) / 1e9);
   uint32_t next = 0;
+  const bool stepped = golden || std::getenv("MUSE_STEPPED");
   const auto t0 = std::chrono::steady_clock::now();
-  for (uint32_t p = 0; p < ids.size(); ++p) {
-    next = e.step(ids[p], p);
-    if (golden) taps.push_back(e.taps());
+  if (stepped) {
+    for (uint32_t p = 0; p < ids.size(); ++p) {
+      next = e.step(ids[p], p);
+      if (golden) taps.push_back(e.taps());
+    }
+  } else {
+    next = e.prefill(ids);
   }
-  std::printf("prompt: %zu ids at %.2f ms an id\n", ids.size(),
-              1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / double(ids.size()));
+  const double pt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  std::printf("prompt (%s): %zu ids in %.3f s, %.1f ids a second\n", stepped ? "one id a step" : "prefill",
+              ids.size(), pt, double(ids.size()) / pt);
   if (golden) {
     loader::MappedFile f(golden);
     uint64_t hlen = 0;

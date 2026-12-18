@@ -1,6 +1,8 @@
 #include "runtime/muse/muse_engine.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <fstream>
 #include <functional>
 #include <sstream>
@@ -150,7 +152,7 @@ void MuseEngine::record() {
 
   l0::Kernel& emb = kernel(prep_s, "muse_embed");
   emb.group_size(512);
-  emb.arg_ptr(0, ctrl_->ptr());
+  emb.arg_ptr(0, static_cast<char*>(ctrl_->ptr()) + offsetof(Control, cur_token));
   emb.arg_ptr(1, emb_codes_->ptr());
   emb.arg_ptr(2, emb_scale_->ptr());
   emb.arg_ptr(3, emb_offset_->ptr());
@@ -244,6 +246,169 @@ void MuseEngine::record() {
   a2.arg_ptr(1, argmax_part_->ptr());
   L.launch(a2, 1, 1);
   L.close();
+}
+
+void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C) {
+  const std::string prep_s = "muse_prep_M2048_W2048", prep_g = "muse_prep_M2048_W0";
+  const std::string flash_s = "muse_pf_attn_Q32KV2_W2048_R4096", flash_g = "muse_pf_attn_Q32KV2_F";
+  const uint32_t H = d_.hidden, Mp = (C + 255) / 256 * 256;
+  auto norm_at = [&](uint32_t l, int j) { return static_cast<char*>(layers_[l].norms->ptr()) + size_t(j) * H * 4; };
+  // y[Mp][N] fp32 = x[Mp][K] (row pitch lda) x W: the weights made bf16 [K][N], then pf_gemm_T0
+  auto linear = [&](Linear& w, uint32_t lda) {
+    l0::Kernel& dq = kernel(prep_s, "muse_dequant");
+    dq.group_size(256);
+    dq.arg_ptr(0, w.codes->ptr());
+    dq.arg_ptr(1, w.scale->ptr());
+    dq.arg_ptr(2, w.offset->ptr());
+    dq.arg_ptr(3, pf_w_->ptr());
+    dq.arg(4, w.K);
+    dq.arg(5, w.N);
+    L.launch(dq, w.N / 256, w.K / 8);
+    l0::Kernel& gm = kernel("pf_gemm_T0", "pf_gemm");
+    gm.group_size(512);
+    gm.arg_ptr(0, pf_xq_->ptr());
+    gm.arg_ptr(1, pf_w_->ptr());
+    gm.arg_ptr(2, pf_part_->ptr());
+    gm.arg(3, Mp);
+    gm.arg(4, w.K);
+    gm.arg(5, w.N);
+    gm.arg(6, lda);
+    gm.arg(7, w.N);
+    gm.arg(8, w.N);
+    gm.arg(9, uint64_t(0));
+    gm.arg(10, uint64_t(0));
+    gm.arg(11, uint64_t(0));
+    L.launch(gm, Mp / 256, w.N / 256);
+  };
+  l0::Kernel& emb = kernel(prep_s, "muse_embed");
+  emb.group_size(512);
+  emb.arg_ptr(0, pf_ids_->ptr());
+  emb.arg_ptr(1, emb_codes_->ptr());
+  emb.arg_ptr(2, emb_scale_->ptr());
+  emb.arg_ptr(3, emb_offset_->ptr());
+  emb.arg_ptr(4, pf_h_->ptr());
+  L.launch(emb, 1, C);
+  l0::Kernel& nq = kernel(prep_s, "muse_norm_q");
+  nq.group_size(512);
+  nq.arg_ptr(0, pf_h_->ptr());
+  nq.arg_ptr(1, norm_at(0, 0));
+  nq.arg_ptr(2, pf_xq_->ptr());
+  L.launch(nq, 1, C);
+  const uint32_t one = 1;
+  for (uint32_t l = 0; l < d_.layers; ++l) {
+    Layer& ly = layers_[l];
+    const bool sl = d_.is_sliding(l);
+    linear(ly.lin[0], H);
+    l0::Kernel& ap = kernel(sl ? prep_s : prep_g, "muse_attn_prep");
+    ap.group_size(128);
+    ap.arg_ptr(0, ctrl_->ptr());
+    ap.arg_ptr(1, pf_part_->ptr());
+    ap.arg(2, one);
+    ap.arg_ptr(3, rope_->ptr());
+    ap.arg_ptr(4, pf_q_->ptr());
+    ap.arg_ptr(5, ly.k->ptr());
+    ap.arg_ptr(6, ly.v->ptr());
+    ap.arg_ptr(7, pf_g_->ptr());
+    L.launch(ap, 2 * d_.q_heads + 2 * d_.kv_heads, C);
+    // kol_pf_flash_attn(q, kv_k, kv_v, out, pos, C): grid (ceil(C / 8), kv heads, GQA / 4), 64 work-items
+    l0::Kernel& fa = kernel(sl ? flash_s : flash_g, "kol_pf_flash_attn");
+    fa.group_size(64);
+    fa.arg_ptr(0, pf_q_->ptr());
+    fa.arg_ptr(1, ly.k->ptr());
+    fa.arg_ptr(2, ly.v->ptr());
+    fa.arg_ptr(3, pf_attn_->ptr());
+    fa.arg(4, pos);
+    fa.arg(5, C);
+    L.launch(fa, (C + 7) / 8, d_.kv_heads, d_.gqa() / 4);
+    l0::Kernel& gq = kernel(prep_s, "muse_gate_q");
+    gq.group_size(512);
+    gq.arg_ptr(0, pf_attn_->ptr());
+    gq.arg_ptr(1, pf_g_->ptr());
+    gq.arg_ptr(2, pf_xq_->ptr());
+    L.launch(gq, 1, C);
+    linear(ly.lin[1], d_.q_n());
+    l0::Kernel& pa = kernel(prep_s, "muse_post_add_q");
+    pa.group_size(512);
+    pa.arg_ptr(0, pf_part_->ptr());
+    pa.arg(1, one);
+    pa.arg_ptr(2, norm_at(l, 1));
+    pa.arg_ptr(3, pf_h_->ptr());
+    pa.arg_ptr(4, norm_at(l, 2));
+    pa.arg_ptr(5, pf_xq_->ptr());
+    L.launch(pa, 1, C);
+    linear(ly.lin[2], H);
+    l0::Kernel& sw = kernel(prep_s, "muse_swiglu_q");
+    sw.group_size(512);
+    sw.arg_ptr(0, pf_part_->ptr());
+    sw.arg(1, one);
+    sw.arg_ptr(2, pf_xq_->ptr());
+    L.launch(sw, 1, C);
+    linear(ly.lin[3], d_.inter);
+    pa.arg_ptr(2, norm_at(l, 3));
+    pa.arg_ptr(4, l + 1 < d_.layers ? norm_at(l + 1, 0) : final_norm_->ptr());
+    L.launch(pa, 1, C);
+  }
+}
+
+uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds) {
+  const uint32_t P = uint32_t(ids.size());
+  if (P == 0 || P > max_len_) throw std::out_of_range("muse: a prompt of " + std::to_string(P) + " ids");
+  if (!pf_ids_) {
+    size_t wmax = 0;
+    for (const Linear& w : layers_[0].lin) wmax = std::max(wmax, size_t(w.K) * w.N);
+    pf_ids_ = up(nullptr, size_t(kPfC) * 4);
+    pf_h_ = up(nullptr, size_t(kPfC) * d_.hidden * 2);
+    pf_xq_ = up(nullptr, size_t(kPfC) * d_.inter * 2);
+    pf_part_ = up(nullptr, size_t(kPfC) * 2 * d_.inter * 4);
+    pf_q_ = up(nullptr, size_t(kPfC) * d_.q_n() * 4);
+    pf_g_ = up(nullptr, size_t(kPfC) * d_.q_n() * 2);
+    pf_attn_ = up(nullptr, size_t(kPfC) * d_.q_n() * 2);
+    pf_w_ = up(nullptr, wmax * 2);
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  uint32_t C = 0;
+  for (uint32_t c0 = 0; c0 < P; c0 += C) {
+    C = std::min(kPfC, P - c0);
+    imm_.copy(pf_ids_->ptr(), ids.data() + c0, size_t(C) * 4);
+    Control c{};
+    c.pos = c0;
+    c.n_active = C;
+    imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
+    l0::CmdList L = l0::CmdList::regular(ctx_);
+    record_chunk(L, c0, C);
+    L.close();
+    q_.execute(L, &fence_);
+    fence_.wait();
+  }
+  // the last row's head: its activation row through lm_head, the cap and argmax (which leaves pos = P and the id)
+  Control c{};
+  c.pos = P - 1;
+  c.n_active = 1;
+  imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
+  l0::CmdList L = l0::CmdList::regular(ctx_);
+  gemv(L, head_, static_cast<char*>(pf_xq_->ptr()) + size_t(C - 1) * d_.hidden * 2);
+  l0::Kernel& hd = kernel("muse_prep_M1_W2048", "muse_head");
+  hd.group_size(256);
+  hd.arg_ptr(0, part_->ptr());
+  hd.arg(1, head_.S);
+  hd.arg_ptr(2, logits_->ptr());
+  L.launch(hd, (d_.vocab + 255) / 256, 1);
+  l0::Kernel& a1 = kernel("muse_argmax_stage1_M1", "argmax_stage1");
+  a1.group_size(256);
+  a1.arg_ptr(0, logits_->ptr());
+  a1.arg_ptr(1, argmax_part_->ptr());
+  L.launch(a1, kArgmaxGroups, 1);
+  l0::Kernel& a2 = kernel("muse_argmax_stage2", "argmax_stage2");
+  a2.group_size(256);
+  a2.arg_ptr(0, ctrl_->ptr());
+  a2.arg_ptr(1, argmax_part_->ptr());
+  L.launch(a2, 1, 1);
+  L.close();
+  q_.execute(L, &fence_);
+  fence_.wait();
+  if (seconds) *seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  imm_.copy(&c, ctrl_->ptr(), sizeof(Control));
+  return c.out_token[0];
 }
 
 uint32_t MuseEngine::step(uint32_t id, uint32_t pos) {

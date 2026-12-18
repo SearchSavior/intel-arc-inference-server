@@ -172,9 +172,7 @@ int main() {
       void* d_h = dev.zeros(H * 2);
       l0::Kernel k = mod.kernel("muse_embed");
       k.group_size(WG);
-      std::vector<uint32_t> c2 = ctrl;
-      c2[2] = id;   // CTRL_CUR
-      k.arg_ptr(0, dev.up(c2));
+      k.arg_ptr(0, dev.up(std::vector<uint32_t>{id}));
       k.arg_ptr(1, dev.up(codes));
       k.arg_ptr(2, dev.up(sc));
       k.arg_ptr(3, dev.up(of));

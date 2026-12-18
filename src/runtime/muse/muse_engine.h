@@ -26,8 +26,10 @@
 //   lm_head GEMV -> muse_head (soft cap) -> argmax (ctrl.out_token[0]; it also sets the next current token and
 //   advances ctrl.pos)
 //
-// The prompt goes through the same list a token at a time (no prompt pass yet). K/V: a sliding layer's 4096-row
-// ring, a global layer's cache of max_len positions holding the 4-bit round-tripped values as bf16.
+// The prompt pass (prefill) runs chunks of up to 2048 rows through the same layers: each linear's weights made bf16
+// (muse_dequant) and multiplied by pf_gemm_T0, muse_prep.cl at M 2048, kol_pf_attn.cl's flash attention; then the
+// last row's head and argmax as the decode list's. K/V: a sliding layer's 4096-row ring, a global layer's cache of
+// max_len positions holding the 4-bit round-tripped values as bf16.
 namespace runtime::muse {
 
 class MuseEngine {
@@ -39,6 +41,10 @@ class MuseEngine {
 
   // Runs `id` at position `pos` through the model; returns the greedy next id.
   uint32_t step(uint32_t id, uint32_t pos);
+  // The prompt pass: `ids` at positions 0.. in chunks of up to kPfC; returns the greedy next id, the control block
+  // left for generate(), the pass's wall time in `seconds`.
+  uint32_t prefill(const std::vector<uint32_t>& ids, double* seconds = nullptr);
+  static constexpr uint32_t kPfC = 2048;
   // Replays `n` steps from the device's own control block (each step's argmax feeding the next); returns their ids
   // and the replay's wall time in `seconds`.
   std::vector<uint32_t> generate(uint32_t n, double* seconds = nullptr);
@@ -64,6 +70,7 @@ class MuseEngine {
   l0::Kernel& kernel(const std::string& bin, const char* entry);
   void gemv(l0::CmdList& list, Linear& w, const void* x);
   void record();
+  void record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C);
 
   l0::Context& ctx_;
   l0::Queue q_;
@@ -77,6 +84,9 @@ class MuseEngine {
   Linear head_;
   std::unique_ptr<l0::Mem> emb_codes_, emb_scale_, emb_offset_, final_norm_, rope_;
   std::unique_ptr<l0::Mem> ctrl_, h_, xq_, part_, qv_, g_, attn_part_, attn_out_, logits_, argmax_part_, taps_;
+  // the prompt pass's (allocated by its first call): ids, h, the activations, a linear's fp32 output, q, the gate, the
+  // attention's output - each kPfC rows - and one linear's bf16 weights
+  std::unique_ptr<l0::Mem> pf_ids_, pf_h_, pf_xq_, pf_part_, pf_q_, pf_g_, pf_attn_, pf_w_;
   std::map<std::string, std::unique_ptr<l0::Module>> mods_;
   std::map<std::string, l0::Kernel> kers_;
   l0::CmdList list_;

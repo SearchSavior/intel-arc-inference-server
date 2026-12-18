@@ -1711,6 +1711,22 @@ add_ocloc_kernel(muse_prep_M1_W0 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pr
                  DEFINES ${MUSE_PREP_DEFINES} WINDOW=0 RING=0)
 add_ocloc_kernel(muse_attn_M1_T34_Q32KV2_W2048_R4096 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_attn.cl
                  DEFINES ${CTRL_DEFINES} M=1 TGT=34 Q_HEADS=32 KV_HEADS=2 WINDOW=2048 RING=4096)
+# The prompt pass, a chunk of up to 2048 rows: muse_prep.cl at M 2048 (each linear's output one fp32 slice, the
+# pf_gemm_T0 GEMM's; muse_dequant makes its bf16 weights), and kol_pf_attn.cl's flash attention at 32 / 2 heads - the
+# 2048-key window over the 4096-row ring (a chunk's 2048 rows and the window before them fit it), the global layers
+# over the cache.
+add_ocloc_kernel(muse_prep_M2048_W2048 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_prep.cl
+                 DEFINES ${CTRL_DEFINES} M=2048 HIDDEN=6656 INTER=19968 Q_HEADS=32 KV_HEADS=2 VOCAB=202048
+                         RMS_EPS=1e-5f POST_EPS=1e-8f QK_SCALE=3.87f WINDOW=2048 RING=4096)
+add_ocloc_kernel(muse_prep_M2048_W0 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_prep.cl
+                 DEFINES ${CTRL_DEFINES} M=2048 HIDDEN=6656 INTER=19968 Q_HEADS=32 KV_HEADS=2 VOCAB=202048
+                         RMS_EPS=1e-5f POST_EPS=1e-8f QK_SCALE=3.87f WINDOW=0 RING=0)
+add_ocloc_kernel(muse_pf_attn_Q32KV2_W2048_R4096 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_pf_attn.cl
+                 DEFINES KT=64 RPW=8 HPW=4 Q_HEADS=32 KV_HEADS=2 EXP2=0 EAGER=0 WINDOW=2048 RING=4096
+                 OPTIONS -cl-intel-256-GRF-per-thread)
+add_ocloc_kernel(muse_pf_attn_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kolibri/kol_pf_attn.cl
+                 DEFINES KT=64 RPW=8 HPW=4 Q_HEADS=32 KV_HEADS=2 EXP2=0 EAGER=0 WINDOW=0 RING=0
+                 OPTIONS -cl-intel-256-GRF-per-thread)
 # argmax.cl over the 202,048 logits (every id a token)
 add_ocloc_kernel(muse_argmax_stage1_M1 SOURCE ${ARGMAX_CL} DEFINES ${CTRL_DEFINES} VOCAB=202048 VOCAB_USED=202048 M=1)
 add_ocloc_kernel(muse_argmax_stage2 SOURCE ${ARGMAX_CL} DEFINES ${CTRL_DEFINES} VOCAB=202048 VOCAB_USED=202048)
