@@ -40,6 +40,8 @@ reference ran in vLLM XPU images (`vllm-xpu-env-next-p314-t216-vxkp0` from 2026-
 | `dflash_p0.sh` | The two above on the Mac in a 28 GB container, resumable, refusing to start beside the int8 KV repeat; `DRY_RUN=1` plans only. |
 | `kolibri_ref.py` | The Kolibri-1 reference - layer at a time, bf16 or int4 GPTQ by name (sandwich norms, RoPE sliding / NoPE full layers, window 513 incl. the query, fp32 router on logit + expert_bias with sigmoid weights, ungated shared expert, fp32 head); `run`, `ppl`, `hfcheck`, `facts`, layer-major `run_batch` (the quantisation script's coverage and eval). Also Bienenelfe 1.1 (`kolibri1_1`): dense MLPs on `mlp_only_layers`, the sparse layers through `third_party/kolibri1_1/indexed_attention.py`, K/V read from the `kv_source_layers` owner. `test_kolibri_ref.py` (KL0, 30 tests): the transformers ports == it bitwise; 1.1's key selection == a row-by-row transcription of the plugin's own reference tests, its NVFP4 rounding == the plugin's `rounded_nvfp4` (with `AA_PLUGIN=<checkout>`), and transformers' own `kolibri1_1` (5.27 and later) == the port. |
 | `qwen4exp_ref.py` | The Qwen4 family's CPU reference - Qwen3.8-Flash-Next (`qwen4_exp`), Qwen4-MoE (`qwen4_moe`) and the dense Qwen4 (`qwen4`: no PLE, a SwiGLU MLP) - the family's own `...ForCausalLM` from transformers **5.26** (the first release with Qwen4; refused on another release line - it runs on the quantize scripts' venv, the oracle image carries 5.24), layer-streamed, the QSA indexer's block keys cached (bitwise transformers' per-query recomputation), the PLE table by mmap (bf16 shards or the int8 PLE file), routed experts lazy in every form (fused bf16, int4 g64, per-expert); `run` (golden layout), `ppl`, `hfcheck`, `image` (a chat request with images: the vision tower's features in the pad rows, transformers' 3-axis positions, each answer token's top 5 logits; bitwise transformers' own conditional model on the tiny model), `trace` (the offload routing traces), `facts`; `expected_names`, `PleTable`, the restated ops the engine-side tools import. `test_qwen4exp_ref.py` (F1, bitwise on the tiny model). "The Qwen3.8-Flash-Next reference" below. |
+| `muse_ref.py` | The Muse Glimmer 1.5 text reference (`muse_glimmer`, `meta-models/Muse-Glimmer-1.5-30B-INT4`) - layer at a time, the release's packed fractional_q4 g256 weights (or bf16 `.weight` tensors) by name, in two recipes: `hf` (transformers 5.27.1's forward, W4A16) and `qat` (the trained INT4w / INT8a / 4-bit global K/V recipe with the roundings of Meta's ExecuTorch port, what muse-inference serves; the default). Sandwich norms with zero-centred gains, a normed int4 embedding, weightless q/k norms and the query scale, RoPE on the sliding layers (window 2048 incl. the query), NoPE on the 13 global ones, a sigmoid output gate, the soft-capped head. `run` (golden layout), `facts`. "Muse Glimmer 1.5 text reference" below. |
+| `muse_make_tiny.py`, `test_muse_ref.py` | A tiny checkpoint in the INT4 release's own form (8 layers, window 8, hidden 256, packed by the release's formula) and the bitwise checks: `hf` == transformers' `MuseGlimmerForConditionalGeneration` (bf16 and fp32, prompt and a cached decode past the window), `qat` == ExecuTorch's `MuseGlimmerModel` with its torchao 8da4w weights (prompt and decode; `MUSE_ET`), the dequant rule, the activation codes and the interleaved K groups. |
 | `device.py` | The fp32 references on a GPU (`--device xpu` of `qwen4exp_ref.py forced`, `inkling_ref.py forced`, `qwen_forced.py run`): fp32 matmul precision "highest" and oneDNN's fp32 mode "ieee" (no TF32 / bf16), checked by one K = 4096 product against float64 (B70: 9e-7 to 3e-6 relative; refused above 3e-5); 4 host threads, no CPU lock. The forced commands run every context of a set layer-major (each layer's int4 / NVFP4 weights cross PCIe once and are dequantised on the card, only routed experts read) with the continuation teacher-forced in the pass. Measured 2026-12-04 on one B70: Flash-Next 48 layers, 6 contexts (13,174 ids) in 373 s against 27,376 s on 16-22 CPU threads; Inkling 13 contexts in 163 s against ~22.7 h. |
 | `ref_compare.py` | Two reference directories of the same forced contexts against each other: the largest logit difference (absolute and in bf16 ulps of the top), argmax rows, KL, and the rows where the judge's one-ulp verdict on the forced id differs. |
 | `qwen4exp_mtp.py` | The MTP head from vLLM's semantics on transformers' modules (`MtpHead.step`, `chain`, `accept`, `trace_routes`); `test_qwen4exp_mtp.py` holds it to an independent build. |
@@ -886,3 +888,34 @@ writes OUT/<name>.d1.json):
 python -m tools.oracle.d1_serve_check run http://localhost:8000 $S GOLDEN OUT --asked
 python -m tools.oracle.d1_serve_check decide http://localhost:8000 GOLDEN OUT
 ```
+
+### Muse Glimmer 1.5 text reference
+
+`muse_ref.py` restates two implementations and is held to each bitwise on a tiny checkpoint in the release's own
+packed form: `--recipe hf` is transformers 5.27.1's `modeling_muse_glimmer.py` on the dequantised weights (W4A16), and
+`--recipe qat` (the default) is the recipe the INT4 release was trained for (`qat_quantization_spec.json`: per-token int8
+activations into every linear and the head, 4-bit K/V on the 13 global layers) with the roundings of Meta's ExecuTorch
+port (`pytorch/executorch` `examples/models/muse-glimmer`, what `muse-inference` serves). The docstring lists every
+rounding. Two facts the spec does not say and the port does: the activation's `codes * scale` is rounded to bf16 before
+the GEMM, and K's 4-bit groups of 32 run in the port's interleaved head_dim order (its converter interleaves the q/k rows
+the release stores half-split), so in the release's order group j of K holds dims 16j..16j+15 and 64+16j..64+16j+15.
+The tiny model's query scale is the port's `43.7840518911 / sqrt(head_dim)`, which is the 30B's 3.87.
+
+Set up a CPU venv from `tools/oracle/muse_requirements.txt` (torch 2.16 from PyTorch's CPU index first). Then, from the
+repository root:
+
+```sh
+MUSE_ET=<executorch checkout>/examples/models/muse-glimmer python -m pytest -q tools/oracle/test_muse_ref.py
+python -m tools.oracle.muse_make_tiny $B70_DATA/oracle-out/muse15/tiny
+S=<snapshot of meta-models/Muse-Glimmer-1.5-30B-INT4>
+python tools/oracle/muse_ref.py facts $S
+python -P tools/oracle/tokenize.py $S encode --bos tests/golden/prompts/prose.txt > $B70_DATA/oracle-out/muse15/prose.ids
+python tools/oracle/muse_ref.py run $S --prompt $B70_DATA/oracle-out/muse15/prose.ids \
+  --out $B70_DATA/oracle-out/muse15/prose.qat.bf16.golden.safetensors --gen 8
+```
+
+Without `MUSE_ET`, or without torchao, the two ExecuTorch tests skip and the other seven run. The tokenizer prepends BOS
+200000, so the prompts are encoded with `--bos` (prose: 43 ids). Measured 2026-12-18 on a 4-core CPU with 15 GiB of RAM:
+the prose prompt and 8 greedy ids in 1,019 s (prompt pass 134 s, about 110 s per id, mostly the layers' dequant), peak RSS
+12.9 GiB; prompt perplexity 12.07, continuation " The town had learned to live" (ids 589 13587 2064 18951 328 8123 517 2858).
+The golden file holds `embed`, `mixer.L*`, `mlp.L*`, `resid.L*` (prompt rows), `logits` (every row), `tokens` and `nll`.

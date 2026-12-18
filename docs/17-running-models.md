@@ -616,7 +616,8 @@ bitwise.
   it returns with a tensor-parallel engine. Its kernels stay, and it had no speed rows.
 - d1-Omni-2B and d1-2B are served on one card, one prompt pass a sequence with no decode, through their own decision
   routes (below).
-- Muse-Glimmer and Agnes 3.0 Flash are not supported. A `config.json` naming `AgnesForConditionalGeneration` is
+- Muse Glimmer 1.5 is not served yet: its CPU reference and tiny model are in `tools/oracle` (`muse_ref.py`).
+- Muse-Glimmer 1.0 and Agnes 3.0 Flash are not supported. A `config.json` naming `AgnesForConditionalGeneration` is
   refused by name.
 
 A passing test on the GPU machine shows a configuration runs and is correct; it is not a speed row. The full

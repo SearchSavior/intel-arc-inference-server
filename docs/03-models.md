@@ -9,8 +9,8 @@ A general engine cannot hardcode the things this one hardcodes. Specialising to 
 ## The other models
 
 Qwen3.8-27B, used for agentic coding, comes first; Qwen3.8-Flash-Next is next in line. Kolibri-1 and
-Qwen3.8-Flash-Next (`qwen4_exp`) each have their own engine, specialised the same way. Muse-Glimmer and Agnes 3.0
-Flash were dropped and are not supported. Ornith 1.5 35B-A3B is not supported; 1.4.2 is the last release that runs
+Qwen3.8-Flash-Next (`qwen4_exp`) each have their own engine, specialised the same way. Agnes 3.0 Flash was dropped and
+is not supported. Muse-Glimmer 1.0 was dropped; Muse Glimmer 1.5 (below) has its CPU reference and no engine yet. Ornith 1.5 35B-A3B is not supported; 1.4.2 is the last release that runs
 it.
 
 | model | in short |
@@ -20,6 +20,7 @@ it.
 | Inkling 2 Mini | `inkling2_loop`: 24 layers run as 48 visits (layers 6-17 three times, the later passes steered by loop controllers); 20 sliding-window layers (1,024 keys) and 4 full-attention layers without RoPE, which are visited 8 times and hold 32 KiB of KV a position; hidden size 2304, 24 query and 8 KV heads of 128; 128 experts of width 1,152, top 8, in the release's own NVFP4 / MXFP8 codes decoded exactly in the kernels; about 3.4 B parameters active per token; trained context 1,048,576. The attention, gate and output projections run int8 (quantised at load). Its own DSpark drafter ships in the release, and a DFlash 2 drafter beside it. One card, `replica` and `tp` (one faster session), and several requests |
 | Kolibri-1 | 50 MoE layers (384 experts, top 6, plus a shared expert), 40 of them with sliding-window attention; needs two cards at int4; not served until its tensor-parallel engine |
 | d1-Omni-2B | LiquidAI's LFM3 text model (`lfm3_omni`): 24 layers of short convolutions (7 causal taps), full attention under d1's question mask and sliding-window attention (256 keys), hidden size 2048, 16 query and 4 KV heads of 128, the embedding tied to the head. No decode: one prompt pass a request, read at the rows the client asks for. bf16, or W8A8 from our AutoRound export (`--prefill-backend l0-int8`); one card |
+| Muse Glimmer 1.5 | Meta's dense 30B (`muse_glimmer`): 52 layers [sliding, sliding, sliding, global], 39 sliding-window layers (2,048 keys incl. the query, RoPE theta 5e5) and 13 global NoPE layers; hidden size 6656, 32 query and 2 KV heads of 128, SwiGLU 19,968, vocabulary 202,048; sandwich norms, weightless q/k norms with a query scale of 3.87, a sigmoid output gate per element, a normed int4 embedding, a soft-capped head (x 0.196, cap 20). The release was trained for W4A8: asymmetric int4 weights in groups of 256 (fp16 scale and fractional zero point), per-token int8 activations into every linear and lm_head, and 4-bit K/V in groups of 32 on the global layers only, those groups in the interleaved head_dim order of Meta's runtime. 16.0 GB of weights with the vision tower. Not served yet: the CPU reference (`tools/oracle/muse_ref.py`) is bitwise transformers' forward and Meta's ExecuTorch port on a tiny model |
 
 Qwen4-35B-A3B runs its DFlash 2 drafter in every mode it serves in: `tp` verifies up to 7 drafts a round, and several
 requests on a card share one batched draft and one 16-row verify (`--spec auto` takes it on one card and `replica`).
