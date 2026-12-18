@@ -1,0 +1,81 @@
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "loader/muse15_layout.h"
+#include "loader/safetensors.h"
+#include "model/muse15.h"
+
+// The host half of the Muse Glimmer 1.5 loader: the release's tensors repacked into the device layouts
+// loader/muse15_layout.h sizes, with no Level Zero, so tests/loader/muse15_repack_test.cc runs it on any host over a
+// synthetic checkpoint in the release's naming.
+//
+// One weight format: every text linear, the embedding and lm_head packed fractional_q4 g256 -
+// `<base>.weight_packed` U8 [N][K/2], `.weight_scale` and `.weight_offset` F16 [N][K/256]; the norms BF16 `.weight`.
+// The vision tower's tensors are not read (a text-only load leaves them, and nothing else, unconsumed).
+//
+// Refusals are by name: check_names holds the checkpoint's text tensors to muse_expected_names both ways.
+namespace loader {
+
+// Every text tensor of the release's checkpoint of `d`, by name (muse_ref.expected_bases with the packed suffixes).
+std::vector<std::string> muse_expected_names(const model::Muse15Desc& d);
+// Whether `name` is the vision tower's or its projector's (not read by a text-only load).
+bool muse_is_vision_name(const std::string& name);
+
+// One linear on the card, in one of the two forms (muse15_layout.h): `codes` always, then `table` (Table) or
+// `scale` and `bias` (S4Bias).
+struct MuseHostLinear {
+  std::vector<uint32_t> codes;   // [K/8][N]
+  std::vector<uint16_t> table;   // bf16 [K/256][N][16]
+  std::vector<uint16_t> scale;   // f16 [K/256][N]
+  std::vector<float> bias;       // fp32 [K/256][N], (o + 8) * s
+  size_t bytes() const { return codes.size() * 4 + table.size() * 2 + scale.size() * 2 + bias.size() * 4; }
+};
+
+struct MuseHostLayer {
+  MuseHostLinear lin[4];      // Muse15Desc::layer_linears() order: QkvG, OProj, GateUp, Down
+  std::vector<float> norms;   // fp32 [4][hidden]: bf16(1 + w) of input, post-attention, pre-MLP, post-MLP
+};
+
+// The embedding as the release stores it, for the gather (row n: codes + n K/2, scale and offset + n K/256).
+struct MuseEmbedSrc {
+  const uint8_t* codes = nullptr;
+  const uint16_t* scale = nullptr;
+  const uint16_t* offset = nullptr;
+};
+
+class MuseCheckpoint {
+ public:
+  // `set` must outlive this object (its mmaps are the repack's source).
+  MuseCheckpoint(const model::Muse15Desc& d, const SafetensorsSet& set, MuseWeightForm form);
+
+  // Throws naming up to five unexpected text tensors, else the first missing one. Before any repack.
+  void check_names() const;
+  void repack_layer(uint32_t layer, MuseHostLayer& out);
+  MuseEmbedSrc embed();
+  std::vector<float> final_norm();   // plain w [hidden]
+  void lm_head(MuseHostLinear& out);
+  // Text tensors nothing read, up to five names in `names`.
+  size_t unconsumed(std::string* names = nullptr) const;
+  const model::Muse15Desc& desc() const { return d_; }
+
+ private:
+  struct Packed {
+    const uint8_t* codes;
+    const uint16_t* scale;
+    const uint16_t* offset;
+  };
+  Packed packed(const std::string& base, uint32_t K, uint32_t N);
+  const uint16_t* bf16(const std::string& name, uint64_t elems);
+  void linear(const std::string& prefix, const model::MuseLinear& w, MuseHostLinear& out);
+
+  model::Muse15Desc d_;
+  const SafetensorsSet& set_;
+  MuseWeightForm form_;
+  std::set<std::string> consumed_;
+};
+
+}  // namespace loader

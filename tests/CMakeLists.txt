@@ -1021,6 +1021,12 @@ target_include_directories(muse15_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_S
 target_link_libraries(muse15_test PRIVATE b70_muse_model)
 add_test(NAME muse15_test COMMAND muse15_test ${CMAKE_SOURCE_DIR}/tests/model/muse15)
 set_tests_properties(muse15_test PROPERTIES LABELS muse)
+# The loader's host half on a synthetic checkpoint in the release's naming: both weight forms bit for bit.
+add_executable(muse15_repack_test loader/muse15_repack_test.cc)
+target_include_directories(muse15_repack_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse15_repack_test PRIVATE b70_muse_loader)
+add_test(NAME muse15_repack_test COMMAND muse15_repack_test)
+set_tests_properties(muse15_repack_test PROPERTIES LABELS muse)
 
 # the GDN a||b in the checkpoint's form (loader/ab.h) - the int4 checkpoint's
 # a||b repacked exactly with its zero padding, its bf16 prefill copy, the bf16 row
@@ -5779,7 +5785,8 @@ set(B70_HOST_TESTS
   kolibri_pf_variant_names_test kolibri_plan_test kolibri_ref_test kolibri_server_test kolibri_session_test
   kolibri_spec_plan_test kolibri_variant_names_test kv8_sim_test kv8_test kv_pool_test lm_head_int8_test
   lookup_in_dflash_test lookup_server_test loop_guard_test memory_plan_test metrics_test minja_ext_test model_desc_test
-  moe_ref_test mtp_lookup_server_test mtp_server_test muse15_test muse_fq4_fixture_test no_truncation_test openai_test
+  moe_ref_test mtp_lookup_server_test mtp_server_test muse15_repack_test muse15_test muse_fq4_fixture_test
+  no_truncation_test openai_test
   pcie_link_test pf_moe_ref_test
   pipeline_args_test pool_plan_test prefix_cache_size_test prefix_cache_test prefix_disk_test prefix_server_test
   probe_offload_kernel_drift_test prompt_lookup_test protocol_test quant_test qwen35_test qwen38_dspine_desc_test
