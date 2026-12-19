@@ -1749,6 +1749,12 @@ add_ocloc_kernel(muse_pf_attn_Q32KV2_W2048_R8192 SOURCE ${CMAKE_CURRENT_SOURCE_D
 add_ocloc_kernel(muse_pf_attn_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
                  DEFINES KT=64 RPW=2 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=0 RING=0
                  OPTIONS -cl-intel-256-GRF-per-thread)
+add_ocloc_kernel(muse_pf_attn_Q32KV2_W2048_R8192_FAST SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
+                 DEFINES KT=64 RPW=2 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=2048 RING=8192 PV_ONE=1 FAST_EXP=1 Q_REG=1
+                 OPTIONS -cl-intel-256-GRF-per-thread)
+add_ocloc_kernel(muse_pf_attn_Q32KV2_F_FAST SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
+                 DEFINES KT=64 RPW=2 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=0 RING=0 PV_ONE=1 FAST_EXP=1 Q_REG=1
+                 OPTIONS -cl-intel-256-GRF-per-thread)
 add_ocloc_kernel(muse_pf_gemm_fq4_A8_B1_S4 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_gemm.cl
                  DEFINES NA=8 NB=1 SN=4 PFD=2 OPTIONS -cl-intel-256-GRF-per-thread)
 add_ocloc_kernel(muse_pf_gemm_w4a8_RG8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_gemm_w4a8.cl

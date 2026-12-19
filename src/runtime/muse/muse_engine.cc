@@ -577,13 +577,14 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
   };
   const std::string prep_s = "muse_prep_M4096_W2048_R8192", prep_g = "muse_prep_M4096_W0";
   const std::string prep_i8 = "muse_prep_M4096_I8";
-  const std::string flash_s = "muse_pf_attn_Q32KV2_W2048_R8192", flash_g = "muse_pf_attn_Q32KV2_F";
   const uint32_t H = d_.hidden, Mp = (C + 255) / 256 * 256, Mp128 = (C + 127) / 128 * 128,
                  Mp64 = (C + 63) / 64 * 64;
   // Short chunks (C <= 320): direct on-the-fly FQ4 GEMM (zero dequant, zero pf_w_).
   // Long chunks (C > 320): opt-in W4A8 (366.9 TIOP/s i8_i4_k32, zero dequant) or exact muse_dequant + pf_gemm_T0_B16_RG8.
   const bool direct_fq4 = (C <= 320);
   const bool use_w4a8 = !direct_fq4 && pf_w4a8_;
+  const std::string flash_s = use_w4a8 ? "muse_pf_attn_Q32KV2_W2048_R8192_FAST" : "muse_pf_attn_Q32KV2_W2048_R8192";
+  const std::string flash_g = use_w4a8 ? "muse_pf_attn_Q32KV2_F_FAST" : "muse_pf_attn_Q32KV2_F";
   const uint32_t Mp_i8 = Mp128;
   auto norm_at = [&](uint32_t l, int j) { return static_cast<char*>(layers_[l].norms->ptr()) + size_t(j) * H * 4; };
   auto linear = [&](Linear& w, uint32_t lda, const std::string& name) {

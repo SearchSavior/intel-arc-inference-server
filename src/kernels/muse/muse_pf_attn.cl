@@ -39,6 +39,15 @@
 #if !SLIDING && RING != 0
 #error "muse_pf_attn: a global layer has no ring (RING 0)"
 #endif
+#ifndef PV_ONE
+#define PV_ONE 0
+#endif
+#ifndef FAST_EXP
+#define FAST_EXP 0
+#endif
+#ifndef Q_REG
+#define Q_REG 0
+#endif
 #define GQA 16
 #define SG 16
 #define HD 128
@@ -47,6 +56,13 @@
 #define NKA (KT / 16)                                  /* 4 key atoms per tile */
 #define SGS (2 * RPW)                                  /* 2 SGs per row x RPW rows */
 #define SSCALE 0.08838834764831845f                    /* 1 / sqrt(128) */
+#if FAST_EXP
+#define SSCALE_E (SSCALE * 1.4426950408889634f)        /* (1 / sqrt(128)) * log2(e) */
+#define PF_EXP(x) native_exp2(x)
+#else
+#define SSCALE_E SSCALE
+#define PF_EXP(x) exp(x)
+#endif
 
 #include "bf16.h"
 #define rne_bf16(x) intel_convert_bfloat16_as_ushort(x)
@@ -63,7 +79,11 @@ __kernel void muse_pf_flash_attn(__global const ushort* restrict Q, __global con
   // sm_p: hi/lo bf16 P [pair][ka 0..3][rb 0..1][hl 0..1][64 u32] for block_write4 / block_read4
   __local float sm_m[RPW][2][2][8];
   __local float sm_l[RPW][2][2][8];
+#if PV_ONE
+  __local uint sm_p[RPW][NKA][2][64];
+#else
   __local uint sm_p[RPW][NKA][2][2][64];
+#endif
 
   const uint s = get_sub_group_id(), l = get_sub_group_local_id();
   const uint p = s >> 1, k = s & 1u;
@@ -101,6 +121,20 @@ __kernel void muse_pf_flash_attn(__global const ushort* restrict Q, __global con
   m[0] = (float8)(-INFINITY); m[1] = (float8)(-INFINITY);
   lsum[0] = (float8)(0.0f);   lsum[1] = (float8)(0.0f);
 
+#if Q_REG
+  short8 qreg[2][NDA];
+#pragma unroll
+  for (uint kk2 = 0; kk2 < NDA / 2; ++kk2) {
+    ushort qf[32];
+    intel_sub_group_2d_block_read_16b_16r16x2c((__global void*)Q_row, q_w, q_h, q_p, (int2)((int)(32u * kk2), 0), qf);
+#pragma unroll
+    for (uint c = 0; c < 2u; ++c) {
+      qreg[0][2u * kk2 + c] = as_short8(vload8(0, qf + c * 16u));
+      qreg[1][2u * kk2 + c] = as_short8(vload8(0, qf + c * 16u + 8u));
+    }
+  }
+#endif
+
   for (uint t0 = tstart; t0 < last; t0 += KT) {
     const uint kr = KROW(t0);
     float8 sacc[2][2];
@@ -108,6 +142,23 @@ __kernel void muse_pf_flash_attn(__global const ushort* restrict Q, __global con
     sacc[1][0] = (float8)(0.0f); sacc[1][1] = (float8)(0.0f);
 
     // Step 1: SG k scores key atoms {2k, 2k+1} for ALL 16 Q-heads (2 DPAS per K load).
+#if Q_REG
+#pragma unroll
+    for (uint kk = 0; kk < NDA; ++kk) {
+      const short8 qa0 = qreg[0][kk];
+      const short8 qa1 = qreg[1][kk];
+#pragma unroll
+      for (uint b = 0; b < 2u; ++b) {
+        uint kb[8];
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
+            (__global void*)Kc, kv_w, rows_h, kv_p,
+            (int2)((int)((j * HD + 16u * kk) / 2u), (int)(kr + 16u * (2u * k + b))), kb);
+        const int8 km = as_int8(vload8(0, kb));
+        sacc[0][b] = intel_sub_group_bf16_bf16_matrix_mad_k16(qa0, km, sacc[0][b]);
+        sacc[1][b] = intel_sub_group_bf16_bf16_matrix_mad_k16(qa1, km, sacc[1][b]);
+      }
+    }
+#else
 #pragma unroll
     for (uint kk2 = 0; kk2 < NDA / 2; ++kk2) {
       ushort qf[32];
@@ -130,6 +181,7 @@ __kernel void muse_pf_flash_attn(__global const ushort* restrict Q, __global con
         }
       }
     }
+#endif
 
     float8 lm[2];
 #pragma unroll
@@ -143,7 +195,7 @@ __kernel void muse_pf_flash_attn(__global const ushort* restrict Q, __global con
 #else
         const bool vis = (key <= p0);
 #endif
-        sacc[rb][b] = vis ? sacc[rb][b] * SSCALE : (float8)(-INFINITY);
+        sacc[rb][b] = vis ? sacc[rb][b] * SSCALE_E : (float8)(-INFINITY);
         tmax = fmax(tmax, sacc[rb][b]);
       }
       lm[rb].s0 = sub_group_reduce_max(tmax.s0); lm[rb].s1 = sub_group_reduce_max(tmax.s1);
@@ -161,7 +213,7 @@ __kernel void muse_pf_flash_attn(__global const ushort* restrict Q, __global con
       const float8 om = vload8(0, &sm_m[p][1u - k][rb][0]);
       const float8 mnew = fmax(m[rb], fmax(lm[rb], om));
       const float8 msafe = m_safe(mnew);
-      corr[rb] = exp(m[rb] - msafe);
+      corr[rb] = PF_EXP(m[rb] - msafe);
       m[rb] = mnew;
 #pragma unroll
       for (uint dd = 0; dd < NDAO; ++dd) o[rb][dd] *= corr[rb];
@@ -169,8 +221,15 @@ __kernel void muse_pf_flash_attn(__global const ushort* restrict Q, __global con
       float8 psum = (float8)(0.0f);
 #pragma unroll
       for (uint b = 0; b < 2u; ++b) {
-        const float8 pv = exp(sacc[rb][b] - msafe);
+        const float8 pv = PF_EXP(sacc[rb][b] - msafe);
         psum += pv;
+#if PV_ONE
+        short8 pa;
+#define CV_H(r) pa.s##r = as_short(rne_bf16(pv.s##r));
+        CV_H(0) CV_H(1) CV_H(2) CV_H(3) CV_H(4) CV_H(5) CV_H(6) CV_H(7)
+#undef CV_H
+        intel_sub_group_block_write4(&sm_p[p][2u * k + b][rb][0], as_uint4(pa));
+#else
         short8 pa, pl;
 #define CV_HL(r)                                                            \
   {                                                                         \
@@ -182,6 +241,7 @@ __kernel void muse_pf_flash_attn(__global const ushort* restrict Q, __global con
 #undef CV_HL
         intel_sub_group_block_write4(&sm_p[p][2u * k + b][rb][0][0], as_uint4(pa));
         intel_sub_group_block_write4(&sm_p[p][2u * k + b][rb][1][0], as_uint4(pl));
+#endif
       }
       float8 rsum;
       rsum.s0 = sub_group_reduce_add(psum.s0); rsum.s1 = sub_group_reduce_add(psum.s1);
@@ -201,6 +261,12 @@ __kernel void muse_pf_flash_attn(__global const ushort* restrict Q, __global con
     }
 #pragma unroll
     for (uint b = 0; b < NKA; b += 2u) {
+#if PV_ONE
+      const short8 pa0_0 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b][0][0]));
+      const short8 pa1_0 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b][1][0]));
+      const short8 pa0_1 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b + 1u][0][0]));
+      const short8 pa1_1 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b + 1u][1][0]));
+#else
       const short8 pa0_0 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b][0][0][0]));
       const short8 pl0_0 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b][0][1][0]));
       const short8 pa1_0 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b][1][0][0]));
@@ -209,6 +275,7 @@ __kernel void muse_pf_flash_attn(__global const ushort* restrict Q, __global con
       const short8 pl0_1 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b + 1u][0][1][0]));
       const short8 pa1_1 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b + 1u][1][0][0]));
       const short8 pl1_1 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b + 1u][1][1][0]));
+#endif
 #pragma unroll
       for (uint dd = 0; dd < NDAO; dd += 2u) {
         uint vb[32];
@@ -220,13 +287,21 @@ __kernel void muse_pf_flash_attn(__global const ushort* restrict Q, __global con
           const int8 vv0 = as_int8(vload8(0, vb + c * 16u));
           const int8 vv1 = as_int8(vload8(0, vb + c * 16u + 8u));
           o[0][dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa0_0, vv0, o[0][dd + c]);
+#if !PV_ONE
           o[0][dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pl0_0, vv0, o[0][dd + c]);
+#endif
           o[1][dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa1_0, vv0, o[1][dd + c]);
+#if !PV_ONE
           o[1][dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pl1_0, vv0, o[1][dd + c]);
+#endif
           o[0][dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa0_1, vv1, o[0][dd + c]);
+#if !PV_ONE
           o[0][dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pl0_1, vv1, o[0][dd + c]);
+#endif
           o[1][dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa1_1, vv1, o[1][dd + c]);
+#if !PV_ONE
           o[1][dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pl1_1, vv1, o[1][dd + c]);
+#endif
         }
       }
     }
