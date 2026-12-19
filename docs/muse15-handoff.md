@@ -18,14 +18,16 @@ The whole model runs on one card, decode and prompt pass, and matches the refere
 
 | | measured on GPU 1 |
 |---|---|
-| decode, position 43 | 31.24 ms a token (32.0 t/s) |
-| decode, 256 tokens after a 3,240-id prompt | 32.50 ms a token |
-| prompt pass, 2,048 / 3,240 / 8,000 ids | 1,752 / 1,743 / 1,657 ids a second |
+| decode, position 43 | 27.34 ms a token (36.6 t/s) |
+| decode, positions 3,240..3,242 / 8,000..8,002 | 29.18 / 29.16 ms a token (28.77 / 28.84 ms device) |
+| prompt pass, 43 / 3,240 / 8,000 ids | 541.4 (79 ms) / 1,819.0 (1.781 s) / 1,734.2 (4.613 s) ids a second |
 | weights on the card | 13.67 GB (the linears; the embedding rides in the release's packed form) |
-| prose prompt, stepped decode | the 8 greedy ids of this machine's bf16 golden: 4719 79192 290 76693 1808 4651 26 589 |
+| global K/V cache | 320 B a position per global layer (4,160 B/pos across 13 layers; 545 MB at 128k) |
+| prose prompt (43 ids), greedy ids | 4719 79192 290 76693 1808 4651 1574 57 (row 6 is the f32 judge's #1 in the 1574 / 341 / 26 tie) |
 
 The decode floor at the card's 590 GB/s through a Level Zero launch (docs/01-hardware.md) is 13.67 GB / 590 GB/s =
-23.2 ms a token; decode is at 74 % of it.
+23.2 ms a token; decode is at 85 % of it at pos 43 (80 % at pos 8,000), with decode GEMVs at 538–573 GB/s (91–97 % of
+the floor).
 
 **The reference is CPU dependent.** The handoff before this one listed `589 13587 ...` (" The town had learned to
 live", perplexity 12.07) from a 4-core AVX2 machine. On this 20-core AVX-512 machine the same command gives perplexity
@@ -42,75 +44,81 @@ the prose prompt where the stepped decode and the golden take 26: a three-way ne
   the release's row form; norms fp32 (`bf16(1 + w)` for the centred gains); the fp32 RoPE table
   (`muse_rope_table`, cos/sin NOT rounded: the qat recipe rotates in fp32). `tests/loader/muse15_repack_test.cc`.
 - `src/kernels/gemv.cl` `GEMV_FQ4`: the decode GEMV makes each weight `bf16((q + o) * s)` in registers (the trained
-  bf16 weight exactly) with the hardware fp32 -> bf16 convert, activations broadcast (`GEMV_XBCAST`). Built for Muse's
-  five shapes at S 1/2/4/8 (`gemv_fq4_M1_K*_N*_S*`). `tests/kernels/muse_gemv_test.cc` checks against a double
-  reference and times every build.
+  bf16 weight exactly) with the hardware fp32 -> bf16 convert, `GEMV_BLOCK2D=8`, `GEMV_AHEAD=2/4`, and `GEMV_NCOL=2`
+  (two 16-col tiles per sub-group on `gate|up` and `lm_head`, sharing activation broadcasts). Built for Muse's five
+  shapes (`gemv_fq4_*` and `gemv_fq4_nc2_*`, running at 538–573 GB/s). `tests/kernels/muse_gemv_test.cc`.
 - `src/kernels/muse/muse_prep.cl`: every step between the linears, rounding where the reference rounds: the embedding
-  and its weightless norm; centred norm + int8 activation; q|k|v|g's head norms, query scale 3.87, RoPE or the global
-  layers' 4-bit K/V round trip, the cache write; the gate (`rne(rne(sigmoid(g)) * o)`) + int8; post norm + residual +
-  next norm + int8; SwiGLU + int8 (one work-group a row for the prompt pass; `muse_swiglu_h` + `muse_quant_row` over
-  78 work-groups for decode); the soft-capped head; `muse_dequant` (bf16 weights for the prompt pass's GEMM).
-  `tests/kernels/muse_prep_test.cc`: bit for bit against the host's chain wherever there is no transcendental.
-- `src/kernels/muse/muse_attn.cl` (decode) and `muse_pf_attn.cl` (prompt pass): Muse's own attention (started from
-  Kolibri's sources with every other model's options stripped; the user asked for Muse's own kernels). Sliding: the
-  2048-key window including the query, over an 8192-row ring; global: over the cache. `tests/kernels/muse_attn_test.cc`.
-- `src/runtime/muse/muse_engine.{h,cc}` (`b70_muse_runtime`): load, one captured decode list (`step`, `generate`),
-  `prefill` in 4096-row chunks (dequant -> `pf_gemm_T0` -> prep -> flash attention), `profile_step` and a prefill
-  profile (device time by kernel family), residual taps against the golden.
+  and its weightless norm; centred norm + int8 activation; q|k|v|g's head norms, query scale 3.87, bf16 Q, RoPE + bf16
+  ring on sliding layers or packed 4-bit K/V (`kc`/`vc` u32 + `kv_so` f16 `{s, o}`, 320 B/pos) on global layers;
+  one-time 65536-entry device LUTs (`muse_silu_table`, `muse_sig_table`) for prefill SwiGLU (`muse_swiglu_q_tab`) and
+  gate (`muse_gate_q_tab`); 3-phase 26-WG decode post-add + norm (`muse_post_a`, `muse_post_h`, `muse_post_norm_q`);
+  78-WG decode SwiGLU (`muse_swiglu_h` + `muse_quant_row`); hybrid SLM + SIMD32 pairwise `wg_sum`; soft-capped head;
+  `muse_dequant`. `tests/kernels/muse_prep_test.cc`.
+- `src/kernels/muse/muse_pf_gemm.cl`: direct on-the-fly FQ4 prefill GEMM (`muse_pf_gemm_fq4_A8_B1_S4`, `NA=8 NB=1 SN=4
+  PFD=2`, 256 GRF, zero spills, bit-identical to `muse_dequant + pf_gemm_T0_B16`). Used for short chunks (`C <= 320`,
+  skipping `muse_dequant` and lazily allocating `pf_w_` only when `P > 320`); long chunks (`C > 320`) use
+  `muse_dequant + pf_gemm_T0_B16` (`PART_BF16=1`, halving `pf_part_` from 654 MB to 327 MB).
+- `src/kernels/muse/muse_attn.cl` (decode) and `muse_pf_attn.cl` (prompt pass): GQA-16 BF16 DPAS attention (`hi + lo`
+  bf16 `P*V`, hardware `intel_convert_bfloat16_as_ushort`). Sliding layers use zero-SLM 2D block reads over the
+  8192-row bf16 ring (`TGT=34` decode, `RPW=4` 8-SG prefill); global layers cooperatively dequantize packed 4-bit K/V
+  tiles into SLM via `intel_sub_group_block_read8`/`block_write8` (`TGT=128` decode saturating all 256 XVEs, `RPW=4`
+  8-SG prefill). Decode fuses reduce + output gate + per-head amax in `muse_attn_reduce_gate`.
+  `tests/kernels/muse_attn_test.cc` verifies both decode and prefill (sliding + global, including the `2^-24` f16
+  subnormal scale floor) against fp64 softmax.
+- `src/runtime/muse/muse_engine.{h,cc}` (`b70_muse_runtime`): validates `qat_quantization_spec.json` at load time,
+  one captured decode list (`step`, `generate`), `prefill` in 4096-row chunks with hybrid `C <= 320` direct FQ4 /
+  `C > 320` dequant + `pf_gemm_T0_B16`, `profile_step` and prefill profile, residual taps against the golden.
 - `tests/runtime/muse_decode_test.cc`: the whole model. `muse_decode_test <snapshot> <ids> [gen] [expected ids]`;
-  `MUSE_STEPPED=1` (prompt through decode steps), `MUSE_GOLDEN=<golden.safetensors>` (per-layer residual comparison),
-  `MUSE_PROFILE=1` (prefill and decode profiles).
-
-The global layers' cache holds the 4-bit round-tripped K/V as **bf16** (1024 B a position, not the spec's 320 B):
-right values, 3.2x the memory. Fine to 8k; packed storage is needed before long contexts (below).
+  `MUSE_STEPPED=1`, `MUSE_GOLDEN=<golden.safetensors>`, `MUSE_PROFILE=1` (runs `profile_step` after `generate()`).
 
 ## Profiles (where the time goes now)
 
-Decode, one step at position ~3,500 (device time; the profiled step runs ~1 ms slower than an unprofiled one):
+Decode, one step at position 3,243 / 8,003 (device time by family):
 
-| family | ms |
-|---|---|
-| GEMV gate\|up | 13.13 |
-| GEMV down | 7.19 |
-| GEMV q\|k\|v\|g | 3.36 |
-| post-add + norm (2 a layer, one work-group each) | 2.93 |
-| attention sliding / global / reduce | 1.54 / 0.93 / 0.45 |
-| GEMV o_proj | 1.59 |
-| GEMV lm_head | 1.26 |
-| SwiGLU, gate, attn prep | 0.55, 0.35, 0.27 |
-| sum | 33.59 |
+| family | pos 3,243 (ms) | pos 8,003 (ms) |
+|---|---|---|
+| GEMV gate\|up (`S=1 nc2`) | 12.644 | 12.646 |
+| GEMV down (`S=4`) | 6.735 | 6.581 |
+| GEMV q\|k\|v\|g (`S=2`) | 3.259 | 3.267 |
+| GEMV o_proj (`S=4`) | 1.615 | 1.607 |
+| GEMV lm_head (`S=4 nc2`) | 1.218 | 1.201 |
+| post-add + norm (3-phase, 26 WGs) | 1.060 | 1.044 |
+| attention sliding / global / reduce+gate | 0.646 / 0.354 / 0.412 | 0.638 / 0.617 / 0.439 |
+| SwiGLU, gate quant, attn prep, embed+head | 0.414, 0.197, 0.173, 0.040 | 0.406, 0.176, 0.173, 0.039 |
+| sum | 28.768 | 28.835 |
 
-Prompt pass, 8,000 ids (4,796 ms device): GEMMs 3,244 (~140 TFLOP/s, 76 % of the 183.45 peak), attention 606 (sliding
-351, global 254; ~30 TFLOP/s), weight dequant 385, SwiGLU 304, post-adds 151, attn prep 74.
+Prompt pass:
+- 43 ids (`prose.ids`, direct FQ4 GEMM, zero dequant): **79 ms** wall (541.4 ids/s, 4.3x faster than dequant + GEMM's 339 ms).
+- 3,240 ids (`long.ids`, 1,753.1 ms device / 1.781 s wall, 1,819.0 ids/s): GEMMs 1,262.2, dequant 195.2, flash attention 159.5 (sliding 99.9, global 59.6), post-add + norm 51.0, SwiGLU 49.0, attn prep 25.3, gate 10.4.
+- 8,000 ids (`8k.ids`, 4,586.1 ms device / 4.613 s wall, 1,734.2 ids/s): GEMMs 3,206.7, flash attention 654.2 (sliding 311.7, global 342.5), dequant 390.8, post-add + norm 124.4, SwiGLU 120.2, attn prep 62.9, gate 25.6.
 
-No Muse binary spills registers (each recompiled alone; ocloc prints a spill warning, `tools/probe/pfa_spill.sh`'s
-check).
+No Muse binary spills registers (each compiled with `ocloc`; zero spill warnings).
 
 ## Measured and not kept
 
-- Weight forms: a bf16 table of each group's 16 weights (the exact values, but 155 GB/s: one token's linears 108 ms);
-  s4 codes with an fp32 `(o + 8) * s` bias (int8 x s4 DPAS-ready, fastest at the time, but not the trained weights -
-  on the prose prompt its 4th id left the f32 judge's top two). Both removed; `loader/muse15_layout.h` records them.
-- `muse_dequant` four columns a work-item: 211 ms against 192 a 2048-row chunk.
+- Weight forms: a bf16 table of each group's 16 weights (155 GB/s: one token's linears 108 ms); s4 codes with an fp32
+  `(o + 8) * s` bias (not the trained weights - 4th prose id left the f32 judge's top two). Both removed.
+- 256-k scale/offset caching `if (qg != last_qg)` inside `gemv.cl`'s `GEMV_FQ4` loop: branch overhead regressed
+  `o_proj` 26.4 -> 27.7 us and `gate|up` 246.9 -> 252.1 us.
+- Decode sliding attention at `TGT=65/64` (32-key blocks): halved sliding/global decode time slightly (`0.534 + 0.245 ms`)
+  but doubled partial traffic regressed `reduce_gate` (`0.821` vs `0.486 ms`, `1.600` vs `1.467 ms` total).
+- SLM-staged bf16 prefill attention (`RPW=2`, 4 SGs/WG): 1.5x slower on bf16 K/V (`170.8` vs `111.1 ms` sliding)
+  because bf16 K/V already hits L1; cooperative SLM only wins on 4-bit global K/V where it cuts dequant ALU 8x.
+- `exp2` in `muse_pf_attn.cl`: cut flash attention by ~36 ms at 3,240 ids (`144.7 -> 108.3 ms`), but shifted
+  `long.ids` top-5 logits by ~1.2–1.4 points (`198: 15.02 -> 13.59`); kept `exp` for bit-exactness.
+- 4-word `muse_dequant` (200.8 vs 192.4 ms at 3,240 ids) and L2-slab `muse_dequant_slab` + `pf_gemm_T0_B16_R` (cut
+  dequant `-66 ms` via L2 residency, but wave-tail quantization at `Mp/256=13` regressed GEMMs `+142 ms`).
+- Direct FQ4 `muse_pf_gemm_fq4_A8_B1_S4` on long prompts (`C = 3,240`): 3,843 ms vs 1,772 ms (ALU-bound over 51 row
+  tiles); kept via hybrid dispatch for `C <= 320` only.
 - `pf_gemm_T0_R` (N-fastest work-group order): slower at 2048- and 4096-row chunks (1,613 against 1,654 ids/s).
 
-## Next, in order (performance first: the user's priority)
+## Next, in order
 
-1. **Decode post-add** (2.93 ms, one 512-wide work-group reading S x 6656 fp32 partials twice a layer): spread it
-   over work-groups as SwiGLU was (`muse_swiglu_h` / `muse_quant_row`); it needs three row-wide reductions (the two
-   norms' sums of squares, the activation's amax), so phases or a smaller split-K on o_proj / down. Keep the host
-   chain in `muse_prep_test` in the kernel's sum order.
-2. **Decode attention at depth** (2.9 ms at 3.5k, grows with the global cache): the reduce is 0.45 ms for 52 launches;
-   fuse it with `muse_gate_q`, and look at the sliding decode's 34 blocks x 2 KV heads (68 work-groups) occupancy.
-3. **Decode GEMVs** (26.5 ms, ~520 GB/s now): still ALU bound - per weight a shift, mask, int->float, add, mul,
-   convert, shift, fma. Ideas not yet measured: `GEMV_AHEAD` / `GEMV_BLOCK2D` (the 2D weight read) for the FQ4 builds,
-   two columns a lane sharing the activation broadcasts.
-4. **Prompt pass**: attention at ~30 TFLOP/s (GQA 16 - a sub-group's 8 rows are one q head, so K/V tiles are re-read
-   per head; fold heads into the DPAS rows), SwiGLU into the gate|up GEMM's epilogue, the dequant pass (385 ms at 8k)
-   into the GEMM.
-5. **Packed 4-bit global K/V** (320 B a position: codes + f16 scale and offset per 32, K's groups interleaved -
-   `common/fq4.h`), read by both attentions; needed for long contexts.
-6. **Serving.** Not started in the server: `b70-serve` dispatch for `muse_glimmer`, an `EngineIface` adapter
+Performance items 1–5 (decode post-add, DPAS decode attention + fused reduce/gate, decode GEMVs, prefill GQA-16
+attention / bf16 partials / LUTs / short-chunk direct FQ4 GEMM, and packed 320 B/pos 4-bit global K/V) are complete.
+Remaining work:
+
+1. **Serving.** Not started in the server: `b70-serve` dispatch for `muse_glimmer`, an `EngineIface` adapter
    (`prefill` -> the first id pending; `step` returns it and decodes the next; sampled requests draw from
    `MuseEngine::logits()`), the chat format and output parser, template tests (`tests/tokenizer/inkling2*`'s way),
    the README row, `docs/03-models.md` and `docs/17-running-models.md`. Facts gathered: the template is harmony-like -
@@ -119,8 +127,8 @@ check).
    body; `reasoning_effort` low | medium | high | xhigh (default xhigh); EOS 200001 `<|end_of_text|>` and 200008
    `<|eot|>` (`<|eom|>` 200007 is not one); `generation_config.json` T 1.0, top-p 0.95, top-k 64. An untracked draft
    parser is in the worktree (`src/server/toolcall_muse.{h,cc}`, not wired, not built, not tested) - use or discard.
-7. The planner and the plan test across `--prefill-backend` / `--kv-cache` / one card vs `tp` (CLAUDE.md's rule), and
-   `tp` / `pp` if the model goes on two cards.
+2. **Planner and multi-card.** The planner and the plan test across `--prefill-backend` / `--kv-cache` / one card vs
+   `tp` (CLAUDE.md's rule), and `tp` / `pp` if the model goes on two cards.
 
 ## Running things on this machine
 
