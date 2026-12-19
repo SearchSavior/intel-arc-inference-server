@@ -19,10 +19,10 @@ The whole model runs on one card, decode and prompt pass, and matches the refere
 | | measured on GPU 1 |
 |---|---|
 | cold weight load (52 layers + lm_head + embed, 14.37 GB) | 6.79 s (2.01 GB/s linears, 2.57 GB/s O_DIRECT disk floor) |
-| decode, position 43 | 27.33 ms a token (36.6 t/s) |
-| decode, positions 3,240 / 8,000 / 16,384 / 32,768 / 65,536 | 29.18 / 29.16 / 29.75 / 30.70 / 32.42 ms a token |
-| prompt pass (bf16 default), 43 / 3,240 / 8,000 / 32,768 / 65,536 ids | 565–633 (~70 ms) / 1,926.7 / 1,917.8 / 1,729.7 / 1,512.7 ids a second |
-| prompt pass (opt-in W4A8, `MUSE_W4A8=1`), 3,240 / 8,000 / 32,768 / 65,536 ids | 3,151.6 / 2,978.5 / 2,523.2 / 2,088.2 ids a second |
+| decode, position 43 | 27.16–27.28 ms a token (36.8 t/s) |
+| decode, positions 3,240 / 8,000 / 32,768 / 65,536 | 29.0–29.6 / 29.5–30.0 / 30.05 / 30.13 ms a token (33.2 t/s at 64k) |
+| prompt pass (bf16 default), 43 / 3,240 / 8,000 / 32,768 / 65,536 ids | 565–633 (~75 ms) / 1,926.7 / 1,917.8 / 1,729.7 / 1,512.7 ids a second |
+| prompt pass (opt-in W4A8, `MUSE_W4A8=1`), 3,240 / 8,000 / 32,768 / 65,536 ids | 3,809.6 / 3,722.1 / 3,319.0 / 2,886.4 ids a second |
 | weights on the card | 13.67 GB (the linears; the embedding rides in the release's packed form) |
 | global K/V cache | 320 B a position per global layer (4,160 B/pos across 13 layers; 545 MB at 128k) |
 | prose prompt (43 ids), greedy ids | 4719 79192 290 76693 1808 4651 1574 57 (row 6 is the f32 judge's #1 in the 1574 / 341 / 26 tie) |
@@ -42,41 +42,44 @@ the prose prompt where the stepped decode and the golden take 26: a three-way ne
 ### What is built (commits on the branch, oldest first)
 
 - `src/loader/muse15_{layout.h,repack.h,repack.cc}`: the release's packed tensors into the card's layout - the codes
-  as `u32 [K/8][N]` (gemv.cl's layout-0 order), the release's f16 scale and offset `[K/256][N]`; the embedding kept in
+  as `u32 [K/8][N]` (gemv.cl's layout-0 order, pre-flipped `^ 0x88888888u` to two's-complement signed `s4` so W4A8
+  DPAS runs with zero inner-loop xors), the release's f16 scale and offset `[K/256][N]`; the embedding kept in
   the release's row form; norms fp32 (`bf16(1 + w)` for the centred gains); the fp32 RoPE table
   (`muse_rope_table`, cos/sin NOT rounded: the qat recipe rotates in fp32). `tests/loader/muse15_repack_test.cc`.
-- `src/kernels/gemv.cl` `GEMV_FQ4`: the decode GEMV makes each weight `bf16((q + o) * s)` in registers (the trained
-  bf16 weight exactly) with the hardware fp32 -> bf16 convert, `GEMV_BLOCK2D=8`, `GEMV_AHEAD=2/4`, and `GEMV_NCOL=2`
-  (two 16-col tiles per sub-group on `gate|up` and `lm_head`, sharing activation broadcasts). Built for Muse's five
-  shapes (`gemv_fq4_*` and `gemv_fq4_nc2_*`, running at 538–573 GB/s). `tests/kernels/muse_gemv_test.cc`.
+- `src/kernels/gemv.cl` `GEMV_FQ4` (`FQ4_SIGNED=1`): the decode GEMV makes each weight `bf16((q + o) * s)` in registers
+  (the trained bf16 weight exactly) with the hardware fp32 -> bf16 convert, `GEMV_BLOCK2D=8`, `GEMV_AHEAD=2/4`, and
+  `GEMV_NCOL=2` (two 16-col tiles per sub-group on `gate|up` and `lm_head`, sharing activation broadcasts). Built for
+  Muse's five shapes (`gemv_fq4_*` and `gemv_fq4_nc2_*`, running at 538–569 GB/s). `tests/kernels/muse_gemv_test.cc`.
 - `src/kernels/muse/muse_prep.cl`: every step between the linears, rounding where the reference rounds: the embedding
   and its weightless norm; centred norm + int8 activation; q|k|v|g's head norms, query scale 3.87, bf16 Q, RoPE + bf16
   ring on sliding layers or packed 4-bit K/V (`kc`/`vc` u32 + `kv_so` f16 `{s, o}`, 320 B/pos) on global layers;
   one-time 65536-entry device LUTs (`muse_silu_table`, `muse_sig_table`) for prefill SwiGLU (`muse_swiglu_q_tab`) and
-  gate (`muse_gate_q_tab`); `OUT_I8=1` (`muse_prep_M4096_I8`) emitting int8 codes, row scales `xs`, and transposed
-  group-256 sums `xsum [K/256][Mp]` with one WG barrier total for opt-in W4A8 prefill; 3-phase 26-WG decode post-add +
-  norm (`muse_post_a`, `muse_post_h`, `muse_post_norm_q`); 78-WG decode SwiGLU (`muse_swiglu_h` + `muse_quant_row`);
-  hybrid SLM + SIMD32 pairwise `wg_sum`; soft-capped head; `muse_dequant`; one-pass 4-bit -> bf16 global K/V widener
-  `muse_kv_widen` (1 KiB/pos reusable scratch). `tests/kernels/muse_prep_test.cc`.
+  gate (`muse_gate_q_tab`); `OUT_I8=1` (`muse_prep_M4096_I8`) vectorized 4-wide (`ushort4` loads, packed `uint`
+  4-byte int8 stores, 2-read SLM group sums, `native_exp2` SiLU/sigmoid, plus zero-SLM zero-barrier SIMD32
+  `muse_attn_prep_sl` for sliding layers); 3-phase 26-WG decode post-add + norm (`muse_post_a`, `muse_post_h`,
+  `muse_post_norm_q`); 78-WG decode SwiGLU (`muse_swiglu_h` + `muse_quant_row`); hybrid SLM + SIMD32 pairwise
+  `wg_sum`; soft-capped head; `muse_dequant`; one-pass 4-bit -> bf16 global K/V widener `muse_kv_widen` (1 KiB/pos
+  reusable scratch). `tests/kernels/muse_prep_test.cc`.
 - `src/kernels/muse/muse_pf_gemm.cl`: direct on-the-fly FQ4 prefill GEMM (`muse_pf_gemm_fq4_A8_B1_S4`, `NA=8 NB=1 SN=4
   PFD=2`, 256 GRF, zero spills, bit-identical to `muse_dequant + pf_gemm_T0_B16`). Used for short chunks (`C <= 320`,
   skipping `muse_dequant` and lazily allocating `pf_w_` only when `P > 320`); long chunks (`C > 320`) default to
   `muse_dequant + pf_gemm_T0_B16_RG8` (`RASTER_G=8` grouped 2D raster in `pf_gemm.cl`, `PART_BF16=1`, plus a
   VRAM-budgeted resident bf16 weight cache leaving >= 2.5 GiB headroom).
 - `src/kernels/muse/muse_pf_gemm_w4a8.cl`: opt-in native group-256 W4A8 prefill GEMM (`muse_pf_gemm_w4a8_RG8`,
-  `intel_sub_group_i8_i4_matrix_mad_k32` directly on layout-0 FQ4 weights, `WG_M=256 WG_N=128`, `RASTER_G=8`, 256 GRF,
-  zero SLM, zero spills, 64 DPAS per group rescale, single `block_read2` for `xsum` and `xs`, zero `muse_dequant` and
-  zero bf16 weight cache). Bit-exact (`0 / 131,072` differing bits) to host fp32 group-256 W4A8 in `muse_prep_test`;
-  runs at 208–226 TIOP/s effective. Enabled via `MuseEngine(..., pf_w4a8=true)` or `MUSE_W4A8=1`.
-- `src/kernels/muse/muse_attn.cl` (decode) and `muse_pf_attn.cl` (prompt pass): GQA-16 BF16 DPAS attention (`hi + lo`
-  bf16 `P*V`, hardware `intel_convert_bfloat16_as_ushort`). Decode uses zero-SLM 2D block reads over the 8192-row bf16
-  ring on sliding layers (`TGT=34`) and cooperative SLM 4-bit K/V dequant on global layers (`TGT=128`, saturating all
-  256 XVEs), fusing reduce + output gate + per-head amax in `muse_attn_reduce_gate`. Prefill uses `PAIR RB=2`
-  (`KT=64`, 4 SGs/WG = 8 WGs/Xe-core, 8.75 KB SLM, zero spills: each pair of SGs owns all 16 Q-heads of 1 row,
-  splitting `HD=128` 64+64 so `O = 64 GRF/SG` and `Q` streams via `16b_16r16x2c` for 2x K / 4x V reuse) with
-  `HEAVY_FIRST` descending row dispatch; global layers widen 4-bit K/V once via `muse_kv_widen` and split into
-  2048-row sub-launches to keep L2 hot. `tests/kernels/muse_attn_test.cc` verifies both decode and prefill against fp64
-  softmax.
+  `intel_sub_group_i8_i4_matrix_mad_k32` directly on pre-flipped signed layout-0 FQ4 weights, balanced `128x256` tile
+  with 8x A L1 reuse, `RASTER_G=8` 1024x1024 L2 wave, 256 GRF, zero SLM, zero barriers, zero spills, 64 DPAS per
+  group rescale, single `block_read2` for `xsum` and `xs`, zero `muse_dequant` and zero bf16 weight cache). Bit-exact
+  (`0 / 131,072` differing bits) to host fp32 group-256 W4A8 in `muse_prep_test`; runs at 243 TIOP/s effective (`down`
+  256 TIOP/s). Enabled via `MuseEngine(..., pf_w4a8=true)` or `MUSE_W4A8=1`.
+- `src/kernels/muse/muse_attn.cl` (decode) and `muse_pf_attn.cl` (prompt pass): GQA-16 BF16 DPAS attention. Decode
+  uses zero-SLM 2D block reads over the 8192-row bf16 ring on sliding layers (`TGT=34`) and a single shared 8 KB SLM
+  buffer (`smem_kv`, register-held `vso[4]`) for cooperative 4-bit K/V dequant on global layers (`TGT=256`, 512 WGs =
+  1,024 SGs saturating all 32/32 thread slots per Xe-core), fusing reduce + output gate + per-head amax in
+  `muse_attn_reduce_gate`. Prefill uses `PAIR RB=2` (`KT=64`, 4 SGs/WG = 8 WGs/Xe-core, zero spills, `HEAVY_FIRST`
+  descending row dispatch, global layers widened once via `muse_kv_widen` and split into 2048-row sub-launches); the
+  default path uses exact `exp()` + `hi + lo` bf16 `P` (8.75 KB SLM), while the opt-in W4A8 path uses `_FAST`
+  (`PV_ONE=1 FAST_EXP=1 Q_REG=1`, 4.5 KB SLM, zero spills, 1.85x faster). `tests/kernels/muse_attn_test.cc` verifies
+  both decode and prefill against fp64 softmax.
 - `src/runtime/muse/muse_engine.{h,cc}` (`b70_muse_runtime`): validates `qat_quantization_spec.json` at load time,
   3-stage overlapped cold load (`LayerReadAhead` 4 `O_DIRECT` readers + 12-thread tiled repack into two 256 MiB pinned
   staging slots + dedicated DMA thread, 6.79 s for 14.37 GB), one captured decode list (`step`, `generate`), `prefill`
@@ -110,10 +113,10 @@ Prompt pass (bf16 exact default):
 - 65,536 ids (`64k.ids`, 43.323 s wall, **1,512.7 ids/s**): GEMMs 24,544.2, flash attention 13,423.0 (sliding 2,170.3, global 11,252.7), dequant 2,333.2, kv widen 36.9; decode at pos 65,536 is 33.41 ms/tok (attn global 4.654 ms).
 
 Prompt pass (opt-in W4A8, `MUSE_W4A8=1`, zero dequant, zero bf16 weight cache; matches all 4 greedy tokens on `long.ids`, `8k.ids`, `32k.ids`, and `64k.ids`):
-- 3,240 ids (`long.ids`, 1.028 s wall, **3,151.6 ids/s**): GEMMs 750.6, flash attention 95.8 (sliding 68.5, global 27.3), post-add + norm 58.6, SwiGLU 56.0, attn prep 25.0, gate 14.1.
-- 8,000 ids (`8k.ids`, 2.686 s wall, **2,978.5 ids/s**): GEMMs 1,880.3 (214 TIOP/s effective), flash attention 386.0 (sliding 223.2, global 162.8), post-add + norm 146.1, SwiGLU 138.1, attn prep 62.6, gate 35.2.
-- 32,768 ids (`32k.ids`, 12.987 s wall, **2,523.2 ids/s**): GEMMs 7,546.8, flash attention 3,745.4 (sliding 1,030.6, global 2,714.8), post-add + norm 599.1, SwiGLU 569.3, attn prep 258.1, gate 144.3, kv widen 9.0.
-- 65,536 ids (`64k.ids`, 31.385 s wall, **2,088.2 ids/s**): GEMMs 15,109.4, flash attention 12,981.6 (sliding 2,101.7, global 10,879.9), post-add + norm 1,202.9, SwiGLU 1,139.8, attn prep 516.8, gate 284.7, kv widen 36.7.
+- 3,240 ids (`long.ids`, 0.850 s wall, **3,809.6 ids/s**): GEMMs 684.8, flash attention 52.9 (sliding 37.9, global 15.0), SwiGLU 30.7, post-add + norm 30.1, attn prep 13.6, gate 6.9.
+- 8,000 ids (`8k.ids`, 2.149 s wall, **3,722.1 ids/s**): GEMMs 1,685.3 (240+ TIOP/s effective), flash attention 212.6 (sliding 124.0, global 88.6), SwiGLU 76.3, post-add + norm 74.9, attn prep 34.8, gate 16.8; decode at pos 8,003 has `attn global 0.198 ms`.
+- 32,768 ids (`32k.ids`, 9.873 s wall, **3,319.0 ids/s**): GEMMs 6,856.4, flash attention 2,089.4 (sliding 575.7, global 1,513.7), SwiGLU 312.8, post-add + norm 307.1, attn prep 144.2, gate 66.9, kv widen 9.2; decode at pos 32,771 is **30.05 ms/tok** (`attn global 0.631 ms`).
+- 65,536 ids (`64k.ids`, 22.705 s wall, **2,886.4 ids/s**): GEMMs 13,624.9, flash attention 7,277.9 (sliding 1,163.9, global 6,114.0), SwiGLU 625.5, post-add + norm 609.8, attn prep 287.1, gate 132.4, kv widen 36.9; decode at pos 65,539 is **30.13 ms/tok** (`attn global 1.063 ms`, down from `4.630 ms`).
 
 No Muse binary spills registers (each compiled with `ocloc`; zero spill warnings).
 
@@ -143,6 +146,12 @@ No Muse binary spills registers (each compiled with `ocloc`; zero spill warnings
   round-trip; replaced by fusing `OUT_I8=1` directly into `muse_prep_M4096_I8` (~59 ms net overhead, zero round-trip).
 - Fused `gate|up` SwiGLU epilogue in `pf_gemm.cl`: skipped because interleaving `gate|up` weights across decode,
   loader, and tests saves only ~50 ms (~1.2%) at 8k.
+- `W4A8_WIDE=1` (`256x256, NA=4 NB=4`, 64-k fp32 rescale) and `DBUF=1` (full double-buffered `afrag[2]` + `wv[2]`) in
+  `muse_pf_gemm_w4a8.cl`: both spilled GRFs (`1,088 B` spill on `DBUF=1`; `W4A8_WIDE=1` regressed 8k from `2,978 ->
+  2,428 ids/s`). Interleaving `xsum * wob` into `sub=1,2` also lost 65 ms at 8k vs clean 16-DPAS bursts + end-of-group
+  rescale.
+- `Q_REG=1` on exact bf16 `muse_pf_attn.cl` (`exp()` + `hi/lo` P): spilled 23 GRFs (`1,472 B`); kept `Q_REG=1` on
+  `_FAST` (`PV_ONE=1 FAST_EXP=1`, zero spills) only.
 
 ## Next, in order
 
