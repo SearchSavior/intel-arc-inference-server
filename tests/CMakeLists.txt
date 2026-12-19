@@ -6111,18 +6111,18 @@ target_include_directories(muse_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAK
 target_link_libraries(muse_plan_test PRIVATE b70_muse_model)
 add_test(NAME muse_plan_test COMMAND muse_plan_test)
 
+b70_hf_snapshot(B70_MUSE15_SNAPSHOT models--meta-models--Muse-Glimmer-1.5-30B-INT4
+  a40eef960bfbb0afd41ced4ba1fc168f46d968bf "" PATH
+  "Muse Glimmer 1.5 INT4 snapshot for muse_vision_test, muse_byte_test and muse_golden_test")
+
 add_executable(muse_vision_test runtime/muse_vision_test.cc)
 target_include_directories(muse_vision_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(muse_vision_test PRIVATE b70_vision_tower b70_l0)
 b70_target_kernel_dir(muse_vision_test)
 add_dependencies(muse_vision_test kernel_vis_ln_1536 kernel_vis_flash_attn_hd96 kernel_muse_vision
                  kernel_vis_epi_bias kernel_vis_epi_resid kernel_vis_epi_gelu_erf kernel_pf_gemm_T0_B16)
-add_test(NAME muse_vision_test COMMAND muse_vision_test)
-set_tests_properties(muse_vision_test PROPERTIES LABELS muse_gpu)
-
-b70_hf_snapshot(B70_MUSE15_SNAPSHOT models--meta-models--Muse-Glimmer-1.5-30B-INT4
-  a40eef960bfbb0afd41ced4ba1fc168f46d968bf "" PATH
-  "Muse Glimmer 1.5 INT4 snapshot for muse_byte_test and muse_golden_test")
+add_test(NAME muse_vision_test COMMAND muse_vision_test "${B70_MUSE15_SNAPSHOT}")
+set_tests_properties(muse_vision_test PROPERTIES LABELS "muse_gpu;checkpoint" SKIP_RETURN_CODE 77)
 
 add_executable(muse_byte_test runtime/muse_byte_test.cc)
 target_include_directories(muse_byte_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)

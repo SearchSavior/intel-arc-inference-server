@@ -34,6 +34,17 @@ std::vector<uint32_t> read_ids(const std::string& path) {
   return ids;
 }
 
+double f32_bf16_cos(const float* a, const uint16_t* b, size_t n) {
+  double dot = 0, na = 0, nb = 0;
+  for (size_t i = 0; i < n; ++i) {
+    const double x = a[i], y = common::bf16_to_f32(b[i]);
+    dot += x * y;
+    na += x * x;
+    nb += y * y;
+  }
+  return (na > 0 && nb > 0) ? dot / std::sqrt(na * nb) : 0.0;
+}
+
 double bf16_cos(const uint16_t* a, const uint16_t* b, size_t n) {
   double dot = 0, na = 0, nb = 0;
   for (size_t i = 0; i < n; ++i) {
@@ -90,7 +101,6 @@ int main(int argc, char** argv) {
   runtime::muse::MuseEngine eng(ctx, snap, max_len, /*taps=*/!prefill, w4a8, deterministic);
   CHECK_EQ(vocab, eng.desc().vocab);
 
-  eng.clear_launched_kernels();
   uint32_t got = 0;
   std::vector<uint16_t> last_prompt_taps;
   if (prefill) {
@@ -109,9 +119,12 @@ int main(int argc, char** argv) {
     for (uint32_t l = 0; l < eng.desc().layers; ++l) {
       const std::string key = "resid.L" + std::to_string(l);
       if (!ref.has(key)) continue;
-      const uint16_t* g_row = ref.bf16(key, size_t(prompt.size()) * H) + size_t(prompt.size() - 1) * H;
       const uint16_t* e_row = last_prompt_taps.data() + size_t(l + 1) * H;
-      const double c = bf16_cos(g_row, e_row, H);
+      const double c = (ref.info(key).dtype == "F32")
+                           ? f32_bf16_cos(ref.f32(key, size_t(prompt.size()) * H) + size_t(prompt.size() - 1) * H,
+                                          e_row, H)
+                           : bf16_cos(ref.bf16(key, size_t(prompt.size()) * H) + size_t(prompt.size() - 1) * H,
+                                      e_row, H);
       if (c < min_cos) {
         min_cos = c;
         min_l = l;

@@ -396,9 +396,9 @@ Rounding points and fp32 operations of the `qat` reference (`tools/oracle/muse_r
   `bos_token = <|begin_of_text|>` id `200000`, `eos_token_id = [200001, 200008]` = `<|end_of_text|>` and `<|eot|>`,
   `pad_token = <|finetune_right_pad|>` id `200018`). `tokenizer.json` has `"truncation": null` (no silent truncation).
 - **Template and tool calls:** `chat_template.jinja` prepends `<|begin_of_text|>` (id `200000`), supports
-  `reasoning_effort` (`low` / `medium` / `high` / `none`, mapped from `enable_thinking`), wraps reasoning in
-  `<|thought|>...<|/thought|>` (or `<|reasoning|>`), and formats tool calls as
-  `<|atem:function_calls|><|atem:invoke name="..."><|atem:parameter name="...">...</|atem:parameter></|atem:invoke></|atem:function_calls|>`
+  `reasoning_effort` (`low` / `medium` / `high` / `xhigh`), emits multi-channel messages (`<|start|>assistant
+  to=self|commentary|<tool>|user<|message|>...<|eom|>`) and formats tool calls as
+  `<atem:function_calls><atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke></atem:function_calls>`
   (parsed by `server::ChatFormat::muse()` and `tools/toolcall/score.py --format muse`).
 - **Default sampling (`generation_config.json`):** `temperature = 1.0`, `top_p = 0.95`, `top_k = 64`.
 

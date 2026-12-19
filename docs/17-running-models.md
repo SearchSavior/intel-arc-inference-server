@@ -1392,8 +1392,8 @@ hf download meta-models/Muse-Glimmer-1.5-30B-INT4
 - **Prefix cache:** enabled by default (`--prefix-cache-gb auto`): snapshots hold the 39 sliding layers' last 2,047
   rows (81.75 MB) plus 4,160 B/pos of global 4-bit K/V on the 64-position restore grid and 2,048-position block grid.
 - **Chat, reasoning and tool calls:** `server::ChatFormat::muse()` renders `chat_template.jinja` (with
-  `reasoning_effort` / `enable_thinking`), parses `<|thought|>` reasoning blocks and `<|atem:function_calls|>` tool
-  calls, and stops on EOS ids `200001` (`<|end_of_text|>`) and `200008` (`<|eot|>`).
+  `reasoning_effort` in `{low, medium, high, xhigh}`), parses `to=self` reasoning channels and `<atem:function_calls>`
+  tool calls, and stops on EOS ids `200001` (`<|end_of_text|>`) and `200008` (`<|eot|>`).
 - **Vision:** `--vision on` loads the 50-layer quantized vision tower (~2.12 GB on card 0) and accepts image parts on
   the `/v1/chat/completions` route. Without `--vision on`, image parts are refused with a clear message; video parts
   are always refused.
