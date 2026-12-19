@@ -676,17 +676,30 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
     Layer& ly = layers_[l];
     const bool sl = d_.is_sliding(l);
     linear(ly.lin[0], H, "q|k|v|g");
-    l0::Kernel& ap = kernel(sl ? prep_s : prep_g, "muse_attn_prep");
-    ap.group_size(128);
-    ap.arg_ptr(0, ctrl_->ptr());
-    ap.arg_ptr(1, pf_part_->ptr());
-    ap.arg(2, one);
-    ap.arg_ptr(3, sl ? rope_->ptr() : ly.kv_so->ptr());
-    ap.arg_ptr(4, pf_q_->ptr());
-    ap.arg_ptr(5, ly.k->ptr());
-    ap.arg_ptr(6, ly.v->ptr());
-    ap.arg_ptr(7, pf_g_->ptr());
-    launch(ap, "attn prep", 2 * d_.q_heads + 2 * d_.kv_heads, C);
+    if (use_w4a8 && sl) {
+      l0::Kernel& ap = kernel(prep_i8, "muse_attn_prep_sl");
+      ap.group_size(128);
+      ap.arg_ptr(0, ctrl_->ptr());
+      ap.arg_ptr(1, pf_part_->ptr());
+      ap.arg_ptr(2, rope_->ptr());
+      ap.arg_ptr(3, pf_q_->ptr());
+      ap.arg_ptr(4, ly.k->ptr());
+      ap.arg_ptr(5, ly.v->ptr());
+      ap.arg_ptr(6, pf_g_->ptr());
+      launch(ap, "attn prep", (2 * d_.q_heads + 2 * d_.kv_heads) / 4, C);
+    } else {
+      l0::Kernel& ap = kernel(sl ? prep_s : prep_g, "muse_attn_prep");
+      ap.group_size(128);
+      ap.arg_ptr(0, ctrl_->ptr());
+      ap.arg_ptr(1, pf_part_->ptr());
+      ap.arg(2, one);
+      ap.arg_ptr(3, sl ? rope_->ptr() : ly.kv_so->ptr());
+      ap.arg_ptr(4, pf_q_->ptr());
+      ap.arg_ptr(5, ly.k->ptr());
+      ap.arg_ptr(6, ly.v->ptr());
+      ap.arg_ptr(7, pf_g_->ptr());
+      launch(ap, "attn prep", 2 * d_.q_heads + 2 * d_.kv_heads, C);
+    }
     if (!sl) {
       // One-pass widen of this global layer's packed 4-bit K/V [0..pos+C) into reusable bf16 scratch (1 KiB/pos).
       const uint32_t depth = pos + C;

@@ -136,33 +136,43 @@ inline float lin_out(__global const float* part, uint ns, uint N, uint m, uint n
 #endif
 
 // The int8 activation of a row held VPT values a work-item (element l + i WG at y[i]), written as rne(c * s)
-// (OUT_I8=0) or directly as int8 codes xq_i8 [Mp][n], row scale xs [Mp], and transposed group-256 code sums
-// xsum [n/256][Mp] (OUT_I8=1) with one WG barrier total across all groups.
+// (OUT_I8=0) or vectorized 4-wide (k = i * 2048 + 4 * l) directly as packed uint (4 x int8) codes xq_i8 [Mp][n],
+// row scale xs [Mp], and transposed group-256 code sums xsum [n/256][Mp] (OUT_I8=1) with one WG barrier total.
 #if OUT_I8
-#define QUANT_ROW_I8(VPT, val_expr, n, xq_i8, xs, xsum, Mp)                             \
+#define VPT4_H ((HIDDEN + 4 * WG - 1) / (4 * WG))
+#define VPT4_I ((INTER + 4 * WG - 1) / (4 * WG))
+#define VPT4_Q ((Q_N + 4 * WG - 1) / (4 * WG))
+#define LOG2E_NEG (-1.4426950408889634f)
+inline float fast_sig(float x) { return native_recip(1.0f + native_exp2(x * LOG2E_NEG)); }
+inline uchar q_i8(float v, float inv_sq, int* s) {
+  const int c = (int)clamp(rint(v * inv_sq), -127.0f, 127.0f);
+  *s += c;
+  return (uchar)c;
+}
+#define QUANT_ROW_I8_V4(VPT4, v4_expr, n, xq_i8, xs, xsum, Mp)                          \
   do {                                                                                  \
     const float sq = f16r(fmax(am * (1.0f / 127.0f), 0x1p-24f));                        \
+    const float inv_sq = 1.0f / sq;                                                     \
     if (l == 0u) (xs)[m] = sq;                                                          \
     const uint sg = get_sub_group_id(), lane = get_sub_group_local_id();                \
-    __global char* restrict qout = (xq_i8) + (size_t)m * (n);                           \
-    for (uint i = 0; i < (VPT); ++i) {                                                  \
-      const uint k = l + i * WG;                                                        \
-      int c = 0;                                                                        \
+    __global uint* restrict qout4 = (__global uint*)((xq_i8) + (size_t)m * (n));        \
+    for (uint i = 0; i < (VPT4); ++i) {                                                 \
+      const uint k = i * (4u * WG) + l * 4u;                                            \
+      int s = 0;                                                                        \
       if (k < (n)) {                                                                    \
-        c = (int)clamp(rint((val_expr) / sq), -127.0f, 127.0f);                         \
-        qout[k] = (char)c;                                                              \
+        const float4 v = (v4_expr);                                                     \
+        const uint p4 = (uint)q_i8(v.s0, inv_sq, &s) |                                  \
+                        ((uint)q_i8(v.s1, inv_sq, &s) << 8) |                           \
+                        ((uint)q_i8(v.s2, inv_sq, &s) << 16) |                          \
+                        ((uint)q_i8(v.s3, inv_sq, &s) << 24);                           \
+        qout4[k >> 2] = p4;                                                             \
       }                                                                                 \
-      int s = c;                                                                        \
       for (uint d = 16; d > 0; d >>= 1) s += intel_sub_group_shuffle_down(s, s, d);     \
       if (lane == 0u) gsum[i * 16u + sg] = s;                                           \
     }                                                                                   \
     barrier(CLK_LOCAL_MEM_FENCE);                                                       \
     const uint G = (n) >> 8;                                                            \
-    if (l < G) {                                                                        \
-      int tot = 0;                                                                      \
-      for (uint j = 0; j < 8u; ++j) tot += gsum[l * 8u + j];                            \
-      (xsum)[(size_t)l * (Mp) + m] = (float)tot;                                        \
-    }                                                                                   \
+    if (l < G) (xsum)[(size_t)l * (Mp) + m] = (float)(gsum[2u * l] + gsum[2u * l + 1u]);\
   } while (0)
 #else
 #define QUANT_ROW(VPT, y, n, out)                                                     \
@@ -218,23 +228,34 @@ __kernel void muse_norm_q(__global const ushort* restrict h, __global const floa
                           __global char* restrict xq, __global float* restrict xs, __global float* restrict xsum,
                           uint Mp) {
   __local float tmp[WG];
-  __local int gsum[VPT_H * 16];
+  __local int gsum[VPT4_H * 16];
   const uint m = get_group_id(1), l = get_local_id(0);
-  float x[VPT_H], ss = 0.0f;
-  for (uint i = 0; i < VPT_H; ++i) {
-    const uint k = l + i * WG;
-    x[i] = k < HIDDEN ? bf16f(h[(size_t)m * HIDDEN + k]) : 0.0f;
-    ss += x[i] * x[i];
+  __global const ushort* restrict hr = h + (size_t)m * HIDDEN;
+  float4 x[VPT4_H];
+  float ss = 0.0f;
+  for (uint i = 0; i < VPT4_H; ++i) {
+    const uint k = i * (4u * WG) + l * 4u;
+    if (k < HIDDEN) {
+      const ushort4 hv = vload4(0, hr + k);
+      x[i] = (float4)(bf16f(hv.s0), bf16f(hv.s1), bf16f(hv.s2), bf16f(hv.s3));
+      ss += x[i].s0 * x[i].s0 + x[i].s1 * x[i].s1 + x[i].s2 * x[i].s2 + x[i].s3 * x[i].s3;
+    } else {
+      x[i] = (float4)(0.0f);
+    }
   }
   const float rstd = 1.0f / sqrt(wg_sum(ss, tmp) / (float)HIDDEN + RMS_EPS);
   float am = 0.0f;
-  for (uint i = 0; i < VPT_H; ++i) {
-    const uint k = l + i * WG;
-    x[i] = k < HIDDEN ? rf(x[i] * rstd * gain[k]) : 0.0f;
-    am = fmax(am, fabs(x[i]));
+  for (uint i = 0; i < VPT4_H; ++i) {
+    const uint k = i * (4u * WG) + l * 4u;
+    if (k < HIDDEN) {
+      const float4 gv = vload4(0, gain + k);
+      x[i] = (float4)(rf(x[i].s0 * rstd * gv.s0), rf(x[i].s1 * rstd * gv.s1),
+                      rf(x[i].s2 * rstd * gv.s2), rf(x[i].s3 * rstd * gv.s3));
+      am = fmax(am, fmax(fmax(fabs(x[i].s0), fabs(x[i].s1)), fmax(fabs(x[i].s2), fabs(x[i].s3))));
+    }
   }
   am = wg_max(am, tmp);
-  QUANT_ROW_I8(VPT_H, x[i], HIDDEN, xq, xs, xsum, Mp);
+  QUANT_ROW_I8_V4(VPT4_H, x[i], HIDDEN, xq, xs, xsum, Mp);
 }
 #else
 __kernel void muse_norm_q(__global const ushort* restrict h, __global const float* restrict gain,
@@ -256,7 +277,65 @@ __kernel void muse_norm_q(__global const ushort* restrict h, __global const floa
 }
 #endif
 
-#if !OUT_I8
+#if OUT_I8
+// Zero-SLM, zero-barrier sliding-layer prefill attn_prep: 1 SIMD32 sub-group per head (4 SGs/WG, grid (17, C)),
+// each lane holds RoPE pair (2*l, 2*l+1, 64+2*l, 64+2*l+1) in registers with coalesced vload2/vstore2.
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void muse_attn_prep_sl(__global const uint* restrict ctrl, __global const ushort* restrict part,
+                                __global const float* restrict rope, __global ushort* restrict q,
+                                __global ushort* restrict kc, __global ushort* restrict vc,
+                                __global ushort* restrict g) {
+  const uint m = get_group_id(1);
+  if (m >= min(ctrl[CTRL_NACT], (uint)M)) return;
+  const uint w = get_group_id(0) * 4u + get_sub_group_id();
+  const uint l = get_sub_group_local_id();
+  const uint i = l * 2u;
+  const size_t prow = (size_t)m * QKVG_N;
+  if (w >= Q_HEADS + 2 * KV_HEADS) {
+    const uint gh = w - Q_HEADS - 2 * KV_HEADS;
+    const size_t src = prow + Q_N + 2 * KV_N + gh * HD;
+    const size_t dst = (size_t)m * Q_N + gh * HD;
+    vstore2(vload2(0, part + src + i), 0, g + dst + i);
+    vstore2(vload2(0, part + src + 64u + i), 0, g + dst + 64u + i);
+    return;
+  }
+  const uint pos = ctrl[CTRL_POS] + m;
+  const size_t rrow = pos & (RING - 1);
+  const bool is_q = w < Q_HEADS, is_k = !is_q && w < Q_HEADS + KV_HEADS;
+  const uint col = is_q ? w * HD : is_k ? Q_N + (w - Q_HEADS) * HD : Q_N + KV_N + (w - Q_HEADS - KV_HEADS) * HD;
+  const ushort2 a = vload2(0, part + prow + col + i);
+  const ushort2 b = vload2(0, part + prow + col + 64u + i);
+  if (!(is_q || is_k)) {
+    const size_t dst = (rrow * KV_HEADS + (w - Q_HEADS - KV_HEADS)) * HD;
+    vstore2(a, 0, vc + dst + i);
+    vstore2(b, 0, vc + dst + 64u + i);
+    return;
+  }
+  float x0 = bf16f(a.x), x1 = bf16f(a.y), x2 = bf16f(b.x), x3 = bf16f(b.y);
+  float ss = x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
+  for (uint d = 16; d > 0; d >>= 1) ss += intel_sub_group_shuffle_down(ss, ss, d);
+  ss = sub_group_broadcast(ss, 0u);
+  const float rstd = 1.0f / sqrt(ss / (float)HD + RMS_EPS);
+  x0 = rf(x0 * rstd); x1 = rf(x1 * rstd); x2 = rf(x2 * rstd); x3 = rf(x3 * rstd);
+  if (is_q) {
+    x0 = rf(x0 * QK_SCALE); x1 = rf(x1 * QK_SCALE); x2 = rf(x2 * QK_SCALE); x3 = rf(x3 * QK_SCALE);
+  }
+  const float2 c = vload2(0, rope + (size_t)pos * HD + i);
+  const float2 sn = vload2(0, rope + (size_t)pos * HD + 64u + i);
+  const ushort2 o0 = (ushort2)(rne_bf16(x0 * c.x - x2 * sn.x), rne_bf16(x1 * c.y - x3 * sn.y));
+  const ushort2 o1 = (ushort2)(rne_bf16(x0 * sn.x + x2 * c.x), rne_bf16(x1 * sn.y + x3 * c.y));
+  if (is_q) {
+    const size_t dst = ((size_t)m * Q_HEADS + w) * HD;
+    vstore2(o0, 0, q + dst + i);
+    vstore2(o1, 0, q + dst + 64u + i);
+  } else {
+    const size_t dst = (rrow * KV_HEADS + (w - Q_HEADS)) * HD;
+    vstore2(o0, 0, kc + dst + i);
+    vstore2(o1, 0, kc + dst + 64u + i);
+  }
+}
+#else
 
 // Work-group w: q head w (w < Q_HEADS), k head (w - Q_HEADS) (< KV_HEADS more), v head, then the gate's Q_HEADS
 // slices of 128. Work-item d is dim d. q goes to `q` as bf16 [M][Q_HEADS][128], the gate to `g` bf16 [M][Q_N].
@@ -396,24 +475,28 @@ __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void muse_gate_q_tab(__global const ushort* restrict o, __global const ushort* restrict g,
                               __global const ushort* restrict sig_tab, __global char* restrict xq,
                               __global float* restrict xs, __global float* restrict xsum, uint Mp) {
+  (void)sig_tab;
   __local float tmp[16];
-  __local int gsum[VPT_Q * 16];
+  __local int gsum[VPT4_Q * 16];
   const uint m = get_group_id(1), l = get_local_id(0);
-  ushort y[VPT_Q];
+  __global const ushort* restrict orow = o + (size_t)m * Q_N;
+  __global const ushort* restrict grow = g + (size_t)m * Q_N;
+  float4 y[VPT4_Q];
   float am = 0.0f;
-  for (uint i = 0; i < VPT_Q; ++i) {
-    const uint col = l + i * WG;
+  for (uint i = 0; i < VPT4_Q; ++i) {
+    const uint col = i * (4u * WG) + l * 4u;
     if (col < Q_N) {
-      const size_t k = (size_t)m * Q_N + col;
-      const ushort yu = rne_bf16(bf16f(sig_tab[g[k]]) * bf16f(o[k]));
-      y[i] = yu;
-      am = fmax(am, fabs(bf16f(yu)));
+      const ushort4 ov = vload4(0, orow + col);
+      const ushort4 gv = vload4(0, grow + col);
+      y[i] = (float4)(rf(fast_sig(bf16f(gv.s0)) * bf16f(ov.s0)), rf(fast_sig(bf16f(gv.s1)) * bf16f(ov.s1)),
+                      rf(fast_sig(bf16f(gv.s2)) * bf16f(ov.s2)), rf(fast_sig(bf16f(gv.s3)) * bf16f(ov.s3)));
+      am = fmax(am, fmax(fmax(fabs(y[i].s0), fabs(y[i].s1)), fmax(fabs(y[i].s2), fabs(y[i].s3))));
     } else {
-      y[i] = 0;
+      y[i] = (float4)(0.0f);
     }
   }
   am = wg_max(am, tmp);
-  QUANT_ROW_I8(VPT_Q, bf16f(y[i]), Q_N, xq, xs, xsum, Mp);
+  QUANT_ROW_I8_V4(VPT4_Q, y[i], Q_N, xq, xs, xsum, Mp);
 }
 #else
 __kernel void muse_gate_q_tab(__global const ushort* restrict o, __global const ushort* restrict g,
@@ -452,35 +535,50 @@ __kernel void muse_post_add_q(__global const PART_T* restrict part, uint ns, __g
                               __global ushort* restrict h, __global const float* restrict next,
                               __global char* restrict xq, __global float* restrict xs, __global float* restrict xsum,
                               uint Mp) {
+  (void)ns;
   __local float tmp[WG];
-  __local int gsum[VPT_H * 16];
+  __local int gsum[VPT4_H * 16];
   const uint m = get_group_id(1), l = get_local_id(0);
-  float a[VPT_H], ss = 0.0f;
-  for (uint i = 0; i < VPT_H; ++i) {
-    const uint k = l + i * WG;
-    a[i] = k < HIDDEN ? lin_out(part, ns, HIDDEN, m, k) : 0.0f;
-    ss += a[i] * a[i];
+  __global const ushort* restrict pr = part + (size_t)m * HIDDEN;
+  __global ushort* restrict hr = h + (size_t)m * HIDDEN;
+  float4 a[VPT4_H];
+  float ss = 0.0f;
+  for (uint i = 0; i < VPT4_H; ++i) {
+    const uint k = i * (4u * WG) + l * 4u;
+    if (k < HIDDEN) {
+      const ushort4 pv = vload4(0, pr + k);
+      a[i] = (float4)(bf16f(pv.s0), bf16f(pv.s1), bf16f(pv.s2), bf16f(pv.s3));
+      ss += a[i].s0 * a[i].s0 + a[i].s1 * a[i].s1 + a[i].s2 * a[i].s2 + a[i].s3 * a[i].s3;
+    } else {
+      a[i] = (float4)(0.0f);
+    }
   }
   const float ra = 1.0f / sqrt(wg_sum(ss, tmp) / (float)HIDDEN + POST_EPS);
   ss = 0.0f;
-  for (uint i = 0; i < VPT_H; ++i) {
-    const uint k = l + i * WG;
+  for (uint i = 0; i < VPT4_H; ++i) {
+    const uint k = i * (4u * WG) + l * 4u;
     if (k < HIDDEN) {
-      const size_t at = (size_t)m * HIDDEN + k;
-      a[i] = rf(bf16f(h[at]) + rf(a[i] * ra * post[k]));
-      h[at] = rne_bf16(a[i]);
-      ss += a[i] * a[i];
+      const ushort4 hv = vload4(0, hr + k);
+      const float4 pw = vload4(0, post + k);
+      a[i] = (float4)(rf(bf16f(hv.s0) + rf(a[i].s0 * ra * pw.s0)), rf(bf16f(hv.s1) + rf(a[i].s1 * ra * pw.s1)),
+                      rf(bf16f(hv.s2) + rf(a[i].s2 * ra * pw.s2)), rf(bf16f(hv.s3) + rf(a[i].s3 * ra * pw.s3)));
+      vstore4((ushort4)(rne_bf16(a[i].s0), rne_bf16(a[i].s1), rne_bf16(a[i].s2), rne_bf16(a[i].s3)), 0, hr + k);
+      ss += a[i].s0 * a[i].s0 + a[i].s1 * a[i].s1 + a[i].s2 * a[i].s2 + a[i].s3 * a[i].s3;
     }
   }
   const float rh = 1.0f / sqrt(wg_sum(ss, tmp) / (float)HIDDEN + RMS_EPS);
   float am = 0.0f;
-  for (uint i = 0; i < VPT_H; ++i) {
-    const uint k = l + i * WG;
-    a[i] = k < HIDDEN ? rf(a[i] * rh * next[k]) : 0.0f;
-    am = fmax(am, fabs(a[i]));
+  for (uint i = 0; i < VPT4_H; ++i) {
+    const uint k = i * (4u * WG) + l * 4u;
+    if (k < HIDDEN) {
+      const float4 nw = vload4(0, next + k);
+      a[i] = (float4)(rf(a[i].s0 * rh * nw.s0), rf(a[i].s1 * rh * nw.s1),
+                      rf(a[i].s2 * rh * nw.s2), rf(a[i].s3 * rh * nw.s3));
+      am = fmax(am, fmax(fmax(fabs(a[i].s0), fabs(a[i].s1)), fmax(fabs(a[i].s2), fabs(a[i].s3))));
+    }
   }
   am = wg_max(am, tmp);
-  QUANT_ROW_I8(VPT_H, a[i], HIDDEN, xq, xs, xsum, Mp);
+  QUANT_ROW_I8_V4(VPT4_H, a[i], HIDDEN, xq, xs, xsum, Mp);
 }
 #else
 __kernel void muse_post_add_q(__global const PART_T* restrict part, uint ns, __global const float* restrict post,
@@ -643,31 +741,33 @@ __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void muse_swiglu_q_tab(__global const PART_T* restrict part, __global const float* restrict silu_tab,
                                 __global char* restrict xq, __global float* restrict xs,
                                 __global float* restrict xsum, uint Mp) {
+  (void)silu_tab;
   __local float tmp[16];
-  __local int gsum[VPT_I * 16];
+  __local int gsum[VPT4_I * 16];
   const uint m = get_group_id(1), l = get_local_id(0);
-  ushort y[VPT_I];
+  __global const ushort* restrict gt_r = part + (size_t)m * (2 * INTER);
+  __global const ushort* restrict up_r = gt_r + INTER;
+  ushort4 y[VPT4_I];
   float am = 0.0f;
-  const size_t row_off = (size_t)m * (2 * INTER);
-  for (uint i = 0; i < VPT_I; ++i) {
-    const uint k = l + i * WG;
+  for (uint i = 0; i < VPT4_I; ++i) {
+    const uint k = i * (4u * WG) + l * 4u;
     if (k < INTER) {
-#if PART_BF16
-      const ushort gu = part[row_off + k];
-      const float up = bf16f(part[row_off + INTER + k]);
-#else
-      const ushort gu = rne_bf16(part[row_off + k]);
-      const float up = rf(part[row_off + INTER + k]);
-#endif
-      const ushort yu = rne_bf16(silu_tab[gu] * up);
-      y[i] = yu;
-      am = fmax(am, fabs(bf16f(yu)));
+      const ushort4 gv = vload4(0, gt_r + k);
+      const ushort4 uv = vload4(0, up_r + k);
+      const float g0 = bf16f(gv.s0), g1 = bf16f(gv.s1), g2 = bf16f(gv.s2), g3 = bf16f(gv.s3);
+      const ushort y0 = rne_bf16(g0 * fast_sig(g0) * bf16f(uv.s0));
+      const ushort y1 = rne_bf16(g1 * fast_sig(g1) * bf16f(uv.s1));
+      const ushort y2 = rne_bf16(g2 * fast_sig(g2) * bf16f(uv.s2));
+      const ushort y3 = rne_bf16(g3 * fast_sig(g3) * bf16f(uv.s3));
+      y[i] = (ushort4)(y0, y1, y2, y3);
+      am = fmax(am, fmax(fmax(fabs(bf16f(y0)), fabs(bf16f(y1))), fmax(fabs(bf16f(y2)), fabs(bf16f(y3)))));
     } else {
-      y[i] = 0;
+      y[i] = (ushort4)(0);
     }
   }
   am = wg_max(am, tmp);
-  QUANT_ROW_I8(VPT_I, bf16f(y[i]), INTER, xq, xs, xsum, Mp);
+  QUANT_ROW_I8_V4(VPT4_I, (float4)(bf16f(y[i].s0), bf16f(y[i].s1), bf16f(y[i].s2), bf16f(y[i].s3)),
+                  INTER, xq, xs, xsum, Mp);
 }
 #else
 __kernel void muse_swiglu_q_tab(__global const PART_T* restrict part, __global const float* restrict silu_tab,
