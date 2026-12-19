@@ -40,7 +40,7 @@ LinearCfg linear_cfg(MuseLinearId id) {
   return {4, false};
 }
 
-constexpr uint32_t kRing = 8192, kSlidingTgt = 34, kFullTgt = 128, kArgmaxGroups = (202048 + 1023) / 1024;
+constexpr uint32_t kRing = 8192, kSlidingTgt = 34, kFullTgt = 256, kArgmaxGroups = (202048 + 1023) / 1024;
 
 std::string slurp(const std::string& path) {
   std::ifstream f(path);
@@ -424,7 +424,7 @@ void MuseEngine::record(l0::CmdList& L, Prof* prof) {
     L.launch(k, gx, gy, 1, prof ? prof->next(fam) : nullptr);
   };
   const std::string prep_s = "muse_prep_M1_W2048_R8192", prep_g = "muse_prep_M1_W0";
-  const std::string attn_s = "muse_attn_M1_T34_Q32KV2_W2048_R8192", attn_g = "muse_attn_M1_T128_Q32KV2_F";
+  const std::string attn_s = "muse_attn_M1_T34_Q32KV2_W2048_R8192", attn_g = "muse_attn_M1_T256_Q32KV2_F";
   const size_t H = d_.hidden;
   auto norm_at = [&](uint32_t l, int j) { return static_cast<char*>(layers_[l].norms->ptr()) + size_t(j) * H * 4; };
   auto tap = [&](uint32_t i) {

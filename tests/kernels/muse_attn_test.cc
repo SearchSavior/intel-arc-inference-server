@@ -123,8 +123,8 @@ int main() {
   std::normal_distribution<float> nd(0.0f, 1.0f);
   size_t bad = 0;
   for (const Case c : {Case{true, 9000}, Case{true, 700}, Case{false, 3000}}) {
-    const uint32_t tgt = c.sliding ? 34 : 128;
-    const std::string sfx = c.sliding ? "T34_Q32KV2_W2048_R8192" : "T128_Q32KV2_F";
+    const uint32_t tgt = c.sliding ? 34 : 256;
+    const std::string sfx = c.sliding ? "T34_Q32KV2_W2048_R8192" : "T256_Q32KV2_F";
     const uint32_t rows = c.sliding ? RING : c.pos + 1, lo = c.sliding && c.pos + 1 > WINDOW ? c.pos + 1 - WINDOW : 0;
     // q: bf16 (head norm x 3.87 makes them O(4)); K, V: bf16 of unit scale
     std::vector<uint16_t> qv(QH * HD);

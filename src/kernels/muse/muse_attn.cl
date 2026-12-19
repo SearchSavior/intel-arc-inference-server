@@ -57,9 +57,6 @@
 #define NKA (KT / 16)          /* 2 key-atoms per tile */
 #define DEC_SGS (GQA / 8)      /* 2 sub-groups per work-group */
 #define WG HD                  /* 128 for reduce */
-#if TGT > WG
-#error "muse_attn: TGT must not exceed reduce WG (128)"
-#endif
 #define SSCALE 0.08838834764831845f   /* 1 / sqrt(128) */
 
 #include "bf16.h"
@@ -110,9 +107,8 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
                                __global const uint* restrict kv_k, __global const uint* restrict kv_v,
                                __global const uint* restrict kv_so, __global float* restrict attn_acc,
                                __global float2* restrict attn_ms) {
-  __local uint smem_k[NKA][NDA][8][16];
-  __local uint smem_v[NKA][NDA][8][16];
-  __local uint smem_vso[NKA][4][16];
+  // Single shared 8 KB SLM buffer for K then V (8,192 B/WG -> 16 WGs/Xe-core = 32/32 thread slots).
+  __local uint smem_kv[NKA][NDA][8][16];
 #endif
   const uint j = get_group_id(0);
   const uint blk = get_group_id(1);
@@ -181,12 +177,14 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
         }
       }
 #else
-      // Cooperative 2-SG dequant of 32 keys into 8 KB smem_k (block_write8 / block_read8: 1 SLM message per DPAS).
+      // Cooperative 2-SG dequant of 32 keys into shared 8 KB smem_kv (block_write8 / block_read8).
+      uint vso[4];
+      if (t0 > bstart) barrier(CLK_LOCAL_MEM_FENCE);
       {
         uint so[8];
         intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
             (__global void*)kv_so, so_w, rows_h, so_p, (int2)((int)(j * 8u), (int)(kr + 16u * sg)), so);
-        intel_sub_group_block_write4(&smem_vso[sg][0][0], (uint4)(so[4], so[5], so[6], so[7]));
+        vso[0] = so[4]; vso[1] = so[5]; vso[2] = so[6]; vso[3] = so[7];
         float ks[4], ko[4];
 #pragma unroll
         for (uint g = 0; g < 4u; ++g) {
@@ -206,7 +204,7 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
                                        dq_pair(w0, 16u, o_, s), dq_pair(w0, 24u, o_, s),
                                        dq_pair(w1, 0u, o_, s), dq_pair(w1, 8u, o_, s),
                                        dq_pair(w1, 16u, o_, s), dq_pair(w1, 24u, o_, s));
-            intel_sub_group_block_write8(&smem_k[sg][kk][0][0], kvec);
+            intel_sub_group_block_write8(&smem_kv[sg][kk][0][0], kvec);
           }
         }
       }
@@ -215,7 +213,7 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
       for (uint kk = 0; kk < NDA; ++kk) {
 #pragma unroll
         for (uint b = 0; b < NKA; ++b) {
-          const uint8 kb = intel_sub_group_block_read8((__local const uint*)&smem_k[b][kk][0][0]);
+          const uint8 kb = intel_sub_group_block_read8((__local const uint*)&smem_kv[b][kk][0][0]);
           sacc[b] = intel_sub_group_bf16_bf16_matrix_mad_k16(qa[kk], as_int8(kb), sacc[b]);
         }
       }
@@ -285,16 +283,16 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
           }
       }
 #else
-      // Cooperative 2-SG dequant of 32 keys of V into 8 KB smem_v (VNNI-packed via shuffle_xor(1) for block_read8).
+      // Cooperative 2-SG dequant of 32 keys of V into shared 8 KB smem_kv (VNNI-packed via shuffle_xor(1)).
+      barrier(CLK_LOCAL_MEM_FENCE);
       {
         const bool odd = (l & 1u) != 0u;
         for (uint h = 0; h < 2u; ++h) {
           uint vw[8];
           intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
               (__global void*)kv_v, kq_w, rows_h, kq_p, (int2)((int)(j * 16u + h * 8u), (int)(kr + 16u * sg)), vw);
-          const uint2 vso2 = intel_sub_group_block_read2((__local const uint*)&smem_vso[sg][h * 2u][0]);
-          const float vs0 = f16_lo(vso2.x), vo0 = f16_hi(vso2.x);
-          const float vs1 = f16_lo(vso2.y), vo1 = f16_hi(vso2.y);
+          const float vs0 = f16_lo(vso[h * 2u]), vo0 = f16_hi(vso[h * 2u]);
+          const float vs1 = f16_lo(vso[h * 2u + 1u]), vo1 = f16_hi(vso[h * 2u + 1u]);
 #pragma unroll
           for (uint dloc = 0; dloc < 4u; ++dloc) {
             const uint dd = h * 4u + dloc;
@@ -308,7 +306,7 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
               const ushort recv = intel_sub_group_shuffle_xor(odd ? a : b_, 1u);
               pv[e] = odd ? ((uint)recv | ((uint)b_ << 16)) : ((uint)a | ((uint)recv << 16));
             }
-            vstore8(vload8(0, pv), 0, &smem_v[sg][dd][0][0] + l * 8u);
+            vstore8(vload8(0, pv), 0, &smem_kv[sg][dd][0][0] + l * 8u);
           }
         }
       }
@@ -317,7 +315,7 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
       for (uint dd = 0; dd < NDA; ++dd) {
 #pragma unroll
         for (uint ks = 0; ks < 2u; ++ks) {
-          const int8 vmat = as_int8(intel_sub_group_block_read8((__local const uint*)&smem_v[ks][dd][0][0]));
+          const int8 vmat = as_int8(intel_sub_group_block_read8((__local const uint*)&smem_kv[ks][dd][0][0]));
           o[dd] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa[ks], vmat, o[dd]);
           o[dd] = intel_sub_group_bf16_bf16_matrix_mad_k16(pl[ks], vmat, o[dd]);
         }
@@ -358,15 +356,15 @@ inline uint reduce_nb(uint pos, uint m) {
 inline float reduce_head(uint h, uint m, uint d, uint nb, __global const float* restrict attn_acc,
                          __global const float2* restrict attn_ms, __local float* hmx, __local float* hsm,
                          __local float* hw) {
-  if (d < nb) {
-    const float2 ms = attn_ms[((size_t)h * TGT + d) * M + m];
-    hmx[d] = ms.x;
-    hsm[d] = ms.y;
+  for (uint b = d; b < nb; b += WG) {
+    const float2 ms = attn_ms[((size_t)h * TGT + b) * M + m];
+    hmx[b] = ms.x;
+    hsm[b] = ms.y;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   float gmx = -INFINITY;
   for (uint b = 0; b < nb; ++b) gmx = fmax(gmx, hmx[b]);
-  if (d < nb) hw[d] = hmx[d] > -INFINITY ? exp(hmx[d] - gmx) : 0.0f;
+  for (uint b = d; b < nb; b += WG) hw[b] = hmx[b] > -INFINITY ? exp(hmx[b] - gmx) : 0.0f;
   barrier(CLK_LOCAL_MEM_FENCE);
   float sm = 0.0f, acc = 0.0f;
   for (uint b = 0; b < nb; ++b) sm = fma(hsm[b], hw[b], sm);
