@@ -88,6 +88,7 @@ the prose prompt where the stepped decode and the golden take 26: a three-way ne
   residual taps against the golden.
 - `src/runtime/muse/muse_sizes.h` + `tests/runtime/muse_plan_test.cc`: host-only VRAM planner across `--prefill-backend l0` / `l0-int8` and `vision_bytes` headroom (`5,696 B/pos` -> full `1,048,576` context fits on one 32 GB B70 at `21.85 GB` `l0` / `21.41 GB` `l0-int8`).
 - Serving (`b70-serve`): `ChatFormat::Kind::Muse` (`src/server/chat_format.{h,cc}`), `MuseOutputStream` (`src/server/toolcall_muse.{h,cc}`, parses `to=self`, `to=commentary`, `to=user`, and `to=NAME` `<atem:function_calls>`), `LoopGuard` Muse branches (`src/server/loop_guard.cc`), `minja` `unique(case_sensitive=...)` + `sort(...)` filters (`third_party/minja/minja.hpp`), `cli::muse::MuseEngineAdapterT` (`src/cli/muse_serve.h`), and `serve_muse` dispatch in `src/cli/b70_serve.cc`. Verified by `template_muse15_test`, `muse_server_test`, `muse_plan_test`, and live `b70-serve` on GPU 1 (`--max-len 8192 --prefill-backend l0-int8` and `--max-len auto` 1M `--prefill-backend l0`: `reasoning_effort`, streaming `enable_thinking: false`, sampled decode, and function tool calling).
+- Vision (`--vision on`): host `MuseGlimmerImageProcessor` (`src/vision/muse_image.{h,cc}`, Lanczos-3 aspect-preserving resize + temporal-duplicated 14x14 patches, verified by `muse_image_test`), GPU 50-layer ViT (`src/runtime/vision/muse_vision_tower.{h,cc}`, `src/kernels/muse/muse_vision.cl`, `vis_ln_1536`, `vis_flash_attn_hd96` `RB=1 KT=64`, zero register spills; keeps shard-4 `int4_affine gs=32` / `int8_symmetric gs=32` weights in VRAM at 1.58 GB and dequantizes per linear into a 27.5 MB bf16 slab, 2.08 GB total at default `--vision-max-pixels 4194304`), `MuseEngine::set_media` splicing into `pf_h_`, `cli::MuseVisionSide` (`src/cli/muse_vision_side.h`), and `<|image_start|>`/`<|image_end|>` wrap expansion in `src/server/images.{h,cc}`. Verified against PyTorch CPU oracle (`6x8`: `cos_sim=0.999016` in 24.6 ms; `34x36` multi-window: GPU bf16 vs CPU fp32 `cos_sim=0.989343`, beating PyTorch CPU bf16 `0.988455`, in 83.3 ms) and live `b70-serve --vision on --max-len auto --prefill-backend l0-int8` on GPU 1 (full 1M context + 2.08 GB vision tower on 1 card; geometric shapes 114.2 ms encode, multi-window OCR `"ARC B70"` 80.3 ms encode).
 - `tests/runtime/muse_decode_test.cc`: the whole model. `muse_decode_test <snapshot> <ids> [gen] [expected ids]`;
   `MUSE_STEPPED=1`, `MUSE_GOLDEN=<golden.safetensors>`, `MUSE_PROFILE=1` (runs `profile_step` after `generate()`).
 
@@ -161,8 +162,8 @@ Performance items 1–5 (decode post-add, DPAS decode attention + fused reduce/g
 attention / bf16 partials / LUTs / short-chunk direct FQ4 GEMM, and packed 320 B/pos 4-bit global K/V) are complete.
 Remaining work:
 
-1. **Vision (`--vision on`).** Muse 1.5's 50-layer ViT (`model-00004-of-00004.safetensors`, `int4_affine gs=32` + `int8_symmetric gs=32`, `vision_adapter`, `vision_projection`), host `MuseGlimmerImageProcessor` (`src/vision/muse_image.{h,cc}`), GPU vision tower (`src/runtime/vision/muse_vision_tower.{h,cc}`), `MuseEngine::set_media` splicing over `<|patch|>` (id `200092`), and `b70-serve --vision on` wiring.
-2. **Docs and multi-card.** README row, `docs/03-models.md`, `docs/17-running-models.md`, and `tp` / `pp` if needed.
+1. **Multi-card and prefix cache.** Prefix-cache snapshot hooks on `MuseEngine` and `tp` / `pp` two-card modes if needed.
+2. **Benchmarks and docs.** BetterBench scores in `README.md` / `docs/benchmarks.md`, plus `docs/03-models.md` and `docs/17-running-models.md` entries.
 
 ## Running things on this machine
 

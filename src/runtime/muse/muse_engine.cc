@@ -571,7 +571,14 @@ void MuseEngine::record(l0::CmdList& L, Prof* prof) {
   L.close();
 }
 
-void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* prof) {
+void MuseEngine::set_media(std::shared_ptr<const PromptMedia> m) {
+  if (m && (!m->pos.empty() || m->shift != 0))
+    throw std::invalid_argument("muse: PromptMedia must carry 1D image rows only (no M-RoPE positions)");
+  media_ = std::move(m);
+}
+
+void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* prof,
+                              const std::vector<MediaSlice>& media_slices) {
   auto launch = [&](l0::Kernel& k, const std::string& fam, uint32_t gx, uint32_t gy, uint32_t gz = 1) {
     L.launch(k, gx, gy, gz, prof ? prof->next(fam) : nullptr);
   };
@@ -658,6 +665,12 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
   emb.arg_ptr(3, emb_offset_->ptr());
   emb.arg_ptr(4, pf_h_->ptr());
   launch(emb, "embed + norm", 1, C);
+  if (!media_slices.empty()) {
+    for (const MediaSlice& ms : media_slices) {
+      L.copy(static_cast<char*>(pf_h_->ptr()) + size_t(ms.chunk_row) * H * 2,
+             static_cast<const char*>(media_stage_->ptr()) + ms.stage_off, ms.bytes);
+    }
+  }
   l0::Kernel& nq = kernel(use_w4a8 ? prep_i8 : prep_s, "muse_norm_q");
   nq.group_size(512);
   nq.arg_ptr(0, pf_h_->ptr());
@@ -863,9 +876,40 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds, 
     c.pos = c0;
     c.n_active = C;
     imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
+    std::vector<MediaSlice> media_slices;
+    if (media_ && !media_->rows.empty()) {
+      size_t total_bytes = 0;
+      for (const PromptMedia::Rows& img : media_->rows) {
+        if (img.bf16.size() % d_.hidden != 0)
+          throw std::invalid_argument("muse: image feature buffer is not a multiple of hidden_size");
+        const uint32_t img_rows = uint32_t(img.bf16.size() / d_.hidden);
+        const uint32_t a = std::max(c0, img.at);
+        const uint32_t b = std::min(c0 + C, img.at + img_rows);
+        if (a < b) {
+          const size_t bytes = size_t(b - a) * d_.hidden * 2;
+          media_slices.push_back({a - c0, total_bytes, bytes});
+          total_bytes += bytes;
+        }
+      }
+      if (total_bytes > 0) {
+        if (!media_stage_ || media_stage_->size() < total_bytes)
+          media_stage_ = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Host, total_bytes);
+        size_t idx = 0;
+        for (const PromptMedia::Rows& img : media_->rows) {
+          const uint32_t img_rows = uint32_t(img.bf16.size() / d_.hidden);
+          const uint32_t a = std::max(c0, img.at);
+          const uint32_t b = std::min(c0 + C, img.at + img_rows);
+          if (a < b) {
+            const MediaSlice& ms = media_slices[idx++];
+            std::memcpy(static_cast<char*>(media_stage_->ptr()) + ms.stage_off,
+                        img.bf16.data() + size_t(a - img.at) * d_.hidden, ms.bytes);
+          }
+        }
+      }
+    }
     l0::CmdList L = l0::CmdList::regular(ctx_);
     std::unique_ptr<Prof> prof = profile ? std::make_unique<Prof>(ctx_, 8192) : nullptr;
-    record_chunk(L, c0, C, prof.get());
+    record_chunk(L, c0, C, prof.get(), media_slices);
     L.close();
     q_.execute(L, &fence_);
     fence_.wait();

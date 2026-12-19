@@ -51,6 +51,7 @@
 #include "cli/spec_args.h"
 #include "cli/serve_adapters.h"
 #include "cli/inkling_vision_side.h"   // --vision: Inkling 2 Mini's image input
+#include "cli/muse_vision_side.h"      // --vision: Muse Glimmer 1.5's image input
 #include "cli/vision_side.h"           // --vision: the Qwen family's image input
 #include "common/json.h"
 #include "kernels/dflash_kernels.h"   // the Flash-Next drafter's candidate count
@@ -592,14 +593,30 @@ int serve_muse(const std::string& path, const Flags& f, server::Options options)
   if (f.max_num_seqs.value > 1)
     throw std::runtime_error("--max-num-seqs " + std::to_string(f.max_num_seqs.value) +
                              ": Muse Glimmer 1.5 currently serves one request at a time (--max-num-seqs 1)");
-  if (f.vision != "off")
-    throw std::runtime_error("--vision " + f.vision + ": Muse Glimmer 1.5 vision tower is not wired yet (use --vision off)");
+  if (f.vision_min_pixels.given)
+    throw std::runtime_error("--vision-min-pixels: Muse Glimmer 1.5's image processor preserves aspect ratio under "
+                             "--vision-max-pixels with no min_pixels floor; drop the flag");
   runtime::PrefillBackend backend = runtime::PrefillBackend::L0;
   if (f.prefill_backend.given && !runtime::parse_prefill_backend(f.prefill_backend.value, backend))
     throw std::runtime_error("--prefill-backend expects l0 or l0-int8, got '" + f.prefill_backend.value + "'");
   const bool pf_w4a8 = backend == runtime::PrefillBackend::L0Int8;
   const std::string snapshot_dir = loader::resolve_snapshot(path);
-  const model::Muse15Desc desc = model::muse15_desc(loader::read_json(snapshot_dir + "config.json"));
+  const common::json::Value cfg_json = loader::read_json(snapshot_dir + "config.json");
+  const model::Muse15Desc desc = model::muse15_desc(cfg_json);
+  std::string vision_dir;
+  size_t vision_bytes = 0;
+  uint32_t image_token_id = 0;
+  if (f.vision != "off") {
+    vision_dir = f.vision == "on" ? snapshot_dir : loader::resolve_snapshot(f.vision);
+    if (!runtime::vision::has_muse_vision(vision_dir))
+      throw std::runtime_error("--vision " + f.vision + ": " + vision_dir + " has no Muse Glimmer vision tower");
+    cli::MuseVisionSide::check_width("--vision " + f.vision, vision_dir, desc.hidden);
+    const auto* itok = cfg_json.find("image_token_id");
+    if (!itok || !itok->is_number())
+      throw std::runtime_error(snapshot_dir + "config.json has no image_token_id");
+    image_token_id = uint32_t(itok->num());
+    vision_bytes = cli::MuseVisionSide::planned_bytes(vision_dir, f.vision_max_pixels.value);
+  }
   const cli::MaxLenArg length = cli::parse_max_len(f.max_len);
   cli::check_before_load(length, desc.trained_max_len, false);
   const size_t reserve = size_t(runtime::kDefaultReserveGb * 1e9);
@@ -609,14 +626,30 @@ int serve_muse(const std::string& path, const Flags& f, server::Options options)
   if (tokenizer.vocab_used() != desc.vocab)
     throw std::runtime_error("tokenizer.json defines " + std::to_string(tokenizer.vocab_used()) +
                              " ids; Muse Glimmer 1.5 expects " + std::to_string(desc.vocab));
+  std::pair<uint32_t, uint32_t> vision_wrap{0, 0};
+  if (!vision_dir.empty()) {
+    const auto s_ids = tokenizer.encode_prompt("<|image_start|>");
+    const auto e_ids = tokenizer.encode_prompt("<|image_end|>");
+    if (s_ids.size() != 1 || e_ids.size() != 1)
+      throw std::runtime_error("tokenizer.json must define single special tokens <|image_start|> and <|image_end|>");
+    vision_wrap = {s_ids[0], e_ids[0]};
+  }
   TemplateAdapter chat_template(snapshot_dir);
   (void)cli::hardware_gate();
   l0::Context d0(cli::active_pair[0]);
-  const uint32_t max_len =
-      runtime::muse::served_max_len(desc, d0.memory_bytes(), reserve, length.is_auto, length.value, pf_w4a8);
+  const uint32_t max_len = runtime::muse::served_max_len(desc, d0.memory_bytes(), reserve, length.is_auto, length.value,
+                                                         pf_w4a8, vision_bytes);
   runtime::muse::MuseEngine engine(d0, snapshot_dir, max_len, /*taps=*/false, pf_w4a8);
   std::print(stderr, "load: {:.2f} s ({:.2f} GB text weights, 1 card)\n", engine.load_seconds(),
              double(engine.weight_bytes()) / 1e9);
+  std::shared_ptr<cli::MuseVisionSide> vision;
+  if (!vision_dir.empty()) {
+    vision = std::make_shared<cli::MuseVisionSide>(d0, vision_dir, image_token_id, vision_wrap,
+                                                   f.vision_max_pixels.value);
+    std::print(stderr, "vision: Muse Glimmer tower loaded ({:.2f} GB on card 0, max_pixels {:d})\n",
+               double(vision->device_bytes()) / 1e9, f.vision_max_pixels.value);
+    options.vision = vision;
+  }
   cli::muse::MuseEngineAdapterT<runtime::muse::MuseEngine> adapter(engine, desc.vocab);
   options.chat_format = server::ChatFormat::muse();
   options.eos_ids = eos;
@@ -627,8 +660,9 @@ int serve_muse(const std::string& path, const Flags& f, server::Options options)
   std::print(stderr, "b70-serve: {} on http://{}:{:d}, Muse Glimmer 1.5 ({} chat format), 1 card, max_len {:d}, eos ",
              options.served_model.c_str(), options.host.c_str(), options.port, options.chat_format.name(), max_len);
   print_eos(eos);
-  std::print(stderr, ", prefill {} (chunk {:d}), kv cache 4-bit global / bf16 sliding\n",
-             pf_w4a8 ? "l0-int8 (W4A8)" : "l0 (bf16)", runtime::muse::MuseEngine::kPfC);
+  std::print(stderr, ", prefill {} (chunk {:d}), kv cache 4-bit global / bf16 sliding{}\n",
+             pf_w4a8 ? "l0-int8 (W4A8)" : "l0 (bf16)", runtime::muse::MuseEngine::kPfC,
+             vision ? ", vision on" : "");
   return listen_until_stopped(server, options);
 }
 

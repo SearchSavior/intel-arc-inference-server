@@ -17,6 +17,7 @@
 #include "loader/muse15_layout.h"
 #include "loader/muse15_repack.h"
 #include "model/muse15.h"
+#include "runtime/prompt_media.h"
 
 // Muse Glimmer 1.5's decode on one card, one token a step: the release's checkpoint uploaded in its card layout
 // (loader/muse15_layout.h), and ONE captured list a step replays -
@@ -57,8 +58,9 @@ class MuseEngine {
   // One decode step from the device's control block (as generate's), every launch's device time added to its
   // family's row (us).
   void profile_step(std::map<std::string, double>& profile);
-  // Resets logical position to 0 for the next request.
+  // Resets logical position to 0 for the next request. Keeps media_ (cleared by set_media(nullptr)).
   void reset() { pos_ = 0; }
+  void set_media(std::shared_ptr<const PromptMedia> m);
   uint32_t position() const { return pos_; }
   uint32_t max_len() const { return max_len_; }
   // The last step's soft-capped fp32 logits.
@@ -89,8 +91,13 @@ class MuseEngine {
   l0::Kernel& kernel(const std::string& bin, const char* entry);
   struct Prof;
   void gemv(l0::CmdList& list, Linear& w, const void* x, Prof* prof, const char* fam);
+  struct MediaSlice {
+    uint32_t chunk_row;
+    size_t stage_off;
+    size_t bytes;
+  };
   void record(l0::CmdList& L, Prof* prof);
-  void record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* prof);
+  void record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* prof, const std::vector<MediaSlice>& media_slices);
 
   l0::Context& ctx_;
   l0::Queue q_;
@@ -114,6 +121,8 @@ class MuseEngine {
   // attention's output - each kPfC rows - and one linear's bf16 weights
   std::unique_ptr<l0::Mem> pf_ids_, pf_h_, pf_xq_, pf_part_, pf_q_, pf_g_, pf_attn_, pf_w_, pf_wk_, pf_wv_, pf_silu_tab_,
       pf_sig_tab_, pf_xq_i8_, pf_xs_, pf_xsum_;
+  std::shared_ptr<const PromptMedia> media_;
+  std::unique_ptr<l0::Mem> media_stage_;
   bool pf_w4a8_ = false;
   std::map<std::string, std::unique_ptr<l0::Module>> mods_;
   std::map<std::string, l0::Kernel> kers_;

@@ -5690,6 +5690,15 @@ add_executable(muse_plan_test runtime/muse_plan_test.cc)
 target_include_directories(muse_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(muse_plan_test PRIVATE b70_muse_model)
 add_test(NAME muse_plan_test COMMAND muse_plan_test)
+
+add_executable(muse_vision_test runtime/muse_vision_test.cc)
+target_include_directories(muse_vision_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse_vision_test PRIVATE b70_vision_tower b70_l0)
+b70_target_kernel_dir(muse_vision_test)
+add_dependencies(muse_vision_test kernel_vis_ln_1536 kernel_vis_flash_attn_hd96 kernel_muse_vision
+                 kernel_vis_epi_bias kernel_vis_epi_resid kernel_vis_epi_gelu_erf kernel_pf_gemm_T0_B16)
+add_test(NAME muse_vision_test COMMAND muse_vision_test)
+set_tests_properties(muse_vision_test PROPERTIES LABELS muse_gpu)
 # the host-RAM expert on the CPU (src/cpu): AVX2 (and AVX-512 where present) against the scalar fp32 twin. Host only.
 add_executable(cpu_expert_test cpu/cpu_expert_test.cc)
 target_include_directories(cpu_expert_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests/cpu)
@@ -5728,6 +5737,11 @@ target_include_directories(inkling_image_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${
 target_link_libraries(inkling_image_test PRIVATE b70_vision)
 add_test(NAME inkling_image_test COMMAND inkling_image_test ${CMAKE_SOURCE_DIR}/tests/vision/inkling_fixtures
          ${CMAKE_SOURCE_DIR}/tests/vision/fixtures)
+
+add_executable(muse_image_test vision/muse_image_test.cc)
+target_include_directories(muse_image_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse_image_test PRIVATE b70_vision)
+add_test(NAME muse_image_test COMMAND muse_image_test)
 
 # ==== Qwen4-35B-A3B's vision tower (label vision) ==== (begin) ====
 # The tower on the card against transformers' Qwen4MoeVisionModel on the CPU: the oracle's cases under
@@ -5851,7 +5865,7 @@ set(B70_HOST_TESTS
   vram_bars_test
   dflash_variant_names_test dspark_names_test flash_next_dflash_names_test inkling2_dflash_names_test
   qwen38_tp_names_test qwen4_moe_dflash_names_test qwen4exp_mtp_names_test qwen4exp_pf_variant_names_test
-  image_test images_server_test images_test inkling_image_test inkling_vision_plan_test qwen4_vision_plan_test
+  image_test images_server_test images_test inkling_image_test muse_image_test inkling_vision_plan_test qwen4_vision_plan_test
   qwen_vision_plan_test vision_side_test cli_reject_serve_d1_vision cli_reject_serve_qwen4_moe_vision_missing
   cli_reject_serve_qwen4exp_vision_missing cli_reject_serve_qwen4exp_vision_no_tower
   cli_reject_serve_qwen4exp_vision_on_no_tower

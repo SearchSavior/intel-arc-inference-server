@@ -220,6 +220,27 @@ int main(int argc, char** argv) {
     CHECK_EQ(response->status, 400);
   }
 
+  // 5. Image pad expansion with Muse <|image_start|> / <|image_end|> wrap tokens.
+  {
+    const uint32_t kPad = 200092, kStart = 200080, kEnd = 200081;
+    const std::vector<uint32_t> prompt = {10, 20, kPad, 30};
+    const auto padded = server::expand_pads(prompt, {4}, kPad, {kStart, kEnd});
+    const std::vector<uint32_t> want_ids = {10, 20, kStart, kPad, kPad, kPad, kPad, kEnd, 30};
+    CHECK(padded == want_ids);
+
+    server::VisionIface::Image im;
+    im.grid_t = 1;
+    im.grid_h = 4;
+    im.grid_w = 4;
+    im.digest.fill(0x5a);
+    im.features = std::make_shared<const std::vector<uint16_t>>(4 * 8, uint16_t(0x3f80));
+    const server::ImagePrompt ip = server::expand_inkling_images(prompt, {im}, kPad, 2, {kStart, kEnd});
+    CHECK(ip.ids == want_ids);
+    CHECK(ip.media && ip.media->pos.empty() && ip.media->shift == 0);
+    CHECK_EQ(ip.media->rows.size(), size_t(1));
+    CHECK_EQ(ip.media->rows[0].at, 3u);  // index 3 = first <|patch|> right after <|image_start|>
+  }
+
   std::puts("muse_server_test OK");
   return 0;
 }

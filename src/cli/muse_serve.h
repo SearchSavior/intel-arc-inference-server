@@ -36,6 +36,8 @@ struct MuseEngineAdapterT : server::EngineIface {
     rng_seeded_ = false;
   }
 
+  void set_media(std::shared_ptr<const runtime::PromptMedia> m) override { eng.set_media(std::move(m)); }
+
   void prefill(const std::vector<uint32_t>& ids) override {
     rng_seeded_ = false;
     next_ = eng.prefill(ids);
