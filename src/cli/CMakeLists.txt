@@ -24,6 +24,13 @@ get_property(PF_KERNELS DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels/prefill
              PROPERTY BUILDSYSTEM_TARGETS)
 add_dependencies(b70-decode ${ALL_KERNELS} ${PF_KERNELS})
 
+# b70-visiond: the vision sidecar daemon (docs/19-vision-sidecar.md). No tokenizer: it is the socket,
+# the handshake and - with --model - the tower and preprocess the text process deliberately does not run.
+add_executable(b70-visiond b70_visiond.cc)
+target_include_directories(b70-visiond PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(b70-visiond PRIVATE b70_sidecar b70_sidecar_tower)
+add_dependencies(b70-visiond ${B70_VISION_KERNELS})
+
 if(B70_TOKENIZER_ENABLED)
   add_executable(b70-serve b70_serve.cc)
   target_include_directories(b70-serve PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -64,9 +71,9 @@ if(TARGET b70-serve)
 endif()
 
 # and image input (src/cli/vision_side.h, inkling_vision_side.h): the host preprocess (b70_vision) and the tower on
-# card 0.
+# card 0; --vision-sidecar (docs/19-vision-sidecar.md) adds the client and the spawn rules around the daemon.
 if(TARGET b70-serve)
-  target_link_libraries(b70-serve PRIVATE b70_vision b70_vision_tower)
+  target_link_libraries(b70-serve PRIVATE b70_vision b70_vision_tower b70_sidecar)
   add_dependencies(b70-serve ${B70_VISION_KERNELS})
 endif()
 

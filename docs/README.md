@@ -26,6 +26,7 @@ decided each design.
 | [08-decode-vs-prefill.md](08-decode-vs-prefill.md) | why writing tokens (decode) and reading a prompt (prefill) want opposite kernels, and how the prefill design was chosen |
 | [11-tokenizer-and-chat-template.md](11-tokenizer-and-chat-template.md) | text to token ids and back: the tokenizer, the chat template, tool-call parsing, streaming |
 | [13-loader.md](13-loader.md) | from a checkpoint on disk to buffers on the card, every check on the way, and the checkpoint forms accepted |
+| [19-vision-sidecar.md](19-vision-sidecar.md) | the vision encoder in a process of its own: the Unix-socket protocol, its own view of the cards (the sidecar can sit on a different one), and what each failure looks like |
 
 ## The kernels
 

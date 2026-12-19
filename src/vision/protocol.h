@@ -1,0 +1,82 @@
+#pragma once
+// The framing b70-visiond and its client speak (docs/19-vision-sidecar.md): frames over one blocking
+// AF_UNIX stream. Every frame is a 16-byte header and a payload; control payloads are JSON documents,
+// body payloads are raw bytes. Little-endian throughout - a same-host socket, both ends x86-64 today,
+// spelled out so a second host architecture cannot read the frames wrong silently.
+#include <cstdint>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+namespace vision {
+
+// The protocol both ends speak; a mismatch is refused at the handshake, before any pixel travels.
+inline constexpr uint32_t kProtocol = 1;
+
+// 'B', 'V', '1', 0 read little-endian.
+inline constexpr uint32_t kFrameMagic = 0x00315642u;
+
+// A payload past this is a broken or hostile peer, not a big image: bf16 features for a 1080p image
+// are ~10 MB, and the 1 GiB cap sits three orders above the largest request the pixel bounds allow.
+inline constexpr uint32_t kMaxPayload = 1u << 30;
+
+enum Kind : uint8_t {
+  kHelloReq = 1,   // -> {protocol}: each end refuses the other's if the number differs
+  kHelloRes = 2,   // <- {protocol, device, encoder} (client.cc's Handshake)
+  kEncodeReq = 3,  // -> {min_pixels, max_pixels}; the image follows in a kBodyReq frame
+  kBodyReq = 4,    // -> raw encoded-image bytes
+  kEncodeRes = 5,  // <- {digest, grid_t, grid_h, grid_w, tokens, hidden, cache_hit}, or {error} naming why
+  kBodyRes = 6,    // <- bf16 feature rows [tokens][hidden], little-endian
+  kPing = 7,       // -> empty; answered kPong with the same seq
+  kPong = 8,       // <- empty
+  kBye = 9,        // -> empty: the client is done; the daemon keeps listening for the next one
+};
+
+class ProtocolError : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
+// A connected AF_UNIX SOCK_STREAM, owned. One thread drives a connection at a time - the sidecar
+// encodes one image at a time by design, so there is nothing to interleave.
+class Connection {
+ public:
+  explicit Connection(int fd) : fd_(fd) {}
+  ~Connection();
+  // connect(2), naming the path in the error. A daemon not up yet is the caller's problem to retry:
+  // the launcher of b70-visiond decides when the other process may start asking.
+  static int connect_to(const std::string& path);
+
+  void send(uint8_t kind, uint32_t seq, std::span<const uint8_t> payload);
+  void send_json(uint8_t kind, uint32_t seq, const nlohmann::json& body) {
+    const std::string text = body.dump();
+    send(kind, seq, {reinterpret_cast<const uint8_t*>(text.data()), text.size()});
+  }
+  // False on a clean close at a frame boundary; a short or corrupt frame is a ProtocolError.
+  bool recv(class Frame& out);
+  void close();
+
+  Connection(const Connection&) = delete;
+  Connection& operator=(const Connection&) = delete;
+
+ private:
+  int fd_;
+};
+
+struct Frame {
+  uint8_t kind = 0;
+  uint32_t seq = 0;
+  std::vector<uint8_t> payload;
+  // The payload as a JSON document; a body frame's bytes are not, and calling this on one is the
+  // caller mixing up its own protocol. The string_view is load-bearing: nlohmann reads a byte
+  // container itself as CBOR, and these payloads are UTF-8 text.
+  nlohmann::json json() const {
+    return nlohmann::json::parse(std::string_view(reinterpret_cast<const char*>(payload.data()), payload.size()));
+  }
+};
+
+}  // namespace vision

@@ -2489,6 +2489,8 @@ fi
   b70_serve_reject(cli_accept_serve_flags_draft ${B70_NO_MODEL} --spec dflash --draft-model /nonexistent/drafter
     --prefix-cache-gb auto --parallel auto --max-len auto
     EXPECT "not a directory and not an <org>/<name> repo id: /nonexistent/drafter")
+  b70_serve_reject(cli_reject_serve_vision_device_alone ${B70_NO_MODEL} --vision-device 1
+    EXPECT "--vision-device belongs to a sidecar started here")
   add_test(NAME cli_serve_help COMMAND sh -c [==[
 bin=$1
 shift
@@ -2497,7 +2499,7 @@ for f in "$@"; do printf '%s\n' "$out" | grep -qF -- "$f" || { echo "cli_serve_h
 ]==] cli_serve_help $<TARGET_FILE:b70-serve> --spec --spec-max --draft-model --max-num-seqs --max-len --parallel
     --host --port --log-requests --metrics --otlp-traces-endpoint --prefix-cache-gb --prefix-cache-disk --prefix-cache-disk-gb --prefix-split-last
     --layers --kv-cache
-    --prefill-backend --vision --vision-max-pixels --vision-min-pixels --limit-mm-per-prompt)
+    --prefill-backend --vision --vision-max-pixels --vision-min-pixels --vision-sidecar --vision-device --limit-mm-per-prompt)
   # The flag tables (README.md: b70-serve, docs/18-development.md: b70-decode) against both binaries' generated --help:
   # the same flags, the same defaults.
   add_test(NAME cli_readme_flags COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/cli/readme_flags_test.py
@@ -6155,6 +6157,30 @@ add_test(NAME inkling_vision_plan_test COMMAND inkling_vision_plan_test)
 set_tests_properties(inkling_vision_plan_test PROPERTIES LABELS vision)
 # ==== Inkling 2 Mini's vision tower ==== (end) ====
 
+# The vision sidecar (docs/19-vision-sidecar.md): the framing on a socketpair, and the whole daemon
+# round trip over a spawned b70-visiond - --fake, so no card. The daemon's device-handshake check
+# inside vision_sidecar_test runs only where a Level Zero driver answers, and skips itself naming it
+# where none does.
+add_executable(vision_protocol_test vision/protocol_test.cc)
+target_include_directories(vision_protocol_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(vision_protocol_test PRIVATE b70_sidecar)
+add_test(NAME vision_protocol_test COMMAND vision_protocol_test)
+
+add_executable(vision_sidecar_test vision/sidecar_test.cc)
+target_include_directories(vision_sidecar_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(vision_sidecar_test PRIVATE b70_sidecar)
+add_dependencies(vision_sidecar_test b70-visiond)
+add_test(NAME vision_sidecar_test COMMAND vision_sidecar_test $<TARGET_FILE:b70-visiond>)
+
+# The serve-side spawn rules: the mask that does not cross, the daemon that outlives a connecting
+# object, and the owned daemon that does not. Its spawned-daemon checks need a card and skip
+# themselves, naming it, where none is in view.
+add_executable(vision_spawn_test vision/spawn_test.cc)
+target_include_directories(vision_spawn_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(vision_spawn_test PRIVATE b70_sidecar)
+add_dependencies(vision_spawn_test b70-visiond)
+add_test(NAME vision_spawn_test COMMAND vision_spawn_test $<TARGET_FILE:b70-visiond>)
+
 # Host tests: the tests that pass on a machine with no GPU and no B70_DATA, from a build with B70_DEVICE_KERNELS=OFF
 # (no device binary exists there). They carry the `host` label, and the `host_tests` target builds what they run:
 #   cmake -S . -B build -DB70_DEVICE_KERNELS=OFF && cmake --build build --target host_tests && ctest --test-dir build -L host
@@ -6186,7 +6212,7 @@ set(B70_HOST_TESTS
   cli_reject_serve_qwen4exp_seqs_five cli_reject_serve_qwen4exp_seqs_one cli_reject_serve_qwen4exp_seqs_replica
   cli_reject_serve_qwen4exp_tokenizer cli_reject_serve_flash_next_one cli_reject_serve_flash_next_replica
   cli_reject_serve_flash_next_layers_auto cli_reject_serve_replica_no_architecture cli_reject_serve_replica_no_model
-  cli_reject_serve_spec_value cli_reject_tg_with_ids cli_reject_tp_profile
+  cli_reject_serve_spec_value cli_reject_serve_vision_device_alone cli_reject_tg_with_ids cli_reject_tp_profile
   cli_reject_tp_spec cli_reject_turbo_unknown cli_reject_unknown_flag cli_serve_help
   contract_loop_lint contract_loop_test copy_chunks_test
   cpu_expert_q4_test cpu_expert_test ct_loader_test dequant_fixture_test dflash_accept_test
@@ -6212,7 +6238,7 @@ set(B70_HOST_TESTS
   tap_mean_test template_inkling2_test template_kolibri_test toolcall_inkling2_test toolcall_kolibri_test
   toolcall_test trace_test tp_crossing_protocol_test tp_desc_test tp_plan_test tp_protocol_test tp_shapes_test tp_slice_test
   tp_wire_bf16_test trained_context_test update_check_test variant_names_test verify_attn_test verify_m8_names_test
-  vram_bars_test
+  vram_bars_test vision_protocol_test vision_sidecar_test vision_spawn_test
   dflash_variant_names_test dspark_names_test flash_next_dflash_names_test inkling2_dflash_names_test
   qwen38_tp_names_test qwen4_moe_dflash_names_test qwen4exp_mtp_names_test qwen4exp_pf_variant_names_test
   hostile_image_test hostile_image_test_no_webp parallel_for_test
@@ -6285,7 +6311,7 @@ foreach(t IN LISTS B70_HOST_TESTS)
   endif()
 endforeach()
 # What the tests named otherwise run: the cli_* tests drive the shipped binaries, template_<model>_test template_test.
-list(APPEND host_targets b70-decode b70-serve)
+list(APPEND host_targets b70-decode b70-serve b70-visiond)
 if(TARGET template_test)
   list(APPEND host_targets template_test)
 endif()
