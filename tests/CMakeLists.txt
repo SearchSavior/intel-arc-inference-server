@@ -771,7 +771,7 @@ target_link_libraries(muse_decode_test PRIVATE b70_muse_runtime)
 add_dependencies(muse_decode_test ${B70_MUSE_GEMV_KERNELS} kernel_muse_prep_M1_W2048_R8192 kernel_muse_prep_M1_W0
   kernel_muse_attn_M1_T34_Q32KV2_W2048_R8192 kernel_muse_attn_M1_T${ATTN_V2_TGT}_Q32KV2_F kernel_muse_argmax_stage1_M1
   kernel_muse_argmax_stage2 kernel_muse_prep_M4096_W2048_R8192 kernel_muse_prep_M4096_W0
-  kernel_muse_pf_attn_Q32KV2_W2048_R8192 kernel_muse_pf_attn_Q32KV2_F kernel_pf_gemm_T0)
+  kernel_muse_pf_attn_Q32KV2_W2048_R8192 kernel_muse_pf_attn_Q32KV2_F kernel_pf_gemm_T0_B16)
 
 add_executable(gemv_bf16_test kernels/gemv_bf16_test.cc)
 target_include_directories(gemv_bf16_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/tests/kernels)

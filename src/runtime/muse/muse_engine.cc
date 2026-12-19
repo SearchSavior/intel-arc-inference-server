@@ -334,7 +334,7 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
   const std::string flash_s = "muse_pf_attn_Q32KV2_W2048_R8192", flash_g = "muse_pf_attn_Q32KV2_F";
   const uint32_t H = d_.hidden, Mp = (C + 255) / 256 * 256;
   auto norm_at = [&](uint32_t l, int j) { return static_cast<char*>(layers_[l].norms->ptr()) + size_t(j) * H * 4; };
-  // y[Mp][N] fp32 = x[Mp][K] (row pitch lda) x W: the weights made bf16 [K][N], then pf_gemm_T0
+  // y[Mp][N] bf16 = x[Mp][K] (row pitch lda) x W: the weights made bf16 [K][N], then pf_gemm_T0_B16
   auto linear = [&](Linear& w, uint32_t lda, const std::string& name) {
     l0::Kernel& dq = kernel(prep_s, "muse_dequant");
     dq.group_size(256);
@@ -345,7 +345,7 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
     dq.arg(4, w.K);
     dq.arg(5, w.N);
     launch(dq, "dequant " + name, w.N / 256, w.K / 8);
-    l0::Kernel& gm = kernel("pf_gemm_T0", "pf_gemm");
+    l0::Kernel& gm = kernel("pf_gemm_T0_B16", "pf_gemm");
     gm.group_size(512);
     gm.arg_ptr(0, pf_xq_->ptr());
     gm.arg_ptr(1, pf_w_->ptr());
@@ -401,11 +401,12 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
     fa.arg(4, pos);
     fa.arg(5, C);
     launch(fa, sl ? "flash sliding" : "flash global", (C + 3) / 4, d_.kv_heads, 1);
-    l0::Kernel& gq = kernel(prep_s, "muse_gate_q");
+    l0::Kernel& gq = kernel(prep_s, "muse_gate_q_tab");
     gq.group_size(512);
     gq.arg_ptr(0, pf_attn_->ptr());
     gq.arg_ptr(1, pf_g_->ptr());
-    gq.arg_ptr(2, pf_xq_->ptr());
+    gq.arg_ptr(2, pf_sig_tab_->ptr());
+    gq.arg_ptr(3, pf_xq_->ptr());
     launch(gq, "gate", 1, C);
     linear(ly.lin[1], d_.q_n(), "o_proj");
     l0::Kernel& pa = kernel(prep_s, "muse_post_add_q");
@@ -418,10 +419,10 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
     pa.arg_ptr(5, pf_xq_->ptr());
     launch(pa, "post-add + norm", 1, C);
     linear(ly.lin[2], H, "gate|up");
-    l0::Kernel& sw = kernel(prep_s, "muse_swiglu_q");
+    l0::Kernel& sw = kernel(prep_s, "muse_swiglu_q_tab");
     sw.group_size(512);
     sw.arg_ptr(0, pf_part_->ptr());
-    sw.arg(1, one);
+    sw.arg_ptr(1, pf_silu_tab_->ptr());
     sw.arg_ptr(2, pf_xq_->ptr());
     launch(sw, "swiglu", 1, C);
     linear(ly.lin[3], d_.inter, "down");
@@ -441,11 +442,27 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds, 
     pf_h_ = up(nullptr, size_t(kPfC) * d_.hidden * 2);
     pf_xq_ = up(nullptr, size_t(kPfC) * d_.inter * 2);
     imm_.fill(pf_xq_->ptr(), 0u, size_t(kPfC) * d_.inter * 2);
-    pf_part_ = up(nullptr, size_t(kPfC) * 2 * d_.inter * 4);
+    pf_part_ = up(nullptr, size_t(kPfC) * 2 * d_.inter * 2);
     pf_q_ = up(nullptr, size_t(kPfC) * d_.q_n() * 4);
     pf_g_ = up(nullptr, size_t(kPfC) * d_.q_n() * 2);
     pf_attn_ = up(nullptr, size_t(kPfC) * d_.q_n() * 2);
     pf_w_ = up(nullptr, wmax * 2);
+    pf_silu_tab_ = up(nullptr, 65536 * 4);
+    pf_sig_tab_ = up(nullptr, 65536 * 2);
+    {
+      l0::CmdList tab_l = l0::CmdList::regular(ctx_);
+      l0::Kernel& st = kernel("muse_prep_M4096_W2048_R8192", "muse_silu_table");
+      st.group_size(256);
+      st.arg_ptr(0, pf_silu_tab_->ptr());
+      tab_l.launch(st, 256, 1);
+      l0::Kernel& gt = kernel("muse_prep_M4096_W2048_R8192", "muse_sig_table");
+      gt.group_size(256);
+      gt.arg_ptr(0, pf_sig_tab_->ptr());
+      tab_l.launch(gt, 256, 1);
+      tab_l.close();
+      q_.execute(tab_l, &fence_);
+      fence_.wait();
+    }
   }
   const auto t0 = std::chrono::steady_clock::now();
   uint32_t C = 0;

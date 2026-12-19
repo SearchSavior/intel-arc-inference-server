@@ -35,14 +35,24 @@ using common::f32_to_bf16;
 float rf(float f) { return bf16_to_f32(f32_to_bf16(f)); }
 float sigm(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
-// The kernels' sum of v[0..n): work-item l adds v[l], v[l + wg], ... ascending, then the pairwise tree.
+// The kernels' sum of v[0..n): work-item l adds v[l], v[l + wg], ... ascending, then a 32-lane pairwise tree within
+// each sub-group and a pairwise tree across the wg / 32 sub-groups.
 float wg_sum(const std::vector<float>& v, uint32_t wg) {
   std::vector<float> t(wg, 0.0f);
   for (uint32_t l = 0; l < wg; ++l)
     for (size_t k = l; k < v.size(); k += wg) t[l] += v[k];
-  for (uint32_t s = wg / 2; s > 0; s >>= 1)
-    for (uint32_t l = 0; l < s; ++l) t[l] += t[l + s];
-  return t[0];
+  const uint32_t nsg = wg / 32;
+  std::vector<float> s(nsg, 0.0f);
+  for (uint32_t sg = 0; sg < nsg; ++sg) {
+    float lane[32];
+    for (uint32_t i = 0; i < 32; ++i) lane[i] = t[sg * 32 + i];
+    for (uint32_t d = 16; d > 0; d >>= 1)
+      for (uint32_t i = 0; i < d; ++i) lane[i] += lane[i + d];
+    s[sg] = lane[0];
+  }
+  for (uint32_t d = nsg / 2; d > 0; d >>= 1)
+    for (uint32_t i = 0; i < d; ++i) s[i] += s[i + d];
+  return s[0];
 }
 float rstd_of(const std::vector<float>& x, uint32_t wg, float eps) {
   std::vector<float> sq(x.size());
@@ -312,13 +322,30 @@ int main() {
       std::vector<float> y(QN);
       for (uint32_t i = 0; i < QN; ++i) y[i] = rf(rf(sigm(bf16_to_f32(g[i]))) * bf16_to_f32(o[i]));
       void* d_xq = dev.zeros(QN * 2);
+      void* d_o = dev.up(o);
+      void* d_g = dev.up(g);
       l0::Kernel k = mod.kernel("muse_gate_q");
       k.group_size(WG);
-      k.arg_ptr(0, dev.up(o));
-      k.arg_ptr(1, dev.up(g));
+      k.arg_ptr(0, d_o);
+      k.arg_ptr(1, d_g);
       k.arg_ptr(2, d_xq);
       dev.run(k, 1, 1);
-      near_q(dev.down<uint16_t>(d_xq, QN), quant(y), "gate_q");
+      const std::vector<uint16_t> got_g = dev.down<uint16_t>(d_xq, QN);
+      near_q(got_g, quant(y), "gate_q");
+      void* d_sig = dev.zeros(65536 * 2);
+      void* d_xq_t = dev.zeros(QN * 2);
+      l0::Kernel ks = mod.kernel("muse_sig_table");
+      ks.group_size(256);
+      ks.arg_ptr(0, d_sig);
+      dev.run(ks, 256, 1);
+      l0::Kernel kt = mod.kernel("muse_gate_q_tab");
+      kt.group_size(WG);
+      kt.arg_ptr(0, d_o);
+      kt.arg_ptr(1, d_g);
+      kt.arg_ptr(2, d_sig);
+      kt.arg_ptr(3, d_xq_t);
+      dev.run(kt, 1, 1);
+      same16(dev.down<uint16_t>(d_xq_t, QN), got_g, "gate_q_tab (against gate_q)");
     }
 
     // --- the post norm, the residual add, the next norm
@@ -440,6 +467,27 @@ int main() {
       kq.arg_ptr(4, d_xq2);
       dev.run(kq, I / 256, 1);
       same16(dev.down<uint16_t>(d_xq2, I), dev.down<uint16_t>(d_xq, I), "swiglu_h + quant_row (against swiglu_q)");
+      // LUT form at ns = 1: bit for bit against swiglu_q
+      const std::vector<float> p1 = normal(size_t(2) * I, 1.5f);
+      void* d_p1 = dev.up(p1);
+      void* d_x1 = dev.zeros(I * 2);
+      void* d_x1t = dev.zeros(I * 2);
+      void* d_st = dev.zeros(65536 * 4);
+      k.arg_ptr(0, d_p1);
+      k.arg(1, uint32_t(1));
+      k.arg_ptr(2, d_x1);
+      dev.run(k, 1, 1);
+      l0::Kernel kst = mod.kernel("muse_silu_table");
+      kst.group_size(256);
+      kst.arg_ptr(0, d_st);
+      dev.run(kst, 256, 1);
+      l0::Kernel ksw = mod.kernel("muse_swiglu_q_tab");
+      ksw.group_size(WG);
+      ksw.arg_ptr(0, d_p1);
+      ksw.arg_ptr(1, d_st);
+      ksw.arg_ptr(2, d_x1t);
+      dev.run(ksw, 1, 1);
+      same16(dev.down<uint16_t>(d_x1t, I), dev.down<uint16_t>(d_x1, I), "swiglu_q_tab (against swiglu_q)");
     }
 
     // --- the soft-capped head

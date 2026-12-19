@@ -1735,10 +1735,10 @@ add_ocloc_kernel(muse_attn_M1_T34_Q32KV2_W2048_R8192 SOURCE ${CMAKE_CURRENT_SOUR
 # the 2048-key window over the 8192-row ring (a chunk's 4096 rows and the window before them fit it), the global
 # layers over the cache.
 add_ocloc_kernel(muse_prep_M4096_W2048_R8192 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_prep.cl
-                 DEFINES ${CTRL_DEFINES} M=4096 HIDDEN=6656 INTER=19968 Q_HEADS=32 KV_HEADS=2 VOCAB=202048
+                 DEFINES ${CTRL_DEFINES} M=4096 PART_BF16=1 HIDDEN=6656 INTER=19968 Q_HEADS=32 KV_HEADS=2 VOCAB=202048
                          RMS_EPS=1e-5f POST_EPS=1e-8f QK_SCALE=3.87f WINDOW=2048 RING=8192)
 add_ocloc_kernel(muse_prep_M4096_W0 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_prep.cl
-                 DEFINES ${CTRL_DEFINES} M=4096 HIDDEN=6656 INTER=19968 Q_HEADS=32 KV_HEADS=2 VOCAB=202048
+                 DEFINES ${CTRL_DEFINES} M=4096 PART_BF16=1 HIDDEN=6656 INTER=19968 Q_HEADS=32 KV_HEADS=2 VOCAB=202048
                          RMS_EPS=1e-5f POST_EPS=1e-8f QK_SCALE=3.87f WINDOW=0 RING=0)
 add_ocloc_kernel(muse_pf_attn_Q32KV2_W2048_R8192 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
                  DEFINES KT=64 RPW=4 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=2048 RING=8192
