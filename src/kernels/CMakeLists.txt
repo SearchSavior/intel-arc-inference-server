@@ -1746,6 +1746,8 @@ add_ocloc_kernel(muse_pf_attn_Q32KV2_W2048_R8192 SOURCE ${CMAKE_CURRENT_SOURCE_D
 add_ocloc_kernel(muse_pf_attn_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
                  DEFINES KT=64 RPW=4 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=0 RING=0
                  OPTIONS -cl-intel-256-GRF-per-thread)
+add_ocloc_kernel(muse_pf_gemm_fq4_A8_B1_S4 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_gemm.cl
+                 DEFINES NA=8 NB=1 SN=4 PFD=2 OPTIONS -cl-intel-256-GRF-per-thread)
 # argmax.cl over the 202,048 logits (every id a token)
 add_ocloc_kernel(muse_argmax_stage1_M1 SOURCE ${ARGMAX_CL} DEFINES ${CTRL_DEFINES} VOCAB=202048 VOCAB_USED=202048 M=1)
 add_ocloc_kernel(muse_argmax_stage2 SOURCE ${ARGMAX_CL} DEFINES ${CTRL_DEFINES} VOCAB=202048 VOCAB_USED=202048)

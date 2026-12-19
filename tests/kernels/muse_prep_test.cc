@@ -35,24 +35,14 @@ using common::f32_to_bf16;
 float rf(float f) { return bf16_to_f32(f32_to_bf16(f)); }
 float sigm(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
-// The kernels' sum of v[0..n): work-item l adds v[l], v[l + wg], ... ascending, then a 32-lane pairwise tree within
-// each sub-group and a pairwise tree across the wg / 32 sub-groups.
+// The kernels' sum of v[0..n): work-item l adds v[l], v[l + wg], ... ascending, then the pairwise tree.
 float wg_sum(const std::vector<float>& v, uint32_t wg) {
   std::vector<float> t(wg, 0.0f);
   for (uint32_t l = 0; l < wg; ++l)
     for (size_t k = l; k < v.size(); k += wg) t[l] += v[k];
-  const uint32_t nsg = wg / 32;
-  std::vector<float> s(nsg, 0.0f);
-  for (uint32_t sg = 0; sg < nsg; ++sg) {
-    float lane[32];
-    for (uint32_t i = 0; i < 32; ++i) lane[i] = t[sg * 32 + i];
-    for (uint32_t d = 16; d > 0; d >>= 1)
-      for (uint32_t i = 0; i < d; ++i) lane[i] += lane[i + d];
-    s[sg] = lane[0];
-  }
-  for (uint32_t d = nsg / 2; d > 0; d >>= 1)
-    for (uint32_t i = 0; i < d; ++i) s[i] += s[i + d];
-  return s[0];
+  for (uint32_t s = wg / 2; s > 0; s >>= 1)
+    for (uint32_t l = 0; l < s; ++l) t[l] += t[l + s];
+  return t[0];
 }
 float rstd_of(const std::vector<float>& x, uint32_t wg, float eps) {
   std::vector<float> sq(x.size());
@@ -508,6 +498,68 @@ int main() {
       }
       std::printf("head: worst relative difference %.2e\n", worst);
       if (worst > 1e-6) ++bad;
+    }
+
+    // --- direct on-the-fly FQ4 prefill GEMM: bit-for-bit against muse_dequant + pf_gemm_T0_B16
+    {
+      const uint32_t M = 256, K = 512, N = 512;
+      const std::vector<uint16_t> a = bf(normal(size_t(M) * K, 1.0f));
+      std::vector<uint32_t> codes(size_t(K / 8) * N);
+      for (auto& c : codes) c = rng();
+      std::vector<uint16_t> sc(size_t(K / 256) * N), of(sc.size());
+      std::uniform_real_distribution<float> us(1e-3f, 2e-2f), uo(-15.0f, 0.0f);
+      for (size_t i = 0; i < sc.size(); ++i) {
+        sc[i] = common::f32_to_f16_rne(us(rng));
+        of[i] = common::f32_to_f16_rne(uo(rng));
+      }
+      void* d_a = dev.up(a);
+      void* d_c = dev.up(codes);
+      void* d_s = dev.up(sc);
+      void* d_o = dev.up(of);
+      void* d_w = dev.zeros(size_t(K) * N * 2);
+      void* d_ref = dev.zeros(size_t(M) * N * 2);
+      void* d_got = dev.zeros(size_t(M) * N * 2);
+      l0::Kernel kd = mod.kernel("muse_dequant");
+      kd.group_size(256);
+      kd.arg_ptr(0, d_c);
+      kd.arg_ptr(1, d_s);
+      kd.arg_ptr(2, d_o);
+      kd.arg_ptr(3, d_w);
+      kd.arg(4, K);
+      kd.arg(5, N);
+      dev.run(kd, N / 256, K / 8);
+      l0::Module gmod(dev.ctx, kernels::path("pf_gemm_T0_B16"));
+      l0::Kernel gr = gmod.kernel("pf_gemm");
+      gr.group_size(512);
+      gr.arg_ptr(0, d_a);
+      gr.arg_ptr(1, d_w);
+      gr.arg_ptr(2, d_ref);
+      gr.arg(3, M);
+      gr.arg(4, K);
+      gr.arg(5, N);
+      gr.arg(6, K);
+      gr.arg(7, N);
+      gr.arg(8, N);
+      gr.arg(9, uint64_t(0));
+      gr.arg(10, uint64_t(0));
+      gr.arg(11, uint64_t(0));
+      dev.run(gr, M / 256, N / 256);
+      l0::Module qmod(dev.ctx, kernels::path("muse_pf_gemm_fq4_A8_B1_S4"));
+      l0::Kernel gq = qmod.kernel("muse_pf_gemm_fq4");
+      gq.group_size(64);
+      gq.arg_ptr(0, d_a);
+      gq.arg_ptr(1, d_c);
+      gq.arg_ptr(2, d_s);
+      gq.arg_ptr(3, d_o);
+      gq.arg_ptr(4, d_got);
+      gq.arg(5, M);
+      gq.arg(6, K);
+      gq.arg(7, N);
+      gq.arg(8, K);
+      gq.arg(9, N);
+      dev.run(gq, M / 64, N / 64);
+      same16(dev.down<uint16_t>(d_got, size_t(M) * N), dev.down<uint16_t>(d_ref, size_t(M) * N),
+             "pf_gemm_fq4 (against dequant + pf_gemm_T0_B16)");
     }
   }
   CHECK_EQ(bad, size_t(0));

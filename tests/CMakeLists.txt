@@ -751,7 +751,8 @@ add_executable(muse_prep_test kernels/muse_prep_test.cc)
 target_include_directories(muse_prep_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(muse_prep_test PRIVATE b70_l0)
 b70_target_kernel_dir(muse_prep_test)
-add_dependencies(muse_prep_test kernel_muse_prep_M1_W2048_R8192 kernel_muse_prep_M1_W0)
+add_dependencies(muse_prep_test kernel_muse_prep_M1_W2048_R8192 kernel_muse_prep_M1_W0
+                 kernel_muse_pf_gemm_fq4_A8_B1_S4 kernel_pf_gemm_T0_B16)
 add_test(NAME muse_prep_test COMMAND muse_prep_test)
 set_tests_properties(muse_prep_test PROPERTIES LABELS muse_gpu)
 # Its decode attention (muse/muse_attn.cl at 32 / 2 heads) against a double softmax: the window wrapping the ring,
@@ -771,7 +772,8 @@ target_link_libraries(muse_decode_test PRIVATE b70_muse_runtime)
 add_dependencies(muse_decode_test ${B70_MUSE_GEMV_KERNELS} kernel_muse_prep_M1_W2048_R8192 kernel_muse_prep_M1_W0
   kernel_muse_attn_M1_T34_Q32KV2_W2048_R8192 kernel_muse_attn_M1_T${ATTN_V2_TGT}_Q32KV2_F kernel_muse_argmax_stage1_M1
   kernel_muse_argmax_stage2 kernel_muse_prep_M4096_W2048_R8192 kernel_muse_prep_M4096_W0
-  kernel_muse_pf_attn_Q32KV2_W2048_R8192 kernel_muse_pf_attn_Q32KV2_F kernel_pf_gemm_T0_B16)
+  kernel_muse_pf_attn_Q32KV2_W2048_R8192 kernel_muse_pf_attn_Q32KV2_F kernel_pf_gemm_T0_B16
+  kernel_muse_pf_gemm_fq4_A8_B1_S4)
 
 add_executable(gemv_bf16_test kernels/gemv_bf16_test.cc)
 target_include_directories(gemv_bf16_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/tests/kernels)

@@ -82,17 +82,20 @@ inline float f16r(float f) {
 }
 inline float sigmoid_f(float x) { return 1.0f / (1.0f + exp(-x)); }
 
-// Fixed two-level pairwise tree over WG = 512 (16 sub-groups of 32): 32-lane shuffle tree (d = 16, 8, 4, 2, 1), then
-// 16-subgroup tree (d = 8, 4, 2, 1) - 2 barriers instead of 10, with full 64-byte SIMD32 cache-line loads on bf16.
+// Exact original pairwise tree over WG = 512 (strides 256..32 in SLM, then 16..1 via SIMD32 shuffle_down in sg 0):
+// bit-identical to the flat tree with half the barriers. wg_max uses the 2-barrier two-level tree (max is associative).
 inline float wg_sum(float v, __local float* t) {
-  const uint sg = get_sub_group_id(), lane = get_sub_group_local_id();
-  for (uint d = 16; d > 0; d >>= 1) v += intel_sub_group_shuffle_down(v, v, d);
-  if (lane == 0) t[sg] = v;
+  const uint l = get_local_id(0);
+  t[l] = v;
   barrier(CLK_LOCAL_MEM_FENCE);
-  if (sg == 0) {
-    float r = lane < 16u ? t[lane] : 0.0f;
-    for (uint d = 8; d > 0; d >>= 1) r += intel_sub_group_shuffle_down(r, r, d);
-    if (lane == 0) t[0] = r;
+  for (uint s = WG / 2; s >= 32; s >>= 1) {
+    if (l < s) t[l] += t[l + s];
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  if (get_sub_group_id() == 0) {
+    float r = t[l];
+    for (uint d = 16; d > 0; d >>= 1) r += intel_sub_group_shuffle_down(r, r, d);
+    if (l == 0) t[0] = r;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   return t[0];
@@ -149,7 +152,7 @@ __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void muse_embed(__global const uint* restrict ids, __global const uchar* restrict codes,
                          __global const half* restrict scale, __global const half* restrict offset,
                          __global ushort* restrict h) {
-  __local float tmp[16];
+  __local float tmp[WG];
   const uint m = get_group_id(1), l = get_local_id(0);
   const size_t row = ids[m];
   float e[VPT_H], ss = 0.0f;
@@ -175,7 +178,7 @@ __attribute__((reqd_work_group_size(WG, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void muse_norm_q(__global const ushort* restrict h, __global const float* restrict gain,
                           __global ushort* restrict xq) {
-  __local float tmp[16];
+  __local float tmp[WG];
   const uint m = get_group_id(1), l = get_local_id(0);
   float x[VPT_H], ss = 0.0f;
   for (uint i = 0; i < VPT_H; ++i) {
@@ -201,9 +204,7 @@ __kernel void muse_attn_prep(__global const uint* restrict ctrl, __global const 
                              __global const float* restrict rope, __global float* restrict q,
                              __global ushort* restrict kc, __global ushort* restrict vc, __global ushort* restrict g) {
   __local float t[HD];
-  __local float ts[4];
   const uint w = get_group_id(0), m = get_group_id(1), d = get_local_id(0);
-  const uint sg = get_sub_group_id(), lane = get_sub_group_local_id();
   if (m >= min(ctrl[CTRL_NACT], (uint)M)) return;
   const uint pos = ctrl[CTRL_POS] + m;
   if (w >= Q_HEADS + 2 * KV_HEADS) {   // the gate
@@ -220,18 +221,21 @@ __kernel void muse_attn_prep(__global const uint* restrict ctrl, __global const 
     barrier(CLK_LOCAL_MEM_FENCE);
 #endif
   } else {
-    // 128-wide head norm: 32-lane shuffle tree (d = 16, 8, 4, 2, 1), then 4-subgroup shuffle tree (d = 2, 1).
-    float v = x * x;
-    for (uint s = 16; s > 0; s >>= 1) v += intel_sub_group_shuffle_down(v, v, s);
-    if (lane == 0) ts[sg] = v;
+    // Exact 128-wide pairwise tree (strides 64, 32 in SLM, then 16..1 via SIMD32 shuffle_down in sg 0).
+    t[d] = x * x;
     barrier(CLK_LOCAL_MEM_FENCE);
-    if (sg == 0) {
-      float r = lane < 4u ? ts[lane] : 0.0f;
-      for (uint s = 2; s > 0; s >>= 1) r += intel_sub_group_shuffle_down(r, r, s);
-      if (lane == 0) ts[0] = r;
+    if (d < 64u) t[d] += t[d + 64u];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (d < 32u) t[d] += t[d + 32u];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (get_sub_group_id() == 0) {
+      float r = t[d];
+      for (uint s = 16; s > 0; s >>= 1) r += intel_sub_group_shuffle_down(r, r, s);
+      if (d == 0) t[0] = r;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    const float rstd = 1.0f / sqrt(ts[0] / (float)HD + RMS_EPS);
+    const float rstd = 1.0f / sqrt(t[0] / (float)HD + RMS_EPS);
+    barrier(CLK_LOCAL_MEM_FENCE);
     x = rf(x * rstd);
     if (is_q) x = rf(x * QK_SCALE);
     t[d] = x;
@@ -323,7 +327,7 @@ __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void muse_post_add_q(__global const PART_T* restrict part, uint ns, __global const float* restrict post,
                               __global ushort* restrict h, __global const float* restrict next,
                               __global ushort* restrict xq) {
-  __local float tmp[16];
+  __local float tmp[WG];
   const uint m = get_group_id(1), l = get_local_id(0);
   float a[VPT_H], ss = 0.0f;
   for (uint i = 0; i < VPT_H; ++i) {
@@ -550,7 +554,8 @@ __kernel void muse_head(__global const PART_T* restrict part, uint ns, __global 
 }
 
 // One layout-0 word (8 codes of column n) per work-item with hardware bf16 convert: w[k][n] = bf16((q + o) * s).
-// (4 words/item measured 200.8 vs 192.4 ms on 3240 ids due to strided write-buffer pressure; 4 cols/item measured 211.)
+// (4 words/item measured 200.8 vs 192.4 ms on 3240 ids due to strided write-buffer pressure; 4 cols/item measured 211;
+// 2D-block full-matrix measured 215.7.)
 __attribute__((reqd_work_group_size(256, 1, 1)))
 __kernel void muse_dequant(__global const uint* restrict codes, __global const half* restrict scale,
                            __global const half* restrict offset, __global ushort* restrict w, uint K, uint N) {
