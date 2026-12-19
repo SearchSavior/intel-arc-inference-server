@@ -272,7 +272,7 @@ int main() {
         }
       }
       for (uint32_t n = 0; n < QN; ++n) wg[n] = f32_to_bf16(lin_out(part, ns, QKVG, QN + 2 * KVN + n));
-      void* d_q = dev.zeros(QN * 4);
+      void* d_q = dev.zeros(QN * 2);
       void* d_k = dev.zeros(kv_rows * KVN * 2);
       void* d_v = dev.zeros(kv_rows * KVN * 2);
       void* d_g = dev.zeros(QN * 2);
@@ -287,13 +287,9 @@ int main() {
       k.arg_ptr(6, d_v);
       k.arg_ptr(7, d_g);
       dev.run(k, QH + 2 * KVH + QH, 1);
-      const std::vector<float> gq = dev.down<float>(d_q, QN);
-      std::vector<uint16_t> gqb(QN), wqb(QN);
-      for (uint32_t i = 0; i < QN; ++i) {
-        std::memcpy(&gqb[i], reinterpret_cast<const char*>(&gq[i]) + 2, 2);
-        wqb[i] = f32_to_bf16(wq[i]);
-        CHECK(gq[i] == bf16_to_f32(gqb[i]));   // a bf16 value
-      }
+      const std::vector<uint16_t> gqb = dev.down<uint16_t>(d_q, QN);
+      std::vector<uint16_t> wqb(QN);
+      for (uint32_t i = 0; i < QN; ++i) wqb[i] = f32_to_bf16(wq[i]);
       same16(gqb, wqb, sliding ? "q (sliding)" : "q (global)");
       const std::vector<uint16_t> gk = dev.down<uint16_t>(d_k, kv_rows * KVN);
       const std::vector<uint16_t> gv = dev.down<uint16_t>(d_v, kv_rows * KVN);

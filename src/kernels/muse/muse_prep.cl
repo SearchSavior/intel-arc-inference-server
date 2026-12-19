@@ -195,13 +195,12 @@ __kernel void muse_norm_q(__global const ushort* restrict h, __global const floa
 }
 
 // Work-group w: q head w (w < Q_HEADS), k head (w - Q_HEADS) (< KV_HEADS more), v head, then the gate's Q_HEADS
-// slices of 128. Work-item d is dim d. q goes to `q` as fp32 [M][Q_HEADS][128] (bf16 values, muse_attn.cl's attn_q), K
-// and V to the layer's rows [rows][KV_HEADS][128] at position pos + m (a sliding layer's ring: row & (RING - 1)), the
-// gate to `g` bf16 [M][Q_N].
+// slices of 128. Work-item d is dim d. q goes to `q` as bf16 [M][Q_HEADS][128], K and V to the layer's rows
+// [rows][KV_HEADS][128] at position pos + m (a sliding layer's ring: row & (RING - 1)), the gate to `g` bf16 [M][Q_N].
 __attribute__((reqd_work_group_size(HD, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void muse_attn_prep(__global const uint* restrict ctrl, __global const PART_T* restrict part, uint ns,
-                             __global const float* restrict rope, __global float* restrict q,
+                             __global const float* restrict rope, __global ushort* restrict q,
                              __global ushort* restrict kc, __global ushort* restrict vc, __global ushort* restrict g) {
   __local float t[HD];
   const uint w = get_group_id(0), m = get_group_id(1), d = get_local_id(0);
@@ -270,7 +269,7 @@ __kernel void muse_attn_prep(__global const uint* restrict ctrl, __global const 
   const size_t row = pos & (RING - 1);
 #endif
   if (is_q)
-    q[((size_t)m * Q_HEADS + w) * HD + d] = x;
+    q[((size_t)m * Q_HEADS + w) * HD + d] = rne_bf16(x);
   else if (is_k)
     kc[(row * KV_HEADS + (w - Q_HEADS)) * HD + d] = rne_bf16(x);
   else

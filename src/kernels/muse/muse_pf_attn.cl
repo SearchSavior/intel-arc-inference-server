@@ -1,7 +1,7 @@
 // muse_pf_attn.cl - Muse Glimmer 1.5's prompt-pass flash attention at head_dim 128, 32 q / 2 kv heads (GQA 16):
 //
 //   muse_pf_flash_attn(q, kv_k, kv_v, out, pos, C)   grid (ceil(C / RPW), KV_HEADS, 1), WG 16 * 2 * RPW, 256 GRF
-//     q      fp32 [PF_C][Q_HEADS][128]   muse_attn_prep's q at M = PF_C (bf16 values)
+//     q      bf16 [PF_C][Q_HEADS][128]   muse_attn_prep's q at M = PF_C
 //     kv_k   bf16 [rows][KV_HEADS][128]  this layer's keys: SLIDING the ring (key k at row k & (RING - 1)), else the
 //     kv_v                               cache (key k at row k)
 //     out    bf16 [C][Q_HEADS x 128]     rne(o / l)
@@ -10,8 +10,8 @@
 // block), and a work-group holds 2 * RPW sub-groups covering ALL 16 query heads of RPW consecutive rows for one KV
 // head so every sub-group in the work-group shares the same K/V tiles in L1 cache. Folding 8 heads of one row into a
 // DPAS block makes the causal/sliding mask uniform across all 8 rows of the DPAS tile and trims the causal loop to
-// each row's exact end (pos + row + 1). Scores are scaled by (1 / sqrt(128)) * log2(e) to use hardware exp2, and P is
-// split into hi + lo bf16 halves with hardware intel_convert_bfloat16_as_ushort.
+// each row's exact end (pos + row + 1). Scores are scaled by 1 / sqrt(128) with exact fp32 exp, and P is split into
+// hi + lo bf16 halves with hardware intel_convert_bfloat16_as_ushort.
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #ifndef KT
@@ -54,7 +54,7 @@ inline float8 m_safe(float8 m) { return select(m, (float8)(0.0f), isequal(m, (fl
 
 __attribute__((reqd_work_group_size(SG * SGS, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
-__kernel void muse_pf_flash_attn(__global const float* restrict Q, __global const ushort* restrict Kc,
+__kernel void muse_pf_flash_attn(__global const ushort* restrict Q, __global const ushort* restrict Kc,
                                  __global const ushort* restrict Vc, __global ushort* restrict out, uint pos, uint C) {
   const uint s = get_sub_group_id(), l = get_sub_group_local_id();
   const uint j = get_group_id(1);
@@ -81,7 +81,7 @@ __kernel void muse_pf_flash_attn(__global const float* restrict Q, __global cons
     ushort t[8];
 #pragma unroll
     for (uint r = 0; r < 8u; ++r)
-      t[r] = rne_bf16(Q[((size_t)row * Q_HEADS + h0 + r) * HD + 16u * kk + l]);
+      t[r] = Q[((size_t)row * Q_HEADS + h0 + r) * HD + 16u * kk + l];
     qa[kk] = as_short8(vload8(0, t));
   }
 

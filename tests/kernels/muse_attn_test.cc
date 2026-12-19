@@ -44,9 +44,9 @@ int main() {
     const uint32_t tgt = c.sliding ? 34 : 32;
     const std::string sfx = c.sliding ? "T34_Q32KV2_W2048_R8192" : "T32_Q32KV2_F";
     const uint32_t rows = c.sliding ? RING : c.pos + 1, lo = c.sliding && c.pos + 1 > WINDOW ? c.pos + 1 - WINDOW : 0;
-    // q: bf16 values as fp32 (head norm x 3.87 makes them O(4)); K, V: bf16 of unit scale
-    std::vector<float> qv(QH * HD);
-    for (auto& x : qv) x = common::bf16_to_f32(common::f32_to_bf16(4.0f * nd(rng)));
+    // q: bf16 (head norm x 3.87 makes them O(4)); K, V: bf16 of unit scale
+    std::vector<uint16_t> qv(QH * HD);
+    for (auto& x : qv) x = common::f32_to_bf16(4.0f * nd(rng));
     std::vector<uint16_t> kc(size_t(rows) * KVH * HD), vc(kc.size());
     for (auto& x : kc) x = common::f32_to_bf16(nd(rng));
     for (auto& x : vc) x = common::f32_to_bf16(nd(rng));
@@ -55,12 +55,12 @@ int main() {
     std::vector<uint32_t> ctrl(32, 0);
     ctrl[0] = c.pos;
     ctrl[1] = 1;
-    l0::Mem d_ctrl(ctx, l0::MemKind::Device, ctrl.size() * 4), d_q(ctx, l0::MemKind::Device, qv.size() * 4),
+    l0::Mem d_ctrl(ctx, l0::MemKind::Device, ctrl.size() * 4), d_q(ctx, l0::MemKind::Device, qv.size() * 2),
         d_k(ctx, l0::MemKind::Device, kc.size() * 2), d_v(ctx, l0::MemKind::Device, vc.size() * 2),
         d_acc(ctx, l0::MemKind::Device, size_t(QH) * tgt * HD * 4),
         d_ms(ctx, l0::MemKind::Device, size_t(QH) * tgt * 8), d_out(ctx, l0::MemKind::Device, QH * HD * 2);
     imm.copy(d_ctrl.ptr(), ctrl.data(), ctrl.size() * 4);
-    imm.copy(d_q.ptr(), qv.data(), qv.size() * 4);
+    imm.copy(d_q.ptr(), qv.data(), qv.size() * 2);
     imm.copy(d_k.ptr(), kc.data(), kc.size() * 2);
     imm.copy(d_v.ptr(), vc.data(), vc.size() * 2);
     l0::Module mod(ctx, kernels::path("muse_attn_M1_" + sfx));
@@ -94,7 +94,8 @@ int main() {
       for (uint32_t p = lo; p <= c.pos; ++p) {
         double a = 0;
         for (uint32_t d = 0; d < HD; ++d)
-          a += double(qv[h * HD + d]) * common::bf16_to_f32(kc[(size_t(row_of(p)) * KVH + j) * HD + d]);
+          a += double(common::bf16_to_f32(qv[h * HD + d])) *
+               common::bf16_to_f32(kc[(size_t(row_of(p)) * KVH + j) * HD + d]);
         s.push_back(a / std::sqrt(128.0));
         mx = std::max(mx, s.back());
       }
@@ -175,16 +176,16 @@ int main() {
     const uint32_t C = 17;
     const uint32_t rows = c.sliding ? RING : c.pos + C;
     const std::string bin = c.sliding ? "muse_pf_attn_Q32KV2_W2048_R8192" : "muse_pf_attn_Q32KV2_F";
-    std::vector<float> qv(size_t(C) * QH * HD);
-    for (auto& x : qv) x = common::bf16_to_f32(common::f32_to_bf16(4.0f * nd(rng)));
+    std::vector<uint16_t> qv(size_t(C) * QH * HD);
+    for (auto& x : qv) x = common::f32_to_bf16(4.0f * nd(rng));
     std::vector<uint16_t> kc(size_t(rows) * KVH * HD), vc(kc.size());
     for (auto& x : kc) x = common::f32_to_bf16(nd(rng));
     for (auto& x : vc) x = common::f32_to_bf16(nd(rng));
     auto row_of = [&](uint32_t p) { return c.sliding ? p & (RING - 1) : p; };
 
-    l0::Mem d_q(ctx, l0::MemKind::Device, qv.size() * 4), d_k(ctx, l0::MemKind::Device, kc.size() * 2),
+    l0::Mem d_q(ctx, l0::MemKind::Device, qv.size() * 2), d_k(ctx, l0::MemKind::Device, kc.size() * 2),
         d_v(ctx, l0::MemKind::Device, vc.size() * 2), d_out(ctx, l0::MemKind::Device, size_t(C) * QH * HD * 2);
-    imm.copy(d_q.ptr(), qv.data(), qv.size() * 4);
+    imm.copy(d_q.ptr(), qv.data(), qv.size() * 2);
     imm.copy(d_k.ptr(), kc.data(), kc.size() * 2);
     imm.copy(d_v.ptr(), vc.data(), vc.size() * 2);
     l0::Module mod(ctx, kernels::path(bin));
@@ -215,7 +216,7 @@ int main() {
         for (uint32_t p = lo; p <= pos_r; ++p) {
           double a = 0;
           for (uint32_t d = 0; d < HD; ++d)
-            a += double(qv[(size_t(r) * QH + h) * HD + d]) *
+            a += double(common::bf16_to_f32(qv[(size_t(r) * QH + h) * HD + d])) *
                  common::bf16_to_f32(kc[(size_t(row_of(p)) * KVH + j) * HD + d]);
           s.push_back(a / std::sqrt(128.0));
           mx = std::max(mx, s.back());

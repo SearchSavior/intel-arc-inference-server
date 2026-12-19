@@ -134,7 +134,7 @@ MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t m
                           MuseLinearId::LmHead})
     part = std::max(part, size_t(linear_cfg(id).S) * d_.linear(id).N);
   part_ = up(nullptr, part * 4);
-  qv_ = up(nullptr, size_t(d_.q_n()) * 4);
+  qv_ = up(nullptr, size_t(d_.q_n()) * 2);
   g_ = up(nullptr, size_t(d_.q_n()) * 2);
   attn_acc_ = up(nullptr, size_t(d_.q_heads) * kSlidingTgt * d_.head_dim * 4);
   attn_ms_ = up(nullptr, size_t(d_.q_heads) * kSlidingTgt * 8);
@@ -461,7 +461,7 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds, 
     pf_xq_ = up(nullptr, size_t(kPfC) * d_.inter * 2);
     imm_.fill(pf_xq_->ptr(), 0u, size_t(kPfC) * d_.inter * 2);
     pf_part_ = up(nullptr, size_t(kPfC) * 2 * d_.inter * 2);
-    pf_q_ = up(nullptr, size_t(kPfC) * d_.q_n() * 4);
+    pf_q_ = up(nullptr, size_t(kPfC) * d_.q_n() * 2);
     pf_g_ = up(nullptr, size_t(kPfC) * d_.q_n() * 2);
     pf_attn_ = up(nullptr, size_t(kPfC) * d_.q_n() * 2);
     pf_silu_tab_ = up(nullptr, 65536 * 4);

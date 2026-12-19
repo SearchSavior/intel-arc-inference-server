@@ -5,7 +5,7 @@
 //   muse_attn_decode(ctrl, attn_q, kv_k, kv_v, attn_acc, attn_ms)       grid (KV_HEADS, TGT), WG 32 (2 SGs), 256 GRF
 //   muse_attn_reduce(ctrl, attn_acc, attn_ms, attn_out)                 grid (Q_HEADS, M),    WG 128
 //   muse_attn_reduce_gate(ctrl, attn_acc, attn_ms, g, attn_out, amax)   grid (Q_HEADS, M),    WG 128
-//     attn_q     fp32 [M][Q_HEADS][128]        muse_attn_prep's q (bf16 values)
+//     attn_q     bf16 [M][Q_HEADS][128]        muse_attn_prep's q
 //     kv_k/kv_v  bf16 [rows][KV_HEADS][128]    this layer's ring (rows = RING) or cache (rows = max_len)
 //     attn_acc   fp32 [Q_HEADS][TGT][M][128]   512-byte-aligned per-block output accumulators
 //     attn_ms    float2 [Q_HEADS][TGT][M]      per-block {m, lsum}
@@ -89,7 +89,7 @@ inline uint key_row(uint p) {
 
 __attribute__((reqd_work_group_size(SG * DEC_SGS, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
-__kernel void muse_attn_decode(__global const uint* restrict ctrl, __global const float* restrict attn_q,
+__kernel void muse_attn_decode(__global const uint* restrict ctrl, __global const ushort* restrict attn_q,
                                __global const ushort* restrict kv_k, __global const ushort* restrict kv_v,
                                __global float* restrict attn_acc, __global float2* restrict attn_ms) {
   const uint j = get_group_id(0);
@@ -129,7 +129,7 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
       ushort t[8];
 #pragma unroll
       for (uint r = 0; r < 8u; ++r)
-        t[r] = rne_bf16(attn_q[((size_t)m * Q_HEADS + h0 + r) * HD + 16u * kk + l]);
+        t[r] = attn_q[((size_t)m * Q_HEADS + h0 + r) * HD + 16u * kk + l];
       qa[kk] = as_short8(vload8(0, t));
     }
 
