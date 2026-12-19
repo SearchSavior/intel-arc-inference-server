@@ -18,8 +18,8 @@ namespace {
 
 using model::MuseLinearId;
 
-// Each linear's split-K slices: the fastest of muse_gemv_test's on the card (us): q|k|v|g 73.6 at 8,
-// o_proj 33.7 at 4, gate|up 322.2 at 4, down 164.6 at 4, lm_head 1791.1 at 4.
+// Each linear's split-K slices: the fastest of muse_gemv_test's on the card (us): q|k|v|g 61.7 at 8,
+// o_proj 26.9 at 4, gate|up 253.3 at 4, down 129.9 at 4, lm_head 1331.6 at 4.
 uint32_t slices(MuseLinearId id) { return id == MuseLinearId::QkvG ? 8 : 4; }
 
 constexpr uint32_t kRing = 8192, kSlidingTgt = 34, kFullTgt = 32, kPart = 130, kArgmaxGroups = (202048 + 1023) / 1024;

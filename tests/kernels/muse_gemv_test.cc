@@ -87,6 +87,9 @@ void reference(const common::Fq4Packed& w, const std::vector<uint16_t>& x, std::
   for (auto& t : th) t.join();
 }
 
+// The builds compared: gemv.cl's GEMV_FQ4 forms (CMake's B70_MUSE_GEMV_KERNELS), bit for bit against the first.
+const char* const kBuilds[] = {"gemv_fq4"};
+
 struct Shape {
   uint32_t K, N;
   const char* name;
@@ -104,7 +107,7 @@ int main() {
   l0::Queue q(ctx);
   l0::Fence fence(q);
   l0::CmdList imm = l0::CmdList::immediate(ctx);
-  std::printf("%-8s %2s %9s %8s %10s\n", "linear", "S", "us", "GB/s", "max err/bound");
+  std::printf("%-8s %-11s %2s %9s %8s %10s\n", "linear", "build", "S", "us", "GB/s", "max err/bound");
   for (const Shape& sh : shapes) {
     const Src src = random_src(sh.K, sh.N, sh.K * 7919u + sh.N);
     const std::vector<uint16_t> x = act_row(sh.K);
@@ -127,9 +130,11 @@ int main() {
     l0::Mem xb(ctx, l0::MemKind::Device, x.size() * 2);
     imm.copy(xb.ptr(), x.data(), x.size() * 2);
     for (uint32_t S : {1u, 2u, 4u, 8u}) {
-      if ((sh.K / 64) % S) continue;
-      const std::string var =
-          "gemv_fq4_M1_K" + std::to_string(sh.K) + "_N" + std::to_string(sh.N) + "_S" + std::to_string(S);
+     if ((sh.K / 64) % S) continue;
+     std::vector<float> first;   // the first build's partials: every other build's must be the same bits
+     for (const char* build : kBuilds) {
+      const std::string var = std::string(build) + "_M1_K" + std::to_string(sh.K) + "_N" + std::to_string(sh.N) +
+                              "_S" + std::to_string(S);
       l0::Mem ob(ctx, l0::MemKind::Device, size_t(S) * sh.N * 4);
       l0::Module mod(ctx, kernels::path(var));
       l0::Kernel k = mod.kernel("gemv");
@@ -152,6 +157,10 @@ int main() {
       }
       std::vector<float> part(size_t(S) * sh.N);
       imm.copy(part.data(), ob.ptr(), part.size() * 4);
+      if (first.empty())
+        first = part;
+      else
+        CHECK(std::memcmp(first.data(), part.data(), part.size() * 4) == 0);
       double worst = 0;
       for (uint32_t n = 0; n < sh.N; ++n) {
         double got = 0;
@@ -166,8 +175,9 @@ int main() {
       }
       list.close();
       const double us = time_list(q, fence, list, launches);
-      std::printf("%-8s %2u %9.1f %8.1f %10.2e\n", sh.name, S, us, double(wbytes) / us / 1e3, worst);
+      std::printf("%-8s %-11s %2u %9.1f %8.1f %10.2e\n", sh.name, build, S, us, double(wbytes) / us / 1e3, worst);
       CHECK(worst <= 1.0);
+     }
     }
   }
   std::puts("muse_gemv_test OK");

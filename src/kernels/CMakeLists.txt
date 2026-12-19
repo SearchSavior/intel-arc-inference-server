@@ -109,7 +109,9 @@ function(add_gemv_variant M K N S L)
 endfunction()
 # Muse Glimmer 1.5's M = 1 linears (gemv.cl's GEMV_FQ4: the release's scale and offset made into each bf16 weight in
 # registers; loader/muse15_layout.h): q|k|v|g, o_proj, gate|up, down and lm_head, each at every split S of 1, 2, 4, 8
-# that divides K / 64. muse_gemv_test checks and times every one.
+# that divides K / 64. muse_gemv_test checks and times every one. GEMV_XBCAST (the activations converted 4 a lane and
+# broadcast, bitwise): gate|up 300.9 -> 253.3 us, lm_head 1598.6 -> 1331.6, o_proj 30.4 -> 26.9, down 149.6 -> 129.9
+# at S 4, q|k|v|g 66.8 -> 61.7 at S 8 - the form is ALU bound, the conversions a share of it.
 set(B70_MUSE_GEMV_SHAPES 6656:8704 4096:6656 6656:39936 19968:6656 6656:202048)
 set(B70_MUSE_GEMV_KERNELS)
 foreach(_shape IN LISTS B70_MUSE_GEMV_SHAPES)
@@ -121,7 +123,7 @@ foreach(_shape IN LISTS B70_MUSE_GEMV_SHAPES)
     math(EXPR _r "${_g} % ${_s}")
     if(_r EQUAL 0)
       add_ocloc_kernel(gemv_fq4_M1_K${_k}_N${_n}_S${_s} SOURCE ${GEMV_CL}
-                       DEFINES M=1 K=${_k} N=${_n} S=${_s} LAYOUT=0 GEMV_FQ4=1)
+                       DEFINES M=1 K=${_k} N=${_n} S=${_s} LAYOUT=0 GEMV_FQ4=1 GEMV_XBCAST=1)
       list(APPEND B70_MUSE_GEMV_KERNELS kernel_gemv_fq4_M1_K${_k}_N${_n}_S${_s})
     endif()
   endforeach()

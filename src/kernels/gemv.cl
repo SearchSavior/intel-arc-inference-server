@@ -67,8 +67,8 @@
 #ifndef GEMV_FQ4
 #define GEMV_FQ4 0
 #endif
-#if GEMV_FQ4 && (LAYOUT != 0 || GEMV_XBCAST || GEMV_KSL > 1 || GEMV_TP_SEND || TP_FOLD_SEND)
-#error "gemv: GEMV_FQ4 is layout 0 with one sub-group a tile and the activations as uniform loads"
+#if GEMV_FQ4 && (LAYOUT != 0 || GEMV_KSL > 1 || GEMV_TP_SEND || TP_FOLD_SEND)
+#error "gemv: GEMV_FQ4 is layout 0 with one sub-group a tile"
 #endif
 #if GEMV_FQ4 && K % 256 != 0
 #error "gemv: GEMV_FQ4 wants whole 256-k groups"
@@ -189,10 +189,11 @@ inline float dot8(uint word, ushort8 xv) {
 }
 
 #if GEMV_FQ4
-// The weight of code q: bf16((q + o) x s), round to nearest even (finite values), as fp32.
+// The weight of code q: bf16((q + o) x s), round to nearest even by the hardware fp32 -> bf16 convert (one
+// instruction, the same word for every finite value; pf_int8.cl's I8_CVT), as fp32. (bf16.h's add-and-mask: 8-11 %
+// slower at every Muse shape, muse_gemv_test - the form is ALU bound.)
 inline float fq4w(uint q, float o, float s) {
-  const uint u = as_uint(((float)q + o) * s);
-  return as_float((u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u);
+  return as_float((uint)intel_convert_bfloat16_as_ushort(((float)q + o) * s) << 16);
 }
 inline float dot8_ex(uint word, ushort8 xv, float o, float s) {
   float a = 0.f;
@@ -212,6 +213,20 @@ inline float dot8_ex(uint word, ushort8 xv, float o, float s) {
 // dot8's arithmetic with the activations from the lanes: activation 8 j + i of the k-group is component i % 4 of lane
 // 2 j + i / 4's xf.
 #define XB(i) sub_group_broadcast(xf[(i) & 3], 2 * j + (i) / 4)
+#if GEMV_FQ4
+inline float dot8_xb(uint word, const float* xf, const int j, float o, float s) {
+  float a = 0.f;
+  a += fq4w((word      ) & 0xFu, o, s) * XB(0);
+  a += fq4w((word >>  4) & 0xFu, o, s) * XB(1);
+  a += fq4w((word >>  8) & 0xFu, o, s) * XB(2);
+  a += fq4w((word >> 12) & 0xFu, o, s) * XB(3);
+  a += fq4w((word >> 16) & 0xFu, o, s) * XB(4);
+  a += fq4w((word >> 20) & 0xFu, o, s) * XB(5);
+  a += fq4w((word >> 24) & 0xFu, o, s) * XB(6);
+  a += fq4w((word >> 28) & 0xFu, o, s) * XB(7);
+  return a;
+}
+#else
 inline float dot8_xb(uint word, const float* xf, const int j) {
 #if GEMV_DEQ_SHIFT
   const uint u = word ^ 0x88888888u;
@@ -238,6 +253,7 @@ inline float dot8_xb(uint word, const float* xf, const int j) {
   return a;
 #endif
 }
+#endif
 #undef XB
 #endif
 
@@ -345,7 +361,12 @@ __kernel void gemv(__global const uint* restrict w,
         xfa[m][2] = bf16f(xua[a][m].s2); xfa[m][3] = bf16f(xua[a][m].s3);
       }
       __attribute__((opencl_unroll_hint)) for (int j = 0; j < 8; ++j)
-        for (int m = 0; m < M; ++m) gacc[m] += dot8_xb(wv[j], xfa[m], j);
+        for (int m = 0; m < M; ++m)
+#if GEMV_FQ4
+          gacc[m] += dot8_xb(wv[j], xfa[m], j, offa[a], scale);
+#else
+          gacc[m] += dot8_xb(wv[j], xfa[m], j);
+#endif
 #else
       for (int j = 0; j < 8; ++j) {
         for (int m = 0; m < M; ++m) {
