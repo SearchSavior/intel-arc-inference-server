@@ -1713,7 +1713,8 @@ add_ocloc_kernel(muse_prep_M1_W2048_R8192 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/mus
 add_ocloc_kernel(muse_prep_M1_W0 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_prep.cl
                  DEFINES ${MUSE_PREP_DEFINES} WINDOW=0 RING=0)
 add_ocloc_kernel(muse_attn_M1_T34_Q32KV2_W2048_R8192 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
-                 DEFINES ${CTRL_DEFINES} M=1 TGT=34 Q_HEADS=32 KV_HEADS=2 WINDOW=2048 RING=8192)
+                 DEFINES ${CTRL_DEFINES} M=1 TGT=34 Q_HEADS=32 KV_HEADS=2 WINDOW=2048 RING=8192
+                 OPTIONS -cl-intel-256-GRF-per-thread)
 # The prompt pass, a chunk of up to 4096 rows (PF_C): muse_prep.cl at M 4096 (each linear's output one fp32 slice, the
 # pf_gemm_T0 GEMM's; muse_dequant makes its bf16 weights), and muse/muse_pf_attn.cl's flash attention at 32 / 2 heads -
 # the 2048-key window over the 8192-row ring (a chunk's 4096 rows and the window before them fit it), the global
@@ -1734,7 +1735,8 @@ add_ocloc_kernel(muse_pf_attn_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/m
 add_ocloc_kernel(muse_argmax_stage1_M1 SOURCE ${ARGMAX_CL} DEFINES ${CTRL_DEFINES} VOCAB=202048 VOCAB_USED=202048 M=1)
 add_ocloc_kernel(muse_argmax_stage2 SOURCE ${ARGMAX_CL} DEFINES ${CTRL_DEFINES} VOCAB=202048 VOCAB_USED=202048)
 add_ocloc_kernel(muse_attn_M1_T${ATTN_V2_TGT}_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
-                 DEFINES ${CTRL_DEFINES} M=1 TGT=${ATTN_V2_TGT} Q_HEADS=32 KV_HEADS=2 WINDOW=0 RING=0)
+                 DEFINES ${CTRL_DEFINES} M=1 TGT=${ATTN_V2_TGT} Q_HEADS=32 KV_HEADS=2 WINDOW=0 RING=0
+                 OPTIONS -cl-intel-256-GRF-per-thread)
 
 # ==== Kolibri-1 prefill ==== (begin) ====
 # Additive only, as Kolibri's block: no existing source is edited, so every binary above (and in prefill/)

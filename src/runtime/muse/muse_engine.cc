@@ -22,7 +22,7 @@ using model::MuseLinearId;
 // o_proj 26.9 at 4, gate|up 253.3 at 4, down 129.9 at 4, lm_head 1331.6 at 4.
 uint32_t slices(MuseLinearId id) { return id == MuseLinearId::QkvG ? 8 : 4; }
 
-constexpr uint32_t kRing = 8192, kSlidingTgt = 34, kFullTgt = 32, kPart = 130, kArgmaxGroups = (202048 + 1023) / 1024;
+constexpr uint32_t kRing = 8192, kSlidingTgt = 34, kFullTgt = 32, kArgmaxGroups = (202048 + 1023) / 1024;
 
 std::string slurp(const std::string& path) {
   std::ifstream f(path);
@@ -119,7 +119,8 @@ MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t m
   part_ = up(nullptr, part * 4);
   qv_ = up(nullptr, size_t(d_.q_n()) * 4);
   g_ = up(nullptr, size_t(d_.q_n()) * 2);
-  attn_part_ = up(nullptr, size_t(d_.q_heads) * kSlidingTgt * kPart * 4);
+  attn_acc_ = up(nullptr, size_t(d_.q_heads) * kSlidingTgt * d_.head_dim * 4);
+  attn_ms_ = up(nullptr, size_t(d_.q_heads) * kSlidingTgt * 8);
   attn_out_ = up(nullptr, size_t(d_.q_n()) * 2);
   logits_ = up(nullptr, size_t(d_.vocab) * 4);
   argmax_part_ = up(nullptr, size_t(kArgmaxGroups) * 2 * 4);
@@ -237,25 +238,31 @@ void MuseEngine::record(l0::CmdList& L, Prof* prof) {
     ap.arg_ptr(7, g_->ptr());
     launch(ap, "attn prep", 2 * d_.q_heads + 2 * d_.kv_heads, 1);
     l0::Kernel& dec = kernel(sl ? attn_s : attn_g, "muse_attn_decode");
-    dec.group_size(128);
+    dec.group_size(32);
     dec.arg_ptr(0, ctrl_->ptr());
     dec.arg_ptr(1, qv_->ptr());
     dec.arg_ptr(2, ly.k->ptr());
     dec.arg_ptr(3, ly.v->ptr());
-    dec.arg_ptr(4, attn_part_->ptr());
+    dec.arg_ptr(4, attn_acc_->ptr());
+    dec.arg_ptr(5, attn_ms_->ptr());
     launch(dec, sl ? "attn sliding" : "attn global", d_.kv_heads, sl ? kSlidingTgt : kFullTgt);
-    l0::Kernel& red = kernel(sl ? attn_s : attn_g, "muse_attn_reduce");
+    l0::Kernel& red = kernel(sl ? attn_s : attn_g, "muse_attn_reduce_gate");
     red.group_size(128);
     red.arg_ptr(0, ctrl_->ptr());
-    red.arg_ptr(1, attn_part_->ptr());
-    red.arg_ptr(2, attn_out_->ptr());
-    launch(red, "attn reduce", d_.q_heads, 1);
-    l0::Kernel& gq = kernel(prep_s, "muse_gate_q");
-    gq.group_size(512);
-    gq.arg_ptr(0, attn_out_->ptr());
-    gq.arg_ptr(1, g_->ptr());
-    gq.arg_ptr(2, xq_->ptr());
-    launch(gq, "gate", 1, 1);
+    red.arg_ptr(1, attn_acc_->ptr());
+    red.arg_ptr(2, attn_ms_->ptr());
+    red.arg_ptr(3, g_->ptr());
+    red.arg_ptr(4, attn_out_->ptr());
+    red.arg_ptr(5, sw_amax_->ptr());
+    launch(red, "attn reduce + gate", d_.q_heads, 1);
+    l0::Kernel& qr_g = kernel(prep_s, "muse_quant_row");
+    qr_g.group_size(256);
+    qr_g.arg_ptr(0, attn_out_->ptr());
+    qr_g.arg_ptr(1, sw_amax_->ptr());
+    qr_g.arg(2, d_.q_heads);
+    qr_g.arg(3, d_.q_n());
+    qr_g.arg_ptr(4, xq_->ptr());
+    launch(qr_g, "gate quant", d_.q_n() / 256, 1);
     gemv(L, ly.lin[1], xq_->ptr(), prof, "gemv o_proj");
     post_add(ly.lin[1].S, norm_at(l, 1), norm_at(l, 2));
     gemv(L, ly.lin[2], xq_->ptr(), prof, "gemv gate|up");

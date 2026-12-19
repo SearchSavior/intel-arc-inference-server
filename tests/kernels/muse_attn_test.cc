@@ -22,7 +22,7 @@
 
 namespace {
 
-constexpr uint32_t QH = 32, KVH = 2, HD = 128, RING = 8192, WINDOW = 2048, PART = HD + 2;
+constexpr uint32_t QH = 32, KVH = 2, HD = 128, RING = 8192, WINDOW = 2048;
 
 struct Case {
   bool sliding;
@@ -56,23 +56,26 @@ int main() {
     ctrl[1] = 1;
     l0::Mem d_ctrl(ctx, l0::MemKind::Device, ctrl.size() * 4), d_q(ctx, l0::MemKind::Device, qv.size() * 4),
         d_k(ctx, l0::MemKind::Device, kc.size() * 2), d_v(ctx, l0::MemKind::Device, vc.size() * 2),
-        d_part(ctx, l0::MemKind::Device, size_t(QH) * tgt * PART * 4), d_out(ctx, l0::MemKind::Device, QH * HD * 2);
+        d_acc(ctx, l0::MemKind::Device, size_t(QH) * tgt * HD * 4),
+        d_ms(ctx, l0::MemKind::Device, size_t(QH) * tgt * 8), d_out(ctx, l0::MemKind::Device, QH * HD * 2);
     imm.copy(d_ctrl.ptr(), ctrl.data(), ctrl.size() * 4);
     imm.copy(d_q.ptr(), qv.data(), qv.size() * 4);
     imm.copy(d_k.ptr(), kc.data(), kc.size() * 2);
     imm.copy(d_v.ptr(), vc.data(), vc.size() * 2);
     l0::Module mod(ctx, kernels::path("muse_attn_M1_" + sfx));
     l0::Kernel dec = mod.kernel("muse_attn_decode"), red = mod.kernel("muse_attn_reduce");
-    dec.group_size(HD);
+    dec.group_size(32);
     red.group_size(HD);
     dec.arg_ptr(0, d_ctrl.ptr());
     dec.arg_ptr(1, d_q.ptr());
     dec.arg_ptr(2, d_k.ptr());
     dec.arg_ptr(3, d_v.ptr());
-    dec.arg_ptr(4, d_part.ptr());
+    dec.arg_ptr(4, d_acc.ptr());
+    dec.arg_ptr(5, d_ms.ptr());
     red.arg_ptr(0, d_ctrl.ptr());
-    red.arg_ptr(1, d_part.ptr());
-    red.arg_ptr(2, d_out.ptr());
+    red.arg_ptr(1, d_acc.ptr());
+    red.arg_ptr(2, d_ms.ptr());
+    red.arg_ptr(3, d_out.ptr());
     l0::CmdList list = l0::CmdList::regular(ctx);
     list.launch(dec, KVH, tgt);
     list.launch(red, QH, 1);

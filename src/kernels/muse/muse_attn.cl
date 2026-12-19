@@ -1,29 +1,31 @@
 // muse_attn.cl - Muse Glimmer 1.5's decode attention (the qat recipe's: fp32 scores, softmax and P V, rounded once)
-// at head_dim 128, 32 q / 2 kv heads (GQA 16), no gate here (muse_prep.cl's muse_gate_q applies it after the
-// rounding), over a SLIDING layer's window through the ring or a GLOBAL (NoPE) layer's cache:
+// at head_dim 128, 32 q / 2 kv heads (GQA 16), over a SLIDING layer's window through the ring or a GLOBAL (NoPE)
+// layer's cache:
 //
-//   muse_attn_decode(ctrl, attn_q, kv_k, kv_v, attn_part)    grid (KV_HEADS, TGT), WG 128
-//   muse_attn_reduce(ctrl, attn_part, attn_out)              grid (Q_HEADS, M),    WG 128
-//     attn_q     fp32 [M][Q_HEADS][128]     muse_attn_prep's q (bf16 values)
-//     kv_k/kv_v  bf16 [rows][KV_HEADS][128] this layer's ring (rows = RING) or cache (rows = max_len)
-//     attn_part  fp32 [Q_HEADS][TGT][M][130]   {mx, sm, acc[128]} per block
-//     attn_out   bf16 [M][Q_HEADS x 128]    rne(acc / sm)
+//   muse_attn_decode(ctrl, attn_q, kv_k, kv_v, attn_acc, attn_ms)       grid (KV_HEADS, TGT), WG 32 (2 SGs), 256 GRF
+//   muse_attn_reduce(ctrl, attn_acc, attn_ms, attn_out)                 grid (Q_HEADS, M),    WG 128
+//   muse_attn_reduce_gate(ctrl, attn_acc, attn_ms, g, attn_out, amax)   grid (Q_HEADS, M),    WG 128
+//     attn_q     fp32 [M][Q_HEADS][128]        muse_attn_prep's q (bf16 values)
+//     kv_k/kv_v  bf16 [rows][KV_HEADS][128]    this layer's ring (rows = RING) or cache (rows = max_len)
+//     attn_acc   fp32 [Q_HEADS][TGT][M][128]   512-byte-aligned per-block output accumulators
+//     attn_ms    float2 [Q_HEADS][TGT][M]      per-block {m, lsum}
+//     attn_out   bf16 [M][Q_HEADS x 128]       rne(acc / sm), or gated rne(rne(sigmoid(g)) * rne(acc / sm))
+//     amax       fp32 [M][Q_HEADS]             per-head amax of the gated output for muse_quant_row
 //
-// A work-group of 128 = 8 sub-groups x 16 lanes, work-item d owning dim d of every q head of the kv head; waves of 16
-// positions, sub-group s owning two; a K row one sub-group block read; the score dot 8 fmas per lane then the 16-lane
-// shuffle tree; the online softmax in fp32 with `exp`; the ascending orders of the sums and of the block merge; the V
-// 2D block read; a position past row m's bound scores -INF, weight exactly 0.
+// GQA 16 means even M = 1 decode has 16 query heads per KV head: two 8-row BF16 DPAS blocks. Each work-group holds
+// 2 sub-groups (heads 0..7 and 8..15 of one KV head, sharing K and V in L1) and walks 32-key tiles with zero SLM and
+// zero barriers: K^T via transposed 32-bit 2D block reads, V via VNNI-transform 2D block reads, fp32 online softmax
+// with P split into hi + lo bf16 halves (~16-bit accuracy, within 1 bf16 ulp of fp64).
 //
 //   * the keys of row m: [lo_m, hi_m], hi_m = pos + m, lo_m = hi_m + 1 - WINDOW (clamped at 0) in a sliding layer
-//     (the window includes the query), 0 in a global one; a key below lo_m also scores -INF.
-//   * GLOBAL: blocks of ppw(L) keys over L = pos + m + 1 keys from 0, rows = positions.
-//   * SLIDING: ABSOLUTE 64-key blocks [base + 64 b, + 64) from base = lo_0 rounded down to 64 (34 blocks for the
-//     2048-key window); key p is ring row p & (RING - 1). RING is a multiple of 64, so a 64-aligned block - and every
-//     16-key wave in it - is contiguous ring rows: no 2D read ever crosses the ring's end.
-//   * the reduce merges only blocks that saw a key of the row (bmx > -INF): a block wholly below lo_m holds
-//     {-INF, 0, 0}.
+//     (the window includes the query), 0 in a global one; a key outside [lo_m, hi_m] scores -INF (weight exact 0).
+//   * GLOBAL: blocks of blk_keys(pos + m + 1) keys (multiples of 32) from 0, rows = positions.
+//   * SLIDING: ABSOLUTE 32-key blocks [base + 32 b, + 32) from base = lo_0 rounded down to 32 (65 blocks for the
+//     2048-key window); key p is ring row p & (RING - 1). RING is a multiple of 32, so every 32-key tile is contiguous
+//     ring rows and no 2D read ever crosses the ring's end.
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
+#pragma OPENCL FP_CONTRACT OFF
 
 #ifndef M
 #define M 1
@@ -34,36 +36,40 @@
 #if !defined(TGT) || !defined(Q_HEADS) || !defined(KV_HEADS) || !defined(WINDOW) || !defined(RING)
 #error "muse_attn: TGT, Q_HEADS, KV_HEADS, WINDOW and RING must be defined"
 #endif
-#if Q_HEADS % KV_HEADS != 0
-#error "muse_attn: q-heads must be a multiple of kv-heads"
+#if Q_HEADS % KV_HEADS != 0 || (Q_HEADS / KV_HEADS) % 8 != 0
+#error "muse_attn: GQA must be a multiple of 8 (DPAS rows)"
 #endif
 #if M < 1 || M > 4
 #error "muse_attn: 1 to 4 rows"
 #endif
 #define SLIDING (WINDOW != 0)
-#if SLIDING && ((RING % 64) != 0 || RING < WINDOW + M || (WINDOW + M + 63) / 64 + 1 > TGT)
+#if SLIDING && ((RING % 64) != 0 || RING < WINDOW + M || (WINDOW + M + 62) / 64 + 1 > TGT)
 #error "muse_attn: the ring is whole 64-key blocks holding the window, and the window's blocks fit TGT"
 #endif
 #define GQA (Q_HEADS / KV_HEADS)
-#define PAIR_M(pr) ((pr) / GQA)
 #define HD 128
 #define OUT_N (Q_HEADS * HD)
-#define WAVE_P 16
 #define SG 16
-#define NSG (HD / SG)          /* 8 sub-groups */
-#define PPS (WAVE_P / NSG)     /* 2 positions of a wave per sub-group */
-#define PER_LANE (HD / SG)     /* 8 elements of a 128-dim dot per lane */
-#define PART (HD + 2)
-#define WG HD
-#define NPR (M * GQA)
+#define NDA (HD / 16)          /* 8 dim-atoms */
+#define KT 32
+#define NKA (KT / 16)          /* 2 key-atoms per tile */
+#define DEC_SGS (GQA / 8)      /* 2 sub-groups per work-group */
+#define WG HD                  /* 128 for reduce */
+#if TGT > WG
+#error "muse_attn: TGT must not exceed reduce WG (128)"
+#endif
 #define SSCALE 0.08838834764831845f   /* 1 / sqrt(128) */
 
 #include "bf16.h"
 
+inline float rf(float f) { return bf16f(rne_bf16(f)); }
+inline float sigmoid_f(float x) { return 1.0f / (1.0f + exp(-x)); }
+inline float8 m_safe(float8 m) { return select(m, (float8)(0.0f), isequal(m, (float8)(-INFINITY))); }
+
 inline uint blk_keys(uint len) {
   uint p = (len + TGT - 1) / TGT;
-  p = (p + 63u) & ~63u;
-  return max(64u, p);
+  p = (p + 31u) & ~31u;
+  return max(32u, p);
 }
 inline uint key_lo(uint hi) {
 #if SLIDING
@@ -81,202 +87,237 @@ inline uint key_row(uint p) {
 #endif
 }
 
-// One K row's 8 elements for this lane: dim lane + 16 t, t ascending.
-inline void load_k(__global const ushort* restrict kv_k, uint p, uint j, bool ok, ushort* kreg) {
-  if (ok) {   // uniform within the sub-group: p is the sub-group's position
-    const ushort8 a = intel_sub_group_block_read_us8(kv_k + ((size_t)key_row(p) * KV_HEADS + j) * HD);
-    kreg[0] = a.s0; kreg[1] = a.s1; kreg[2] = a.s2; kreg[3] = a.s3;
-    kreg[4] = a.s4; kreg[5] = a.s5; kreg[6] = a.s6; kreg[7] = a.s7;
-  } else {
-    for (uint t = 0; t < PER_LANE; ++t) kreg[t] = (ushort)0;
-  }
-}
-
-// The wave's 16 V values of dim `lid` (sub-group sgid holds dims 16 sgid .. +15), position p0 + s at
-// register s; outside [first, last] 0. p0 is 16-aligned, so the 16 rows are contiguous (in the ring:
-// RING is whole 64-row blocks). The surface: the ring's RING rows, or the cache's last + 1.
-inline void load_v(__global const ushort* restrict kv_v, uint p0, uint j, uint sgid, uint first, uint last,
-                   ushort* vreg) {
-  ushort vb[WAVE_P];
-#if SLIDING
-  const int height = RING;
-#else
-  const int height = (int)last + 1;
-#endif
-  intel_sub_group_2d_block_read_16b_16r16x1c((__global void*)(kv_v + (size_t)j * HD), HD * 2, height,
-                                             KV_HEADS * HD * 2, (int2)((int)(SG * sgid), (int)key_row(p0)), vb);
-  for (uint s = 0; s < WAVE_P; ++s) vreg[s] = (p0 + s <= last && p0 + s >= first) ? vb[s] : (ushort)0;
-}
-
-__attribute__((reqd_work_group_size(WG, 1, 1)))
+__attribute__((reqd_work_group_size(SG * DEC_SGS, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global const float* restrict attn_q,
                                __global const ushort* restrict kv_k, __global const ushort* restrict kv_v,
-                               __global float* restrict attn_part) {
+                               __global float* restrict attn_acc, __global float2* restrict attn_ms) {
   const uint j = get_group_id(0);
   const uint blk = get_group_id(1);
-  const uint lid = get_local_id(0);
-  const uint sgid = lid / SG;
-  const uint lane = lid % SG;
+  const uint sg = get_sub_group_id();
+  const uint l = get_sub_group_local_id();
 
   const uint pos = ctrl[CTRL_POS];
   uint n_act = ctrl[CTRL_NACT];
   if (n_act > M) n_act = M;
   if (n_act == 0) return;
 
+  const uint h0 = j * GQA + sg * 8u;
+  const int kv_w = KV_HEADS * HD * 2, kv_p = KV_HEADS * HD * 2;
 #if SLIDING
-  // One group of rows, absolute 64-key blocks from base.
   const uint base = key_lo(pos) & ~63u;
-  const uint s0 = 64u, s1 = 64u;
-  const uint msplit = n_act;
-  const bool live0 = base + blk * 64u < pos + n_act;
-  const bool live1 = false;
-#else
-  const uint base = 0u;
-  const uint s0 = blk_keys(pos + 1);
-  const uint s1 = blk_keys(pos + n_act);
-  uint msplit = 1;
-  while (msplit < n_act && blk_keys(pos + msplit + 1) == s0) ++msplit;
-  const bool live0 = blk * s0 < pos + msplit;
-  const bool live1 = msplit < n_act && blk * s1 < pos + n_act;
+  const int rows_h = RING;
 #endif
-  if (!live0 && !live1) return;
 
-  __local float qpack[NPR * HD];              // [m][qhl][128]
-  __local float sc_x[2][NPR][WAVE_P];         // the wave's raw dots, double buffered
-  for (uint i = lid; i < NPR * HD; i += WG) {
-    const uint pr = i / HD, d = i % HD;
-    const uint m = PAIR_M(pr), qhl = pr % GQA;
-    qpack[i] = m < n_act ? attn_q[((size_t)m * Q_HEADS + j * GQA + qhl) * HD + d] : 0.0f;
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-
-  float mx[NPR], sm[NPR], acc[NPR];
-  for (uint q = 0; q < NPR; ++q) { mx[q] = -INFINITY; sm[q] = 0.0f; acc[q] = 0.0f; }
-  uint wc = 0;
-
-  for (uint g = 0; g < 2; ++g) {
-    const uint mlo = g ? msplit : 0u, mhi = g ? n_act : msplit;
-    if (mlo >= mhi) continue;
-    const uint s = g ? s1 : s0;
-    const uint end = pos + mhi;
-    const uint first = key_lo(pos + mlo);   // the group's lowest visible key
+  for (uint m = 0; m < n_act; ++m) {
+    const uint bound = pos + m;
+    const uint lo = key_lo(bound);
+#if SLIDING
+    const uint s = 64u;
     const uint bstart = base + blk * s;
-    if (bstart >= end) continue;
-    const uint bend = min(bstart + s, end);
-    const uint last = end - 1;
-    const uint nwaves = (bend - bstart + WAVE_P - 1) / WAVE_P;
+#else
+    const uint s = blk_keys(bound + 1u);
+    const uint bstart = blk * s;
+    const int rows_h = (int)(bound + 1u);
+#endif
+    if (bstart > bound) continue;
+    const uint bend = min(bstart + s, bound + 1u);
 
-    ushort kreg[PPS][PER_LANE], vreg[WAVE_P];
-    for (uint pp = 0; pp < PPS; ++pp) {
-      const uint p = bstart + sgid + NSG * pp;
-      load_k(kv_k, p, j, p <= last && p >= first, kreg[pp]);
+    short8 qa[NDA];
+#pragma unroll
+    for (uint kk = 0; kk < NDA; ++kk) {
+      ushort t[8];
+#pragma unroll
+      for (uint r = 0; r < 8u; ++r)
+        t[r] = rne_bf16(attn_q[((size_t)m * Q_HEADS + h0 + r) * HD + 16u * kk + l]);
+      qa[kk] = as_short8(vload8(0, t));
     }
-    load_v(kv_v, bstart, j, sgid, first, last, vreg);
-    for (uint w = 0; w < nwaves; ++w, ++wc) {
-      const uint p0 = bstart + w * WAVE_P;
-      const uint buf = wc & 1u;
+
+    float8 o[NDA];
 #pragma unroll
-      for (uint pr = 0; pr < NPR; ++pr) {
-        const uint m = PAIR_M(pr);
-        if (m < mlo || m >= mhi) continue;    // uniform
-        const uint8 qa = intel_sub_group_block_read8((__local const uint*)&qpack[pr * HD]);
-        float qv[PER_LANE];
-        qv[0] = as_float(qa.s0); qv[1] = as_float(qa.s1); qv[2] = as_float(qa.s2);
-        qv[3] = as_float(qa.s3); qv[4] = as_float(qa.s4); qv[5] = as_float(qa.s5);
-        qv[6] = as_float(qa.s6); qv[7] = as_float(qa.s7);
-        for (uint pp = 0; pp < PPS; ++pp) {
-          float a = 0.0f;
-          for (uint t = 0; t < PER_LANE; ++t) a = fma(qv[t], bf16f(kreg[pp][t]), a);
-          for (uint stride = SG / 2; stride > 0; stride >>= 1)
-            a += intel_sub_group_shuffle_down(a, a, stride);
-          if (lane == 0) sc_x[buf][pr][sgid + NSG * pp] = a;
+    for (uint dd = 0; dd < NDA; ++dd) o[dd] = (float8)(0.0f);
+    float8 mx = (float8)(-INFINITY), lsum = (float8)(0.0f);
+
+    for (uint t0 = bstart; t0 < bend; t0 += KT) {
+      const uint kr = key_row(t0);
+      float8 sacc[NKA];
+      sacc[0] = (float8)(0.0f);
+      sacc[1] = (float8)(0.0f);
+#pragma unroll
+      for (uint kk = 0; kk < NDA; ++kk) {
+#pragma unroll
+        for (uint b = 0; b < NKA; ++b) {
+          uint kb[8];
+          intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
+              (__global void*)kv_k, kv_w, rows_h, kv_p,
+              (int2)((int)((j * HD + 16u * kk) / 2u), (int)(kr + 16u * b)), kb);
+          sacc[b] = intel_sub_group_bf16_bf16_matrix_mad_k16(qa[kk], as_int8(vload8(0, kb)), sacc[b]);
         }
       }
-      barrier(CLK_LOCAL_MEM_FENCE);
 #pragma unroll
-      for (uint pr = 0; pr < NPR; ++pr) {
-        const uint m = PAIR_M(pr);
-        if (m < mlo || m >= mhi) continue;    // uniform
-        const uint bound = pos + m, lo = key_lo(bound);
-        const uint p = p0 + lane;
-        const float mine = (p <= bound && p >= lo) ? sc_x[buf][pr][lane] * SSCALE : -INFINITY;
-        const float nmx = fmax(mx[pr], sub_group_reduce_max(mine));
-        float resc, wl;
-        if (nmx > -INFINITY) {
-          resc = exp(mx[pr] - nmx);
-          wl = exp(mine - nmx);
-        } else {
-          resc = 1.0f;
-          wl = 0.0f;
-        }
-        float ssum = 0.0f, tsum = 0.0f;
-        for (uint s2 = 0; s2 < WAVE_P; ++s2) {   // ascending s
-          const float ws = intel_sub_group_shuffle(wl, s2);
-          ssum += ws;
-          tsum = fma(ws, bf16f(vreg[s2]), tsum);
-        }
-        if (nmx > -INFINITY) {
-          sm[pr] = fma(sm[pr], resc, ssum);
-          mx[pr] = nmx;
-        }
-        acc[pr] = fma(acc[pr], resc, tsum);
+      for (uint b = 0; b < NKA; ++b) {
+        const uint key = t0 + 16u * b + l;
+#if SLIDING
+        const bool vis = (key <= bound && key >= lo);
+#else
+        const bool vis = (key <= bound);
+#endif
+        sacc[b] = vis ? sacc[b] * SSCALE : (float8)(-INFINITY);
       }
-      if (w + 1 < nwaves) {
-        for (uint pp = 0; pp < PPS; ++pp) {
-          const uint p = p0 + WAVE_P + sgid + NSG * pp;
-          load_k(kv_k, p, j, p <= last && p >= first, kreg[pp]);
-        }
-        load_v(kv_v, p0 + WAVE_P, j, sgid, first, last, vreg);
+
+      const float8 tmax = fmax(sacc[0], sacc[1]);
+      float8 mnew;
+      mnew.s0 = fmax(mx.s0, sub_group_reduce_max(tmax.s0));
+      mnew.s1 = fmax(mx.s1, sub_group_reduce_max(tmax.s1));
+      mnew.s2 = fmax(mx.s2, sub_group_reduce_max(tmax.s2));
+      mnew.s3 = fmax(mx.s3, sub_group_reduce_max(tmax.s3));
+      mnew.s4 = fmax(mx.s4, sub_group_reduce_max(tmax.s4));
+      mnew.s5 = fmax(mx.s5, sub_group_reduce_max(tmax.s5));
+      mnew.s6 = fmax(mx.s6, sub_group_reduce_max(tmax.s6));
+      mnew.s7 = fmax(mx.s7, sub_group_reduce_max(tmax.s7));
+      const float8 msafe = m_safe(mnew);
+      const float8 corr = exp(mx - msafe);
+
+      float8 psum = (float8)(0.0f);
+      short8 pa[NKA], pl[NKA];
+#define CV_HL(r)                                                            \
+  {                                                                         \
+    const ushort hb = rne_bf16(p.s##r);                                     \
+    pa[b].s##r = as_short(hb);                                              \
+    pl[b].s##r = as_short(rne_bf16(p.s##r - bf16f(hb)));                    \
+  }
+#pragma unroll
+      for (uint b = 0; b < NKA; ++b) {
+        const float8 p = exp(sacc[b] - msafe);
+        psum += p;
+        CV_HL(0) CV_HL(1) CV_HL(2) CV_HL(3) CV_HL(4) CV_HL(5) CV_HL(6) CV_HL(7)
+      }
+#undef CV_HL
+      float8 rsum;
+      rsum.s0 = sub_group_reduce_add(psum.s0); rsum.s1 = sub_group_reduce_add(psum.s1);
+      rsum.s2 = sub_group_reduce_add(psum.s2); rsum.s3 = sub_group_reduce_add(psum.s3);
+      rsum.s4 = sub_group_reduce_add(psum.s4); rsum.s5 = sub_group_reduce_add(psum.s5);
+      rsum.s6 = sub_group_reduce_add(psum.s6); rsum.s7 = sub_group_reduce_add(psum.s7);
+      lsum = lsum * corr + rsum;
+      mx = mnew;
+#pragma unroll
+      for (uint dd = 0; dd < NDA; ++dd) o[dd] *= corr;
+
+#pragma unroll
+      for (uint dd = 0; dd < NDA; dd += 2) {
+        uint vb[32];
+        intel_sub_group_2d_block_read_transform_16b_32r16x2c(
+            (__global void*)kv_v, kv_w, rows_h, kv_p, (int2)((int)(j * HD + 16u * dd), (int)kr), vb);
+#pragma unroll
+        for (uint c = 0; c < 2u; ++c)
+#pragma unroll
+          for (uint ks = 0; ks < 2u; ++ks) {
+            const int8 vv = as_int8(vload8(0, vb + c * 16u + 8u * ks));
+            o[dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa[ks], vv, o[dd + c]);
+            o[dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pl[ks], vv, o[dd + c]);
+          }
       }
     }
+
 #pragma unroll
-    for (uint pr = 0; pr < NPR; ++pr) {
-      const uint m = PAIR_M(pr), qhl = pr % GQA;
-      if (m < mlo || m >= mhi) continue;
-      __global float* restrict out = attn_part + (((size_t)(j * GQA + qhl) * TGT + blk) * M + m) * PART;
-      out[2 + lid] = acc[pr];
-      if (lid == 0) { out[0] = mx[pr]; out[1] = sm[pr]; }
+    for (uint dd = 0; dd < NDA; ++dd) {
+      float ov[8];
+      vstore8(o[dd], 0, ov);
+#pragma unroll
+      for (uint r = 0; r < 8u; ++r)
+        attn_acc[(((size_t)(h0 + r) * TGT + blk) * M + m) * HD + 16u * dd + l] = ov[r];
+    }
+    if (l == 0) {
+      float mv[8], lv[8];
+      vstore8(mx, 0, mv);
+      vstore8(lsum, 0, lv);
+#pragma unroll
+      for (uint r = 0; r < 8u; ++r)
+        attn_ms[((size_t)(h0 + r) * TGT + blk) * M + m] = (float2)(mv[r], lv[r]);
     }
   }
 }
 
-// muse_attn_reduce - grid (Q_HEADS, M), work-group 128, work-item d = dim d: row m's blocks merged
-// ascending (a block that saw none of the row's keys - bmx -INF - is skipped), rne(acc / sm).
+inline uint reduce_nb(uint pos, uint m) {
+#if SLIDING
+  uint nb = (pos + m - (key_lo(pos) & ~63u)) / 64u + 1u;
+#else
+  uint nb = (pos + m) / blk_keys(pos + m + 1u) + 1u;
+#endif
+  return nb > TGT ? TGT : nb;
+}
+
+// Common reduction of one head's blocks: loads {m, lsum}, finds global max, computes exp(bmx - gmx) once per block in
+// parallel across lanes, then sums weighted lsum and acc with zero branches.
+inline float reduce_head(uint h, uint m, uint d, uint nb, __global const float* restrict attn_acc,
+                         __global const float2* restrict attn_ms, __local float* hmx, __local float* hsm,
+                         __local float* hw) {
+  if (d < nb) {
+    const float2 ms = attn_ms[((size_t)h * TGT + d) * M + m];
+    hmx[d] = ms.x;
+    hsm[d] = ms.y;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  float gmx = -INFINITY;
+  for (uint b = 0; b < nb; ++b) gmx = fmax(gmx, hmx[b]);
+  if (d < nb) hw[d] = hmx[d] > -INFINITY ? exp(hmx[d] - gmx) : 0.0f;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  float sm = 0.0f, acc = 0.0f;
+  for (uint b = 0; b < nb; ++b) sm = fma(hsm[b], hw[b], sm);
+  __global const float* restrict ap = attn_acc + (((size_t)h * TGT) * M + m) * HD + d;
+  const size_t stride = (size_t)M * HD;
+  uint b = 0;
+  for (; b + 4u <= nb; b += 4u) {
+    const float a0 = ap[(size_t)(b + 0u) * stride];
+    const float a1 = ap[(size_t)(b + 1u) * stride];
+    const float a2 = ap[(size_t)(b + 2u) * stride];
+    const float a3 = ap[(size_t)(b + 3u) * stride];
+    acc = fma(a0, hw[b + 0u], acc);
+    acc = fma(a1, hw[b + 1u], acc);
+    acc = fma(a2, hw[b + 2u], acc);
+    acc = fma(a3, hw[b + 3u], acc);
+  }
+  for (; b < nb; ++b) acc = fma(ap[(size_t)b * stride], hw[b], acc);
+  return acc / sm;
+}
+
 __attribute__((reqd_work_group_size(WG, 1, 1)))
-__kernel void muse_attn_reduce(__global const uint* restrict ctrl, __global const float* restrict attn_part,
-                               __global ushort* restrict attn_out) {
-  const uint h = get_group_id(0);
-  const uint m = get_group_id(1);
-  const uint d = get_local_id(0);
-  __local float hmx[TGT], hsm[TGT];
+__kernel void muse_attn_reduce(__global const uint* restrict ctrl, __global const float* restrict attn_acc,
+                               __global const float2* restrict attn_ms, __global ushort* restrict attn_out) {
+  const uint h = get_group_id(0), m = get_group_id(1), d = get_local_id(0);
+  __local float hmx[TGT], hsm[TGT], hw[TGT];
   const uint pos = ctrl[CTRL_POS];
   uint n_act = ctrl[CTRL_NACT];
   if (n_act > M) n_act = M;
   if (m >= n_act) return;
-#if SLIDING
-  uint nb = (pos + m - (key_lo(pos) & ~63u)) / 64u + 1u;
-#else
-  uint nb = (pos + m) / blk_keys(pos + m + 1) + 1;
-#endif
-  if (nb > TGT) nb = TGT;
-  for (uint b = d; b < nb; b += WG) {
-    __global const float* restrict p = attn_part + (((size_t)h * TGT + b) * M + m) * PART;
-    hmx[b] = p[0];
-    hsm[b] = p[1];
-  }
+  const float o = reduce_head(h, m, d, reduce_nb(pos, m), attn_acc, attn_ms, hmx, hsm, hw);
+  attn_out[(size_t)m * OUT_N + (size_t)h * HD + d] = rne_bf16(o);
+}
+
+// Fused attention reduce + output gate + per-head amax (fed into muse_quant_row for the int8 activation).
+__attribute__((reqd_work_group_size(WG, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void muse_attn_reduce_gate(__global const uint* restrict ctrl, __global const float* restrict attn_acc,
+                                    __global const float2* restrict attn_ms, __global const ushort* restrict g,
+                                    __global ushort* restrict attn_out, __global float* restrict amax) {
+  const uint h = get_group_id(0), m = get_group_id(1), d = get_local_id(0);
+  const uint sg = get_sub_group_id(), lane = get_sub_group_local_id();
+  __local float hmx[TGT], hsm[TGT], hw[TGT], tam[WG / SG];
+  const uint pos = ctrl[CTRL_POS];
+  uint n_act = ctrl[CTRL_NACT];
+  if (n_act > M) n_act = M;
+  if (m >= n_act) return;
+  const float o = rf(reduce_head(h, m, d, reduce_nb(pos, m), attn_acc, attn_ms, hmx, hsm, hw));
+  const size_t idx = (size_t)m * OUT_N + (size_t)h * HD + d;
+  const float y = rf(rf(sigmoid_f(bf16f(g[idx]))) * o);
+  attn_out[idx] = rne_bf16(y);
+  float am = fabs(y);
+  for (uint s = SG / 2; s > 0; s >>= 1) am = fmax(am, intel_sub_group_shuffle_down(am, am, s));
+  if (lane == 0) tam[sg] = am;
   barrier(CLK_LOCAL_MEM_FENCE);
-  float mx = -INFINITY, sm = 0.0f, acc = 0.0f;
-  for (uint b = 0; b < nb; ++b) {
-    const float bmx = hmx[b], bsm = hsm[b];
-    if (!(bmx > -INFINITY)) continue;   // a block below the row's window
-    const float bacc = attn_part[(((size_t)h * TGT + b) * M + m) * PART + 2 + d];
-    const float nmx = fmax(mx, bmx);
-    const float a = exp(mx - nmx);
-    const float bs = exp(bmx - nmx);
-    sm = fma(sm, a, bsm * bs);
-    acc = fma(acc, a, bacc * bs);
-    mx = nmx;
+  if (d == 0) {
+    float r = tam[0];
+    for (uint i = 1; i < WG / SG; ++i) r = fmax(r, tam[i]);
+    amax[(size_t)m * Q_HEADS + h] = r;
   }
-  attn_out[(size_t)m * OUT_N + (size_t)h * HD + d] = rne_bf16(acc / sm);
 }

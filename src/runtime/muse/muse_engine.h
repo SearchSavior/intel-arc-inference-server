@@ -90,7 +90,7 @@ class MuseEngine {
   std::vector<Layer> layers_;
   Linear head_;
   std::unique_ptr<l0::Mem> emb_codes_, emb_scale_, emb_offset_, final_norm_, rope_;
-  std::unique_ptr<l0::Mem> ctrl_, h_, xq_, part_, qv_, g_, attn_part_, attn_out_, logits_, argmax_part_, taps_;
+  std::unique_ptr<l0::Mem> ctrl_, h_, xq_, part_, qv_, g_, attn_acc_, attn_ms_, attn_out_, logits_, argmax_part_, taps_;
   std::unique_ptr<l0::Mem> sw_h_, sw_amax_;   // decode's SwiGLU: h bf16 [inter] and its work-groups' amaxes
   std::unique_ptr<l0::Mem> post_a_, post_ssa_, post_ssh_, post_mh_, post_mn_;   // decode's 3-phase post-add + norm scratches
   // the prompt pass's (allocated by its first call): ids, h, the activations, a linear's fp32 output, q, the gate, the
