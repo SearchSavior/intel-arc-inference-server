@@ -2,11 +2,12 @@
 // at head_dim 128, 32 q / 2 kv heads (GQA 16), over a SLIDING layer's window through the ring or a GLOBAL (NoPE)
 // layer's cache:
 //
-//   muse_attn_decode(ctrl, attn_q, kv_k, kv_v, attn_acc, attn_ms)       grid (KV_HEADS, TGT), WG 32 (2 SGs), 256 GRF
-//   muse_attn_reduce(ctrl, attn_acc, attn_ms, attn_out)                 grid (Q_HEADS, M),    WG 128
-//   muse_attn_reduce_gate(ctrl, attn_acc, attn_ms, g, attn_out, amax)   grid (Q_HEADS, M),    WG 128
+//   muse_attn_decode(ctrl, attn_q, kv_k, kv_v, [kv_so,] attn_acc, attn_ms)  grid (KV_HEADS, TGT), WG 32 (2 SGs), 256 GRF
+//   muse_attn_reduce(ctrl, attn_acc, attn_ms, attn_out)                     grid (Q_HEADS, M),    WG 128
+//   muse_attn_reduce_gate(ctrl, attn_acc, attn_ms, g, attn_out, amax)       grid (Q_HEADS, M),    WG 128
 //     attn_q     bf16 [M][Q_HEADS][128]        muse_attn_prep's q
-//     kv_k/kv_v  bf16 [rows][KV_HEADS][128]    this layer's ring (rows = RING) or cache (rows = max_len)
+//     kv_k/kv_v  SLIDING: bf16 [RING][KV_HEADS][128]; GLOBAL: packed 4-bit K, V u32 [max_len][KV_HEADS][16],
+//                plus kv_so u32 [max_len][KV_HEADS][8] (4 K + 4 V f16 {s, o})
 //     attn_acc   fp32 [Q_HEADS][TGT][M][128]   512-byte-aligned per-block output accumulators
 //     attn_ms    float2 [Q_HEADS][TGT][M]      per-block {m, lsum}
 //     attn_out   bf16 [M][Q_HEADS x 128]       rne(acc / sm), or gated rne(rne(sigmoid(g)) * rne(acc / sm))
@@ -23,6 +24,7 @@
 //   * SLIDING: ABSOLUTE 32-key blocks [base + 32 b, + 32) from base = lo_0 rounded down to 32 (65 blocks for the
 //     2048-key window); key p is ring row p & (RING - 1). RING is a multiple of 32, so every 32-key tile is contiguous
 //     ring rows and no 2D read ever crosses the ring's end.
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #pragma OPENCL FP_CONTRACT OFF
@@ -61,10 +63,20 @@
 #define SSCALE 0.08838834764831845f   /* 1 / sqrt(128) */
 
 #include "bf16.h"
+#define rne_bf16(x) intel_convert_bfloat16_as_ushort(x)
 
 inline float rf(float f) { return bf16f(rne_bf16(f)); }
 inline float sigmoid_f(float x) { return 1.0f / (1.0f + exp(-x)); }
 inline float8 m_safe(float8 m) { return select(m, (float8)(0.0f), isequal(m, (float8)(-INFINITY))); }
+#if !SLIDING
+inline float f16_lo(uint u) { return (float)as_half((ushort)(u & 0xFFFFu)); }
+inline float f16_hi(uint u) { return (float)as_half((ushort)(u >> 16)); }
+inline uint dq_pair(uint w, uint sh, float o, float s) {
+  const ushort b0 = rne_bf16(((float)((w >> sh) & 0xFu) + o) * s);
+  const ushort b1 = rne_bf16(((float)((w >> (sh + 4u)) & 0xFu) + o) * s);
+  return (uint)b0 | ((uint)b1 << 16);
+}
+#endif
 
 inline uint blk_keys(uint len) {
   uint p = (len + TGT - 1) / TGT;
@@ -89,9 +101,19 @@ inline uint key_row(uint p) {
 
 __attribute__((reqd_work_group_size(SG * DEC_SGS, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
+#if SLIDING
 __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global const ushort* restrict attn_q,
                                __global const ushort* restrict kv_k, __global const ushort* restrict kv_v,
                                __global float* restrict attn_acc, __global float2* restrict attn_ms) {
+#else
+__kernel void muse_attn_decode(__global const uint* restrict ctrl, __global const ushort* restrict attn_q,
+                               __global const uint* restrict kv_k, __global const uint* restrict kv_v,
+                               __global const uint* restrict kv_so, __global float* restrict attn_acc,
+                               __global float2* restrict attn_ms) {
+  __local uint smem_k[NKA][NDA][8][16];
+  __local uint smem_v[NKA][NDA][8][16];
+  __local uint smem_vso[NKA][4][16];
+#endif
   const uint j = get_group_id(0);
   const uint blk = get_group_id(1);
   const uint sg = get_sub_group_id();
@@ -103,10 +125,13 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
   if (n_act == 0) return;
 
   const uint h0 = j * GQA + sg * 8u;
-  const int kv_w = KV_HEADS * HD * 2, kv_p = KV_HEADS * HD * 2;
 #if SLIDING
+  const int kv_w = KV_HEADS * HD * 2, kv_p = KV_HEADS * HD * 2;
   const uint base = key_lo(pos) & ~63u;
   const int rows_h = RING;
+#else
+  const int kq_w = KV_HEADS * 16 * 4, kq_p = kq_w;
+  const int so_w = KV_HEADS * 8 * 4, so_p = so_w;
 #endif
 
   for (uint m = 0; m < n_act; ++m) {
@@ -143,6 +168,7 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
       float8 sacc[NKA];
       sacc[0] = (float8)(0.0f);
       sacc[1] = (float8)(0.0f);
+#if SLIDING
 #pragma unroll
       for (uint kk = 0; kk < NDA; ++kk) {
 #pragma unroll
@@ -154,6 +180,46 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
           sacc[b] = intel_sub_group_bf16_bf16_matrix_mad_k16(qa[kk], as_int8(vload8(0, kb)), sacc[b]);
         }
       }
+#else
+      // Cooperative 2-SG dequant of 32 keys into 8 KB smem_k (block_write8 / block_read8: 1 SLM message per DPAS).
+      {
+        uint so[8];
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
+            (__global void*)kv_so, so_w, rows_h, so_p, (int2)((int)(j * 8u), (int)(kr + 16u * sg)), so);
+        intel_sub_group_block_write4(&smem_vso[sg][0][0], (uint4)(so[4], so[5], so[6], so[7]));
+        float ks[4], ko[4];
+#pragma unroll
+        for (uint g = 0; g < 4u; ++g) {
+          ks[g] = f16_lo(so[g]);
+          ko[g] = f16_hi(so[g]);
+        }
+        for (uint h = 0; h < 2u; ++h) {
+          uint kw[8];
+          intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
+              (__global void*)kv_k, kq_w, rows_h, kq_p, (int2)((int)(j * 16u + h * 8u), (int)(kr + 16u * sg)), kw);
+#pragma unroll
+          for (uint g = 0; g < 4u; ++g) {
+            const uint kk = h * 4u + g;
+            const float s = ks[g], o_ = ko[g];
+            const uint w0 = kw[2u * g], w1 = kw[2u * g + 1u];
+            const uint8 kvec = (uint8)(dq_pair(w0, 0u, o_, s), dq_pair(w0, 8u, o_, s),
+                                       dq_pair(w0, 16u, o_, s), dq_pair(w0, 24u, o_, s),
+                                       dq_pair(w1, 0u, o_, s), dq_pair(w1, 8u, o_, s),
+                                       dq_pair(w1, 16u, o_, s), dq_pair(w1, 24u, o_, s));
+            intel_sub_group_block_write8(&smem_k[sg][kk][0][0], kvec);
+          }
+        }
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+#pragma unroll
+      for (uint kk = 0; kk < NDA; ++kk) {
+#pragma unroll
+        for (uint b = 0; b < NKA; ++b) {
+          const uint8 kb = intel_sub_group_block_read8((__local const uint*)&smem_k[b][kk][0][0]);
+          sacc[b] = intel_sub_group_bf16_bf16_matrix_mad_k16(qa[kk], as_int8(kb), sacc[b]);
+        }
+      }
+#endif
 #pragma unroll
       for (uint b = 0; b < NKA; ++b) {
         const uint key = t0 + 16u * b + l;
@@ -203,6 +269,7 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
 #pragma unroll
       for (uint dd = 0; dd < NDA; ++dd) o[dd] *= corr;
 
+#if SLIDING
 #pragma unroll
       for (uint dd = 0; dd < NDA; dd += 2) {
         uint vb[32];
@@ -217,6 +284,45 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
             o[dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pl[ks], vv, o[dd + c]);
           }
       }
+#else
+      // Cooperative 2-SG dequant of 32 keys of V into 8 KB smem_v (VNNI-packed via shuffle_xor(1) for block_read8).
+      {
+        const bool odd = (l & 1u) != 0u;
+        for (uint h = 0; h < 2u; ++h) {
+          uint vw[8];
+          intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
+              (__global void*)kv_v, kq_w, rows_h, kq_p, (int2)((int)(j * 16u + h * 8u), (int)(kr + 16u * sg)), vw);
+          const uint2 vso2 = intel_sub_group_block_read2((__local const uint*)&smem_vso[sg][h * 2u][0]);
+          const float vs0 = f16_lo(vso2.x), vo0 = f16_hi(vso2.x);
+          const float vs1 = f16_lo(vso2.y), vo1 = f16_hi(vso2.y);
+#pragma unroll
+          for (uint dloc = 0; dloc < 4u; ++dloc) {
+            const uint dd = h * 4u + dloc;
+            const float s = dloc < 2u ? vs0 : vs1, o_ = dloc < 2u ? vo0 : vo1;
+            const uint w0 = vw[2u * dloc], w1 = vw[2u * dloc + 1u];
+            uint pv[8];
+#pragma unroll
+            for (uint e = 0; e < 8u; ++e) {
+              const ushort a = rne_bf16(((float)((w0 >> (4u * e)) & 0xFu) + o_) * s);
+              const ushort b_ = rne_bf16(((float)((w1 >> (4u * e)) & 0xFu) + o_) * s);
+              const ushort recv = intel_sub_group_shuffle_xor(odd ? a : b_, 1u);
+              pv[e] = odd ? ((uint)recv | ((uint)b_ << 16)) : ((uint)a | ((uint)recv << 16));
+            }
+            vstore8(vload8(0, pv), 0, &smem_v[sg][dd][0][0] + l * 8u);
+          }
+        }
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+#pragma unroll
+      for (uint dd = 0; dd < NDA; ++dd) {
+#pragma unroll
+        for (uint ks = 0; ks < 2u; ++ks) {
+          const int8 vmat = as_int8(intel_sub_group_block_read8((__local const uint*)&smem_v[ks][dd][0][0]));
+          o[dd] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa[ks], vmat, o[dd]);
+          o[dd] = intel_sub_group_bf16_bf16_matrix_mad_k16(pl[ks], vmat, o[dd]);
+        }
+      }
+#endif
     }
 
 #pragma unroll

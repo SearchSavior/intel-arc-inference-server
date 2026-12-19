@@ -29,8 +29,8 @@
 //
 // The prompt pass (prefill) runs chunks of up to 4096 rows through the same layers: each linear's weights made bf16
 // (muse_dequant) and multiplied by pf_gemm_T0, muse_prep.cl at M 4096, muse_pf_attn.cl's flash attention; then the
-// last row's head and argmax as the decode list's. K/V: a sliding layer's 8192-row ring (a chunk and the window before
-// it), a global layer's cache of max_len positions holding the 4-bit round-tripped values as bf16.
+// last row's head and argmax as the decode list's. K/V: a sliding layer's 8192-row bf16 ring (a chunk and the window
+// before it), a global layer's packed 4-bit cache of max_len positions (320 B a position).
 namespace runtime::muse {
 
 class MuseEngine {
@@ -70,7 +70,8 @@ class MuseEngine {
   struct Layer {
     Linear lin[4];                       // QkvG, OProj, GateUp, Down
     std::unique_ptr<l0::Mem> norms;      // fp32 [4][hidden]
-    std::unique_ptr<l0::Mem> k, v;       // bf16 [rows][kv_heads][128]
+    std::unique_ptr<l0::Mem> k, v;       // sliding: bf16 [ring][kv_heads][128]; global: packed 4-bit K / V (128 B/pos each)
+    std::unique_ptr<l0::Mem> kv_so;      // global only: packed f16 {scale, offset} [max_len][kv_heads][8 u32] (64 B/pos)
   };
   std::unique_ptr<l0::Mem> up(const void* p, size_t bytes);
   Linear upload(const loader::MuseHostLinear& h, uint32_t K, uint32_t N, uint32_t S, bool nc2 = false);

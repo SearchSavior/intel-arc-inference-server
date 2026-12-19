@@ -1751,8 +1751,8 @@ add_ocloc_kernel(muse_pf_gemm_fq4_A8_B1_S4 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/mu
 # argmax.cl over the 202,048 logits (every id a token)
 add_ocloc_kernel(muse_argmax_stage1_M1 SOURCE ${ARGMAX_CL} DEFINES ${CTRL_DEFINES} VOCAB=202048 VOCAB_USED=202048 M=1)
 add_ocloc_kernel(muse_argmax_stage2 SOURCE ${ARGMAX_CL} DEFINES ${CTRL_DEFINES} VOCAB=202048 VOCAB_USED=202048)
-add_ocloc_kernel(muse_attn_M1_T${ATTN_V2_TGT}_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
-                 DEFINES ${CTRL_DEFINES} M=1 TGT=${ATTN_V2_TGT} Q_HEADS=32 KV_HEADS=2 WINDOW=0 RING=0
+add_ocloc_kernel(muse_attn_M1_T128_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
+                 DEFINES ${CTRL_DEFINES} M=1 TGT=128 Q_HEADS=32 KV_HEADS=2 WINDOW=0 RING=0
                  OPTIONS -cl-intel-256-GRF-per-thread)
 
 # ==== Kolibri-1 prefill ==== (begin) ====

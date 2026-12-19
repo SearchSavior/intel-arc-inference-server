@@ -195,14 +195,25 @@ __kernel void muse_norm_q(__global const ushort* restrict h, __global const floa
 }
 
 // Work-group w: q head w (w < Q_HEADS), k head (w - Q_HEADS) (< KV_HEADS more), v head, then the gate's Q_HEADS
-// slices of 128. Work-item d is dim d. q goes to `q` as bf16 [M][Q_HEADS][128], K and V to the layer's rows
-// [rows][KV_HEADS][128] at position pos + m (a sliding layer's ring: row & (RING - 1)), the gate to `g` bf16 [M][Q_N].
+// slices of 128. Work-item d is dim d. q goes to `q` as bf16 [M][Q_HEADS][128], the gate to `g` bf16 [M][Q_N].
+// Sliding (WINDOW != 0): RoPE from `rope`, K and V written as bf16 [RING][KV_HEADS][128] at row (pos + m) & (RING - 1).
+// Global (WINDOW == 0): packed 4-bit K/V (320 B/pos) at row pos + m -- kc, vc u32 [rows][KV_HEADS][16] (8 nibbles/word),
+// kv_so u32 [rows][KV_HEADS][8] (4 K then 4 V groups of packed f16 {scale, offset}).
 __attribute__((reqd_work_group_size(HD, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(32)))
+#if WINDOW == 0
+__kernel void muse_attn_prep(__global const uint* restrict ctrl, __global const PART_T* restrict part, uint ns,
+                             __global uint* restrict kv_so, __global ushort* restrict q,
+                             __global uint* restrict kc, __global uint* restrict vc, __global ushort* restrict g) {
+#else
 __kernel void muse_attn_prep(__global const uint* restrict ctrl, __global const PART_T* restrict part, uint ns,
                              __global const float* restrict rope, __global ushort* restrict q,
                              __global ushort* restrict kc, __global ushort* restrict vc, __global ushort* restrict g) {
+#endif
   __local float t[HD];
+#if WINDOW == 0
+  __local uint qc[HD];
+#endif
   const uint w = get_group_id(0), m = get_group_id(1), d = get_local_id(0);
   if (m >= min(ctrl[CTRL_NACT], (uint)M)) return;
   const uint pos = ctrl[CTRL_POS] + m;
@@ -248,32 +259,55 @@ __kernel void muse_attn_prep(__global const uint* restrict ctrl, __global const 
 #endif
   }
 #if WINDOW == 0
-  if (!is_q) {
-    // the 4-bit round trip, groups of 32: V's dims 32 j .. 32 j + 31, K's 16 j .. 16 j + 15 and 64 + 16 j .. + 15
-    const uint j = is_k ? (d % 64) / 16 : d / 32;
-    float lo = INFINITY, hi = -INFINITY;
-    for (uint e = 0; e < 32; ++e) {
-      const uint dd = is_k ? (e < 16 ? 16 * j + e : 64 + 16 * j + e - 16) : 32 * j + e;
-      lo = fmin(lo, t[dd]);
-      hi = fmax(hi, t[dd]);
-    }
-    float span = hi - lo;
-    if (!(span > 0.0f)) span = fabs(hi);
-    const float s = f16r(fmax(span * (1.0f / 15.0f), 0x1p-24f));
-    const float o = f16r(lo / s);
-    const float c = clamp(rint(x / s - o), 0.0f, 15.0f);
-    x = rf((c + o) * s);
+  if (is_q) {
+    q[((size_t)m * Q_HEADS + w) * HD + d] = rne_bf16(x);
+    return;
   }
+  // Packed 4-bit K/V, groups of 32: V's dims 32 j .. 32 j + 31, K's 16 j .. 16 j + 15 and 64 + 16 j .. + 15.
+  const uint j = is_k ? (d % 64u) / 16u : d / 32u;
+  float lo = INFINITY, hi = -INFINITY;
+  for (uint e = 0; e < 32u; ++e) {
+    const uint dd = is_k ? (e < 16u ? 16u * j + e : 64u + 16u * j + e - 16u) : 32u * j + e;
+    lo = fmin(lo, t[dd]);
+    hi = fmax(hi, t[dd]);
+  }
+  float span = hi - lo;
+  if (!(span > 0.0f)) span = fabs(hi);
+  half hs, ho;
+  vstore_half_rte(fmax(span * (1.0f / 15.0f), 0x1p-24f), 0, &hs);
+  const float s = vload_half(0, &hs);
+  vstore_half_rte(lo / s, 0, &ho);
+  const float o = vload_half(0, &ho);
+  qc[d] = (uint)clamp(rint(x / s - o), 0.0f, 15.0f);
+  barrier(CLK_LOCAL_MEM_FENCE);
   const size_t row = pos;
+  const size_t kh = is_k ? (w - Q_HEADS) : (w - Q_HEADS - KV_HEADS);
+  if (d < 16u) {
+    const uint b = d * 8u;
+    const uint packed =
+        qc[b] | (qc[b + 1u] << 4) | (qc[b + 2u] << 8) | (qc[b + 3u] << 12) |
+        (qc[b + 4u] << 16) | (qc[b + 5u] << 20) | (qc[b + 6u] << 24) | (qc[b + 7u] << 28);
+    if (is_k)
+      kc[(row * KV_HEADS + kh) * 16u + d] = packed;
+    else
+      vc[(row * KV_HEADS + kh) * 16u + d] = packed;
+  }
+  if (is_k) {
+    if (d < 64u && (d & 15u) == 0u)
+      kv_so[(row * KV_HEADS + kh) * 8u + (d >> 4)] = (uint)as_ushort(hs) | ((uint)as_ushort(ho) << 16);
+  } else {
+    if ((d & 31u) == 0u)
+      kv_so[(row * KV_HEADS + kh) * 8u + 4u + (d >> 5)] = (uint)as_ushort(hs) | ((uint)as_ushort(ho) << 16);
+  }
 #else
   const size_t row = pos & (RING - 1);
-#endif
   if (is_q)
     q[((size_t)m * Q_HEADS + w) * HD + d] = rne_bf16(x);
   else if (is_k)
     kc[(row * KV_HEADS + (w - Q_HEADS)) * HD + d] = rne_bf16(x);
   else
     vc[(row * KV_HEADS + (w - Q_HEADS - KV_HEADS)) * HD + d] = rne_bf16(x);
+#endif
 }
 
 __attribute__((reqd_work_group_size(WG, 1, 1)))

@@ -33,7 +33,7 @@ LinearCfg linear_cfg(MuseLinearId id) {
   return {4, false};
 }
 
-constexpr uint32_t kRing = 8192, kSlidingTgt = 34, kFullTgt = 32, kArgmaxGroups = (202048 + 1023) / 1024;
+constexpr uint32_t kRing = 8192, kSlidingTgt = 34, kFullTgt = 128, kArgmaxGroups = (202048 + 1023) / 1024;
 
 std::string slurp(const std::string& path) {
   std::ifstream f(path);
@@ -103,9 +103,16 @@ MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t m
       L.lin[i] = upload(h.lin[i], w.K, w.N, cfg.S, cfg.nc2);
     }
     L.norms = up(h.norms.data(), h.norms.size() * 4);
-    const size_t rows = d_.is_sliding(l) ? kRing : max_len;
-    L.k = up(nullptr, rows * d_.kv_n() * 2);
-    L.v = up(nullptr, rows * d_.kv_n() * 2);
+    if (d_.is_sliding(l)) {
+      L.k = up(nullptr, size_t(kRing) * d_.kv_n() * 2);
+      L.v = up(nullptr, size_t(kRing) * d_.kv_n() * 2);
+    } else {
+      // Packed 4-bit global K/V (320 B/pos): K, V u32 [max_len][kv_heads][16],
+      // kv_so u32 [max_len][kv_heads][8] (4 K + 4 V packed f16 {scale, offset}).
+      L.k = up(nullptr, size_t(max_len) * d_.kv_heads * 16 * 4);
+      L.v = up(nullptr, size_t(max_len) * d_.kv_heads * 16 * 4);
+      L.kv_so = up(nullptr, size_t(max_len) * d_.kv_heads * 8 * 4);
+    }
   }
   {
     loader::MuseHostLinear h;
@@ -136,8 +143,8 @@ MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t m
   part_ = up(nullptr, part * 4);
   qv_ = up(nullptr, size_t(d_.q_n()) * 2);
   g_ = up(nullptr, size_t(d_.q_n()) * 2);
-  attn_acc_ = up(nullptr, size_t(d_.q_heads) * kSlidingTgt * d_.head_dim * 4);
-  attn_ms_ = up(nullptr, size_t(d_.q_heads) * kSlidingTgt * 8);
+  attn_acc_ = up(nullptr, size_t(d_.q_heads) * std::max(kSlidingTgt, kFullTgt) * d_.head_dim * 4);
+  attn_ms_ = up(nullptr, size_t(d_.q_heads) * std::max(kSlidingTgt, kFullTgt) * 8);
   attn_out_ = up(nullptr, size_t(d_.q_n()) * 2);
   logits_ = up(nullptr, size_t(d_.vocab) * 4);
   argmax_part_ = up(nullptr, size_t(kArgmaxGroups) * 2 * 4);
@@ -187,7 +194,7 @@ void MuseEngine::record(l0::CmdList& L, Prof* prof) {
     L.launch(k, gx, gy, 1, prof ? prof->next(fam) : nullptr);
   };
   const std::string prep_s = "muse_prep_M1_W2048_R8192", prep_g = "muse_prep_M1_W0";
-  const std::string attn_s = "muse_attn_M1_T34_Q32KV2_W2048_R8192", attn_g = "muse_attn_M1_T32_Q32KV2_F";
+  const std::string attn_s = "muse_attn_M1_T34_Q32KV2_W2048_R8192", attn_g = "muse_attn_M1_T128_Q32KV2_F";
   const size_t H = d_.hidden;
   auto norm_at = [&](uint32_t l, int j) { return static_cast<char*>(layers_[l].norms->ptr()) + size_t(j) * H * 4; };
   auto tap = [&](uint32_t i) {
@@ -252,7 +259,7 @@ void MuseEngine::record(l0::CmdList& L, Prof* prof) {
     ap.arg_ptr(0, ctrl_->ptr());
     ap.arg_ptr(1, part_->ptr());
     ap.arg(2, ly.lin[0].S);
-    ap.arg_ptr(3, rope_->ptr());
+    ap.arg_ptr(3, sl ? rope_->ptr() : ly.kv_so->ptr());
     ap.arg_ptr(4, qv_->ptr());
     ap.arg_ptr(5, ly.k->ptr());
     ap.arg_ptr(6, ly.v->ptr());
@@ -264,8 +271,14 @@ void MuseEngine::record(l0::CmdList& L, Prof* prof) {
     dec.arg_ptr(1, qv_->ptr());
     dec.arg_ptr(2, ly.k->ptr());
     dec.arg_ptr(3, ly.v->ptr());
-    dec.arg_ptr(4, attn_acc_->ptr());
-    dec.arg_ptr(5, attn_ms_->ptr());
+    if (sl) {
+      dec.arg_ptr(4, attn_acc_->ptr());
+      dec.arg_ptr(5, attn_ms_->ptr());
+    } else {
+      dec.arg_ptr(4, ly.kv_so->ptr());
+      dec.arg_ptr(5, attn_acc_->ptr());
+      dec.arg_ptr(6, attn_ms_->ptr());
+    }
     launch(dec, sl ? "attn sliding" : "attn global", d_.kv_heads, sl ? kSlidingTgt : kFullTgt);
     l0::Kernel& red = kernel(sl ? attn_s : attn_g, "muse_attn_reduce_gate");
     red.group_size(128);
@@ -405,21 +418,28 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
     ap.arg_ptr(0, ctrl_->ptr());
     ap.arg_ptr(1, pf_part_->ptr());
     ap.arg(2, one);
-    ap.arg_ptr(3, rope_->ptr());
+    ap.arg_ptr(3, sl ? rope_->ptr() : ly.kv_so->ptr());
     ap.arg_ptr(4, pf_q_->ptr());
     ap.arg_ptr(5, ly.k->ptr());
     ap.arg_ptr(6, ly.v->ptr());
     ap.arg_ptr(7, pf_g_->ptr());
     launch(ap, "attn prep", 2 * d_.q_heads + 2 * d_.kv_heads, C);
-    // muse_pf_flash_attn(q, kv_k, kv_v, out, pos, C): grid (ceil(C / 4), kv heads, 1), 128 work-items (8 SGs, GQA 16)
+    // muse_pf_flash_attn(q, kv_k, kv_v, [kv_so,] out, pos, C): grid (ceil(C / 4), kv heads, 1), 128 work-items (8 SGs)
     l0::Kernel& fa = kernel(sl ? flash_s : flash_g, "muse_pf_flash_attn");
     fa.group_size(128);
     fa.arg_ptr(0, pf_q_->ptr());
     fa.arg_ptr(1, ly.k->ptr());
     fa.arg_ptr(2, ly.v->ptr());
-    fa.arg_ptr(3, pf_attn_->ptr());
-    fa.arg(4, pos);
-    fa.arg(5, C);
+    if (sl) {
+      fa.arg_ptr(3, pf_attn_->ptr());
+      fa.arg(4, pos);
+      fa.arg(5, C);
+    } else {
+      fa.arg_ptr(3, ly.kv_so->ptr());
+      fa.arg_ptr(4, pf_attn_->ptr());
+      fa.arg(5, pos);
+      fa.arg(6, C);
+    }
     launch(fa, sl ? "flash sliding" : "flash global", (C + 3) / 4, d_.kv_heads, 1);
     l0::Kernel& gq = kernel(prep_s, "muse_gate_q_tab");
     gq.group_size(512);

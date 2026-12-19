@@ -273,15 +273,16 @@ int main() {
       }
       for (uint32_t n = 0; n < QN; ++n) wg[n] = f32_to_bf16(lin_out(part, ns, QKVG, QN + 2 * KVN + n));
       void* d_q = dev.zeros(QN * 2);
-      void* d_k = dev.zeros(kv_rows * KVN * 2);
-      void* d_v = dev.zeros(kv_rows * KVN * 2);
+      void* d_k = dev.zeros(sliding ? kv_rows * KVN * 2 : kv_rows * KVH * 16 * 4);
+      void* d_v = dev.zeros(sliding ? kv_rows * KVN * 2 : kv_rows * KVH * 16 * 4);
+      void* d_so = sliding ? nullptr : dev.zeros(kv_rows * KVH * 8 * 4);
       void* d_g = dev.zeros(QN * 2);
       l0::Kernel k = mod.kernel("muse_attn_prep");
       k.group_size(HD);
       k.arg_ptr(0, d_ctrl);
       k.arg_ptr(1, dev.up(part));
       k.arg(2, ns);
-      k.arg_ptr(3, dev.up(rope));
+      k.arg_ptr(3, sliding ? dev.up(rope) : d_so);
       k.arg_ptr(4, d_q);
       k.arg_ptr(5, d_k);
       k.arg_ptr(6, d_v);
@@ -291,13 +292,39 @@ int main() {
       std::vector<uint16_t> wqb(QN);
       for (uint32_t i = 0; i < QN; ++i) wqb[i] = f32_to_bf16(wq[i]);
       same16(gqb, wqb, sliding ? "q (sliding)" : "q (global)");
-      const std::vector<uint16_t> gk = dev.down<uint16_t>(d_k, kv_rows * KVN);
-      const std::vector<uint16_t> gv = dev.down<uint16_t>(d_v, kv_rows * KVN);
-      auto at_row = [&](const std::vector<uint16_t>& c) {
-        return std::vector<uint16_t>(c.begin() + row * KVN, c.begin() + (row + 1) * KVN);
-      };
-      same16(at_row(gk), wk, sliding ? "k (ring)" : "k (4-bit)");
-      same16(at_row(gv), wv, sliding ? "v (ring)" : "v (4-bit)");
+      if (sliding) {
+        const std::vector<uint16_t> gk = dev.down<uint16_t>(d_k, kv_rows * KVN);
+        const std::vector<uint16_t> gv = dev.down<uint16_t>(d_v, kv_rows * KVN);
+        auto at_row = [&](const std::vector<uint16_t>& c) {
+          return std::vector<uint16_t>(c.begin() + row * KVN, c.begin() + (row + 1) * KVN);
+        };
+        same16(at_row(gk), wk, "k (ring)");
+        same16(at_row(gv), wv, "v (ring)");
+      } else {
+        const std::vector<uint32_t> pk = dev.down<uint32_t>(d_k, kv_rows * KVH * 16);
+        const std::vector<uint32_t> pv = dev.down<uint32_t>(d_v, kv_rows * KVH * 16);
+        const std::vector<uint32_t> pso = dev.down<uint32_t>(d_so, kv_rows * KVH * 8);
+        std::vector<uint16_t> uk(KVN), uv(KVN);
+        for (uint32_t j = 0; j < KVH; ++j) {
+          const uint32_t* krow = pk.data() + (row * KVH + j) * 16;
+          const uint32_t* vrow = pv.data() + (row * KVH + j) * 16;
+          const uint32_t* srow = pso.data() + (row * KVH + j) * 8;
+          for (uint32_t d = 0; d < HD; ++d) {
+            const uint32_t kg = (d % 64) / 16;
+            const float ks = common::f16_to_f32(uint16_t(srow[kg] & 0xFFFFu));
+            const float ko = common::f16_to_f32(uint16_t(srow[kg] >> 16));
+            const uint32_t kq = (krow[d / 8] >> ((d % 8) * 4)) & 0xFu;
+            uk[j * HD + d] = f32_to_bf16((float(kq) + ko) * ks);
+            const uint32_t vg = d / 32;
+            const float vs = common::f16_to_f32(uint16_t(srow[4 + vg] & 0xFFFFu));
+            const float vo = common::f16_to_f32(uint16_t(srow[4 + vg] >> 16));
+            const uint32_t vq = (vrow[d / 8] >> ((d % 8) * 4)) & 0xFu;
+            uv[j * HD + d] = f32_to_bf16((float(vq) + vo) * vs);
+          }
+        }
+        same16(uk, wk, "k (packed 4-bit)");
+        same16(uv, wv, "v (packed 4-bit)");
+      }
       same16(dev.down<uint16_t>(d_g, QN), wg, "gate");
     }
     if (!sliding) continue;

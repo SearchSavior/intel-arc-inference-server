@@ -30,6 +30,88 @@ struct Case {
   uint32_t pos;
 };
 
+// Pack bf16 K and V rows into the global layer's 320 B/pos 4-bit layout (and overwrite kc/vc with the exact 4-bit
+// round-tripped bf16 values for the fp64 softmax reference).
+struct PackedKv {
+  std::vector<uint32_t> k;
+  std::vector<uint32_t> v;
+  std::vector<uint32_t> so;
+};
+PackedKv pack_global_kv(uint32_t rows, std::vector<uint16_t>& kc, std::vector<uint16_t>& vc) {
+  PackedKv p;
+  p.k.assign(size_t(rows) * KVH * 16, 0);
+  p.v.assign(size_t(rows) * KVH * 16, 0);
+  p.so.assign(size_t(rows) * KVH * 8, 0);
+  auto quant_grp = [](const float* x, uint32_t* q, uint32_t& so_out, float* dq) {
+    float lo = x[0], hi = x[0];
+    for (uint32_t i = 1; i < 32; ++i) {
+      lo = std::min(lo, x[i]);
+      hi = std::max(hi, x[i]);
+    }
+    float span = hi - lo;
+    if (!(span > 0.0f)) span = std::fabs(hi);
+    const uint16_t s16 = common::f32_to_f16_rne(std::max(span * float(1.0 / 15.0), 0x1p-24f));
+    const float s = common::f16_to_f32(s16);
+    const uint16_t o16 = common::f32_to_f16_rne(lo / s);
+    const float o = common::f16_to_f32(o16);
+    so_out = uint32_t(s16) | (uint32_t(o16) << 16);
+    for (uint32_t i = 0; i < 32; ++i) {
+      const uint32_t c = uint32_t(std::clamp(std::nearbyint(x[i] / s - o), 0.0f, 15.0f));
+      q[i] = c;
+      dq[i] = common::bf16_to_f32(common::f32_to_bf16((float(c) + o) * s));
+    }
+  };
+  for (uint32_t r = 0; r < rows; ++r) {
+    for (uint32_t j = 0; j < KVH; ++j) {
+      uint16_t* kr = kc.data() + (size_t(r) * KVH + j) * HD;
+      uint16_t* vr = vc.data() + (size_t(r) * KVH + j) * HD;
+      uint32_t* pk = p.k.data() + (size_t(r) * KVH + j) * 16;
+      uint32_t* pv = p.v.data() + (size_t(r) * KVH + j) * 16;
+      uint32_t* ps = p.so.data() + (size_t(r) * KVH + j) * 8;
+      // K: 4 groups, each dims 16*g..+15 and 64+16*g..+15
+      uint32_t kq[HD];
+      for (uint32_t g = 0; g < 4; ++g) {
+        float x[32], dq[32];
+        uint32_t q[32];
+        for (uint32_t i = 0; i < 16; ++i) {
+          x[i] = common::bf16_to_f32(kr[16 * g + i]);
+          x[16 + i] = common::bf16_to_f32(kr[64 + 16 * g + i]);
+        }
+        quant_grp(x, q, ps[g], dq);
+        for (uint32_t i = 0; i < 16; ++i) {
+          kq[16 * g + i] = q[i];
+          kq[64 + 16 * g + i] = q[16 + i];
+          kr[16 * g + i] = common::f32_to_bf16(dq[i]);
+          kr[64 + 16 * g + i] = common::f32_to_bf16(dq[16 + i]);
+        }
+      }
+      for (uint32_t u = 0; u < 16; ++u) {
+        uint32_t w = 0;
+        for (uint32_t i = 0; i < 8; ++i) w |= kq[8 * u + i] << (4 * i);
+        pk[u] = w;
+      }
+      // V: 4 groups of 32 consecutive dims, packed linearly 8 nibbles per uint
+      uint32_t vq[HD];
+      for (uint32_t g = 0; g < 4; ++g) {
+        float x[32], dq[32];
+        uint32_t q[32];
+        for (uint32_t i = 0; i < 32; ++i) x[i] = common::bf16_to_f32(vr[32 * g + i]);
+        quant_grp(x, q, ps[4 + g], dq);
+        for (uint32_t i = 0; i < 32; ++i) {
+          vq[32 * g + i] = q[i];
+          vr[32 * g + i] = common::f32_to_bf16(dq[i]);
+        }
+      }
+      for (uint32_t u = 0; u < 16; ++u) {
+        uint32_t w = 0;
+        for (uint32_t i = 0; i < 8; ++i) w |= vq[8 * u + i] << (4 * i);
+        pv[u] = w;
+      }
+    }
+  }
+  return p;
+}
+
 }  // namespace
 
 int main() {
@@ -41,8 +123,8 @@ int main() {
   std::normal_distribution<float> nd(0.0f, 1.0f);
   size_t bad = 0;
   for (const Case c : {Case{true, 9000}, Case{true, 700}, Case{false, 3000}}) {
-    const uint32_t tgt = c.sliding ? 34 : 32;
-    const std::string sfx = c.sliding ? "T34_Q32KV2_W2048_R8192" : "T32_Q32KV2_F";
+    const uint32_t tgt = c.sliding ? 34 : 128;
+    const std::string sfx = c.sliding ? "T34_Q32KV2_W2048_R8192" : "T128_Q32KV2_F";
     const uint32_t rows = c.sliding ? RING : c.pos + 1, lo = c.sliding && c.pos + 1 > WINDOW ? c.pos + 1 - WINDOW : 0;
     // q: bf16 (head norm x 3.87 makes them O(4)); K, V: bf16 of unit scale
     std::vector<uint16_t> qv(QH * HD);
@@ -50,19 +132,34 @@ int main() {
     std::vector<uint16_t> kc(size_t(rows) * KVH * HD), vc(kc.size());
     for (auto& x : kc) x = common::f32_to_bf16(nd(rng));
     for (auto& x : vc) x = common::f32_to_bf16(nd(rng));
+    if (!c.sliding) {
+      // Force row 0 to all-zeros to exercise the 2^-24 f16 subnormal scale floor.
+      std::fill(kc.begin(), kc.begin() + KVH * HD, uint16_t(0));
+      std::fill(vc.begin(), vc.begin() + KVH * HD, uint16_t(0));
+    }
+    PackedKv pk;
+    if (!c.sliding) pk = pack_global_kv(rows, kc, vc);
     auto row_of = [&](uint32_t p) { return c.sliding ? p & (RING - 1) : p; };
 
     std::vector<uint32_t> ctrl(32, 0);
     ctrl[0] = c.pos;
     ctrl[1] = 1;
     l0::Mem d_ctrl(ctx, l0::MemKind::Device, ctrl.size() * 4), d_q(ctx, l0::MemKind::Device, qv.size() * 2),
-        d_k(ctx, l0::MemKind::Device, kc.size() * 2), d_v(ctx, l0::MemKind::Device, vc.size() * 2),
+        d_k(ctx, l0::MemKind::Device, c.sliding ? kc.size() * 2 : pk.k.size() * 4),
+        d_v(ctx, l0::MemKind::Device, c.sliding ? vc.size() * 2 : pk.v.size() * 4),
+        d_so(ctx, l0::MemKind::Device, c.sliding ? 4 : pk.so.size() * 4),
         d_acc(ctx, l0::MemKind::Device, size_t(QH) * tgt * HD * 4),
         d_ms(ctx, l0::MemKind::Device, size_t(QH) * tgt * 8), d_out(ctx, l0::MemKind::Device, QH * HD * 2);
     imm.copy(d_ctrl.ptr(), ctrl.data(), ctrl.size() * 4);
     imm.copy(d_q.ptr(), qv.data(), qv.size() * 2);
-    imm.copy(d_k.ptr(), kc.data(), kc.size() * 2);
-    imm.copy(d_v.ptr(), vc.data(), vc.size() * 2);
+    if (c.sliding) {
+      imm.copy(d_k.ptr(), kc.data(), kc.size() * 2);
+      imm.copy(d_v.ptr(), vc.data(), vc.size() * 2);
+    } else {
+      imm.copy(d_k.ptr(), pk.k.data(), pk.k.size() * 4);
+      imm.copy(d_v.ptr(), pk.v.data(), pk.v.size() * 4);
+      imm.copy(d_so.ptr(), pk.so.data(), pk.so.size() * 4);
+    }
     l0::Module mod(ctx, kernels::path("muse_attn_M1_" + sfx));
     l0::Kernel dec = mod.kernel("muse_attn_decode"), red = mod.kernel("muse_attn_reduce");
     dec.group_size(32);
@@ -71,8 +168,14 @@ int main() {
     dec.arg_ptr(1, d_q.ptr());
     dec.arg_ptr(2, d_k.ptr());
     dec.arg_ptr(3, d_v.ptr());
-    dec.arg_ptr(4, d_acc.ptr());
-    dec.arg_ptr(5, d_ms.ptr());
+    if (c.sliding) {
+      dec.arg_ptr(4, d_acc.ptr());
+      dec.arg_ptr(5, d_ms.ptr());
+    } else {
+      dec.arg_ptr(4, d_so.ptr());
+      dec.arg_ptr(5, d_acc.ptr());
+      dec.arg_ptr(6, d_ms.ptr());
+    }
     red.arg_ptr(0, d_ctrl.ptr());
     red.arg_ptr(1, d_acc.ptr());
     red.arg_ptr(2, d_ms.ptr());
@@ -181,22 +284,44 @@ int main() {
     std::vector<uint16_t> kc(size_t(rows) * KVH * HD), vc(kc.size());
     for (auto& x : kc) x = common::f32_to_bf16(nd(rng));
     for (auto& x : vc) x = common::f32_to_bf16(nd(rng));
+    if (!c.sliding) {
+      std::fill(kc.begin(), kc.begin() + KVH * HD, uint16_t(0));
+      std::fill(vc.begin(), vc.begin() + KVH * HD, uint16_t(0));
+    }
+    PackedKv pk;
+    if (!c.sliding) pk = pack_global_kv(rows, kc, vc);
     auto row_of = [&](uint32_t p) { return c.sliding ? p & (RING - 1) : p; };
 
-    l0::Mem d_q(ctx, l0::MemKind::Device, qv.size() * 2), d_k(ctx, l0::MemKind::Device, kc.size() * 2),
-        d_v(ctx, l0::MemKind::Device, vc.size() * 2), d_out(ctx, l0::MemKind::Device, size_t(C) * QH * HD * 2);
+    l0::Mem d_q(ctx, l0::MemKind::Device, qv.size() * 2),
+        d_k(ctx, l0::MemKind::Device, c.sliding ? kc.size() * 2 : pk.k.size() * 4),
+        d_v(ctx, l0::MemKind::Device, c.sliding ? vc.size() * 2 : pk.v.size() * 4),
+        d_so(ctx, l0::MemKind::Device, c.sliding ? 4 : pk.so.size() * 4),
+        d_out(ctx, l0::MemKind::Device, size_t(C) * QH * HD * 2);
     imm.copy(d_q.ptr(), qv.data(), qv.size() * 2);
-    imm.copy(d_k.ptr(), kc.data(), kc.size() * 2);
-    imm.copy(d_v.ptr(), vc.data(), vc.size() * 2);
+    if (c.sliding) {
+      imm.copy(d_k.ptr(), kc.data(), kc.size() * 2);
+      imm.copy(d_v.ptr(), vc.data(), vc.size() * 2);
+    } else {
+      imm.copy(d_k.ptr(), pk.k.data(), pk.k.size() * 4);
+      imm.copy(d_v.ptr(), pk.v.data(), pk.v.size() * 4);
+      imm.copy(d_so.ptr(), pk.so.data(), pk.so.size() * 4);
+    }
     l0::Module mod(ctx, kernels::path(bin));
     l0::Kernel fa = mod.kernel("muse_pf_flash_attn");
     fa.group_size(128);
     fa.arg_ptr(0, d_q.ptr());
     fa.arg_ptr(1, d_k.ptr());
     fa.arg_ptr(2, d_v.ptr());
-    fa.arg_ptr(3, d_out.ptr());
-    fa.arg(4, c.pos);
-    fa.arg(5, C);
+    if (c.sliding) {
+      fa.arg_ptr(3, d_out.ptr());
+      fa.arg(4, c.pos);
+      fa.arg(5, C);
+    } else {
+      fa.arg_ptr(3, d_so.ptr());
+      fa.arg_ptr(4, d_out.ptr());
+      fa.arg(5, c.pos);
+      fa.arg(6, C);
+    }
     l0::CmdList list = l0::CmdList::regular(ctx);
     list.launch(fa, (C + 3) / 4, KVH, 1);
     list.close();
