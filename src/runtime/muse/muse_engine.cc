@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <sstream>
@@ -18,12 +19,18 @@ namespace {
 
 using model::MuseLinearId;
 
-// Each linear's split-K slices: the fastest of muse_gemv_test's on the card (us): q|k|v|g 56.6 at 2 (b2da4),
-// o_proj 26.1 at 4 (b2da2), gate|up 242.6 at 1 (nc2a2), down 121.9 at 4 (b2da2), lm_head 1266.7 at 4 (nc2a2).
-uint32_t slices(MuseLinearId id) {
-  if (id == MuseLinearId::QkvG) return 2;
-  if (id == MuseLinearId::GateUp) return 1;
-  return 4;
+// Each linear's split-K slices and column-unroll mode: the fastest of muse_gemv_test's on the card (us):
+// q|k|v|g 55.5 at S=2 (b2da4), o_proj 26.0 at S=4 (b2da2), gate|up 239.6 at S=1 (nc2a2), down 119.6 at S=4 (b2da2),
+// lm_head 1260.2 at S=4 (nc2a2).
+struct LinearCfg {
+  uint32_t S;
+  bool nc2;
+};
+LinearCfg linear_cfg(MuseLinearId id) {
+  if (id == MuseLinearId::QkvG) return {2, false};
+  if (id == MuseLinearId::GateUp) return {1, true};
+  if (id == MuseLinearId::LmHead) return {4, true};
+  return {4, false};
 }
 
 constexpr uint32_t kRing = 8192, kSlidingTgt = 34, kFullTgt = 32, kArgmaxGroups = (202048 + 1023) / 1024;
@@ -44,11 +51,13 @@ std::unique_ptr<l0::Mem> MuseEngine::up(const void* p, size_t bytes) {
   return m;
 }
 
-MuseEngine::Linear MuseEngine::upload(const loader::MuseHostLinear& h, uint32_t K, uint32_t N, uint32_t S) {
+MuseEngine::Linear MuseEngine::upload(const loader::MuseHostLinear& h, uint32_t K, uint32_t N, uint32_t S,
+                                      bool nc2) {
   Linear w;
   w.K = K;
   w.N = N;
   w.S = S;
+  w.nc2 = nc2;
   w.codes = up(h.codes.data(), h.codes.size() * 4);
   w.scale = up(h.scale.data(), h.scale.size() * 2);
   w.offset = up(h.offset.data(), h.offset.size() * 2);
@@ -74,6 +83,8 @@ MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t m
       max_len_(max_len),
       list_(l0::CmdList::regular(ctx)) {
   const std::string dir = snapshot.ends_with("/") ? snapshot : snapshot + "/";
+  if (std::filesystem::exists(dir + "qat_quantization_spec.json"))
+    model::check_muse15_qat_spec(d_, common::json::parse(slurp(dir + "qat_quantization_spec.json")));
   const std::function<bool(const std::string&)> vision = [](const std::string& n) {
     return loader::muse_is_vision_name(n);
   };
@@ -88,7 +99,8 @@ MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t m
     Layer& L = layers_[l];
     for (size_t i = 0; i < ids.size(); ++i) {
       const model::MuseLinear w = d_.linear(ids[i]);
-      L.lin[i] = upload(h.lin[i], w.K, w.N, slices(ids[i]));
+      const LinearCfg cfg = linear_cfg(ids[i]);
+      L.lin[i] = upload(h.lin[i], w.K, w.N, cfg.S, cfg.nc2);
     }
     L.norms = up(h.norms.data(), h.norms.size() * 4);
     const size_t rows = d_.is_sliding(l) ? kRing : max_len;
@@ -98,7 +110,8 @@ MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t m
   {
     loader::MuseHostLinear h;
     ck.lm_head(h);
-    head_ = upload(h, d_.hidden, d_.vocab, slices(MuseLinearId::LmHead));
+    const LinearCfg cfg = linear_cfg(MuseLinearId::LmHead);
+    head_ = upload(h, d_.hidden, d_.vocab, cfg.S, cfg.nc2);
   }
   const loader::MuseEmbedSrc e = ck.embed();
   emb_codes_ = up(e.codes, size_t(d_.vocab) * d_.hidden / 2);
@@ -119,7 +132,7 @@ MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t m
   size_t part = 0;
   for (MuseLinearId id : {MuseLinearId::QkvG, MuseLinearId::OProj, MuseLinearId::GateUp, MuseLinearId::Down,
                           MuseLinearId::LmHead})
-    part = std::max(part, size_t(slices(id)) * d_.linear(id).N);
+    part = std::max(part, size_t(linear_cfg(id).S) * d_.linear(id).N);
   part_ = up(nullptr, part * 4);
   qv_ = up(nullptr, size_t(d_.q_n()) * 4);
   g_ = up(nullptr, size_t(d_.q_n()) * 2);
@@ -141,11 +154,13 @@ MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t m
 
 // A profiled list: one timestamp event a launch and its family's name.
 struct MuseEngine::Prof {
+  static constexpr uint32_t kCap = 2048;
   l0::EventPool pool;
   std::vector<l0::Event> ev;
   std::vector<std::string> fam;
-  explicit Prof(l0::Context& ctx) : pool(ctx, 1024) {}
+  explicit Prof(l0::Context& ctx) : pool(ctx, kCap) { ev.reserve(kCap); }
   l0::Event* next(const std::string& f) {
+    if (ev.size() >= kCap) throw std::overflow_error("muse: profile event pool exceeded (" + std::to_string(kCap) + ")");
     ev.emplace_back(pool, uint32_t(ev.size()));
     fam.push_back(f);
     return &ev.back();
@@ -153,11 +168,10 @@ struct MuseEngine::Prof {
 };
 
 void MuseEngine::gemv(l0::CmdList& list, Linear& w, const void* x, Prof* prof, const char* fam) {
-  const std::string bin =
-      "gemv_fq4_M1_K" + std::to_string(w.K) + "_N" + std::to_string(w.N) + "_S" + std::to_string(w.S);
+  const std::string bin = std::string(w.nc2 ? "gemv_fq4_nc2_M1_K" : "gemv_fq4_M1_K") + std::to_string(w.K) + "_N" +
+                          std::to_string(w.N) + "_S" + std::to_string(w.S);
   l0::Kernel& k = kernel(bin, "gemv");
-  const bool nc2 = (w.K == 6656 && w.N == 39936 && w.S == 1) || (w.K == 6656 && w.N == 202048 && w.S == 4);
-  k.group_size(nc2 ? 32 : 64);
+  k.group_size(w.nc2 ? 32 : 64);
   k.arg_ptr(0, w.codes->ptr());
   k.arg_ptr(1, w.scale->ptr());
   k.arg_ptr(2, w.offset->ptr());
@@ -377,16 +391,16 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
     ap.arg_ptr(6, ly.v->ptr());
     ap.arg_ptr(7, pf_g_->ptr());
     launch(ap, "attn prep", 2 * d_.q_heads + 2 * d_.kv_heads, C);
-    // muse_pf_flash_attn(q, kv_k, kv_v, out, pos, C): grid (ceil(C / 8), kv heads, GQA / 4), 64 work-items
+    // muse_pf_flash_attn(q, kv_k, kv_v, out, pos, C): grid (ceil(C / 4), kv heads, 1), 128 work-items (8 SGs, GQA 16)
     l0::Kernel& fa = kernel(sl ? flash_s : flash_g, "muse_pf_flash_attn");
-    fa.group_size(64);
+    fa.group_size(128);
     fa.arg_ptr(0, pf_q_->ptr());
     fa.arg_ptr(1, ly.k->ptr());
     fa.arg_ptr(2, ly.v->ptr());
     fa.arg_ptr(3, pf_attn_->ptr());
     fa.arg(4, pos);
     fa.arg(5, C);
-    launch(fa, sl ? "flash sliding" : "flash global", (C + 7) / 8, d_.kv_heads, d_.gqa() / 4);
+    launch(fa, sl ? "flash sliding" : "flash global", (C + 3) / 4, d_.kv_heads, 1);
     l0::Kernel& gq = kernel(prep_s, "muse_gate_q");
     gq.group_size(512);
     gq.arg_ptr(0, pf_attn_->ptr());
@@ -426,6 +440,7 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds, 
     pf_ids_ = up(nullptr, size_t(kPfC) * 4);
     pf_h_ = up(nullptr, size_t(kPfC) * d_.hidden * 2);
     pf_xq_ = up(nullptr, size_t(kPfC) * d_.inter * 2);
+    imm_.fill(pf_xq_->ptr(), 0u, size_t(kPfC) * d_.inter * 2);
     pf_part_ = up(nullptr, size_t(kPfC) * 2 * d_.inter * 4);
     pf_q_ = up(nullptr, size_t(kPfC) * d_.q_n() * 4);
     pf_g_ = up(nullptr, size_t(kPfC) * d_.q_n() * 2);
@@ -443,7 +458,6 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds, 
     imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
     l0::CmdList L = l0::CmdList::regular(ctx_);
     std::unique_ptr<Prof> prof = profile ? std::make_unique<Prof>(ctx_) : nullptr;
-    if (prof) prof->ev.reserve(1024);
     record_chunk(L, c0, C, prof.get());
     L.close();
     q_.execute(L, &fence_);
@@ -531,7 +545,6 @@ namespace runtime::muse {
 void MuseEngine::profile_step(std::map<std::string, double>& profile) {
   l0::CmdList L = l0::CmdList::regular(ctx_);
   Prof prof(ctx_);
-  prof.ev.reserve(1024);
   record(L, &prof);
   q_.execute(L, &fence_);
   fence_.wait();

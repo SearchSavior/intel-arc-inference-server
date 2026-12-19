@@ -11,6 +11,7 @@
 
 #include "check.h"
 #include "common/bf16.h"
+#include "common/fq4.h"
 #include "kernels/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
@@ -112,6 +113,130 @@ int main() {
     }
     std::printf("%s pos %u (keys %u..%u): %zu of %u outside one bf16 ulp\n", c.sliding ? "sliding" : "global", c.pos,
                 lo, c.pos, n_bad, QH * HD);
+    bad += n_bad;
+
+    // Also test fused muse_attn_reduce_gate + muse_quant_row against host gate + act_int8 on `got` (exact bf16 o).
+    {
+      std::vector<uint16_t> gv(QH * HD), want_q(QH * HD);
+      for (auto& x : gv) x = common::f32_to_bf16(2.0f * nd(rng));
+      std::vector<uint16_t> y_bf16(QH * HD);
+      for (uint32_t i = 0; i < QH * HD; ++i) {
+        const float gf = common::bf16_to_f32(gv[i]);
+        const float sig = common::bf16_to_f32(common::f32_to_bf16(1.0f / (1.0f + std::exp(-gf))));
+        y_bf16[i] = common::f32_to_bf16(sig * common::bf16_to_f32(got[i]));
+      }
+      std::vector<int8_t> codes(QH * HD);
+      const uint16_t sq = common::act_int8(y_bf16.data(), QH * HD, codes.data());
+      for (uint32_t i = 0; i < QH * HD; ++i) want_q[i] = common::act_int8_value(y_bf16[i], codes[i], sq);
+
+      l0::Mem d_g(ctx, l0::MemKind::Device, gv.size() * 2), d_am(ctx, l0::MemKind::Device, QH * 4),
+          d_xq(ctx, l0::MemKind::Device, QH * HD * 2);
+      imm.copy(d_g.ptr(), gv.data(), gv.size() * 2);
+      l0::Module pmod(ctx, kernels::path("muse_prep_M1_W2048_R8192"));
+      l0::Kernel rg = mod.kernel("muse_attn_reduce_gate"), qr = pmod.kernel("muse_quant_row");
+      rg.group_size(HD);
+      rg.arg_ptr(0, d_ctrl.ptr());
+      rg.arg_ptr(1, d_acc.ptr());
+      rg.arg_ptr(2, d_ms.ptr());
+      rg.arg_ptr(3, d_g.ptr());
+      rg.arg_ptr(4, d_out.ptr());
+      rg.arg_ptr(5, d_am.ptr());
+      qr.group_size(256);
+      qr.arg_ptr(0, d_out.ptr());
+      qr.arg_ptr(1, d_am.ptr());
+      qr.arg(2, QH);
+      qr.arg(3, QH * HD);
+      qr.arg_ptr(4, d_xq.ptr());
+      l0::CmdList gl = l0::CmdList::regular(ctx);
+      gl.launch(rg, QH, 1);
+      gl.launch(qr, QH * HD / 256, 1);
+      gl.close();
+      q.execute(gl, &fence);
+      fence.wait();
+      std::vector<uint16_t> got_q(QH * HD);
+      imm.copy(got_q.data(), d_xq.ptr(), got_q.size() * 2);
+      float amax = 0;
+      for (uint16_t w : want_q) amax = std::max(amax, std::fabs(common::bf16_to_f32(w)));
+      const float step = amax / 127.0f * 1.01f;
+      size_t gdiff = 0, gfar = 0;
+      for (uint32_t i = 0; i < QH * HD; ++i) {
+        const float d = std::fabs(common::bf16_to_f32(got_q[i]) - common::bf16_to_f32(want_q[i]));
+        gdiff += d != 0;
+        gfar += d > step;
+      }
+      std::printf("  reduce_gate+quant %s pos %u: %zu one step apart, %zu further\n", c.sliding ? "sliding" : "global",
+                  c.pos, gdiff, gfar);
+      if (gfar || gdiff > (QH * HD) / 100) ++bad;
+    }
+  }
+
+  // Prompt-pass flash attention (muse/muse_pf_attn.cl): odd C=17 covering pos 0, window edge, ring wrap, and global.
+  for (const Case c : {Case{true, 0}, Case{true, 2040}, Case{true, 8180}, Case{false, 1000}}) {
+    const uint32_t C = 17;
+    const uint32_t rows = c.sliding ? RING : c.pos + C;
+    const std::string bin = c.sliding ? "muse_pf_attn_Q32KV2_W2048_R8192" : "muse_pf_attn_Q32KV2_F";
+    std::vector<float> qv(size_t(C) * QH * HD);
+    for (auto& x : qv) x = common::bf16_to_f32(common::f32_to_bf16(4.0f * nd(rng)));
+    std::vector<uint16_t> kc(size_t(rows) * KVH * HD), vc(kc.size());
+    for (auto& x : kc) x = common::f32_to_bf16(nd(rng));
+    for (auto& x : vc) x = common::f32_to_bf16(nd(rng));
+    auto row_of = [&](uint32_t p) { return c.sliding ? p & (RING - 1) : p; };
+
+    l0::Mem d_q(ctx, l0::MemKind::Device, qv.size() * 4), d_k(ctx, l0::MemKind::Device, kc.size() * 2),
+        d_v(ctx, l0::MemKind::Device, vc.size() * 2), d_out(ctx, l0::MemKind::Device, size_t(C) * QH * HD * 2);
+    imm.copy(d_q.ptr(), qv.data(), qv.size() * 4);
+    imm.copy(d_k.ptr(), kc.data(), kc.size() * 2);
+    imm.copy(d_v.ptr(), vc.data(), vc.size() * 2);
+    l0::Module mod(ctx, kernels::path(bin));
+    l0::Kernel fa = mod.kernel("muse_pf_flash_attn");
+    fa.group_size(128);
+    fa.arg_ptr(0, d_q.ptr());
+    fa.arg_ptr(1, d_k.ptr());
+    fa.arg_ptr(2, d_v.ptr());
+    fa.arg_ptr(3, d_out.ptr());
+    fa.arg(4, c.pos);
+    fa.arg(5, C);
+    l0::CmdList list = l0::CmdList::regular(ctx);
+    list.launch(fa, (C + 3) / 4, KVH, 1);
+    list.close();
+    q.execute(list, &fence);
+    fence.wait();
+    std::vector<uint16_t> got(size_t(C) * QH * HD);
+    imm.copy(got.data(), d_out.ptr(), got.size() * 2);
+
+    size_t n_bad = 0;
+    for (uint32_t r = 0; r < C; ++r) {
+      const uint32_t pos_r = c.pos + r;
+      const uint32_t lo = c.sliding && pos_r + 1 > WINDOW ? pos_r + 1 - WINDOW : 0;
+      for (uint32_t h = 0; h < QH; ++h) {
+        const uint32_t j = h / (QH / KVH);
+        std::vector<double> s;
+        double mx = -1e300;
+        for (uint32_t p = lo; p <= pos_r; ++p) {
+          double a = 0;
+          for (uint32_t d = 0; d < HD; ++d)
+            a += double(qv[(size_t(r) * QH + h) * HD + d]) *
+                 common::bf16_to_f32(kc[(size_t(row_of(p)) * KVH + j) * HD + d]);
+          s.push_back(a / std::sqrt(128.0));
+          mx = std::max(mx, s.back());
+        }
+        double z = 0;
+        for (auto& x : s) z += (x = std::exp(x - mx));
+        for (uint32_t d = 0; d < HD; ++d) {
+          double o = 0;
+          for (uint32_t p = lo; p <= pos_r; ++p)
+            o += s[p - lo] * common::bf16_to_f32(vc[(size_t(row_of(p)) * KVH + j) * HD + d]);
+          o /= z;
+          const float g = common::bf16_to_f32(got[(size_t(r) * QH + h) * HD + d]);
+          const double ulp = std::ldexp(1.0, std::ilogb(std::max(std::fabs(o), 0x1p-8)) - 7);
+          if (std::fabs(g - o) > ulp && n_bad++ < 5)
+            std::fprintf(stderr, "pf %s pos %u row %u head %u dim %u: card %.6g, host %.6g\n",
+                         c.sliding ? "sliding" : "global", c.pos, r, h, d, g, o);
+        }
+      }
+    }
+    std::printf("pf %s pos %u C %u: %zu of %u outside one bf16 ulp\n", c.sliding ? "sliding" : "global", c.pos, C,
+                n_bad, C * QH * HD);
     bad += n_bad;
   }
   CHECK_EQ(bad, size_t(0));

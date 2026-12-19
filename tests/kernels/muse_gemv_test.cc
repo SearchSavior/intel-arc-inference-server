@@ -88,7 +88,7 @@ void reference(const common::Fq4Packed& w, const std::vector<uint16_t>& x, std::
 }
 
 // The builds compared: gemv.cl's GEMV_FQ4 forms (CMake's B70_MUSE_GEMV_KERNELS), bit for bit against the first.
-const char* const kBuilds[] = {"gemv_fq4"};
+const char* const kBuilds[] = {"gemv_fq4", "gemv_fq4_nc2"};
 
 struct Shape {
   uint32_t K, N;
@@ -134,13 +134,14 @@ int main() {
      std::vector<float> first;   // the first build's partials: every other build's must be the same bits
      for (const char* build : kBuilds) {
       const std::string bs(build);
+      const bool is_nc2 = (bs == "gemv_fq4_nc2");
+      if (is_nc2 && !((sh.K == 6656 && sh.N == 39936 && S == 1) || (sh.K == 6656 && sh.N == 202048 && S == 4))) continue;
       const std::string var = bs + "_M1_K" + std::to_string(sh.K) + "_N" + std::to_string(sh.N) +
                               "_S" + std::to_string(S);
       l0::Mem ob(ctx, l0::MemKind::Device, size_t(S) * sh.N * 4);
       l0::Module mod(ctx, kernels::path(var));
       l0::Kernel k = mod.kernel("gemv");
-      const bool nc2 = (sh.K == 6656 && sh.N == 39936 && S == 1) || (sh.K == 6656 && sh.N == 202048 && S == 4);
-      k.group_size(nc2 ? 32 : 64);
+      k.group_size(is_nc2 ? 32 : 64);
       auto bind = [&](int i) {
         int a = 0;
         k.arg_ptr(a++, wb[i].ptr());

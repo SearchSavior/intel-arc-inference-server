@@ -760,7 +760,8 @@ add_executable(muse_attn_test kernels/muse_attn_test.cc)
 target_include_directories(muse_attn_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(muse_attn_test PRIVATE b70_l0)
 b70_target_kernel_dir(muse_attn_test)
-add_dependencies(muse_attn_test kernel_muse_attn_M1_T34_Q32KV2_W2048_R8192 kernel_muse_attn_M1_T${ATTN_V2_TGT}_Q32KV2_F)
+add_dependencies(muse_attn_test kernel_muse_attn_M1_T34_Q32KV2_W2048_R8192 kernel_muse_attn_M1_T${ATTN_V2_TGT}_Q32KV2_F
+                 kernel_muse_pf_attn_Q32KV2_W2048_R8192 kernel_muse_pf_attn_Q32KV2_F kernel_muse_prep_M1_W2048_R8192)
 add_test(NAME muse_attn_test COMMAND muse_attn_test)
 set_tests_properties(muse_attn_test PROPERTIES LABELS muse_gpu)
 # The whole model on one card (runtime::muse::MuseEngine): run by hand with the checkpoint and a prompt's ids.

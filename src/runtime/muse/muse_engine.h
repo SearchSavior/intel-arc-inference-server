@@ -65,6 +65,7 @@ class MuseEngine {
   struct Linear {
     std::unique_ptr<l0::Mem> codes, scale, offset;
     uint32_t K = 0, N = 0, S = 1;
+    bool nc2 = false;
   };
   struct Layer {
     Linear lin[4];                       // QkvG, OProj, GateUp, Down
@@ -72,7 +73,7 @@ class MuseEngine {
     std::unique_ptr<l0::Mem> k, v;       // bf16 [rows][kv_heads][128]
   };
   std::unique_ptr<l0::Mem> up(const void* p, size_t bytes);
-  Linear upload(const loader::MuseHostLinear& h, uint32_t K, uint32_t N, uint32_t S);
+  Linear upload(const loader::MuseHostLinear& h, uint32_t K, uint32_t N, uint32_t S, bool nc2 = false);
   l0::Kernel& kernel(const std::string& bin, const char* entry);
   struct Prof;
   void gemv(l0::CmdList& list, Linear& w, const void* x, Prof* prof, const char* fam);

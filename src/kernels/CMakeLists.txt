@@ -128,14 +128,18 @@ foreach(_shape IN LISTS B70_MUSE_GEMV_SHAPES)
       math(EXPR _a4 "${_gp} % 4")
       if(_k EQUAL 6656 AND _n EQUAL 8704 AND _s EQUAL 2)
         list(APPEND _extra GEMV_AHEAD=4)
-      elseif(((_k EQUAL 6656 AND _n EQUAL 39936 AND _s EQUAL 1) OR (_k EQUAL 6656 AND _n EQUAL 202048 AND _s EQUAL 4)))
-        list(APPEND _extra GEMV_AHEAD=2 GEMV_NCOL=2)
       elseif(_a2 EQUAL 0)
         list(APPEND _extra GEMV_AHEAD=2)
       endif()
       add_ocloc_kernel(gemv_fq4_M1_K${_k}_N${_n}_S${_s} SOURCE ${GEMV_CL}
                        DEFINES M=1 K=${_k} N=${_n} S=${_s} LAYOUT=0 GEMV_FQ4=1 GEMV_XBCAST=1 ${_extra})
       list(APPEND B70_MUSE_GEMV_KERNELS kernel_gemv_fq4_M1_K${_k}_N${_n}_S${_s})
+      if((_k EQUAL 6656 AND _n EQUAL 39936 AND _s EQUAL 1) OR (_k EQUAL 6656 AND _n EQUAL 202048 AND _s EQUAL 4))
+        add_ocloc_kernel(gemv_fq4_nc2_M1_K${_k}_N${_n}_S${_s} SOURCE ${GEMV_CL}
+                         DEFINES M=1 K=${_k} N=${_n} S=${_s} LAYOUT=0 GEMV_FQ4=1 GEMV_XBCAST=1 GEMV_BLOCK2D=8
+                                 GEMV_AHEAD=2 GEMV_NCOL=2)
+        list(APPEND B70_MUSE_GEMV_KERNELS kernel_gemv_fq4_nc2_M1_K${_k}_N${_n}_S${_s})
+      endif()
     endif()
   endforeach()
 endforeach()
@@ -1737,10 +1741,10 @@ add_ocloc_kernel(muse_prep_M4096_W0 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse
                  DEFINES ${CTRL_DEFINES} M=4096 HIDDEN=6656 INTER=19968 Q_HEADS=32 KV_HEADS=2 VOCAB=202048
                          RMS_EPS=1e-5f POST_EPS=1e-8f QK_SCALE=3.87f WINDOW=0 RING=0)
 add_ocloc_kernel(muse_pf_attn_Q32KV2_W2048_R8192 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
-                 DEFINES KT=64 RPW=8 HPW=4 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=2048 RING=8192
+                 DEFINES KT=64 RPW=4 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=2048 RING=8192
                  OPTIONS -cl-intel-256-GRF-per-thread)
 add_ocloc_kernel(muse_pf_attn_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
-                 DEFINES KT=64 RPW=8 HPW=4 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=0 RING=0
+                 DEFINES KT=64 RPW=4 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=0 RING=0
                  OPTIONS -cl-intel-256-GRF-per-thread)
 # argmax.cl over the 202,048 logits (every id a token)
 add_ocloc_kernel(muse_argmax_stage1_M1 SOURCE ${ARGMAX_CL} DEFINES ${CTRL_DEFINES} VOCAB=202048 VOCAB_USED=202048 M=1)
