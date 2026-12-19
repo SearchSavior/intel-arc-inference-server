@@ -77,6 +77,9 @@ class VisionIface {
   Image encode(const std::string& url, const Probe& probe, const std::function<bool()>& gone);
   virtual uint32_t pad_id() const = 0;   // config.json's image_token_id: the one pad the chat format writes an image
   virtual uint32_t merge() const = 0;    // the spatial merge: an image's tokens are t * h * w / merge^2
+  // Optional wrapper tokens inserted around each image's expanded pad tokens ({start_id, end_id}; {0, 0} when none).
+  // Muse Glimmer 1.5 expands <|patch|> to <|image_start|> + <|patch|> * N + <|image_end|>.
+  virtual std::pair<uint32_t, uint32_t> wrap_ids() const { return {0, 0}; }
 
  protected:
   // A side's steps, on the request's thread; each throws std::invalid_argument for what is wrong with the image.
@@ -137,10 +140,12 @@ ImagePrompt expand_images(const std::vector<uint32_t>& ids, const std::vector<Vi
 // media has no positions (pos empty, shift 0), only the rows; the keys are expand_images'. Throws
 // std::invalid_argument when the prompt's pads are not one an image.
 ImagePrompt expand_inkling_images(const std::vector<uint32_t>& ids, const std::vector<VisionIface::Image>& images,
-                                  uint32_t pad, uint32_t merge);
+                                  uint32_t pad, uint32_t merge, std::pair<uint32_t, uint32_t> wrap = {0, 0});
 
-// `ids` with each image's one pad expanded to its `tokens` pads: the prompt's ids from the images' headers, nothing
-// decoded (/tokenize). Throws std::invalid_argument as expand_images does when the prompt's pads are not one an image.
-std::vector<uint32_t> expand_pads(const std::vector<uint32_t>& ids, const std::vector<uint32_t>& tokens, uint32_t pad);
+// `ids` with each image's one pad expanded to its `tokens` pads (wrapped in `wrap` when non-zero): the prompt's ids
+// from the images' headers, nothing decoded (/tokenize). Throws std::invalid_argument as expand_images does when the
+// prompt's pads are not one an image.
+std::vector<uint32_t> expand_pads(const std::vector<uint32_t>& ids, const std::vector<uint32_t>& tokens, uint32_t pad,
+                                  std::pair<uint32_t, uint32_t> wrap = {0, 0});
 
 }  // namespace server

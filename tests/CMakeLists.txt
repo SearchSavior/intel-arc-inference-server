@@ -760,6 +760,46 @@ if(B70_TP AND B70_Q4EXP)   # the tp cards' qkv||z (_KS4)
   add_dependencies(gemv_test kernel_gemv_M1_K5120_N8192_S1_L1_KS4 kernel_gemv_M1_K2560_N8192_S1_L0_KS4)
 endif()
 add_test(NAME gemv_test COMMAND gemv_test)
+# Muse Glimmer 1.5's decode linears in both weight forms on the card: checked against a double reference and timed.
+add_executable(muse_gemv_test kernels/muse_gemv_test.cc)
+target_include_directories(muse_gemv_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
+  ${CMAKE_SOURCE_DIR}/tests/kernels)
+target_link_libraries(muse_gemv_test PRIVATE b70_l0 b70_muse_loader)
+b70_target_kernel_dir(muse_gemv_test)
+add_dependencies(muse_gemv_test ${B70_MUSE_GEMV_KERNELS})
+add_test(NAME muse_gemv_test COMMAND muse_gemv_test)
+set_tests_properties(muse_gemv_test PROPERTIES LABELS muse_gpu)
+# muse_prep.cl's kernels against their chains on the host, both layer kinds.
+add_executable(muse_prep_test kernels/muse_prep_test.cc)
+target_include_directories(muse_prep_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse_prep_test PRIVATE b70_l0)
+b70_target_kernel_dir(muse_prep_test)
+add_dependencies(muse_prep_test kernel_muse_prep_M1_W2048_R8192 kernel_muse_prep_M1_W0
+                 kernel_muse_prep_M4096_I8 kernel_muse_pf_gemm_fq4_A8_B1_S4 kernel_muse_pf_gemm_w4a8_RG8
+                 kernel_pf_gemm_T0_B16)
+add_test(NAME muse_prep_test COMMAND muse_prep_test)
+set_tests_properties(muse_prep_test PROPERTIES LABELS muse_gpu)
+# Its decode attention (muse/muse_attn.cl at 32 / 2 heads) against a double softmax: the window wrapping the ring,
+# not yet full, and a global layer.
+add_executable(muse_attn_test kernels/muse_attn_test.cc)
+target_include_directories(muse_attn_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse_attn_test PRIVATE b70_l0)
+b70_target_kernel_dir(muse_attn_test)
+add_dependencies(muse_attn_test kernel_muse_attn_M1_T34_Q32KV2_W2048_R8192 kernel_muse_attn_M1_T256_Q32KV2_F
+                 kernel_muse_pf_attn_Q32KV2_W2048_R8192 kernel_muse_pf_attn_Q32KV2_F kernel_muse_prep_M1_W2048_R8192)
+add_test(NAME muse_attn_test COMMAND muse_attn_test)
+set_tests_properties(muse_attn_test PROPERTIES LABELS muse_gpu)
+# The whole model on one card (runtime::muse::MuseEngine): run by hand with the checkpoint and a prompt's ids.
+add_executable(muse_decode_test runtime/muse_decode_test.cc)
+target_include_directories(muse_decode_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse_decode_test PRIVATE b70_muse_runtime)
+set(B70_MUSE_ENGINE_KERNELS ${B70_MUSE_GEMV_KERNELS} kernel_muse_prep_M1_W2048_R8192 kernel_muse_prep_M1_W0
+  kernel_muse_attn_M1_T34_Q32KV2_W2048_R8192 kernel_muse_attn_M1_T256_Q32KV2_F kernel_muse_argmax_stage1_M1
+  kernel_muse_argmax_stage2 kernel_muse_prep_M4096_W2048_R8192 kernel_muse_prep_M4096_W0 kernel_muse_prep_M4096_I8
+  kernel_muse_pf_attn_Q32KV2_W2048_R8192 kernel_muse_pf_attn_Q32KV2_F
+  kernel_muse_pf_attn_Q32KV2_W2048_R8192_FAST kernel_muse_pf_attn_Q32KV2_F_FAST kernel_pf_gemm_T0_B16
+  kernel_pf_gemm_T0_B16_RG8 kernel_muse_pf_gemm_fq4_A8_B1_S4 kernel_muse_pf_gemm_w4a8_RG8)
+add_dependencies(muse_decode_test ${B70_MUSE_ENGINE_KERNELS})
 
 add_executable(gemv_bf16_test kernels/gemv_bf16_test.cc)
 target_include_directories(gemv_bf16_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/tests/kernels)
@@ -1048,6 +1088,26 @@ add_executable(dequant_fixture_test loader/dequant_fixture_test.cc)
 target_include_directories(dequant_fixture_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(dequant_fixture_test PRIVATE b70_loader)
 add_test(NAME dequant_fixture_test COMMAND dequant_fixture_test ${CMAKE_SOURCE_DIR}/tests/golden/dequant_fixture.safetensors)
+
+# Muse Glimmer 1.5's numerics on the host (common/fq4.h) against tools/oracle/muse_fixture.py's own outputs: the
+# packed fractional_q4 dequant, the per-token int8 activation codes and the 4-bit K/V round trip, bit for bit.
+add_executable(muse_fq4_fixture_test loader/muse_fq4_fixture_test.cc)
+target_include_directories(muse_fq4_fixture_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse_fq4_fixture_test PRIVATE b70_loader)
+add_test(NAME muse_fq4_fixture_test COMMAND muse_fq4_fixture_test ${CMAKE_SOURCE_DIR}/tests/loader/muse_fq4_fixture.safetensors)
+set_tests_properties(muse_fq4_fixture_test PROPERTIES LABELS muse)
+# model::Muse15Desc against the release's config.json and qat_quantization_spec.json (tests/model/muse15/).
+add_executable(muse15_test model/muse15_test.cc)
+target_include_directories(muse15_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse15_test PRIVATE b70_muse_model)
+add_test(NAME muse15_test COMMAND muse15_test ${CMAKE_SOURCE_DIR}/tests/model/muse15)
+set_tests_properties(muse15_test PROPERTIES LABELS muse)
+# The loader's host half on a synthetic checkpoint in the release's naming: both weight forms bit for bit.
+add_executable(muse15_repack_test loader/muse15_repack_test.cc)
+target_include_directories(muse15_repack_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse15_repack_test PRIVATE b70_muse_loader)
+add_test(NAME muse15_repack_test COMMAND muse15_repack_test)
+set_tests_properties(muse15_repack_test PROPERTIES LABELS muse)
 
 # the GDN a||b in the checkpoint's form (loader/ab.h) - the int4 checkpoint's
 # a||b repacked exactly with its zero padding, its bf16 prefill copy, the bf16 row
@@ -3968,7 +4028,7 @@ set_tests_properties(qwen4exp_snapshot_test PROPERTIES LABELS qwen4exp TIMEOUT 3
 # passes on the refusal's text): a sizes member without an annotation, a buffer without a sizes member.
 add_executable(gpu_state_test runtime/gpu_state_test.cc)
 target_include_directories(gpu_state_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(gpu_state_test PRIVATE b70_qwen4exp_plan)
+target_link_libraries(gpu_state_test PRIVATE b70_qwen4exp_plan b70_muse_model)
 add_test(NAME gpu_state_test COMMAND gpu_state_test)
 set_tests_properties(gpu_state_test PROPERTIES LABELS qwen4exp)
 foreach(_case unannotated unplanned)
@@ -6030,7 +6090,86 @@ if(B70_TOKENIZER_ENABLED)
   target_link_libraries(inkling_server_test PRIVATE b70_server b70_tokenizer)
   add_test(NAME inkling_server_test COMMAND inkling_server_test ${CMAKE_SOURCE_DIR}/tests/tokenizer/inkling2)
   set_tests_properties(inkling_server_test PROPERTIES LABELS inkling)
+  add_test(NAME template_muse15_test COMMAND template_test ${CMAKE_SOURCE_DIR}/tests/tokenizer
+    ${CMAKE_SOURCE_DIR}/tests/tokenizer/muse15 muse15_template_cases.json muse15)
+  b70_hf_snapshot(B70_MUSE15_TOKENIZER_JSON models--meta-models--Muse-Glimmer-1.5-30B-INT4
+    a40eef960bfbb0afd41ced4ba1fc168f46d968bf /tokenizer.json FILEPATH
+    "Muse Glimmer 1.5 tokenizer.json for muse15_tokenizer_test (-D or the environment variable)")
+  add_executable(muse15_tokenizer_test tokenizer/muse15_tokenizer_test.cc)
+  target_include_directories(muse15_tokenizer_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+  target_link_libraries(muse15_tokenizer_test PRIVATE b70_tokenizer)
+  add_test(NAME muse15_tokenizer_test COMMAND muse15_tokenizer_test ${CMAKE_SOURCE_DIR}/tests/tokenizer
+    ${CMAKE_SOURCE_DIR}/tests/tokenizer/muse15 ${B70_MUSE15_TOKENIZER_JSON})
+  set_tests_properties(template_muse15_test muse15_tokenizer_test PROPERTIES LABELS muse SKIP_RETURN_CODE 77)
+  add_executable(muse_server_test server/muse_server_test.cc)
+  target_include_directories(muse_server_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+  target_link_libraries(muse_server_test PRIVATE b70_server b70_tokenizer)
+  add_test(NAME muse_server_test COMMAND muse_server_test ${CMAKE_SOURCE_DIR}/tests/tokenizer/muse15)
 endif()
+add_executable(muse_plan_test runtime/muse_plan_test.cc)
+target_include_directories(muse_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse_plan_test PRIVATE b70_muse_model)
+add_test(NAME muse_plan_test COMMAND muse_plan_test)
+
+b70_hf_snapshot(B70_MUSE15_SNAPSHOT models--meta-models--Muse-Glimmer-1.5-30B-INT4
+  a40eef960bfbb0afd41ced4ba1fc168f46d968bf "" PATH
+  "Muse Glimmer 1.5 INT4 snapshot for muse_vision_test, muse_byte_test and muse_golden_test")
+
+add_executable(muse_vision_test runtime/muse_vision_test.cc)
+target_include_directories(muse_vision_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse_vision_test PRIVATE b70_vision_tower b70_l0)
+b70_target_kernel_dir(muse_vision_test)
+add_dependencies(muse_vision_test kernel_vis_ln_1536 kernel_vis_flash_attn_hd96 kernel_muse_vision
+                 kernel_vis_epi_bias kernel_vis_epi_resid kernel_vis_epi_gelu_erf kernel_pf_gemm_T0_B16)
+add_test(NAME muse_vision_test COMMAND muse_vision_test "${B70_MUSE15_SNAPSHOT}")
+set_tests_properties(muse_vision_test PROPERTIES LABELS "muse_gpu;checkpoint" SKIP_RETURN_CODE 77)
+
+add_executable(muse_byte_test runtime/muse_byte_test.cc)
+target_include_directories(muse_byte_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse_byte_test PRIVATE b70_muse_runtime)
+b70_target_kernel_dir(muse_byte_test)
+add_dependencies(muse_byte_test ${B70_MUSE_ENGINE_KERNELS})
+foreach(_m load replay prefill consistency snapshot)
+  set(_tname "muse_${_m}_test")
+  if(_m STREQUAL "load")
+    set(_tname muse_load_readback_test)
+  elseif(_m STREQUAL "replay")
+    set(_tname muse_replay_determinism_test)
+  elseif(_m STREQUAL "prefill")
+    set(_tname muse_prefill_determinism_test)
+  elseif(_m STREQUAL "consistency")
+    set(_tname muse_prefill_consistency_test)
+  endif()
+  add_test(NAME ${_tname} COMMAND muse_byte_test "${B70_MUSE15_SNAPSHOT}" ${_m})
+  set_tests_properties(${_tname} PROPERTIES LABELS "muse_gpu;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 600)
+endforeach()
+
+add_executable(muse_verify_rows_bitwise_test runtime/muse_verify_rows_bitwise_test.cc)
+target_include_directories(muse_verify_rows_bitwise_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse_verify_rows_bitwise_test PRIVATE b70_muse_runtime)
+b70_target_kernel_dir(muse_verify_rows_bitwise_test)
+add_dependencies(muse_verify_rows_bitwise_test ${B70_MUSE_ENGINE_KERNELS})
+add_test(NAME muse_verify_rows_bitwise_test
+         COMMAND muse_verify_rows_bitwise_test "${B70_MUSE15_SNAPSHOT}" "${CMAKE_SOURCE_DIR}/tests/golden/prompts")
+set_tests_properties(muse_verify_rows_bitwise_test PROPERTIES LABELS "muse_gpu;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 900)
+
+add_executable(muse_golden_test golden/muse_golden_test.cc)
+target_include_directories(muse_golden_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse_golden_test PRIVATE b70_muse_runtime b70_loader)
+b70_target_kernel_dir(muse_golden_test)
+add_dependencies(muse_golden_test ${B70_MUSE_ENGINE_KERNELS})
+foreach(_p prose code cjk)
+  add_test(NAME muse_golden_${_p}_decode COMMAND muse_golden_test "${B70_MUSE15_SNAPSHOT}"
+    "${B70_ORACLE}/muse/qat-f32/${_p}.golden.safetensors"
+    "baseline:${B70_ORACLE}/muse/qat-bf16/${_p}.golden.safetensors"
+    --prompt "${CMAKE_CURRENT_SOURCE_DIR}/golden/prompts/muse_${_p}.ids")
+  add_test(NAME muse_golden_${_p}_prefill COMMAND muse_golden_test "${B70_MUSE15_SNAPSHOT}"
+    "${B70_ORACLE}/muse/qat-f32/${_p}.golden.safetensors"
+    "baseline:${B70_ORACLE}/muse/qat-bf16/${_p}.golden.safetensors"
+    --prompt "${CMAKE_CURRENT_SOURCE_DIR}/golden/prompts/muse_${_p}.ids" --prefill)
+  set_tests_properties(muse_golden_${_p}_decode muse_golden_${_p}_prefill PROPERTIES
+    LABELS "muse_gpu;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 600)
+endforeach()
 # the host-RAM expert on the CPU (src/cpu): AVX2 (and AVX-512 where present) against the scalar fp32 twin. Host only.
 add_executable(cpu_expert_test cpu/cpu_expert_test.cc)
 target_include_directories(cpu_expert_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests/cpu)
@@ -6092,6 +6231,11 @@ target_include_directories(inkling_image_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${
 target_link_libraries(inkling_image_test PRIVATE b70_vision)
 add_test(NAME inkling_image_test COMMAND inkling_image_test ${CMAKE_SOURCE_DIR}/tests/vision/inkling_fixtures
          ${CMAKE_SOURCE_DIR}/tests/vision/fixtures)
+
+add_executable(muse_image_test vision/muse_image_test.cc)
+target_include_directories(muse_image_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse_image_test PRIVATE b70_vision)
+add_test(NAME muse_image_test COMMAND muse_image_test)
 
 # ==== Qwen4-35B-A3B's vision tower (label vision) ==== (begin) ====
 # The tower on the card against transformers' Qwen4MoeVisionModel on the CPU: the oracle's cases under
@@ -6201,7 +6345,10 @@ set(B70_HOST_TESTS
   kolibri_pf_variant_names_test kolibri_plan_test kolibri_ref_test kolibri_server_test kolibri_session_test
   kolibri_spec_plan_test kolibri_variant_names_test kv8_sim_test kv8_test kv_pool_test lm_head_int8_test
   lookup_in_dflash_test lookup_server_test loop_guard_test memory_plan_test metrics_test minja_ext_test model_desc_test
-  moe_ref_test mtp_lookup_server_test mtp_server_test no_truncation_test openai_test pcie_link_test pf_moe_ref_test
+  moe_ref_test mtp_lookup_server_test mtp_server_test muse15_repack_test muse15_test muse_fq4_fixture_test
+  muse_plan_test muse_server_test muse15_tokenizer_test template_muse15_test
+  no_truncation_test openai_test
+  pcie_link_test pf_moe_ref_test
   pipeline_args_test pool_plan_test prefix_cache_size_test prefix_cache_test prefix_disk_test prefix_server_test
   probe_offload_kernel_drift_test prompt_lookup_test protocol_test quant_test qwen35_test qwen38_dspine_desc_test
   qwen4_moe_dflash_desc_test qwen4exp_f32_judge_test qwen4exp_pf_ref_test qwen4exp_plan_test qwen4exp_ple_reader_test
@@ -6216,7 +6363,7 @@ set(B70_HOST_TESTS
   dflash_variant_names_test dspark_names_test flash_next_dflash_names_test inkling2_dflash_names_test
   qwen38_tp_names_test qwen4_moe_dflash_names_test qwen4exp_mtp_names_test qwen4exp_pf_variant_names_test
   hostile_image_test hostile_image_test_no_webp parallel_for_test
-  image_test images_server_test images_test inkling_image_test inkling_vision_plan_test qwen4_vision_plan_test
+  image_test images_server_test images_test inkling_image_test muse_image_test inkling_vision_plan_test qwen4_vision_plan_test
   qwen_vision_plan_test vision_side_test cli_reject_serve_d1_vision cli_reject_serve_qwen4_moe_vision_missing
   cli_reject_serve_qwen4exp_vision_missing cli_reject_serve_qwen4exp_vision_no_tower
   cli_reject_serve_qwen4exp_vision_on_no_tower
@@ -6379,5 +6526,26 @@ if(TARGET b70-serve AND COMMAND b70_serve_reject)
   b70_serve_reject(cli_reject_serve_limit_mm_count ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off --parallel 1
     --vision on --limit-mm-per-prompt "{\"image\": -1}"
     EXPECT "--limit-mm-per-prompt: \"image\" expects a whole number of images, got -1")
+  # Muse Glimmer 1.5 CLI refusals (host-only, before opening a device)
+  b70_serve_reject(cli_reject_serve_muse_spec ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --spec mtp
+    EXPECT "--spec mtp: Muse Glimmer 1.5 decodes plain")
+  b70_serve_reject(cli_reject_serve_muse_parallel ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --parallel tp
+    EXPECT "--parallel tp: Muse Glimmer 1.5 currently serves on one card")
+  b70_serve_reject(cli_reject_serve_muse_kv ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --kv-cache int8
+    EXPECT "--kv-cache int8: Muse Glimmer 1.5 uses its trained 4-bit global / bf16 sliding KV cache")
+  b70_serve_reject(cli_reject_serve_muse_seqs ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --max-num-seqs 2
+    EXPECT "--max-num-seqs 2: Muse Glimmer 1.5 currently serves one request at a time")
+  set_tests_properties(cli_reject_serve_muse_spec cli_reject_serve_muse_parallel
+    cli_reject_serve_muse_kv cli_reject_serve_muse_seqs PROPERTIES LABELS "muse;host")
+endif()
+if(TARGET b70-decode AND COMMAND b70_cli_reject)
+  b70_cli_reject(cli_reject_decode_muse_spec ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --ids ${B70_OK_IDS} --n 4 --spec mtp
+    EXPECT "--spec mtp: Muse Glimmer 1.5 decodes plain")
+  b70_cli_reject(cli_reject_decode_muse_parallel ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --ids ${B70_OK_IDS} --n 4 --parallel tp
+    EXPECT "--parallel tp: Muse Glimmer 1.5 currently runs on one card")
+  b70_cli_reject(cli_reject_decode_muse_kv ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15 --ids ${B70_OK_IDS} --n 4 --kv-cache int8
+    EXPECT "--kv-cache int8: Muse Glimmer 1.5 uses its trained 4-bit global / bf16 sliding KV cache")
+  set_tests_properties(cli_reject_decode_muse_spec cli_reject_decode_muse_parallel
+    cli_reject_decode_muse_kv PROPERTIES LABELS "muse;host")
 endif()
 # ==== --limit-mm-per-prompt (vLLM's flag) ==== (end) ====

@@ -107,6 +107,43 @@ function(add_gemv_variant M K N S L)
   add_ocloc_kernel(gemv_M${M}_K${K}_N${N}_S${S}_L${L}${suffix} SOURCE ${GEMV_CL}
                    DEFINES M=${M} K=${K} N=${N} S=${S} LAYOUT=${L} ${extra_defs})
 endfunction()
+# Muse Glimmer 1.5's M = 1 linears (gemv.cl's GEMV_FQ4: the release's scale and offset made into each bf16 weight in
+# registers; loader/muse15_layout.h): q|k|v|g, o_proj, gate|up, down and lm_head, each at every split S of 1, 2, 4, 8
+# that divides K / 64, plus the winning tuned variants per shape (GEMV_BLOCK2D=8, GEMV_AHEAD=2/4, GEMV_NCOL=2 on wide
+# N: q|k|v|g S2 b2da4 56.6 us / 528 GB/s, o_proj S4 b2da2 26.1 us / 538 GB/s, gate|up S1 nc2a2 242.6 us / 565 GB/s,
+# down S4 b2da2 121.9 us / 562 GB/s, lm_head S4 nc2a2 1266.7 us / 547 GB/s; bitwise gemv_fq4 in muse_gemv_test).
+set(B70_MUSE_GEMV_SHAPES 6656:8704 4096:6656 6656:39936 19968:6656 6656:202048)
+set(B70_MUSE_GEMV_KERNELS)
+foreach(_shape IN LISTS B70_MUSE_GEMV_SHAPES)
+  string(REPLACE ":" ";" _kn ${_shape})
+  list(GET _kn 0 _k)
+  list(GET _kn 1 _n)
+  math(EXPR _g "${_k} / 64")
+  foreach(_s 1 2 4 8)
+    math(EXPR _r "${_g} % ${_s}")
+    if(_r EQUAL 0)
+      math(EXPR _gp "${_g} / ${_s}")
+      set(_extra GEMV_BLOCK2D=8)
+      math(EXPR _a2 "${_gp} % 2")
+      math(EXPR _a4 "${_gp} % 4")
+      if(_k EQUAL 6656 AND _n EQUAL 8704 AND _s EQUAL 2)
+        list(APPEND _extra GEMV_AHEAD=4)
+      elseif(_a2 EQUAL 0)
+        list(APPEND _extra GEMV_AHEAD=2)
+      endif()
+      add_ocloc_kernel(gemv_fq4_M1_K${_k}_N${_n}_S${_s} SOURCE ${GEMV_CL}
+                       DEFINES M=1 K=${_k} N=${_n} S=${_s} LAYOUT=0 GEMV_FQ4=1 FQ4_SIGNED=1 GEMV_XBCAST=1 ${_extra})
+      list(APPEND B70_MUSE_GEMV_KERNELS kernel_gemv_fq4_M1_K${_k}_N${_n}_S${_s})
+      if((_k EQUAL 6656 AND _n EQUAL 39936 AND _s EQUAL 1) OR (_k EQUAL 6656 AND _n EQUAL 202048 AND _s EQUAL 4))
+        add_ocloc_kernel(gemv_fq4_nc2_M1_K${_k}_N${_n}_S${_s} SOURCE ${GEMV_CL}
+                         DEFINES M=1 K=${_k} N=${_n} S=${_s} LAYOUT=0 GEMV_FQ4=1 FQ4_SIGNED=1 GEMV_XBCAST=1
+                                 GEMV_BLOCK2D=8 GEMV_AHEAD=2 GEMV_NCOL=2)
+        list(APPEND B70_MUSE_GEMV_KERNELS kernel_gemv_fq4_nc2_M1_K${_k}_N${_n}_S${_s})
+      endif()
+    endif()
+  endforeach()
+endforeach()
+set(B70_MUSE_GEMV_KERNELS ${B70_MUSE_GEMV_KERNELS} PARENT_SCOPE)
 # Probe matrix: the five int4 shapes the 27B runs after load-time
 # fusion, both layouts, S in {1,2,4,8,16}. All S divide K/64 (96, 80 and 272).
 foreach(L 0 1)
@@ -1680,6 +1717,84 @@ b70_variant(kolibri ROLE attn 1 0 ${ATTN_V2_TGT} NAME kol_attn_M1_T${ATTN_V2_TGT
 # (kernels::kolibri::decode_variants; kolibri_variant_names_test), and the sampled rows' candidates.
 b70_write_variant_table(kolibri kernels::kolibri kDecodeVariants B70_KOLIBRI_DECODE_KERNELS)
 # ==== Kolibri-1 decode ============================================ (end) ====
+# Muse Glimmer 1.5's kernels between the GEMVs (muse/muse_prep.cl), a sliding layer's build (RoPE, the 8192-row ring)
+# and a global one's (NoPE, the 4-bit K/V round trip, the cache by position); and its decode attention
+# (muse/muse_attn.cl) at 32 / 2 heads - the 2048-key window including the query in 34 blocks of 64 over the 8192-row
+# ring, the global layers over every key.
+set(MUSE_PREP_DEFINES ${CTRL_DEFINES} M=1 HIDDEN=6656 INTER=19968 Q_HEADS=32 KV_HEADS=2 VOCAB=202048
+    RMS_EPS=1e-5f POST_EPS=1e-8f QK_SCALE=3.87f)
+add_ocloc_kernel(muse_prep_M1_W2048_R8192 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_prep.cl
+                 DEFINES ${MUSE_PREP_DEFINES} WINDOW=2048 RING=8192)
+add_ocloc_kernel(muse_prep_M1_W0 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_prep.cl
+                 DEFINES ${MUSE_PREP_DEFINES} WINDOW=0 RING=0)
+add_ocloc_kernel(muse_attn_M1_T34_Q32KV2_W2048_R8192 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
+                 DEFINES ${CTRL_DEFINES} M=1 TGT=34 Q_HEADS=32 KV_HEADS=2 WINDOW=2048 RING=8192
+                 OPTIONS -cl-intel-256-GRF-per-thread)
+# The prompt pass, a chunk of up to 4096 rows (PF_C): muse_prep.cl at M 4096 (each linear's output one fp32 slice, the
+# pf_gemm_T0 GEMM's; muse_dequant makes its bf16 weights), and muse/muse_pf_attn.cl's flash attention at 32 / 2 heads -
+# the 2048-key window over the 8192-row ring (a chunk's 4096 rows and the window before them fit it), the global
+# layers over the cache.
+add_ocloc_kernel(muse_prep_M4096_W2048_R8192 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_prep.cl
+                 DEFINES ${CTRL_DEFINES} M=4096 PART_BF16=1 HIDDEN=6656 INTER=19968 Q_HEADS=32 KV_HEADS=2 VOCAB=202048
+                         RMS_EPS=1e-5f POST_EPS=1e-8f QK_SCALE=3.87f WINDOW=2048 RING=8192)
+add_ocloc_kernel(muse_prep_M4096_W0 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_prep.cl
+                 DEFINES ${CTRL_DEFINES} M=4096 PART_BF16=1 HIDDEN=6656 INTER=19968 Q_HEADS=32 KV_HEADS=2 VOCAB=202048
+                         RMS_EPS=1e-5f POST_EPS=1e-8f QK_SCALE=3.87f WINDOW=0 RING=0)
+add_ocloc_kernel(muse_prep_M4096_I8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_prep.cl
+                 DEFINES ${CTRL_DEFINES} M=4096 PART_BF16=1 OUT_I8=1 HIDDEN=6656 INTER=19968 Q_HEADS=32 KV_HEADS=2
+                         VOCAB=202048 RMS_EPS=1e-5f POST_EPS=1e-8f QK_SCALE=3.87f WINDOW=2048 RING=8192)
+add_ocloc_kernel(muse_pf_attn_Q32KV2_W2048_R8192 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
+                 DEFINES KT=64 RPW=2 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=2048 RING=8192
+                 OPTIONS -cl-intel-256-GRF-per-thread)
+add_ocloc_kernel(muse_pf_attn_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
+                 DEFINES KT=64 RPW=2 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=0 RING=0
+                 OPTIONS -cl-intel-256-GRF-per-thread)
+add_ocloc_kernel(muse_pf_attn_Q32KV2_W2048_R8192_FAST SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
+                 DEFINES KT=64 RPW=2 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=2048 RING=8192 PV_ONE=1 FAST_EXP=1 Q_REG=1
+                 OPTIONS -cl-intel-256-GRF-per-thread)
+add_ocloc_kernel(muse_pf_attn_Q32KV2_F_FAST SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
+                 DEFINES KT=64 RPW=2 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=0 RING=0 PV_ONE=1 FAST_EXP=1 Q_REG=1
+                 OPTIONS -cl-intel-256-GRF-per-thread)
+add_ocloc_kernel(muse_pf_gemm_fq4_A8_B1_S4 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_gemm.cl
+                 DEFINES NA=8 NB=1 SN=4 PFD=2 OPTIONS -cl-intel-256-GRF-per-thread)
+add_ocloc_kernel(muse_pf_gemm_w4a8_RG8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_gemm_w4a8.cl
+                 DEFINES RASTER_G=8 OPTIONS -cl-intel-256-GRF-per-thread)
+# argmax.cl over the 202,048 logits (every id a token)
+add_ocloc_kernel(muse_argmax_stage1_M1 SOURCE ${ARGMAX_CL} DEFINES ${CTRL_DEFINES} VOCAB=202048 VOCAB_USED=202048 M=1)
+add_ocloc_kernel(muse_argmax_stage2 SOURCE ${ARGMAX_CL} DEFINES ${CTRL_DEFINES} VOCAB=202048 VOCAB_USED=202048)
+add_ocloc_kernel(muse_attn_M1_T256_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
+                 DEFINES ${CTRL_DEFINES} M=1 TGT=256 Q_HEADS=32 KV_HEADS=2 WINDOW=0 RING=0
+                 OPTIONS -cl-intel-256-GRF-per-thread)
+# Multi-row verify kernels for Muse Glimmer 1.5 (M = 2, 4, 8, 16): same split-K S and per-row arithmetic as M = 1 so
+# every verify row is bitwise the plain one-row step (verified by muse_verify_rows_bitwise_test).
+set(B70_MUSE_VERIFY_SHAPES 6656:8704:2 4096:6656:4 6656:39936:1 19968:6656:4 6656:202048:4)
+foreach(_m 2 4 8 16)
+  set(_vopts)
+  if(_m GREATER_EQUAL 8)
+    set(_vopts OPTIONS -cl-intel-256-GRF-per-thread)
+  endif()
+  foreach(_spec IN LISTS B70_MUSE_VERIFY_SHAPES)
+    string(REPLACE ":" ";" _kns ${_spec})
+    list(GET _kns 0 _k)
+    list(GET _kns 1 _n)
+    list(GET _kns 2 _s)
+    add_ocloc_kernel(gemv_fq4_M${_m}_K${_k}_N${_n}_S${_s} SOURCE ${GEMV_CL}
+                     DEFINES M=${_m} K=${_k} N=${_n} S=${_s} LAYOUT=0 GEMV_FQ4=1 FQ4_SIGNED=1 GEMV_XBCAST=1
+                             GEMV_BLOCK2D=8 GEMV_AHEAD=1 ${_vopts})
+  endforeach()
+  add_ocloc_kernel(muse_prep_M${_m}_W2048_R8192 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_prep.cl
+                   DEFINES ${CTRL_DEFINES} M=${_m} HIDDEN=6656 INTER=19968 Q_HEADS=32 KV_HEADS=2 VOCAB=202048
+                           RMS_EPS=1e-5f POST_EPS=1e-8f QK_SCALE=3.87f WINDOW=2048 RING=8192)
+  add_ocloc_kernel(muse_prep_M${_m}_W0 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_prep.cl
+                   DEFINES ${CTRL_DEFINES} M=${_m} HIDDEN=6656 INTER=19968 Q_HEADS=32 KV_HEADS=2 VOCAB=202048
+                           RMS_EPS=1e-5f POST_EPS=1e-8f QK_SCALE=3.87f WINDOW=0 RING=0)
+  add_ocloc_kernel(muse_attn_M${_m}_T34_Q32KV2_W2048_R8192 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
+                   DEFINES ${CTRL_DEFINES} M=${_m} TGT=34 Q_HEADS=32 KV_HEADS=2 WINDOW=2048 RING=8192
+                   OPTIONS -cl-intel-256-GRF-per-thread)
+  add_ocloc_kernel(muse_attn_M${_m}_T256_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
+                   DEFINES ${CTRL_DEFINES} M=${_m} TGT=256 Q_HEADS=32 KV_HEADS=2 WINDOW=0 RING=0
+                   OPTIONS -cl-intel-256-GRF-per-thread)
+endforeach()
 
 # ==== Kolibri-1 prefill ==== (begin) ====
 # Additive only, as Kolibri's block: no existing source is edited, so every binary above (and in prefill/)

@@ -11,9 +11,11 @@
 #include <vector>
 
 #include "check.h"
+#include "model/muse15.h"
 #include "model/qwen4exp.h"
 #include "runtime/control.h"
 #include "runtime/gpu_state.h"
+#include "runtime/muse/muse_sizes.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"
 
 namespace gs = runtime::gpu_state;
@@ -178,6 +180,20 @@ int main() {
     CHECK_EQ(on[r].link - off[r].link, size_t(d.top_k + 1) * (rq::kVerifyRows - 1) * d.hidden * 4 +
                                            (r == 0 ? sizeof(runtime::Control) : 0) + w.land_ow + w.land_mw +
                                            w.ctr_sow + w.ctr_fow + w.ctr_smw + w.ctr_fmw);
+  // Muse Glimmer 1.5: reflected weight, persistent, decode and prefill sizes match the planner's totals.
+  {
+    namespace rm = runtime::muse;
+    const model::Muse15Desc& md = model::muse15();
+    for (bool pf_w4a8 : {false, true}) {
+      const rm::MusePlan mp = rm::plan(md, 65536, pf_w4a8);
+      const rm::MuseSizes ms = rm::sizes(md, 65536, pf_w4a8);
+      CHECK_EQ(ms.weights, mp.weight.linears + mp.weight.norms + mp.weight.rope);
+      CHECK_EQ(ms.kv, mp.persistent.ring_k + mp.persistent.ring_v + mp.persistent.global_k + mp.persistent.global_v +
+                          mp.persistent.global_kv_so);
+      CHECK_EQ(gs::per_sequence_bytes(mp.persistent), ms.kv + mp.persistent.ctrl);
+      CHECK_EQ(ms.prefill, gs::bytes(mp.prefill));
+    }
+  }
   std::puts("gpu_state_test OK");
   return 0;
 }

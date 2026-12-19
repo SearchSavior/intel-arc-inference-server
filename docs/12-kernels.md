@@ -2037,3 +2037,19 @@ At 8 rows the Qwen4-35B-A3B down went from 11.2 to 7.2 µs and the 8-row verify 
 5.7 µs. A first form on the matrix engine at 8 rows only was taken back: the tests require a verify row to be the same
 bits in every list (the plain step, the 2- to 4-, 5- to 8- and 16-row lists, the lists across requests), and rows
 from the two forms differed in the last bits.
+
+### Muse Glimmer 1.5 (`muse/`)
+
+Muse Glimmer 1.5 adds `GEMV_FQ4` (with `FQ4_SIGNED=1` and `GEMV_NCOL=2` on wide N) to `src/kernels/gemv.cl` and
+`RASTER_G=8` to `src/kernels/prefill/pf_gemm.cl`, both gated behind `#if` defines so existing models' preprocessed
+source and compiled binaries are byte-identical. Its model-specific kernels live under `src/kernels/muse/`:
+
+| source | what it does |
+|---|---|
+| `gemv.cl` (`GEMV_FQ4=1`, `FQ4_SIGNED=1`, `GEMV_NCOL=2`) | Decode GEMV over layout-0 group-256 `fractional_q4` weights: exact `bf16((q + o) * s)` in registers (`intel_convert_bfloat16_as_ushort`), 2D block reads (`GEMV_BLOCK2D=8`), `GEMV_AHEAD=2/4`, and `GEMV_NCOL=2` on `gate\|up` and `lm_head` (528-565 GB/s across all five Muse shapes). Factoring into symmetric `s4` plus an fp32 `(o + 8) * s` bias was tested and rejected: `bf16((q + o) * s)` rounds differently per code and moved `prose` step 4 out of the f32 judge's top two |
+| `muse/muse_prep.cl` | Every op between linears in decode (`M=1`) and prefill (`M=4096`): normed int4 embedding, sandwich centred norms (`1 + w`, `1e-5` / `1e-8`), per-token int8 activation quantization (both bf16 `QUANT_ROW` and vectorized 4-wide `OUT_I8=1` for `l0-int8`), q/k weightless norm + 3.87 scale + half-split RoPE (sliding) or 4-bit interleaved K/V pack (global), LUT-based sigmoid gate and SwiGLU, 3-phase multi-WG decode post-add and SwiGLU, soft-capped fp32 head, `muse_dequant`, and `muse_kv_widen` (one-pass 4-bit to bf16 global K/V widener) |
+| `muse/muse_attn.cl` | Decode attention at 32 query / 2 KV heads (GQA 16, head dim 128): 34-block split-KV over the 8,192-row bf16 sliding ring (`WINDOW=2048`) and up to 256-block split-KV over packed 4-bit global K/V (`WINDOW=0`, `TGT=256`), with fp32 online softmax and fused gate quantization |
+| `muse/muse_pf_attn.cl` | Prompt-pass flash attention (PAIR RB=2, 2 SGs/row, KT=64, heavy-first causal triangle dispatch): exact fp32 `exp` + hi/lo bf16 P (`l0`) or fast `native_exp2` + single bf16 P (`l0-int8`), zero register spills |
+| `muse/muse_pf_gemm_fq4.cl` | Direct on-the-fly `fractional_q4` prefill GEMM for short chunks (`C <= 320`, zero dequant, zero bf16 weight scratch), bitwise the `muse_dequant + pf_gemm_T0_B16_RG8` path |
+| `muse/muse_pf_gemm_w4a8.cl` | Native group-256 W4A8 prefill GEMM (`--prefill-backend l0-int8`) using Battlemage `i8 x s4 k32` XMX DPAS on pre-flipped signed `fractional_q4` nibbles, `RASTER_G=8` L2 tiling, int32 group accumulation and fp32 group-256 rescale (`accf += xsum * ((o + 8) * s) + acci * s`), zero dequant, zero spills |
+| `muse/muse_vision.cl` | 50-layer vision tower kernels: `int4_affine` and `int8_symmetric` gs=32 dequant, LayerNorm, GELU, 2D RoPE, window/full ViT flash attention, 2x2 spatial merge and weightless RMSNorm |

@@ -44,7 +44,7 @@ WORK = "/work"
 MIN_IDS, MAX_IDS = 800, 3000
 # --from re-renders the SAME conversations: another tokenizer may need more or fewer ids for them; the conversations
 # are unchanged.
-MAX_IDS_FROM: dict = {"inkling2_loop": 3200}   # Inkling 2 Mini's tokenizer needs a few more ids (3036 for rename-step)
+MAX_IDS_FROM: dict = {"inkling2_loop": 3200, "muse_glimmer": 4096}   # Inkling 2 Mini and Muse Glimmer 1.5 templates add a few more ids
 MIN_IDS_FROM: dict = {}
 
 FILES = [
@@ -327,7 +327,7 @@ def load_tokenizer(snap: str):
 
 
 # Models whose server render is of key-sorted objects (their template tests are recorded that way).
-SORTED_MODELS = ("kolibri1",)
+SORTED_MODELS = ("kolibri1", "muse_glimmer")
 def model_type(snap: str) -> str:
     with open(os.path.join(snap, "config.json"), encoding="utf-8") as f:
         return json.load(f).get("model_type", "")

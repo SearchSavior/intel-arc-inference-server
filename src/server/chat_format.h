@@ -33,6 +33,13 @@
 //               (no newline) and the output opens with reasoning, or in "<think></think>" with effort off; tool calls
 //               are Qwen XML (server/toolcall.h).
 
+//   Muse        Muse Glimmer 1.5 (model_type muse_glimmer): harmony-like template ending "<|start|>assistant";
+//               chat_template_kwargs carries reasoning_effort (low | medium | high | xhigh, default xhigh). With
+//               enable_thinking false, the server appends " to=user<|message|>" so the reply starts in content;
+//               otherwise the model writes " to=self<|message|>...<|eom|>" reasoning, " to=user" / " to=commentary"
+//               content, and " to=NAME<|message|><atem:function_calls>..." tool calls (server/toolcall_muse.h).
+//               EOS [200001, 200008] and sampling defaults (generation_config.json) are b70-serve's.
+
 #include <memory>
 #include <string>
 
@@ -43,17 +50,18 @@
 namespace server {
 
 struct ChatFormat {
-  enum class Kind { Qwen, Kolibri, Inkling, Qwen4 };
+  enum class Kind { Qwen, Kolibri, Inkling, Qwen4, Muse };
   Kind kind = Kind::Qwen;
 
-  // config.json's model_type -> the format; anything but "kolibri1", "inkling2_loop" and Qwen4's reads as Qwen.
+  // config.json's model_type -> the format; anything unlisted reads as Qwen.
   static ChatFormat for_model_type(const std::string& model_type);
   static ChatFormat kolibri() { return ChatFormat{Kind::Kolibri}; }
   static ChatFormat inkling() { return ChatFormat{Kind::Inkling}; }
   static ChatFormat qwen4() { return ChatFormat{Kind::Qwen4}; }
+  static ChatFormat muse() { return ChatFormat{Kind::Muse}; }
   const char* name() const;
   // The request's chat_template_kwargs reach the template beside enable_thinking.
-  bool template_kwargs() const { return kind == Kind::Kolibri || kind == Kind::Inkling; }
+  bool template_kwargs() const { return kind == Kind::Kolibri || kind == Kind::Inkling || kind == Kind::Muse; }
   // The template reads every message's content as a string (Kolibri-1).
   bool string_content() const { return kind == Kind::Kolibri; }
 };

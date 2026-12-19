@@ -672,6 +672,8 @@ std::vector<uint32_t> Server::probe_images(const std::vector<uint32_t>& ids, con
     throw BadRequest(std::to_string(images.size()) + " images in one request; this server takes at most " +
                      std::to_string(opts_.image_limit) + " (--limit-mm-per-prompt)");
   std::vector<uint32_t> tokens;
+  const auto wrap = opts_.vision->wrap_ids();
+  const uint64_t wrap_extra = (wrap.first != 0 ? 1 : 0) + (wrap.second != 0 ? 1 : 0);
   uint64_t len = ids.size();   // the prompt with every image's pad expanded
   uint64_t pixels = 0;
   for (size_t k = 0; k < images.size(); ++k) {
@@ -683,7 +685,7 @@ std::vector<uint32_t> Server::probe_images(const std::vector<uint32_t>& ids, con
       throw no_image_memory(k, images.size());
     }
     tokens.push_back(probes.back().tokens);
-    len += uint64_t(tokens.back()) - 1;
+    len += uint64_t(tokens.back()) + wrap_extra - 1;
     pixels += probes.back().pixels;
   }
   if (pixels > VisionIface::kRequestPixels)
@@ -699,7 +701,7 @@ std::vector<uint32_t> Server::probe_images(const std::vector<uint32_t>& ids, con
                      std::to_string(images.size()) + " image parts: it writes no image in a message of some role "
                      "(an image in a system, assistant or tool message); send the images in user messages");
   try {
-    return expand_pads(ids, tokens, opts_.vision->pad_id());
+    return expand_pads(ids, tokens, opts_.vision->pad_id(), wrap);
   } catch (const std::invalid_argument& error) {   // the text holds the image token itself
     throw BadRequest(std::string(error.what()) + ": the image token is written by image parts only");
   }
@@ -739,8 +741,11 @@ ImagePrompt Server::with_images(std::vector<uint32_t> ids, const std::vector<std
   times.decode_s = decode_s;
   times.count = uint32_t(images.size());
   // the pads were checked against the images with their headers (probe_images)
-  ImagePrompt p = opts_.chat_format.kind == ChatFormat::Kind::Inkling   // image tokens in the ordinary 1D positions
-                      ? expand_inkling_images(ids, encoded, opts_.vision->pad_id(), opts_.vision->merge())
+  const bool linear_pos =
+      opts_.chat_format.kind == ChatFormat::Kind::Inkling || opts_.chat_format.kind == ChatFormat::Kind::Muse;
+  ImagePrompt p = linear_pos   // image tokens in the ordinary 1D positions
+                      ? expand_inkling_images(ids, encoded, opts_.vision->pad_id(), opts_.vision->merge(),
+                                              opts_.vision->wrap_ids())
                       : expand_images(ids, encoded, opts_.vision->pad_id(), opts_.vision->merge());
   std::print(stderr, "images: {:d} ({:d} tokens) in {:.1f} ms\n", images.size(), p.ids.size() - ids.size() + images.size(),
              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());

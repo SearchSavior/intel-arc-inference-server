@@ -52,10 +52,13 @@
 #include "cli/tap_dump.h"
 #include "cli/d1.h"
 #include "cli/inkling2_decode.h"
+#include "cli/muse_serve.h"
 #include "runtime/draft_tree.h"
 #include "runtime/inkling2/inkling2_engine.h"
 #include "runtime/inkling2/inkling2_window.h"
 #include "runtime/inkling2/inkling2_tp_engine.h"
+#include "runtime/muse/muse_engine.h"
+#include "runtime/muse/muse_sizes.h"
 #include "cli/qwen4exp_decode.h"
 #include "cli/max_len.h"
 #include "cli/pipeline_args.h"
@@ -1170,6 +1173,134 @@ int run_inkling_on(E& engine, const Flags& f, const std::vector<uint32_t>& ids, 
   return 0;
 }
 
+int run_muse(const std::string& path, const Flags& f) {
+  const auto spec = f.spec.given ? f.spec.value : "off";
+  if (spec != "off" && spec != "auto")
+    throw std::runtime_error("--spec " + spec + ": Muse Glimmer 1.5 decodes plain (use --spec off or auto)");
+  if (f.draft_model.given) throw std::runtime_error("--draft-model: Muse Glimmer 1.5 currently decodes plain");
+  if (f.spec_max.given) throw std::runtime_error("--spec-max: Muse Glimmer 1.5 currently decodes plain");
+  if (f.layers.given)
+    throw std::runtime_error("--layers belongs to Qwen3.8-Flash-Next; Muse Glimmer 1.5 loads all 52 layers");
+  if (f.parallel != cli::Parallel::Auto && f.parallel != cli::Parallel::One)
+    throw std::runtime_error("--parallel " + std::string(common::enum_name(f.parallel)) +
+                             ": Muse Glimmer 1.5 currently runs on one card (--parallel 1 or auto)");
+  if (f.max_num_seqs.value > 1)
+    throw std::runtime_error("--max-num-seqs " + std::to_string(f.max_num_seqs.value) +
+                             ": Muse Glimmer 1.5 currently runs one sequence at a time");
+  if (!f.kv_cache.empty())
+    throw std::runtime_error("--kv-cache " + f.kv_cache +
+                             ": Muse Glimmer 1.5 uses its trained 4-bit global / bf16 sliding KV cache; drop the flag");
+  if (f.profile) throw std::runtime_error("--profile: time Muse Glimmer 1.5 with --bench");
+  if (!f.dump_taps.empty()) throw std::runtime_error("--dump-taps: not wired for Muse Glimmer 1.5 in b70-decode");
+  if (int(f.bench) + int(!f.ids.empty() && !f.bench) != 1)
+    throw std::runtime_error("Choose --ids <file> --n <N> or --bench for Muse Glimmer 1.5");
+  if ((f.prefill && f.ids.empty()) || (f.prefill_length.given && (!f.bench || f.depth.given)))
+    throw std::runtime_error("Use --ids with --prefill, or --bench with --prefill-length");
+  if (f.n.given && f.ids.empty()) throw std::runtime_error("--n requires --ids");
+  if (f.tg.given && !f.bench) throw std::runtime_error("--tg requires --bench");
+  const uint32_t asked_chunk = cli::prefill_chunk_asked(f.prefill_chunk);
+  if (asked_chunk > runtime::muse::kPrefillChunk)
+    throw std::runtime_error("--prefill-chunk " + std::to_string(asked_chunk) +
+                             ": Muse Glimmer 1.5 prompt pass takes at most " +
+                             std::to_string(runtime::muse::kPrefillChunk) + " rows");
+  const uint32_t chunk = asked_chunk ? asked_chunk : runtime::muse::kPrefillChunk;
+  const bool pf_w4a8 = f.prefill_backend.value == runtime::PrefillBackend::L0Int8;
+  const std::string snapshot_dir = loader::resolve_snapshot(path);
+  const model::Muse15Desc desc = model::muse15_desc(loader::read_json(snapshot_dir + "config.json"));
+  const cli::MaxLenArg length = cli::parse_max_len(f.max_len.given ? f.max_len.value : "auto");
+  cli::check_before_load(length, desc.trained_max_len, false);
+
+  std::vector<uint32_t> prompt_ids;
+  std::vector<uint32_t> bench_lens;
+  uint32_t need_len = 0;
+  if (!f.ids.empty()) {
+    if (f.n.value == 0) throw std::runtime_error("--n must be positive");
+    prompt_ids = read_ids(f.ids, desc.vocab);
+    need_len = std::max<uint32_t>(need_len, uint32_t(prompt_ids.size()) + f.n.value);
+  }
+  if (f.bench) {
+    if (f.tg.value == 0) throw std::runtime_error("--tg must be positive");
+    bench_lens = f.prefill_length.given ? prefill_lengths(f.prefill_length) : std::vector<uint32_t>{f.depth.value};
+    for (uint32_t L : bench_lens) {
+      if (L == 0) throw std::runtime_error("--prefill-length / --depth must be positive");
+      need_len = std::max(need_len, L + f.tg.value);
+    }
+  }
+  if (!length.is_auto && need_len > length.value)
+    throw std::runtime_error("Set --max-len to fit the prompt and generated tokens (need " + std::to_string(need_len) +
+                             ")");
+
+  (void)cli::hardware_gate();
+  l0::Context ctx(0);
+  const size_t reserve = size_t(runtime::kDefaultReserveGb * 1e9);
+  const uint32_t max_len = runtime::muse::served_max_len(desc, ctx.memory_bytes(), reserve, length.is_auto,
+                                                         length.value, pf_w4a8, 0);
+  if (need_len > max_len)
+    throw std::runtime_error("Muse Glimmer 1.5 planned max_len " + std::to_string(max_len) +
+                             " is below needed length " + std::to_string(need_len));
+  runtime::muse::MuseEngine engine(ctx, snapshot_dir, max_len, /*taps=*/false, pf_w4a8);
+  std::print(stderr, "load: {:.2f} s ({:.2f} GB read/token, {:.2f} GB text weights, {} vision tensors skipped)\n{}",
+             engine.load_seconds(), double(engine.weight_bytes()) / 1e9, double(desc.text_weight_bytes()) / 1e9,
+             engine.vision_skipped(), engine.load_profile());
+
+  if (!prompt_ids.empty()) {
+    uint32_t first = 0;
+    double pf_s = 0.0;
+    if (f.prefill) {
+      first = engine.prefill(prompt_ids, &pf_s, nullptr, chunk);
+      std::print(stderr, "pp: {:d} ids in {:.1f} ms ({:.2f} t/s), chunk {:d}, prefill {}\n", prompt_ids.size(),
+                 pf_s * 1e3, double(prompt_ids.size()) / pf_s, chunk, pf_w4a8 ? "l0-int8" : "l0");
+    } else {
+      const auto t0 = std::chrono::steady_clock::now();
+      for (size_t i = 0; i < prompt_ids.size(); ++i) first = engine.step(prompt_ids[i], uint32_t(i));
+      pf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      std::print(stderr, "ingest: {:d} ids in {:.1f} ms ({:.2f} t/s)\n", prompt_ids.size(), pf_s * 1e3,
+                 double(prompt_ids.size()) / pf_s);
+    }
+    std::vector<uint32_t> out;
+    out.reserve(f.n.value);
+    out.push_back(first);
+    double gen_s = 0.0;
+    if (f.n.value > 1) {
+      auto rest = engine.generate(f.n.value - 1, &gen_s);
+      out.insert(out.end(), rest.begin(), rest.end());
+    }
+    if (!f.bench) {
+      for (uint32_t id : out) std::println("{}", id);
+      std::fflush(stdout);
+    }
+    if (f.n.value > 1) {
+      const double tps = double(f.n.value - 1) / gen_s;
+      std::print(stderr, "tg: {:d} ids in {:.1f} ms ({:.2f} t/s, {:.2f} ms/tok)\n", f.n.value - 1, gen_s * 1e3, tps,
+                 gen_s * 1e3 / double(f.n.value - 1));
+    }
+  }
+
+  if (f.bench) {
+    const double w_gb = double(engine.weight_bytes()) / 1e9;
+    std::println("| model | backend | pp | pp t/s | tg | tg t/s | ms/tok | MBU (W={:.2f} GB) |", w_gb);
+    std::println("|---|---|---:|---:|---:|---:|---:|---:|");
+    for (uint32_t L : bench_lens) {
+      engine.reset();
+      std::vector<uint32_t> ids(L);
+      ids[0] = desc.bos;
+      for (uint32_t i = 1; i < L; ++i) ids[i] = kBenchPrompt[(i - 1) % kBenchPromptLen];
+      double pf_s = 0.0;
+      (void)engine.prefill(ids, &pf_s, nullptr, chunk);
+      double tg_s = 0.0;
+      (void)engine.generate(f.tg.value, &tg_s);
+      const double pp_tps = double(L) / pf_s;
+      const double tg_tps = double(f.tg.value) / tg_s;
+      const double ms_tok = tg_s * 1e3 / double(f.tg.value);
+      const double mbu = tg_tps * w_gb / kDeviceGBs * 100.0;
+      std::println("| Muse Glimmer 1.5 | {} | {} | {:.1f} | {} | {:.2f} | {:.2f} | {:.1f}% |",
+                   pf_w4a8 ? "l0-int8" : "l0", L, pp_tps, f.tg.value, tg_tps, ms_tok, mbu);
+      std::fflush(stdout);
+    }
+  }
+  return 0;
+}
+
 int run(int argc, char** argv) {
   std::string path;
   Flags f;
@@ -1200,6 +1331,7 @@ int run(int argc, char** argv) {
     std::print(stderr, "--weights-cache: only Qwen3.8-Flash-Next's load reads repacked weights from it; ignored for this "
                "model\n");
   if (inkling) return run_inkling(path, f);
+  if (cli::muse::is_muse15(path)) return run_muse(path, f);
   if (cli::d1::is_d1(path)) {
     if (!f.bench) throw std::runtime_error("d1-Omni-2B answers through b70-serve's POST /v1/d1/slots; b70-decode runs "
                                            "its --bench (--prefill-length a,b,...)");
