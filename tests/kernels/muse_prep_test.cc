@@ -49,6 +49,29 @@ float rstd_of(const std::vector<float>& x, uint32_t wg, float eps) {
   for (size_t i = 0; i < x.size(); ++i) sq[i] = x[i] * x[i];
   return 1.0f / std::sqrt(wg_sum(sq, wg) / float(x.size()) + eps);
 }
+// muse_post_a / muse_post_h's sum order: per 256-wide work-group, 16-lane pairwise tree then 16-subgroup pairwise tree,
+// then the G work-group sums added ascending.
+float rstd_wg256(const std::vector<float>& x, float eps) {
+  const uint32_t G = uint32_t(x.size()) / 256;
+  float tot = 0.0f;
+  for (uint32_t g = 0; g < G; ++g) {
+    float s[16];
+    for (uint32_t sg = 0; sg < 16; ++sg) {
+      float v[16];
+      for (uint32_t l = 0; l < 16; ++l) {
+        const float val = x[size_t(g) * 256 + sg * 16 + l];
+        v[l] = val * val;
+      }
+      for (uint32_t d = 8; d > 0; d >>= 1)
+        for (uint32_t l = 0; l < d; ++l) v[l] += v[l + d];
+      s[sg] = v[0];
+    }
+    for (uint32_t d = 8; d > 0; d >>= 1)
+      for (uint32_t l = 0; l < d; ++l) s[l] += s[l + d];
+    tot += s[0];
+  }
+  return 1.0f / std::sqrt(tot / float(x.size()) + eps);
+}
 // common::act_int8 on fp32 values that are bf16 already: rne(c * s).
 std::vector<uint16_t> quant(const std::vector<float>& y) {
   std::vector<uint16_t> b(y.size()), out(y.size());
@@ -326,6 +349,58 @@ int main() {
       dev.run(k, 1, 1);
       same16(dev.down<uint16_t>(d_h, H), wh, "post_add h");
       same16(dev.down<uint16_t>(d_xq, H), quant(z), "post_add xq");
+      // decode's 3-phase multi-WG form: bit for bit against the host in its wg256 sum order
+      const float ra2 = rstd_wg256(a, POST_EPS);
+      std::vector<float> hn2(H), z2(H);
+      std::vector<uint16_t> wh2(H);
+      for (uint32_t k = 0; k < H; ++k) {
+        hn2[k] = rf(bf16_to_f32(h[k]) + rf(a[k] * ra2 * post[k]));
+        wh2[k] = f32_to_bf16(hn2[k]);
+      }
+      const float rh2 = rstd_wg256(hn2, RMS_EPS);
+      for (uint32_t k = 0; k < H; ++k) z2[k] = rf(hn2[k] * rh2 * next[k]);
+      const uint32_t PG = H / 256;
+      void* d_h2 = dev.up(h);
+      void* d_pa = dev.zeros(H * 2);
+      void* d_ssa = dev.zeros(PG * 4);
+      void* d_ssh = dev.zeros(PG * 4);
+      void* d_mh = dev.zeros(PG * 4);
+      void* d_mn = dev.zeros(PG * 4);
+      void* d_xq2 = dev.zeros(H * 2);
+      void* d_part2 = dev.up(part);
+      void* d_post2 = dev.up(post);
+      void* d_next2 = dev.up(next);
+      l0::Kernel ka = mod.kernel("muse_post_a");
+      ka.group_size(256);
+      ka.arg_ptr(0, d_part2);
+      ka.arg(1, ns);
+      ka.arg_ptr(2, d_pa);
+      ka.arg_ptr(3, d_ssa);
+      dev.run(ka, PG, 1);
+      l0::Kernel kh = mod.kernel("muse_post_h");
+      kh.group_size(256);
+      kh.arg_ptr(0, d_pa);
+      kh.arg_ptr(1, d_ssa);
+      kh.arg(2, PG);
+      kh.arg_ptr(3, d_post2);
+      kh.arg_ptr(4, d_h2);
+      kh.arg_ptr(5, d_next2);
+      kh.arg_ptr(6, d_ssh);
+      kh.arg_ptr(7, d_mh);
+      kh.arg_ptr(8, d_mn);
+      dev.run(kh, PG, 1);
+      l0::Kernel kn = mod.kernel("muse_post_norm_q");
+      kn.group_size(256);
+      kn.arg_ptr(0, d_h2);
+      kn.arg_ptr(1, d_next2);
+      kn.arg_ptr(2, d_ssh);
+      kn.arg_ptr(3, d_mh);
+      kn.arg_ptr(4, d_mn);
+      kn.arg(5, PG);
+      kn.arg_ptr(6, d_xq2);
+      dev.run(kn, PG, 1);
+      same16(dev.down<uint16_t>(d_h2, H), wh2, "post_a+h+norm_q h");
+      same16(dev.down<uint16_t>(d_xq2, H), quant(z2), "post_a+h+norm_q xq");
     }
 
     // --- SwiGLU

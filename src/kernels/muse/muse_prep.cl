@@ -12,6 +12,12 @@
 //   muse_gate_q(o, g, xq)                                 grid (1, M), WG 512   o x sigmoid(g), the int8 activation
 //   muse_post_add_q(part, ns, post, h, next, xq)          grid (1, M), WG 512   the post norm, the residual add, the
 //                                                                               next norm and its int8 activation
+//   muse_post_a(part, ns, a, ss)                          grid (HIDDEN / 256, M), WG 256  decode's post-add phase 1:
+//                                                                               slice sum to bf16 a and WG sum of squares
+//   muse_post_h(a, ss_a, G, post, h, next, ss_h, mh, mn)  grid (HIDDEN / 256, M), WG 256  phase 2: post norm, residual
+//                                                                               add, WG sum of squares and max |h * next|
+//   muse_post_norm_q(h, next, ss_h, mh, mn, G, xq)        grid (HIDDEN / 256, M), WG 256  phase 3: next norm and int8
+//                                                                               activation from phase 2's reductions
 //   muse_swiglu_q(part, ns, xq)                           grid (1, M), WG 512   gate|up's SwiGLU, its int8 activation
 //   muse_swiglu_h(part, ns, h, amax)                      grid (INTER / 256, M), WG 256   muse_swiglu_q's SwiGLU over
 //                                                                               many work-groups: h bf16 [M][INTER]
@@ -34,6 +40,7 @@
 //     in fp32 on the bf16 logit.
 // The transcendental functions (exp, tanh) are OpenCL's, within a few ulp of torch's.
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL FP_CONTRACT OFF
 
 #if !defined(HIDDEN) || !defined(INTER) || !defined(Q_HEADS) || !defined(KV_HEADS) || !defined(VOCAB)
@@ -295,6 +302,107 @@ __kernel void muse_post_add_q(__global const float* restrict part, uint ns, __gl
     a[i] = k < HIDDEN ? rf(a[i] * rh * next[k]) : 0.0f;
   }
   QUANT_ROW(VPT_H, a, HIDDEN, xq + (size_t)m * HIDDEN);
+}
+
+// Decode's post-add + norm split across HIDDEN / 256 work-groups of 256 (16 sub-groups of 16): a 16-lane shuffle tree
+// then a 16-sub-group shuffle tree (one barrier per reduction). Phase 2 tracks each work-group's winning (hn, next)
+// pair for |hn * next|: since hn and next are bf16, their product is exact in fp32 and distinct products are separated
+// by at least 2^-15 relative, so argmax |hn * next| gives the same amax after multiplying by rh and rounding to bf16.
+inline float wg256_sum(float v, __local float* s) {
+  const uint sg = get_sub_group_id(), lane = get_sub_group_local_id();
+  for (uint d = 8; d > 0; d >>= 1) v += intel_sub_group_shuffle_down(v, v, d);
+  if (lane == 0) s[sg] = v;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  float r = 0.0f;
+  if (sg == 0) {
+    r = s[lane];
+    for (uint d = 8; d > 0; d >>= 1) r += intel_sub_group_shuffle_down(r, r, d);
+  }
+  return r;
+}
+
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void muse_post_a(__global const float* restrict part, uint ns, __global ushort* restrict a_out,
+                          __global float* restrict ss_out) {
+  __local float s[16];
+  const uint k = get_global_id(0), m = get_group_id(1);
+  float a = 0.0f;
+  if (k < HIDDEN) {
+    a = lin_out(part, ns, HIDDEN, m, k);
+    a_out[(size_t)m * HIDDEN + k] = rne_bf16(a);
+  }
+  const float sum = wg256_sum(a * a, s);
+  if (get_local_id(0) == 0) ss_out[(size_t)m * get_num_groups(0) + get_group_id(0)] = sum;
+}
+
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void muse_post_h(__global const ushort* restrict a_in, __global const float* restrict ss_a, uint G,
+                          __global const float* restrict post, __global ushort* restrict h,
+                          __global const float* restrict next, __global float* restrict ss_h,
+                          __global float* restrict max_hn, __global float* restrict max_next) {
+  __local float ts[16], tp[16], th[16], tn[16];
+  const uint k = get_global_id(0), m = get_group_id(1);
+  const uint sg = get_sub_group_id(), lane = get_sub_group_local_id();
+  float tot = 0.0f;
+  for (uint g = 0; g < G; ++g) tot += ss_a[(size_t)m * G + g];
+  const float ra = 1.0f / sqrt(tot / (float)HIDDEN + POST_EPS);
+  float hn = 0.0f, nx = 0.0f, p = -1.0f;
+  if (k < HIDDEN) {
+    const size_t at = (size_t)m * HIDDEN + k;
+    hn = rf(bf16f(h[at]) + rf(bf16f(a_in[at]) * ra * post[k]));
+    h[at] = rne_bf16(hn);
+    nx = next[k];
+    p = fabs(hn * nx);
+  }
+  float ss = hn * hn, bh = hn, bn = nx, bp = p;
+  for (uint d = 8; d > 0; d >>= 1) {
+    ss += intel_sub_group_shuffle_down(ss, ss, d);
+    const float op = intel_sub_group_shuffle_down(bp, bp, d);
+    const float oh = intel_sub_group_shuffle_down(bh, bh, d);
+    const float on = intel_sub_group_shuffle_down(bn, bn, d);
+    if (op > bp) { bp = op; bh = oh; bn = on; }
+  }
+  if (lane == 0) { ts[sg] = ss; tp[sg] = bp; th[sg] = bh; tn[sg] = bn; }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (sg == 0) {
+    ss = ts[lane]; bp = tp[lane]; bh = th[lane]; bn = tn[lane];
+    for (uint d = 8; d > 0; d >>= 1) {
+      ss += intel_sub_group_shuffle_down(ss, ss, d);
+      const float op = intel_sub_group_shuffle_down(bp, bp, d);
+      const float oh = intel_sub_group_shuffle_down(bh, bh, d);
+      const float on = intel_sub_group_shuffle_down(bn, bn, d);
+      if (op > bp) { bp = op; bh = oh; bn = on; }
+    }
+    if (lane == 0) {
+      const size_t idx = (size_t)m * get_num_groups(0) + get_group_id(0);
+      ss_h[idx] = ss;
+      max_hn[idx] = bh;
+      max_next[idx] = bn;
+    }
+  }
+}
+
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void muse_post_norm_q(__global const ushort* restrict h, __global const float* restrict next,
+                               __global const float* restrict ss_h, __global const float* restrict max_hn,
+                               __global const float* restrict max_next, uint G, __global ushort* restrict xq) {
+  const uint k = get_global_id(0), m = get_group_id(1);
+  float tot = 0.0f;
+  for (uint g = 0; g < G; ++g) tot += ss_h[(size_t)m * G + g];
+  const float rh = 1.0f / sqrt(tot / (float)HIDDEN + RMS_EPS);
+  float am = 0.0f;
+  for (uint g = 0; g < G; ++g) {
+    const size_t idx = (size_t)m * G + g;
+    am = fmax(am, fabs(rf(max_hn[idx] * rh * max_next[idx])));
+  }
+  const float sq = f16r(fmax(am * (1.0f / 127.0f), 0x1p-24f));
+  if (k < HIDDEN) {
+    const size_t at = (size_t)m * HIDDEN + k;
+    const float y = rf(bf16f(h[at]) * rh * next[k]);
+    xq[at] = rne_bf16(clamp(rint(y / sq), -127.0f, 127.0f) * sq);
+  }
 }
 
 __attribute__((reqd_work_group_size(WG, 1, 1)))

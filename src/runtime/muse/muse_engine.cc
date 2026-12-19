@@ -125,6 +125,11 @@ MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t m
   argmax_part_ = up(nullptr, size_t(kArgmaxGroups) * 2 * 4);
   sw_h_ = up(nullptr, size_t(d_.inter) * 2);
   sw_amax_ = up(nullptr, size_t(d_.inter / 256) * 4);
+  post_a_ = up(nullptr, size_t(d_.hidden) * 2);
+  post_ssa_ = up(nullptr, size_t(d_.hidden / 256) * 4);
+  post_ssh_ = up(nullptr, size_t(d_.hidden / 256) * 4);
+  post_mh_ = up(nullptr, size_t(d_.hidden / 256) * 4);
+  post_mn_ = up(nullptr, size_t(d_.hidden / 256) * 4);
   if (taps) taps_ = up(nullptr, size_t(d_.layers + 1) * d_.hidden * 2);
   record(list_, nullptr);
 }
@@ -165,6 +170,39 @@ void MuseEngine::record(l0::CmdList& L, Prof* prof) {
   auto norm_at = [&](uint32_t l, int j) { return static_cast<char*>(layers_[l].norms->ptr()) + size_t(j) * H * 4; };
   auto tap = [&](uint32_t i) {
     if (taps_) L.copy(static_cast<char*>(taps_->ptr()) + size_t(i) * H * 2, h_->ptr(), H * 2);
+  };
+
+  const uint32_t pg = d_.hidden / 256;
+  auto post_add = [&](uint32_t ns, const void* post_w, const void* next_w) {
+    l0::Kernel& ka = kernel(prep_s, "muse_post_a");
+    ka.group_size(256);
+    ka.arg_ptr(0, part_->ptr());
+    ka.arg(1, ns);
+    ka.arg_ptr(2, post_a_->ptr());
+    ka.arg_ptr(3, post_ssa_->ptr());
+    launch(ka, "post-add + norm", pg, 1);
+    l0::Kernel& kh = kernel(prep_s, "muse_post_h");
+    kh.group_size(256);
+    kh.arg_ptr(0, post_a_->ptr());
+    kh.arg_ptr(1, post_ssa_->ptr());
+    kh.arg(2, pg);
+    kh.arg_ptr(3, post_w);
+    kh.arg_ptr(4, h_->ptr());
+    kh.arg_ptr(5, next_w);
+    kh.arg_ptr(6, post_ssh_->ptr());
+    kh.arg_ptr(7, post_mh_->ptr());
+    kh.arg_ptr(8, post_mn_->ptr());
+    launch(kh, "post-add + norm", pg, 1);
+    l0::Kernel& kn = kernel(prep_s, "muse_post_norm_q");
+    kn.group_size(256);
+    kn.arg_ptr(0, h_->ptr());
+    kn.arg_ptr(1, next_w);
+    kn.arg_ptr(2, post_ssh_->ptr());
+    kn.arg_ptr(3, post_mh_->ptr());
+    kn.arg_ptr(4, post_mn_->ptr());
+    kn.arg(5, pg);
+    kn.arg_ptr(6, xq_->ptr());
+    launch(kn, "post-add + norm", pg, 1);
   };
 
   l0::Kernel& emb = kernel(prep_s, "muse_embed");
@@ -219,15 +257,7 @@ void MuseEngine::record(l0::CmdList& L, Prof* prof) {
     gq.arg_ptr(2, xq_->ptr());
     launch(gq, "gate", 1, 1);
     gemv(L, ly.lin[1], xq_->ptr(), prof, "gemv o_proj");
-    l0::Kernel& pa = kernel(prep_s, "muse_post_add_q");
-    pa.group_size(512);
-    pa.arg_ptr(0, part_->ptr());
-    pa.arg(1, ly.lin[1].S);
-    pa.arg_ptr(2, norm_at(l, 1));
-    pa.arg_ptr(3, h_->ptr());
-    pa.arg_ptr(4, norm_at(l, 2));
-    pa.arg_ptr(5, xq_->ptr());
-    launch(pa, "post-add + norm", 1, 1);
+    post_add(ly.lin[1].S, norm_at(l, 1), norm_at(l, 2));
     gemv(L, ly.lin[2], xq_->ptr(), prof, "gemv gate|up");
     // SwiGLU over INTER / 256 work-groups, then the activation from their amaxes (muse_swiglu_h, muse_quant_row)
     const uint32_t sg = d_.inter / 256;
@@ -247,13 +277,7 @@ void MuseEngine::record(l0::CmdList& L, Prof* prof) {
     qr.arg_ptr(4, xq_->ptr());
     launch(qr, "swiglu", sg, 1);
     gemv(L, ly.lin[3], xq_->ptr(), prof, "gemv down");
-    pa.arg_ptr(0, part_->ptr());
-    pa.arg(1, ly.lin[3].S);
-    pa.arg_ptr(2, norm_at(l, 3));
-    pa.arg_ptr(3, h_->ptr());
-    pa.arg_ptr(4, l + 1 < d_.layers ? norm_at(l + 1, 0) : final_norm_->ptr());
-    pa.arg_ptr(5, xq_->ptr());
-    launch(pa, "post-add + norm", 1, 1);
+    post_add(ly.lin[3].S, norm_at(l, 3), l + 1 < d_.layers ? norm_at(l + 1, 0) : final_norm_->ptr());
     tap(l + 1);
   }
   gemv(L, head_, xq_->ptr(), prof, "gemv lm_head");
