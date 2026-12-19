@@ -6144,6 +6144,15 @@ foreach(_m load replay prefill consistency snapshot)
   set_tests_properties(${_tname} PROPERTIES LABELS "muse_gpu;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 600)
 endforeach()
 
+add_executable(muse_verify_rows_bitwise_test runtime/muse_verify_rows_bitwise_test.cc)
+target_include_directories(muse_verify_rows_bitwise_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(muse_verify_rows_bitwise_test PRIVATE b70_muse_runtime)
+b70_target_kernel_dir(muse_verify_rows_bitwise_test)
+add_dependencies(muse_verify_rows_bitwise_test ${B70_MUSE_ENGINE_KERNELS})
+add_test(NAME muse_verify_rows_bitwise_test
+         COMMAND muse_verify_rows_bitwise_test "${B70_MUSE15_SNAPSHOT}" "${CMAKE_SOURCE_DIR}/tests/golden/prompts")
+set_tests_properties(muse_verify_rows_bitwise_test PROPERTIES LABELS "muse_gpu;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 900)
+
 add_executable(muse_golden_test golden/muse_golden_test.cc)
 target_include_directories(muse_golden_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(muse_golden_test PRIVATE b70_muse_runtime b70_loader)

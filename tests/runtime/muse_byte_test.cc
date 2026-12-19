@@ -253,7 +253,24 @@ void test_snapshot_restore(runtime::muse::MuseEngine& eng) {
   }
   CHECK(std::memcmp(straight_lg.data(), restored_lg.data(), straight_lg.size() * 4) == 0);
   CHECK(straight_st == restored_st);
-  std::printf("  [PASS] snapshot/restore (%s%s, split %u/%zu past 2048 window: 8 continuation ids, logits & %zu state bytes identical)\n",
+
+  // Resident-KV restore (PrefixCache same-session hit: load_state without reset() or load_kv() while global KV stays
+  // on the card after the previous prompt + decode advanced past split).
+  eng.load_state(snap_state.data(), split);
+  const uint32_t res_first = eng.prefill(tail);
+  std::vector<uint32_t> res_ids = {res_first};
+  {
+    auto rest = eng.generate(7);
+    res_ids.insert(res_ids.end(), rest.begin(), rest.end());
+  }
+  const std::vector<float> res_lg = eng.logits();
+  std::vector<uint8_t> res_st;
+  eng.read_persistent_state(res_st);
+  CHECK(straight_ids == res_ids);
+  CHECK(std::memcmp(straight_lg.data(), res_lg.data(), straight_lg.size() * 4) == 0);
+  CHECK(straight_st == res_st);
+
+  std::printf("  [PASS] snapshot/restore (%s%s, split %u/%zu past 2048 window: full & resident-KV restore, 8 continuation ids, logits & %zu state bytes identical)\n",
               eng.pf_w4a8() ? "l0-int8" : "l0", eng.deterministic() ? " --deterministic" : "", split, prompt.size(),
               restored_st.size());
 }

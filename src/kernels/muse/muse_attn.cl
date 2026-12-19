@@ -41,11 +41,11 @@
 #if Q_HEADS % KV_HEADS != 0 || (Q_HEADS / KV_HEADS) % 8 != 0
 #error "muse_attn: GQA must be a multiple of 8 (DPAS rows)"
 #endif
-#if M < 1 || M > 4
-#error "muse_attn: 1 to 4 rows"
+#if M < 1 || M > 16
+#error "muse_attn: 1 to 16 rows"
 #endif
 #define SLIDING (WINDOW != 0)
-#if SLIDING && ((RING % 64) != 0 || RING < WINDOW + M || (WINDOW + M + 62) / 64 + 1 > TGT)
+#if SLIDING && ((RING % 64) != 0 || RING < WINDOW + M || (WINDOW + 62) / 64 + 1 > TGT)
 #error "muse_attn: the ring is whole 64-key blocks holding the window, and the window's blocks fit TGT"
 #endif
 #define GQA (Q_HEADS / KV_HEADS)
@@ -123,7 +123,6 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
   const uint h0 = j * GQA + sg * 8u;
 #if SLIDING
   const int kv_w = KV_HEADS * HD * 2, kv_p = KV_HEADS * HD * 2;
-  const uint base = key_lo(pos) & ~63u;
   const int rows_h = RING;
 #else
   const int kq_w = KV_HEADS * 16 * 4, kq_p = kq_w;
@@ -134,6 +133,7 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
     const uint bound = pos + m;
     const uint lo = key_lo(bound);
 #if SLIDING
+    const uint base = lo & ~63u;
     const uint s = 64u;
     const uint bstart = base + blk * s;
 #else
@@ -179,7 +179,7 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
 #else
       // Cooperative 2-SG dequant of 32 keys into shared 8 KB smem_kv (block_write8 / block_read8).
       uint vso[4];
-      if (t0 > bstart) barrier(CLK_LOCAL_MEM_FENCE);
+      if (m > 0u || t0 > bstart) barrier(CLK_LOCAL_MEM_FENCE);
       {
         uint so[8];
         intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
@@ -344,7 +344,8 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
 
 inline uint reduce_nb(uint pos, uint m) {
 #if SLIDING
-  uint nb = (pos + m - (key_lo(pos) & ~63u)) / 64u + 1u;
+  const uint bound = pos + m;
+  uint nb = (bound - (key_lo(bound) & ~63u)) / 64u + 1u;
 #else
   uint nb = (pos + m) / blk_keys(pos + m + 1u) + 1u;
 #endif

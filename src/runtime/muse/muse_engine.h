@@ -65,6 +65,10 @@ class MuseEngine {
   // One decode step from the device's control block (as generate's), every launch's device time added to its
   // family's row (us).
   void profile_step(std::map<std::string, double>& profile);
+  // Verifies 1..16 contiguous tokens starting at pos_ in one multi-row list (M in {2, 4, 8, 16}, same per-row
+  // arithmetic and split-K order as M = 1), writes every row's soft-capped fp32 logits to logits_out ([n][vocab]),
+  // and advances pos_ by ids.size().
+  void verify(const std::vector<uint32_t>& ids, std::vector<float>& logits_out);
   // Resets logical position to 0 and zeroes all per-sequence device state (control block, sliding rings, global KV).
   // Keeps media_ (cleared by set_media(nullptr)).
   void reset();
@@ -123,14 +127,21 @@ class MuseEngine {
   std::unique_ptr<l0::Mem> up(const void* p, size_t bytes);
   l0::Kernel& kernel(const std::string& bin, const char* entry);
   struct Prof;
-  void gemv(l0::CmdList& list, Linear& w, const void* x, Prof* prof, const char* fam);
+  struct RowBufs {
+    void *h, *xq, *part, *qv, *g, *attn_acc, *attn_ms, *attn_out, *logits, *sw_h, *sw_amax, *post_a, *post_ssa,
+        *post_ssh, *post_mh, *post_mn;
+  };
+  void gemv(l0::CmdList& list, Linear& w, const void* x, Prof* prof, const char* fam, uint32_t M = 1,
+            void* part_out = nullptr);
   struct MediaSlice {
     uint32_t chunk_row;
     size_t stage_off;
     size_t bytes;
   };
   void record(l0::CmdList& L, Prof* prof);
+  void record_rows(l0::CmdList& L, uint32_t M, const RowBufs& b, Prof* prof);
   void record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* prof, const std::vector<MediaSlice>& media_slices);
+  void ensure_verify_scratch();
 
   l0::Context& ctx_;
   l0::Queue q_;
@@ -165,6 +176,12 @@ class MuseEngine {
   std::map<std::string, std::unique_ptr<l0::Module>> mods_;
   std::map<std::string, l0::Kernel> kers_;
   l0::CmdList list_;
+  struct VerifyBufs {
+    std::unique_ptr<l0::Mem> h, xq, part, qv, g, attn_acc, attn_ms, attn_out, logits, sw_h, sw_amax, post_a, post_ssa,
+        post_ssh, post_mh, post_mn;
+  };
+  std::unique_ptr<VerifyBufs> verify_bufs_;
+  std::map<uint32_t, l0::CmdList> verify_lists_;
 };
 
 }  // namespace runtime::muse
