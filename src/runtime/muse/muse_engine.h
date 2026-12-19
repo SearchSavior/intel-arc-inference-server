@@ -66,6 +66,8 @@ class MuseEngine {
  private:
   struct Linear {
     std::unique_ptr<l0::Mem> codes, scale, offset;
+    std::unique_ptr<l0::Mem> bf16_w;   // optional resident unpacked bf16 [K][N] in spare VRAM for prefill
+    bool bf16_ready = false;
     uint32_t K = 0, N = 0, S = 1;
     bool nc2 = false;
   };
@@ -89,6 +91,7 @@ class MuseEngine {
   model::Muse15Desc d_;
   uint32_t max_len_;
   size_t weight_bytes_ = 0;
+  size_t vram_used_ = 0;
   double load_seconds_ = 0.0;
   std::string load_profile_;
 

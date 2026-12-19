@@ -53,7 +53,9 @@ std::string slurp(const std::string& path) {
 }  // namespace
 
 std::unique_ptr<l0::Mem> MuseEngine::up(const void* p, size_t bytes) {
-  auto m = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Device, std::max<size_t>(bytes, 64));
+  const size_t sz = std::max<size_t>(bytes, 64);
+  auto m = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Device, sz);
+  vram_used_ += sz;
   if (p && bytes) imm_.copy(m->ptr(), p, bytes);
   return m;
 }
@@ -168,7 +170,9 @@ MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t m
   const size_t kSlotBytes = std::max<size_t>(size_t(256) << 20, loader::muse_layer_bytes(d_) + 4096);
   StagedDma dma(ctx_, kSlotBytes);
   auto alloc_dev = [&](size_t bytes) {
-    return std::make_unique<l0::Mem>(ctx_, l0::MemKind::Device, std::max<size_t>(bytes, 64));
+    const size_t sz = std::max<size_t>(bytes, 64);
+    vram_used_ += sz;
+    return std::make_unique<l0::Mem>(ctx_, l0::MemKind::Device, sz);
   };
   auto par_memcpy = [](void* dst, const void* src, size_t bytes) {
     const unsigned nt = bytes >= (size_t(4) << 20) ? 8u : 1u;
@@ -594,19 +598,23 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
       launch(gm, "gemm " + name, Mp64 / 64, w.N / 64);
       return;
     }
-    l0::Kernel& dq = kernel(prep_s, "muse_dequant");
-    dq.group_size(256);
-    dq.arg_ptr(0, w.codes->ptr());
-    dq.arg_ptr(1, w.scale->ptr());
-    dq.arg_ptr(2, w.offset->ptr());
-    dq.arg_ptr(3, pf_w_->ptr());
-    dq.arg(4, w.K);
-    dq.arg(5, w.N);
-    launch(dq, "dequant " + name, w.N / 256, w.K / 8);
-    l0::Kernel& gm = kernel("pf_gemm_T0_B16", "pf_gemm");
+    void* w_ptr = w.bf16_w ? w.bf16_w->ptr() : pf_w_->ptr();
+    if (!w.bf16_w || !w.bf16_ready) {
+      l0::Kernel& dq = kernel(prep_s, "muse_dequant");
+      dq.group_size(256);
+      dq.arg_ptr(0, w.codes->ptr());
+      dq.arg_ptr(1, w.scale->ptr());
+      dq.arg_ptr(2, w.offset->ptr());
+      dq.arg_ptr(3, w_ptr);
+      dq.arg(4, w.K);
+      dq.arg(5, w.N);
+      launch(dq, "dequant " + name, w.N / 256, w.K / 8);
+      if (w.bf16_w) w.bf16_ready = true;
+    }
+    l0::Kernel& gm = kernel("pf_gemm_T0_B16_RG8", "pf_gemm");
     gm.group_size(512);
     gm.arg_ptr(0, pf_xq_->ptr());
-    gm.arg_ptr(1, pf_w_->ptr());
+    gm.arg_ptr(1, w_ptr);
     gm.arg_ptr(2, pf_part_->ptr());
     gm.arg(3, Mp);
     gm.arg(4, w.K);
@@ -730,6 +738,19 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds, 
     size_t wmax = 0;
     for (const Linear& w : layers_[0].lin) wmax = std::max(wmax, size_t(w.K) * w.N);
     pf_w_ = up(nullptr, wmax * 2);
+    // Cache unpacked bf16 prefill weights in spare VRAM (leaving >= 2.5 GiB headroom) to skip muse_dequant on
+    // subsequent chunks and requests.
+    constexpr size_t kReserve = size_t(2560) << 20;
+    const size_t total_mem = ctx_.memory_bytes();
+    size_t budget = total_mem > vram_used_ + kReserve ? total_mem - vram_used_ - kReserve : 0;
+    for (Layer& ly : layers_) {
+      for (Linear& w : ly.lin) {
+        const size_t bytes = size_t(w.K) * w.N * 2;
+        if (bytes > budget) continue;
+        w.bf16_w = up(nullptr, bytes);
+        budget -= bytes;
+      }
+    }
   }
   const auto t0 = std::chrono::steady_clock::now();
   uint32_t C = 0;
