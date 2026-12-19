@@ -4027,7 +4027,7 @@ set_tests_properties(qwen4exp_snapshot_test PROPERTIES LABELS qwen4exp TIMEOUT 3
 # passes on the refusal's text): a sizes member without an annotation, a buffer without a sizes member.
 add_executable(gpu_state_test runtime/gpu_state_test.cc)
 target_include_directories(gpu_state_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(gpu_state_test PRIVATE b70_qwen4exp_plan)
+target_link_libraries(gpu_state_test PRIVATE b70_qwen4exp_plan b70_muse_model)
 add_test(NAME gpu_state_test COMMAND gpu_state_test)
 set_tests_properties(gpu_state_test PROPERTIES LABELS qwen4exp)
 foreach(_case unannotated unplanned)
@@ -6091,6 +6091,15 @@ if(B70_TOKENIZER_ENABLED)
   set_tests_properties(inkling_server_test PROPERTIES LABELS inkling)
   add_test(NAME template_muse15_test COMMAND template_test ${CMAKE_SOURCE_DIR}/tests/tokenizer
     ${CMAKE_SOURCE_DIR}/tests/tokenizer/muse15 muse15_template_cases.json muse15)
+  b70_hf_snapshot(B70_MUSE15_TOKENIZER_JSON models--meta-models--Muse-Glimmer-1.5-30B-INT4
+    a40eef960bfbb0afd41ced4ba1fc168f46d968bf /tokenizer.json FILEPATH
+    "Muse Glimmer 1.5 tokenizer.json for muse15_tokenizer_test (-D or the environment variable)")
+  add_executable(muse15_tokenizer_test tokenizer/muse15_tokenizer_test.cc)
+  target_include_directories(muse15_tokenizer_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+  target_link_libraries(muse15_tokenizer_test PRIVATE b70_tokenizer)
+  add_test(NAME muse15_tokenizer_test COMMAND muse15_tokenizer_test ${CMAKE_SOURCE_DIR}/tests/tokenizer
+    ${CMAKE_SOURCE_DIR}/tests/tokenizer/muse15 ${B70_MUSE15_TOKENIZER_JSON})
+  set_tests_properties(template_muse15_test muse15_tokenizer_test PROPERTIES LABELS muse SKIP_RETURN_CODE 77)
   add_executable(muse_server_test server/muse_server_test.cc)
   target_include_directories(muse_server_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
   target_link_libraries(muse_server_test PRIVATE b70_server b70_tokenizer)
@@ -6285,7 +6294,7 @@ set(B70_HOST_TESTS
   kolibri_spec_plan_test kolibri_variant_names_test kv8_sim_test kv8_test kv_pool_test lm_head_int8_test
   lookup_in_dflash_test lookup_server_test loop_guard_test memory_plan_test metrics_test minja_ext_test model_desc_test
   moe_ref_test mtp_lookup_server_test mtp_server_test muse15_repack_test muse15_test muse_fq4_fixture_test
-  muse_plan_test muse_server_test template_muse15_test
+  muse_plan_test muse_server_test muse15_tokenizer_test template_muse15_test
   no_truncation_test openai_test
   pcie_link_test pf_moe_ref_test
   pipeline_args_test pool_plan_test prefix_cache_size_test prefix_cache_test prefix_disk_test prefix_server_test

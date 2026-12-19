@@ -76,11 +76,19 @@ cpu_bf16 = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(cpu_bf16)
 
 RECIPES = ("hf", "qat")
+PINNED_TRANSFORMERS = "5.27.1"
 LINEARS = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.gate_proj", "self_attn.o_proj",
            "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")
 NORMS = ("input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm")
 TEXT = "model.language_model."
 _stream = None
+
+
+def check_transformers_pin():
+    import transformers
+    if transformers.__version__ != PINNED_TRANSFORMERS:
+        raise SystemExit(f"muse_ref.py requires transformers=={PINNED_TRANSFORMERS}, got {transformers.__version__}")
+    return transformers
 
 
 def stream_mod():
@@ -663,6 +671,145 @@ def cmd_facts(a) -> None:
                 if b + ".weight_packed" in wm else {b + ".weight"}
         print(f"index: {len(wm)} entries, {len(text)} text; missing {sorted(want - text)[:5]}, "
               f"unexpected {sorted(text - want)[:5]}")
+        vis = [n for n in wm if n.startswith(("model.vision_", "model.vision_tower."))]
+        if vis:
+            by_pfx = {}
+            for n in vis:
+                p = ".".join(n.split(".")[:2])
+                by_pfx[p] = by_pfx.get(p, 0) + 1
+            print(f"vision tensors skipped: {len(vis)} ({', '.join(f'{k}: {v}' for k, v in sorted(by_pfx.items()))})")
+    tok_path = os.path.join(snap, "tokenizer.json")
+    if os.path.exists(tok_path):
+        with open(tok_path, encoding="utf-8") as f:
+            tj = json.load(f)
+        print(f"tokenizer.json: truncation={tj.get('truncation')!r}, padding={tj.get('padding')!r}")
+
+
+def cmd_weights(a) -> None:
+    """Compare every dequantised INT4 language-model module against the BF16 release, one tensor at a time."""
+    t0 = time.time()
+    int4 = Checkpoint(a.int4_snapshot)
+    bf16 = Checkpoint(a.bf16_snapshot)
+    c = int4.cfg
+    _check_names(int4, c)
+    _check_names(bf16, c)
+    n_exact = 0
+    n_checked = 0
+    worst_cos = 1.0
+    worst_cos_name = ""
+    worst_abs = 0.0
+    worst_abs_name = ""
+    worst_step = 0.0
+    worst_step_name = ""
+    bad = []
+    for base in expected_bases(c):
+        is_packed = int4.has(base + ".weight_packed")
+        wb = bf16.tensor(base + ".weight")
+        wi = linear_weight(int4, base) if is_packed else int4.tensor(base + ".weight")
+        if wi.shape != wb.shape or wi.dtype != wb.dtype:
+            bad.append(f"{base}: shape/dtype {tuple(wi.shape)}/{wi.dtype} vs {tuple(wb.shape)}/{wb.dtype}")
+            continue
+        exact = torch.equal(wi, wb)
+        n_exact += int(exact)
+        n_checked += 1
+        diff = (wi.float() - wb.float()).abs()
+        mabs = float(diff.max().item())
+        cos = float(F.cosine_similarity(wi.float().reshape(-1), wb.float().reshape(-1), dim=0).item())
+        if cos < worst_cos:
+            worst_cos, worst_cos_name = cos, base
+        if mabs > worst_abs:
+            worst_abs, worst_abs_name = mabs, base
+        step_info = ""
+        if is_packed:
+            s = int4.tensor(base + ".weight_scale").float().repeat_interleave(c.group_size or 256, dim=-1)
+            mstep = float((diff / s.clamp_min(1e-12)).max().item())
+            if mstep > worst_step:
+                worst_step, worst_step_name = mstep, base
+            step_info = f" max_abs/s={mstep:.3f}"
+        if cos < 0.95:
+            bad.append(f"{base}: low cos={cos:.6f} max_abs={mabs:.6g}{step_info}")
+        if a.verbose or not exact and n_checked <= 10:
+            pct = float((wi == wb).float().mean().item() * 100.0)
+            print(f"  {base}: shape={tuple(wb.shape)} exact={exact} ({pct:.2f}%) cos={cos:.6f} max_abs={mabs:.6g}{step_info}",
+                  flush=True)
+        del wb, wi, diff
+    print(f"weights: checked {n_checked} language-model tensors in {time.time() - t0:.1f}s; "
+          f"byte-exact {n_exact}/{n_checked}; worst cos {worst_cos:.6f} ({worst_cos_name}), "
+          f"worst max_abs {worst_abs:.6g} ({worst_abs_name}), worst max_abs/s {worst_step:.3f} ({worst_step_name})")
+    if bad:
+        raise SystemExit(f"weights FAIL ({len(bad)} mismatched): {bad[:5]}")
+    if a.strict and n_exact != n_checked:
+        raise SystemExit(f"weights --strict FAIL: {n_exact}/{n_checked} byte-exact")
+
+
+def cmd_hfcheck(a) -> None:
+    """Bitwise parity on real weights: MuseRef(hf) vs transformers' unmodified MuseGlimmerForConditionalGeneration."""
+    check_transformers_pin()
+    from transformers.models.muse_glimmer import MuseGlimmerConfig, MuseGlimmerForConditionalGeneration
+    t0 = time.time()
+    src = Checkpoint(a.snapshot)
+    L = a.layers or src.cfg.num_hidden_layers
+    with open(os.path.join(a.snapshot, "config.json"), encoding="utf-8") as f:
+        raw_cfg = json.load(f)
+    raw_cfg.pop("quantization_config", None)
+    raw_cfg["text_config"]["num_hidden_layers"] = L
+    raw_cfg["text_config"]["layer_types"] = raw_cfg["text_config"]["layer_types"][:L]
+    raw_cfg["text_config"]["layer_rope_theta"] = raw_cfg["text_config"]["layer_rope_theta"][:L]
+    # Also shrink the unused vision config so HF instantiation stays tiny and fast.
+    if "vision_config" in raw_cfg:
+        raw_cfg["vision_config"]["num_hidden_layers"] = 1
+        if "layer_types" in raw_cfg["vision_config"]:
+            raw_cfg["vision_config"]["layer_types"] = raw_cfg["vision_config"]["layer_types"][:1]
+    hf_cfg = MuseGlimmerConfig(**raw_cfg)
+    c = MConfig.from_dict(raw_cfg)
+    c.group_size = src.cfg.group_size
+    dtype = torch.bfloat16 if a.mode == "bf16" else torch.float32
+    ids = _read_ids(a.prompt)[: a.n] if a.prompt else [200000, 791, 1495, 1990, 574, 3815, 297, 456]
+    # Materialise the L-layer dense language-model state dict once from `src` (either bf16 or dequantised INT4).
+    sd = {
+        TEXT + "embed_tokens.weight": linear_weight(src, TEXT + "embed_tokens").to(dtype),
+        "lm_head.weight": linear_weight(src, "lm_head").to(dtype),
+        TEXT + "norm.weight": src.tensor(TEXT + "norm.weight").to(dtype),
+    }
+    for i in range(L):
+        p = f"{TEXT}layers.{i}."
+        for n in LINEARS:
+            sd[p + n + ".weight"] = linear_weight(src, p + n).to(dtype)
+        for n in NORMS:
+            sd[p + n + ".weight"] = src.tensor(p + n + ".weight").to(dtype)
+    print(f"hfcheck: loaded {L} layers ({len(sd)} tensors, {a.mode}) in {time.time() - t0:.1f}s", flush=True)
+    model = MuseGlimmerForConditionalGeneration._from_config(hf_cfg, dtype=dtype, attn_implementation="eager").eval()
+    missing, unexpected = model.load_state_dict(sd, strict=False)
+    if unexpected or any(".vision_" not in k and "perception_emb_norm" not in k for k in missing):
+        raise SystemExit(f"hfcheck state_dict mismatch: missing={missing[:5]}, unexpected={unexpected[:5]}")
+    ref = MuseRef(c, DictSource(sd, c), recipe="hf", mode=a.mode, prefetch=False)
+    cache = ref.new_cache()
+    rec = Recorder(len(ids))
+    with torch.no_grad():
+        hf_out = model(input_ids=torch.tensor([ids]), use_cache=True, output_hidden_states=True)
+    ref_logits = ref.forward(ids, 0, cache, rec)
+    hf_logits = hf_out.logits[0].float()
+    if not torch.equal(ref_logits, hf_logits):
+        raise SystemExit(f"hfcheck FAIL on prompt logits: max_abs={(ref_logits - hf_logits).abs().max().item()}")
+    for i in range(L - 1):
+        r_h = rec.t[f"resid.L{i}"][0]
+        h_h = hf_out.hidden_states[i + 1][0]
+        if not torch.equal(r_h, h_h):
+            raise SystemExit(f"hfcheck FAIL on resid.L{i}: max_abs={(r_h.float() - h_h.float()).abs().max().item()}")
+    past = hf_out.past_key_values
+    toks = []
+    for step in range(a.gen):
+        nxt = int(torch.argmax(ref_logits[-1]))
+        toks.append(nxt)
+        with torch.no_grad():
+            o = model(input_ids=torch.tensor([[nxt]]), past_key_values=past, use_cache=True)
+        past = o.past_key_values
+        ref_logits = ref.forward([nxt], len(ids) + step, cache)
+        hf_logits = o.logits[0].float()
+        if not torch.equal(ref_logits, hf_logits):
+            raise SystemExit(f"hfcheck FAIL at decode step {step}: max_abs={(ref_logits - hf_logits).abs().max().item()}")
+    print(f"hfcheck BITWISE OK: {L} layers, {len(ids)} prompt ids + {a.gen} decode steps ({a.mode}), "
+          f"tokens={toks}, wall {time.time() - t0:.1f}s")
 
 
 def main() -> None:
@@ -681,11 +828,23 @@ def main() -> None:
                                    "up with the bf16 golden's)")
     f = sub.add_parser("facts")
     f.add_argument("path", help="snapshot directory or config.json")
+    w = sub.add_parser("weights")
+    w.add_argument("int4_snapshot", help="packed fractional_q4 INT4 snapshot")
+    w.add_argument("bf16_snapshot", help="BF16 release snapshot")
+    w.add_argument("--strict", action="store_true", help="require byte-for-byte equality on every tensor")
+    w.add_argument("--verbose", action="store_true", help="print every module")
+    h = sub.add_parser("hfcheck")
+    h.add_argument("snapshot", help="BF16 or INT4 snapshot directory")
+    h.add_argument("--layers", type=int, default=4, help="prefix of layers to check (default 4: 3 sliding + 1 global)")
+    h.add_argument("--prompt", help="optional ids file")
+    h.add_argument("--n", type=int, default=16, help="max prompt ids to use from --prompt")
+    h.add_argument("--gen", type=int, default=4, help="cached decode steps")
+    h.add_argument("--mode", choices=("bf16", "f32"), default="bf16")
     for _p in sub.choices.values():
         cpu_bf16.add_argument(_p)
     a = ap.parse_args()
     cpu_bf16.install(a.exact_bf16_gemm)
-    {"run": cmd_run, "facts": cmd_facts}[a.cmd](a)
+    {"run": cmd_run, "facts": cmd_facts, "weights": cmd_weights, "hfcheck": cmd_hfcheck}[a.cmd](a)
 
 
 if __name__ == "__main__":

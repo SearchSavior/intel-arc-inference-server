@@ -19,6 +19,7 @@ import pytest
 import torch
 from safetensors.torch import load_file
 
+from tools.oracle import dequant as DQ
 from tools.oracle import muse_ref as M
 from tools.oracle.muse_make_tiny import make_tiny
 
@@ -56,6 +57,7 @@ def test_dequant_rule(tiny):
     q[:, 0::2], q[:, 1::2] = p & 15, p >> 4
     w = ((q.float().view(q.shape[0], -1, 256) + o.float()[..., None]) * s.float()[..., None]).view_as(q.float())
     same(M.dequant_fq4(p, s, o, 256), w.bfloat16(), "dequant")
+    same(DQ.dequant_fractional_q4(p, s, o, 256), w.bfloat16(), "dequant.py fractional_q4")
     same(dense[base + ".weight"], w.bfloat16(), "make_tiny's dense twin")
 
 
@@ -130,6 +132,38 @@ def test_hf_parity(tiny, mode):
             o = model(input_ids=torch.tensor([[tok]]), past_key_values=past, use_cache=True)
         past = o.past_key_values
         same(ref.forward([tok], len(PROMPT) + step, cache), o.logits[0].float(), f"decode step {step}")
+
+
+def test_hf_window_boundaries(tiny):
+    """Exact parity below (6), at (8), and past (12) the sliding window of 8, prompt + cached decode."""
+    path, dense = tiny
+    model = hf_model(path, dense, torch.bfloat16)
+    ref = ref_of(path, "hf", "bf16")
+    for plen in (6, 8, 12):
+        ids = PROMPT[:plen]
+        cache = ref.new_cache()
+        with torch.no_grad():
+            out = model(input_ids=torch.tensor([ids]), use_cache=True)
+        same(ref.forward(ids, 0, cache), out.logits[0].float(), f"len={plen} prompt")
+        past = out.past_key_values
+        for step, tok in enumerate(FORCE[:3]):
+            with torch.no_grad():
+                o = model(input_ids=torch.tensor([[tok]]), past_key_values=past, use_cache=True)
+            past = o.past_key_values
+            same(ref.forward([tok], plen + step, cache), o.logits[0].float(), f"len={plen} step={step}")
+
+
+def test_hf_high_position(tiny):
+    """Exact parity at high start positions near 1M (RoPE fp32 angle arithmetic)."""
+    path, dense = tiny
+    model = hf_model(path, dense, torch.float32)
+    ref = ref_of(path, "hf", "f32")
+    pos0 = 1_000_000
+    ids = PROMPT[:6]
+    pos = torch.arange(pos0, pos0 + len(ids)).unsqueeze(0)
+    with torch.no_grad():
+        out = model(input_ids=torch.tensor([ids]), position_ids=pos, use_cache=False)
+    same(ref.forward(ids, pos0, ref.new_cache()), out.logits[0].float(), f"high pos0={pos0}")
 
 
 def test_cached_decode_is_the_full_forward(tiny):
