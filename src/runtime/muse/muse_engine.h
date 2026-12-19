@@ -51,6 +51,9 @@ class MuseEngine {
   // Replays `n` steps from the device's own control block (each step's argmax feeding the next); returns their ids
   // and the replay's wall time in `seconds`.
   std::vector<uint32_t> generate(uint32_t n, double* seconds = nullptr);
+  // One decode step from the device's control block (as generate's), every launch's device time added to its
+  // family's row (us).
+  void profile_step(std::map<std::string, double>& profile);
   // The last step's soft-capped fp32 logits.
   std::vector<float> logits();
   // The last step's taps: bf16 [layers + 1][hidden], the embedding's row first (empty unless built with taps).
@@ -71,9 +74,9 @@ class MuseEngine {
   std::unique_ptr<l0::Mem> up(const void* p, size_t bytes);
   Linear upload(const loader::MuseHostLinear& h, uint32_t K, uint32_t N, uint32_t S);
   l0::Kernel& kernel(const std::string& bin, const char* entry);
-  void gemv(l0::CmdList& list, Linear& w, const void* x);
-  void record();
   struct Prof;
+  void gemv(l0::CmdList& list, Linear& w, const void* x, Prof* prof, const char* fam);
+  void record(l0::CmdList& L, Prof* prof);
   void record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* prof);
 
   l0::Context& ctx_;
@@ -88,6 +91,7 @@ class MuseEngine {
   Linear head_;
   std::unique_ptr<l0::Mem> emb_codes_, emb_scale_, emb_offset_, final_norm_, rope_;
   std::unique_ptr<l0::Mem> ctrl_, h_, xq_, part_, qv_, g_, attn_part_, attn_out_, logits_, argmax_part_, taps_;
+  std::unique_ptr<l0::Mem> sw_h_, sw_amax_;   // decode's SwiGLU: h bf16 [inter] and its work-groups' amaxes
   // the prompt pass's (allocated by its first call): ids, h, the activations, a linear's fp32 output, q, the gate, the
   // attention's output - each kPfC rows - and one linear's bf16 weights
   std::unique_ptr<l0::Mem> pf_ids_, pf_h_, pf_xq_, pf_part_, pf_q_, pf_g_, pf_attn_, pf_w_;

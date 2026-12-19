@@ -129,6 +129,16 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 5; ++i) std::printf(" %u (%.4f)", ix[i], lg[ix[i]]);
     std::printf("\n");
   }
+  if (std::getenv("MUSE_PROFILE")) {
+    // one profiled decode step after the prompt (its id ignored: the control block moves on, as generate's)
+    std::map<std::string, double> prof;
+    e.profile_step(prof);
+    double sum = 0;
+    for (const auto& [f, us] : prof) sum += us;
+    std::printf("decode profile (one step at position %zu, device time by family):\n", ids.size());
+    for (const auto& [f, us] : prof) std::printf("  %-18s %8.3f ms  %5.1f%%\n", f.c_str(), us / 1e3, 100 * us / sum);
+    std::printf("  %-18s %8.3f ms\n", "sum", sum / 1e3);
+  }
   double total = 0;
   std::vector<uint32_t> out{next};
   for (uint32_t done = 1; done < gen;) {

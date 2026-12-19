@@ -13,6 +13,11 @@
 //   muse_post_add_q(part, ns, post, h, next, xq)          grid (1, M), WG 512   the post norm, the residual add, the
 //                                                                               next norm and its int8 activation
 //   muse_swiglu_q(part, ns, xq)                           grid (1, M), WG 512   gate|up's SwiGLU, its int8 activation
+//   muse_swiglu_h(part, ns, h, amax)                      grid (INTER / 256, M), WG 256   muse_swiglu_q's SwiGLU over
+//                                                                               many work-groups: h bf16 [M][INTER]
+//                                                                               and each work-group's amax [M][G]
+//   muse_quant_row(h, amax, G, n, xq)                     grid (n / 256, M), WG 256  the int8 activation of h [M][n]
+//                                                                               from the G amaxes (QUANT_ROW's values)
 //   muse_head(part, ns, logits)                           grid (VOCAB / 256, M), WG 256   the soft-capped logits
 //   muse_dequant(codes, scale, offset, w, K, N)           grid (N / 256, K / 8), WG 256  a linear's bf16 weights
 //                                                                               [K][N] for the prompt pass's GEMM
@@ -306,6 +311,39 @@ __kernel void muse_swiglu_q(__global const float* restrict part, uint ns, __glob
     }
   }
   QUANT_ROW(VPT_I, y, INTER, xq + (size_t)m * INTER);
+}
+
+// muse_swiglu_q's work at decode's one row on one work-group read 640 KB of partials through one Xe core: 103 us a
+// layer. Split over INTER / 256 work-groups, then the activation's scale from their amaxes: the same values (the
+// max is exact in any order).
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void muse_swiglu_h(__global const float* restrict part, uint ns, __global ushort* restrict h,
+                            __global float* restrict amax) {
+  __local float t[256];
+  const uint k = get_global_id(0), m = get_group_id(1), l = get_local_id(0);
+  float y = 0.0f;
+  if (k < INTER) {
+    const float gt = lin_out(part, ns, 2 * INTER, m, k), up = lin_out(part, ns, 2 * INTER, m, INTER + k);
+    y = rf(gt * sigmoid_f(gt) * up);
+    h[(size_t)m * INTER + k] = rne_bf16(y);
+  }
+  t[l] = fabs(y);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (uint s = 128; s > 0; s >>= 1) {
+    if (l < s) t[l] = fmax(t[l], t[l + s]);
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  if (l == 0) amax[(size_t)m * get_num_groups(0) + get_group_id(0)] = t[0];
+}
+
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void muse_quant_row(__global const ushort* restrict h, __global const float* restrict amax, uint G, uint n,
+                             __global ushort* restrict xq) {
+  const uint k = get_global_id(0), m = get_group_id(1);
+  float am = 0.0f;
+  for (uint g = 0; g < G; ++g) am = fmax(am, amax[(size_t)m * G + g]);
+  const float sq = f16r(fmax(am * (1.0f / 127.0f), 0x1p-24f));
+  if (k < n) xq[(size_t)m * n + k] = rne_bf16(clamp(rint(bf16f(h[(size_t)m * n + k]) / sq), -127.0f, 127.0f) * sq);
 }
 
 __attribute__((reqd_work_group_size(256, 1, 1)))

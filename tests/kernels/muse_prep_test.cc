@@ -337,13 +337,34 @@ int main() {
         y[i] = rf(g * sigm(g) * u);
       }
       void* d_xq = dev.zeros(I * 2);
+      void* d_part = dev.up(part);
       l0::Kernel k = mod.kernel("muse_swiglu_q");
       k.group_size(WG);
-      k.arg_ptr(0, dev.up(part));
+      k.arg_ptr(0, d_part);
       k.arg(1, ns);
       k.arg_ptr(2, d_xq);
       dev.run(k, 1, 1);
       near_q(dev.down<uint16_t>(d_xq, I), quant(y), "swiglu_q");
+      // decode's two-kernel form: the same values
+      void* d_h = dev.zeros(I * 2);
+      void* d_am = dev.zeros((I / 256) * 4);
+      void* d_xq2 = dev.zeros(I * 2);
+      l0::Kernel kh = mod.kernel("muse_swiglu_h");
+      kh.group_size(256);
+      kh.arg_ptr(0, d_part);
+      kh.arg(1, ns);
+      kh.arg_ptr(2, d_h);
+      kh.arg_ptr(3, d_am);
+      dev.run(kh, I / 256, 1);
+      l0::Kernel kq = mod.kernel("muse_quant_row");
+      kq.group_size(256);
+      kq.arg_ptr(0, d_h);
+      kq.arg_ptr(1, d_am);
+      kq.arg(2, I / 256);
+      kq.arg(3, I);
+      kq.arg_ptr(4, d_xq2);
+      dev.run(kq, I / 256, 1);
+      same16(dev.down<uint16_t>(d_xq2, I), dev.down<uint16_t>(d_xq, I), "swiglu_h + quant_row (against swiglu_q)");
     }
 
     // --- the soft-capped head
