@@ -7,6 +7,7 @@
 
 #include "l0/cmdlist.h"
 #include "l0/context.h"
+#include "l0/event.h"
 #include "l0/fence.h"
 #include "l0/kernel.h"
 #include "l0/memory.h"
@@ -26,10 +27,10 @@
 //   lm_head GEMV -> muse_head (soft cap) -> argmax (ctrl.out_token[0]; it also sets the next current token and
 //   advances ctrl.pos)
 //
-// The prompt pass (prefill) runs chunks of up to 2048 rows through the same layers: each linear's weights made bf16
-// (muse_dequant) and multiplied by pf_gemm_T0, muse_prep.cl at M 2048, kol_pf_attn.cl's flash attention; then the
-// last row's head and argmax as the decode list's. K/V: a sliding layer's 4096-row ring, a global layer's cache of
-// max_len positions holding the 4-bit round-tripped values as bf16.
+// The prompt pass (prefill) runs chunks of up to 4096 rows through the same layers: each linear's weights made bf16
+// (muse_dequant) and multiplied by pf_gemm_T0, muse_prep.cl at M 4096, kol_pf_attn.cl's flash attention; then the
+// last row's head and argmax as the decode list's. K/V: a sliding layer's 8192-row ring (a chunk and the window before
+// it), a global layer's cache of max_len positions holding the 4-bit round-tripped values as bf16.
 namespace runtime::muse {
 
 class MuseEngine {
@@ -43,8 +44,10 @@ class MuseEngine {
   uint32_t step(uint32_t id, uint32_t pos);
   // The prompt pass: `ids` at positions 0.. in chunks of up to kPfC; returns the greedy next id, the control block
   // left for generate(), the pass's wall time in `seconds`.
-  uint32_t prefill(const std::vector<uint32_t>& ids, double* seconds = nullptr);
-  static constexpr uint32_t kPfC = 2048;
+  // `profile`: every chunk launch's device time added to its family's row (us), the sum of every chunk.
+  uint32_t prefill(const std::vector<uint32_t>& ids, double* seconds = nullptr,
+                   std::map<std::string, double>* profile = nullptr);
+  static constexpr uint32_t kPfC = 4096;
   // Replays `n` steps from the device's own control block (each step's argmax feeding the next); returns their ids
   // and the replay's wall time in `seconds`.
   std::vector<uint32_t> generate(uint32_t n, double* seconds = nullptr);
@@ -70,7 +73,8 @@ class MuseEngine {
   l0::Kernel& kernel(const std::string& bin, const char* entry);
   void gemv(l0::CmdList& list, Linear& w, const void* x);
   void record();
-  void record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C);
+  struct Prof;
+  void record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* prof);
 
   l0::Context& ctx_;
   l0::Queue q_;

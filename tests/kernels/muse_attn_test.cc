@@ -1,7 +1,7 @@
 // Muse Glimmer 1.5's decode attention (kol_attn.cl at 32 / 2 heads) against a double softmax on the host: a sliding
-// layer at positions where the 2048-key window (the query included) wraps the 4096-row ring and where it has not
-// filled yet, and a global layer over every key. Bound: one bf16 ulp of each output (the card's sums are fp32 in
-// its own order, the host's double).
+// layer at positions where the 2048-key window (the query included) wraps the 8192-row ring and where it has not
+// filled yet, and a global layer over every key. Bound: one bf16 ulp of each output, at least 2^-8's (the card's sums
+// are fp32 in its own order, the host's double: an output that cancels to ~1e-6 differs by more than its own ulp).
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -22,7 +22,7 @@
 
 namespace {
 
-constexpr uint32_t QH = 32, KVH = 2, HD = 128, RING = 4096, WINDOW = 2048, PART = HD + 2;
+constexpr uint32_t QH = 32, KVH = 2, HD = 128, RING = 8192, WINDOW = 2048, PART = HD + 2;
 
 struct Case {
   bool sliding;
@@ -39,9 +39,9 @@ int main() {
   std::mt19937 rng(15);
   std::normal_distribution<float> nd(0.0f, 1.0f);
   size_t bad = 0;
-  for (const Case c : {Case{true, 5000}, Case{true, 700}, Case{false, 3000}}) {
+  for (const Case c : {Case{true, 9000}, Case{true, 700}, Case{false, 3000}}) {
     const uint32_t tgt = c.sliding ? 34 : 32;
-    const std::string sfx = c.sliding ? "T34_Q32KV2_W2048_R4096" : "T32_Q32KV2_F";
+    const std::string sfx = c.sliding ? "T34_Q32KV2_W2048_R8192" : "T32_Q32KV2_F";
     const uint32_t rows = c.sliding ? RING : c.pos + 1, lo = c.sliding && c.pos + 1 > WINDOW ? c.pos + 1 - WINDOW : 0;
     // q: bf16 values as fp32 (head norm x 3.87 makes them O(4)); K, V: bf16 of unit scale
     std::vector<float> qv(QH * HD);
@@ -102,7 +102,7 @@ int main() {
           o += s[p - lo] * common::bf16_to_f32(vc[(size_t(row_of(p)) * KVH + j) * HD + d]);
         o /= z;
         const float g = common::bf16_to_f32(got[h * HD + d]);
-        const double ulp = std::ldexp(1.0, std::ilogb(std::max(std::fabs(o), 1e-30)) - 7);
+        const double ulp = std::ldexp(1.0, std::ilogb(std::max(std::fabs(o), 0x1p-8)) - 7);
         if (std::fabs(g - o) > ulp && n_bad++ < 5)
           std::fprintf(stderr, "pos %u head %u dim %u: card %.6g, host %.6g\n", c.pos, h, d, g, o);
       }

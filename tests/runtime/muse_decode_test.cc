@@ -4,7 +4,7 @@
 //   muse_decode_test <snapshot> <prompt.ids> [gen] [expected ids ...]
 //
 // The prompt runs through MuseEngine::prefill (MUSE_STEPPED=1, or MUSE_GOLDEN: one id a decode step). Prints the
-// prompt's time and ids a second, the first 16 generated ids and the
+// prompt's time and ids a second (MUSE_PROFILE=1: first a profiled pass's device time by kernel family), the first 16 generated ids and the
 // decode's ms a token in blocks of 128 (the global layers' attention grows with the position); with expected ids, fails unless the generated ones start with
 // them. Exits 77 (skip) when the snapshot is not there. MUSE_GOLDEN=<muse_ref.py run's --out> compares the residual
 // stream after the embedding and after each layer, every prompt row, with the reference's `embed` / `resid.L<i>`:
@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -58,12 +59,24 @@ int main(int argc, char** argv) {
   std::printf("loaded %u layers, %.2f GB of weights\n", e.desc().layers, double(e.weight_bytes()) / 1e9);
   uint32_t next = 0;
   const bool stepped = golden || std::getenv("MUSE_STEPPED");
-  const auto t0 = std::chrono::steady_clock::now();
+  auto t0 = std::chrono::steady_clock::now();
   if (stepped) {
     for (uint32_t p = 0; p < ids.size(); ++p) {
       next = e.step(ids[p], p);
       if (golden) taps.push_back(e.taps());
     }
+  } else if (std::getenv("MUSE_PROFILE")) {
+    // the pass profiled (its time includes the events'), then the unprofiled pass timed below
+    std::map<std::string, double> prof;
+    double ps = 0;
+    e.prefill(ids, &ps, &prof);
+    double sum = 0;
+    for (const auto& [f, us] : prof) sum += us;
+    std::printf("prefill profile (%zu ids, device time by family; the profiled pass %.3f s):\n", ids.size(), ps);
+    for (const auto& [f, us] : prof) std::printf("  %-18s %9.1f ms  %5.1f%%\n", f.c_str(), us / 1e3, 100 * us / sum);
+    std::printf("  %-18s %9.1f ms\n", "sum", sum / 1e3);
+    t0 = std::chrono::steady_clock::now();
+    next = e.prefill(ids);
   } else {
     next = e.prefill(ids);
   }

@@ -27,7 +27,7 @@
 namespace {
 
 constexpr uint32_t H = 6656, I = 19968, QH = 32, KVH = 2, HD = 128, QN = QH * HD, KVN = KVH * HD,
-                   QKVG = 2 * QN + 2 * KVN, V = 202048, WG = 512, RING = 4096;
+                   QKVG = 2 * QN + 2 * KVN, V = 202048, WG = 512, RING = 8192;
 constexpr float RMS_EPS = 1e-5f, POST_EPS = 1e-8f;
 
 using common::bf16_to_f32;
@@ -149,7 +149,7 @@ int main() {
   void* d_ctrl = dev.up(ctrl);
 
   for (int sliding = 1; sliding >= 0; --sliding) {
-    const std::string bin = sliding ? "muse_prep_M1_W2048" : "muse_prep_M1_W0";
+    const std::string bin = sliding ? "muse_prep_M1_W2048_R8192" : "muse_prep_M1_W0";
     l0::Module mod(dev.ctx, kernels::path(bin));
 
     if (sliding) {

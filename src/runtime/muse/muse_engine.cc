@@ -22,7 +22,7 @@ using model::MuseLinearId;
 // o_proj 33.7 at 4, gate|up 322.2 at 4, down 164.6 at 4, lm_head 1791.1 at 4.
 uint32_t slices(MuseLinearId id) { return id == MuseLinearId::QkvG ? 8 : 4; }
 
-constexpr uint32_t kRing = 4096, kSlidingTgt = 34, kFullTgt = 32, kPart = 130, kArgmaxGroups = (202048 + 1023) / 1024;
+constexpr uint32_t kRing = 8192, kSlidingTgt = 34, kFullTgt = 32, kPart = 130, kArgmaxGroups = (202048 + 1023) / 1024;
 
 std::string slurp(const std::string& path) {
   std::ifstream f(path);
@@ -142,8 +142,8 @@ void MuseEngine::gemv(l0::CmdList& list, Linear& w, const void* x) {
 
 void MuseEngine::record() {
   l0::CmdList& L = list_;
-  const std::string prep_s = "muse_prep_M1_W2048", prep_g = "muse_prep_M1_W0";
-  const std::string attn_s = "muse_attn_M1_T34_Q32KV2_W2048_R4096", attn_g = "muse_attn_M1_T32_Q32KV2_F";
+  const std::string prep_s = "muse_prep_M1_W2048_R8192", prep_g = "muse_prep_M1_W0";
+  const std::string attn_s = "muse_attn_M1_T34_Q32KV2_W2048_R8192", attn_g = "muse_attn_M1_T32_Q32KV2_F";
   const size_t H = d_.hidden;
   auto norm_at = [&](uint32_t l, int j) { return static_cast<char*>(layers_[l].norms->ptr()) + size_t(j) * H * 4; };
   auto tap = [&](uint32_t i) {
@@ -248,13 +248,29 @@ void MuseEngine::record() {
   L.close();
 }
 
-void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C) {
-  const std::string prep_s = "muse_prep_M2048_W2048", prep_g = "muse_prep_M2048_W0";
-  const std::string flash_s = "muse_pf_attn_Q32KV2_W2048_R4096", flash_g = "muse_pf_attn_Q32KV2_F";
+// A profiled chunk: one timestamp event a launch and its family's name.
+struct MuseEngine::Prof {
+  l0::EventPool pool;
+  std::vector<l0::Event> ev;
+  std::vector<std::string> fam;
+  explicit Prof(l0::Context& ctx) : pool(ctx, 1024) {}
+  l0::Event* next(const std::string& f) {
+    ev.emplace_back(pool, uint32_t(ev.size()));
+    fam.push_back(f);
+    return &ev.back();
+  }
+};
+
+void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* prof) {
+  auto launch = [&](l0::Kernel& k, const std::string& fam, uint32_t gx, uint32_t gy, uint32_t gz = 1) {
+    L.launch(k, gx, gy, gz, prof ? prof->next(fam) : nullptr);
+  };
+  const std::string prep_s = "muse_prep_M4096_W2048_R8192", prep_g = "muse_prep_M4096_W0";
+  const std::string flash_s = "muse_pf_attn_Q32KV2_W2048_R8192", flash_g = "muse_pf_attn_Q32KV2_F";
   const uint32_t H = d_.hidden, Mp = (C + 255) / 256 * 256;
   auto norm_at = [&](uint32_t l, int j) { return static_cast<char*>(layers_[l].norms->ptr()) + size_t(j) * H * 4; };
   // y[Mp][N] fp32 = x[Mp][K] (row pitch lda) x W: the weights made bf16 [K][N], then pf_gemm_T0
-  auto linear = [&](Linear& w, uint32_t lda) {
+  auto linear = [&](Linear& w, uint32_t lda, const std::string& name) {
     l0::Kernel& dq = kernel(prep_s, "muse_dequant");
     dq.group_size(256);
     dq.arg_ptr(0, w.codes->ptr());
@@ -263,7 +279,7 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C) {
     dq.arg_ptr(3, pf_w_->ptr());
     dq.arg(4, w.K);
     dq.arg(5, w.N);
-    L.launch(dq, w.N / 256, w.K / 8);
+    launch(dq, "dequant " + name, w.N / 256, w.K / 8);
     l0::Kernel& gm = kernel("pf_gemm_T0", "pf_gemm");
     gm.group_size(512);
     gm.arg_ptr(0, pf_xq_->ptr());
@@ -278,7 +294,7 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C) {
     gm.arg(9, uint64_t(0));
     gm.arg(10, uint64_t(0));
     gm.arg(11, uint64_t(0));
-    L.launch(gm, Mp / 256, w.N / 256);
+    launch(gm, "gemm " + name, Mp / 256, w.N / 256);
   };
   l0::Kernel& emb = kernel(prep_s, "muse_embed");
   emb.group_size(512);
@@ -287,18 +303,18 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C) {
   emb.arg_ptr(2, emb_scale_->ptr());
   emb.arg_ptr(3, emb_offset_->ptr());
   emb.arg_ptr(4, pf_h_->ptr());
-  L.launch(emb, 1, C);
+  launch(emb, "embed + norm", 1, C);
   l0::Kernel& nq = kernel(prep_s, "muse_norm_q");
   nq.group_size(512);
   nq.arg_ptr(0, pf_h_->ptr());
   nq.arg_ptr(1, norm_at(0, 0));
   nq.arg_ptr(2, pf_xq_->ptr());
-  L.launch(nq, 1, C);
+  launch(nq, "embed + norm", 1, C);
   const uint32_t one = 1;
   for (uint32_t l = 0; l < d_.layers; ++l) {
     Layer& ly = layers_[l];
     const bool sl = d_.is_sliding(l);
-    linear(ly.lin[0], H);
+    linear(ly.lin[0], H, "q|k|v|g");
     l0::Kernel& ap = kernel(sl ? prep_s : prep_g, "muse_attn_prep");
     ap.group_size(128);
     ap.arg_ptr(0, ctrl_->ptr());
@@ -309,7 +325,7 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C) {
     ap.arg_ptr(5, ly.k->ptr());
     ap.arg_ptr(6, ly.v->ptr());
     ap.arg_ptr(7, pf_g_->ptr());
-    L.launch(ap, 2 * d_.q_heads + 2 * d_.kv_heads, C);
+    launch(ap, "attn prep", 2 * d_.q_heads + 2 * d_.kv_heads, C);
     // kol_pf_flash_attn(q, kv_k, kv_v, out, pos, C): grid (ceil(C / 8), kv heads, GQA / 4), 64 work-items
     l0::Kernel& fa = kernel(sl ? flash_s : flash_g, "kol_pf_flash_attn");
     fa.group_size(64);
@@ -319,14 +335,14 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C) {
     fa.arg_ptr(3, pf_attn_->ptr());
     fa.arg(4, pos);
     fa.arg(5, C);
-    L.launch(fa, (C + 7) / 8, d_.kv_heads, d_.gqa() / 4);
+    launch(fa, sl ? "flash sliding" : "flash global", (C + 7) / 8, d_.kv_heads, d_.gqa() / 4);
     l0::Kernel& gq = kernel(prep_s, "muse_gate_q");
     gq.group_size(512);
     gq.arg_ptr(0, pf_attn_->ptr());
     gq.arg_ptr(1, pf_g_->ptr());
     gq.arg_ptr(2, pf_xq_->ptr());
-    L.launch(gq, 1, C);
-    linear(ly.lin[1], d_.q_n());
+    launch(gq, "gate", 1, C);
+    linear(ly.lin[1], d_.q_n(), "o_proj");
     l0::Kernel& pa = kernel(prep_s, "muse_post_add_q");
     pa.group_size(512);
     pa.arg_ptr(0, pf_part_->ptr());
@@ -335,22 +351,22 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C) {
     pa.arg_ptr(3, pf_h_->ptr());
     pa.arg_ptr(4, norm_at(l, 2));
     pa.arg_ptr(5, pf_xq_->ptr());
-    L.launch(pa, 1, C);
-    linear(ly.lin[2], H);
+    launch(pa, "post-add + norm", 1, C);
+    linear(ly.lin[2], H, "gate|up");
     l0::Kernel& sw = kernel(prep_s, "muse_swiglu_q");
     sw.group_size(512);
     sw.arg_ptr(0, pf_part_->ptr());
     sw.arg(1, one);
     sw.arg_ptr(2, pf_xq_->ptr());
-    L.launch(sw, 1, C);
-    linear(ly.lin[3], d_.inter);
+    launch(sw, "swiglu", 1, C);
+    linear(ly.lin[3], d_.inter, "down");
     pa.arg_ptr(2, norm_at(l, 3));
     pa.arg_ptr(4, l + 1 < d_.layers ? norm_at(l + 1, 0) : final_norm_->ptr());
-    L.launch(pa, 1, C);
+    launch(pa, "post-add + norm", 1, C);
   }
 }
 
-uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds) {
+uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds, std::map<std::string, double>* profile) {
   const uint32_t P = uint32_t(ids.size());
   if (P == 0 || P > max_len_) throw std::out_of_range("muse: a prompt of " + std::to_string(P) + " ids");
   if (!pf_ids_) {
@@ -375,10 +391,14 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds) 
     c.n_active = C;
     imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
     l0::CmdList L = l0::CmdList::regular(ctx_);
-    record_chunk(L, c0, C);
+    std::unique_ptr<Prof> prof = profile ? std::make_unique<Prof>(ctx_) : nullptr;
+    if (prof) prof->ev.reserve(1024);
+    record_chunk(L, c0, C, prof.get());
     L.close();
     q_.execute(L, &fence_);
     fence_.wait();
+    if (prof)
+      for (size_t i = 0; i < prof->ev.size(); ++i) (*profile)[prof->fam[i]] += prof->ev[i].duration_us();
   }
   // the last row's head: its activation row through lm_head, the cap and argmax (which leaves pos = P and the id)
   Control c{};
@@ -387,7 +407,7 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds) 
   imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
   l0::CmdList L = l0::CmdList::regular(ctx_);
   gemv(L, head_, static_cast<char*>(pf_xq_->ptr()) + size_t(C - 1) * d_.hidden * 2);
-  l0::Kernel& hd = kernel("muse_prep_M1_W2048", "muse_head");
+  l0::Kernel& hd = kernel("muse_prep_M1_W2048_R8192", "muse_head");
   hd.group_size(256);
   hd.arg_ptr(0, part_->ptr());
   hd.arg(1, head_.S);

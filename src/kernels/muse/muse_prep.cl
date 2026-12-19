@@ -315,7 +315,8 @@ __kernel void muse_head(__global const float* restrict part, uint ns, __global f
   logits[(size_t)m * VOCAB + n] = tanh(lin_out(part, ns, VOCAB, m, n) * MULT / CAP) * CAP;
 }
 
-// One layout-0 word (8 codes of column n) a work-item: w[k][n] = bf16((q + o) * s), gemv.cl's GEMV_FQ4 weight.
+// One layout-0 word (8 codes of column n) a work-item: w[k][n] = bf16((q + o) * s), gemv.cl's GEMV_FQ4 weight. (Four
+// columns a work-item, a 16-byte load and 8-byte stores, measured 211 ms against 192 a 2048-row chunk: not kept.)
 __attribute__((reqd_work_group_size(256, 1, 1)))
 __kernel void muse_dequant(__global const uint* restrict codes, __global const half* restrict scale,
                            __global const half* restrict offset, __global ushort* restrict w, uint K, uint N) {
