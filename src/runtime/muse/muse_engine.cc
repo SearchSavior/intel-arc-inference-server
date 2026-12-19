@@ -181,7 +181,7 @@ void MuseEngine::record() {
     ap.arg_ptr(6, ly.v->ptr());
     ap.arg_ptr(7, g_->ptr());
     L.launch(ap, 2 * d_.q_heads + 2 * d_.kv_heads, 1);
-    l0::Kernel& dec = kernel(sl ? attn_s : attn_g, "kol_attn_decode");
+    l0::Kernel& dec = kernel(sl ? attn_s : attn_g, "muse_attn_decode");
     dec.group_size(128);
     dec.arg_ptr(0, ctrl_->ptr());
     dec.arg_ptr(1, qv_->ptr());
@@ -189,7 +189,7 @@ void MuseEngine::record() {
     dec.arg_ptr(3, ly.v->ptr());
     dec.arg_ptr(4, attn_part_->ptr());
     L.launch(dec, d_.kv_heads, sl ? kSlidingTgt : kFullTgt);
-    l0::Kernel& red = kernel(sl ? attn_s : attn_g, "kol_attn_reduce");
+    l0::Kernel& red = kernel(sl ? attn_s : attn_g, "muse_attn_reduce");
     red.group_size(128);
     red.arg_ptr(0, ctrl_->ptr());
     red.arg_ptr(1, attn_part_->ptr());
@@ -326,8 +326,8 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
     ap.arg_ptr(6, ly.v->ptr());
     ap.arg_ptr(7, pf_g_->ptr());
     launch(ap, "attn prep", 2 * d_.q_heads + 2 * d_.kv_heads, C);
-    // kol_pf_flash_attn(q, kv_k, kv_v, out, pos, C): grid (ceil(C / 8), kv heads, GQA / 4), 64 work-items
-    l0::Kernel& fa = kernel(sl ? flash_s : flash_g, "kol_pf_flash_attn");
+    // muse_pf_flash_attn(q, kv_k, kv_v, out, pos, C): grid (ceil(C / 8), kv heads, GQA / 4), 64 work-items
+    l0::Kernel& fa = kernel(sl ? flash_s : flash_g, "muse_pf_flash_attn");
     fa.group_size(64);
     fa.arg_ptr(0, pf_q_->ptr());
     fa.arg_ptr(1, ly.k->ptr());

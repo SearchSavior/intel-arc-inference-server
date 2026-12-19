@@ -171,7 +171,7 @@ __kernel void muse_norm_q(__global const ushort* restrict h, __global const floa
 }
 
 // Work-group w: q head w (w < Q_HEADS), k head (w - Q_HEADS) (< KV_HEADS more), v head, then the gate's Q_HEADS
-// slices of 128. Work-item d is dim d. q goes to `q` as fp32 [M][Q_HEADS][128] (bf16 values, kol_attn.cl's attn_q), K
+// slices of 128. Work-item d is dim d. q goes to `q` as fp32 [M][Q_HEADS][128] (bf16 values, muse_attn.cl's attn_q), K
 // and V to the layer's rows [rows][KV_HEADS][128] at position pos + m (a sliding layer's ring: row & (RING - 1)), the
 // gate to `g` bf16 [M][Q_N].
 __attribute__((reqd_work_group_size(HD, 1, 1)))

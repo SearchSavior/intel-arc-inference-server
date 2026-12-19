@@ -272,9 +272,13 @@ int main() {
         CHECK(gq[i] == bf16_to_f32(gqb[i]));   // a bf16 value
       }
       same16(gqb, wqb, sliding ? "q (sliding)" : "q (global)");
-      const std::vector<uint16_t> gk = dev.down<uint16_t>(d_k, kv_rows * KVN), gv = dev.down<uint16_t>(d_v, kv_rows * KVN);
-      same16(std::vector<uint16_t>(gk.begin() + row * KVN, gk.begin() + (row + 1) * KVN), wk, sliding ? "k (ring)" : "k (4-bit)");
-      same16(std::vector<uint16_t>(gv.begin() + row * KVN, gv.begin() + (row + 1) * KVN), wv, sliding ? "v (ring)" : "v (4-bit)");
+      const std::vector<uint16_t> gk = dev.down<uint16_t>(d_k, kv_rows * KVN);
+      const std::vector<uint16_t> gv = dev.down<uint16_t>(d_v, kv_rows * KVN);
+      auto at_row = [&](const std::vector<uint16_t>& c) {
+        return std::vector<uint16_t>(c.begin() + row * KVN, c.begin() + (row + 1) * KVN);
+      };
+      same16(at_row(gk), wk, sliding ? "k (ring)" : "k (4-bit)");
+      same16(at_row(gv), wv, sliding ? "v (ring)" : "v (4-bit)");
       same16(dev.down<uint16_t>(d_g, QN), wg, "gate");
     }
     if (!sliding) continue;

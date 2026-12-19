@@ -1,5 +1,5 @@
-// Muse Glimmer 1.5's decode attention (kol_attn.cl at 32 / 2 heads) against a double softmax on the host: a sliding
-// layer at positions where the 2048-key window (the query included) wraps the 8192-row ring and where it has not
+// Muse Glimmer 1.5's decode attention (muse/muse_attn.cl at 32 / 2 heads) against a double softmax on the host: a
+// sliding layer at positions where the 2048-key window (the query included) wraps the 8192-row ring and where it has not
 // filled yet, and a global layer over every key. Bound: one bf16 ulp of each output, at least 2^-8's (the card's sums
 // are fp32 in its own order, the host's double: an output that cancels to ~1e-6 differs by more than its own ulp).
 #include <algorithm>
@@ -62,7 +62,7 @@ int main() {
     imm.copy(d_k.ptr(), kc.data(), kc.size() * 2);
     imm.copy(d_v.ptr(), vc.data(), vc.size() * 2);
     l0::Module mod(ctx, kernels::path("muse_attn_M1_" + sfx));
-    l0::Kernel dec = mod.kernel("kol_attn_decode"), red = mod.kernel("kol_attn_reduce");
+    l0::Kernel dec = mod.kernel("muse_attn_decode"), red = mod.kernel("muse_attn_reduce");
     dec.group_size(HD);
     red.group_size(HD);
     dec.arg_ptr(0, d_ctrl.ptr());

@@ -21,14 +21,14 @@
 // (loader/muse15_layout.h), and ONE captured list a step replays -
 //
 //   muse_embed (ctrl's current token) -> muse_norm_q
-//   each layer: q|k|v|g GEMV -> muse_attn_prep (RoPE + ring | 4-bit K/V + cache) -> kol_attn decode + reduce
+//   each layer: q|k|v|g GEMV -> muse_attn_prep (RoPE + ring | 4-bit K/V + cache) -> muse_attn decode + reduce
 //               -> muse_gate_q -> o_proj GEMV -> muse_post_add_q -> gate|up GEMV -> muse_swiglu_q -> down GEMV
 //               -> muse_post_add_q (the next layer's input norm, or the final norm)
 //   lm_head GEMV -> muse_head (soft cap) -> argmax (ctrl.out_token[0]; it also sets the next current token and
 //   advances ctrl.pos)
 //
 // The prompt pass (prefill) runs chunks of up to 4096 rows through the same layers: each linear's weights made bf16
-// (muse_dequant) and multiplied by pf_gemm_T0, muse_prep.cl at M 4096, kol_pf_attn.cl's flash attention; then the
+// (muse_dequant) and multiplied by pf_gemm_T0, muse_prep.cl at M 4096, muse_pf_attn.cl's flash attention; then the
 // last row's head and argmax as the decode list's. K/V: a sliding layer's 8192-row ring (a chunk and the window before
 // it), a global layer's cache of max_len positions holding the 4-bit round-tripped values as bf16.
 namespace runtime::muse {
