@@ -1,7 +1,9 @@
 #pragma once
 // Muse Glimmer 1.5 behind b70-serve - runtime::muse::MuseEngine as a server::EngineIface.
 // Pure header (no Level Zero types named) so host tests and b70-serve share the same adapter.
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -11,10 +13,13 @@
 #include "loader/loader.h"
 #include "loader/snapshot.h"
 #include "model/muse15.h"
+#include "runtime/prefill_chunks.h"
 #include "server/deps.h"
 #include "server/spec_accept.h"
 
 namespace cli::muse {
+
+inline constexpr uint64_t kMuse15StoreKey = 0x4D555345'31350000ull;
 
 inline bool is_muse15(const std::string& path) {
   try {
@@ -32,6 +37,7 @@ struct MuseEngineAdapterT : server::EngineIface {
   void reset() override {
     eng.reset();
     fresh_ = false;
+    head_host_ = false;
     key_set_ = false;
   }
 
@@ -41,6 +47,7 @@ struct MuseEngineAdapterT : server::EngineIface {
     key_set_ = false;
     next_ = eng.prefill(ids);
     fresh_ = true;
+    head_host_ = false;
   }
 
   std::optional<uint32_t> pending_id(const server::Sampling& sampling) override {
@@ -64,12 +71,46 @@ struct MuseEngineAdapterT : server::EngineIface {
 
   void ingest(const std::vector<uint32_t>& ids) override {
     key_set_ = false;
-    for (uint32_t id : ids) next_ = eng.step(id, eng.position());
+    for (size_t i = 0; i < ids.size(); ++i) {
+      next_ = eng.step(ids[i], eng.position());
+      if (i + 1 == ids.size()) eng.read_logits(host_logits_);
+    }
     fresh_ = true;
+    head_host_ = true;
   }
 
   uint32_t max_len() override { return eng.max_len(); }
   uint32_t pos() override { return eng.position(); }
+
+  // --- prefix cache snapshots ---
+  uint32_t block() override { return Engine::kBlock; }
+  uint32_t restore_grid() override { return eng.restore_grid_on() ? runtime::kRestoreGrid : 1; }
+  size_t state_bytes() override { return eng.state_bytes(); }
+  size_t kv_bytes(uint32_t n) override { return eng.kv_bytes(n); }
+  uint64_t kv_form() override { return kMuse15StoreKey | (eng.pf_w4a8() ? 1ull : 0ull); }
+  void save_state(void* host) override { eng.save_state(host); }
+  void load_state(const void* host, uint32_t p) override {
+    eng.load_state(host, p);
+    fresh_ = false;
+    head_host_ = false;
+  }
+  void save_kv(uint32_t b, uint32_t e, void* host) override { eng.save_kv(b, e, host); }
+  void load_kv(uint32_t b, uint32_t e, const void* host) override { eng.load_kv(b, e, host); }
+  void set_block_hook(BlockHook hook) override { eng.set_block_hook(std::move(hook)); }
+  size_t head_bytes() override { return size_t(vocab_) * sizeof(float) + sizeof(uint32_t); }
+  void save_head(void* host) override {
+    auto* h = static_cast<std::byte*>(host);
+    eng.read_logits({reinterpret_cast<float*>(h), vocab_});
+    std::memcpy(h + size_t(vocab_) * sizeof(float), &next_, sizeof(next_));
+  }
+  void load_head(const void* host) override {
+    key_set_ = false;
+    const auto* h = static_cast<const std::byte*>(host);
+    std::memcpy(host_logits_.data(), h, size_t(vocab_) * sizeof(float));
+    std::memcpy(&next_, h + size_t(vocab_) * sizeof(float), sizeof(next_));
+    fresh_ = true;
+    head_host_ = true;
+  }
 
   Engine& eng;
 
@@ -93,7 +134,8 @@ struct MuseEngineAdapterT : server::EngineIface {
     if (!fresh_) return;
     fresh_ = false;
     if (sampling.greedy) return;
-    eng.read_logits(host_logits_);
+    if (!head_host_) eng.read_logits(host_logits_);
+    head_host_ = false;
     const uint32_t at = eng.position() ? eng.position() - 1 : 0;
     next_ = draw(sampling, host_logits_.data(), at);
   }
@@ -104,6 +146,7 @@ struct MuseEngineAdapterT : server::EngineIface {
   bool key_set_ = false;
   uint32_t next_ = 0;
   bool fresh_ = false;
+  bool head_host_ = false;
 };
 
 }  // namespace cli::muse

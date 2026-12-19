@@ -103,7 +103,9 @@ inline float wg_sum(float v, __local float* t) {
     if (l == 0) t[0] = r;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
-  return t[0];
+  const float res = t[0];
+  barrier(CLK_LOCAL_MEM_FENCE);
+  return res;
 }
 inline float wg_max(float v, __local float* t) {
   const uint sg = get_sub_group_id(), lane = get_sub_group_local_id();
@@ -116,7 +118,9 @@ inline float wg_max(float v, __local float* t) {
     if (lane == 0) t[0] = r;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
-  return t[0];
+  const float res = t[0];
+  barrier(CLK_LOCAL_MEM_FENCE);
+  return res;
 }
 
 // A linear's output column n of row m: bf16 directly (prefill, PART_BF16=1) or fp32 slices summed in order (decode).

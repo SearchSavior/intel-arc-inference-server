@@ -665,15 +665,20 @@ int serve_muse(const std::string& path, const Flags& f, server::Options options)
       throw std::runtime_error("tokenizer.json must define single special tokens <|image_start|> and <|image_end|>");
     vision_wrap = {s_ids[0], e_ids[0]};
   }
+  const bool prefix_auto = f.prefix_cache_gb == "auto";
+  const uint32_t prefix_gb = prefix_auto ? 0 : cli::flags::parse_u32("--prefix-cache-gb", f.prefix_cache_gb);
   TemplateAdapter chat_template(snapshot_dir);
   (void)cli::hardware_gate();
   l0::Context d0(cli::active_pair[0]);
   const VisionHeld vision_held{options};
   const uint32_t max_len = runtime::muse::served_max_len(desc, d0.memory_bytes(), reserve, length.is_auto, length.value,
                                                          pf_w4a8, vision_bytes);
-  runtime::muse::MuseEngine engine(d0, snapshot_dir, max_len, /*taps=*/false, pf_w4a8);
-  std::print(stderr, "load: {:.2f} s ({:.2f} GB text weights, 1 card)\n", engine.load_seconds(),
-             double(engine.weight_bytes()) / 1e9);
+  runtime::muse::MuseEngine engine(d0, snapshot_dir, max_len, /*taps=*/false, pf_w4a8, f.deterministic);
+  std::print(stderr, "load: {:.2f} s ({:.2f} GB read/token, {:.2f} GB text weights, {} vision tensors skipped, 1 card)\n",
+             engine.load_seconds(), double(engine.weight_bytes()) / 1e9, double(desc.text_weight_bytes()) / 1e9,
+             engine.vision_skipped());
+  const std::unique_ptr<PinnedAlloc> prefix_alloc =
+      make_prefix_alloc(d0, prefix_auto, prefix_gb, options, /*two_cards=*/false);
   std::shared_ptr<cli::MuseVisionSide> vision;
   if (!vision_dir.empty()) {
     vision = std::make_shared<cli::MuseVisionSide>(d0, vision_dir, image_token_id, vision_wrap,
@@ -687,14 +692,13 @@ int serve_muse(const std::string& path, const Flags& f, server::Options options)
   options.eos_ids = eos;
   options.sampling_defaults = defaults;
   options.parallel_desc = "1 card";
-  options.prefix_cache_bytes = 0;   // MuseEngine has no prefix snapshot hooks yet
   server::Server server({tokenizer, chat_template, adapter}, options);
   std::print(stderr, "b70-serve: {} on http://{}:{:d}, Muse Glimmer 1.5 ({} chat format), 1 card, max_len {:d}, eos ",
              options.served_model.c_str(), options.host.c_str(), options.port, options.chat_format.name(), max_len);
   print_eos(eos);
-  std::print(stderr, ", prefill {} (chunk {:d}), kv cache 4-bit global / bf16 sliding{}\n",
+  std::print(stderr, ", prefill {} (chunk {:d}{}), kv cache 4-bit global / bf16 sliding{}\n",
              pf_w4a8 ? "l0-int8 (W4A8)" : "l0 (bf16)", runtime::muse::MuseEngine::kPfC,
-             vision ? ", vision on" : "");
+             f.deterministic ? ", deterministic" : "", vision ? ", vision on" : "");
   return listen_until_stopped(server, options);
 }
 

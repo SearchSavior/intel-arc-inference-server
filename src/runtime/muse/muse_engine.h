@@ -1,7 +1,9 @@
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -17,6 +19,7 @@
 #include "loader/muse15_layout.h"
 #include "loader/muse15_repack.h"
 #include "model/muse15.h"
+#include "runtime/muse/muse_sizes.h"
 #include "runtime/prompt_media.h"
 
 // Muse Glimmer 1.5's decode on one card, one token a step: the release's checkpoint uploaded in its card layout
@@ -41,35 +44,65 @@ class MuseEngine {
  public:
   // Loads `snapshot` (config.json read by model::muse15_desc: its layer count may be a prefix of the 52) onto
   // `ctx`'s card. `taps`: the list also copies the residual stream after the embedding and after each layer (the
-  // reference's `embed` and `resid.L<i>`), read by taps().
-  MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t max_len, bool taps = false, bool pf_w4a8 = false);
+  // reference's `embed` and `resid.L<i>`), read by taps(). `deterministic`: under l0-int8 (pf_w4a8), keep W4A8 at
+  // every chunk width instead of switching to direct FQ4 bf16 on short chunks (<= 320 rows) so prefix-cache tail
+  // chunks match cold runs bit for bit.
+  MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t max_len, bool taps = false, bool pf_w4a8 = false,
+             bool deterministic = false);
 
   // Runs `id` at position `pos` through the model; returns the greedy next id.
   uint32_t step(uint32_t id, uint32_t pos);
-  // The prompt pass: `ids` at positions 0.. in chunks of up to kPfC; returns the greedy next id, the control block
-  // left for generate(), the pass's wall time in `seconds`.
+  // The prompt pass: appends `ids` at positions [pos_, pos_ + ids.size()) in chunks of up to `chunk_rows` (default
+  // kPfC); returns the greedy next id, the control block left for generate(), the pass's wall time in `seconds`.
   // `profile`: every chunk launch's device time added to its family's row (us), the sum of every chunk.
   uint32_t prefill(const std::vector<uint32_t>& ids, double* seconds = nullptr,
-                   std::map<std::string, double>* profile = nullptr);
-  static constexpr uint32_t kPfC = 4096;
+                   std::map<std::string, double>* profile = nullptr, uint32_t chunk_rows = kPfC);
+  static constexpr uint32_t kPfC = kPrefillChunk;
+  static constexpr uint32_t kBlock = runtime::muse::kBlock;
   // Replays `n` steps from the device's own control block (each step's argmax feeding the next); returns their ids
   // and the replay's wall time in `seconds`.
   std::vector<uint32_t> generate(uint32_t n, double* seconds = nullptr);
   // One decode step from the device's control block (as generate's), every launch's device time added to its
   // family's row (us).
   void profile_step(std::map<std::string, double>& profile);
-  // Resets logical position to 0 for the next request. Keeps media_ (cleared by set_media(nullptr)).
-  void reset() { pos_ = 0; }
+  // Resets logical position to 0 and zeroes all per-sequence device state (control block, sliding rings, global KV).
+  // Keeps media_ (cleared by set_media(nullptr)).
+  void reset();
   void set_media(std::shared_ptr<const PromptMedia> m);
+  void set_deterministic(bool on) { deterministic_ = on; }
+  bool deterministic() const { return deterministic_; }
+  bool pf_w4a8() const { return pf_w4a8_; }
+  // True when a hooked prefill cuts at kRestoreGrid (64) before the prompt end: always on l0, and on l0-int8 under
+  // --deterministic (matching Qwen3.8's rule in runtime/prefill_chunks.h).
+  bool restore_grid_on() const { return !pf_w4a8_ || deterministic_; }
   uint32_t position() const { return pos_; }
   uint32_t max_len() const { return max_len_; }
+  // Prefix-cache snapshot/restore hooks (sliding rings' last kRingKeep rows + global 4-bit KV [begin, end)).
+  using BlockHook = std::function<void(uint32_t end_pos, bool is_block_end)>;
+  void set_block_hook(BlockHook hook) { block_hook_ = std::move(hook); }
+  size_t state_bytes() const;
+  size_t kv_bytes(uint32_t positions) const;
+  void save_state(void* host);
+  void load_state(const void* host, uint32_t pos);
+  void save_kv(uint32_t begin, uint32_t end, void* host);
+  void load_kv(uint32_t begin, uint32_t end, const void* host);
   // The last step's soft-capped fp32 logits.
   std::vector<float> logits();
   void read_logits(std::span<float> dst);
   // The last step's taps: bf16 [layers + 1][hidden], the embedding's row first (empty unless built with taps).
   std::vector<uint16_t> taps();
+  // Diagnostics and byte-test helpers: launched kernel entries, device weight readback, persistent state dump, scratch
+  // poison (verifies no kernel reads uninitialized scratch).
+  const std::set<std::string>& launched_kernels() const { return launched_kernels_; }
+  void clear_launched_kernels() { launched_kernels_.clear(); }
+  void read_linear_device(uint32_t layer, model::MuseLinearId id, std::vector<uint32_t>& codes,
+                          std::vector<uint16_t>& scale, std::vector<uint16_t>& offset);
+  void read_embed_device(std::vector<uint8_t>& codes, std::vector<uint16_t>& scale, std::vector<uint16_t>& offset);
+  void read_persistent_state(std::vector<uint8_t>& out);
+  void poison_scratch();
   const model::Muse15Desc& desc() const { return d_; }
   size_t weight_bytes() const { return weight_bytes_; }
+  size_t vision_skipped() const { return vision_skipped_; }
   double load_seconds() const { return load_seconds_; }
   const std::string& load_profile() const { return load_profile_; }
 
@@ -106,7 +139,9 @@ class MuseEngine {
   model::Muse15Desc d_;
   uint32_t max_len_;
   uint32_t pos_ = 0;
+  uint32_t kv_dirty_pos_ = 0;
   size_t weight_bytes_ = 0;
+  size_t vision_skipped_ = 0;
   size_t vram_used_ = 0;
   double load_seconds_ = 0.0;
   std::string load_profile_;
@@ -123,7 +158,10 @@ class MuseEngine {
       pf_sig_tab_, pf_xq_i8_, pf_xs_, pf_xsum_;
   std::shared_ptr<const PromptMedia> media_;
   std::unique_ptr<l0::Mem> media_stage_;
+  BlockHook block_hook_;
   bool pf_w4a8_ = false;
+  bool deterministic_ = false;
+  std::set<std::string> launched_kernels_;
   std::map<std::string, std::unique_ptr<l0::Module>> mods_;
   std::map<std::string, l0::Kernel> kers_;
   l0::CmdList list_;

@@ -20,6 +20,7 @@
 #include "kernels/kernels.h"
 #include "loader/safetensors.h"
 #include "runtime/control.h"
+#include "runtime/prefill_chunks.h"
 
 namespace runtime::muse {
 namespace {
@@ -40,7 +41,7 @@ LinearCfg linear_cfg(MuseLinearId id) {
   return {4, false};
 }
 
-constexpr uint32_t kRing = 8192, kSlidingTgt = 34, kFullTgt = 256, kArgmaxGroups = (202048 + 1023) / 1024;
+constexpr uint32_t kArgmaxGroups = (202048 + 1023) / 1024;
 
 std::string slurp(const std::string& path) {
   std::ifstream f(path);
@@ -62,6 +63,7 @@ std::unique_ptr<l0::Mem> MuseEngine::up(const void* p, size_t bytes) {
 
 l0::Kernel& MuseEngine::kernel(const std::string& bin, const char* entry) {
   const std::string key = bin + ":" + entry;
+  launched_kernels_.insert(key);
   auto it = kers_.find(key);
   if (it != kers_.end()) return it->second;
   auto& mod = mods_[bin];
@@ -69,7 +71,8 @@ l0::Kernel& MuseEngine::kernel(const std::string& bin, const char* entry) {
   return kers_.emplace(key, mod->kernel(entry)).first->second;
 }
 
-MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t max_len, bool taps, bool pf_w4a8)
+MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t max_len, bool taps, bool pf_w4a8,
+                       bool deterministic)
     : ctx_(ctx),
       q_(ctx),
       fence_(q_),
@@ -77,13 +80,18 @@ MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t m
       d_(model::muse15_desc(common::json::parse(slurp(snapshot + "/config.json")))),
       max_len_(max_len),
       pf_w4a8_(pf_w4a8),
+      deterministic_(deterministic),
       list_(l0::CmdList::regular(ctx)) {
   const auto load_t0 = std::chrono::steady_clock::now();
   const std::string dir = snapshot.ends_with("/") ? snapshot : snapshot + "/";
   if (std::filesystem::exists(dir + "qat_quantization_spec.json"))
     model::check_muse15_qat_spec(d_, common::json::parse(slurp(dir + "qat_quantization_spec.json")));
-  const std::function<bool(const std::string&)> vision = [](const std::string& n) {
-    return loader::muse_is_vision_name(n);
+  const std::function<bool(const std::string&)> vision = [this](const std::string& n) {
+    if (loader::muse_is_vision_name(n)) {
+      ++vision_skipped_;
+      return true;
+    }
+    return false;
   };
   const loader::SafetensorsSet set(dir, vision);   // the vision shard is not opened
   loader::MuseCheckpoint ck(d_, set);
@@ -345,6 +353,11 @@ MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t m
   }
   std::string left;
   if (ck.unconsumed(&left) != 0) throw std::runtime_error("load_muse15: tensors nothing read: " + left);
+  // W cross-check (docs/13-loader.md): every layer's linears + lm_head equal text_weight_bytes() minus embed_tokens.
+  const size_t want_w = d_.text_weight_bytes() - d_.fq4_bytes(d_.hidden, d_.vocab);
+  if (weight_bytes_ != want_w)
+    throw std::runtime_error("load_muse15: weight_bytes " + std::to_string(weight_bytes_) + " != expected " +
+                             std::to_string(want_w));
 
   // scratch
   Control c{};
@@ -377,14 +390,18 @@ MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t m
   const auto fin0 = std::chrono::steady_clock::now();
   dma.finish();
   const double fin_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - fin0).count();
+  kv_dirty_pos_ = max_len_;
+  reset();
   load_seconds_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0).count();
   {
-    char buf[512];
+    char buf[640];
     std::snprintf(buf, sizeof(buf),
                   "%s  tail disk   lm_head + embed %.2f s waited\n"
                   "  repack      %.2f s (direct into pinned host staging)\n"
-                  "  upload DMA  %.2f s busy, %.2f s caller waited, %.2f s tail drain; record %.2f s\n",
-                  ahead.line().c_str(), tail_disk_s, repack_s, dma.busy, dma.waited, fin_s, rec_s);
+                  "  upload DMA  %.2f s busy, %.2f s caller waited, %.2f s tail drain; record %.2f s\n"
+                  "  W cross-check %.3f GB read/token (%.3f GB total text weights); vision skipped %zu tensors\n",
+                  ahead.line().c_str(), tail_disk_s, repack_s, dma.busy, dma.waited, fin_s, rec_s,
+                  double(weight_bytes_) / 1e9, double(d_.text_weight_bytes()) / 1e9, vision_skipped_);
     load_profile_ = buf;
   }
 }
@@ -586,9 +603,10 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
   const std::string prep_i8 = "muse_prep_M4096_I8";
   const uint32_t H = d_.hidden, Mp = (C + 255) / 256 * 256, Mp128 = (C + 127) / 128 * 128,
                  Mp64 = (C + 63) / 64 * 64;
-  // Short chunks (C <= 320): direct on-the-fly FQ4 GEMM (zero dequant, zero pf_w_).
+  // Short chunks (C <= 320): direct on-the-fly FQ4 GEMM (zero dequant, zero pf_w_), unless l0-int8 --deterministic
+  // keeps W4A8 at every chunk width so prefix-cache tail chunks match cold runs bit for bit.
   // Long chunks (C > 320): opt-in W4A8 (366.9 TIOP/s i8_i4_k32, zero dequant) or exact muse_dequant + pf_gemm_T0_B16_RG8.
-  const bool direct_fq4 = (C <= 320);
+  const bool direct_fq4 = (C <= 320) && !(pf_w4a8_ && deterministic_);
   const bool use_w4a8 = !direct_fq4 && pf_w4a8_;
   const std::string flash_s = use_w4a8 ? "muse_pf_attn_Q32KV2_W2048_R8192_FAST" : "muse_pf_attn_Q32KV2_W2048_R8192";
   const std::string flash_g = use_w4a8 ? "muse_pf_attn_Q32KV2_F_FAST" : "muse_pf_attn_Q32KV2_F";
@@ -806,9 +824,13 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
   }
 }
 
-uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds, std::map<std::string, double>* profile) {
+uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds,
+                             std::map<std::string, double>* profile, uint32_t chunk_rows) {
   const uint32_t P = uint32_t(ids.size());
-  if (P == 0 || P > max_len_) throw std::out_of_range("muse: a prompt of " + std::to_string(P) + " ids");
+  const uint32_t start = pos_;
+  const uint32_t end = start + P;
+  if (P == 0 || end > max_len_) throw std::out_of_range("muse: a prompt of " + std::to_string(P) + " ids");
+  const uint32_t chunk_limit = std::clamp(chunk_rows ? chunk_rows : kPfC, 1u, kPfC);
   if (!pf_ids_) {
     if (!pf_w4a8_) {
       const char* w4a8_env = std::getenv("MUSE_W4A8");
@@ -841,7 +863,7 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds, 
       fence_.wait();
     }
   }
-  if (pf_w4a8_ && !pf_xq_i8_ && P > 320) {
+  if (pf_w4a8_ && !pf_xq_i8_ && (P > 320 || deterministic_)) {
     pf_xq_i8_ = up(nullptr, size_t(kPfC) * d_.inter);
     imm_.fill(pf_xq_i8_->ptr(), 0u, size_t(kPfC) * d_.inter);
     pf_xs_ = up(nullptr, size_t(kPfC) * 4);
@@ -867,11 +889,14 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds, 
       }
     }
   }
+  const bool grid_on = restore_grid_on();
   const auto t0 = std::chrono::steady_clock::now();
   uint32_t C = 0;
-  for (uint32_t c0 = 0; c0 < P; c0 += C) {
-    C = std::min(kPfC, P - c0);
-    imm_.copy(pf_ids_->ptr(), ids.data() + c0, size_t(C) * 4);
+  for (uint32_t off = 0; off < P; off += C) {
+    const uint32_t c0 = start + off;
+    C = block_hook_ ? runtime::prefill_chunk_rows(c0, P - off, chunk_limit, true, kBlock, false, 0, grid_on)
+                    : std::min(chunk_limit, P - off);
+    imm_.copy(pf_ids_->ptr(), ids.data() + off, size_t(C) * 4);
     Control c{};
     c.pos = c0;
     c.n_active = C;
@@ -915,10 +940,14 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds, 
     fence_.wait();
     if (prof)
       for (size_t i = 0; i < prof->ev.size(); ++i) (*profile)[prof->fam[i]] += prof->ev[i].duration_us();
+    pos_ = c0 + C;
+    kv_dirty_pos_ = std::max(kv_dirty_pos_, pos_);
+    if (block_hook_ && pos_ < end && runtime::prefill_hook_point(pos_, end, kBlock, grid_on))
+      block_hook_(pos_, pos_ % kBlock == 0);
   }
-  // the last row's head: its activation row through lm_head, the cap and argmax (which leaves pos = P and the id)
+  // the last row's head: its activation row through lm_head, the cap and argmax (which leaves pos = end and the id)
   Control c{};
-  c.pos = P - 1;
+  c.pos = end - 1;
   c.n_active = 1;
   imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
   l0::CmdList L = l0::CmdList::regular(ctx_);
@@ -944,8 +973,176 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds, 
   fence_.wait();
   if (seconds) *seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   imm_.copy(&c, ctrl_->ptr(), sizeof(Control));
-  pos_ = P;
+  pos_ = end;
+  kv_dirty_pos_ = std::max(kv_dirty_pos_, pos_);
+  if (block_hook_) block_hook_(end, end % kBlock == 0);
   return c.out_token[0];
+}
+
+void MuseEngine::reset() {
+  Control c{};
+  imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
+  const size_t ring_bytes = size_t(kRing) * d_.kv_n() * 2;
+  const uint32_t g_rows = std::min(kv_dirty_pos_, max_len_);
+  for (uint32_t l = 0; l < d_.layers; ++l) {
+    Layer& ly = layers_[l];
+    if (d_.is_sliding(l)) {
+      imm_.fill(ly.k->ptr(), 0u, ring_bytes);
+      imm_.fill(ly.v->ptr(), 0u, ring_bytes);
+    } else if (g_rows > 0) {
+      imm_.fill(ly.k->ptr(), 0u, size_t(g_rows) * d_.kv_heads * 16 * 4);
+      imm_.fill(ly.v->ptr(), 0u, size_t(g_rows) * d_.kv_heads * 16 * 4);
+      imm_.fill(ly.kv_so->ptr(), 0u, size_t(g_rows) * d_.kv_heads * 8 * 4);
+    }
+  }
+  pos_ = 0;
+  kv_dirty_pos_ = 0;
+}
+
+size_t MuseEngine::state_bytes() const {
+  return size_t(d_.sliding_before(d_.layers)) * kRingKeep * 2 * d_.kv_n() * 2;
+}
+
+size_t MuseEngine::kv_bytes(uint32_t positions) const {
+  return size_t(d_.global_before(d_.layers)) * positions * d_.global_kv_bytes();
+}
+
+void MuseEngine::save_state(void* host) {
+  auto* dst = static_cast<uint8_t*>(host);
+  const size_t row_bytes = size_t(d_.kv_n()) * 2;
+  const size_t layer_half = size_t(kRingKeep) * row_bytes;
+  const uint32_t keep = std::min(pos_, kRingKeep);
+  const uint32_t p0 = pos_ - keep;
+  const size_t pad_bytes = size_t(kRingKeep - keep) * row_bytes;
+  for (uint32_t l = 0; l < d_.layers; ++l) {
+    if (!d_.is_sliding(l)) continue;
+    const Layer& ly = layers_[l];
+    for (const auto* buf : {ly.k.get(), ly.v.get()}) {
+      if (pad_bytes) std::memset(dst, 0, pad_bytes);
+      if (keep > 0) {
+        const uint32_t s0 = p0 % kRing;
+        const uint32_t first = std::min(keep, kRing - s0);
+        const uint32_t second = keep - first;
+        const auto* src = static_cast<const uint8_t*>(buf->ptr());
+        imm_.copy(dst + pad_bytes, src + size_t(s0) * row_bytes, size_t(first) * row_bytes);
+        if (second > 0) imm_.copy(dst + pad_bytes + size_t(first) * row_bytes, src, size_t(second) * row_bytes);
+      }
+      dst += layer_half;
+    }
+  }
+}
+
+void MuseEngine::load_state(const void* host, uint32_t pos) {
+  if (pos > max_len_) throw std::out_of_range("muse: load_state pos past max_len");
+  reset();
+  const auto* src = static_cast<const uint8_t*>(host);
+  const size_t row_bytes = size_t(d_.kv_n()) * 2;
+  const size_t layer_half = size_t(kRingKeep) * row_bytes;
+  const uint32_t keep = std::min(pos, kRingKeep);
+  const uint32_t p0 = pos - keep;
+  const size_t pad_bytes = size_t(kRingKeep - keep) * row_bytes;
+  for (uint32_t l = 0; l < d_.layers; ++l) {
+    if (!d_.is_sliding(l)) continue;
+    Layer& ly = layers_[l];
+    for (auto* buf : {ly.k.get(), ly.v.get()}) {
+      if (keep > 0) {
+        const uint32_t s0 = p0 % kRing;
+        const uint32_t first = std::min(keep, kRing - s0);
+        const uint32_t second = keep - first;
+        auto* dst = static_cast<uint8_t*>(buf->ptr());
+        imm_.copy(dst + size_t(s0) * row_bytes, src + pad_bytes, size_t(first) * row_bytes);
+        if (second > 0) imm_.copy(dst, src + pad_bytes + size_t(first) * row_bytes, size_t(second) * row_bytes);
+      }
+      src += layer_half;
+    }
+  }
+  Control c{};
+  c.pos = pos;
+  imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
+  pos_ = pos;
+  kv_dirty_pos_ = std::max(kv_dirty_pos_, pos);
+}
+
+void MuseEngine::save_kv(uint32_t begin, uint32_t end, void* host) {
+  if (begin > end || end > max_len_) throw std::out_of_range("muse: save_kv range out of bounds");
+  const uint32_t count = end - begin;
+  if (count == 0) return;
+  auto* dst = static_cast<uint8_t*>(host);
+  const size_t k_row = size_t(d_.kv_heads) * 16 * 4;
+  const size_t so_row = size_t(d_.kv_heads) * 8 * 4;
+  for (uint32_t l = 0; l < d_.layers; ++l) {
+    if (d_.is_sliding(l)) continue;
+    const Layer& ly = layers_[l];
+    imm_.copy(dst, static_cast<const uint8_t*>(ly.k->ptr()) + size_t(begin) * k_row, size_t(count) * k_row);
+    dst += size_t(count) * k_row;
+    imm_.copy(dst, static_cast<const uint8_t*>(ly.v->ptr()) + size_t(begin) * k_row, size_t(count) * k_row);
+    dst += size_t(count) * k_row;
+    imm_.copy(dst, static_cast<const uint8_t*>(ly.kv_so->ptr()) + size_t(begin) * so_row, size_t(count) * so_row);
+    dst += size_t(count) * so_row;
+  }
+}
+
+void MuseEngine::load_kv(uint32_t begin, uint32_t end, const void* host) {
+  if (begin > end || end > max_len_) throw std::out_of_range("muse: load_kv range out of bounds");
+  const uint32_t count = end - begin;
+  if (count == 0) return;
+  const auto* src = static_cast<const uint8_t*>(host);
+  const size_t k_row = size_t(d_.kv_heads) * 16 * 4;
+  const size_t so_row = size_t(d_.kv_heads) * 8 * 4;
+  for (uint32_t l = 0; l < d_.layers; ++l) {
+    if (d_.is_sliding(l)) continue;
+    Layer& ly = layers_[l];
+    imm_.copy(static_cast<uint8_t*>(ly.k->ptr()) + size_t(begin) * k_row, src, size_t(count) * k_row);
+    src += size_t(count) * k_row;
+    imm_.copy(static_cast<uint8_t*>(ly.v->ptr()) + size_t(begin) * k_row, src, size_t(count) * k_row);
+    src += size_t(count) * k_row;
+    imm_.copy(static_cast<uint8_t*>(ly.kv_so->ptr()) + size_t(begin) * so_row, src, size_t(count) * so_row);
+    src += size_t(count) * so_row;
+  }
+  kv_dirty_pos_ = std::max(kv_dirty_pos_, end);
+}
+
+void MuseEngine::read_linear_device(uint32_t layer, model::MuseLinearId id, std::vector<uint32_t>& codes,
+                                    std::vector<uint16_t>& scale, std::vector<uint16_t>& offset) {
+  const Linear& w = (id == model::MuseLinearId::LmHead) ? head_ : layers_.at(layer).lin[size_t(id)];
+  codes.resize(size_t(w.K / 8) * w.N);
+  scale.resize(size_t(w.K / d_.group) * w.N);
+  offset.resize(scale.size());
+  imm_.copy(codes.data(), w.codes->ptr(), codes.size() * 4);
+  imm_.copy(scale.data(), w.scale->ptr(), scale.size() * 2);
+  imm_.copy(offset.data(), w.offset->ptr(), offset.size() * 2);
+}
+
+void MuseEngine::read_embed_device(std::vector<uint8_t>& codes, std::vector<uint16_t>& scale,
+                                   std::vector<uint16_t>& offset) {
+  codes.resize(size_t(d_.vocab) * d_.hidden / 2);
+  scale.resize(size_t(d_.vocab) * (d_.hidden / d_.group));
+  offset.resize(scale.size());
+  imm_.copy(codes.data(), emb_codes_->ptr(), codes.size());
+  imm_.copy(scale.data(), emb_scale_->ptr(), scale.size() * 2);
+  imm_.copy(offset.data(), emb_offset_->ptr(), offset.size() * 2);
+}
+
+void MuseEngine::read_persistent_state(std::vector<uint8_t>& out) {
+  const size_t sb = state_bytes();
+  const size_t kb = kv_bytes(pos_);
+  out.resize(sizeof(Control) + sb + kb);
+  imm_.copy(out.data(), ctrl_->ptr(), sizeof(Control));
+  save_state(out.data() + sizeof(Control));
+  save_kv(0, pos_, out.data() + sizeof(Control) + sb);
+}
+
+void MuseEngine::poison_scratch() {
+  constexpr uint32_t kPoison = 0xA5A5A5A5u;
+  auto fill = [&](const std::unique_ptr<l0::Mem>& m) {
+    if (m && m->size()) imm_.fill(m->ptr(), kPoison, m->size());
+  };
+  for (const auto* m : {&h_, &xq_, &part_, &qv_, &g_, &attn_acc_, &attn_ms_, &attn_out_, &logits_, &argmax_part_,
+                        &sw_h_, &sw_amax_, &post_a_, &post_ssa_, &post_ssh_, &post_mh_, &post_mn_, &pf_ids_, &pf_h_,
+                        &pf_xq_, &pf_part_, &pf_q_, &pf_g_, &pf_attn_, &pf_w_, &pf_wk_, &pf_wv_, &pf_xq_i8_, &pf_xs_,
+                        &pf_xsum_}) {
+    fill(*m);
+  }
 }
 
 uint32_t MuseEngine::step(uint32_t id, uint32_t pos) {
@@ -959,6 +1156,7 @@ uint32_t MuseEngine::step(uint32_t id, uint32_t pos) {
   fence_.wait();
   imm_.copy(&c, ctrl_->ptr(), sizeof(Control));
   pos_ = pos + 1;
+  kv_dirty_pos_ = std::max(kv_dirty_pos_, pos_);
   return c.out_token[0];
 }
 
@@ -974,6 +1172,8 @@ std::vector<uint32_t> MuseEngine::generate(uint32_t n, double* seconds) {
     imm_.copy(&c, ctrl_->ptr(), sizeof(Control));
     out.push_back(c.out_token[0]);
   }
+  pos_ = c.pos;
+  kv_dirty_pos_ = std::max(kv_dirty_pos_, pos_);
   if (seconds) *seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   return out;
 }
