@@ -6,6 +6,7 @@
 #include "server/json_struct.h"
 #include "server/toolcall_inkling2.h"
 #include "server/toolcall_kolibri.h"
+#include "server/toolcall_muse.h"
 
 namespace server {
 namespace {
@@ -39,11 +40,22 @@ bool inkling_effort(const json& e) {
 const std::string kInklingAnswer = "<|message_model|><|content_text|>";
 const char* const kInklingEfforts = "must be one of none, minimal, low, medium, high, xhigh, max, or a number from 0 to 0.99";
 
+// Muse 1.5's template: reasoning_effort in {low, medium, high, xhigh} (default xhigh), or null.
+bool muse_effort(const json& e) {
+  if (e.is_null()) return true;
+  if (!e.is_string()) return false;
+  const std::string s = e.get<std::string>();
+  return s == "low" || s == "medium" || s == "high" || s == "xhigh";
+}
+const std::string kMuseAnswer = " to=user<|message|>";
+const char* const kMuseEfforts = "must be one of low, medium, high, xhigh";
+
 }  // namespace
 
 ChatFormat ChatFormat::for_model_type(const std::string& model_type) {
   if (model_type == "kolibri1") return kolibri();
   if (model_type == "inkling2_loop") return inkling();
+  if (model_type == "muse_glimmer") return muse();
   for (const char* t : {"qwen4_moe", "qwen4_moe_text", "qwen4", "qwen4_text"})
     if (model_type == t) return qwen4();
   return ChatFormat{};
@@ -54,6 +66,7 @@ const char* ChatFormat::name() const {
     case Kind::Kolibri: return "kolibri1";
     case Kind::Inkling: return "inkling2";
     case Kind::Qwen4: return "qwen4";
+    case Kind::Muse: return "muse_glimmer";
     default: return "qwen";
   }
 }
@@ -87,9 +100,20 @@ void check_template_kwargs(const ChatFormat& format, const json& kwargs) {
   if (format.kind == ChatFormat::Kind::Inkling && kwargs.is_object() && kwargs.contains("reasoning_effort") &&
       !inkling_effort(kwargs.at("reasoning_effort")))
     fail(std::string("reasoning_effort ") + kInklingEfforts);
+  if (format.kind == ChatFormat::Kind::Muse && kwargs.is_object() && kwargs.contains("reasoning_effort") &&
+      !muse_effort(kwargs.at("reasoning_effort")))
+    fail(std::string("reasoning_effort ") + kMuseEfforts);
 }
 
 json request_template_kwargs(const ChatFormat& format, const json& kwargs, const json& reasoning_effort, bool thinking) {
+  if (format.kind == ChatFormat::Kind::Muse) {
+    if (!muse_effort(reasoning_effort))
+      throw std::invalid_argument(std::string("reasoning_effort ") + kMuseEfforts + " (Muse Glimmer 1.5)");
+    json out = kwargs.is_object() ? kwargs : json::object();
+    if ((!out.contains("reasoning_effort") || out.at("reasoning_effort").is_null()) && !reasoning_effort.is_null())
+      out["reasoning_effort"] = reasoning_effort;
+    return out;
+  }
   if (format.kind == ChatFormat::Kind::Inkling) {
     if (!inkling_effort(reasoning_effort))
       throw std::invalid_argument(std::string("reasoning_effort ") + kInklingEfforts + " (Inkling 2)");
@@ -116,6 +140,7 @@ json request_template_kwargs(const ChatFormat& format, const json& kwargs, const
 }
 
 std::string inkling_prompt_end(const ChatFormat& format, const json& kwargs, bool thinking) {
+  if (format.kind == ChatFormat::Kind::Muse) return thinking ? "" : kMuseAnswer;
   if (format.kind != ChatFormat::Kind::Inkling) return "";
   const json effort = kwargs.is_object() && kwargs.contains("reasoning_effort") ? kwargs.at("reasoning_effort") : json();
   const bool off = !thinking || effort == "none" || (effort.is_number() && effort.get<double>() == 0.0);
@@ -129,6 +154,9 @@ std::unique_ptr<OutputParser> make_output_parser(const ChatFormat& format, const
   // Inkling: the model opens its blocks, unless thinking off opened the text block in the prompt.
   if (format.kind == ChatFormat::Kind::Inkling)
     return std::make_unique<Inkling2OutputStream>(tools, ends_with(prompt, kInklingAnswer));
+  // Muse: the prompt ends in "<|start|>assistant" (header), unless thinking off opened " to=user<|message|>".
+  if (format.kind == ChatFormat::Kind::Muse)
+    return std::make_unique<MuseOutputStream>(tools, ends_with(prompt, kMuseAnswer));
   // Qwen4: the prompt ends in "<think>" unless effort off closed it ("<think></think>").
   if (format.kind == ChatFormat::Kind::Qwen4) return std::make_unique<OutputStream>(ends_with(prompt, "<think>"), tools);
   // Qwen: with thinking on, the prompt ends in "<think>\n" and the output opens with reasoning.
@@ -142,6 +170,7 @@ float default_presence_penalty(const ChatFormat& format, bool thinking) {
       return thinking ? 0.0f : 1.5f;
     case ChatFormat::Kind::Kolibri:
     case ChatFormat::Kind::Inkling:
+    case ChatFormat::Kind::Muse:
       break;
   }
   return 0.5f;

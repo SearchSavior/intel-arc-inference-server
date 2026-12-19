@@ -31,6 +31,7 @@
 #include "cli/hardware_gate.h"
 #include "cli/inkling2_decode.h"   // Inkling 2 Mini's one-card plan and refusal
 #include "cli/inkling2_serve.h"
+#include "cli/muse_serve.h"        // Muse Glimmer 1.5 behind b70-serve
 #include "cli/d1_serve.h"   // d1-Omni-2B: one pass a request, POST /v1/d1/slots
 #include "cli/stdout_to_stderr.h"
 #include "cli/stop_on_signal.h"   // SIGINT / SIGTERM: the stop on a thread, a second signal exits
@@ -68,6 +69,8 @@
 #include "runtime/inkling2/inkling2_engine.h"
 #include "runtime/inkling2/inkling2_tp_engine.h"
 #include "runtime/inkling2/inkling2_window.h"
+#include "runtime/muse/muse_engine.h"
+#include "runtime/muse/muse_sizes.h"
 #include "runtime/pipeline_plan.h"
 #include "runtime/prefill/attn.h"
 #include "runtime/prefill/backend.h"
@@ -572,6 +575,61 @@ template <class Adapter>
 void q4_round_costs(bool fixed, std::optional<server::LiveCost>& live, Adapter& adapter, server::Options& options,
                     const server::MtpCost& c, server::RowCost row_prior) {
   fixed_round_costs(live, adapter, options, fixed ? c : options.mtp_adaptive.cost, row_prior);
+}
+
+// Muse Glimmer 1.5 served on one card: runtime::muse::MuseEngine behind cli::muse::MuseEngineAdapterT.
+// Supports --prefill-backend l0 (exact bf16 default) and l0-int8 (native group-256 W4A8 + fast attention +
+// vectorized prep), --max-len auto|N planned by runtime::muse::served_max_len, harmony-like chat format,
+// EOS [200001, 200008] and sampling defaults from generation_config.json.
+int serve_muse(const std::string& path, const Flags& f, server::Options options) {
+  if (f.spec != "auto" && f.spec != "off")
+    throw std::runtime_error("--spec " + f.spec + ": Muse Glimmer 1.5 decodes plain (use --spec auto or off)");
+  if (f.layers.given) throw std::runtime_error("--layers belongs to Qwen3.8-Flash-Next; Muse Glimmer 1.5 loads all 52 layers");
+  if (f.host_experts != "auto")
+    throw std::runtime_error("--host-experts: Muse Glimmer 1.5 is a dense model kept on the card; drop the flag");
+  if (f.parallel != "auto" && f.parallel != "1")
+    throw std::runtime_error("--parallel " + f.parallel + ": Muse Glimmer 1.5 currently serves on one card (--parallel 1 or auto)");
+  if (f.max_num_seqs.value > 1)
+    throw std::runtime_error("--max-num-seqs " + std::to_string(f.max_num_seqs.value) +
+                             ": Muse Glimmer 1.5 currently serves one request at a time (--max-num-seqs 1)");
+  if (f.vision != "off")
+    throw std::runtime_error("--vision " + f.vision + ": Muse Glimmer 1.5 vision tower is not wired yet (use --vision off)");
+  runtime::PrefillBackend backend = runtime::PrefillBackend::L0;
+  if (f.prefill_backend.given && !runtime::parse_prefill_backend(f.prefill_backend.value, backend))
+    throw std::runtime_error("--prefill-backend expects l0 or l0-int8, got '" + f.prefill_backend.value + "'");
+  const bool pf_w4a8 = backend == runtime::PrefillBackend::L0Int8;
+  const std::string snapshot_dir = loader::resolve_snapshot(path);
+  const model::Muse15Desc desc = model::muse15_desc(loader::read_json(snapshot_dir + "config.json"));
+  const cli::MaxLenArg length = cli::parse_max_len(f.max_len);
+  cli::check_before_load(length, desc.trained_max_len, false);
+  const size_t reserve = size_t(runtime::kDefaultReserveGb * 1e9);
+  const std::vector<uint32_t> eos = eos_ids(snapshot_dir);
+  const server::Sampling defaults = generation_defaults(snapshot_dir, f);
+  TokAdapter tokenizer(snapshot_dir + "tokenizer.json");
+  if (tokenizer.vocab_used() != desc.vocab)
+    throw std::runtime_error("tokenizer.json defines " + std::to_string(tokenizer.vocab_used()) +
+                             " ids; Muse Glimmer 1.5 expects " + std::to_string(desc.vocab));
+  TemplateAdapter chat_template(snapshot_dir);
+  (void)cli::hardware_gate();
+  l0::Context d0(cli::active_pair[0]);
+  const uint32_t max_len =
+      runtime::muse::served_max_len(desc, d0.memory_bytes(), reserve, length.is_auto, length.value, pf_w4a8);
+  runtime::muse::MuseEngine engine(d0, snapshot_dir, max_len, /*taps=*/false, pf_w4a8);
+  std::print(stderr, "load: {:.2f} s ({:.2f} GB text weights, 1 card)\n", engine.load_seconds(),
+             double(engine.weight_bytes()) / 1e9);
+  cli::muse::MuseEngineAdapterT<runtime::muse::MuseEngine> adapter(engine, desc.vocab);
+  options.chat_format = server::ChatFormat::muse();
+  options.eos_ids = eos;
+  options.sampling_defaults = defaults;
+  options.parallel_desc = "1 card";
+  options.prefix_cache_bytes = 0;   // MuseEngine has no prefix snapshot hooks yet
+  server::Server server({tokenizer, chat_template, adapter}, options);
+  std::print(stderr, "b70-serve: {} on http://{}:{:d}, Muse Glimmer 1.5 ({} chat format), 1 card, max_len {:d}, eos ",
+             options.served_model.c_str(), options.host.c_str(), options.port, options.chat_format.name(), max_len);
+  print_eos(eos);
+  std::print(stderr, ", prefill {} (chunk {:d}), kv cache 4-bit global / bf16 sliding\n",
+             pf_w4a8 ? "l0-int8 (W4A8)" : "l0 (bf16)", runtime::muse::MuseEngine::kPfC);
+  return listen_until_stopped(server, options);
 }
 
 // Inkling 2 Mini served - runtime::inkling2::Engine behind cli::inkling2::Inkling2EngineAdapterT: one card, or
@@ -2473,6 +2531,8 @@ int run(int argc, char** argv) {
       g_loading = nullptr;
     }, g_d1);
   }
+  // Muse Glimmer 1.5 (model_type muse_glimmer) has its own engine and harmony-like chat format.
+  if (cli::muse::is_muse15(path)) return serve_muse(path, f, options);
   // Inkling 2 Mini (model_type inkling2_loop) has its own flags' rules, its engine and its modes (one card,
   // replica) - dispatched before the Qwen family's.
   if (cli::inkling2::is_inkling2(path)) return serve_inkling(path, f, options);

@@ -86,6 +86,8 @@ the prose prompt where the stepped decode and the golden take 26: a three-way ne
   in 4096-row chunks with hybrid `C <= 320` direct FQ4 / `C > 320` exact bf16 (`pf_gemm_T0_B16_RG8` + resident bf16
   weight cache) or opt-in W4A8 (`muse_pf_gemm_w4a8_RG8` + `muse_prep_M4096_I8`), `profile_step` and prefill profile,
   residual taps against the golden.
+- `src/runtime/muse/muse_sizes.h` + `tests/runtime/muse_plan_test.cc`: host-only VRAM planner across `--prefill-backend l0` / `l0-int8` and `vision_bytes` headroom (`5,696 B/pos` -> full `1,048,576` context fits on one 32 GB B70 at `21.85 GB` `l0` / `21.41 GB` `l0-int8`).
+- Serving (`b70-serve`): `ChatFormat::Kind::Muse` (`src/server/chat_format.{h,cc}`), `MuseOutputStream` (`src/server/toolcall_muse.{h,cc}`, parses `to=self`, `to=commentary`, `to=user`, and `to=NAME` `<atem:function_calls>`), `LoopGuard` Muse branches (`src/server/loop_guard.cc`), `minja` `unique(case_sensitive=...)` + `sort(...)` filters (`third_party/minja/minja.hpp`), `cli::muse::MuseEngineAdapterT` (`src/cli/muse_serve.h`), and `serve_muse` dispatch in `src/cli/b70_serve.cc`. Verified by `template_muse15_test`, `muse_server_test`, `muse_plan_test`, and live `b70-serve` on GPU 1 (`--max-len 8192 --prefill-backend l0-int8` and `--max-len auto` 1M `--prefill-backend l0`: `reasoning_effort`, streaming `enable_thinking: false`, sampled decode, and function tool calling).
 - `tests/runtime/muse_decode_test.cc`: the whole model. `muse_decode_test <snapshot> <ids> [gen] [expected ids]`;
   `MUSE_STEPPED=1`, `MUSE_GOLDEN=<golden.safetensors>`, `MUSE_PROFILE=1` (runs `profile_step` after `generate()`).
 
@@ -159,17 +161,8 @@ Performance items 1–5 (decode post-add, DPAS decode attention + fused reduce/g
 attention / bf16 partials / LUTs / short-chunk direct FQ4 GEMM, and packed 320 B/pos 4-bit global K/V) are complete.
 Remaining work:
 
-1. **Serving.** Not started in the server: `b70-serve` dispatch for `muse_glimmer`, an `EngineIface` adapter
-   (`prefill` -> the first id pending; `step` returns it and decodes the next; sampled requests draw from
-   `MuseEngine::logits()`), the chat format and output parser, template tests (`tests/tokenizer/inkling2*`'s way),
-   the README row, `docs/03-models.md` and `docs/17-running-models.md`. Facts gathered: the template is harmony-like -
-   the prompt ends `<|start|>assistant`, the model writes ` to=self<|message|>REASONING<|eom|>` then
-   `<|start|>assistant to=user<|message|>ANSWER<|eot|>`; tool calls `to=NAME` with an `<atem:function_calls>` XML
-   body; `reasoning_effort` low | medium | high | xhigh (default xhigh); EOS 200001 `<|end_of_text|>` and 200008
-   `<|eot|>` (`<|eom|>` 200007 is not one); `generation_config.json` T 1.0, top-p 0.95, top-k 64. An untracked draft
-   parser is in the worktree (`src/server/toolcall_muse.{h,cc}`, not wired, not built, not tested) - use or discard.
-2. **Planner and multi-card.** The planner and the plan test across `--prefill-backend` / `--kv-cache` / one card vs
-   `tp` (CLAUDE.md's rule), and `tp` / `pp` if the model goes on two cards.
+1. **Vision (`--vision on`).** Muse 1.5's 50-layer ViT (`model-00004-of-00004.safetensors`, `int4_affine gs=32` + `int8_symmetric gs=32`, `vision_adapter`, `vision_projection`), host `MuseGlimmerImageProcessor` (`src/vision/muse_image.{h,cc}`), GPU vision tower (`src/runtime/vision/muse_vision_tower.{h,cc}`), `MuseEngine::set_media` splicing over `<|patch|>` (id `200092`), and `b70-serve --vision on` wiring.
+2. **Docs and multi-card.** README row, `docs/03-models.md`, `docs/17-running-models.md`, and `tp` / `pp` if needed.
 
 ## Running things on this machine
 

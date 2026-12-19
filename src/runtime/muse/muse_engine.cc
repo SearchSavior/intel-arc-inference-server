@@ -900,6 +900,7 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds, 
   fence_.wait();
   if (seconds) *seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   imm_.copy(&c, ctrl_->ptr(), sizeof(Control));
+  pos_ = P;
   return c.out_token[0];
 }
 
@@ -913,6 +914,7 @@ uint32_t MuseEngine::step(uint32_t id, uint32_t pos) {
   q_.execute(list_, &fence_);
   fence_.wait();
   imm_.copy(&c, ctrl_->ptr(), sizeof(Control));
+  pos_ = pos + 1;
   return c.out_token[0];
 }
 
@@ -941,8 +943,13 @@ std::vector<uint16_t> MuseEngine::taps() {
 
 std::vector<float> MuseEngine::logits() {
   std::vector<float> v(d_.vocab);
-  imm_.copy(v.data(), logits_->ptr(), v.size() * 4);
+  read_logits(v);
   return v;
+}
+
+void MuseEngine::read_logits(std::span<float> dst) {
+  if (dst.size() < d_.vocab) throw std::out_of_range("muse: logits destination too small");
+  imm_.copy(dst.data(), logits_->ptr(), size_t(d_.vocab) * 4);
 }
 
 }  // namespace runtime::muse

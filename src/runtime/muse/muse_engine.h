@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -56,8 +57,13 @@ class MuseEngine {
   // One decode step from the device's control block (as generate's), every launch's device time added to its
   // family's row (us).
   void profile_step(std::map<std::string, double>& profile);
+  // Resets logical position to 0 for the next request.
+  void reset() { pos_ = 0; }
+  uint32_t position() const { return pos_; }
+  uint32_t max_len() const { return max_len_; }
   // The last step's soft-capped fp32 logits.
   std::vector<float> logits();
+  void read_logits(std::span<float> dst);
   // The last step's taps: bf16 [layers + 1][hidden], the embedding's row first (empty unless built with taps).
   std::vector<uint16_t> taps();
   const model::Muse15Desc& desc() const { return d_; }
@@ -92,6 +98,7 @@ class MuseEngine {
   l0::CmdList imm_;
   model::Muse15Desc d_;
   uint32_t max_len_;
+  uint32_t pos_ = 0;
   size_t weight_bytes_ = 0;
   size_t vram_used_ = 0;
   double load_seconds_ = 0.0;

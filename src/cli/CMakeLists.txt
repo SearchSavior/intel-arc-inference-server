@@ -60,7 +60,7 @@ endif()
 
 # b70-serve serves Inkling 2 Mini (src/cli/inkling2_serve.h over runtime::inkling2::Engine).
 if(TARGET b70-serve)
-  target_link_libraries(b70-serve PRIVATE b70_inkling2_runtime)
+  target_link_libraries(b70-serve PRIVATE b70_inkling2_runtime b70_muse_runtime)
 endif()
 
 # and image input (src/cli/vision_side.h, inkling_vision_side.h): the host preprocess (b70_vision) and the tower on

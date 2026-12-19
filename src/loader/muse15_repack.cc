@@ -48,12 +48,28 @@ std::vector<float> muse_rope_table(const Muse15Desc& d, uint32_t max_len) {
   std::vector<float> inv(half), t(size_t(max_len) * 2 * half);
   for (uint32_t i = 0; i < half; ++i)
     inv[i] = 1.0f / std::pow(float(d.rope_theta), float(2 * i) / float(d.head_dim));
-  for (uint32_t p = 0; p < max_len; ++p)
-    for (uint32_t i = 0; i < half; ++i) {
-      const float ang = float(p) * inv[i];
-      t[(size_t(p) * 2 + 0) * half + i] = float(std::cos(double(ang)));
-      t[(size_t(p) * 2 + 1) * half + i] = float(std::sin(double(ang)));
-    }
+  auto fill = [&](uint32_t p0, uint32_t p1) {
+    for (uint32_t p = p0; p < p1; ++p)
+      for (uint32_t i = 0; i < half; ++i) {
+        const float ang = float(p) * inv[i];
+        t[(size_t(p) * 2 + 0) * half + i] = float(std::cos(double(ang)));
+        t[(size_t(p) * 2 + 1) * half + i] = float(std::sin(double(ang)));
+      }
+  };
+  const unsigned nt = max_len >= 16384u ? std::min(8u, std::max(1u, std::thread::hardware_concurrency())) : 1u;
+  if (nt == 1u) {
+    fill(0, max_len);
+    return t;
+  }
+  const uint32_t step = (max_len + nt - 1u) / nt;
+  std::vector<std::thread> pool;
+  pool.reserve(nt - 1u);
+  for (unsigned k = 1; k < nt; ++k) {
+    const uint32_t lo = k * step, hi = std::min(max_len, lo + step);
+    if (lo < hi) pool.emplace_back(fill, lo, hi);
+  }
+  fill(0, std::min(max_len, step));
+  for (std::thread& th : pool) th.join();
   return t;
 }
 
