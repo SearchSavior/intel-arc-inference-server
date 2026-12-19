@@ -703,7 +703,8 @@ where each one first parts.
   it returns with a tensor-parallel engine. Its kernels stay, and it had no speed rows.
 - d1-Omni-2B and d1-2B are served on one card, one prompt pass a sequence with no decode, through their own decision
   routes (below).
-- Muse Glimmer 1.5 is not served yet: its CPU reference and tiny model are in `tools/oracle` (`muse_ref.py`).
+- Muse Glimmer 1.5 is served on one card (up to 1,048,576 positions) with `l0` and `l0-int8` prefill, prefix cache,
+  and `--vision on` (below).
 - Muse-Glimmer 1.0 and Agnes 3.0 Flash are not supported. A `config.json` naming `AgnesForConditionalGeneration` is
   refused by name.
 
@@ -1364,3 +1365,37 @@ hf download urakozz/d1-Omni-2B-W8A8-AutoRound          # only for --prefill-back
   `vllm:request_success_total` (`stop` when answered, `error` when the card failed), `b70:d1_questions_total`, and
   `b70:d1_requests_total{route, status}` for each of the three routes (a refused request is counted there only).
 - `b70-decode` runs only `--bench`: each length with 1 and 16 questions, the median of five passes.
+
+## Muse Glimmer 1.5
+
+Meta's dense 30B hybrid sliding/global model (`meta-models/Muse-Glimmer-1.5-30B-INT4`, `model_type: muse_glimmer`) runs
+on one B70 card with its trained QAT recipe (int4 g256 `fractional_q4` weights, per-token int8 activations, 4-bit
+interleaved K/V on the 13 global layers and bf16 rings on the 39 sliding layers):
+
+```sh
+hf download meta-models/Muse-Glimmer-1.5-30B-INT4
+
+./build/src/cli/b70-serve meta-models/Muse-Glimmer-1.5-30B-INT4
+./build/src/cli/b70-serve meta-models/Muse-Glimmer-1.5-30B-INT4 --prefill-backend l0-int8
+./build/src/cli/b70-serve meta-models/Muse-Glimmer-1.5-30B-INT4 --vision on
+./build/src/cli/b70-decode meta-models/Muse-Glimmer-1.5-30B-INT4 --bench --prefill-length 4096,32768 --tg 512
+```
+
+- **Context and memory:** 14.36 GB of text weights, 327.2 MB of fixed sliding-window rings, and 4,160 B/pos of 4-bit
+  global K/V fit the full trained 1,048,576-token context (`--max-len auto`) on a single 32 GB card (~21.1 GB total
+  including scratch).
+- **Prefill backends:** `--prefill-backend l0` (default) uses `muse_pf_gemm_fq4` for short chunks (`C <= 320`) and
+  exact `muse_dequant + pf_gemm_T0_B16_RG8` (with bf16 weight caching in spare VRAM) for longer chunks (~1,954 t/s at
+  4k, ~1,720 t/s at 32k). `--prefill-backend l0-int8` uses native group-256 W4A8 XMX DPAS (`muse_pf_gemm_w4a8`) with
+  fused int8 activation prep (~3,858 t/s at 4k, ~3,309 t/s at 32k). Add `--deterministic` with `l0-int8` to keep W4A8
+  at short chunks (`C <= 320`) so prefix-cache tail chunks match cold runs bit for bit.
+- **Prefix cache:** enabled by default (`--prefix-cache-gb auto`): snapshots hold the 39 sliding layers' last 2,047
+  rows (81.75 MB) plus 4,160 B/pos of global 4-bit K/V on the 64-position restore grid and 2,048-position block grid.
+- **Chat, reasoning and tool calls:** `server::ChatFormat::muse()` renders `chat_template.jinja` (with
+  `reasoning_effort` / `enable_thinking`), parses `<|thought|>` reasoning blocks and `<|atem:function_calls|>` tool
+  calls, and stops on EOS ids `200001` (`<|end_of_text|>`) and `200008` (`<|eot|>`).
+- **Vision:** `--vision on` loads the 50-layer quantized vision tower (~2.12 GB on card 0) and accepts image parts on
+  the `/v1/chat/completions` route. Without `--vision on`, image parts are refused with a clear message; video parts
+  are always refused.
+- **Refused flags:** `--parallel tp` / `replica`, `--max-num-seqs > 1`, `--spec mtp` / `dflash` / `lookup`,
+  `--kv-cache`, `--layers`, `--host-experts` and `--vision-min-pixels` are refused by name.

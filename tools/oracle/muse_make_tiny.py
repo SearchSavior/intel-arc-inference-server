@@ -113,6 +113,10 @@ def make_tiny(out, seed: int = 15, bf16: bool = False, layers: int = 8, window: 
         for n in NORMS:                       # zero-centred gains: 1 + w
             norm(p + n + ".weight", 0.1, 0.0)
     save_file(stored, str(out / "model.safetensors"), metadata={"format": "pt"})
+    (out / "model.safetensors.index.json").write_text(json.dumps({
+        "metadata": {"total_size": sum(t.numel() * t.element_size() for t in stored.values())},
+        "weight_map": {k: "model.safetensors" for k in stored},
+    }, indent=2) + "\n")
     return dense
 
 

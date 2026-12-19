@@ -902,26 +902,30 @@ the GEMM, and K's 4-bit groups of 32 run in the port's interleaved head_dim orde
 the release stores half-split), so in the release's order group j of K holds dims 16j..16j+15 and 64+16j..64+16j+15.
 The tiny model's query scale is the port's `43.7840518911 / sqrt(head_dim)`, which is the 30B's 3.87.
 
-Set up a CPU venv from `tools/oracle/muse_requirements.txt` (torch 2.16 from PyTorch's CPU index first). Then, from the
-repository root:
+Set up a CPU venv from `tools/oracle/muse_requirements.txt` (torch 2.16 from PyTorch's CPU index first, pinned
+`transformers==5.27.1`). Then, from the repository root:
 
 ```sh
 MUSE_ET=<executorch checkout>/examples/models/muse-glimmer python -m pytest -q tools/oracle/test_muse_ref.py
-python -m tools.oracle.muse_make_tiny $B70_DATA/oracle-out/muse15/tiny
+python -m tools.oracle.muse_make_tiny $B70_DATA/oracle-out/muse/tiny --layers 2 --real-widths
 S=<snapshot of meta-models/Muse-Glimmer-1.5-30B-INT4>
+BF16=<snapshot of meta-models/Muse-Glimmer-1.5-30B>
 python tools/oracle/muse_ref.py facts $S
-python -P tools/oracle/tokenize.py $S encode --bos tests/golden/prompts/prose.txt > $B70_DATA/oracle-out/muse15/prose.ids
-python tools/oracle/muse_ref.py run $S --prompt $B70_DATA/oracle-out/muse15/prose.ids \
-  --out $B70_DATA/oracle-out/muse15/prose.qat.bf16.golden.safetensors --gen 8
+python tools/oracle/muse_ref.py weights $S $BF16
+python tools/oracle/muse_ref.py hfcheck $S --layers 4 --gen 4
+python tools/oracle/muse_ref.py hfcheck $BF16 --layers 4 --gen 4
+B70_DATA=$HOME/b70-data PYTHON=/home/echo/venvs/muse-oracle/bin/python SNAP=$S tools/oracle/muse_golden.sh
 ```
 
-Without `MUSE_ET`, or without torchao, the two ExecuTorch tests skip and the other seven run. The tokenizer prepends BOS
-200000, so the prompts are encoded with `--bos` (prose: 43 ids). Measured 2026-12-18 on a 4-core CPU with 15 GiB of RAM:
-the prose prompt and 8 greedy ids in 1,019 s (prompt pass 134 s, about 110 s per id, mostly the layers' dequant), peak RSS
-12.9 GiB; prompt perplexity 12.07, continuation " The town had learned to live" (ids 589 13587 2064 18951 328 8123 517 2858).
-The same command on a 20-core AVX-512 CPU (torch 2.16.0+cpu, 10 threads) takes 630 s and gives perplexity 12.87 and
-" By noon the tide would turn. The" (4719 79192 290 76693 1808 4651 26 589): the bf16 GEMMs sum in another order there,
-and the first decision is close in both (here 4719 at 17.84, 589 at 17.40). Judge an engine against a golden made on the
-same machine, with the f32 judge for the rows it leaves undetermined: `--mode f32 --force` on those 8 ids picks the same
-id on 7 rows, and on row 6 its own top two (1574 at 18.033, 341 at 18.017) are 0.016 apart where both bf16 runs pick 26.
-The golden file holds `embed`, `mixer.L*`, `mlp.L*`, `resid.L*` (prompt rows), `logits` (every row), `tokens` and `nll`.
+`muse_ref.py weights` checks all 627 language-model tensors between `Muse-Glimmer-1.5-30B-INT4` (`a40eef96`) and the
+BF16 release (`4bc2b405`): 0/627 are byte-exact because the INT4 release is QAT-trained from BF16 (unquantised norms
+match to cos 0.999999 / max abs 0.03125; quantized linears match within ~0.5 quantization step, worst cos 0.977729 on
+`layers.51.self_attn.v_proj`). Both checkpoints pass `muse_ref.py hfcheck` bitwise against `transformers==5.27.1` on
+4 real layers (3 sliding + 1 global, 16 prompt ids + 4 cached decode steps).
+
+Without `MUSE_ET`, or without torchao, the two ExecuTorch tests skip and the other nine run (including `dequant.py`
+parity, window boundaries 6/8/12, and high start position `pos0 = 1,000,000`). The tokenizer prepends BOS `200000`, so
+the committed prompt id files live at `tests/golden/prompts/muse_{prose,code,cjk,long,4k,agentic}.ids` and
+`muse_golden.sh` regenerates `$B70_DATA/oracle-out/muse/qat-{bf16,f32}/{prose,code,cjk}.golden.safetensors` (`--gen
+32`). The golden file holds `embed`, `mixer.L*`, `mlp.L*`, `resid.L*` (prompt rows), `logits` (every row), `tokens`
+and `nll`.

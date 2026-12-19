@@ -880,3 +880,24 @@ patches) 173,803,520 B, 810,352,896 B in all (772.8 MiB); 65,536 patches 738,459
 - `*.qzeros` and `*.g_idx` (800 tensors, 0.202 GB): scanned in full to prove the invariants above, then dropped. They
   are constants, and uploading them would spend 0.2 GB of every token's bandwidth re-reading values the kernel
   already knows.
+
+## Muse Glimmer 1.5 loader
+
+`src/loader/muse15_layout.h` and `src/loader/muse15_repack.{h,cc}` load `meta-models/Muse-Glimmer-1.5-30B-INT4`
+(`fractional_q4`, group size 256) directly into the device's layout-0 weight representation:
+
+- **Weight repack (`q ^ 8` pre-flip):** each `[N, K/2]` byte-packed uint4 tensor (`weight_packed`) is transposed into
+  `[K/8][N]` u32 words (8 consecutive K nibbles per u32, low nibble first) with every nibble XOR'd by `0x8` into
+  two's-complement signed 4-bit so W4A8 prefill DPAS runs with zero inner-loop XORs while `gemv.cl` (`FQ4_SIGNED=1`)
+  and `muse_dequant` flip back once per word. Scales and offsets `[N, K/256]` transpose to `[K/256][N]` fp16. Per
+  layer, `q_proj|k_proj|v_proj|gate_proj` fuse into one `6656 x 8704` linear and `mlp.gate_proj|mlp.up_proj` into one
+  `6656 x 39936` linear; `embed_tokens` stays row-major `[202048][6656/2]` for row gathers.
+- **3-stage overlapped upload:** 4 `O_DIRECT` disk readers stream shards one layer ahead into aligned staging; a
+  parallel worker pool runs tiled cache-friendly transpose directly into pinned host staging; an asynchronous copy
+  engine overlaps PCIe DMA with repacking of subsequent layers (~8.5 s total cold load for 14.36 GB of text weights).
+- **Norms and RoPE:** all 4 per-layer zero-centred norms are baked to fp32 `1 + w` and packed into one contiguous
+  per-layer buffer (`4 x 6656 x 4` B); `model.language_model.norm.weight` is widened as plain fp32 `w`. The sliding
+  layers' RoPE table (`cos`, `sin` in fp32 for all 128 dims, `theta = 500000`) is computed in fp64 for `[0, max_len)`.
+- **Accounting and vision skip:** the loader cross-checks uploaded bytes against `Muse15Desc::text_weight_bytes()`
+  (`13.668 GB` read/token, `14.362 GB` total text weights) and counts skipped `model.vision_*` tensors (1,309 tensors
+  in shard 4, loaded separately by `src/runtime/vision/muse_vision.cc` only when `--vision on` is given).

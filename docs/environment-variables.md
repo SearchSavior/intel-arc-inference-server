@@ -48,6 +48,7 @@ value not listed is refused.
 | `B70_Q4_LOAD_HASH` | Qwen3.8-Flash-Next, Qwen3.8 (any load) | unset | `1` prints one line of hashes of every loaded buffer (each card's weights read back; Flash-Next's host experts and PLE table) after the load, for comparing two loader versions byte for byte. Adds up to a minute |
 | `B70_CPU_EXPERTS_AVX2` | Qwen3.8-Flash-Next (host-RAM experts computed on the CPU) | unset | `1` uses the AVX2 kernel even on a CPU with AVX-512; the startup line then says `AVX2 (forced)`. The AVX-512 kernel has not yet been tested; if output looks wrong (garbage, wrong tokens), please report it and set `B70_CPU_EXPERTS_AVX2=1` to use the AVX2 kernel |
 | `B70_Q4_PROFILE` | Qwen3.8-Flash-Next (`b70-decode --bench`) | unset | `R`: after the bench, print each launch's mean device time over R profiled replays. For probes |
+| `MUSE_W4A8` | Muse Glimmer 1.5 (`b70-decode`, `muse_golden_test`) | `0` | `1` enables the `l0-int8` W4A8 prefill path when `--prefill-backend` is not passed on the command line |
 
 ## The scripts in `tools/`
 
@@ -84,3 +85,4 @@ choice between them undetermined.
 | `B70_SPLIT_VERBOSE`, `B70_SPLIT_REFS` | `prefill_split_test` | unset | `B70_SPLIT_VERBOSE` set: also print the worst KV row per attention layer of each non-bitwise split; `B70_SPLIT_REFS=<f32>,<bf16>`: the f32 and bf16 reference files the f32 judge compares the splits against |
 | `B70_COPY_PINNED_GB`, `B70_COPY_STRESS`, ... | `copy_test` | unset | probes of large pinned host allocations and copy-engine stress, run by hand |
 | `B70_TP_LAUNCHES` | `tp_dflash_test`'s `cost` mode | unset | set: also print every launch's median on each card, and the draft and projection lists launch by launch, in `tools/probe/step_budget.py`'s line form |
+| `B70_MUSE15_TOKENIZER_JSON` | `muse15_tokenizer_test` | the snapshot's file | a `tokenizer.json` to test instead |
