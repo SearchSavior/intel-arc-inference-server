@@ -578,11 +578,13 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
   const std::string prep_s = "muse_prep_M4096_W2048_R8192", prep_g = "muse_prep_M4096_W0";
   const std::string prep_i8 = "muse_prep_M4096_I8";
   const std::string flash_s = "muse_pf_attn_Q32KV2_W2048_R8192", flash_g = "muse_pf_attn_Q32KV2_F";
-  const uint32_t H = d_.hidden, Mp = (C + 255) / 256 * 256, Mp64 = (C + 63) / 64 * 64;
+  const uint32_t H = d_.hidden, Mp = (C + 255) / 256 * 256, Mp128 = (C + 127) / 128 * 128,
+                 Mp64 = (C + 63) / 64 * 64;
   // Short chunks (C <= 320): direct on-the-fly FQ4 GEMM (zero dequant, zero pf_w_).
   // Long chunks (C > 320): opt-in W4A8 (366.9 TIOP/s i8_i4_k32, zero dequant) or exact muse_dequant + pf_gemm_T0_B16_RG8.
   const bool direct_fq4 = (C <= 320);
   const bool use_w4a8 = !direct_fq4 && pf_w4a8_;
+  const uint32_t Mp_i8 = Mp128;
   auto norm_at = [&](uint32_t l, int j) { return static_cast<char*>(layers_[l].norms->ptr()) + size_t(j) * H * 4; };
   auto linear = [&](Linear& w, uint32_t lda, const std::string& name) {
     if (direct_fq4) {
@@ -611,11 +613,11 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
       gm.arg_ptr(4, w.scale->ptr());
       gm.arg_ptr(5, w.offset->ptr());
       gm.arg_ptr(6, pf_part_->ptr());
-      gm.arg(7, Mp);
+      gm.arg(7, Mp_i8);
       gm.arg(8, w.K);
       gm.arg(9, w.N);
       gm.arg(10, w.N);
-      launch(gm, "gemm " + name, Mp / 256, w.N / 128);
+      launch(gm, "gemm " + name, Mp_i8 / 128, w.N / 256);
       return;
     }
     void* w_ptr = w.bf16_w ? w.bf16_w->ptr() : pf_w_->ptr();
@@ -663,7 +665,7 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
     nq.arg_ptr(2, pf_xq_i8_->ptr());
     nq.arg_ptr(3, pf_xs_->ptr());
     nq.arg_ptr(4, pf_xsum_->ptr());
-    nq.arg(5, Mp);
+    nq.arg(5, Mp_i8);
   } else {
     nq.arg_ptr(2, pf_xq_->ptr());
   }
@@ -720,7 +722,7 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
       gq.arg_ptr(3, pf_xq_i8_->ptr());
       gq.arg_ptr(4, pf_xs_->ptr());
       gq.arg_ptr(5, pf_xsum_->ptr());
-      gq.arg(6, Mp);
+      gq.arg(6, Mp_i8);
     } else {
       gq.arg_ptr(3, pf_xq_->ptr());
     }
@@ -737,7 +739,7 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
       pa.arg_ptr(5, pf_xq_i8_->ptr());
       pa.arg_ptr(6, pf_xs_->ptr());
       pa.arg_ptr(7, pf_xsum_->ptr());
-      pa.arg(8, Mp);
+      pa.arg(8, Mp_i8);
     } else {
       pa.arg_ptr(5, pf_xq_->ptr());
     }
@@ -751,7 +753,7 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
       sw.arg_ptr(2, pf_xq_i8_->ptr());
       sw.arg_ptr(3, pf_xs_->ptr());
       sw.arg_ptr(4, pf_xsum_->ptr());
-      sw.arg(5, Mp);
+      sw.arg(5, Mp_i8);
     } else {
       sw.arg_ptr(2, pf_xq_->ptr());
     }
@@ -769,7 +771,7 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
       pa2.arg_ptr(5, pf_xq_i8_->ptr());
       pa2.arg_ptr(6, pf_xs_->ptr());
       pa2.arg_ptr(7, pf_xsum_->ptr());
-      pa2.arg(8, Mp);
+      pa2.arg(8, Mp_i8);
     } else {
       pa2.arg_ptr(5, pf_xq_->ptr());
     }

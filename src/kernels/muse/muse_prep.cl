@@ -757,7 +757,7 @@ __attribute__((reqd_work_group_size(256, 1, 1)))
 __kernel void muse_dequant(__global const uint* restrict codes, __global const half* restrict scale,
                            __global const half* restrict offset, __global ushort* restrict w, uint K, uint N) {
   const uint n = get_global_id(0), r = get_global_id(1);
-  const uint word = codes[(size_t)r * N + n];
+  const uint word = codes[(size_t)r * N + n] ^ 0x88888888u;
   const size_t g = (size_t)(r >> 5) * N + n;
   const float s = vload_half(g, scale), o = vload_half(g, offset);
 #pragma unroll

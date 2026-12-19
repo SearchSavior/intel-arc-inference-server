@@ -1,31 +1,36 @@
 // muse_pf_gemm_w4a8.cl - Muse Glimmer 1.5's native group-256 W4A8 prefill GEMM using Battlemage's 366.90 TIOP/s
-// mixed int8 x s4 k32 DPAS directly on layout-0 packed FQ4 weights (zero muse_dequant, zero bf16 weight buffer):
+// mixed int8 x s4 k32 DPAS directly on pre-flipped signed layout-0 FQ4 weights (zero inner-loop xors, zero
+// muse_dequant, zero bf16 weight buffer):
 //
-//   C[m][n] bf16 = rne(xs[m] * sum_{g=0}^{K/256-1} ( (sum_{k in g} xq[m][k] * (q[k][n] - 8)
+//   C[m][n] bf16 = rne(xs[m] * sum_{g=0}^{K/256-1} ( (sum_{k in g} xq[m][k] * s4[k][n]
 //                                                     + xsum[g][m] * (o[g][n] + 8)) * s[g][n] ))
 //
 // Inputs produced directly by muse_prep.cl (OUT_I8=1):
 //   xq16   int8 [M][K] viewed as ushort [M][K/2]
 //   xs     fp32 [M]
 //   xsum   fp32 [K/256][M] (transposed so each sub-group's 32 rows load in one intel_sub_group_block_read2)
-// Grid (M / 256, N / 128), WG 512 (32 SGs: 8m x 4n), 256 GRF, zero SLM, RASTER_G=8 grouped 2D raster.
-// 64 DPAS (8 per accumulator) per 256-k group rescale; xs[m] hoisted to epilogue; C_BF16 packed 32b block stores.
+//   qw     u32 [K/8][N] holding two's-complement signed 4-bit nibbles (q ^ 8, pre-flipped at repack time)
+//
+// WG 128 x 256 (32 SGs: 4m x 8n, SG 32m x 32n, NA=4, NB=2): balanced 8 KB A + 8 KB B per 64-k sub-tile
+// (8x L1 reuse on A), RASTER_G=8 square 1024 x 1024 wave in L2, 256 GRF, zero SLM, zero WG barriers, 64 DPAS
+// (8 per accumulator) per 256-k group rescale with offset/scale folds interleaved behind XMX DPAS.
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 
+#ifndef RASTER_G
+#define RASTER_G 8
+#endif
+
 #define SG 16
-#define WG_M 256
-#define WG_N 128
+#define WG_M 128
+#define WG_N 256
 #define SG_M 32
 #define SG_N 32
 #define NA 4
 #define NB 2
 #define GROUP 256
 #define SUB 64
-#ifndef RASTER_G
-#define RASTER_G 8
-#endif
 
 #include "bf16.h"
 #define rne_bf16(x) intel_convert_bfloat16_as_ushort(x)
@@ -36,7 +41,7 @@ __kernel void muse_pf_gemm_w4a8(__global const ushort* restrict xq16, __global c
                                 __global const float* restrict xsum, __global const uint* restrict qw,
                                 __global const half* restrict wscale, __global const half* restrict woffset,
                                 __global ushort* restrict C, uint M, uint K, uint N, uint ldc) {
-  // Grouped 2D raster (RASTER_G=8): a 32-WG wave holds 8 M-tiles (2048 rows) x 4 N-tiles (512 cols) inside L2.
+  // Grouped 2D raster (RASTER_G=8): a 32-WG wave holds 8 M-tiles (1024 rows) x 4 N-tiles (1024 cols) inside L2.
   const uint wid = (uint)get_group_id(0) + (uint)get_num_groups(0) * (uint)get_group_id(1);
   const uint nn = (uint)get_num_groups(1), nm = (uint)get_num_groups(0);
   const uint g0 = wid / ((uint)RASTER_G * nn) * (uint)RASTER_G;
@@ -46,8 +51,8 @@ __kernel void muse_pf_gemm_w4a8(__global const ushort* restrict xq16, __global c
   const uint n0 = (t / gm) * WG_N;
 
   const uint s = get_sub_group_id();      // 0..31
-  const uint sm = s >> 2;                 // 0..7
-  const uint sn = s & 3u;                 // 0..3
+  const uint sm = s >> 3;                 // 0..3
+  const uint sn = s & 7u;                 // 0..7
   const uint mb = m0 + SG_M * sm;
   const uint nb = n0 + SG_N * sn;
 
@@ -63,19 +68,27 @@ __kernel void muse_pf_gemm_w4a8(__global const ushort* restrict xq16, __global c
 #pragma unroll
     for (int b = 0; b < NB; ++b) accf[a][b] = (float8)(0.0f);
 
+#define W4A8_PREFETCH(kpf_val)                                                                          \
+  do {                                                                                                  \
+    const int kpf = (int)(kpf_val);                                                                     \
+    if (s < 16u)                                                                                        \
+      intel_sub_group_2d_block_prefetch_16b_8r16x2c((__global void*)xq16, x_w, x_h, x_p,                \
+                                                    (int2)(kpf / 2, (int)(m0 + 8u * s)));               \
+    intel_sub_group_2d_block_prefetch_32b_4r16x1c(                                                      \
+        (__global void*)qw, q_w, q_h, q_p,                                                              \
+        (int2)((int)(n0 + 16u * (s >> 1)), kpf / 8 + 4 * (int)(s & 1u)));                               \
+  } while (0)
+
+#define W4A8_SHUF8(src, base)                                                                         \
+  (float8)(intel_sub_group_shuffle((src), (base) + 0), intel_sub_group_shuffle((src), (base) + 1),    \
+           intel_sub_group_shuffle((src), (base) + 2), intel_sub_group_shuffle((src), (base) + 3),    \
+           intel_sub_group_shuffle((src), (base) + 4), intel_sub_group_shuffle((src), (base) + 5),    \
+           intel_sub_group_shuffle((src), (base) + 6), intel_sub_group_shuffle((src), (base) + 7))
+
 #pragma unroll
-  for (uint pf = 0; pf < 2u; ++pf) {
-    const int kpf = (int)(pf * SUB);
-    intel_sub_group_2d_block_prefetch_16b_8r16x2c((__global void*)xq16, x_w, x_h, x_p,
-                                                  (int2)(kpf / 2, (int)(m0 + 8u * s)));
-    if (s < 16u)
-      intel_sub_group_2d_block_prefetch_32b_4r16x1c(
-          (__global void*)qw, q_w, q_h, q_p,
-          (int2)((int)(n0 + 16u * (s >> 1)), kpf / 8 + 4 * (int)(s & 1u)));
-  }
+  for (uint pf = 0; pf < 2u; ++pf) W4A8_PREFETCH(pf * SUB);
 
   for (uint g = 0; g < G; ++g) {
-    intel_work_group_barrier_arrive(CLK_LOCAL_MEM_FENCE);
     int8 acci[NA][NB];
 #pragma unroll
     for (int a = 0; a < NA; ++a)
@@ -94,22 +107,13 @@ __kernel void muse_pf_gemm_w4a8(__global const ushort* restrict xq16, __global c
       ushort afrag[64];
       intel_sub_group_2d_block_read_16b_32r16x2c((__global void*)xq16, x_w, x_h, x_p,
                                                  (int2)((int)(k0 / 2u), (int)mb), afrag);
-
       uint wv[NB][8];
 #pragma unroll
       for (int b = 0; b < NB; ++b)
         intel_sub_group_2d_block_read_32b_8r16x1c((__global void*)qw, q_w, q_h, q_p,
                                                   (int2)((int)(nb + 16u * (uint)b), (int)(k0 / 8u)), wv[b]);
 
-      if (st + 2u < NSUB) {
-        const int kpf = (int)((st + 2u) * SUB);
-        intel_sub_group_2d_block_prefetch_16b_8r16x2c((__global void*)xq16, x_w, x_h, x_p,
-                                                      (int2)(kpf / 2, (int)(m0 + 8u * s)));
-        if (s < 16u)
-          intel_sub_group_2d_block_prefetch_32b_4r16x1c(
-              (__global void*)qw, q_w, q_h, q_p,
-              (int2)((int)(n0 + 16u * (s >> 1)), kpf / 8 + 4 * (int)(s & 1u)));
-      }
+      if (st + 2u < NSUB) W4A8_PREFETCH((st + 2u) * SUB);
 
       // Issue group metadata loads before sub=3's 16 DPAS so memory latency hides behind XMX execution.
       if (sub == 3u) {
@@ -132,7 +136,7 @@ __kernel void muse_pf_gemm_w4a8(__global const ushort* restrict xq16, __global c
         for (int a = 0; a < NA; ++a) af[a] = as_short8(vload8(0, afrag + (uint)(ks * 32 + 8 * a)));
 #pragma unroll
         for (int b = 0; b < NB; ++b) {
-          const int4 bv = as_int4(vload4(0, wv[b] + (uint)(4 * ks)) ^ (uint4)(0x88888888u));
+          const int4 bv = as_int4(vload4(0, wv[b] + (uint)(4 * ks)));
 #pragma unroll
           for (int a = 0; a < NA; ++a) acci[a][b] = intel_sub_group_i8_i4_matrix_mad_k32(af[a], bv, acci[a][b]);
         }
@@ -140,16 +144,7 @@ __kernel void muse_pf_gemm_w4a8(__global const ushort* restrict xq16, __global c
     }
 
     // Group-256 boundary rescale with fractional offset: accf += xsum[g][m] * ((o + 8) * s) + acci * s.
-#define W4A8_SHUF8(src, base)                                                                         \
-  (float8)(intel_sub_group_shuffle((src), (base) + 0), intel_sub_group_shuffle((src), (base) + 1),    \
-           intel_sub_group_shuffle((src), (base) + 2), intel_sub_group_shuffle((src), (base) + 3),    \
-           intel_sub_group_shuffle((src), (base) + 4), intel_sub_group_shuffle((src), (base) + 5),    \
-           intel_sub_group_shuffle((src), (base) + 6), intel_sub_group_shuffle((src), (base) + 7))
-    const float8 smg0 = W4A8_SHUF8(xs0, 0);
-    const float8 smg1 = W4A8_SHUF8(xs0, 8);
-    const float8 smg2 = W4A8_SHUF8(xs1, 0);
-    const float8 smg3 = W4A8_SHUF8(xs1, 8);
-    const float8 smg[NA] = {smg0, smg1, smg2, smg3};
+    const float8 smg[NA] = {W4A8_SHUF8(xs0, 0), W4A8_SHUF8(xs0, 8), W4A8_SHUF8(xs1, 0), W4A8_SHUF8(xs1, 8)};
 #pragma unroll
     for (int a = 0; a < NA; ++a) {
 #pragma unroll
@@ -158,7 +153,6 @@ __kernel void muse_pf_gemm_w4a8(__global const ushort* restrict xq16, __global c
         accf[a][b] = fma(convert_float8(acci[a][b]), (float8)(wsc[b]), accf[a][b]);
       }
     }
-    intel_work_group_barrier_wait(CLK_LOCAL_MEM_FENCE);
   }
 
   // Epilogue: apply per-token activation scale xs[m] once (1 block read for all 32 rows) and store C_BF16.
@@ -185,4 +179,5 @@ __kernel void muse_pf_gemm_w4a8(__global const ushort* restrict xq16, __global c
   }
 #undef W4A8_B16_ROW
 #undef W4A8_SHUF8
+#undef W4A8_PREFETCH
 }

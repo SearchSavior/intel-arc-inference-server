@@ -137,7 +137,7 @@ void check_linear(const loader::SafetensorsSet& set, const std::string& prefix, 
     CHECK_EQ(s.K, K);
     for (uint32_t n = 0; n < s.N; ++n)
       for (uint32_t k = 0; k < K; ++k) {
-        const uint32_t q = (out.codes[size_t(k / 8) * N + n0 + n] >> (4 * (k % 8))) & 0xFu;
+        const uint32_t q = ((out.codes[size_t(k / 8) * N + n0 + n] >> (4 * (k % 8))) & 0xFu) ^ 8u;
         same(q, s.code(n, k), prefix + part + " code", n, k);
       }
     for (uint32_t n = 0; n < s.N; ++n)

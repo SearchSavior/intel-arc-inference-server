@@ -67,6 +67,10 @@
 #ifndef GEMV_FQ4
 #define GEMV_FQ4 0
 #endif
+// FQ4_SIGNED 1 (with GEMV_FQ4): codes are stored pre-flipped (q ^ 8, two's complement s4) for zero-xor W4A8 DPAS.
+#ifndef FQ4_SIGNED
+#define FQ4_SIGNED 0
+#endif
 // GEMV_NCOL 2 (layout 0, M=1..8, GEMV_KSL 1): each sub-group owns two 16-column tiles (SG_PER_WG 2 -> still 64
 // columns per work-group, grid unchanged), sharing each 64-k group's activation loads/conversions and interleaving
 // two independent FMA chains per lane. Bitwise the GEMV_NCOL 1 form.
@@ -209,6 +213,9 @@ inline float fq4w(uint q, float o, float s) {
   return as_float((uint)intel_convert_bfloat16_as_ushort(((float)q + o) * s) << 16);
 }
 inline float dot8_ex(uint word, ushort8 xv, float o, float s) {
+#if FQ4_SIGNED
+  word ^= 0x88888888u;
+#endif
   float a = 0.f;
   a += fq4w((word      ) & 0xFu, o, s) * bf16f(xv.s0);
   a += fq4w((word >>  4) & 0xFu, o, s) * bf16f(xv.s1);
@@ -228,6 +235,9 @@ inline float dot8_ex(uint word, ushort8 xv, float o, float s) {
 #define XB(i) sub_group_broadcast(xf[(i) & 3], 2 * j + (i) / 4)
 #if GEMV_FQ4
 inline float dot8_xb(uint word, const float* xf, const int j, float o, float s) {
+#if FQ4_SIGNED
+  word ^= 0x88888888u;
+#endif
   float a = 0.f;
   a += fq4w((word      ) & 0xFu, o, s) * XB(0);
   a += fq4w((word >>  4) & 0xFu, o, s) * XB(1);

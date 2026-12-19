@@ -139,7 +139,8 @@ void muse_repack_rows_into(const common::Fq4Packed& part, uint32_t N, uint32_t n
             for (uint32_t r = 0; r < rlen; ++r) {
               uint32_t v;
               std::memcpy(&v, src + size_t(r) * 4, 4);
-              ctile[r][n] = v;
+              // Pre-flip nibble sign bits (u4 -> s4) so W4A8 i8_i4_k32 DPAS consumes codes with zero inner-loop xors.
+              ctile[r][n] = v ^ 0x88888888u;
             }
           }
           for (uint32_t r = 0; r < rlen; ++r)

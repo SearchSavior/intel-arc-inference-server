@@ -686,7 +686,7 @@ int main() {
       gw.arg(8, K);
       gw.arg(9, N);
       gw.arg(10, N);
-      dev.run(gw, M / 256, N / 128);
+      dev.run(gw, M / 128, N / 256);
       const std::vector<uint16_t> got = dev.down<uint16_t>(d_out, size_t(M) * N);
       size_t off1 = 0, off_any = 0;
       for (uint32_t m = 0; m < M; ++m) {
@@ -696,7 +696,7 @@ int main() {
             int dot = 0;
             for (uint32_t j = 0; j < 256; ++j) {
               const uint32_t k = g * 256 + j;
-              const int q = int((codes[size_t(k / 8) * N + n] >> ((k % 8) * 4)) & 0xFu) - 8;
+              const int q = int(((codes[size_t(k / 8) * N + n] >> ((k % 8) * 4)) & 0xFu) ^ 8u) - 8;
               dot += int(xq[size_t(m) * K + k]) * q;
             }
             const float s = common::f16_to_f32(sc[size_t(g) * N + n]);

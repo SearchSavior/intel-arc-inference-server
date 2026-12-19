@@ -132,12 +132,12 @@ foreach(_shape IN LISTS B70_MUSE_GEMV_SHAPES)
         list(APPEND _extra GEMV_AHEAD=2)
       endif()
       add_ocloc_kernel(gemv_fq4_M1_K${_k}_N${_n}_S${_s} SOURCE ${GEMV_CL}
-                       DEFINES M=1 K=${_k} N=${_n} S=${_s} LAYOUT=0 GEMV_FQ4=1 GEMV_XBCAST=1 ${_extra})
+                       DEFINES M=1 K=${_k} N=${_n} S=${_s} LAYOUT=0 GEMV_FQ4=1 FQ4_SIGNED=1 GEMV_XBCAST=1 ${_extra})
       list(APPEND B70_MUSE_GEMV_KERNELS kernel_gemv_fq4_M1_K${_k}_N${_n}_S${_s})
       if((_k EQUAL 6656 AND _n EQUAL 39936 AND _s EQUAL 1) OR (_k EQUAL 6656 AND _n EQUAL 202048 AND _s EQUAL 4))
         add_ocloc_kernel(gemv_fq4_nc2_M1_K${_k}_N${_n}_S${_s} SOURCE ${GEMV_CL}
-                         DEFINES M=1 K=${_k} N=${_n} S=${_s} LAYOUT=0 GEMV_FQ4=1 GEMV_XBCAST=1 GEMV_BLOCK2D=8
-                                 GEMV_AHEAD=2 GEMV_NCOL=2)
+                         DEFINES M=1 K=${_k} N=${_n} S=${_s} LAYOUT=0 GEMV_FQ4=1 FQ4_SIGNED=1 GEMV_XBCAST=1
+                                 GEMV_BLOCK2D=8 GEMV_AHEAD=2 GEMV_NCOL=2)
         list(APPEND B70_MUSE_GEMV_KERNELS kernel_gemv_fq4_nc2_M1_K${_k}_N${_n}_S${_s})
       endif()
     endif()

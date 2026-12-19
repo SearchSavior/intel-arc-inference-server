@@ -63,6 +63,8 @@ inline void load_group(__global const uint* QW, __global const half* SC, __globa
                        uint g, uint n, __private uint* w, __private float* scale, __private float* off) {
   intel_sub_group_2d_block_read_32b_8r16x1c((__global void*)QW, (int)(N * 4u), (int)(K / 8u), (int)(N * 4u),
                                             (int2)((int)n, (int)(g * 8u)), w);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) w[i] ^= 0x88888888u;
   const size_t qg = (size_t)(g >> 2) * N + n;
   *scale = (float)as_half(intel_sub_group_block_read_us((__global const ushort*)SC + qg));
   *off = (float)as_half(intel_sub_group_block_read_us((__global const ushort*)OF + qg));
