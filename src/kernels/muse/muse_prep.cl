@@ -28,6 +28,8 @@
 //   muse_head(part, ns, logits)                           grid (VOCAB / 256, M), WG 256   the soft-capped logits
 //   muse_dequant(codes, scale, offset, w, K, N)           grid (N / 256, K / 8), WG 256   a linear's bf16 weights
 //                                                                               [K][N] for the prompt pass's GEMM
+//   muse_kv_widen(kc, vc, kv_so, wk, wv, depth)           grid (ceil(depth/16), KV_HEADS), WG 256  one-pass 4-bit -> bf16
+//                                                                               widen of a global layer's K/V cache
 //   muse_silu_table(tab) / muse_sig_table(tab)            grid (256, 1), WG 256  one-time 65536-entry LUTs over bf16
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
@@ -613,3 +615,34 @@ __kernel void muse_sig_table(__global ushort* restrict tab) {
   const uint h = get_global_id(0);
   tab[h] = rne_bf16(sigmoid_f(bf16f((ushort)h)));
 }
+
+#if WINDOW == 0
+// One-pass widen of a global layer's packed 4-bit K/V cache [0..depth) (320 B/pos) into reusable bf16 scratch
+// [depth][KV_HEADS][128] (1 KiB/pos) so prompt-pass flash attention runs the zero-SLM bf16 path once per layer.
+// Grid: (ceil(depth / 16), KV_HEADS, 1), WG 256 (16 SIMD16 sub-groups = 16 rows, 16 lanes = 16 u32 words / row).
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void muse_kv_widen(__global const uint* restrict kc, __global const uint* restrict vc,
+                            __global const uint* restrict kv_so, __global ushort* restrict wk,
+                            __global ushort* restrict wv, uint depth) {
+  const uint row = get_group_id(0) * 16u + get_sub_group_id();
+  if (row >= depth) return;
+  const uint j = get_group_id(1), l = get_sub_group_local_id();
+  const size_t base = (size_t)row * KV_HEADS + j;
+  const uint kw = kc[base * 16u + l];
+  const uint kso = kv_so[base * 8u + ((l >> 1) & 3u)];
+  const float ks = (float)as_half((ushort)(kso & 0xFFFFu)), ko = (float)as_half((ushort)(kso >> 16));
+  ushort ko8[8];
+#pragma unroll
+  for (uint i = 0; i < 8u; ++i) ko8[i] = rne_bf16(((float)((kw >> (4u * i)) & 0xFu) + ko) * ks);
+  vstore8(vload8(0, ko8), 0, wk + base * HD + l * 8u);
+
+  const uint vw = vc[base * 16u + l];
+  const uint vso = kv_so[base * 8u + 4u + (l >> 2)];
+  const float vs = (float)as_half((ushort)(vso & 0xFFFFu)), vo = (float)as_half((ushort)(vso >> 16));
+  ushort vo8[8];
+#pragma unroll
+  for (uint i = 0; i < 8u; ++i) vo8[i] = rne_bf16(((float)((vw >> (4u * i)) & 0xFu) + vo) * vs);
+  vstore8(vload8(0, vo8), 0, wv + base * HD + l * 8u);
+}
+#endif

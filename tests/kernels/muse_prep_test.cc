@@ -324,6 +324,22 @@ int main() {
         }
         same16(uk, wk, "k (packed 4-bit)");
         same16(uv, wv, "v (packed 4-bit)");
+        // Also verify muse_kv_widen reproduces the exact same bf16 row on the card.
+        void* d_wk = dev.zeros(kv_rows * KVN * 2);
+        void* d_wv = dev.zeros(kv_rows * KVN * 2);
+        l0::Kernel wd = mod.kernel("muse_kv_widen");
+        wd.group_size(256);
+        wd.arg_ptr(0, d_k);
+        wd.arg_ptr(1, d_v);
+        wd.arg_ptr(2, d_so);
+        wd.arg_ptr(3, d_wk);
+        wd.arg_ptr(4, d_wv);
+        wd.arg(5, uint32_t(kv_rows));
+        dev.run(wd, (uint32_t(kv_rows) + 15) / 16, KVH);
+        const std::vector<uint16_t> gwk = dev.down<uint16_t>(d_wk, kv_rows * KVN);
+        const std::vector<uint16_t> gwv = dev.down<uint16_t>(d_wv, kv_rows * KVN);
+        same16(std::vector<uint16_t>(gwk.begin() + row * KVN, gwk.begin() + (row + 1) * KVN), wk, "k (widen)");
+        same16(std::vector<uint16_t>(gwv.begin() + row * KVN, gwv.begin() + (row + 1) * KVN), wv, "v (widen)");
       }
       same16(dev.down<uint16_t>(d_g, QN), wg, "gate");
     }

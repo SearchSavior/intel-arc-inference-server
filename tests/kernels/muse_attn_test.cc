@@ -284,44 +284,22 @@ int main() {
     std::vector<uint16_t> kc(size_t(rows) * KVH * HD), vc(kc.size());
     for (auto& x : kc) x = common::f32_to_bf16(nd(rng));
     for (auto& x : vc) x = common::f32_to_bf16(nd(rng));
-    if (!c.sliding) {
-      std::fill(kc.begin(), kc.begin() + KVH * HD, uint16_t(0));
-      std::fill(vc.begin(), vc.begin() + KVH * HD, uint16_t(0));
-    }
-    PackedKv pk;
-    if (!c.sliding) pk = pack_global_kv(rows, kc, vc);
     auto row_of = [&](uint32_t p) { return c.sliding ? p & (RING - 1) : p; };
 
-    l0::Mem d_q(ctx, l0::MemKind::Device, qv.size() * 2),
-        d_k(ctx, l0::MemKind::Device, c.sliding ? kc.size() * 2 : pk.k.size() * 4),
-        d_v(ctx, l0::MemKind::Device, c.sliding ? vc.size() * 2 : pk.v.size() * 4),
-        d_so(ctx, l0::MemKind::Device, c.sliding ? 4 : pk.so.size() * 4),
-        d_out(ctx, l0::MemKind::Device, size_t(C) * QH * HD * 2);
+    l0::Mem d_q(ctx, l0::MemKind::Device, qv.size() * 2), d_k(ctx, l0::MemKind::Device, kc.size() * 2),
+        d_v(ctx, l0::MemKind::Device, vc.size() * 2), d_out(ctx, l0::MemKind::Device, size_t(C) * QH * HD * 2);
     imm.copy(d_q.ptr(), qv.data(), qv.size() * 2);
-    if (c.sliding) {
-      imm.copy(d_k.ptr(), kc.data(), kc.size() * 2);
-      imm.copy(d_v.ptr(), vc.data(), vc.size() * 2);
-    } else {
-      imm.copy(d_k.ptr(), pk.k.data(), pk.k.size() * 4);
-      imm.copy(d_v.ptr(), pk.v.data(), pk.v.size() * 4);
-      imm.copy(d_so.ptr(), pk.so.data(), pk.so.size() * 4);
-    }
+    imm.copy(d_k.ptr(), kc.data(), kc.size() * 2);
+    imm.copy(d_v.ptr(), vc.data(), vc.size() * 2);
     l0::Module mod(ctx, kernels::path(bin));
     l0::Kernel fa = mod.kernel("muse_pf_flash_attn");
     fa.group_size(128);
     fa.arg_ptr(0, d_q.ptr());
     fa.arg_ptr(1, d_k.ptr());
     fa.arg_ptr(2, d_v.ptr());
-    if (c.sliding) {
-      fa.arg_ptr(3, d_out.ptr());
-      fa.arg(4, c.pos);
-      fa.arg(5, C);
-    } else {
-      fa.arg_ptr(3, d_so.ptr());
-      fa.arg_ptr(4, d_out.ptr());
-      fa.arg(5, c.pos);
-      fa.arg(6, C);
-    }
+    fa.arg_ptr(3, d_out.ptr());
+    fa.arg(4, c.pos);
+    fa.arg(5, C);
     l0::CmdList list = l0::CmdList::regular(ctx);
     list.launch(fa, (C + 3) / 4, KVH, 1);
     list.close();

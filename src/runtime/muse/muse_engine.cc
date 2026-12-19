@@ -657,23 +657,33 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
     ap.arg_ptr(6, ly.v->ptr());
     ap.arg_ptr(7, pf_g_->ptr());
     launch(ap, "attn prep", 2 * d_.q_heads + 2 * d_.kv_heads, C);
-    // muse_pf_flash_attn(q, kv_k, kv_v, [kv_so,] out, pos, C): grid (ceil(C / 4), kv heads, 1), 128 work-items (8 SGs)
-    l0::Kernel& fa = kernel(sl ? flash_s : flash_g, "muse_pf_flash_attn");
-    fa.group_size(128);
-    fa.arg_ptr(0, pf_q_->ptr());
-    fa.arg_ptr(1, ly.k->ptr());
-    fa.arg_ptr(2, ly.v->ptr());
-    if (sl) {
-      fa.arg_ptr(3, pf_attn_->ptr());
-      fa.arg(4, pos);
-      fa.arg(5, C);
-    } else {
-      fa.arg_ptr(3, ly.kv_so->ptr());
-      fa.arg_ptr(4, pf_attn_->ptr());
-      fa.arg(5, pos);
-      fa.arg(6, C);
+    if (!sl) {
+      // One-pass widen of this global layer's packed 4-bit K/V [0..pos+C) into reusable bf16 scratch (1 KiB/pos).
+      const uint32_t depth = pos + C;
+      l0::Kernel& wd = kernel(prep_g, "muse_kv_widen");
+      wd.group_size(256);
+      wd.arg_ptr(0, ly.k->ptr());
+      wd.arg_ptr(1, ly.v->ptr());
+      wd.arg_ptr(2, ly.kv_so->ptr());
+      wd.arg_ptr(3, pf_wk_->ptr());
+      wd.arg_ptr(4, pf_wv_->ptr());
+      wd.arg(5, depth);
+      launch(wd, "kv widen", (depth + 15) / 16, d_.kv_heads, 1);
     }
-    launch(fa, sl ? "flash sliding" : "flash global", (C + 3) / 4, d_.kv_heads, 1);
+    // muse_pf_flash_attn(q, kv_k, kv_v, out, pos, C): split global layers into 2048-row sub-launches to keep L2 hot.
+    const uint32_t sub_rows = sl ? C : 2048u;
+    for (uint32_t r0 = 0; r0 < C; r0 += sub_rows) {
+      const uint32_t rc = std::min(sub_rows, C - r0);
+      l0::Kernel& fa = kernel(sl ? flash_s : flash_g, "muse_pf_flash_attn");
+      fa.group_size(128);
+      fa.arg_ptr(0, static_cast<char*>(pf_q_->ptr()) + size_t(r0) * d_.q_n() * 2);
+      fa.arg_ptr(1, sl ? ly.k->ptr() : pf_wk_->ptr());
+      fa.arg_ptr(2, sl ? ly.v->ptr() : pf_wv_->ptr());
+      fa.arg_ptr(3, static_cast<char*>(pf_attn_->ptr()) + size_t(r0) * d_.q_n() * 2);
+      fa.arg(4, pos + r0);
+      fa.arg(5, rc);
+      launch(fa, sl ? "flash sliding" : "flash global", (rc + 3) / 4, d_.kv_heads, 1);
+    }
     l0::Kernel& gq = kernel(prep_s, "muse_gate_q_tab");
     gq.group_size(512);
     gq.arg_ptr(0, pf_attn_->ptr());
@@ -717,6 +727,8 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds, 
     pf_q_ = up(nullptr, size_t(kPfC) * d_.q_n() * 2);
     pf_g_ = up(nullptr, size_t(kPfC) * d_.q_n() * 2);
     pf_attn_ = up(nullptr, size_t(kPfC) * d_.q_n() * 2);
+    pf_wk_ = up(nullptr, size_t(max_len_) * d_.kv_n() * 2);
+    pf_wv_ = up(nullptr, size_t(max_len_) * d_.kv_n() * 2);
     pf_silu_tab_ = up(nullptr, 65536 * 4);
     pf_sig_tab_ = up(nullptr, 65536 * 2);
     {
