@@ -600,6 +600,122 @@ int main() {
       same16(dev.down<uint16_t>(d_got, size_t(M) * N), dev.down<uint16_t>(d_ref, size_t(M) * N),
              "pf_gemm_fq4 (against dequant + pf_gemm_T0_B16)");
     }
+
+    // --- fused OUT_I8=1 prep (muse_prep_M4096_I8) + native group-256 W4A8 GEMM (muse_pf_gemm_w4a8_RG8)
+    {
+      l0::Module i8mod(dev.ctx, kernels::path("muse_prep_M4096_I8"));
+      const uint32_t C = 5, Mp = 256;
+      const std::vector<uint16_t> h = bf(normal(size_t(C) * H, 1.0f));
+      std::vector<float> gn = normal(H, 1.0f);
+      for (auto& v : gn) v = rf(v);
+      void* d_xq = dev.zeros(size_t(Mp) * H);
+      void* d_xs = dev.zeros(size_t(Mp) * 4);
+      void* d_xsum = dev.zeros(size_t(H / 256) * Mp * 4);
+      l0::Kernel kn = i8mod.kernel("muse_norm_q");
+      kn.group_size(512);
+      kn.arg_ptr(0, dev.up(h));
+      kn.arg_ptr(1, dev.up(gn));
+      kn.arg_ptr(2, d_xq);
+      kn.arg_ptr(3, d_xs);
+      kn.arg_ptr(4, d_xsum);
+      kn.arg(5, Mp);
+      dev.run(kn, 1, C);
+      const std::vector<int8_t> gq = dev.down<int8_t>(d_xq, size_t(Mp) * H);
+      const std::vector<float> gs = dev.down<float>(d_xs, Mp);
+      const std::vector<float> gsum = dev.down<float>(d_xsum, size_t(H / 256) * Mp);
+      size_t diff_q = 0, diff_s = 0, diff_sum = 0;
+      for (uint32_t m = 0; m < C; ++m) {
+        std::vector<float> row(H);
+        for (uint32_t k = 0; k < H; ++k) row[k] = bf16_to_f32(h[size_t(m) * H + k]);
+        const float r = rstd_of(row, 512, RMS_EPS);
+        float am = 0.0f;
+        for (uint32_t k = 0; k < H; ++k) {
+          row[k] = rf(row[k] * r * gn[k]);
+          am = std::max(am, std::fabs(row[k]));
+        }
+        const float sq = common::f16_to_f32(common::f32_to_f16_rne(std::max(am * (1.0f / 127.0f), 0x1p-24f)));
+        if (gs[m] != sq) ++diff_s;
+        for (uint32_t g = 0; g < H / 256; ++g) {
+          int sum = 0;
+          for (uint32_t j = 0; j < 256; ++j) {
+            const uint32_t k = g * 256 + j;
+            const int c = int(std::clamp(std::nearbyint(row[k] / sq), -127.0f, 127.0f));
+            if (int(gq[size_t(m) * H + k]) != c) ++diff_q;
+            sum += c;
+          }
+          if (gsum[size_t(g) * Mp + m] != float(sum)) ++diff_sum;
+        }
+      }
+      std::printf("muse_norm_q (OUT_I8): diff_q=%zu diff_s=%zu diff_sum=%zu\n", diff_q, diff_s, diff_sum);
+      bad += diff_q + diff_s + diff_sum;
+
+      // Exact group-256 W4A8 GEMM check over M=256, K=512 (2 groups), N=512 (4 N-tiles).
+      const uint32_t M = 256, K = 512, N = 512, G = K / 256;
+      std::uniform_int_distribution<int> ui8(-127, 127);
+      std::vector<int8_t> xq(size_t(M) * K);
+      for (auto& v : xq) v = int8_t(ui8(rng));
+      std::uniform_real_distribution<float> uxs(1e-3f, 5e-2f), us(1e-3f, 2e-2f), uo(-15.0f, 0.0f);
+      std::vector<float> xs(M), xsum(size_t(G) * M, 0.0f);
+      for (uint32_t m = 0; m < M; ++m) {
+        xs[m] = common::f16_to_f32(common::f32_to_f16_rne(uxs(rng)));
+        for (uint32_t g = 0; g < G; ++g) {
+          int s = 0;
+          for (uint32_t j = 0; j < 256; ++j) s += int(xq[size_t(m) * K + g * 256 + j]);
+          xsum[size_t(g) * M + m] = float(s);
+        }
+      }
+      std::vector<uint32_t> codes(size_t(K / 8) * N);
+      for (auto& c : codes) c = rng();
+      std::vector<uint16_t> sc(size_t(G) * N), of(sc.size());
+      for (size_t i = 0; i < sc.size(); ++i) {
+        sc[i] = common::f32_to_f16_rne(us(rng));
+        of[i] = common::f32_to_f16_rne(uo(rng));
+      }
+      void* d_out = dev.zeros(size_t(M) * N * 2);
+      l0::Module wmod(dev.ctx, kernels::path("muse_pf_gemm_w4a8_RG8"));
+      l0::Kernel gw = wmod.kernel("muse_pf_gemm_w4a8");
+      gw.group_size(512);
+      gw.arg_ptr(0, dev.up(xq));
+      gw.arg_ptr(1, dev.up(xs));
+      gw.arg_ptr(2, dev.up(xsum));
+      gw.arg_ptr(3, dev.up(codes));
+      gw.arg_ptr(4, dev.up(sc));
+      gw.arg_ptr(5, dev.up(of));
+      gw.arg_ptr(6, d_out);
+      gw.arg(7, M);
+      gw.arg(8, K);
+      gw.arg(9, N);
+      gw.arg(10, N);
+      dev.run(gw, M / 256, N / 128);
+      const std::vector<uint16_t> got = dev.down<uint16_t>(d_out, size_t(M) * N);
+      size_t off1 = 0, off_any = 0;
+      for (uint32_t m = 0; m < M; ++m) {
+        for (uint32_t n = 0; n < N; ++n) {
+          float acc = 0.0f;
+          for (uint32_t g = 0; g < G; ++g) {
+            int dot = 0;
+            for (uint32_t j = 0; j < 256; ++j) {
+              const uint32_t k = g * 256 + j;
+              const int q = int((codes[size_t(k / 8) * N + n] >> ((k % 8) * 4)) & 0xFu) - 8;
+              dot += int(xq[size_t(m) * K + k]) * q;
+            }
+            const float s = common::f16_to_f32(sc[size_t(g) * N + n]);
+            const float o = common::f16_to_f32(of[size_t(g) * N + n]) + 8.0f;
+            acc = std::fma(xsum[size_t(g) * M + m], o * s, acc);
+            acc = std::fma(float(dot), s, acc);
+          }
+          const uint16_t want = f32_to_bf16(acc * xs[m]);
+          const uint16_t gval = got[size_t(m) * N + n];
+          if (gval != want) {
+            ++off_any;
+            const int d = std::abs(int(gval) - int(want));
+            if (d > 1) ++off1;
+          }
+        }
+      }
+      std::printf("pf_gemm_w4a8: %zu / %zu differ (%zu > 1 bf16 ulp)\n", off_any, size_t(M) * N, off1);
+      bad += off1;
+    }
   }
   CHECK_EQ(bad, size_t(0));
   std::puts("muse_prep_test OK");

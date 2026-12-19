@@ -44,6 +44,9 @@
 #ifndef PART_BF16
 #define PART_BF16 0
 #endif
+#ifndef OUT_I8
+#define OUT_I8 0
+#endif
 #ifndef RMS_EPS
 #define RMS_EPS 1e-5f
 #endif
@@ -132,7 +135,36 @@ inline float lin_out(__global const float* part, uint ns, uint N, uint m, uint n
 }
 #endif
 
-// The int8 activation of a row held VPT values a work-item (element l + i WG at y[i]), written as rne(c * s).
+// The int8 activation of a row held VPT values a work-item (element l + i WG at y[i]), written as rne(c * s)
+// (OUT_I8=0) or directly as int8 codes xq_i8 [Mp][n], row scale xs [Mp], and transposed group-256 code sums
+// xsum [n/256][Mp] (OUT_I8=1) with one WG barrier total across all groups.
+#if OUT_I8
+#define QUANT_ROW_I8(VPT, val_expr, n, xq_i8, xs, xsum, Mp)                             \
+  do {                                                                                  \
+    const float sq = f16r(fmax(am * (1.0f / 127.0f), 0x1p-24f));                        \
+    if (l == 0u) (xs)[m] = sq;                                                          \
+    const uint sg = get_sub_group_id(), lane = get_sub_group_local_id();                \
+    __global char* restrict qout = (xq_i8) + (size_t)m * (n);                           \
+    for (uint i = 0; i < (VPT); ++i) {                                                  \
+      const uint k = l + i * WG;                                                        \
+      int c = 0;                                                                        \
+      if (k < (n)) {                                                                    \
+        c = (int)clamp(rint((val_expr) / sq), -127.0f, 127.0f);                         \
+        qout[k] = (char)c;                                                              \
+      }                                                                                 \
+      int s = c;                                                                        \
+      for (uint d = 16; d > 0; d >>= 1) s += intel_sub_group_shuffle_down(s, s, d);     \
+      if (lane == 0u) gsum[i * 16u + sg] = s;                                           \
+    }                                                                                   \
+    barrier(CLK_LOCAL_MEM_FENCE);                                                       \
+    const uint G = (n) >> 8;                                                            \
+    if (l < G) {                                                                        \
+      int tot = 0;                                                                      \
+      for (uint j = 0; j < 8u; ++j) tot += gsum[l * 8u + j];                            \
+      (xsum)[(size_t)l * (Mp) + m] = (float)tot;                                        \
+    }                                                                                   \
+  } while (0)
+#else
 #define QUANT_ROW(VPT, y, n, out)                                                     \
   do {                                                                                \
     float am = 0.0f;                                                                  \
@@ -144,11 +176,13 @@ inline float lin_out(__global const float* part, uint ns, uint N, uint m, uint n
       if (k < (n)) (out)[k] = rne_bf16(clamp(rint(y[i] / sq), -127.0f, 127.0f) * sq); \
     }                                                                                 \
   } while (0)
+#endif
 
 #define VPT_H ((HIDDEN + WG - 1) / WG)
 #define VPT_I ((INTER + WG - 1) / WG)
 #define VPT_Q ((Q_N + WG - 1) / WG)
 
+#if !OUT_I8
 __attribute__((reqd_work_group_size(WG, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void muse_embed(__global const uint* restrict ids, __global const uchar* restrict codes,
@@ -175,9 +209,34 @@ __kernel void muse_embed(__global const uint* restrict ids, __global const uchar
     if (k < HIDDEN) h[(size_t)m * HIDDEN + k] = rne_bf16(e[i] * rstd);
   }
 }
+#endif
 
 __attribute__((reqd_work_group_size(WG, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(32)))
+#if OUT_I8
+__kernel void muse_norm_q(__global const ushort* restrict h, __global const float* restrict gain,
+                          __global char* restrict xq, __global float* restrict xs, __global float* restrict xsum,
+                          uint Mp) {
+  __local float tmp[WG];
+  __local int gsum[VPT_H * 16];
+  const uint m = get_group_id(1), l = get_local_id(0);
+  float x[VPT_H], ss = 0.0f;
+  for (uint i = 0; i < VPT_H; ++i) {
+    const uint k = l + i * WG;
+    x[i] = k < HIDDEN ? bf16f(h[(size_t)m * HIDDEN + k]) : 0.0f;
+    ss += x[i] * x[i];
+  }
+  const float rstd = 1.0f / sqrt(wg_sum(ss, tmp) / (float)HIDDEN + RMS_EPS);
+  float am = 0.0f;
+  for (uint i = 0; i < VPT_H; ++i) {
+    const uint k = l + i * WG;
+    x[i] = k < HIDDEN ? rf(x[i] * rstd * gain[k]) : 0.0f;
+    am = fmax(am, fabs(x[i]));
+  }
+  am = wg_max(am, tmp);
+  QUANT_ROW_I8(VPT_H, x[i], HIDDEN, xq, xs, xsum, Mp);
+}
+#else
 __kernel void muse_norm_q(__global const ushort* restrict h, __global const float* restrict gain,
                           __global ushort* restrict xq) {
   __local float tmp[WG];
@@ -195,6 +254,9 @@ __kernel void muse_norm_q(__global const ushort* restrict h, __global const floa
   }
   QUANT_ROW(VPT_H, x, HIDDEN, xq + (size_t)m * HIDDEN);
 }
+#endif
+
+#if !OUT_I8
 
 // Work-group w: q head w (w < Q_HEADS), k head (w - Q_HEADS) (< KV_HEADS more), v head, then the gate's Q_HEADS
 // slices of 128. Work-item d is dim d. q goes to `q` as bf16 [M][Q_HEADS][128], the gate to `g` bf16 [M][Q_N].
@@ -327,8 +389,33 @@ __kernel void muse_gate_q(__global const ushort* restrict o, __global const usho
 }
 
 // Bit-exact muse_gate_q reading rne(sigmoid(bf16)) from a 65536-entry LUT (zero exp calls).
+#endif
 __attribute__((reqd_work_group_size(WG, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(32)))
+#if OUT_I8
+__kernel void muse_gate_q_tab(__global const ushort* restrict o, __global const ushort* restrict g,
+                              __global const ushort* restrict sig_tab, __global char* restrict xq,
+                              __global float* restrict xs, __global float* restrict xsum, uint Mp) {
+  __local float tmp[16];
+  __local int gsum[VPT_Q * 16];
+  const uint m = get_group_id(1), l = get_local_id(0);
+  ushort y[VPT_Q];
+  float am = 0.0f;
+  for (uint i = 0; i < VPT_Q; ++i) {
+    const uint col = l + i * WG;
+    if (col < Q_N) {
+      const size_t k = (size_t)m * Q_N + col;
+      const ushort yu = rne_bf16(bf16f(sig_tab[g[k]]) * bf16f(o[k]));
+      y[i] = yu;
+      am = fmax(am, fabs(bf16f(yu)));
+    } else {
+      y[i] = 0;
+    }
+  }
+  am = wg_max(am, tmp);
+  QUANT_ROW_I8(VPT_Q, bf16f(y[i]), Q_N, xq, xs, xsum, Mp);
+}
+#else
 __kernel void muse_gate_q_tab(__global const ushort* restrict o, __global const ushort* restrict g,
                               __global const ushort* restrict sig_tab, __global ushort* restrict xq) {
   __local float tmp[16];
@@ -354,11 +441,48 @@ __kernel void muse_gate_q_tab(__global const ushort* restrict o, __global const 
     if (col < Q_N) out[col] = rne_bf16(clamp(rint(bf16f(y[i]) / sq), -127.0f, 127.0f) * sq);
   }
 }
+#endif
 
 // The sub-block's output a (o_proj's or down's partials), its post norm (eps POST_EPS), h += it, then the next
 // norm (the next layer's input norm, or the final norm before lm_head) and its int8 activation.
 __attribute__((reqd_work_group_size(WG, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(32)))
+#if OUT_I8
+__kernel void muse_post_add_q(__global const PART_T* restrict part, uint ns, __global const float* restrict post,
+                              __global ushort* restrict h, __global const float* restrict next,
+                              __global char* restrict xq, __global float* restrict xs, __global float* restrict xsum,
+                              uint Mp) {
+  __local float tmp[WG];
+  __local int gsum[VPT_H * 16];
+  const uint m = get_group_id(1), l = get_local_id(0);
+  float a[VPT_H], ss = 0.0f;
+  for (uint i = 0; i < VPT_H; ++i) {
+    const uint k = l + i * WG;
+    a[i] = k < HIDDEN ? lin_out(part, ns, HIDDEN, m, k) : 0.0f;
+    ss += a[i] * a[i];
+  }
+  const float ra = 1.0f / sqrt(wg_sum(ss, tmp) / (float)HIDDEN + POST_EPS);
+  ss = 0.0f;
+  for (uint i = 0; i < VPT_H; ++i) {
+    const uint k = l + i * WG;
+    if (k < HIDDEN) {
+      const size_t at = (size_t)m * HIDDEN + k;
+      a[i] = rf(bf16f(h[at]) + rf(a[i] * ra * post[k]));
+      h[at] = rne_bf16(a[i]);
+      ss += a[i] * a[i];
+    }
+  }
+  const float rh = 1.0f / sqrt(wg_sum(ss, tmp) / (float)HIDDEN + RMS_EPS);
+  float am = 0.0f;
+  for (uint i = 0; i < VPT_H; ++i) {
+    const uint k = l + i * WG;
+    a[i] = k < HIDDEN ? rf(a[i] * rh * next[k]) : 0.0f;
+    am = fmax(am, fabs(a[i]));
+  }
+  am = wg_max(am, tmp);
+  QUANT_ROW_I8(VPT_H, a[i], HIDDEN, xq, xs, xsum, Mp);
+}
+#else
 __kernel void muse_post_add_q(__global const PART_T* restrict part, uint ns, __global const float* restrict post,
                               __global ushort* restrict h, __global const float* restrict next,
                               __global ushort* restrict xq) {
@@ -388,6 +512,9 @@ __kernel void muse_post_add_q(__global const PART_T* restrict part, uint ns, __g
   }
   QUANT_ROW(VPT_H, a, HIDDEN, xq + (size_t)m * HIDDEN);
 }
+#endif
+
+#if !OUT_I8
 
 // Decode's post-add + norm split across HIDDEN / 256 work-groups of 256 (16 sub-groups of 16): a 16-lane shuffle tree
 // then a 16-sub-group shuffle tree (one barrier per reduction). Phase 2 tracks each work-group's winning (hn, next)
@@ -509,8 +636,40 @@ __kernel void muse_swiglu_q(__global const PART_T* restrict part, uint ns, __glo
 
 // Prefill SwiGLU via fp32 SiLU LUT (silu_tab[bf16(gt)] = gt * sigmoid(gt) in fp32, bit-exact to muse_swiglu_q) with
 // bf16 intermediates in ushort y[VPT_I] (half the register footprint of float y[VPT_I]).
+#endif
 __attribute__((reqd_work_group_size(WG, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(32)))
+#if OUT_I8
+__kernel void muse_swiglu_q_tab(__global const PART_T* restrict part, __global const float* restrict silu_tab,
+                                __global char* restrict xq, __global float* restrict xs,
+                                __global float* restrict xsum, uint Mp) {
+  __local float tmp[16];
+  __local int gsum[VPT_I * 16];
+  const uint m = get_group_id(1), l = get_local_id(0);
+  ushort y[VPT_I];
+  float am = 0.0f;
+  const size_t row_off = (size_t)m * (2 * INTER);
+  for (uint i = 0; i < VPT_I; ++i) {
+    const uint k = l + i * WG;
+    if (k < INTER) {
+#if PART_BF16
+      const ushort gu = part[row_off + k];
+      const float up = bf16f(part[row_off + INTER + k]);
+#else
+      const ushort gu = rne_bf16(part[row_off + k]);
+      const float up = rf(part[row_off + INTER + k]);
+#endif
+      const ushort yu = rne_bf16(silu_tab[gu] * up);
+      y[i] = yu;
+      am = fmax(am, fabs(bf16f(yu)));
+    } else {
+      y[i] = 0;
+    }
+  }
+  am = wg_max(am, tmp);
+  QUANT_ROW_I8(VPT_I, bf16f(y[i]), INTER, xq, xs, xsum, Mp);
+}
+#else
 __kernel void muse_swiglu_q_tab(__global const PART_T* restrict part, __global const float* restrict silu_tab,
                                 __global ushort* restrict xq) {
   __local float tmp[16];
@@ -543,6 +702,9 @@ __kernel void muse_swiglu_q_tab(__global const PART_T* restrict part, __global c
     if (k < INTER) out[k] = rne_bf16(clamp(rint(bf16f(y[i]) / sq), -127.0f, 127.0f) * sq);
   }
 }
+#endif
+
+#if !OUT_I8
 
 // muse_swiglu_q's work at decode's one row on one work-group read 640 KB of partials through one Xe core: 103 us a
 // layer. Split over INTER / 256 work-groups, then the activation's scale from their amaxes: the same values (the
@@ -645,4 +807,5 @@ __kernel void muse_kv_widen(__global const uint* restrict kc, __global const uin
   for (uint i = 0; i < 8u; ++i) vo8[i] = rne_bf16(((float)((vw >> (4u * i)) & 0xFu) + vo) * vs);
   vstore8(vload8(0, vo8), 0, wv + base * HD + l * 8u);
 }
+#endif
 #endif

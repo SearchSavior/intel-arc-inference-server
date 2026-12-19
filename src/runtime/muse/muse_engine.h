@@ -27,10 +27,12 @@
 //   lm_head GEMV -> muse_head (soft cap) -> argmax (ctrl.out_token[0]; it also sets the next current token and
 //   advances ctrl.pos)
 //
-// The prompt pass (prefill) runs chunks of up to 4096 rows through the same layers: each linear's weights made bf16
-// (muse_dequant) and multiplied by pf_gemm_T0, muse_prep.cl at M 4096, muse_pf_attn.cl's flash attention; then the
-// last row's head and argmax as the decode list's. K/V: a sliding layer's 8192-row bf16 ring (a chunk and the window
-// before it), a global layer's packed 4-bit cache of max_len positions (320 B a position).
+// The prompt pass (prefill) runs chunks of up to 4096 rows through the same layers: short chunks (C <= 320) use
+// direct on-the-fly FQ4 GEMM (muse_pf_gemm_fq4); longer chunks use exact muse_dequant + pf_gemm_T0_B16_RG8 by default,
+// or opt-in native group-256 W4A8 (muse_pf_gemm_w4a8_RG8 + fused OUT_I8 muse_prep_M4096_I8, zero dequant) when
+// pf_w4a8 or MUSE_W4A8=1 is set; muse_pf_attn.cl's PAIR RB=2 flash attention; then the last row's head and argmax.
+// K/V: a sliding layer's 8192-row bf16 ring (a chunk and the window before it), a global layer's packed 4-bit cache
+// of max_len positions (320 B a position, widened once per layer into reusable bf16 scratch during prefill).
 namespace runtime::muse {
 
 class MuseEngine {
@@ -38,7 +40,7 @@ class MuseEngine {
   // Loads `snapshot` (config.json read by model::muse15_desc: its layer count may be a prefix of the 52) onto
   // `ctx`'s card. `taps`: the list also copies the residual stream after the embedding and after each layer (the
   // reference's `embed` and `resid.L<i>`), read by taps().
-  MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t max_len, bool taps = false);
+  MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t max_len, bool taps = false, bool pf_w4a8 = false);
 
   // Runs `id` at position `pos` through the model; returns the greedy next id.
   uint32_t step(uint32_t id, uint32_t pos);
@@ -104,7 +106,8 @@ class MuseEngine {
   // the prompt pass's (allocated by its first call): ids, h, the activations, a linear's fp32 output, q, the gate, the
   // attention's output - each kPfC rows - and one linear's bf16 weights
   std::unique_ptr<l0::Mem> pf_ids_, pf_h_, pf_xq_, pf_part_, pf_q_, pf_g_, pf_attn_, pf_w_, pf_wk_, pf_wv_, pf_silu_tab_,
-      pf_sig_tab_;
+      pf_sig_tab_, pf_xq_i8_, pf_xs_, pf_xsum_;
+  bool pf_w4a8_ = false;
   std::map<std::string, std::unique_ptr<l0::Module>> mods_;
   std::map<std::string, l0::Kernel> kers_;
   l0::CmdList list_;

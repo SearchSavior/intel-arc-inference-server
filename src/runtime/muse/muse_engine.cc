@@ -69,13 +69,14 @@ l0::Kernel& MuseEngine::kernel(const std::string& bin, const char* entry) {
   return kers_.emplace(key, mod->kernel(entry)).first->second;
 }
 
-MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t max_len, bool taps)
+MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t max_len, bool taps, bool pf_w4a8)
     : ctx_(ctx),
       q_(ctx),
       fence_(q_),
       imm_(l0::CmdList::immediate(ctx)),
       d_(model::muse15_desc(common::json::parse(slurp(snapshot + "/config.json")))),
       max_len_(max_len),
+      pf_w4a8_(pf_w4a8),
       list_(l0::CmdList::regular(ctx)) {
   const auto load_t0 = std::chrono::steady_clock::now();
   const std::string dir = snapshot.ends_with("/") ? snapshot : snapshot + "/";
@@ -575,11 +576,13 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
     L.launch(k, gx, gy, gz, prof ? prof->next(fam) : nullptr);
   };
   const std::string prep_s = "muse_prep_M4096_W2048_R8192", prep_g = "muse_prep_M4096_W0";
+  const std::string prep_i8 = "muse_prep_M4096_I8";
   const std::string flash_s = "muse_pf_attn_Q32KV2_W2048_R8192", flash_g = "muse_pf_attn_Q32KV2_F";
   const uint32_t H = d_.hidden, Mp = (C + 255) / 256 * 256, Mp64 = (C + 63) / 64 * 64;
-  // Short chunks (C <= 320): direct on-the-fly FQ4 GEMM (3.7x faster at 43 ids, zero dequant, zero pf_w_).
-  // Long chunks (C > 320): muse_dequant once per linear + pf_gemm_T0_B16 (bitwise identical).
+  // Short chunks (C <= 320): direct on-the-fly FQ4 GEMM (zero dequant, zero pf_w_).
+  // Long chunks (C > 320): opt-in W4A8 (366.9 TIOP/s i8_i4_k32, zero dequant) or exact muse_dequant + pf_gemm_T0_B16_RG8.
   const bool direct_fq4 = (C <= 320);
+  const bool use_w4a8 = !direct_fq4 && pf_w4a8_;
   auto norm_at = [&](uint32_t l, int j) { return static_cast<char*>(layers_[l].norms->ptr()) + size_t(j) * H * 4; };
   auto linear = [&](Linear& w, uint32_t lda, const std::string& name) {
     if (direct_fq4) {
@@ -596,6 +599,23 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
       gm.arg(8, lda);
       gm.arg(9, w.N);
       launch(gm, "gemm " + name, Mp64 / 64, w.N / 64);
+      return;
+    }
+    if (use_w4a8) {
+      l0::Kernel& gm = kernel("muse_pf_gemm_w4a8_RG8", "muse_pf_gemm_w4a8");
+      gm.group_size(512);
+      gm.arg_ptr(0, pf_xq_i8_->ptr());
+      gm.arg_ptr(1, pf_xs_->ptr());
+      gm.arg_ptr(2, pf_xsum_->ptr());
+      gm.arg_ptr(3, w.codes->ptr());
+      gm.arg_ptr(4, w.scale->ptr());
+      gm.arg_ptr(5, w.offset->ptr());
+      gm.arg_ptr(6, pf_part_->ptr());
+      gm.arg(7, Mp);
+      gm.arg(8, w.K);
+      gm.arg(9, w.N);
+      gm.arg(10, w.N);
+      launch(gm, "gemm " + name, Mp / 256, w.N / 128);
       return;
     }
     void* w_ptr = w.bf16_w ? w.bf16_w->ptr() : pf_w_->ptr();
@@ -635,11 +655,18 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
   emb.arg_ptr(3, emb_offset_->ptr());
   emb.arg_ptr(4, pf_h_->ptr());
   launch(emb, "embed + norm", 1, C);
-  l0::Kernel& nq = kernel(prep_s, "muse_norm_q");
+  l0::Kernel& nq = kernel(use_w4a8 ? prep_i8 : prep_s, "muse_norm_q");
   nq.group_size(512);
   nq.arg_ptr(0, pf_h_->ptr());
   nq.arg_ptr(1, norm_at(0, 0));
-  nq.arg_ptr(2, pf_xq_->ptr());
+  if (use_w4a8) {
+    nq.arg_ptr(2, pf_xq_i8_->ptr());
+    nq.arg_ptr(3, pf_xs_->ptr());
+    nq.arg_ptr(4, pf_xsum_->ptr());
+    nq.arg(5, Mp);
+  } else {
+    nq.arg_ptr(2, pf_xq_->ptr());
+  }
   launch(nq, "embed + norm", 1, C);
   const uint32_t one = 1;
   for (uint32_t l = 0; l < d_.layers; ++l) {
@@ -684,34 +711,69 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
       fa.arg(5, rc);
       launch(fa, sl ? "flash sliding" : "flash global", (rc + 1) / 2, d_.kv_heads, 1);
     }
-    l0::Kernel& gq = kernel(prep_s, "muse_gate_q_tab");
+    l0::Kernel& gq = kernel(use_w4a8 ? prep_i8 : prep_s, "muse_gate_q_tab");
     gq.group_size(512);
     gq.arg_ptr(0, pf_attn_->ptr());
     gq.arg_ptr(1, pf_g_->ptr());
     gq.arg_ptr(2, pf_sig_tab_->ptr());
-    gq.arg_ptr(3, pf_xq_->ptr());
+    if (use_w4a8) {
+      gq.arg_ptr(3, pf_xq_i8_->ptr());
+      gq.arg_ptr(4, pf_xs_->ptr());
+      gq.arg_ptr(5, pf_xsum_->ptr());
+      gq.arg(6, Mp);
+    } else {
+      gq.arg_ptr(3, pf_xq_->ptr());
+    }
     launch(gq, "gate", 1, C);
     linear(ly.lin[1], d_.q_n(), "o_proj");
-    l0::Kernel& pa = kernel(prep_s, "muse_post_add_q");
+    l0::Kernel& pa = kernel(use_w4a8 ? prep_i8 : prep_s, "muse_post_add_q");
     pa.group_size(512);
     pa.arg_ptr(0, pf_part_->ptr());
     pa.arg(1, one);
     pa.arg_ptr(2, norm_at(l, 1));
     pa.arg_ptr(3, pf_h_->ptr());
     pa.arg_ptr(4, norm_at(l, 2));
-    pa.arg_ptr(5, pf_xq_->ptr());
+    if (use_w4a8) {
+      pa.arg_ptr(5, pf_xq_i8_->ptr());
+      pa.arg_ptr(6, pf_xs_->ptr());
+      pa.arg_ptr(7, pf_xsum_->ptr());
+      pa.arg(8, Mp);
+    } else {
+      pa.arg_ptr(5, pf_xq_->ptr());
+    }
     launch(pa, "post-add + norm", 1, C);
     linear(ly.lin[2], H, "gate|up");
-    l0::Kernel& sw = kernel(prep_s, "muse_swiglu_q_tab");
+    l0::Kernel& sw = kernel(use_w4a8 ? prep_i8 : prep_s, "muse_swiglu_q_tab");
     sw.group_size(512);
     sw.arg_ptr(0, pf_part_->ptr());
     sw.arg_ptr(1, pf_silu_tab_->ptr());
-    sw.arg_ptr(2, pf_xq_->ptr());
+    if (use_w4a8) {
+      sw.arg_ptr(2, pf_xq_i8_->ptr());
+      sw.arg_ptr(3, pf_xs_->ptr());
+      sw.arg_ptr(4, pf_xsum_->ptr());
+      sw.arg(5, Mp);
+    } else {
+      sw.arg_ptr(2, pf_xq_->ptr());
+    }
     launch(sw, "swiglu", 1, C);
     linear(ly.lin[3], d_.inter, "down");
-    pa.arg_ptr(2, norm_at(l, 3));
-    pa.arg_ptr(4, l + 1 < d_.layers ? norm_at(l + 1, 0) : final_norm_->ptr());
-    launch(pa, "post-add + norm", 1, C);
+    const bool final_bf16 = (l + 1 == d_.layers);
+    l0::Kernel& pa2 = kernel(use_w4a8 && !final_bf16 ? prep_i8 : prep_s, "muse_post_add_q");
+    pa2.group_size(512);
+    pa2.arg_ptr(0, pf_part_->ptr());
+    pa2.arg(1, one);
+    pa2.arg_ptr(2, norm_at(l, 3));
+    pa2.arg_ptr(3, pf_h_->ptr());
+    pa2.arg_ptr(4, !final_bf16 ? norm_at(l + 1, 0) : final_norm_->ptr());
+    if (use_w4a8 && !final_bf16) {
+      pa2.arg_ptr(5, pf_xq_i8_->ptr());
+      pa2.arg_ptr(6, pf_xs_->ptr());
+      pa2.arg_ptr(7, pf_xsum_->ptr());
+      pa2.arg(8, Mp);
+    } else {
+      pa2.arg_ptr(5, pf_xq_->ptr());
+    }
+    launch(pa2, "post-add + norm", 1, C);
   }
 }
 
@@ -719,6 +781,10 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds, 
   const uint32_t P = uint32_t(ids.size());
   if (P == 0 || P > max_len_) throw std::out_of_range("muse: a prompt of " + std::to_string(P) + " ids");
   if (!pf_ids_) {
+    if (!pf_w4a8_) {
+      const char* w4a8_env = std::getenv("MUSE_W4A8");
+      pf_w4a8_ = w4a8_env && w4a8_env[0] != '0';
+    }
     pf_ids_ = up(nullptr, size_t(kPfC) * 4);
     pf_h_ = up(nullptr, size_t(kPfC) * d_.hidden * 2);
     pf_xq_ = up(nullptr, size_t(kPfC) * d_.inter * 2);
@@ -746,7 +812,15 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds, 
       fence_.wait();
     }
   }
-  if (!pf_w_ && P > 320) {
+  if (pf_w4a8_ && !pf_xq_i8_ && P > 320) {
+    pf_xq_i8_ = up(nullptr, size_t(kPfC) * d_.inter);
+    imm_.fill(pf_xq_i8_->ptr(), 0u, size_t(kPfC) * d_.inter);
+    pf_xs_ = up(nullptr, size_t(kPfC) * 4);
+    imm_.fill(pf_xs_->ptr(), 0u, size_t(kPfC) * 4);
+    pf_xsum_ = up(nullptr, size_t(kPfC) * (d_.inter / 256) * 4);
+    imm_.fill(pf_xsum_->ptr(), 0u, size_t(kPfC) * (d_.inter / 256) * 4);
+  }
+  if (!pf_w4a8_ && !pf_w_ && P > 320) {
     size_t wmax = 0;
     for (const Linear& w : layers_[0].lin) wmax = std::max(wmax, size_t(w.K) * w.N);
     pf_w_ = up(nullptr, wmax * 2);
