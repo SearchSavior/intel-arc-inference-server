@@ -675,14 +675,14 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
     for (uint32_t r0 = 0; r0 < C; r0 += sub_rows) {
       const uint32_t rc = std::min(sub_rows, C - r0);
       l0::Kernel& fa = kernel(sl ? flash_s : flash_g, "muse_pf_flash_attn");
-      fa.group_size(128);
+      fa.group_size(64);
       fa.arg_ptr(0, static_cast<char*>(pf_q_->ptr()) + size_t(r0) * d_.q_n() * 2);
       fa.arg_ptr(1, sl ? ly.k->ptr() : pf_wk_->ptr());
       fa.arg_ptr(2, sl ? ly.v->ptr() : pf_wv_->ptr());
       fa.arg_ptr(3, static_cast<char*>(pf_attn_->ptr()) + size_t(r0) * d_.q_n() * 2);
       fa.arg(4, pos + r0);
       fa.arg(5, rc);
-      launch(fa, sl ? "flash sliding" : "flash global", (rc + 3) / 4, d_.kv_heads, 1);
+      launch(fa, sl ? "flash sliding" : "flash global", (rc + 1) / 2, d_.kv_heads, 1);
     }
     l0::Kernel& gq = kernel(prep_s, "muse_gate_q_tab");
     gq.group_size(512);

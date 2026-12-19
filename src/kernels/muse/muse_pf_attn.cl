@@ -6,18 +6,19 @@
 //     kv_v                               GLOBAL: widened bf16 scratch [depth][KV_HEADS][128] from muse_kv_widen
 //     out    bf16 [C][Q_HEADS x 128]     rne(o / l)
 //
-// Zero-SLM, zero-barrier GQA-16 head folding: each sub-group owns 8 query heads of ONE query row (one 8-row BF16 DPAS
-// block), and a work-group holds 2 * RPW sub-groups covering ALL 16 query heads of RPW consecutive rows for one KV
-// head so every sub-group in the work-group shares the same K/V tiles in L1 cache. Row blocks dispatch heavy-first
-// (descending row order) to eliminate causal-triangle tail waves. Scores are scaled by 1 / sqrt(128) with exact fp32
-// exp, and P is split into hi + lo bf16 halves with hardware intel_convert_bfloat16_as_ushort.
+// PAIR GQA-16 head folding (RB = 2, 2 SGs per row): each pair of sub-groups (k = 0, 1) owns ALL 16 query heads (two
+// 8-row BF16 DPAS blocks) of ONE query row, splitting the 128 output dims 64 + 64 (O = 8 float8 = 64 GRF/SG -> zero
+// spills with exact fp32 exp). In Q*K^T, SG k scores key atoms {2k, 2k+1} for both head-halves (2 DPAS per K load),
+// streaming Q via 16r16x2c L1-hit 2D block reads; in P*V, SG k reads V for its 64 dims and multiplies both head-halves
+// (4 DPAS per V load, hi + lo bf16 P exchanged via block_write4/block_read4 in ~8.5 KB SLM -> 8 WGs/Xe-core, 32/32
+// thread slots). Row blocks dispatch heavy-first to eliminate causal-triangle tail waves.
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #ifndef KT
-#error "muse_pf_attn: KT (KV positions per tile, a multiple of 32) must be defined"
+#error "muse_pf_attn: KT (KV positions per tile, must be 64) must be defined"
 #endif
-#if KT % 32
-#error "muse_pf_attn: KT must be a multiple of 32 (the P*V loop takes key atoms in pairs)"
+#if KT != 64
+#error "muse_pf_attn: PAIR kernel requires KT == 64 (4 key atoms, 2 per SG)"
 #endif
 #if !defined(RPW) || RPW < 1
 #error "muse_pf_attn: RPW (rows per work-group) must be defined"
@@ -42,10 +43,10 @@
 #define SG 16
 #define HD 128
 #define NDA (HD / 16)                                  /* 8 dim-atoms */
-#define NKA (KT / 16)                                  /* key atoms per tile */
-#define SGS (2 * RPW)                                  /* 2 head-halves x RPW rows */
+#define NDAO (NDA / 2)                                 /* 4 dim-atoms per SG */
+#define NKA (KT / 16)                                  /* 4 key atoms per tile */
+#define SGS (2 * RPW)                                  /* 2 SGs per row x RPW rows */
 #define SSCALE 0.08838834764831845f                    /* 1 / sqrt(128) */
-#define SCORE_SCALE SSCALE
 
 #include "bf16.h"
 #define rne_bf16(x) intel_convert_bfloat16_as_ushort(x)
@@ -56,135 +57,191 @@ __attribute__((reqd_work_group_size(SG * SGS, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void muse_pf_flash_attn(__global const ushort* restrict Q, __global const ushort* restrict Kc,
                                  __global const ushort* restrict Vc, __global ushort* restrict out, uint pos, uint C) {
+  // SLM per pair (RPW=2 -> 8.75 KB total, well under 16 KB so 8 WGs/Xe-core fit at 32/32 thread slots):
+  // sm_m: per-SG local tile max [pair][k][rb][8]
+  // sm_l: per-SG local row psum [pair][k][rb][8]
+  // sm_p: hi/lo bf16 P [pair][ka 0..3][rb 0..1][hl 0..1][64 u32] for block_write4 / block_read4
+  __local float sm_m[RPW][2][2][8];
+  __local float sm_l[RPW][2][2][8];
+  __local uint sm_p[RPW][NKA][2][2][64];
+
   const uint s = get_sub_group_id(), l = get_sub_group_local_id();
+  const uint p = s >> 1, k = s & 1u;
   const uint j = get_group_id(1);
   // Heavy-first dispatch: longest causal rows start first to avoid tail waves on the triangle.
   const uint rg = (uint)get_num_groups(0) - 1u - (uint)get_group_id(0);
-  const uint row = rg * (uint)RPW + (s >> 1);
-  if (row >= C) return;                                        // zero barriers in this kernel
-  const uint h0 = j * GQA + (s & 1u) * 8u;
+  const uint row0 = rg * (uint)RPW;
+  const uint row = row0 + p;
+  const uint row_safe = min(row, C - 1u);
+  const uint h0 = j * GQA;
   const uint depth = pos + C;
-  const uint p0 = pos + row;
+  const uint p0 = pos + row_safe;
   const int kv_w = KV_HEADS * HD * 2, kv_p = KV_HEADS * HD * 2;
+  __global const ushort* restrict Q_row = Q + ((size_t)row_safe * Q_HEADS + h0) * HD;
+  const int q_w = HD * 2, q_h = GQA, q_p = HD * 2;
 #if SLIDING
   const int rows_h = RING;
-  const uint tstart = p0 > (uint)(WINDOW - 1) ? (p0 - (uint)(WINDOW - 1)) / KT * KT : 0u;
+  const uint p_lo = pos + row0;
+  const uint tstart = p_lo > (uint)(WINDOW - 1) ? (p_lo - (uint)(WINDOW - 1)) / KT * KT : 0u;
 #define KROW(t) ((t) & (uint)(RING - 1))
 #else
   const int rows_h = (int)depth;
   const uint tstart = 0u;
 #define KROW(t) (t)
 #endif
+  // Uniform loop bound across the WG so all SGs hit every pair barrier together.
+  const uint last = min(pos + row0 + (uint)RPW, depth);
 
-  // Q: 8 query heads of `row` x 128 dims -> NDA A operands, qa[kk].s_r = Q[row][h0 + r][16 kk + l].
-  short8 qa[NDA];
+  float8 o[2][NDAO];
 #pragma unroll
-  for (uint kk = 0; kk < NDA; ++kk) {
-    ushort t[8];
+  for (uint rb = 0; rb < 2u; ++rb)
 #pragma unroll
-    for (uint r = 0; r < 8u; ++r)
-      t[r] = Q[((size_t)row * Q_HEADS + h0 + r) * HD + 16u * kk + l];
-    qa[kk] = as_short8(vload8(0, t));
-  }
-
-  float8 o[NDA];
-#pragma unroll
-  for (uint dd = 0; dd < NDA; ++dd) o[dd] = (float8)(0.0f);
-  float8 m = (float8)(-INFINITY), lsum = (float8)(0.0f);
-  const uint last = p0 + 1u;
+    for (uint dd = 0; dd < NDAO; ++dd) o[rb][dd] = (float8)(0.0f);
+  float8 m[2], lsum[2];
+  m[0] = (float8)(-INFINITY); m[1] = (float8)(-INFINITY);
+  lsum[0] = (float8)(0.0f);   lsum[1] = (float8)(0.0f);
 
   for (uint t0 = tstart; t0 < last; t0 += KT) {
     const uint kr = KROW(t0);
-    float8 sacc[NKA];
+    float8 sacc[2][2];
+    sacc[0][0] = (float8)(0.0f); sacc[0][1] = (float8)(0.0f);
+    sacc[1][0] = (float8)(0.0f); sacc[1][1] = (float8)(0.0f);
+
+    // Step 1: SG k scores key atoms {2k, 2k+1} for ALL 16 Q-heads (2 DPAS per K load).
 #pragma unroll
-    for (uint b = 0; b < NKA; ++b) sacc[b] = (float8)(0.0f);
+    for (uint kk2 = 0; kk2 < NDA / 2; ++kk2) {
+      ushort qf[32];
+      intel_sub_group_2d_block_read_16b_16r16x2c((__global void*)Q_row, q_w, q_h, q_p, (int2)((int)(32u * kk2), 0),
+                                                 qf);
 #pragma unroll
-    for (uint kk = 0; kk < NDA; ++kk)
+      for (uint c = 0; c < 2u; ++c) {
+        const uint kk = 2u * kk2 + c;
+        const short8 qa0 = as_short8(vload8(0, qf + c * 16u));
+        const short8 qa1 = as_short8(vload8(0, qf + c * 16u + 8u));
 #pragma unroll
-      for (uint b = 0; b < NKA; ++b) {
-        uint kb[8];
-        intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
-            (__global void*)Kc, kv_w, rows_h, kv_p,
-            (int2)((int)((j * HD + 16u * kk) / 2u), (int)(kr + 16u * b)), kb);
-        sacc[b] = intel_sub_group_bf16_bf16_matrix_mad_k16(qa[kk], as_int8(vload8(0, kb)), sacc[b]);
+        for (uint b = 0; b < 2u; ++b) {
+          uint kb[8];
+          intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
+              (__global void*)Kc, kv_w, rows_h, kv_p,
+              (int2)((int)((j * HD + 16u * kk) / 2u), (int)(kr + 16u * (2u * k + b))), kb);
+          const int8 km = as_int8(vload8(0, kb));
+          sacc[0][b] = intel_sub_group_bf16_bf16_matrix_mad_k16(qa0, km, sacc[0][b]);
+          sacc[1][b] = intel_sub_group_bf16_bf16_matrix_mad_k16(qa1, km, sacc[1][b]);
+        }
       }
+    }
 
-    float8 tmax = (float8)(-INFINITY);
+    float8 lm[2];
 #pragma unroll
-    for (uint b = 0; b < NKA; ++b) {
-      const uint key = t0 + 16u * b + l;
+    for (uint rb = 0; rb < 2u; ++rb) {
+      float8 tmax = (float8)(-INFINITY);
+#pragma unroll
+      for (uint b = 0; b < 2u; ++b) {
+        const uint key = t0 + 16u * (2u * k + b) + l;
 #if SLIDING
-      const bool vis = (key <= p0 && key + (uint)WINDOW > p0);
+        const bool vis = (key <= p0 && key + (uint)WINDOW > p0);
 #else
-      const bool vis = (key <= p0);
+        const bool vis = (key <= p0);
 #endif
-      sacc[b] = vis ? sacc[b] * SCORE_SCALE : (float8)(-INFINITY);
-      tmax = fmax(tmax, sacc[b]);
+        sacc[rb][b] = vis ? sacc[rb][b] * SSCALE : (float8)(-INFINITY);
+        tmax = fmax(tmax, sacc[rb][b]);
+      }
+      lm[rb].s0 = sub_group_reduce_max(tmax.s0); lm[rb].s1 = sub_group_reduce_max(tmax.s1);
+      lm[rb].s2 = sub_group_reduce_max(tmax.s2); lm[rb].s3 = sub_group_reduce_max(tmax.s3);
+      lm[rb].s4 = sub_group_reduce_max(tmax.s4); lm[rb].s5 = sub_group_reduce_max(tmax.s5);
+      lm[rb].s6 = sub_group_reduce_max(tmax.s6); lm[rb].s7 = sub_group_reduce_max(tmax.s7);
+      if (l == 0u) vstore8(lm[rb], 0, &sm_m[p][k][rb][0]);
     }
+    barrier(CLK_LOCAL_MEM_FENCE);
 
-    float8 mnew;
-    mnew.s0 = fmax(m.s0, sub_group_reduce_max(tmax.s0));
-    mnew.s1 = fmax(m.s1, sub_group_reduce_max(tmax.s1));
-    mnew.s2 = fmax(m.s2, sub_group_reduce_max(tmax.s2));
-    mnew.s3 = fmax(m.s3, sub_group_reduce_max(tmax.s3));
-    mnew.s4 = fmax(m.s4, sub_group_reduce_max(tmax.s4));
-    mnew.s5 = fmax(m.s5, sub_group_reduce_max(tmax.s5));
-    mnew.s6 = fmax(m.s6, sub_group_reduce_max(tmax.s6));
-    mnew.s7 = fmax(m.s7, sub_group_reduce_max(tmax.s7));
-    const float8 msafe = m_safe(mnew);
-    const float8 corr = exp(m - msafe);
+    // Step 2: Online softmax on SG k's 2 key atoms, rescale O[rb][0..3], exchange hi/lo P + psum through SLM.
+    float8 corr[2];
+#pragma unroll
+    for (uint rb = 0; rb < 2u; ++rb) {
+      const float8 om = vload8(0, &sm_m[p][1u - k][rb][0]);
+      const float8 mnew = fmax(m[rb], fmax(lm[rb], om));
+      const float8 msafe = m_safe(mnew);
+      corr[rb] = exp(m[rb] - msafe);
+      m[rb] = mnew;
+#pragma unroll
+      for (uint dd = 0; dd < NDAO; ++dd) o[rb][dd] *= corr[rb];
 
-    float8 psum = (float8)(0.0f);
-    short8 pa[NKA], pl[NKA];
-#define CV_HL(r)                                                                    \
-  {                                                                                 \
-    const ushort hb = rne_bf16(p.s##r);                                             \
-    pa[b].s##r = as_short(hb);                                                      \
-    pl[b].s##r = as_short(rne_bf16(p.s##r - bf16f(hb)));                            \
+      float8 psum = (float8)(0.0f);
+#pragma unroll
+      for (uint b = 0; b < 2u; ++b) {
+        const float8 pv = exp(sacc[rb][b] - msafe);
+        psum += pv;
+        short8 pa, pl;
+#define CV_HL(r)                                                            \
+  {                                                                         \
+    const ushort hb = rne_bf16(pv.s##r);                                    \
+    pa.s##r = as_short(hb);                                                 \
+    pl.s##r = as_short(rne_bf16(pv.s##r - bf16f(hb)));                      \
   }
-#pragma unroll
-    for (uint b = 0; b < NKA; ++b) {
-      const float8 p = exp(sacc[b] - msafe);
-      psum += p;
-      CV_HL(0) CV_HL(1) CV_HL(2) CV_HL(3) CV_HL(4) CV_HL(5) CV_HL(6) CV_HL(7)
-    }
+        CV_HL(0) CV_HL(1) CV_HL(2) CV_HL(3) CV_HL(4) CV_HL(5) CV_HL(6) CV_HL(7)
 #undef CV_HL
+        intel_sub_group_block_write4(&sm_p[p][2u * k + b][rb][0][0], as_uint4(pa));
+        intel_sub_group_block_write4(&sm_p[p][2u * k + b][rb][1][0], as_uint4(pl));
+      }
+      float8 rsum;
+      rsum.s0 = sub_group_reduce_add(psum.s0); rsum.s1 = sub_group_reduce_add(psum.s1);
+      rsum.s2 = sub_group_reduce_add(psum.s2); rsum.s3 = sub_group_reduce_add(psum.s3);
+      rsum.s4 = sub_group_reduce_add(psum.s4); rsum.s5 = sub_group_reduce_add(psum.s5);
+      rsum.s6 = sub_group_reduce_add(psum.s6); rsum.s7 = sub_group_reduce_add(psum.s7);
+      if (l == 0u) vstore8(rsum, 0, &sm_l[p][k][rb][0]);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
 
-    float8 rsum;
-    rsum.s0 = sub_group_reduce_add(psum.s0); rsum.s1 = sub_group_reduce_add(psum.s1);
-    rsum.s2 = sub_group_reduce_add(psum.s2); rsum.s3 = sub_group_reduce_add(psum.s3);
-    rsum.s4 = sub_group_reduce_add(psum.s4); rsum.s5 = sub_group_reduce_add(psum.s5);
-    rsum.s6 = sub_group_reduce_add(psum.s6); rsum.s7 = sub_group_reduce_add(psum.s7);
-    lsum = lsum * corr + rsum;
-    m = mnew;
+    // Step 3: SG k accumulates P*V for its 64 dims (4 dim-atoms), 4 DPAS per V operand.
 #pragma unroll
-    for (uint dd = 0; dd < NDA; ++dd) o[dd] *= corr;
-
+    for (uint rb = 0; rb < 2u; ++rb) {
+      const float8 r0 = vload8(0, &sm_l[p][0][rb][0]);
+      const float8 r1 = vload8(0, &sm_l[p][1][rb][0]);
+      lsum[rb] = lsum[rb] * corr[rb] + (r0 + r1);
+    }
 #pragma unroll
-    for (uint b = 0; b < NKA; b += 2u)
+    for (uint b = 0; b < NKA; b += 2u) {
+      const short8 pa0_0 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b][0][0][0]));
+      const short8 pl0_0 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b][0][1][0]));
+      const short8 pa1_0 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b][1][0][0]));
+      const short8 pl1_0 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b][1][1][0]));
+      const short8 pa0_1 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b + 1u][0][0][0]));
+      const short8 pl0_1 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b + 1u][0][1][0]));
+      const short8 pa1_1 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b + 1u][1][0][0]));
+      const short8 pl1_1 = as_short8(intel_sub_group_block_read4((__local const uint*)&sm_p[p][b + 1u][1][1][0]));
 #pragma unroll
-      for (uint dd = 0; dd < NDA; dd += 2u) {
+      for (uint dd = 0; dd < NDAO; dd += 2u) {
         uint vb[32];
         intel_sub_group_2d_block_read_transform_16b_32r16x2c(
-            (__global void*)Vc, kv_w, rows_h, kv_p, (int2)((int)(j * HD + 16u * dd), (int)(kr + 16u * b)), vb);
+            (__global void*)Vc, kv_w, rows_h, kv_p,
+            (int2)((int)(j * HD + 16u * (k * NDAO + dd)), (int)(kr + 16u * b)), vb);
 #pragma unroll
-        for (uint c = 0; c < 2u; ++c)
-#pragma unroll
-          for (uint ks = 0; ks < 2u; ++ks) {
-            const int8 vv = as_int8(vload8(0, vb + c * 16u + 8u * ks));
-            o[dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa[b + ks], vv, o[dd + c]);
-            o[dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pl[b + ks], vv, o[dd + c]);
-          }
+        for (uint c = 0; c < 2u; ++c) {
+          const int8 vv0 = as_int8(vload8(0, vb + c * 16u));
+          const int8 vv1 = as_int8(vload8(0, vb + c * 16u + 8u));
+          o[0][dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa0_0, vv0, o[0][dd + c]);
+          o[0][dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pl0_0, vv0, o[0][dd + c]);
+          o[1][dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa1_0, vv0, o[1][dd + c]);
+          o[1][dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pl1_0, vv0, o[1][dd + c]);
+          o[0][dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa0_1, vv1, o[0][dd + c]);
+          o[0][dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pl0_1, vv1, o[0][dd + c]);
+          o[1][dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa1_1, vv1, o[1][dd + c]);
+          o[1][dd + c] = intel_sub_group_bf16_bf16_matrix_mad_k16(pl1_1, vv1, o[1][dd + c]);
+        }
       }
+    }
   }
 #undef KROW
 
+  if (row >= C) return;
 #pragma unroll
-  for (uint dd = 0; dd < NDA; ++dd) {
-    float wv[8];
-    vstore8(o[dd] / lsum, 0, wv);
+  for (uint rb = 0; rb < 2u; ++rb)
 #pragma unroll
-    for (uint r = 0; r < 8u; ++r)
-      out[((size_t)row * Q_HEADS + h0 + r) * HD + 16u * dd + l] = rne_bf16(wv[r]);
-  }
+    for (uint dd = 0; dd < NDAO; ++dd) {
+      float wv[8];
+      vstore8(o[rb][dd] / lsum[rb], 0, wv);
+#pragma unroll
+      for (uint r = 0; r < 8u; ++r)
+        out[((size_t)row * Q_HEADS + h0 + rb * 8u + r) * HD + 16u * (k * NDAO + dd) + l] = rne_bf16(wv[r]);
+    }
 }

@@ -293,7 +293,7 @@ int main() {
     imm.copy(d_v.ptr(), vc.data(), vc.size() * 2);
     l0::Module mod(ctx, kernels::path(bin));
     l0::Kernel fa = mod.kernel("muse_pf_flash_attn");
-    fa.group_size(128);
+    fa.group_size(64);
     fa.arg_ptr(0, d_q.ptr());
     fa.arg_ptr(1, d_k.ptr());
     fa.arg_ptr(2, d_v.ptr());
@@ -301,7 +301,7 @@ int main() {
     fa.arg(4, c.pos);
     fa.arg(5, C);
     l0::CmdList list = l0::CmdList::regular(ctx);
-    list.launch(fa, (C + 3) / 4, KVH, 1);
+    list.launch(fa, (C + 1) / 2, KVH, 1);
     list.close();
     q.execute(list, &fence);
     fence.wait();

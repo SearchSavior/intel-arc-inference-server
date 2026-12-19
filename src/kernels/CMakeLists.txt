@@ -1741,10 +1741,10 @@ add_ocloc_kernel(muse_prep_M4096_W0 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse
                  DEFINES ${CTRL_DEFINES} M=4096 PART_BF16=1 HIDDEN=6656 INTER=19968 Q_HEADS=32 KV_HEADS=2 VOCAB=202048
                          RMS_EPS=1e-5f POST_EPS=1e-8f QK_SCALE=3.87f WINDOW=0 RING=0)
 add_ocloc_kernel(muse_pf_attn_Q32KV2_W2048_R8192 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
-                 DEFINES KT=64 RPW=4 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=2048 RING=8192
+                 DEFINES KT=64 RPW=2 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=2048 RING=8192
                  OPTIONS -cl-intel-256-GRF-per-thread)
 add_ocloc_kernel(muse_pf_attn_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_attn.cl
-                 DEFINES KT=64 RPW=4 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=0 RING=0
+                 DEFINES KT=64 RPW=2 Q_HEADS=32 KV_HEADS=2 PF_C=4096 WINDOW=0 RING=0
                  OPTIONS -cl-intel-256-GRF-per-thread)
 add_ocloc_kernel(muse_pf_gemm_fq4_A8_B1_S4 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_pf_gemm.cl
                  DEFINES NA=8 NB=1 SN=4 PFD=2 OPTIONS -cl-intel-256-GRF-per-thread)
