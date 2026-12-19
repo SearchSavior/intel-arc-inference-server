@@ -60,6 +60,8 @@ class MuseEngine {
   std::vector<uint16_t> taps();
   const model::Muse15Desc& desc() const { return d_; }
   size_t weight_bytes() const { return weight_bytes_; }
+  double load_seconds() const { return load_seconds_; }
+  const std::string& load_profile() const { return load_profile_; }
 
  private:
   struct Linear {
@@ -74,7 +76,6 @@ class MuseEngine {
     std::unique_ptr<l0::Mem> kv_so;      // global only: packed f16 {scale, offset} [max_len][kv_heads][8 u32] (64 B/pos)
   };
   std::unique_ptr<l0::Mem> up(const void* p, size_t bytes);
-  Linear upload(const loader::MuseHostLinear& h, uint32_t K, uint32_t N, uint32_t S, bool nc2 = false);
   l0::Kernel& kernel(const std::string& bin, const char* entry);
   struct Prof;
   void gemv(l0::CmdList& list, Linear& w, const void* x, Prof* prof, const char* fam);
@@ -88,6 +89,8 @@ class MuseEngine {
   model::Muse15Desc d_;
   uint32_t max_len_;
   size_t weight_bytes_ = 0;
+  double load_seconds_ = 0.0;
+  std::string load_profile_;
 
   std::vector<Layer> layers_;
   Linear head_;

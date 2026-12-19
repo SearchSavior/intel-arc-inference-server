@@ -1,8 +1,10 @@
 #include "loader/muse15_repack.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 
 #include "common/bf16.h"
 #include "loader/quant.h"
@@ -116,22 +118,73 @@ const uint16_t* MuseCheckpoint::bf16(const std::string& name, uint64_t elems) {
 
 void muse_linear_init(uint32_t K, uint32_t N, MuseHostLinear& out) {
   const size_t G = K / 256;
-  out.codes.assign(size_t(K / 8) * N, 0);
-  out.scale.assign(G * N, 0);
-  out.offset.assign(G * N, 0);
+  out.codes.resize(size_t(K / 8) * N);
+  out.scale.resize(G * N);
+  out.offset.resize(G * N);
+}
+
+void muse_repack_rows_into(const common::Fq4Packed& part, uint32_t N, uint32_t n0, uint32_t r0, uint32_t r1,
+                           uint32_t* dst_codes, uint16_t* dst_scale, uint16_t* dst_offset) {
+  const uint32_t K = part.K, G = K / 256;
+  auto chunk = [&](uint32_t nb0, uint32_t nb1) {
+    uint32_t ctile[32][32];
+    uint16_t stile[32][32], otile[32][32];
+    for (uint32_t nb = nb0; nb < nb1; nb += 32) {
+      const uint32_t nlen = std::min(32u, nb1 - nb);
+      if (dst_codes) {
+        for (uint32_t rb = r0; rb < r1; rb += 32) {
+          const uint32_t rlen = std::min(32u, r1 - rb);
+          for (uint32_t n = 0; n < nlen; ++n) {
+            const uint8_t* src = part.codes + size_t(nb + n) * (K / 2) + size_t(rb) * 4;
+            for (uint32_t r = 0; r < rlen; ++r) {
+              uint32_t v;
+              std::memcpy(&v, src + size_t(r) * 4, 4);
+              ctile[r][n] = v;
+            }
+          }
+          for (uint32_t r = 0; r < rlen; ++r)
+            std::memcpy(&dst_codes[size_t(rb - r0 + r) * N + n0 + nb], ctile[r], size_t(nlen) * 4);
+        }
+      }
+      if (dst_scale && dst_offset) {
+        for (uint32_t gb = 0; gb < G; gb += 32) {
+          const uint32_t glen = std::min(32u, G - gb);
+          for (uint32_t n = 0; n < nlen; ++n) {
+            const size_t base = size_t(nb + n) * G + gb;
+            for (uint32_t g = 0; g < glen; ++g) {
+              stile[g][n] = part.scale[base + g];
+              otile[g][n] = part.offset[base + g];
+            }
+          }
+          for (uint32_t g = 0; g < glen; ++g) {
+            const size_t dst = size_t(gb + g) * N + n0 + nb;
+            std::memcpy(&dst_scale[dst], stile[g], size_t(nlen) * 2);
+            std::memcpy(&dst_offset[dst], otile[g], size_t(nlen) * 2);
+          }
+        }
+      }
+    }
+  };
+  const unsigned hw = std::min(12u, std::max(1u, std::thread::hardware_concurrency()));
+  const size_t work = dst_codes ? size_t(part.N) * (r1 - r0) : size_t(part.N) * G;
+  const unsigned nt = (work >= (1u << 20) && part.N >= 64) ? hw : 1u;
+  if (nt == 1u) {
+    chunk(0, part.N);
+    return;
+  }
+  const uint32_t step = (((part.N + nt - 1) / nt) + 31u) & ~31u;
+  std::vector<std::thread> pool;
+  pool.reserve(nt - 1);
+  for (unsigned t = 1; t < nt; ++t) {
+    const uint32_t lo = t * step, hi = std::min(part.N, lo + step);
+    if (lo < hi) pool.emplace_back(chunk, lo, hi);
+  }
+  chunk(0, std::min(part.N, step));
+  for (std::thread& th : pool) th.join();
 }
 
 void muse_repack_rows(const common::Fq4Packed& part, uint32_t N, uint32_t n0, MuseHostLinear& out) {
-  const uint32_t K = part.K, G = K / 256;
-  for (uint32_t n = 0; n < part.N; ++n) {
-    const uint8_t* row = part.codes + size_t(n) * (K / 2);
-    for (uint32_t r = 0; r < K / 8; ++r) std::memcpy(&out.codes[size_t(r) * N + n0 + n], row + 4 * r, 4);
-    for (uint32_t g = 0; g < G; ++g) {
-      const size_t src = size_t(n) * G + g, dst = size_t(g) * N + n0 + n;
-      out.scale[dst] = part.scale[src];
-      out.offset[dst] = part.offset[src];
-    }
-  }
+  muse_repack_rows_into(part, N, n0, 0, part.K / 8, out.codes.data(), out.scale.data(), out.offset.data());
 }
 
 // The parts' rows stacked in MuseLinear::parts order (q | k | v | g, gate | up), each part's N its share of w.N:
@@ -153,18 +206,48 @@ void MuseCheckpoint::linear(const std::string& prefix, const MuseLinear& w, Muse
                            " rows, the linear " + std::to_string(N));
 }
 
-void MuseCheckpoint::repack_layer(uint32_t layer, MuseHostLayer& out) {
+void MuseCheckpoint::repack_layer_into(uint32_t layer, uint32_t* codes[4], uint16_t* scale[4],
+                                       uint16_t* offset[4], float* norms) {
   if (layer >= d_.layers)
     throw std::out_of_range("load_muse15: layer " + std::to_string(layer) + " of " + std::to_string(d_.layers));
   const std::string lp = Muse15Desc::layer_prefix(layer);
   const std::vector<MuseLinearId> ids = d_.layer_linears();
-  for (size_t i = 0; i < ids.size(); ++i) linear(lp, d_.linear(ids[i]), out.lin[i]);
-  out.norms.resize(size_t(4) * d_.hidden);
+  for (size_t i = 0; i < ids.size(); ++i) {
+    const MuseLinear w = d_.linear(ids[i]);
+    uint32_t n0 = 0;
+    for (size_t pi = 0; pi < w.parts.size(); ++pi) {
+      uint32_t pn = w.N;
+      if (w.id == MuseLinearId::QkvG) pn = (pi == 1 || pi == 2) ? d_.kv_n() : d_.q_n();
+      if (w.id == MuseLinearId::GateUp) pn = d_.inter;
+      const Packed p = packed(lp + w.parts[pi], w.K, pn);
+      muse_repack_rows_into(common::Fq4Packed{w.K, pn, p.codes, p.scale, p.offset}, w.N, n0, 0, w.K / 8, codes[i],
+                            scale[i], offset[i]);
+      n0 += pn;
+    }
+    if (n0 != w.N)
+      throw std::logic_error("load_muse15: '" + lp + w.parts[0] + "...' parts hold " + std::to_string(n0) +
+                             " rows, the linear " + std::to_string(w.N));
+  }
   for (int j = 0; j < 4; ++j) {
     const uint16_t* w = bf16(lp + kNorms[j] + ".weight", d_.hidden);
     for (uint32_t i = 0; i < d_.hidden; ++i)
-      out.norms[size_t(j) * d_.hidden + i] = common::bf16_to_f32(common::f32_to_bf16(common::bf16_to_f32(w[i]) + 1.0f));
+      norms[size_t(j) * d_.hidden + i] = common::bf16_to_f32(common::f32_to_bf16(common::bf16_to_f32(w[i]) + 1.0f));
   }
+}
+
+void MuseCheckpoint::repack_layer(uint32_t layer, MuseHostLayer& out) {
+  const std::vector<MuseLinearId> ids = d_.layer_linears();
+  uint32_t* codes[4];
+  uint16_t *scale[4], *offset[4];
+  for (size_t i = 0; i < ids.size(); ++i) {
+    const MuseLinear w = d_.linear(ids[i]);
+    muse_linear_init(w.K, w.N, out.lin[i]);
+    codes[i] = out.lin[i].codes.data();
+    scale[i] = out.lin[i].scale.data();
+    offset[i] = out.lin[i].offset.data();
+  }
+  out.norms.resize(size_t(4) * d_.hidden);
+  repack_layer_into(layer, codes, scale, offset, out.norms.data());
 }
 
 MuseEmbedSrc MuseCheckpoint::embed() {
@@ -180,6 +263,12 @@ std::vector<float> MuseCheckpoint::final_norm() {
 }
 
 void MuseCheckpoint::lm_head(MuseHostLinear& out) { linear("", d_.linear(MuseLinearId::LmHead), out); }
+
+common::Fq4Packed MuseCheckpoint::lm_head_packed() {
+  const MuseLinear w = d_.linear(MuseLinearId::LmHead);
+  const Packed p = packed(w.parts[0], w.K, w.N);
+  return {w.K, w.N, p.codes, p.scale, p.offset};
+}
 
 size_t MuseCheckpoint::unconsumed(std::string* names) const {
   size_t n = 0;

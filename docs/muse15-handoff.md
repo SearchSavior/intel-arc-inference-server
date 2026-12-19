@@ -18,9 +18,10 @@ The whole model runs on one card, decode and prompt pass, and matches the refere
 
 | | measured on GPU 1 |
 |---|---|
-| decode, position 43 | 27.34 ms a token (36.6 t/s) |
-| decode, positions 3,240..3,242 / 8,000..8,002 | 29.18 / 29.16 ms a token (28.77 / 28.84 ms device) |
-| prompt pass, 43 / 3,240 / 8,000 ids | 541.4 (79 ms) / 1,819.0 (1.781 s) / 1,734.2 (4.613 s) ids a second |
+| cold weight load (52 layers + lm_head + embed, 14.37 GB) | 6.79 s (2.01 GB/s linears, 2.57 GB/s O_DIRECT disk floor) |
+| decode, position 43 | 27.33 ms a token (36.6 t/s) |
+| decode, positions 3,240 / 8,000 / 16,384 / 32,768 / 65,536 | 29.18 / 29.16 / 29.75 / 30.70 / 32.42 ms a token |
+| prompt pass, 43 / 3,240 / 8,000 / 16,384 / 32,768 / 65,536 ids | 633.3 (68 ms) / 1,819.0 / 1,734.2 / 1,648.1 / 1,465.3 / 1,211.1 ids a second |
 | weights on the card | 13.67 GB (the linears; the embedding rides in the release's packed form) |
 | global K/V cache | 320 B a position per global layer (4,160 B/pos across 13 layers; 545 MB at 128k) |
 | prose prompt (43 ids), greedy ids | 4719 79192 290 76693 1808 4651 1574 57 (row 6 is the f32 judge's #1 in the 1574 / 341 / 26 tie) |
@@ -88,9 +89,12 @@ Decode, one step at position 3,243 / 8,003 (device time by family):
 | sum | 28.768 | 28.835 |
 
 Prompt pass:
-- 43 ids (`prose.ids`, direct FQ4 GEMM, zero dequant): **79 ms** wall (541.4 ids/s, 4.3x faster than dequant + GEMM's 339 ms).
+- 43 ids (`prose.ids`, direct FQ4 GEMM, zero dequant): **68 ms** wall (633.3 ids/s, 5x faster than dequant + GEMM's 339 ms).
 - 3,240 ids (`long.ids`, 1,753.1 ms device / 1.781 s wall, 1,819.0 ids/s): GEMMs 1,262.2, dequant 195.2, flash attention 159.5 (sliding 99.9, global 59.6), post-add + norm 51.0, SwiGLU 49.0, attn prep 25.3, gate 10.4.
 - 8,000 ids (`8k.ids`, 4,586.1 ms device / 4.613 s wall, 1,734.2 ids/s): GEMMs 3,206.7, flash attention 654.2 (sliding 311.7, global 342.5), dequant 390.8, post-add + norm 124.4, SwiGLU 120.2, attn prep 62.9, gate 25.6.
+- 16,384 ids (9.941 s wall, 1,648.1 ids/s): GEMMs 6,368.5, flash attention 2,050.0 (sliding 660.3, global 1,389.7), dequant 782.4; decode at pos 16,384 is 29.75 ms/tok (attn global 1.414 ms).
+- 32,768 ids (22.363 s wall, 1,465.3 ids/s): GEMMs 12,619.3, flash attention 6,713.1 (sliding 1,330.8, global 5,382.3), dequant 1,569.6; decode at pos 32,768 is 30.70 ms/tok (attn global 2.458 ms).
+- 65,536 ids (54.115 s wall, 1,211.1 ids/s); decode at pos 65,536 is 32.42 ms/tok.
 
 No Muse binary spills registers (each compiled with `ocloc`; zero spill warnings).
 

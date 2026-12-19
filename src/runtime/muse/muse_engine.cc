@@ -2,12 +2,19 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
+#include <cstdio>
+#include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 
 #include "common/json.h"
 #include "kernels/kernels.h"
@@ -51,20 +58,6 @@ std::unique_ptr<l0::Mem> MuseEngine::up(const void* p, size_t bytes) {
   return m;
 }
 
-MuseEngine::Linear MuseEngine::upload(const loader::MuseHostLinear& h, uint32_t K, uint32_t N, uint32_t S,
-                                      bool nc2) {
-  Linear w;
-  w.K = K;
-  w.N = N;
-  w.S = S;
-  w.nc2 = nc2;
-  w.codes = up(h.codes.data(), h.codes.size() * 4);
-  w.scale = up(h.scale.data(), h.scale.size() * 2);
-  w.offset = up(h.offset.data(), h.offset.size() * 2);
-  weight_bytes_ += h.bytes();
-  return w;
-}
-
 l0::Kernel& MuseEngine::kernel(const std::string& bin, const char* entry) {
   const std::string key = bin + ":" + entry;
   auto it = kers_.find(key);
@@ -82,6 +75,7 @@ MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t m
       d_(model::muse15_desc(common::json::parse(slurp(snapshot + "/config.json")))),
       max_len_(max_len),
       list_(l0::CmdList::regular(ctx)) {
+  const auto load_t0 = std::chrono::steady_clock::now();
   const std::string dir = snapshot.ends_with("/") ? snapshot : snapshot + "/";
   if (std::filesystem::exists(dir + "qat_quantization_spec.json"))
     model::check_muse15_qat_spec(d_, common::json::parse(slurp(dir + "qat_quantization_spec.json")));
@@ -91,18 +85,170 @@ MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t m
   const loader::SafetensorsSet set(dir, vision);   // the vision shard is not opened
   loader::MuseCheckpoint ck(d_, set);
   ck.check_names();
+  loader::LayerReadAhead ahead(set, "model.language_model.", d_.layers);
+
+  // Two pinned host staging slots: CPU threads repack directly into one slot while the DMA thread copies the other
+  // to Device VRAM and LayerReadAhead O_DIRECT-reads the next layer from disk.
+  struct CopyOp {
+    void* dst;
+    size_t off, bytes;
+  };
+  struct StagedDma {
+    l0::CmdList imm;
+    std::vector<l0::Mem> bufs;
+    std::vector<unsigned> free;
+    std::deque<std::pair<unsigned, std::vector<CopyOp>>> jobs;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::exception_ptr err;
+    bool stop = false;
+    double busy = 0.0, waited = 0.0;
+    std::thread thread;
+    StagedDma(l0::Context& ctx, size_t slot_bytes) : imm(l0::CmdList::immediate(ctx)) {
+      for (unsigned i = 0; i < 2; ++i) {
+        bufs.emplace_back(ctx, l0::MemKind::Host, slot_bytes);
+        free.push_back(i);
+      }
+      thread = std::thread([this] {
+        for (;;) {
+          std::unique_lock<std::mutex> lk(mu);
+          cv.wait(lk, [&] { return !jobs.empty() || stop; });
+          if (jobs.empty()) return;
+          auto job = std::move(jobs.front());
+          jobs.pop_front();
+          lk.unlock();
+          const auto t0 = std::chrono::steady_clock::now();
+          std::exception_ptr e;
+          try {
+            const uint8_t* base = bufs[job.first].as<uint8_t>();
+            for (const CopyOp& op : job.second) imm.copy(op.dst, base + op.off, op.bytes);
+          } catch (...) {
+            e = std::current_exception();
+          }
+          lk.lock();
+          busy += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+          if (e && !err) err = e;
+          free.push_back(job.first);
+          cv.notify_all();
+        }
+      });
+    }
+    ~StagedDma() {
+      {
+        const std::lock_guard<std::mutex> g(mu);
+        jobs.clear();
+        stop = true;
+      }
+      cv.notify_all();
+      thread.join();
+    }
+    unsigned acquire() {
+      std::unique_lock<std::mutex> lk(mu);
+      const auto w0 = std::chrono::steady_clock::now();
+      cv.wait(lk, [&] { return !free.empty() || err; });
+      waited += std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count();
+      if (err) std::rethrow_exception(err);
+      const unsigned s = free.back();
+      free.pop_back();
+      return s;
+    }
+    void submit(unsigned slot, std::vector<CopyOp> ops) {
+      {
+        const std::lock_guard<std::mutex> g(mu);
+        jobs.emplace_back(slot, std::move(ops));
+      }
+      cv.notify_all();
+    }
+    void finish() {
+      std::unique_lock<std::mutex> lk(mu);
+      cv.wait(lk, [&] { return (jobs.empty() && free.size() == 2) || err; });
+      if (err) std::rethrow_exception(err);
+    }
+  };
+  const size_t kSlotBytes = std::max<size_t>(size_t(256) << 20, loader::muse_layer_bytes(d_) + 4096);
+  StagedDma dma(ctx_, kSlotBytes);
+  auto alloc_dev = [&](size_t bytes) {
+    return std::make_unique<l0::Mem>(ctx_, l0::MemKind::Device, std::max<size_t>(bytes, 64));
+  };
+  auto par_memcpy = [](void* dst, const void* src, size_t bytes) {
+    const unsigned nt = bytes >= (size_t(4) << 20) ? 8u : 1u;
+    if (nt == 1u) {
+      std::memcpy(dst, src, bytes);
+      return;
+    }
+    const size_t chunk = (bytes + nt - 1) / nt;
+    std::vector<std::thread> pool;
+    pool.reserve(nt - 1);
+    for (unsigned t = 1; t < nt; ++t) {
+      const size_t off = size_t(t) * chunk;
+      if (off < bytes)
+        pool.emplace_back([=] {
+          std::memcpy(static_cast<uint8_t*>(dst) + off, static_cast<const uint8_t*>(src) + off,
+                      std::min(chunk, bytes - off));
+        });
+    }
+    std::memcpy(dst, src, std::min(chunk, bytes));
+    for (std::thread& th : pool) th.join();
+  };
+
+  // Start tail O_DIRECT read (lm_head + embed_tokens + final norm) concurrently with the final layer's repack/DMA.
+  std::vector<const loader::TensorInfo*> tail_ts;
+  for (const char* base : {"lm_head", "model.language_model.embed_tokens"})
+    for (const char* sfx : {".weight_packed", ".weight_scale", ".weight_offset"})
+      tail_ts.push_back(&set.tensors().at(std::string(base) + sfx));
+  tail_ts.push_back(&set.tensors().at("model.language_model.norm.weight"));
+  const std::vector<loader::FileRange> tail_r = set.ranges(tail_ts);
+  std::future<size_t> tail_fut;
+
   const std::vector<MuseLinearId> ids = d_.layer_linears();
   layers_.resize(d_.layers);
+  double repack_s = 0.0, tail_disk_s = 0.0;
   for (uint32_t l = 0; l < d_.layers; ++l) {
-    loader::MuseHostLayer h;
-    ck.repack_layer(l, h);
+    ahead.before(l);
+    if (l + 1 == d_.layers)
+      tail_fut = std::async(std::launch::async, [&] { return set.read_mapped(tail_r, loader::LayerReadAhead::kReaders); });
+    const unsigned slot = dma.acquire();
+    uint8_t* base = dma.bufs[slot].as<uint8_t>();
+    size_t off = 0;
+    auto bump = [&](size_t bytes) {
+      off = (off + 63) & ~size_t(63);
+      const size_t at = off;
+      off += bytes;
+      return at;
+    };
     Layer& L = layers_[l];
+    std::vector<CopyOp> ops;
+    ops.reserve(13);
+    uint32_t* c_ptrs[4];
+    uint16_t *s_ptrs[4], *o_ptrs[4];
     for (size_t i = 0; i < ids.size(); ++i) {
       const model::MuseLinear w = d_.linear(ids[i]);
       const LinearCfg cfg = linear_cfg(ids[i]);
-      L.lin[i] = upload(h.lin[i], w.K, w.N, cfg.S, cfg.nc2);
+      const size_t cb = size_t(w.K / 8) * w.N * 4, sb = size_t(w.K / 256) * w.N * 2;
+      Linear& dl = L.lin[i];
+      dl.K = w.K;
+      dl.N = w.N;
+      dl.S = cfg.S;
+      dl.nc2 = cfg.nc2;
+      dl.codes = alloc_dev(cb);
+      dl.scale = alloc_dev(sb);
+      dl.offset = alloc_dev(sb);
+      const size_t co = bump(cb), so = bump(sb), oo = bump(sb);
+      c_ptrs[i] = reinterpret_cast<uint32_t*>(base + co);
+      s_ptrs[i] = reinterpret_cast<uint16_t*>(base + so);
+      o_ptrs[i] = reinterpret_cast<uint16_t*>(base + oo);
+      ops.push_back({dl.codes->ptr(), co, cb});
+      ops.push_back({dl.scale->ptr(), so, sb});
+      ops.push_back({dl.offset->ptr(), oo, sb});
+      weight_bytes_ += cb + 2 * sb;
     }
-    L.norms = up(h.norms.data(), h.norms.size() * 4);
+    const size_t nb = size_t(4) * d_.hidden * 4, no = bump(nb);
+    L.norms = alloc_dev(nb);
+    ops.push_back({L.norms->ptr(), no, nb});
+    const auto r0 = std::chrono::steady_clock::now();
+    ck.repack_layer_into(l, c_ptrs, s_ptrs, o_ptrs, reinterpret_cast<float*>(base + no));
+    repack_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - r0).count();
+    dma.submit(slot, std::move(ops));
     if (d_.is_sliding(l)) {
       L.k = up(nullptr, size_t(kRing) * d_.kv_n() * 2);
       L.v = up(nullptr, size_t(kRing) * d_.kv_n() * 2);
@@ -115,19 +261,83 @@ MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t m
     }
   }
   {
-    loader::MuseHostLinear h;
-    ck.lm_head(h);
-    const LinearCfg cfg = linear_cfg(MuseLinearId::LmHead);
-    head_ = upload(h, d_.hidden, d_.vocab, cfg.S, cfg.nc2);
+    const auto d0 = std::chrono::steady_clock::now();
+    if (tail_fut.valid())
+      tail_fut.get();
+    else
+      set.read_mapped(tail_r, loader::LayerReadAhead::kReaders);
+    tail_disk_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - d0).count();
   }
-  const loader::MuseEmbedSrc e = ck.embed();
-  emb_codes_ = up(e.codes, size_t(d_.vocab) * d_.hidden / 2);
-  emb_scale_ = up(e.scale, size_t(d_.vocab) * (d_.hidden / 256) * 2);
-  emb_offset_ = up(e.offset, size_t(d_.vocab) * (d_.hidden / 256) * 2);
-  const std::vector<float> fn = ck.final_norm();
-  final_norm_ = up(fn.data(), fn.size() * 4);
-  const std::vector<float> rope = loader::muse_rope_table(d_, max_len);
-  rope_ = up(rope.data(), rope.size() * 4);
+  // lm_head: stripe directly into pinned staging slots (zero bounce allocation).
+  {
+    const common::Fq4Packed hp = ck.lm_head_packed();
+    const LinearCfg cfg = linear_cfg(MuseLinearId::LmHead);
+    const uint32_t R = hp.K / 8;
+    const size_t row_bytes = size_t(hp.N) * 4, sb = size_t(hp.K / 256) * hp.N * 2;
+    head_.K = hp.K;
+    head_.N = hp.N;
+    head_.S = cfg.S;
+    head_.nc2 = cfg.nc2;
+    head_.codes = alloc_dev(size_t(R) * row_bytes);
+    head_.scale = alloc_dev(sb);
+    head_.offset = alloc_dev(sb);
+    weight_bytes_ += size_t(R) * row_bytes + 2 * sb;
+    const uint32_t max_rows = std::max(32u, uint32_t(kSlotBytes / row_bytes) & ~31u);
+    for (uint32_t r0 = 0; r0 < R; r0 += max_rows) {
+      const uint32_t r1 = std::min(R, r0 + max_rows);
+      const unsigned slot = dma.acquire();
+      uint8_t* base = dma.bufs[slot].as<uint8_t>();
+      const size_t cb = size_t(r1 - r0) * row_bytes;
+      const auto t_r0 = std::chrono::steady_clock::now();
+      loader::muse_repack_rows_into(hp, hp.N, 0, r0, r1, reinterpret_cast<uint32_t*>(base), nullptr, nullptr);
+      repack_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_r0).count();
+      dma.submit(slot, {{static_cast<uint8_t*>(head_.codes->ptr()) + size_t(r0) * row_bytes, 0, cb}});
+    }
+    const unsigned slot = dma.acquire();
+    uint8_t* base = dma.bufs[slot].as<uint8_t>();
+    const size_t oo = (sb + 63) & ~size_t(63);
+    const auto t_r0 = std::chrono::steady_clock::now();
+    loader::muse_repack_rows_into(hp, hp.N, 0, 0, 0, nullptr, reinterpret_cast<uint16_t*>(base),
+                                  reinterpret_cast<uint16_t*>(base + oo));
+    repack_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_r0).count();
+    dma.submit(slot, {{head_.scale->ptr(), 0, sb}, {head_.offset->ptr(), oo, sb}});
+  }
+  // embed_tokens + final_norm streamed through pinned slots with parallel memcpy.
+  {
+    const loader::MuseEmbedSrc e = ck.embed();
+    const size_t ecb = size_t(d_.vocab) * d_.hidden / 2, esb = size_t(d_.vocab) * (d_.hidden / 256) * 2;
+    emb_codes_ = alloc_dev(ecb);
+    emb_scale_ = alloc_dev(esb);
+    emb_offset_ = alloc_dev(esb);
+    for (size_t off = 0; off < ecb; off += kSlotBytes) {
+      const size_t n = std::min(kSlotBytes, ecb - off);
+      const unsigned slot = dma.acquire();
+      par_memcpy(dma.bufs[slot].ptr(), e.codes + off, n);
+      dma.submit(slot, {{static_cast<uint8_t*>(emb_codes_->ptr()) + off, 0, n}});
+    }
+    const std::vector<float> fn = ck.final_norm();
+    const size_t fnb = fn.size() * 4;
+    final_norm_ = alloc_dev(fnb);
+    const unsigned slot = dma.acquire();
+    uint8_t* base = dma.bufs[slot].as<uint8_t>();
+    const size_t o1 = (esb + 63) & ~size_t(63), o2 = (o1 + esb + 63) & ~size_t(63);
+    std::memcpy(base, e.scale, esb);
+    std::memcpy(base + o1, e.offset, esb);
+    std::memcpy(base + o2, fn.data(), fnb);
+    dma.submit(slot, {{emb_scale_->ptr(), 0, esb}, {emb_offset_->ptr(), o1, esb}, {final_norm_->ptr(), o2, fnb}});
+  }
+  set.release_mapped(tail_r);
+  {
+    const std::vector<float> rope = loader::muse_rope_table(d_, max_len);
+    const size_t rb = rope.size() * 4;
+    rope_ = alloc_dev(rb);
+    for (size_t off = 0; off < rb; off += kSlotBytes) {
+      const size_t n = std::min(kSlotBytes, rb - off);
+      const unsigned slot = dma.acquire();
+      std::memcpy(dma.bufs[slot].ptr(), reinterpret_cast<const uint8_t*>(rope.data()) + off, n);
+      dma.submit(slot, {{static_cast<uint8_t*>(rope_->ptr()) + off, 0, n}});
+    }
+  }
   std::string left;
   if (ck.unconsumed(&left) != 0) throw std::runtime_error("load_muse15: tensors nothing read: " + left);
 
@@ -156,7 +366,22 @@ MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t m
   post_mh_ = up(nullptr, size_t(d_.hidden / 256) * 4);
   post_mn_ = up(nullptr, size_t(d_.hidden / 256) * 4);
   if (taps) taps_ = up(nullptr, size_t(d_.layers + 1) * d_.hidden * 2);
+  const auto rec0 = std::chrono::steady_clock::now();
   record(list_, nullptr);
+  const double rec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - rec0).count();
+  const auto fin0 = std::chrono::steady_clock::now();
+  dma.finish();
+  const double fin_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - fin0).count();
+  load_seconds_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0).count();
+  {
+    char buf[512];
+    std::snprintf(buf, sizeof(buf),
+                  "%s  tail disk   lm_head + embed %.2f s waited\n"
+                  "  repack      %.2f s (direct into pinned host staging)\n"
+                  "  upload DMA  %.2f s busy, %.2f s caller waited, %.2f s tail drain; record %.2f s\n",
+                  ahead.line().c_str(), tail_disk_s, repack_s, dma.busy, dma.waited, fin_s, rec_s);
+    load_profile_ = buf;
+  }
 }
 
 // A profiled list: one timestamp event a launch and its family's name.

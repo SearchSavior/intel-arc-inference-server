@@ -53,10 +53,13 @@ int main(int argc, char** argv) {
 
   l0::Context ctx(0);
   const char* golden = std::getenv("MUSE_GOLDEN");
-  runtime::muse::MuseEngine e(ctx, snap, 8192, golden != nullptr);
+  const uint32_t max_len = std::max<uint32_t>(8192u, uint32_t(ids.size()) + gen + 64u);
+  runtime::muse::MuseEngine e(ctx, snap, max_len, golden != nullptr);
   const uint32_t H = e.desc().hidden, NL = e.desc().layers;
   std::vector<std::vector<uint16_t>> taps;
-  std::printf("loaded %u layers, %.2f GB of weights\n", e.desc().layers, double(e.weight_bytes()) / 1e9);
+  std::printf("loaded %u layers, %.2f GB of weights in %.2f s (%.2f GB/s)\n", e.desc().layers,
+              double(e.weight_bytes()) / 1e9, e.load_seconds(), double(e.weight_bytes()) / 1e9 / e.load_seconds());
+  if (std::getenv("MUSE_PROFILE")) std::fputs(e.load_profile().c_str(), stdout);
   uint32_t next = 0;
   const bool stepped = golden || std::getenv("MUSE_STEPPED");
   auto t0 = std::chrono::steady_clock::now();

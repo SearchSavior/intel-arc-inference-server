@@ -40,6 +40,10 @@ struct MuseHostLinear {
 void muse_linear_init(uint32_t K, uint32_t N, MuseHostLinear& out);
 // Writes `part`'s rows into `out` (sized by muse_linear_init for N rows) at rows n0..n0 + part.N.
 void muse_repack_rows(const common::Fq4Packed& part, uint32_t N, uint32_t n0, MuseHostLinear& out);
+// Zero-bounce variant: transposes code rows [r0, r1) (in K/8 u32 rows) into `dst_codes` (pitched by N u32s, starting
+// at row r0) and, when `dst_scale` and `dst_offset` are non-null, transposes all K/256 scale/offset groups into them.
+void muse_repack_rows_into(const common::Fq4Packed& part, uint32_t N, uint32_t n0, uint32_t r0, uint32_t r1,
+                           uint32_t* dst_codes, uint16_t* dst_scale, uint16_t* dst_offset);
 
 // The sliding layers' RoPE table fp32 [max_len][2][head_dim / 2], cos at [p][0][i], sin at [p][1][i], NOT rounded to
 // bf16 (the qat recipe rotates in fp32): inv[i] = 1 / powf(theta, float(2i) / head_dim), ang = float(p) x inv[i].
@@ -65,9 +69,11 @@ class MuseCheckpoint {
   // Throws naming up to five unexpected text tensors, else the first missing one. Before any repack.
   void check_names() const;
   void repack_layer(uint32_t layer, MuseHostLayer& out);
+  void repack_layer_into(uint32_t layer, uint32_t* codes[4], uint16_t* scale[4], uint16_t* offset[4], float* norms);
   MuseEmbedSrc embed();
   std::vector<float> final_norm();   // plain w [hidden]
   void lm_head(MuseHostLinear& out);
+  common::Fq4Packed lm_head_packed();
   // Text tensors nothing read, up to five names in `names`.
   size_t unconsumed(std::string* names = nullptr) const;
   const model::Muse15Desc& desc() const { return d_; }
