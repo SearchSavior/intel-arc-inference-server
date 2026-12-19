@@ -3,7 +3,6 @@
 // Pure header (no Level Zero types named) so host tests and b70-serve share the same adapter.
 #include <cstdint>
 #include <optional>
-#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -33,13 +32,13 @@ struct MuseEngineAdapterT : server::EngineIface {
   void reset() override {
     eng.reset();
     fresh_ = false;
-    rng_seeded_ = false;
+    key_set_ = false;
   }
 
   void set_media(std::shared_ptr<const runtime::PromptMedia> m) override { eng.set_media(std::move(m)); }
 
   void prefill(const std::vector<uint32_t>& ids) override {
-    rng_seeded_ = false;
+    key_set_ = false;
     next_ = eng.prefill(ids);
     fresh_ = true;
   }
@@ -52,18 +51,19 @@ struct MuseEngineAdapterT : server::EngineIface {
   uint32_t step(const server::Sampling& sampling) override {
     settle_first(sampling);
     const uint32_t id = next_;
-    if (eng.position() < eng.max_len()) {
-      next_ = eng.step(id, eng.position());
+    const uint32_t at = eng.position();
+    if (at < eng.max_len()) {
+      next_ = eng.step(id, at);
       if (!sampling.greedy) {
         eng.read_logits(host_logits_);
-        next_ = draw(sampling, host_logits_.data(), {&id, 1});
+        next_ = draw(sampling, host_logits_.data(), at, {&id, 1});
       }
     }
     return id;
   }
 
   void ingest(const std::vector<uint32_t>& ids) override {
-    rng_seeded_ = false;
+    key_set_ = false;
     for (uint32_t id : ids) next_ = eng.step(id, eng.position());
     fresh_ = true;
   }
@@ -74,16 +74,19 @@ struct MuseEngineAdapterT : server::EngineIface {
   Engine& eng;
 
  private:
-  void seed_rng(const server::Sampling& sampling) {
-    if (!rng_seeded_) {
-      rng_.seed(sampling.has_seed ? sampling.seed : std::random_device{}());
-      rng_seeded_ = true;
+  void seed_key(const server::Sampling& sampling) {
+    if (!key_set_) {
+      key_ = server::noise_key(sampling);
+      key_set_ = true;
     }
   }
 
-  uint32_t draw(const server::Sampling& sampling, const float* row, std::span<const uint32_t> tail = {}) {
-    seed_rng(sampling);
-    return server::draw(server::filter_probs(row, vocab_, sampling, tail), rng_);
+  server::Noise noise(uint32_t pos) const { return {key_, pos}; }
+
+  uint32_t draw(const server::Sampling& sampling, const float* row, uint32_t at,
+                std::span<const uint32_t> tail = {}) {
+    seed_key(sampling);
+    return server::draw(server::filter_probs(row, vocab_, sampling, tail), noise(at));
   }
 
   void settle_first(const server::Sampling& sampling) {
@@ -91,13 +94,14 @@ struct MuseEngineAdapterT : server::EngineIface {
     fresh_ = false;
     if (sampling.greedy) return;
     eng.read_logits(host_logits_);
-    next_ = draw(sampling, host_logits_.data());
+    const uint32_t at = eng.position() ? eng.position() - 1 : 0;
+    next_ = draw(sampling, host_logits_.data(), at);
   }
 
   uint32_t vocab_;
   std::vector<float> host_logits_;
-  std::mt19937_64 rng_;
-  bool rng_seeded_ = false;
+  uint64_t key_ = 0;
+  bool key_set_ = false;
   uint32_t next_ = 0;
   bool fresh_ = false;
 };

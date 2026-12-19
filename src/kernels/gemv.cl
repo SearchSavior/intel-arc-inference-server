@@ -101,9 +101,14 @@
 #endif
 #endif
 #define SG 16
+#if GEMV_NCOL > 1
 #define SG_PER_WG (4 / GEMV_NCOL)
 #define WG_N (SG * SG_PER_WG * GEMV_NCOL)
 #define WG_ITEMS (SG * SG_PER_WG)
+#else
+#define SG_PER_WG 4
+#define WG_N (SG * SG_PER_WG)
+#endif
 #define GROUP 64
 #define G (K / GROUP)
 #define G_PER_S (G / S)
@@ -281,10 +286,18 @@ inline float dot8_xb(uint word, const float* xf, const int j) {
 #endif
 
 __attribute__((intel_reqd_sub_group_size(SG)))
+#if GEMV_NCOL > 1
 #if GEMV_KSL > 1
 __attribute__((reqd_work_group_size(WG_ITEMS * GEMV_KSL, 1, 1)))
 #else
 __attribute__((reqd_work_group_size(WG_ITEMS, 1, 1)))
+#endif
+#else
+#if GEMV_KSL > 1
+__attribute__((reqd_work_group_size(WG_N * GEMV_KSL, 1, 1)))
+#else
+__attribute__((reqd_work_group_size(WG_N, 1, 1)))
+#endif
 #endif
 __kernel void gemv(__global const uint* restrict w,
                    __global const half* restrict scales,

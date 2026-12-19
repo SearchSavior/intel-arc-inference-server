@@ -65,7 +65,10 @@ class MuseVisionSide : public server::VisionIface {
   Header header(const std::string& url) override {
     const vision::ImageInfo info = vision::probe_image(vision::decode_data_url(url));
     const vision::PatchGrid g = vision::muse_patch_grid(info.height, info.width, cfg_, max_tokens_);
-    return {g.tokens(cfg_.merge_size), uint64_t(info.width) * info.height};
+    const uint32_t tokens = g.tokens(cfg_.merge_size);
+    const uint64_t preprocess =
+        3 * uint64_t(info.width) * info.height + 12 * uint64_t(tokens) * cfg_.tile() * cfg_.tile();
+    return {tokens, std::max(info.peak_bytes, preprocess + (1 << 20)), uint64_t(info.width) * info.height};
   }
   Decoded decode(const std::string& url) override {
     vision::Patches p = vision::preprocess_muse(vision::decode_image(vision::decode_data_url(url)), cfg_, max_tokens_);
