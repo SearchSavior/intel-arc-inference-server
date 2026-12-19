@@ -133,12 +133,14 @@ int main() {
      if ((sh.K / 64) % S) continue;
      std::vector<float> first;   // the first build's partials: every other build's must be the same bits
      for (const char* build : kBuilds) {
-      const std::string var = std::string(build) + "_M1_K" + std::to_string(sh.K) + "_N" + std::to_string(sh.N) +
+      const std::string bs(build);
+      const std::string var = bs + "_M1_K" + std::to_string(sh.K) + "_N" + std::to_string(sh.N) +
                               "_S" + std::to_string(S);
       l0::Mem ob(ctx, l0::MemKind::Device, size_t(S) * sh.N * 4);
       l0::Module mod(ctx, kernels::path(var));
       l0::Kernel k = mod.kernel("gemv");
-      k.group_size(64);
+      const bool nc2 = (sh.K == 6656 && sh.N == 39936 && S == 1) || (sh.K == 6656 && sh.N == 202048 && S == 4);
+      k.group_size(nc2 ? 32 : 64);
       auto bind = [&](int i) {
         int a = 0;
         k.arg_ptr(a++, wb[i].ptr());

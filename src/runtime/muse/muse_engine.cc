@@ -18,9 +18,13 @@ namespace {
 
 using model::MuseLinearId;
 
-// Each linear's split-K slices: the fastest of muse_gemv_test's on the card (us): q|k|v|g 61.7 at 8,
-// o_proj 26.9 at 4, gate|up 253.3 at 4, down 129.9 at 4, lm_head 1331.6 at 4.
-uint32_t slices(MuseLinearId id) { return id == MuseLinearId::QkvG ? 8 : 4; }
+// Each linear's split-K slices: the fastest of muse_gemv_test's on the card (us): q|k|v|g 56.6 at 2 (b2da4),
+// o_proj 26.1 at 4 (b2da2), gate|up 242.6 at 1 (nc2a2), down 121.9 at 4 (b2da2), lm_head 1266.7 at 4 (nc2a2).
+uint32_t slices(MuseLinearId id) {
+  if (id == MuseLinearId::QkvG) return 2;
+  if (id == MuseLinearId::GateUp) return 1;
+  return 4;
+}
 
 constexpr uint32_t kRing = 8192, kSlidingTgt = 34, kFullTgt = 32, kArgmaxGroups = (202048 + 1023) / 1024;
 
@@ -152,7 +156,8 @@ void MuseEngine::gemv(l0::CmdList& list, Linear& w, const void* x, Prof* prof, c
   const std::string bin =
       "gemv_fq4_M1_K" + std::to_string(w.K) + "_N" + std::to_string(w.N) + "_S" + std::to_string(w.S);
   l0::Kernel& k = kernel(bin, "gemv");
-  k.group_size(64);
+  const bool nc2 = (w.K == 6656 && w.N == 39936 && w.S == 1) || (w.K == 6656 && w.N == 202048 && w.S == 4);
+  k.group_size(nc2 ? 32 : 64);
   k.arg_ptr(0, w.codes->ptr());
   k.arg_ptr(1, w.scale->ptr());
   k.arg_ptr(2, w.offset->ptr());

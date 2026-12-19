@@ -67,6 +67,18 @@
 #ifndef GEMV_FQ4
 #define GEMV_FQ4 0
 #endif
+// GEMV_NCOL 2 (layout 0, M=1..8, GEMV_KSL 1): each sub-group owns two 16-column tiles (SG_PER_WG 2 -> still 64
+// columns per work-group, grid unchanged), sharing each 64-k group's activation loads/conversions and interleaving
+// two independent FMA chains per lane. Bitwise the GEMV_NCOL 1 form.
+#ifndef GEMV_NCOL
+#define GEMV_NCOL 1
+#endif
+#if GEMV_NCOL != 1 && GEMV_NCOL != 2
+#error "gemv: GEMV_NCOL must be 1 or 2"
+#endif
+#if GEMV_NCOL > 1 && (LAYOUT != 0 || GEMV_KSL > 1 || GEMV_TP_SEND || TP_FOLD_SEND)
+#error "gemv: GEMV_NCOL > 1 is layout 0 with one sub-group a tile"
+#endif
 #if GEMV_FQ4 && (LAYOUT != 0 || GEMV_KSL > 1 || GEMV_TP_SEND || TP_FOLD_SEND)
 #error "gemv: GEMV_FQ4 is layout 0 with one sub-group a tile"
 #endif
@@ -85,8 +97,9 @@
 #endif
 #endif
 #define SG 16
-#define SG_PER_WG 4
-#define WG_N (SG * SG_PER_WG)
+#define SG_PER_WG (4 / GEMV_NCOL)
+#define WG_N (SG * SG_PER_WG * GEMV_NCOL)
+#define WG_ITEMS (SG * SG_PER_WG)
 #define GROUP 64
 #define G (K / GROUP)
 #define G_PER_S (G / S)
@@ -259,9 +272,9 @@ inline float dot8_xb(uint word, const float* xf, const int j) {
 
 __attribute__((intel_reqd_sub_group_size(SG)))
 #if GEMV_KSL > 1
-__attribute__((reqd_work_group_size(WG_N * GEMV_KSL, 1, 1)))
+__attribute__((reqd_work_group_size(WG_ITEMS * GEMV_KSL, 1, 1)))
 #else
-__attribute__((reqd_work_group_size(WG_N, 1, 1)))
+__attribute__((reqd_work_group_size(WG_ITEMS, 1, 1)))
 #endif
 __kernel void gemv(__global const uint* restrict w,
                    __global const half* restrict scales,
@@ -292,68 +305,69 @@ __kernel void gemv(__global const uint* restrict w,
   const uint q = sg / SG_PER_WG;   // the K slice; the column tile is sg % SG_PER_WG
   const uint n_tile = get_group_id(0) * SG_PER_WG + sg % SG_PER_WG;
 #else
-  const uint n_tile = get_group_id(0) * SG_PER_WG + get_sub_group_id();
+  const uint n_tile = (get_group_id(0) * SG_PER_WG + get_sub_group_id()) * GEMV_NCOL;
 #endif
   const uint n = n_tile * SG + lane;
   const uint s = get_group_id(1);
   const uint g0 = s * G_PER_S;
   const uint g1 = g0 + G_PER_S;
 
-  float acc[M];
-  for (int m = 0; m < M; ++m) acc[m] = 0.f;
+  float acc[GEMV_NCOL][M];
+  for (int c = 0; c < GEMV_NCOL; ++c)
+    for (int m = 0; m < M; ++m) acc[c][m] = 0.f;
 
   for (uint ga = G_FIRST(g0); ga < g1; ga += G_STRIDE) {
-    uint wva[GEMV_AHEAD][8];
-    float scalea[GEMV_AHEAD];
+    uint wva[GEMV_AHEAD][GEMV_NCOL][8];
+    float scalea[GEMV_AHEAD][GEMV_NCOL];
 #if GEMV_FQ4
-    float offa[GEMV_AHEAD];
+    float offa[GEMV_AHEAD][GEMV_NCOL];
 #endif
 #if GEMV_XBCAST
     ushort4 xua[GEMV_AHEAD][M];
 #endif
     __attribute__((opencl_unroll_hint)) for (uint a = 0; a < GEMV_AHEAD; ++a) {
       const uint g = G_AT(ga, a);
-      __private uint* wv = wva[a];
+      __attribute__((opencl_unroll_hint)) for (uint c = 0; c < GEMV_NCOL; ++c) {
+        __private uint* wv = wva[a][c];
+        const uint nt = n_tile + c;
+        const uint nc = n + c * SG;
 #if LAYOUT == 0
 #if GEMV_BLOCK2D
-      // One message reads this subgroup's 16 columns across the eight u32 rows
-      // of a 64-K group from the GPTQ-native [K/8][N] surface. This is the exact
-      // geometry measured by probe_gemv_loads.cl's l0b2ddeq cells.
-      intel_sub_group_2d_block_read_32b_8r16x1c(
-          (__global void*)(__global uint*)w, (int)(N * 4u), (int)(K / 8u), (int)(N * 4u),
-          (int2)((int)(n_tile * SG), (int)(g * 8u)), wv);
+        intel_sub_group_2d_block_read_32b_8r16x1c(
+            (__global void*)(__global uint*)w, (int)(N * 4u), (int)(K / 8u), (int)(N * 4u),
+            (int2)((int)(nt * SG), (int)(g * 8u)), wv);
 #else
-      __global const uint* wp = w + (size_t)(g * 8) * N + n;
-      for (int j = 0; j < 8; ++j) wv[j] = wp[(size_t)j * N];
+        __global const uint* wp = w + (size_t)(g * 8) * N + nc;
+        for (int j = 0; j < 8; ++j) wv[j] = wp[(size_t)j * N];
 #endif
 #if GEMV_FQ4
-      scalea[a] = (float)scales[(size_t)(g / 4) * N + n];
-      offa[a] = (float)foffs[(size_t)(g / 4) * N + n];
+        scalea[a][c] = (float)scales[(size_t)(g >> 2) * N + nc];
+        offa[a][c] = (float)foffs[(size_t)(g >> 2) * N + nc];
 #else
-      scalea[a] = (float)scales[(size_t)g * N + n];
+        scalea[a][c] = (float)scales[(size_t)g * N + nc];
 #endif
 #else
 #if GEMV_KMAJOR
-      __global const uint* tile = w + ((size_t)g * (N / SG) + n_tile) * TILE_U32;
+        __global const uint* tile = w + ((size_t)g * (N / SG) + nt) * TILE_U32;
 #else
-      __global const uint* tile = w + ((size_t)n_tile * G + g) * TILE_U32;
+        __global const uint* tile = w + ((size_t)nt * G + g) * TILE_U32;
 #endif
-      uint8 blk = intel_sub_group_block_read8(tile);
-      wv[0] = blk.s0; wv[1] = blk.s1; wv[2] = blk.s2; wv[3] = blk.s3;
-      wv[4] = blk.s4; wv[5] = blk.s5; wv[6] = blk.s6; wv[7] = blk.s7;
-      ushort sh = intel_sub_group_block_read_us((__global const ushort*)(tile + 128));
-      scalea[a] = (float)as_half(sh);
+        uint8 blk = intel_sub_group_block_read8(tile);
+        wv[0] = blk.s0; wv[1] = blk.s1; wv[2] = blk.s2; wv[3] = blk.s3;
+        wv[4] = blk.s4; wv[5] = blk.s5; wv[6] = blk.s6; wv[7] = blk.s7;
+        ushort sh = intel_sub_group_block_read_us((__global const ushort*)(tile + 128));
+        scalea[a][c] = (float)as_half(sh);
 #endif
+      }
 #if GEMV_XBCAST
       for (int m = 0; m < M; ++m) xua[a][m] = vload4(lane, x + (size_t)m * K + g * GROUP);
 #endif
     }
     __attribute__((opencl_unroll_hint)) for (uint a = 0; a < GEMV_AHEAD; ++a) {
       const uint g = G_AT(ga, a);
-      const __private uint* wv = wva[a];
-      const float scale = scalea[a];
-      float gacc[M];
-      for (int m = 0; m < M; ++m) gacc[m] = 0.f;
+      float gacc[GEMV_NCOL][M];
+      for (int c = 0; c < GEMV_NCOL; ++c)
+        for (int m = 0; m < M; ++m) gacc[c][m] = 0.f;
 #if GEMV_XBCAST
       float xfa[M][4];
       for (int m = 0; m < M; ++m) {
@@ -362,30 +376,34 @@ __kernel void gemv(__global const uint* restrict w,
       }
       __attribute__((opencl_unroll_hint)) for (int j = 0; j < 8; ++j)
         for (int m = 0; m < M; ++m)
+          __attribute__((opencl_unroll_hint)) for (int c = 0; c < GEMV_NCOL; ++c)
 #if GEMV_FQ4
-          gacc[m] += dot8_xb(wv[j], xfa[m], j, offa[a], scale);
+            gacc[c][m] += dot8_xb(wva[a][c][j], xfa[m], j, offa[a][c], scalea[a][c]);
 #else
-          gacc[m] += dot8_xb(wv[j], xfa[m], j);
+            gacc[c][m] += dot8_xb(wva[a][c][j], xfa[m], j);
 #endif
 #else
       for (int j = 0; j < 8; ++j) {
         for (int m = 0; m < M; ++m) {
           ushort8 xv = vload8(0, x + (size_t)m * K + g * GROUP + j * 8);
+          __attribute__((opencl_unroll_hint)) for (int c = 0; c < GEMV_NCOL; ++c)
 #if GEMV_FQ4
-          gacc[m] += dot8_ex(wv[j], xv, offa[a], scale);
+            gacc[c][m] += dot8_ex(wva[a][c][j], xv, offa[a][c], scalea[a][c]);
 #else
-          gacc[m] += dot8(wv[j], xv);
+            gacc[c][m] += dot8(wva[a][c][j], xv);
 #endif
         }
       }
 #endif
 #if GEMV_KSL_ORDER
-      for (int m = 0; m < M; ++m) term[g - g0][sg % SG_PER_WG][m][lane] = gacc[m];
-      term_scale[g - g0][sg % SG_PER_WG][lane] = scale;
+      for (int m = 0; m < M; ++m) term[g - g0][sg % SG_PER_WG][m][lane] = gacc[0][m];
+      term_scale[g - g0][sg % SG_PER_WG][lane] = scalea[a][0];
 #elif GEMV_FQ4
-      for (int m = 0; m < M; ++m) acc[m] += gacc[m];
+      for (int c = 0; c < GEMV_NCOL; ++c)
+        for (int m = 0; m < M; ++m) acc[c][m] += gacc[c][m];
 #else
-      for (int m = 0; m < M; ++m) acc[m] += gacc[m] * scale;
+      for (int c = 0; c < GEMV_NCOL; ++c)
+        for (int m = 0; m < M; ++m) acc[c][m] += gacc[c][m] * scalea[a][c];
 #endif
     }
   }
@@ -394,7 +412,7 @@ __kernel void gemv(__global const uint* restrict w,
   if (q == 0)
     for (uint gi = 0; gi < G_PER_S; ++gi) {
       const float scale = term_scale[gi][sg][lane];
-      for (int m = 0; m < M; ++m) acc[m] += term[gi][sg][m][lane] * scale;
+      for (int m = 0; m < M; ++m) acc[0][m] += term[gi][sg][m][lane] * scale;
     }
 #endif
 
@@ -409,8 +427,8 @@ __kernel void gemv(__global const uint* restrict w,
   barrier(CLK_LOCAL_MEM_FENCE);
   for (int m = 0; m < M; ++m) {
     const size_t e = ((size_t)s * M + m) * N + n;
-    out[e] = acc[m];
-    land[(s_n[m] & 1u) * DATA_WORDS + e] = as_uint(acc[m]);
+    out[e] = acc[0][m];
+    land[(s_n[m] & 1u) * DATA_WORDS + e] = as_uint(acc[0][m]);
   }
   for (uint i = lid; i < M * TP_TRAILER_STRIDE; i += WG_N) {
     const uint m = i / TP_TRAILER_STRIDE;
@@ -428,9 +446,9 @@ __kernel void gemv(__global const uint* restrict w,
   }
 #elif GEMV_KSL_ORDER
   if (q == 0)
-    for (int m = 0; m < M; ++m) out[((size_t)s * M + m) * N + n] = acc[m];
+    for (int m = 0; m < M; ++m) out[((size_t)s * M + m) * N + n] = acc[0][m];
 #elif GEMV_KSL > 1
-  for (int m = 0; m < M; ++m) red[sg][m][lane] = acc[m];
+  for (int m = 0; m < M; ++m) red[sg][m][lane] = acc[0][m];
   barrier(CLK_LOCAL_MEM_FENCE);
   // The fixed tree: slice q < stride adds slice q + stride of the same column tile (SG_PER_WG sub-groups apart).
   for (uint stride = GEMV_KSL / 2; stride > 0; stride >>= 1) {
@@ -441,7 +459,8 @@ __kernel void gemv(__global const uint* restrict w,
   if (q == 0)
     for (int m = 0; m < M; ++m) out[((size_t)s * M + m) * N + n] = red[sg][m][lane];
 #else
-  for (int m = 0; m < M; ++m) out[((size_t)s * M + m) * N + n] = acc[m];
+  for (int c = 0; c < GEMV_NCOL; ++c)
+    for (int m = 0; m < M; ++m) out[((size_t)s * M + m) * N + n + c * SG] = acc[c][m];
 #if TP_FOLD_SEND
   __local uint tpf[TPF_LOCAL];
   tp_fold_send(out, land, ctr, own, tpf);

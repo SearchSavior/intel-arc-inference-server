@@ -109,9 +109,9 @@ function(add_gemv_variant M K N S L)
 endfunction()
 # Muse Glimmer 1.5's M = 1 linears (gemv.cl's GEMV_FQ4: the release's scale and offset made into each bf16 weight in
 # registers; loader/muse15_layout.h): q|k|v|g, o_proj, gate|up, down and lm_head, each at every split S of 1, 2, 4, 8
-# that divides K / 64. muse_gemv_test checks and times every one. GEMV_XBCAST (the activations converted 4 a lane and
-# broadcast, bitwise): gate|up 300.9 -> 253.3 us, lm_head 1598.6 -> 1331.6, o_proj 30.4 -> 26.9, down 149.6 -> 129.9
-# at S 4, q|k|v|g 66.8 -> 61.7 at S 8 - the form is ALU bound, the conversions a share of it.
+# that divides K / 64, plus the winning tuned variants per shape (GEMV_BLOCK2D=8, GEMV_AHEAD=2/4, GEMV_NCOL=2 on wide
+# N: q|k|v|g S2 b2da4 56.6 us / 528 GB/s, o_proj S4 b2da2 26.1 us / 538 GB/s, gate|up S1 nc2a2 242.6 us / 565 GB/s,
+# down S4 b2da2 121.9 us / 562 GB/s, lm_head S4 nc2a2 1266.7 us / 547 GB/s; bitwise gemv_fq4 in muse_gemv_test).
 set(B70_MUSE_GEMV_SHAPES 6656:8704 4096:6656 6656:39936 19968:6656 6656:202048)
 set(B70_MUSE_GEMV_KERNELS)
 foreach(_shape IN LISTS B70_MUSE_GEMV_SHAPES)
@@ -122,8 +122,19 @@ foreach(_shape IN LISTS B70_MUSE_GEMV_SHAPES)
   foreach(_s 1 2 4 8)
     math(EXPR _r "${_g} % ${_s}")
     if(_r EQUAL 0)
+      math(EXPR _gp "${_g} / ${_s}")
+      set(_extra GEMV_BLOCK2D=8)
+      math(EXPR _a2 "${_gp} % 2")
+      math(EXPR _a4 "${_gp} % 4")
+      if(_k EQUAL 6656 AND _n EQUAL 8704 AND _s EQUAL 2)
+        list(APPEND _extra GEMV_AHEAD=4)
+      elseif(((_k EQUAL 6656 AND _n EQUAL 39936 AND _s EQUAL 1) OR (_k EQUAL 6656 AND _n EQUAL 202048 AND _s EQUAL 4)))
+        list(APPEND _extra GEMV_AHEAD=2 GEMV_NCOL=2)
+      elseif(_a2 EQUAL 0)
+        list(APPEND _extra GEMV_AHEAD=2)
+      endif()
       add_ocloc_kernel(gemv_fq4_M1_K${_k}_N${_n}_S${_s} SOURCE ${GEMV_CL}
-                       DEFINES M=1 K=${_k} N=${_n} S=${_s} LAYOUT=0 GEMV_FQ4=1 GEMV_XBCAST=1)
+                       DEFINES M=1 K=${_k} N=${_n} S=${_s} LAYOUT=0 GEMV_FQ4=1 GEMV_XBCAST=1 ${_extra})
       list(APPEND B70_MUSE_GEMV_KERNELS kernel_gemv_fq4_M1_K${_k}_N${_n}_S${_s})
     endif()
   endforeach()
