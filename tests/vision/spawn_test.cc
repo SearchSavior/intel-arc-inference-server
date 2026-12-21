@@ -3,7 +3,9 @@
 // socket path is only greeted and must outlive the Sidecar object, and a daemon the object started
 // must be gone before the object is.
 // argv[1] is the daemon binary ($<TARGET_FILE:b70-visiond>).
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -13,6 +15,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -75,6 +78,20 @@ std::string read_environ(pid_t pid) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  // A spawned copy of this test binary can bind a socket and exit before speaking the protocol.
+  // That gives Sidecar::start an early child death with a real stale socket to clean up.
+  if (argc == 4 && std::string(argv[1]) == "--socket" && std::string(argv[3]) == "--early-socket") {
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(fd >= 0);
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    const size_t len = std::strlen(argv[2]);
+    CHECK(len < sizeof addr.sun_path);
+    std::memcpy(addr.sun_path, argv[2], len + 1);
+    CHECK(::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == 0);
+    CHECK(::close(fd) == 0);
+    return 0;
+  }
   if (argc != 2) {
     std::fprintf(stderr, "usage: vision_spawn_test <b70-visiond>\n");
     return 2;
@@ -181,6 +198,22 @@ int main(int argc, char** argv) {
     CHECK(s.client().encode(image).features.size() == 4u * 64u);
   }
   live_daemon = -1;   // the scope end stopped and reaped the replacement
+
+  // A child that binds and exits before greeting must not leave its owned stale socket behind.
+  {
+    const std::string early_socket = "/tmp/b70-visiond-" + std::to_string(::getuid()) +
+                                     "/b70-visiond-" + std::to_string(::getpid()) + ".sock";
+    ::unlink(early_socket.c_str());
+    bool early_death = false;
+    try {
+      auto s = vision::Sidecar::open({.socket = "on", .device = {}, .binary = argv[0],
+                                      .extra_args = {"--early-socket"}});
+    } catch (const std::exception& e) {
+      early_death = std::string(e.what()).find("died before its greeting") != std::string::npos;
+    }
+    CHECK(early_death);
+    CHECK(::access(early_socket.c_str(), F_OK) == -1);
+  }
 
   // A daemon whose death a third party collected is no longer this object's: stop must neither
   // signal the number (a reused pid belongs to somebody else) nor unlink the path (if the daemon

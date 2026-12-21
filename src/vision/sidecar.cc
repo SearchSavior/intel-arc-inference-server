@@ -9,10 +9,13 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
+
+extern char** environ;
 
 namespace vision {
 namespace {
@@ -83,15 +86,32 @@ bool remove_stale_socket(const std::string& path, dev_t expected_dev, ino_t expe
 }  // namespace
 
 pid_t spawn_daemon(const std::vector<std::string>& argv) {
+  if (argv.empty()) throw std::invalid_argument("vision: empty daemon argument vector");
+  // Everything allocating or reading the environment happens before fork. The child only calls the
+  // async-signal-safe execve and _Exit, which matters when the server has other threads running.
+  std::vector<char*> args;
+  for (const auto& s : argv) args.push_back(const_cast<char*>(s.c_str()));
+  args.push_back(nullptr);
+  std::vector<char*> envp;
+  constexpr char affinity_mask[] = "ZE_AFFINITY_MASK";
+  constexpr size_t affinity_mask_len = sizeof(affinity_mask) - 1;
+  for (char** entry = ::environ; entry != nullptr && *entry != nullptr; ++entry) {
+    if (std::strncmp(*entry, affinity_mask, affinity_mask_len) == 0 &&
+        ((*entry)[affinity_mask_len] == '=' || (*entry)[affinity_mask_len] == '\0'))
+      continue;
+    envp.push_back(*entry);
+  }
+  envp.push_back(nullptr);
+  // Keep raw pointers as well: the child does not touch either vector after fork.
+  char* executable = args[0];
+  char** child_args = args.data();
+  char** child_envp = envp.data();
+
   const pid_t child = ::fork();
   if (child < 0) throw std::system_error(errno, std::system_category(), "vision: fork b70-visiond");
   if (child == 0) {
-    ::unsetenv("ZE_AFFINITY_MASK");   // the daemon seats itself in its own card view (docs/19-vision-sidecar.md)
-    std::vector<char*> args;
-    for (const auto& s : argv) args.push_back(const_cast<char*>(s.c_str()));
-    args.push_back(nullptr);
-    ::execv(args[0], args.data());
-    std::_Exit(127);   // the parent's greeting loop learns of it as a child that died before binding
+    ::execve(executable, child_args, child_envp);
+    ::_Exit(127);   // the parent's greeting loop learns of it as a child that died before binding
   }
   return child;
 }
@@ -131,15 +151,38 @@ void Sidecar::start() {
   if (socket_owned_) remove_stale_socket(path_, socket_dev_, socket_ino_);
   socket_owned_ = false;
   socket_dev_ = socket_ino_ = 0;
+
+  // Remember what was at the path before this child started. If the child dies before a greeting,
+  // only a newly created or replaced inode can be its socket; an unchanged pre-existing path is not
+  // ours to remove. The observation is refreshed after every failed connect as well.
+  struct stat initial {};
+  const int initial_status = ::lstat(path_.c_str(), &initial);
+  const int initial_error = initial_status == 0 ? 0 : errno;
+  const bool initial_valid = initial_status == 0 || initial_error == ENOENT;
+  const bool initial_exists = initial_status == 0;
+
   std::vector<std::string> args{spec_.binary, "--socket", path_};
   if (spec_.device) args.insert(args.end(), {"--device", std::to_string(*spec_.device)});
   args.insert(args.end(), spec_.extra_args.begin(), spec_.extra_args.end());
   child_ = spawn_daemon(args);
+  dev_t observed_dev = 0, observed_ino = 0;
+  bool observed_valid = false;
+  auto observe_socket = [&] {
+    struct stat current {};
+    if (::lstat(path_.c_str(), &current) == 0) {
+      observed_dev = current.st_dev;
+      observed_ino = current.st_ino;
+      observed_valid = true;
+    } else {
+      observed_valid = false;
+    }
+  };
   try {
     // Taking the card can take seconds. A raw connection is not enough: SO_PEERCRED proves that
     // this pathname belongs to the child we spawned, not to a replacement which won the race.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     for (;;) {
+      observe_socket();
       try {
         Connection probe(Connection::connect_to(path_));
         const pid_t peer = probe.peer_pid();
@@ -158,6 +201,7 @@ void Sidecar::start() {
         const int why = e.code().value();
         if (why != ENOENT && why != ECONNREFUSED) throw;
       }
+      observe_socket();
 
       pid_t answer;
       do {
@@ -165,8 +209,17 @@ void Sidecar::start() {
       } while (answer == -1 && errno == EINTR);
       if (answer == child_) {
         child_ = -1;
+        // The child may have bound the path after the last probe. Re-read it now that it is reaped.
+        observe_socket();
+        if (observed_valid && initial_valid &&
+            (!initial_exists || observed_dev != initial.st_dev || observed_ino != initial.st_ino))
+          remove_stale_socket(path_, observed_dev, observed_ino);
+        // Cleanup probes the inode too, but a replacement can arrive after that probe. Recheck the
+        // pathname before allowing a later recovery to spawn over it.
+        const auto state = socket_state(path_);
+        if (state == SocketState::Live || state == SocketState::Unknown) owned_ = false;
         socket_owned_ = false;
-        if (socket_owned_) remove_stale_socket(path_, socket_dev_, socket_ino_);
+        socket_dev_ = socket_ino_ = 0;
         throw std::runtime_error("vision: b70-visiond died before its greeting (its line above names the reason)");
       }
       if (answer == -1 && errno == ECHILD) {

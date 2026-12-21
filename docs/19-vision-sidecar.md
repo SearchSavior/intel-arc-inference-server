@@ -135,6 +135,22 @@ truncated frame, a body length mismatch, a kind out of range - drops only that c
 unread bytes cannot become the next request's header. The daemon says so on its log and keeps
 serving other clients. Shared-memory and card-to-card transports are not part of this v1 exchange.
 
+## Measured 1080p first-token comparison
+
+The requested image-path comparison was run on 2026-12-21 on `ubuntu-ai-01`, using only Intel Arc Pro B70
+`08:00.0` (`renderD129`) with `ZE_AFFINITY_MASK=0` and the Qwen3.8-27B W4A16 snapshot. Each backend used a
+fresh server, one distinct warm-up image, and three distinct 1920x1080 measured images. The samples are the
+`first token after` values from the server's `request: prompt` lines; each median is over the three measured
+images, not over the warm-up.
+
+| backend | samples (s) | median first token (s) |
+|---|---|---:|
+| in-process `--vision on` (baseline) | 1.730, 2.350, 1.740 | 1.740 |
+| sidecar `--vision on --vision-sidecar on` | 1.740, 1.740, 1.730 | 1.740 |
+
+The sidecar median was 0.00% above the in-process baseline. This is the image first-token comparison, separate
+from the text-only idle throughput regression.
+
 ## What is here today
 
 `--vision on` with `--vision-sidecar` runs the whole vision path in the daemon: it loads that
