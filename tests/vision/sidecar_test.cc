@@ -2,6 +2,7 @@
 // and check what comes back - handshake fields, feature rows byte for byte, the feature cache, the
 // daemon's refusals, and the two recovery paths (a client that said bye and a daemon that died).
 // argv[1] is the daemon binary ($<TARGET_FILE:b70-visiond>).
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -11,6 +12,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -124,6 +126,42 @@ std::span<const uint8_t> bytes_of(const std::string& s) {
   return {reinterpret_cast<const uint8_t*>(s.data()), s.size()};
 }
 
+void await_readable(int fd) {
+  pollfd pfd{fd, POLLIN, 0};
+  int ready;
+  do {
+    ready = ::poll(&pfd, 1, 5000);
+  } while (ready < 0 && errno == EINTR);
+  CHECK(ready == 1);
+}
+
+bool closed_within_one_second(int fd) {
+  for (int try_no = 0; try_no < 20; ++try_no) {
+    pollfd pfd{fd, POLLIN, 0};
+    int ready;
+    do {
+      ready = ::poll(&pfd, 1, 50);
+    } while (ready < 0 && errno == EINTR);
+    CHECK(ready >= 0);
+    if (ready == 0) continue;
+    char byte;
+    const ssize_t n = ::recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (n == 0) return true;
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return true;
+    if (n > 0) return false;  // a next request arrived instead of the stream closing
+  }
+  return false;
+}
+
+void expect_quiet_for_100ms(int fd) {
+  pollfd pfd{fd, POLLIN, 0};
+  int ready;
+  do {
+    ready = ::poll(&pfd, 1, 100);
+  } while (ready < 0 && errno == EINTR);
+  CHECK(ready == 0);
+}
+
 // The hello a real stand-in daemon answers with, for the fake peers below to alter one detail of.
 nlohmann::json good_hello() {
   return {{"protocol", vision::kProtocol},
@@ -204,6 +242,7 @@ int main(int argc, char** argv) {
   CHECK_EQ(client->handshake().encoder.name, std::string("fake"));
   CHECK_EQ(client->handshake().encoder.hidden, 64u);
   CHECK_EQ(client->handshake().encoder.merge, 2u);
+  CHECK(client->handshake().digest_lookup);
 
   const std::string image = "the first image";
   auto r1 = client->encode(bytes_of(image));
@@ -250,6 +289,491 @@ int main(int argc, char** argv) {
     }
     for (auto& w : workers) w.join();
     CHECK_EQ(bad.load(), 0);
+  }
+
+  // Overlapping calls must use separate streams. Hold the first lookup until the second has
+  // greeted and sent its own lookup; a single round-trip mutex cannot satisfy this peer.
+  {
+    const std::string path = sock + "-pool";
+    FakePeer peer(path);
+    std::atomic<bool> first_lookup{false};
+    std::vector<uint16_t> rows(4 * 64, 0x3f80);
+    std::thread answering([&] {
+      vision::Connection first(peer.accept_one());
+      vision::Frame hello_req;
+      CHECK(first.recv(hello_req));
+      auto hello = good_hello();
+      hello["digest_lookup"] = true;
+      first.send_json(vision::kHelloRes, hello_req.seq, hello);
+      vision::Frame first_lookup_frame;
+      CHECK(first.recv(first_lookup_frame));
+      CHECK_EQ(int(first_lookup_frame.kind), int(vision::kLookupReq));
+      first_lookup = true;
+
+      pollfd pfd{peer.listen_fd, POLLIN, 0};
+      int ready;
+      do {
+        ready = ::poll(&pfd, 1, 5000);
+      } while (ready < 0 && errno == EINTR);
+      CHECK(ready == 1);  // the second call must have opened a connection
+      vision::Connection second(peer.accept_one());
+      CHECK(second.recv(hello_req));
+      second.send_json(vision::kHelloRes, hello_req.seq, hello);
+      vision::Frame second_lookup;
+      CHECK(second.recv(second_lookup));
+      CHECK_EQ(int(second_lookup.kind), int(vision::kLookupReq));
+
+      auto answer = [&](vision::Connection& conn, vision::Frame& lookup) {
+        conn.send_json(vision::kLookupRes, lookup.seq, {{"hit", false}});
+        vision::Frame req;
+        CHECK(conn.recv(req));
+        CHECK_EQ(int(req.kind), int(vision::kEncodeReq));
+        CHECK(req.seq != lookup.seq);
+        vision::Frame body;
+        CHECK(conn.recv(body));
+        CHECK_EQ(int(body.kind), int(vision::kBodyReq));
+        CHECK_EQ(body.seq, req.seq);
+        conn.send_json(vision::kEncodeRes, req.seq,
+                       {{"digest", server::sha256_hex(body.payload.data(), body.payload.size())},
+                        {"grid_t", 1},
+                        {"grid_h", 4},
+                        {"grid_w", 4},
+                        {"tokens", 4},
+                        {"hidden", 64},
+                        {"cache_hit", false}});
+        const std::span<const uint8_t> row_bytes{reinterpret_cast<const uint8_t*>(rows.data()),
+                                                 rows.size() * sizeof(uint16_t)};
+        conn.send(vision::kBodyRes, req.seq, row_bytes);
+      };
+      answer(first, first_lookup_frame);
+      answer(second, second_lookup);
+    });
+
+    vision::SidecarClient client(path);
+    vision::EncodeResult first_result, second_result;
+    std::atomic<int> bad{0};
+    std::thread first([&] {
+      try {
+        first_result = client.encode(bytes_of("pool first"));
+      } catch (...) {
+        ++bad;
+      }
+    });
+    for (int i = 0; i < 100 && !first_lookup.load(); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(first_lookup.load());
+    std::thread second([&] {
+      try {
+        second_result = client.encode(bytes_of("pool second"));
+      } catch (...) {
+        ++bad;
+      }
+    });
+    first.join();
+    second.join();
+    answering.join();
+    CHECK_EQ(bad.load(), 0);
+    CHECK(first_result.digest == server::sha256("pool first", 10));
+    CHECK(second_result.digest == server::sha256("pool second", 11));
+    CHECK(first_result.features == rows);
+    CHECK(second_result.features == rows);
+  }
+
+  // reconnect() waits for an active lease before replacing its connections.
+  {
+    const std::string path = sock + "-reconnect-active";
+    FakePeer peer(path);
+    std::atomic<bool> first_lookup{false};
+    std::atomic<bool> control_started{false};
+    std::atomic<bool> reconnect_done{false};
+    std::atomic<bool> second_done{false};
+    std::vector<uint16_t> rows(4 * 64, 0x3f80);
+    const std::string first_image = "held reconnect";
+    std::thread answering([&] {
+      vision::Connection first(peer.accept_one());
+      vision::Frame hello_req;
+      CHECK(first.recv(hello_req));
+      auto hello = good_hello();
+      hello["digest_lookup"] = true;
+      first.send_json(vision::kHelloRes, hello_req.seq, hello);
+      vision::Frame lookup;
+      CHECK(first.recv(lookup));
+      CHECK_EQ(int(lookup.kind), int(vision::kLookupReq));
+      first_lookup = true;
+      for (int i = 0; i < 100 && !control_started.load(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      CHECK(control_started.load());
+      expect_quiet_for_100ms(peer.listen_fd);
+      first.send_json(vision::kLookupRes, lookup.seq, {{"hit", false}});
+      vision::Frame req;
+      CHECK(first.recv(req));
+      CHECK_EQ(int(req.kind), int(vision::kEncodeReq));
+      vision::Frame body;
+      CHECK(first.recv(body));
+      CHECK_EQ(body.seq, req.seq);
+      first.send_json(vision::kEncodeRes, req.seq,
+                      {{"digest", server::sha256_hex(body.payload.data(), body.payload.size())},
+                       {"grid_t", 1}, {"grid_h", 4}, {"grid_w", 4},
+                       {"tokens", 4}, {"hidden", 64}, {"cache_hit", false}});
+      const std::span<const uint8_t> row_bytes{reinterpret_cast<const uint8_t*>(rows.data()),
+                                               rows.size() * sizeof(uint16_t)};
+      first.send(vision::kBodyRes, req.seq, row_bytes);
+      await_readable(peer.listen_fd);
+      vision::Connection second(peer.accept_one());
+      vision::Frame second_hello;
+      CHECK(second.recv(second_hello));
+      second.send_json(vision::kHelloRes, second_hello.seq, hello);
+      for (int i = 0; i < 100 && !second_done.load(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      CHECK(second_done.load());
+    });
+    vision::SidecarClient client(path);
+    vision::EncodeResult first_result;
+    std::atomic<int> bad{0};
+    std::thread first([&] {
+      try {
+        first_result = client.encode(bytes_of(first_image));
+      } catch (...) {
+        ++bad;
+      }
+    });
+    for (int i = 0; i < 100 && !first_lookup.load(); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(first_lookup.load());
+    std::thread control([&] {
+      control_started = true;
+      try {
+        client.reconnect();
+        reconnect_done = true;
+      } catch (...) {
+        ++bad;
+      }
+    });
+    first.join();
+    control.join();
+    CHECK(reconnect_done.load());
+    second_done = true;
+    answering.join();
+    CHECK_EQ(bad.load(), 0);
+    CHECK(first_result.digest == server::sha256(first_image.data(), first_image.size()));
+    CHECK(first_result.features == rows);
+    CHECK_EQ(client.handshake().device_name, std::string("fake"));
+  }
+
+  // bye() likewise waits for the active round trip before sending its final frame.
+  {
+    const std::string path = sock + "-bye-active";
+    FakePeer peer(path);
+    std::atomic<bool> first_lookup{false};
+    std::atomic<bool> control_started{false};
+    std::atomic<bool> bye_done{false};
+    std::vector<uint16_t> rows(4 * 64, 0x3f80);
+    const std::string first_image = "held bye";
+    std::thread answering([&] {
+      const int first_fd = peer.accept_one();
+      vision::Connection first(first_fd);
+      vision::Frame hello_req;
+      CHECK(first.recv(hello_req));
+      auto hello = good_hello();
+      hello["digest_lookup"] = true;
+      first.send_json(vision::kHelloRes, hello_req.seq, hello);
+      vision::Frame lookup;
+      CHECK(first.recv(lookup));
+      CHECK_EQ(int(lookup.kind), int(vision::kLookupReq));
+      first_lookup = true;
+      for (int i = 0; i < 100 && !control_started.load(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      CHECK(control_started.load());
+      expect_quiet_for_100ms(first_fd);
+      first.send_json(vision::kLookupRes, lookup.seq, {{"hit", false}});
+      vision::Frame req;
+      CHECK(first.recv(req));
+      CHECK_EQ(int(req.kind), int(vision::kEncodeReq));
+      vision::Frame body;
+      CHECK(first.recv(body));
+      CHECK_EQ(body.seq, req.seq);
+      first.send_json(vision::kEncodeRes, req.seq,
+                      {{"digest", server::sha256_hex(body.payload.data(), body.payload.size())},
+                       {"grid_t", 1}, {"grid_h", 4}, {"grid_w", 4},
+                       {"tokens", 4}, {"hidden", 64}, {"cache_hit", false}});
+      const std::span<const uint8_t> row_bytes{reinterpret_cast<const uint8_t*>(rows.data()),
+                                               rows.size() * sizeof(uint16_t)};
+      first.send(vision::kBodyRes, req.seq, row_bytes);
+      await_readable(first_fd);
+      vision::Frame bye;
+      CHECK(first.recv(bye));
+      CHECK_EQ(int(bye.kind), int(vision::kBye));
+    });
+    vision::SidecarClient client(path);
+    vision::EncodeResult first_result;
+    std::atomic<int> bad{0};
+    std::thread first([&] {
+      try {
+        first_result = client.encode(bytes_of(first_image));
+      } catch (...) {
+        ++bad;
+      }
+    });
+    for (int i = 0; i < 100 && !first_lookup.load(); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(first_lookup.load());
+    std::thread control([&] {
+      control_started = true;
+      try {
+        client.bye();
+        bye_done = true;
+      } catch (...) {
+        ++bad;
+      }
+    });
+    first.join();
+    control.join();
+    answering.join();
+    CHECK_EQ(bad.load(), 0);
+    CHECK(bye_done.load());
+    CHECK(first_result.digest == server::sha256(first_image.data(), first_image.size()));
+    CHECK(first_result.features == rows);
+    CHECK(!client.ping());
+  }
+
+  // A lazy connection may not silently change the device or encoder. The first request can finish,
+  // but its lease must not make the failed client look reusable afterwards.
+  {
+    const std::string path = sock + "-pool-handshake";
+    FakePeer peer(path);
+    std::atomic<bool> first_lookup{false};
+    std::atomic<bool> mismatch_seen{false};
+    std::vector<uint16_t> rows(4 * 64, 0x3f80);
+    const std::string first_image = "held first";
+    std::thread answering([&] {
+      vision::Connection first(peer.accept_one());
+      vision::Frame hello_req;
+      CHECK(first.recv(hello_req));
+      auto hello = good_hello();
+      hello["digest_lookup"] = true;
+      first.send_json(vision::kHelloRes, hello_req.seq, hello);
+      vision::Frame first_lookup_frame;
+      CHECK(first.recv(first_lookup_frame));
+      CHECK_EQ(int(first_lookup_frame.kind), int(vision::kLookupReq));
+      first_lookup = true;
+
+      pollfd pfd{peer.listen_fd, POLLIN, 0};
+      int ready;
+      do {
+        ready = ::poll(&pfd, 1, 5000);
+      } while (ready < 0 && errno == EINTR);
+      CHECK(ready == 1);
+      vision::Connection second(peer.accept_one());
+      CHECK(second.recv(hello_req));
+      auto changed = hello;
+      changed["device"]["name"] = "another fake";
+      second.send_json(vision::kHelloRes, hello_req.seq, changed);
+
+      for (int i = 0; i < 100 && !mismatch_seen.load(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      CHECK(mismatch_seen.load());
+      first.send_json(vision::kLookupRes, first_lookup_frame.seq, {{"hit", false}});
+      vision::Frame req;
+      CHECK(first.recv(req));
+      CHECK_EQ(int(req.kind), int(vision::kEncodeReq));
+      vision::Frame body;
+      CHECK(first.recv(body));
+      CHECK_EQ(int(body.kind), int(vision::kBodyReq));
+      CHECK_EQ(body.seq, req.seq);
+      first.send_json(vision::kEncodeRes, req.seq,
+                      {{"digest", server::sha256_hex(body.payload.data(), body.payload.size())},
+                       {"grid_t", 1},
+                       {"grid_h", 4},
+                       {"grid_w", 4},
+                       {"tokens", 4},
+                       {"hidden", 64},
+                       {"cache_hit", false}});
+      const std::span<const uint8_t> row_bytes{reinterpret_cast<const uint8_t*>(rows.data()),
+                                               rows.size() * sizeof(uint16_t)};
+      first.send(vision::kBodyRes, req.seq, row_bytes);
+    });
+
+    vision::SidecarClient client(path);
+    vision::EncodeResult first_result;
+    std::atomic<int> bad{0};
+    std::thread first([&] {
+      try {
+        first_result = client.encode(bytes_of(first_image));
+      } catch (...) {
+        ++bad;
+      }
+    });
+    for (int i = 0; i < 100 && !first_lookup.load(); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(first_lookup.load());
+    std::thread second([&] {
+      try {
+        (void)client.encode(bytes_of("changed handshake"));
+        ++bad;
+      } catch (const vision::ProtocolError& e) {
+        if (std::string(e.what()).find("handshake changed") != std::string::npos)
+          mismatch_seen = true;
+        else
+          ++bad;
+      } catch (...) {
+        ++bad;
+      }
+    });
+    first.join();
+    second.join();
+    answering.join();
+    CHECK_EQ(bad.load(), 0);
+    CHECK(mismatch_seen.load());
+    CHECK(first_result.digest == server::sha256(first_image.data(), first_image.size()));
+    CHECK(first_result.features == rows);
+    CHECK(!client.ping());
+  }
+
+  // A lazy greeting failure closes the client, while the request already on the first
+  // connection can finish. The failed acquisition must not leave an idle sibling looking reusable.
+  {
+    const std::string path = sock + "-greeting-failure";
+    FakePeer peer(path);
+    std::atomic<bool> first_lookup{false};
+    std::atomic<bool> second_done{false};
+    std::vector<uint16_t> rows(4 * 64, 0x3f80);
+    const std::string first_image = "held greeting first";
+    std::thread answering([&] {
+      vision::Connection first(peer.accept_one());
+      vision::Frame hello_req;
+      CHECK(first.recv(hello_req));
+      auto hello = good_hello();
+      hello["digest_lookup"] = true;
+      first.send_json(vision::kHelloRes, hello_req.seq, hello);
+      vision::Frame first_lookup_frame;
+      CHECK(first.recv(first_lookup_frame));
+      CHECK_EQ(int(first_lookup_frame.kind), int(vision::kLookupReq));
+      first_lookup = true;
+      pollfd pfd{peer.listen_fd, POLLIN, 0};
+      int ready;
+      do {
+        ready = ::poll(&pfd, 1, 5000);
+      } while (ready < 0 && errno == EINTR);
+      CHECK(ready == 1);
+      vision::Connection second(peer.accept_one());
+      vision::Frame second_hello;
+      CHECK(second.recv(second_hello));
+      second.close();
+      for (int i = 0; i < 100 && !second_done.load(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      CHECK(second_done.load());
+      first.send_json(vision::kLookupRes, first_lookup_frame.seq, {{"hit", false}});
+      vision::Frame req;
+      CHECK(first.recv(req));
+      CHECK_EQ(int(req.kind), int(vision::kEncodeReq));
+      vision::Frame body;
+      CHECK(first.recv(body));
+      CHECK_EQ(body.seq, req.seq);
+      first.send_json(vision::kEncodeRes, req.seq,
+                      {{"digest", server::sha256_hex(body.payload.data(), body.payload.size())},
+                       {"grid_t", 1}, {"grid_h", 4}, {"grid_w", 4},
+                       {"tokens", 4}, {"hidden", 64}, {"cache_hit", false}});
+      const std::span<const uint8_t> row_bytes{reinterpret_cast<const uint8_t*>(rows.data()),
+                                               rows.size() * sizeof(uint16_t)};
+      first.send(vision::kBodyRes, req.seq, row_bytes);
+    });
+    vision::SidecarClient client(path);
+    vision::EncodeResult first_result;
+    std::atomic<int> bad{0};
+    std::thread first([&] {
+      try {
+        first_result = client.encode(bytes_of(first_image));
+      } catch (...) {
+        ++bad;
+      }
+    });
+    for (int i = 0; i < 100 && !first_lookup.load(); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(first_lookup.load());
+    std::thread second([&] {
+      try {
+        (void)client.encode(bytes_of("failed greeting"));
+        ++bad;
+      } catch (const vision::ProtocolError&) {
+      } catch (...) {
+        ++bad;
+      }
+      second_done = true;
+    });
+    first.join();
+    second.join();
+    answering.join();
+    CHECK_EQ(bad.load(), 0);
+    CHECK(second_done.load());
+    CHECK(first_result.digest == server::sha256(first_image.data(), first_image.size()));
+    CHECK(first_result.features == rows);
+    CHECK(!client.ping());
+  }
+
+  // A client that stops halfway through a body must not prevent another client's greeting or lookup.
+  {
+    const int slow_fd = vision::Connection::connect_to(sock);
+    vision::Connection slow(slow_fd);
+    slow.send_json(vision::kHelloReq, 1, {{"protocol", vision::kProtocol}, {"digest_lookup", true}});
+    await_readable(slow_fd);
+    vision::Frame hello;
+    CHECK(slow.recv(hello));
+    CHECK_EQ(int(hello.kind), int(vision::kHelloRes));
+    slow.send_json(vision::kEncodeReq, 2, {{"min_pixels", 0}, {"max_pixels", 0}});  // no body yet
+
+    const int other_fd = vision::Connection::connect_to(sock);
+    vision::Connection other(other_fd);
+    other.send_json(vision::kHelloReq, 1, {{"protocol", vision::kProtocol}, {"digest_lookup", true}});
+    await_readable(other_fd);
+    vision::Frame other_hello;
+    CHECK(other.recv(other_hello));
+    CHECK_EQ(int(other_hello.kind), int(vision::kHelloRes));
+    CHECK(other_hello.json().at("digest_lookup").get<bool>());
+    other.send_json(vision::kLookupReq, 2,
+                    {{"image_sha256", server::sha256_hex("other client", 12)},
+                     {"min_pixels", 0},
+                     {"max_pixels", 0}});
+    await_readable(other_fd);
+    vision::Frame lookup;
+    CHECK(other.recv(lookup));
+    CHECK_EQ(int(lookup.kind), int(vision::kLookupRes));
+    CHECK_EQ(lookup.seq, 2u);
+    CHECK(!lookup.json().at("hit").get<bool>());
+    other.send(vision::kBye, 3, {});
+    other.close();
+    slow.close();
+    CHECK(client->ping());
+  }
+
+  // An older client that does not advertise digest lookup keeps the original encode exchange, and
+  // the daemon does not advertise the extension to it.
+  {
+    const int fd = vision::Connection::connect_to(sock);
+    vision::Connection old(fd);
+    old.send_json(vision::kHelloReq, 1, {{"protocol", vision::kProtocol}});
+    await_readable(fd);
+    vision::Frame hello;
+    CHECK(old.recv(hello));
+    CHECK_EQ(int(hello.kind), int(vision::kHelloRes));
+    CHECK(!hello.json().contains("digest_lookup"));
+    const std::string old_image = "older client";
+    const uint32_t seq = 2;
+    old.send_json(vision::kEncodeReq, seq, {{"min_pixels", 0}, {"max_pixels", 0}});
+    old.send(vision::kBodyReq, seq, bytes_of(old_image));
+    await_readable(fd);
+    vision::Frame result;
+    CHECK(old.recv(result));
+    CHECK_EQ(int(result.kind), int(vision::kEncodeRes));
+    CHECK_EQ(result.seq, seq);
+    CHECK_EQ(result.json().at("digest").get<std::string>(),
+             server::sha256_hex(old_image.data(), old_image.size()));
+    await_readable(fd);
+    vision::Frame body;
+    CHECK(old.recv(body));
+    CHECK_EQ(int(body.kind), int(vision::kBodyRes));
+    CHECK_EQ(body.seq, seq);
+    CHECK_EQ(body.payload.size(), size_t(4 * 64 * sizeof(uint16_t)));
+    old.send(vision::kBye, 3, {});
   }
 
   // A client that is done says bye; the daemon keeps listening, and reconnecting greets it afresh.
@@ -371,6 +895,143 @@ int main(int argc, char** argv) {
     CHECK(S_ISSOCK(at_path.st_mode) && (at_path.st_mode & 07777) == 0000);
     ::close(locked);
     ::unlink(path.c_str());
+  }
+
+  // An older daemon that omits digest_lookup from its hello gets the original encode exchange.
+  {
+    const std::string path = sock + "-fallback";
+    FakePeer peer(path);
+    std::vector<uint16_t> rows(4 * 64, 0x3f80);
+    std::thread answering([&] {
+      vision::Connection conn(peer.accept_one());
+      vision::Frame hello_req;
+      CHECK(conn.recv(hello_req));
+      CHECK(hello_req.json().at("digest_lookup").get<bool>());
+      conn.send_json(vision::kHelloRes, hello_req.seq, good_hello());  // no extension advertised
+      vision::Frame req;
+      CHECK(conn.recv(req));
+      CHECK_EQ(int(req.kind), int(vision::kEncodeReq));
+      vision::Frame body;
+      CHECK(conn.recv(body));
+      CHECK_EQ(int(body.kind), int(vision::kBodyReq));
+      CHECK_EQ(body.seq, req.seq);
+      conn.send_json(vision::kEncodeRes, req.seq,
+                     {{"digest", server::sha256_hex(body.payload.data(), body.payload.size())},
+                      {"grid_t", 1},
+                      {"grid_h", 4},
+                      {"grid_w", 4},
+                      {"tokens", 4},
+                      {"hidden", 64},
+                      {"cache_hit", false}});
+      const std::span<const uint8_t> row_bytes{reinterpret_cast<const uint8_t*>(rows.data()),
+                                               rows.size() * sizeof(uint16_t)};
+      conn.send(vision::kBodyRes, req.seq, row_bytes);
+    });
+    vision::SidecarClient client(path);
+    const auto result = client.encode(bytes_of("fallback image"));
+    answering.join();
+    CHECK(result.features == rows);
+    CHECK(!result.cache_hit);
+  }
+
+  // A per-image refusal is a complete response on either exchange. The connection remains usable,
+  // and the ordinary encode after a lookup miss has a fresh sequence.
+  {
+    const std::string path = sock + "-refusals";
+    FakePeer peer(path);
+    std::thread answering([&] {
+      vision::Connection conn(peer.accept_one());
+      vision::Frame hello_req;
+      CHECK(conn.recv(hello_req));
+      nlohmann::json hello = good_hello();
+      hello["digest_lookup"] = true;
+      conn.send_json(vision::kHelloRes, hello_req.seq, hello);
+
+      vision::Frame lookup;
+      CHECK(conn.recv(lookup));
+      CHECK_EQ(int(lookup.kind), int(vision::kLookupReq));
+      conn.send_json(vision::kLookupRes, lookup.seq, {{"error", "lookup refusal"}});
+      vision::Frame ping;
+      CHECK(conn.recv(ping));
+      CHECK_EQ(int(ping.kind), int(vision::kPing));
+      conn.send(vision::kPong, ping.seq, {});
+
+      CHECK(conn.recv(lookup));
+      CHECK_EQ(int(lookup.kind), int(vision::kLookupReq));
+      conn.send_json(vision::kLookupRes, lookup.seq, {{"hit", false}});
+      vision::Frame req;
+      CHECK(conn.recv(req));
+      CHECK_EQ(int(req.kind), int(vision::kEncodeReq));
+      CHECK(req.seq != lookup.seq);
+      vision::Frame body;
+      CHECK(conn.recv(body));
+      CHECK_EQ(int(body.kind), int(vision::kBodyReq));
+      CHECK_EQ(body.seq, req.seq);
+      conn.send_json(vision::kEncodeRes, req.seq, {{"error", "encode refusal"}});
+      CHECK(conn.recv(ping));
+      CHECK_EQ(int(ping.kind), int(vision::kPing));
+      conn.send(vision::kPong, ping.seq, {});
+    });
+    vision::SidecarClient client(path);
+    auto refusal = [&](const std::string& text) {
+      try {
+        (void)client.encode(bytes_of(text));
+      } catch (const vision::SidecarRefused& e) {
+        return std::string(e.what());
+      }
+      return std::string();
+    };
+    CHECK(refusal("lookup bad").find("lookup refusal") != std::string::npos);
+    CHECK(client.ping());
+    CHECK(refusal("encode bad").find("encode refusal") != std::string::npos);
+    CHECK(client.ping());
+    answering.join();
+  }
+
+  // A body length mismatch is a protocol fault, not a per-image refusal. The client closes the
+  // stream rather than leaving the unread short body to poison the next request.
+  {
+    const std::string path = sock + "-short-body";
+    FakePeer peer(path);
+    std::thread answering([&] {
+      const int fd = peer.accept_one();
+      vision::Connection conn(fd);
+      vision::Frame hello_req;
+      CHECK(conn.recv(hello_req));
+      nlohmann::json hello = good_hello();
+      hello["digest_lookup"] = true;
+      conn.send_json(vision::kHelloRes, hello_req.seq, hello);
+      vision::Frame lookup;
+      CHECK(conn.recv(lookup));
+      conn.send_json(vision::kLookupRes, lookup.seq, {{"hit", false}});
+      vision::Frame req;
+      CHECK(conn.recv(req));
+      CHECK_EQ(int(req.kind), int(vision::kEncodeReq));
+      vision::Frame body;
+      CHECK(conn.recv(body));
+      CHECK_EQ(int(body.kind), int(vision::kBodyReq));
+      conn.send_json(vision::kEncodeRes, req.seq,
+                     {{"digest", server::sha256_hex(body.payload.data(), body.payload.size())},
+                      {"grid_t", 1},
+                      {"grid_h", 4},
+                      {"grid_w", 4},
+                      {"tokens", 4},
+                      {"hidden", 64},
+                      {"cache_hit", false}});
+      const uint8_t short_row[2] = {0, 0};
+      conn.send(vision::kBodyRes, req.seq, {short_row, sizeof short_row});
+      CHECK(closed_within_one_second(fd));
+    });
+    vision::SidecarClient client(path);
+    bool protocol_error = false;
+    try {
+      (void)client.encode(bytes_of("short rows"));
+    } catch (const vision::ProtocolError&) {
+      protocol_error = true;
+    }
+    CHECK(protocol_error);
+    answering.join();
+    CHECK(!client.ping());
   }
 
   // A hello that answers another conversation's sequence is refused like no hello at all.

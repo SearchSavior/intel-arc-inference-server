@@ -1,9 +1,12 @@
 #pragma once
-// The text process's side of the sidecar (docs/19-vision-sidecar.md): a connection to one
-// b70-visiond, its handshake held, and encode() calls carried across. Thread-safe for a server that
-// encodes on its HTTP threads: one round trip owns the connection at a time, and the queueing is
-// honest for one tower on one card - encodes wait here exactly as they would wait on the card.
+// The text process's side of the sidecar (docs/19-vision-sidecar.md): a small lazy pool of
+// connections to b70-visiond, with the handshake held and encode() calls carried across. Thread-safe
+// for a server that encodes on its HTTP threads: each connection carries one ordered round trip at
+// a time, while overlapping requests use different connections. The daemon still encodes one image
+// at a time, so the pool overlaps socket transfers without overlapping tower calls.
 #include <array>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -30,6 +33,8 @@ struct Handshake {
   std::string device_name;  // what the sidecar's card calls itself ("fake" in --fake mode)
   uint64_t vram_bytes = 0;  // the sidecar's card, for the vision-on VRAM bar when the two sit apart
   Capabilities encoder;
+  // A missing field in an older daemon's hello means false, preserving the original exchange.
+  bool digest_lookup = false;
 };
 
 class SidecarClient {
@@ -47,7 +52,7 @@ class SidecarClient {
   // whether the sidecar may be restarted.
   EncodeResult encode(std::span<const uint8_t> image, uint32_t min_pixels = 0, uint32_t max_pixels = 0);
 
-  // Is the sidecar still there? False if the round trip failed; the connection is then dead, and
+  // Is the sidecar still there? False if the round trip failed; the client is then closed, and
   // reconnect() is the way back.
   bool ping();
   // Reconnect and re-greet after a loss - a restarted sidecar, or one told to sit on another card.
@@ -57,13 +62,32 @@ class SidecarClient {
   void bye();
 
  private:
-  void greet();  // mu_ held (the constructor calls it unshared, so it needs none)
+  struct ConnectionState;
+  // A lease releases its connection on every return and throw. A refused image is healthy; any
+  // other failure closes the client so no later request can reuse a stream with unread bytes.
+  struct Lease {
+    SidecarClient& owner;
+    std::shared_ptr<ConnectionState> state;
+    bool healthy = false;
+    ~Lease() noexcept;
+  };
 
+  std::shared_ptr<ConnectionState> acquire();
+  void release(const std::shared_ptr<ConnectionState>& state, bool healthy) noexcept;
+  void fail() noexcept;
+  void discard_idle() noexcept;  // mu_ held; close connections no lease can be using
+  void initialize(const std::shared_ptr<ConnectionState>& state) const;
+
+  static constexpr size_t kMaxConnections = 4;
   std::string path_;
-  mutable std::mutex mu_;  // held by every round trip and by the handshake read
-  std::unique_ptr<Connection> conn_;
+  mutable std::mutex mu_;
+  std::condition_variable cv_;
+  std::mutex control_mu_;  // serializes reconnect() and bye(), not encode() or ping()
+  std::vector<std::shared_ptr<ConnectionState>> connections_;
   Handshake hello_;
-  uint32_t seq_ = 0;
+  size_t active_ = 0;  // busy or still being greeted connections, mu_
+  bool reconnecting_ = false;  // mu_; acquire() waits while a control operation is in progress
+  bool closed_ = false;  // mu_; a failed stream or bye() requires reconnect()
 };
 
 }  // namespace vision

@@ -3,6 +3,8 @@
 // AF_UNIX stream. Every frame is a 16-byte header and a payload; control payloads are JSON documents,
 // body payloads are raw bytes. Little-endian throughout - a same-host socket, both ends x86-64 today,
 // spelled out so a second host architecture cannot read the frames wrong silently.
+#include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <stdexcept>
@@ -14,7 +16,12 @@
 
 namespace vision {
 
+static_assert(std::endian::native == std::endian::little,
+              "vision feature rows require a little-endian host");
+
 // The protocol both ends speak; a mismatch is refused at the handshake, before any pixel travels.
+// Digest lookup is an optional extension of this version, negotiated by the hello rather than by a
+// version bump: a peer that does not advertise it keeps using the original encode exchange.
 inline constexpr uint32_t kProtocol = 1;
 
 // 'B', 'V', '1', 0 read little-endian.
@@ -25,8 +32,8 @@ inline constexpr uint32_t kFrameMagic = 0x00315642u;
 inline constexpr uint32_t kMaxPayload = 1u << 30;
 
 enum Kind : uint8_t {
-  kHelloReq = 1,   // -> {protocol}: each end refuses the other's if the number differs
-  kHelloRes = 2,   // <- {protocol, device, encoder} (client.cc's Handshake)
+  kHelloReq = 1,   // -> {protocol, digest_lookup?}: each end refuses the other's protocol if it differs
+  kHelloRes = 2,   // <- {protocol, digest_lookup?, device, encoder} (client.cc's Handshake)
   kEncodeReq = 3,  // -> {min_pixels, max_pixels}; the image follows in a kBodyReq frame
   kBodyReq = 4,    // -> raw encoded-image bytes
   kEncodeRes = 5,  // <- {digest, grid_t, grid_h, grid_w, tokens, hidden, cache_hit}, or {error} naming why
@@ -34,6 +41,8 @@ enum Kind : uint8_t {
   kPing = 7,       // -> empty; answered kPong with the same seq
   kPong = 8,       // <- empty
   kBye = 9,        // -> empty: the client is done; the daemon keeps listening for the next one
+  kLookupReq = 10, // -> {image_sha256, min_pixels, max_pixels}; no image body follows
+  kLookupRes = 11, // <- {hit: false}, or {error}; a hit is the ordinary kEncodeRes + kBodyRes instead
 };
 
 class ProtocolError : public std::runtime_error {
@@ -41,8 +50,8 @@ class ProtocolError : public std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
-// A connected AF_UNIX SOCK_STREAM, owned. One thread drives a connection at a time - the sidecar
-// encodes one image at a time by design, so there is nothing to interleave.
+// A connected AF_UNIX SOCK_STREAM, owned. One thread drives a connection at a time. The daemon can
+// have several such streams, while its encoder mutex keeps the tower itself one image at a time.
 class Connection {
  public:
   explicit Connection(int fd) : fd_(fd) {}
@@ -51,6 +60,7 @@ class Connection {
   // the launcher of b70-visiond decides when the other process may start asking.
   static int connect_to(const std::string& path);
 
+  // Send the header and payload as one scatter/gather write, resuming with adjusted iovecs after a short write.
   void send(uint8_t kind, uint32_t seq, std::span<const uint8_t> payload);
   void send_json(uint8_t kind, uint32_t seq, const nlohmann::json& body) {
     const std::string text = body.dump();
@@ -58,6 +68,9 @@ class Connection {
   }
   // False on a clean close at a frame boundary; a short or corrupt frame is a ProtocolError.
   bool recv(class Frame& out);
+  // Receive a payload straight into caller-owned storage. A length mismatch is a ProtocolError; the
+  // caller must close the stream because the unread payload remains on it.
+  bool recv_into(uint8_t& kind, uint32_t& seq, std::span<std::byte> out);
   void close();
 
   Connection(const Connection&) = delete;

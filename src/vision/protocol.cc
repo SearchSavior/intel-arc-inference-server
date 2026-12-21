@@ -1,9 +1,11 @@
 #include "vision/protocol.h"
 
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstring>
 #include <system_error>
 
@@ -17,6 +19,47 @@ void put_le(uint8_t* p, uint32_t v) {
 uint32_t get_le(const uint8_t* p) {
   return static_cast<uint32_t>(p[0]) | static_cast<uint32_t>(p[1]) << 8 | static_cast<uint32_t>(p[2]) << 16 |
          static_cast<uint32_t>(p[3]) << 24;
+}
+
+struct Header {
+  uint8_t kind = 0;
+  uint32_t seq = 0;
+  uint32_t len = 0;
+};
+
+bool read_header(int fd, Header& out) {
+  uint8_t head[16];
+  for (size_t off = 0; off < 16;) {
+    const ssize_t n = ::read(fd, head + off, 16 - off);
+    if (n < 0) {
+      if (errno == EINTR) continue;  // a signal is not a broken connection; the read simply begins again
+      throw std::system_error(errno, std::system_category(), "vision: read");
+    }
+    if (n == 0 && off == 0) return false;  // clean close at a frame boundary
+    if (n == 0) throw ProtocolError("vision: peer closed inside a frame header");
+    off += static_cast<size_t>(n);
+  }
+  if (get_le(head) != kFrameMagic || head[5] != 0 || head[6] != 0 || head[7] != 0)
+    throw ProtocolError("vision: not a b70-visiond frame (bad magic or flags)");
+  const uint32_t len = get_le(head + 12);
+  if (len > kMaxPayload) throw ProtocolError("vision: frame payload of " + std::to_string(len) + " bytes is past the cap");
+  out.kind = head[4];
+  out.seq = get_le(head + 8);
+  out.len = len;
+  return true;
+}
+
+void read_exact(int fd, void* data, size_t len) {
+  auto* p = static_cast<uint8_t*>(data);
+  for (size_t off = 0; off < len;) {
+    const ssize_t n = ::read(fd, p + off, len - off);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      throw std::system_error(errno, std::system_category(), "vision: read");
+    }
+    if (n == 0) throw ProtocolError("vision: peer closed inside a frame");
+    off += static_cast<size_t>(n);
+  }
 }
 
 }  // namespace
@@ -56,56 +99,61 @@ void Connection::send(uint8_t kind, uint32_t seq, std::span<const uint8_t> paylo
   head[6] = head[7] = 0;
   put_le(head + 8, seq);
   put_le(head + 12, static_cast<uint32_t>(payload.size()));
+
   // MSG_NOSIGNAL: a peer that died mid-write raises SIGPIPE, and the default disposition of that is death.
-  // EINTR - a signal delivered mid-call, lifecycle signals included - only says the transfer has not
-  // progressed: the loop resumes it, exactly as it does after a short transfer.
-  for (std::span<const uint8_t> left = {head, 16}; !left.empty();) {
-    const ssize_t n = ::send(fd_, left.data(), left.size(), MSG_NOSIGNAL);
+  // The header and body are separate iovecs, so the usual frame needs one sendmsg rather than two send
+  // calls. EINTR and short writes resume with the unwritten iovec suffixes; no payload copy is made.
+  std::span<const uint8_t> head_left{head, sizeof head};
+  std::span<const uint8_t> body_left = payload;
+  while (!head_left.empty() || !body_left.empty()) {
+    iovec iov[2];
+    size_t niov = 0;
+    if (!head_left.empty()) {
+      iov[niov].iov_base = const_cast<uint8_t*>(head_left.data());
+      iov[niov].iov_len = head_left.size();
+      ++niov;
+    }
+    if (!body_left.empty()) {
+      iov[niov].iov_base = const_cast<uint8_t*>(body_left.data());
+      iov[niov].iov_len = body_left.size();
+      ++niov;
+    }
+    msghdr msg{};
+    msg.msg_iov = iov;
+    msg.msg_iovlen = niov;
+    const ssize_t n = ::sendmsg(fd_, &msg, MSG_NOSIGNAL);
     if (n < 0) {
       if (errno == EINTR) continue;
       throw std::system_error(errno, std::system_category(), "vision: send");
     }
-    left = left.subspan(static_cast<size_t>(n));
-  }
-  for (size_t off = 0; off < payload.size();) {
-    const std::span<const uint8_t> left = payload.subspan(off);
-    const ssize_t n = ::send(fd_, left.data(), left.size(), MSG_NOSIGNAL);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      throw std::system_error(errno, std::system_category(), "vision: send");
-    }
-    off += static_cast<size_t>(n);
+    if (n == 0) throw std::runtime_error("vision: send returned zero");
+    size_t sent = static_cast<size_t>(n);
+    const size_t from_head = sent < head_left.size() ? sent : head_left.size();
+    head_left = head_left.subspan(from_head);
+    sent -= from_head;
+    if (sent != 0) body_left = body_left.subspan(sent);
   }
 }
 
 bool Connection::recv(Frame& out) {
-  uint8_t head[16];
-  for (size_t off = 0; off < 16;) {
-    const ssize_t n = ::read(fd_, head + off, 16 - off);
-    if (n < 0) {
-      if (errno == EINTR) continue;  // a signal is not a broken connection; the read simply begins again
-      throw std::system_error(errno, std::system_category(), "vision: read");
-    }
-    if (n == 0 && off == 0) return false;  // clean close at a frame boundary
-    if (n == 0) throw ProtocolError("vision: peer closed inside a frame header");
-    off += static_cast<size_t>(n);
-  }
-  if (get_le(head) != kFrameMagic || head[5] != 0 || head[6] != 0 || head[7] != 0)
-    throw ProtocolError("vision: not a b70-visiond frame (bad magic or flags)");
-  const uint32_t len = get_le(head + 12);
-  if (len > kMaxPayload) throw ProtocolError("vision: frame payload of " + std::to_string(len) + " bytes is past the cap");
-  out.kind = head[4];
-  out.seq = get_le(head + 8);
-  out.payload.resize(len);
-  for (size_t off = 0; off < len;) {
-    const ssize_t n = ::read(fd_, out.payload.data() + off, len - off);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      throw std::system_error(errno, std::system_category(), "vision: read");
-    }
-    if (n == 0) throw ProtocolError("vision: peer closed inside a frame");
-    off += static_cast<size_t>(n);
-  }
+  Header h;
+  if (!read_header(fd_, h)) return false;
+  out.kind = h.kind;
+  out.seq = h.seq;
+  out.payload.resize(h.len);
+  read_exact(fd_, out.payload.data(), out.payload.size());
+  return true;
+}
+
+bool Connection::recv_into(uint8_t& kind, uint32_t& seq, std::span<std::byte> out) {
+  Header h;
+  if (!read_header(fd_, h)) return false;
+  if (h.len != out.size())
+    throw ProtocolError("vision: frame payload of " + std::to_string(h.len) + " bytes, expected " +
+                        std::to_string(out.size()));
+  kind = h.kind;
+  seq = h.seq;
+  read_exact(fd_, out.data(), out.size());
   return true;
 }
 

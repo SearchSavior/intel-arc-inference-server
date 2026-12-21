@@ -59,7 +59,7 @@ the socket, the encoder behind it and the card it holds. A daemon is never a ser
 users' processes: it sets its socket file to `0600` before it starts answering, so only the user
 who started it can connect.
 
-Two daemons on one socket path is an operator error: the first holds the path and the second
+Two daemons on one socket path are a configuration error: the first holds the path and the second
 refuses at startup, naming the socket it could not take - and a refusal never unlinks a pathname
 it did not bind, so the live daemon keeps every client that connects from then on. A socket file
 left by a dead daemon is replaced at bind; a probe that cannot prove the path dead - a socket
@@ -67,25 +67,38 @@ whose permissions deny the asking - is refused by name, never replaced.
 
 ## The protocol
 
-One blocking `AF_UNIX` `SOCK_STREAM` per client; the daemon serves clients one at a time, the way
-`b70-serve` runs its own request loop - the tower encodes one image at a time anyway, so a queue
-between two images would only move the wait. The text process matches that: `SidecarClient` holds a
-lock over each round trip, so the server's concurrent HTTP threads share the one connection and
-wait for the card here rather than in front of it. Every frame is a 16-byte header (magic `BV1`, kind,
-flags, sequence, payload length - all little-endian) and a payload. Control payloads are JSON; body
-payloads are raw bytes. A payload past 1 GiB is refused by the receiver before it allocates: bf16
-feature rows for a 1080p image are about 10 MB, three orders below the cap.
+One blocking `AF_UNIX` `SOCK_STREAM` per client. The daemon accepts several clients with `poll` and
+serves each stream on its own worker. A shared encoder mutex serializes cache lookup and tower work,
+but socket reads and writes never hold it, so a slow peer cannot hold up another client's handshake
+or transfer. `SidecarClient` keeps a small lazy pool of connections. Each connection carries one
+ordered round trip at a time, while overlapping HTTP threads use different connections; separate
+server processes have separate pools. A new greeting must match the first one's device and encoder,
+and a failed stream closes the client's other idle streams so they cannot be reused after a fault.
+Every frame is a 16-byte header (magic `BV1`, kind, flags, sequence, payload length - all
+little-endian) and a payload. Control payloads are JSON; body payloads are raw bytes. A payload past
+1 GiB is refused by the receiver before it allocates: bf16 feature rows for a 1080p image are about
+10 MB, three orders below the cap. The client receives `kBodyRes` directly into its result vector;
+a host-endianness `static_assert` covers the little-endian row representation, so there is no
+intermediate frame buffer or per-word conversion loop.
 
 | kind | direction | payload |
 |---|---|---|
-| `kHelloReq` | client -> | `{protocol}` |
-| `kHelloRes` | <- daemon | `{protocol, device: {index, name, vram_bytes}, encoder: {name, hidden, merge, max_tokens}}` |
+| `kHelloReq` | client -> | `{protocol, digest_lookup?}` |
+| `kHelloRes` | <- daemon | `{protocol, digest_lookup?, device: {index, name, vram_bytes}, encoder: {name, hidden, merge, max_tokens}}` |
 | `kEncodeReq` | client -> | `{min_pixels, max_pixels}`; the image bytes follow in a `kBodyReq` frame of the same sequence |
 | `kBodyReq` | client -> | the encoded image (JPEG, PNG - whatever the decoder accepts) |
 | `kEncodeRes` | <- daemon | `{digest, grid_t, grid_h, grid_w, tokens, hidden, cache_hit}`, or `{error}` naming why this image was refused |
 | `kBodyRes` | <- daemon | bf16 feature rows `[tokens][hidden]`, little-endian |
 | `kPing` / `kPong` | both ways | empty; liveness, answered with the request's sequence |
 | `kBye` | client -> | hang up; the daemon keeps listening |
+| `kLookupReq` | client -> | `{image_sha256, min_pixels, max_pixels}`; no image body follows |
+| `kLookupRes` | <- daemon | `{hit: false}`, or `{error}`; a hit is `kEncodeRes` plus `kBodyRes` under the lookup sequence |
+
+The client advertises `digest_lookup: true`; the daemon advertises it only when the client requested
+it. A missing field means false, so an older peer keeps the original encode exchange. A lookup hit
+returns the ordinary encode answer and rows under the lookup sequence. A miss returns
+`kLookupRes` with `hit: false`; the client then sends an ordinary encode request and image body with
+a fresh sequence.
 
 The handshake's `protocol` is 1 and each end refuses the other's number if it differs - the daemon
 answers such a greeting with `{error}` alone and serves nothing on that connection - so a version
@@ -97,8 +110,9 @@ image's tokens replay whichever process encoded it; the stand-in, whose features
 the bytes sent, reports the sha256 of those. Each daemon keys its own feature cache separately.
 
 A refusal (`{error}`) is per-image and keeps the connection; a protocol fault - bad magic, a
-truncated frame, a kind out of range - drops only that connection, and the daemon says so on its
-log and keeps serving.
+truncated frame, a body length mismatch, a kind out of range - drops only that connection, so
+unread bytes cannot become the next request's header. The daemon says so on its log and keeps
+serving other clients. Shared-memory and card-to-card transports are not part of this v1 exchange.
 
 ## What is here today
 
@@ -108,7 +122,10 @@ release's tower (`model.visual.*`, `runtime/vision/vision_tower.h`) and its imag
 `cli::SidecarVisionSide`, which takes the data URL off its base64 and sends the bytes; the daemon
 preprocesses, encodes and answers with the feature rows - the same code, and the same digest of
 the grid and the patches, as the in-process `cli::VisionSide`, so an image's prefix-cache keys and
-the disk cache's namespace are the same whichever process encoded it. A daemon whose handshake
+the disk cache's namespace are the same whichever process encoded it. Cached daemon rows are shared
+with lookups and socket writes instead of being copied; the client receives its own vector directly,
+and the sidecar moves those rows through `Decoded::features` into the server's tracked allocation.
+A daemon whose handshake
 names another width or merge side than the served model's is refused at startup, naming both. The
 memory plan keeps the tower's `planned_bytes` off card 0 either way - that arithmetic comes from
 the config alone and is exactly what the daemon allocates, on whatever card it sits; a daemon on

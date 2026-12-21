@@ -12,15 +12,10 @@
 // three with one encode call, so the split lives here: header() reads the image's own header
 // through vision::probe_image and sizes it with the shared vision::patch_grid - the same two
 // calls the in-process side's header() makes, from the same ProcessorConfig, so its token count
-// is the same number. decode() sends the bytes and the daemon's rows come back with the grid and
-// digest the daemon's preprocess computed; the rows wait in a stash under that digest, and run() -
-// which the base calls under the tower's lock - hands them over. Nothing is ever re-sent: an
+// is the same number. decode() sends the bytes and puts the returned rows in Decoded::features;
+// run() moves them to the base, which owns the tracked allocation. Nothing is ever re-sent: an
 // image the base kept comes back from its own cache and none of the three steps runs.
-#include <array>
 #include <cstdint>
-#include <deque>
-#include <memory>
-#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -63,39 +58,17 @@ class SidecarVisionSide : public server::VisionIface {
   }
   // One daemon encode end to end: preprocess, tower, rows. The daemon's refusal (a bad image,
   // bounds it will not encode) arrives as SidecarRefused - the daemon's words, an
-  // invalid_argument, the request's 400 like the in-process side's refusals. The rows go to the
-  // stash under the digest the daemon's preprocess hashed - run() collects them by that key.
+  // invalid_argument, the request's 400 like the in-process side's refusals.
   Decoded decode(const std::string& url) override {
     vision::EncodeResult r = client_.encode(vision::decode_data_url(url), cfg_.min_pixels, cfg_.max_pixels);
-    {
-      const std::lock_guard<std::mutex> lock(stash_mu_);
-      if (stash_.size() == kStash) stash_.pop_front();   // a cancelled encode's rows leave with the oldest
-      stash_.emplace_back(r.digest, std::move(r.features));
-    }
-    return {{r.grid_t, r.grid_h, r.grid_w, r.digest, nullptr}, {}};
+    return {{r.grid_t, r.grid_h, r.grid_w, r.digest, nullptr}, {}, std::move(r.features)};
   }
-  std::vector<uint16_t> run(const Decoded& d) override {
-    const std::lock_guard<std::mutex> lock(stash_mu_);
-    for (size_t i = stash_.size(); i-- > 0;)
-      if (stash_[i].first == d.image.digest) {
-        std::vector<uint16_t> features = std::move(stash_[i].second);
-        stash_.erase(stash_.begin() + long(i));
-        return features;
-      }
-    throw std::runtime_error("sidecar: the encoded rows for this image are gone - its decode and its tower run "
-                             "must be the same daemon call");
-  }
+  std::vector<uint16_t> run(Decoded& d) override { return std::move(d.features); }
 
  private:
-  // decode() and run() pair through the base's encode(), which takes no other image's run between
-  // them; the stash holds only rows whose encode died between the two steps, so a handful is
-  // always enough.
-  static constexpr size_t kStash = 8;
   vision::SidecarClient& client_;
   uint32_t pad_;
   vision::ProcessorConfig cfg_;
-  std::mutex stash_mu_;
-  std::deque<std::pair<std::array<uint8_t, 32>, std::vector<uint16_t>>> stash_;
 };
 
 }  // namespace cli

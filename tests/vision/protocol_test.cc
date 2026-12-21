@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -52,6 +53,43 @@ int main() {
     body_sender.join();
     a.close();
     CHECK(!b.recv(f));  // a clean close at a frame boundary, not an error
+  }
+
+  // Receive a body directly into caller-owned rows, and reject a length mismatch before consuming
+  // its payload. The caller closes that stream after the latter error.
+  {
+    auto sv = pair_of();
+    vision::Connection a(sv[0]), b(sv[1]);
+    const std::vector<uint16_t> rows{0x3f80, 0x4000};
+    std::thread sender([&] {
+      a.send(vision::kBodyRes, 7,
+             {reinterpret_cast<const uint8_t*>(rows.data()), rows.size() * sizeof(uint16_t)});
+    });
+    uint16_t got[2] = {};
+    uint8_t kind = 0;
+    uint32_t seq = 0;
+    CHECK(b.recv_into(kind, seq, std::as_writable_bytes(std::span<uint16_t>(got, 2))));
+    sender.join();
+    CHECK_EQ(int(kind), int(vision::kBodyRes));
+    CHECK_EQ(seq, 7u);
+    CHECK_EQ(got[0], rows[0]);
+    CHECK_EQ(got[1], rows[1]);
+  }
+  {
+    auto sv = pair_of();
+    vision::Connection a(sv[0]), b(sv[1]);
+    const uint8_t payload[4] = {};
+    a.send(vision::kBodyRes, 8, payload);
+    uint16_t one[1] = {};
+    bool threw = false;
+    try {
+      uint8_t kind = 0;
+      uint32_t seq = 0;
+      (void)b.recv_into(kind, seq, std::as_writable_bytes(std::span<uint16_t>(one, 1)));
+    } catch (const vision::ProtocolError&) {
+      threw = true;
+    }
+    CHECK(threw);
   }
 
   // Not our protocol: bad magic, raised flags, a payload length past the cap - each a ProtocolError,

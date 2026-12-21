@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <list>
 #include <memory>
+#include <optional>
 #include <print>
 #include <span>
 #include <stdexcept>
@@ -33,7 +34,7 @@ struct Bounds {
 struct Kept {
   std::array<uint8_t, 32> key;
   Bounds bounds;
-  EncodeResult result;
+  DaemonEncodeResult result;
 };
 
 class TowerEncoder : public Encoder {
@@ -50,17 +51,15 @@ class TowerEncoder : public Encoder {
 
   const Capabilities& capabilities() const override { return caps_; }
 
-  EncodeResult encode(std::span<const uint8_t> image, uint32_t min_pixels, uint32_t max_pixels) override {
+  std::optional<DaemonEncodeResult> lookup(const std::array<uint8_t, 32>& image_digest, uint32_t min_pixels,
+                                           uint32_t max_pixels) override {
+    return lookup_key(image_digest, bounds_for(min_pixels, max_pixels));
+  }
+
+  DaemonEncodeResult encode(std::span<const uint8_t> image, uint32_t min_pixels, uint32_t max_pixels) override {
     const std::array<uint8_t, 32> key = server::sha256(image.data(), image.size());
-    const Bounds bounds{min_pixels != 0 ? min_pixels : cfg_.min_pixels,
-                        max_pixels != 0 ? max_pixels : cfg_.max_pixels};
-    for (auto it = kept_.begin(); it != kept_.end(); ++it)
-      if (it->key == key && it->bounds == bounds) {
-        kept_.splice(kept_.begin(), kept_, it);
-        EncodeResult r = kept_.front().result;
-        r.cache_hit = true;
-        return r;
-      }
+    const Bounds bounds = bounds_for(min_pixels, max_pixels);
+    if (auto hit = lookup_key(key, bounds)) return *hit;
     // A request may shrink the area the processor sizes into, never widen it past what the tower's
     // scratch was sized for; the floor is one image token's pixels, as the processor's own is.
     const uint32_t token = cfg_.patch * cfg_.merge * cfg_.patch * cfg_.merge;
@@ -87,27 +86,42 @@ class TowerEncoder : public Encoder {
                                   std::to_string(p.grid_w * c.patch) + " pixels, over this daemon's largest image, " +
                                   std::to_string(cfg_.max_pixels) + " pixels: send a smaller image or lower " +
                                   "--vision-min-pixels");
-    std::vector<uint16_t> features(size_t(p.tokens(c.merge)) * desc_.out_hidden);
-    tower_.encode(p.bf16.data(), p.grid_t, p.grid_h, p.grid_w, features.data());
+    auto features = std::make_shared<std::vector<uint16_t>>(size_t(p.tokens(c.merge)) * desc_.out_hidden);
+    tower_.encode(p.bf16.data(), p.grid_t, p.grid_h, p.grid_w, features->data());
     std::print(stderr, "vision: an image of {:d} x {:d} patches, {:d} tokens, encoded in {:.1f} ms\n", p.grid_h,
                p.grid_w, p.tokens(c.merge), tower_.last_ms());
 
-    EncodeResult r;
+    DaemonEncodeResult r;
     r.grid_t = p.grid_t;
     r.grid_h = p.grid_h;
     r.grid_w = p.grid_w;
     r.digest = p.digest;  // what the tower saw: the same prefix-cache key the in-process tower hands
     r.features = std::move(features);
     kept_.emplace_front(Kept{key, bounds, r});
-    bytes_ += kept_.front().result.features.size() * 2;
+    bytes_ += kept_.front().result.features->size() * 2;
     while (bytes_ > kKeptBytes && kept_.size() > 1) {
-      bytes_ -= kept_.back().result.features.size() * 2;
+      bytes_ -= kept_.back().result.features->size() * 2;
       kept_.pop_back();
     }
     return r;
   }
 
  private:
+  Bounds bounds_for(uint32_t min_pixels, uint32_t max_pixels) const {
+    return {min_pixels != 0 ? min_pixels : cfg_.min_pixels, max_pixels != 0 ? max_pixels : cfg_.max_pixels};
+  }
+
+  std::optional<DaemonEncodeResult> lookup_key(const std::array<uint8_t, 32>& key, const Bounds& bounds) {
+    for (auto it = kept_.begin(); it != kept_.end(); ++it)
+      if (it->key == key && it->bounds == bounds) {
+        kept_.splice(kept_.begin(), kept_, it);
+        DaemonEncodeResult r = kept_.front().result;
+        r.cache_hit = true;
+        return r;
+      }
+    return std::nullopt;
+  }
+
   // The checkpoint's limits, lowered to the daemon's flags (0: the checkpoint's own) - the same clip
   // cli::VisionSide::config applies from b70-serve's flags, its refusals named for the daemon's own.
   static ProcessorConfig configure(ProcessorConfig c, uint32_t max_pixels, uint32_t min_pixels) {

@@ -166,6 +166,10 @@ add_executable(images_test server/images_test.cc)
 target_include_directories(images_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(images_test PRIVATE b70_server)
 add_test(NAME images_test COMMAND images_test ${CMAKE_SOURCE_DIR})
+add_executable(images_allocation_test server/images_allocation_test.cc)
+target_include_directories(images_allocation_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(images_allocation_test PRIVATE b70_server)
+add_test(NAME images_allocation_test COMMAND images_allocation_test)
 # host: chat requests with images over HTTP on the mock engines and a fake vision side - the serial server and the
 # scheduler, the prefix cache on and off (restores past an unchanged image only), /tokenize, the refusals.
 add_executable(images_server_test server/images_server_test.cc)
@@ -6242,7 +6246,7 @@ set(B70_HOST_TESTS
   dflash_variant_names_test dspark_names_test flash_next_dflash_names_test inkling2_dflash_names_test
   qwen38_tp_names_test qwen4_moe_dflash_names_test qwen4exp_mtp_names_test qwen4exp_pf_variant_names_test
   hostile_image_test hostile_image_test_no_webp parallel_for_test
-  image_test images_server_test images_test inkling_image_test inkling_vision_plan_test qwen4_vision_plan_test
+  image_test images_server_test images_test images_allocation_test inkling_image_test inkling_vision_plan_test qwen4_vision_plan_test
   qwen_vision_plan_test vision_side_test cli_reject_serve_d1_vision cli_reject_serve_qwen4_moe_vision_missing
   cli_reject_serve_qwen4exp_vision_missing cli_reject_serve_qwen4exp_vision_no_tower
   cli_reject_serve_qwen4exp_vision_on_no_tower

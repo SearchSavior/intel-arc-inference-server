@@ -1,12 +1,13 @@
 #pragma once
 // b70-visiond's body (docs/19-vision-sidecar.md): the Unix socket, the handshake, and the request
-// loop in front of one Encoder. Single-threaded by design - the tower encodes one image at a time,
-// so a queue would only move the wait - and clients are served whole, one after another, the way
-// b70-serve's own request loop runs.
+// loop in front of one Encoder. Several client streams can be accepted and drained concurrently;
+// the shared encoder mutex serializes only cache lookup and tower calls, never socket reads or writes.
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <utility>
 
 #include "l0/context.h"
 #include "vision/encoder.h"
@@ -37,15 +38,25 @@ class VisionDaemon {
   void open();
   // One line for the log, after open(): the socket, the encoder behind it, and whose card it holds.
   std::string describe() const;
-  // Accept and serve until the process is stopped.
+  // Poll the listener, accept clients, and serve each stream on its own worker until the process is
+  // stopped. The workers share the encoder but serialize its calls.
   [[noreturn]] void run();
 
  private:
-  void serve(int client_fd);
+  // Workers own this state, rather than capturing the VisionDaemon object. If run() fails and the
+  // object is destroyed, an existing connection can finish without a dangling this pointer.
+  struct Shared {
+    explicit Shared(DaemonOptions o) : options(std::move(o)) {}
+    DaemonOptions options;
+    // Destruction is reverse declaration order: the encoder must release its device allocations
+    // before the Level Zero context that those allocations belong to is destroyed.
+    std::shared_ptr<l0::Context> ctx;
+    std::shared_ptr<Encoder> encoder;
+    std::mutex encoder_mu;  // lookup and encode only; never held during socket I/O
+  };
+  static void serve(const std::shared_ptr<Shared>& shared, int client_fd);
 
-  DaemonOptions options_;
-  std::unique_ptr<Encoder> encoder_;
-  std::unique_ptr<l0::Context> ctx_;  // null with --fake
+  std::shared_ptr<Shared> shared_;
   int listen_fd_ = -1;
   bool socket_bound_ = false;   // this process bound the path, and so owns its removal
 };
