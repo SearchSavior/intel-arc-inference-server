@@ -73,6 +73,15 @@ void Connection::close() {
   }
 }
 
+pid_t Connection::peer_pid() const {
+  if (fd_ < 0) throw std::system_error(EBADF, std::system_category(), "vision: peer_pid on closed socket");
+  ucred cred{};
+  socklen_t len = sizeof cred;
+  if (::getsockopt(fd_, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0)
+    throw std::system_error(errno, std::system_category(), "vision: SO_PEERCRED");
+  return cred.pid;
+}
+
 int Connection::connect_to(const std::string& path) {
   if (path.size() + 1 > sizeof(sockaddr_un::sun_path))
     throw std::runtime_error("vision: socket path too long: " + path);

@@ -66,10 +66,15 @@ Handshake greet_connection(Connection& conn, uint32_t& seq) {
     hello.device_index = want_as<uint32_t>(want(j, "device"), "index");
     hello.device_name = want_as<std::string>(want(j, "device"), "name");
     hello.vram_bytes = want_as<uint64_t>(want(j, "device"), "vram_bytes");
-    hello.encoder.name = want_as<std::string>(want(j, "encoder"), "name");
-    hello.encoder.hidden = want_as<uint32_t>(want(j, "encoder"), "hidden");
-    hello.encoder.merge = want_as<uint32_t>(want(j, "encoder"), "merge");
-    hello.encoder.max_tokens = want_as<uint32_t>(want(j, "encoder"), "max_tokens");
+    const auto& encoder = want(j, "encoder");
+    hello.encoder.name = want_as<std::string>(encoder, "name");
+    hello.encoder.hidden = want_as<uint32_t>(encoder, "hidden");
+    hello.encoder.merge = want_as<uint32_t>(encoder, "merge");
+    hello.encoder.max_tokens = want_as<uint32_t>(encoder, "max_tokens");
+    hello.encoder.patch = encoder.contains("patch") ? want_as<uint32_t>(encoder, "patch") : 0;
+    hello.encoder.temporal_patch = encoder.contains("temporal_patch") ? want_as<uint32_t>(encoder, "temporal_patch") : 0;
+    hello.encoder.model_id = encoder.contains("model_id") ? want_as<std::string>(encoder, "model_id") : "";
+    hello.encoder.processor_id = encoder.contains("processor_id") ? want_as<std::string>(encoder, "processor_id") : "";
     hello.digest_lookup = j.contains("digest_lookup") ? want_as<bool>(j, "digest_lookup") : false;
     if (hello.protocol != kProtocol)
       throw std::runtime_error("vision: sidecar speaks protocol " + std::to_string(hello.protocol) +
@@ -82,11 +87,13 @@ Handshake greet_connection(Connection& conn, uint32_t& seq) {
   }
 }
 
+bool same_encoder(const Handshake& a, const Handshake& b) {
+  return a.protocol == b.protocol && a.encoder == b.encoder;
+}
+
 bool same_handshake(const Handshake& a, const Handshake& b) {
   return a.protocol == b.protocol && a.device_index == b.device_index && a.device_name == b.device_name &&
-         a.vram_bytes == b.vram_bytes && a.encoder.name == b.encoder.name &&
-         a.encoder.hidden == b.encoder.hidden && a.encoder.merge == b.encoder.merge &&
-         a.encoder.max_tokens == b.encoder.max_tokens && a.digest_lookup == b.digest_lookup;
+         a.vram_bytes == b.vram_bytes && a.encoder == b.encoder && a.digest_lookup == b.digest_lookup;
 }
 
 }  // namespace
@@ -211,6 +218,20 @@ Handshake SidecarClient::handshake() const {
 
 void SidecarClient::reconnect() {
   std::lock_guard<std::mutex> control(control_mu_);
+  reconnect_impl(nullptr);
+}
+
+void SidecarClient::ensure_connected(const Handshake& expected, bool force) {
+  std::lock_guard<std::mutex> control(control_mu_);
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (bye_) throw std::runtime_error("vision: the sidecar connection is closed; reconnect() first");
+    if (!force && !closed_ && same_encoder(hello_, expected)) return;
+  }
+  reconnect_impl(&expected);
+}
+
+void SidecarClient::reconnect_impl(const Handshake* expected) {
   std::unique_lock<std::mutex> lock(mu_);
   reconnecting_ = true;
   closed_ = true;
@@ -226,10 +247,13 @@ void SidecarClient::reconnect() {
   try {
     fresh = std::make_shared<ConnectionState>();
     initialize(fresh);
+    if (expected != nullptr && !same_encoder(fresh->hello, *expected))
+      throw ProtocolError("vision: the sidecar on " + path_ + " changed encoder on reconnect; refusing it");
     lock.lock();
     connections_.push_back(fresh);
     hello_ = fresh->hello;
     closed_ = false;
+    bye_ = false;
     reconnecting_ = false;
     cv_.notify_all();
   } catch (...) {
@@ -342,6 +366,7 @@ void SidecarClient::bye() {
   std::unique_lock<std::mutex> lock(mu_);
   reconnecting_ = true;
   closed_ = true;
+  bye_ = true;
   cv_.notify_all();
   cv_.wait(lock, [&] { return active_ == 0; });
   auto old = std::move(connections_);

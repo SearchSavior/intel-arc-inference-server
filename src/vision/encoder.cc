@@ -76,7 +76,7 @@ class FakeEncoder final : public Encoder {
     std::list<std::array<uint8_t, 32>>::iterator it;  // this digest's place in order_
     DaemonEncodeResult result;
   };
-  Capabilities caps_{"fake", 64, 2, 0};
+  Capabilities caps_{"fake", 64, 2, 0, 0, 0, "", ""};
   std::list<std::array<uint8_t, 32>> order_;  // digests, most recent first
   std::unordered_map<std::array<uint8_t, 32>, Entry, DigestHash> cache_;
 };

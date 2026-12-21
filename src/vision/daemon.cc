@@ -75,7 +75,12 @@ VisionDaemon::~VisionDaemon() {
   // Only a path we bound is ours to remove. The refusal of a path a live daemon holds throws
   // with our socket fd open and that daemon's name on it: closing ours is right, unlinking
   // there would take the live daemon's pathname from every client that connects from then on.
-  if (socket_bound_) ::unlink(shared_->options.socket_path.c_str());
+  if (socket_bound_ && socket_ino_ != 0) {
+    struct stat current {};
+    if (::lstat(shared_->options.socket_path.c_str(), &current) == 0 &&
+        current.st_dev == socket_dev_ && current.st_ino == socket_ino_)
+      ::unlink(shared_->options.socket_path.c_str());
+  }
 }
 
 void VisionDaemon::open() {
@@ -124,6 +129,11 @@ void VisionDaemon::open() {
       throw std::system_error(errno, std::system_category(), "vision: bind " + shared_->options.socket_path);
   }
   socket_bound_ = true;   // the path answers to this fd from here; its removal at the end is ours
+  struct stat bound {};
+  if (::lstat(shared_->options.socket_path.c_str(), &bound) != 0)
+    throw std::system_error(errno, std::system_category(), "vision: stat bound socket");
+  socket_dev_ = bound.st_dev;
+  socket_ino_ = bound.st_ino;
   // The daemon serves the user who started it and nobody else: the socket answers 0600 the moment
   // it is reachable, so other users on a shared host cannot drive - or DoS - a card they were not
   // given. A socket file already in place from our own bind is the same inode, and a replaced one
@@ -201,10 +211,15 @@ void VisionDaemon::serve(const std::shared_ptr<Shared>& shared, int fd) {
   hello["device"] = {{"index", shared->options.device},
                      {"name", shared->ctx ? shared->ctx->name() : "fake"},
                      {"vram_bytes", shared->ctx ? shared->ctx->memory_bytes() : 0}};
-  hello["encoder"] = {{"name", shared->encoder->capabilities().name},
-                      {"hidden", shared->encoder->capabilities().hidden},
-                      {"merge", shared->encoder->capabilities().merge},
-                      {"max_tokens", shared->encoder->capabilities().max_tokens}};
+  const auto& caps = shared->encoder->capabilities();
+  hello["encoder"] = {{"name", caps.name}, {"hidden", caps.hidden}, {"merge", caps.merge},
+                      {"max_tokens", caps.max_tokens}};
+  // Real towers advertise the complete identity. The stand-in omits the optional fields, preserving
+  // the original hello for protocol tests and older peers.
+  if (caps.patch != 0) hello["encoder"]["patch"] = caps.patch;
+  if (caps.temporal_patch != 0) hello["encoder"]["temporal_patch"] = caps.temporal_patch;
+  if (!caps.model_id.empty()) hello["encoder"]["model_id"] = caps.model_id;
+  if (!caps.processor_id.empty()) hello["encoder"]["processor_id"] = caps.processor_id;
   bool greeted = false;
   bool lookup_enabled = false;
   Frame f;

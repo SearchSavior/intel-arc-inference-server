@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -47,19 +48,33 @@ class Sidecar {
   static Sidecar open(const SidecarSpec& spec);
   Sidecar(Sidecar&&) noexcept;
   ~Sidecar();   // ours: SIGTERM, reap, and its socket file removed (a killed daemon leaves it)
+  // Recover the connection before an image encode. An owned daemon that has exited is started again with its
+  // original arguments; a daemon named by its socket path is left to its launcher.
+  void ensure_connected(const Handshake& expected);
 
   const SidecarClient& client() const { return *client_; }
   SidecarClient& client() { return *client_; }   // encode() drives the connection, so it wants the mutable one
   Handshake handshake() const { return client_->handshake(); }
   const std::string& socket() const { return path_; }
-  pid_t pid() const { return child_; }   // -1: the daemon is not ours
+  pid_t pid() const {
+    std::lock_guard<std::mutex> lock(recovery_mu_);
+    return child_;
+  }   // -1: the daemon is not ours
 
  private:
   Sidecar() = default;
-  void stop();   // the destructor's work, and what open() unwinds through when the greeting fails
+  void stop();          // lock recovery_mu_ and stop the owned daemon
+  void stop_unlocked(); // stop while recovery_mu_ is held, or during open() before sharing
+  void start();         // spawn the owned daemon and wait until its socket answers
   std::unique_ptr<SidecarClient> client_;
   std::string path_;
   pid_t child_ = -1;
+  SidecarSpec spec_;
+  bool owned_ = false;       // this object started the daemon and may respawn it
+  bool socket_owned_ = false; // the current socket was verified as ours and may be removed
+  dev_t socket_dev_ = 0;      // identity of that exact socket file, so replacement paths are left alone
+  ino_t socket_ino_ = 0;
+  mutable std::mutex recovery_mu_;
 };
 
 }  // namespace vision

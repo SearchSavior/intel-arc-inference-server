@@ -2495,6 +2495,8 @@ fi
     EXPECT "not a directory and not an <org>/<name> repo id: /nonexistent/drafter")
   b70_serve_reject(cli_reject_serve_vision_device_alone ${B70_NO_MODEL} --vision-device 1
     EXPECT "--vision-device belongs to a sidecar started here")
+  b70_serve_reject(cli_reject_serve_sidecar_without_vision ${B70_NO_MODEL} --vision-sidecar on
+    EXPECT "--vision-sidecar requires --vision on|RELEASE")
   add_test(NAME cli_serve_help COMMAND sh -c [==[
 bin=$1
 shift
@@ -6088,7 +6090,7 @@ set_tests_properties(hostile_image_test_no_webp PROPERTIES
 # host: cli::VisionSide's image size limits (--vision-min-pixels, --vision-max-pixels)
 add_executable(vision_side_test cli/vision_side_test.cc)
 target_include_directories(vision_side_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(vision_side_test PRIVATE b70_vision b70_vision_tower b70_server b70_l0)
+target_link_libraries(vision_side_test PRIVATE b70_sidecar b70_vision b70_vision_tower b70_server b70_l0)
 add_test(NAME vision_side_test COMMAND vision_side_test ${CMAKE_SOURCE_DIR}/tests/vision/fixtures)
 
 # host: Inkling 2 Mini's image preprocessing (src/vision/inkling_image.h) against transformers' Inkling2ImageProcessor, from

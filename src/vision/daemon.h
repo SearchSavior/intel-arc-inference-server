@@ -2,6 +2,8 @@
 // b70-visiond's body (docs/19-vision-sidecar.md): the Unix socket, the handshake, and the request
 // loop in front of one Encoder. Several client streams can be accepted and drained concurrently;
 // the shared encoder mutex serializes only cache lookup and tower calls, never socket reads or writes.
+#include <sys/types.h>
+
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -59,6 +61,8 @@ class VisionDaemon {
   std::shared_ptr<Shared> shared_;
   int listen_fd_ = -1;
   bool socket_bound_ = false;   // this process bound the path, and so owns its removal
+  dev_t socket_dev_ = 0;        // inode identity of that exact socket file
+  ino_t socket_ino_ = 0;
 };
 
 }  // namespace vision

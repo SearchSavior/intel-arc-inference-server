@@ -3,6 +3,8 @@
 // AF_UNIX stream. Every frame is a 16-byte header and a payload; control payloads are JSON documents,
 // body payloads are raw bytes. Little-endian throughout - a same-host socket, both ends x86-64 today,
 // spelled out so a second host architecture cannot read the frames wrong silently.
+#include <sys/types.h>
+
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -72,6 +74,8 @@ class Connection {
   // caller must close the stream because the unread payload remains on it.
   bool recv_into(uint8_t& kind, uint32_t& seq, std::span<std::byte> out);
   void close();
+  // The peer process credential for an AF_UNIX stream, used to verify owned-daemon startup.
+  pid_t peer_pid() const;
 
   Connection(const Connection&) = delete;
   Connection& operator=(const Connection&) = delete;

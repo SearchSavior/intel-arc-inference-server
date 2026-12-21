@@ -1277,25 +1277,15 @@ VisionHeld attach_vision(server::Options& options, l0::Context& card0, const std
       throw std::runtime_error("--vision-sidecar: the daemon on " + g_sidecar->socket() +
                                " answers with the stand-in encoder: start it with --model the release whose " +
                                "tower to load (or let --vision-sidecar on start it beside this server)");
-    // rows as wide as this snapshot's tower writes, the merger cutting the grid its processor cut:
-    // another model's tower would lay the prompt's embedding rows around the wrong grid
-    const uint32_t out = runtime::vision::vision_desc(v.dir).out_hidden;
-    if (h.encoder.hidden != out)
-      throw std::runtime_error("--vision-sidecar: the daemon's encoder writes image rows " +
-                               std::to_string(h.encoder.hidden) + " wide; " + v.dir + "'s tower writes " +
-                               std::to_string(out) + " wide - the daemon wants this model's --model");
-    const vision::ProcessorConfig pc = vision::processor_config(v.dir);
-    if (h.encoder.merge != pc.merge)
-      throw std::runtime_error("--vision-sidecar: the daemon merges patches " + std::to_string(h.encoder.merge) +
-                               " by " + std::to_string(h.encoder.merge) + ", " + v.dir + "'s image processor " +
-                               std::to_string(pc.merge) + " by " + std::to_string(pc.merge));
-    options.vision = std::make_shared<cli::SidecarVisionSide>(
-        g_sidecar->client(), pad, cli::VisionSide::config(v.dir, v.max_pixels, v.min_pixels));
+    const vision::ProcessorConfig cfg = cli::VisionSide::config(v.dir, v.max_pixels, v.min_pixels);
+    const vision::Capabilities expected = cli::expected_sidecar_capabilities(v.dir, cfg);
+    cli::check_sidecar_handshake(h, expected, g_sidecar->socket());
+    options.vision = std::make_shared<cli::SidecarVisionSide>(*g_sidecar, pad, cfg, h);
     std::print(stderr,
                "vision: images encode through the sidecar on {} ({}, rows {:d}, at most {:d} tokens an image): "
                "this process loads no vision weights; images from {:d} to {:d} pixels, from {}\n",
-               g_sidecar->socket(), h.encoder.name, h.encoder.hidden, h.encoder.max_tokens,
-               v.min_pixels != 0 ? v.min_pixels : pc.min_pixels, std::min(pc.max_pixels, v.max_pixels), v.dir.c_str());
+               g_sidecar->socket(), h.encoder.name, h.encoder.hidden, h.encoder.max_tokens, cfg.min_pixels, cfg.max_pixels,
+               v.dir.c_str());
     return {options};
   }
   auto side = std::make_shared<cli::VisionSide>(card0, v.dir, pad, v.max_pixels, v.min_pixels);
@@ -2383,6 +2373,8 @@ int run(int argc, char** argv) {
     return 0;
   }
   cli::refuse_dropped_model(path);
+  if (!f.vision_sidecar.empty() && f.vision == "off")
+    throw std::runtime_error("--vision-sidecar requires --vision on|RELEASE");
   // The compiled device binaries: the compiled-in directory (the Docker image, a build tree) or, in an extracted
   // release tarball, the one beside this executable - resolved once here, so a missing one fails at startup.
   (void)kernels::kernel_dir();

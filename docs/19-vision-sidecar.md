@@ -21,8 +21,9 @@ Three things follow from the separation, none of them available in-process:
   carries the sidecar's device name, index and memory so the text process can log both placements
   side by side, and so a vision-on memory bar can read the card the *sidecar* is on.
 - **A crash is a refused request, not a dead server.** If the sidecar dies, text-only serving is
-  untouched - a request without images never consults it - and image requests fail with the
-  sidecar's absence named, until it is back.
+  untouched - a request without images never consults it. An owned daemon is replaced with its
+  original arguments on the next image request; an external daemon is restarted by its launcher.
+  The request that observes the broken stream can fail, and the next one reconnects.
 
 ## Running it
 
@@ -31,6 +32,13 @@ b70-serve <model> --vision on --vision-sidecar on        # the server starts and
 b70-visiond --socket /run/iais/vision.sock --model <release> [--device N] [--max-pixels N] [--min-pixels N] [--fake]
 b70-serve <model> --vision on --vision-sidecar /run/iais/vision.sock   # or connect to a daemon someone else started
 ```
+
+`--vision-sidecar` requires `--vision on` or `--vision RELEASE`; the combination with `--vision off` is
+refused before model dispatch. For an external daemon, match the effective pixel bounds, not just the
+flag names. With the server default `--vision-max-pixels 4194304`, start the daemon with
+`--max-pixels 4194304` and the same `--min-pixels` setting. Otherwise the handshake refuses the
+processor identity instead of guessing which preprocessing to use. The owned `on` path passes the
+server's values automatically.
 
 `--vision-sidecar on` runs the `b70-visiond` beside the `b70-serve` binary on a socket of the
 server's own (under `/tmp/b70-visiond-<uid>/`, a directory only this user can enter, so even the
@@ -43,7 +51,10 @@ images. The daemon is the server's child: it takes the server's stdout/stderr an
 A `--vision-sidecar PATH` daemon is nobody's child:
 `b70-serve` greets it or refuses to start naming the socket, and leaves it running when the server
 stops - restarting it is the launcher's job, and so are its `--model` and pixel bounds, which must
-match the server's flags. `--vision-device N` passes the daemon its `--device`.
+match the server's effective flags. If an owned child exits, the next image request reaps it, starts
+a replacement with the original arguments, and greets the replacement before encoding. An already
+active request can fail; subsequent requests use the replacement. `--vision-device N` passes the
+daemon its `--device`.
 
 The child never inherits `ZE_AFFINITY_MASK`: the driver filters the card enumeration per process, so
 an inherited mask would silently decide which card the daemon calls device 0, and `--device` could no
@@ -72,8 +83,10 @@ serves each stream on its own worker. A shared encoder mutex serializes cache lo
 but socket reads and writes never hold it, so a slow peer cannot hold up another client's handshake
 or transfer. `SidecarClient` keeps a small lazy pool of connections. Each connection carries one
 ordered round trip at a time, while overlapping HTTP threads use different connections; separate
-server processes have separate pools. A new greeting must match the first one's device and encoder,
-and a failed stream closes the client's other idle streams so they cannot be reused after a fault.
+server processes have separate pools. Every lazy-pool greeting must match the first one's protocol,
+device, encoder capabilities, VRAM and digest negotiation. A production replacement must retain the
+protocol and encoder identity while those device, VRAM and digest fields may refresh. A failed stream
+closes the client's other idle streams so they cannot be reused after a fault.
 Every frame is a 16-byte header (magic `BV1`, kind, flags, sequence, payload length - all
 little-endian) and a payload. Control payloads are JSON; body payloads are raw bytes. A payload past
 1 GiB is refused by the receiver before it allocates: bf16 feature rows for a 1080p image are about
@@ -84,7 +97,7 @@ intermediate frame buffer or per-word conversion loop.
 | kind | direction | payload |
 |---|---|---|
 | `kHelloReq` | client -> | `{protocol, digest_lookup?}` |
-| `kHelloRes` | <- daemon | `{protocol, digest_lookup?, device: {index, name, vram_bytes}, encoder: {name, hidden, merge, max_tokens}}` |
+| `kHelloRes` | <- daemon | `{protocol, digest_lookup?, device: {index, name, vram_bytes}, encoder: {name, hidden, merge, max_tokens, patch?, temporal_patch?, model_id?, processor_id?}}` |
 | `kEncodeReq` | client -> | `{min_pixels, max_pixels}`; the image bytes follow in a `kBodyReq` frame of the same sequence |
 | `kBodyReq` | client -> | the encoded image (JPEG, PNG - whatever the decoder accepts) |
 | `kEncodeRes` | <- daemon | `{digest, grid_t, grid_h, grid_w, tokens, hidden, cache_hit}`, or `{error}` naming why this image was refused |
@@ -109,6 +122,14 @@ mismatch fails at the greeting, before a pixel travels. `hidden` and `merge` are
 image's tokens replay whichever process encoded it; the stand-in, whose features are drawn from
 the bytes sent, reports the sha256 of those. Each daemon keys its own feature cache separately.
 
+A real tower also advertises `patch`, `temporal_patch`, `model_id` and `processor_id`. The server
+requires all four at startup and on a production replacement; older peers and the stand-in may omit
+them when using the protocol directly. `model_id` is the server's existing content-based export
+digest over `config.json` and the weight index (or weight file names and sizes), not a hash of the
+weight payloads. `processor_id` hashes every effective `ProcessorConfig` field, including pixel
+bounds and exact float bit patterns. The tower's and processor's patch, temporal patch and merge
+values are checked against each other before tower construction in both execution paths.
+
 A refusal (`{error}`) is per-image and keeps the connection; a protocol fault - bad magic, a
 truncated frame, a body length mismatch, a kind out of range - drops only that connection, so
 unread bytes cannot become the next request's header. The daemon says so on its log and keeps
@@ -125,8 +146,8 @@ the grid and the patches, as the in-process `cli::VisionSide`, so an image's pre
 the disk cache's namespace are the same whichever process encoded it. Cached daemon rows are shared
 with lookups and socket writes instead of being copied; the client receives its own vector directly,
 and the sidecar moves those rows through `Decoded::features` into the server's tracked allocation.
-A daemon whose handshake
-names another width or merge side than the served model's is refused at startup, naming both. The
+A daemon whose handshake names another tower, processor or effective pixel bounds than the served
+model's is refused at startup, naming the mismatch. The
 memory plan keeps the tower's `planned_bytes` off card 0 either way - that arithmetic comes from
 the config alone and is exactly what the daemon allocates, on whatever card it sits; a daemon on
 another card therefore costs card 0 a slightly smaller KV cache, never an overflow.
@@ -142,7 +163,7 @@ handshake's encoder name says which is which.
 | event | text process | sidecar |
 |---|---|---|
 | sidecar not up at startup | `--vision-sidecar on`: it is started and greeted here; a PATH is greeted or refused - starting that daemon first is the launcher's | - |
-| sidecar dies mid-run | text requests are untouched; image requests fail, naming the loss, until `reconnect()` succeeds | a new daemon replaces its socket file and answers |
+| sidecar dies mid-run | text requests are untouched; the request observing the loss can fail, and the next image request reconnects | an owned daemon is respawned with its original arguments; an external daemon is launcher-managed |
 | image refused (undecodable, past the pixel bounds, bounds wider than the daemon was sized for) | the request fails with the daemon's own words | the connection and the cache stay intact |
 | protocol fault on one connection | that client reconnects | logged, dropped; other clients unaffected |
 

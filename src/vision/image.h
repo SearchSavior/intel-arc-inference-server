@@ -26,6 +26,19 @@ struct ProcessorConfig {
 // RGB conversion, bicubic resampling).
 ProcessorConfig processor_config(const std::string& snapshot_dir);
 
+// Identities used by the sidecar handshake. snapshot_identity is the server's content-based export digest:
+// it names the checkpoint configuration and weight index without reading weight payloads or depending on
+// the snapshot path. processor_identity hashes every effective ProcessorConfig field, including the pixel
+// bounds and the exact float bit patterns, so different preprocessing cannot look identical.
+std::string snapshot_identity(const std::string& snapshot_dir);
+std::string processor_identity(const ProcessorConfig& cfg);
+
+// The tower's patch geometry and the image processor's geometry must describe the same tensors. This is checked
+// before the tower is constructed, in both the in-process and daemon paths, so a snapshot with mismatched config and
+// preprocessor files is refused instead of producing a different grid.
+void check_tower_processor_compatibility(uint32_t tower_patch, uint32_t tower_temporal, uint32_t tower_merge,
+                                         const ProcessorConfig& cfg);
+
 // A data URL (data:image/<fmt>;base64,<b64>) or bare base64 -> the encoded bytes. Like transformers' load_image, the
 // payload is whatever follows the first comma of a "data:image/" URL; base64.decodebytes ignores characters outside the
 // alphabet, so whitespace and line breaks are accepted, and reads nothing after a pad that completes a group. An

@@ -20,6 +20,12 @@
 namespace vision {
 namespace {
 
+runtime::vision::VisionDesc checked_desc(const std::string& snapshot, const ProcessorConfig& cfg) {
+  const auto d = runtime::vision::vision_desc(snapshot);
+  check_tower_processor_compatibility(d.patch, d.temporal, d.merge, cfg);
+  return d;
+}
+
 // What the daemon keeps of past encodes - the budget the in-process backend keeps too
 // (cli::VisionSide::kKeptBytes): a chat client sends the whole history every turn, and an image
 // already seen is neither decoded nor encoded again. The key is the digest of the bytes the client
@@ -41,12 +47,16 @@ class TowerEncoder : public Encoder {
  public:
   TowerEncoder(l0::Context& ctx, const std::string& snapshot_dir, uint32_t max_pixels, uint32_t min_pixels)
       : cfg_(configure(processor_config(snapshot_dir), max_pixels, min_pixels)),
-        desc_(runtime::vision::vision_desc(snapshot_dir)),
+        desc_(checked_desc(snapshot_dir, cfg_)),
         tower_(ctx, snapshot_dir, desc_, cfg_.max_pixels / (cfg_.patch * cfg_.patch)) {
     caps_.name = "qwen-vit";
     caps_.hidden = desc_.out_hidden;
     caps_.merge = cfg_.merge;
     caps_.max_tokens = cfg_.max_pixels / (cfg_.patch * cfg_.patch) / (cfg_.merge * cfg_.merge);
+    caps_.patch = cfg_.patch;
+    caps_.temporal_patch = cfg_.temporal_patch;
+    caps_.model_id = snapshot_identity(snapshot_dir);
+    caps_.processor_id = processor_identity(cfg_);
   }
 
   const Capabilities& capabilities() const override { return caps_; }

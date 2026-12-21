@@ -57,6 +57,11 @@ class SidecarClient {
   bool ping();
   // Reconnect and re-greet after a loss - a restarted sidecar, or one told to sit on another card.
   void reconnect();
+  // Reconnect after a failure if necessary. The replacement must have the same protocol and encoder
+  // identity as `expected`; device, VRAM and digest negotiation may be refreshed. The server uses this
+  // before an image encode so a restarted daemon does not require a server restart. An intentional
+  // bye() remains terminal until reconnect() is called explicitly.
+  void ensure_connected(const Handshake& expected, bool force = false);
   // Tell the daemon this client is done and hang up. The daemon keeps listening for the next one;
   // a plain destruction that skips the word is fine - the daemon reads the hangup the same way.
   void bye();
@@ -77,17 +82,19 @@ class SidecarClient {
   void fail() noexcept;
   void discard_idle() noexcept;  // mu_ held; close connections no lease can be using
   void initialize(const std::shared_ptr<ConnectionState>& state) const;
+  void reconnect_impl(const Handshake* expected);  // control_mu_ held
 
   static constexpr size_t kMaxConnections = 4;
   std::string path_;
   mutable std::mutex mu_;
   std::condition_variable cv_;
-  std::mutex control_mu_;  // serializes reconnect() and bye(), not encode() or ping()
+  std::mutex control_mu_;  // serializes reconnect(), ensure_connected() and bye(), not encode() or ping()
   std::vector<std::shared_ptr<ConnectionState>> connections_;
   Handshake hello_;
   size_t active_ = 0;  // busy or still being greeted connections, mu_
   bool reconnecting_ = false;  // mu_; acquire() waits while a control operation is in progress
   bool closed_ = false;  // mu_; a failed stream or bye() requires reconnect()
+  bool bye_ = false;  // mu_; an intentional shutdown is not a recoverable failure
 };
 
 }  // namespace vision

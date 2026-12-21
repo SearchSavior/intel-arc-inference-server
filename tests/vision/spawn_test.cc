@@ -22,6 +22,7 @@
 
 #include "check.h"
 #include "vision/client.h"
+#include "vision/daemon.h"
 #include "vision/protocol.h"
 #include "vision/sidecar.h"
 
@@ -113,6 +114,27 @@ int main(int argc, char** argv) {
     ::unlink(sock_a.c_str());
   }
 
+  // Destroying an old daemon must not unlink a replacement's socket inode. The replacement stays
+  // alive while the old object is destroyed, then removes its own path normally.
+  {
+    const std::string path = socket_path("-inode");
+    ::unlink(path.c_str());
+    vision::DaemonOptions options;
+    options.socket_path = path;
+    options.fake = true;
+    std::unique_ptr<vision::VisionDaemon> replacement;
+    {
+      vision::VisionDaemon original(options);
+      original.open();
+      CHECK(::unlink(path.c_str()) == 0);
+      replacement = std::make_unique<vision::VisionDaemon>(options);
+      replacement->open();
+    }   // original's destructor sees a different inode and leaves the replacement path alone
+    CHECK(::access(path.c_str(), F_OK) == 0);
+    replacement.reset();
+    CHECK(::access(path.c_str(), F_OK) == -1);
+  }
+
   // What an owned daemon's socket is made of: a directory named for this uid, private and ours,
   // with a 0600 socket inside it - other users can neither see the path nor connect through it.
   // --fake keeps this check card-free.
@@ -129,6 +151,37 @@ int main(int argc, char** argv) {
     live_daemon = -1;   // the scope end stops the daemon and waits for it
   }
 
+  // An owned daemon that has died is started again with the same arguments, and the existing
+  // client is greeted against the replacement instead of being replaced under active leases.
+  {
+    vision::Sidecar s =
+        vision::Sidecar::open({.socket = "on", .device = {}, .binary = daemon, .extra_args = {"--fake"}});
+    const pid_t first = s.pid();
+    live_daemon = first;
+    const auto expected = s.handshake();
+    CHECK(::kill(first, SIGKILL) == 0);
+    // Wait for the exit without collecting it: ensure_connected() must do the reap itself. WNOWAIT
+    // leaves the zombie waitable, unlike waitpid(), which would make the child look externally reaped.
+    bool exited = false;
+    for (int tries = 0; tries < 100 && !exited; ++tries) {
+      siginfo_t info{};
+      if (::waitid(P_PID, first, &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid == first)
+        exited = true;
+      else
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(exited);
+    s.ensure_connected(expected);
+    const pid_t second = s.pid();
+    CHECK(second > 0);
+    CHECK(::kill(second, 0) == 0);
+    live_daemon = second;
+    CHECK(s.handshake().encoder.name == "fake");
+    const std::vector<uint8_t> image{1, 2, 3, 4};
+    CHECK(s.client().encode(image).features.size() == 4u * 64u);
+  }
+  live_daemon = -1;   // the scope end stopped and reaped the replacement
+
   // A daemon whose death a third party collected is no longer this object's: stop must neither
   // signal the number (a reused pid belongs to somebody else) nor unlink the path (if the daemon
   // still lives, the socket is its daemon's), and it must see this in one poll rather than spend
@@ -142,15 +195,64 @@ int main(int argc, char** argv) {
           vision::Sidecar::open({.socket = "on", .device = {}, .binary = daemon, .extra_args = {"--fake"}});
       const pid_t stolen = s.pid();
       orphan_socket = s.socket();
+      const auto expected = s.handshake();
       live_daemon = stolen;
       CHECK(::kill(stolen, SIGTERM) == 0);
       CHECK(::waitpid(stolen, nullptr, 0) == stolen);   // the third party's collection
       live_daemon = -1;
+      bool reconnect_refused = false;
+      try {
+        s.ensure_connected(expected);
+      } catch (const std::exception&) {
+        reconnect_refused = true;
+      }
+      CHECK(reconnect_refused);   // no owned respawn after ECHILD; the stale path is not ours
+      CHECK(s.pid() == -1);
     }
     CHECK(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count()
           < 1000);   // open greeted quickly, and stop saw the ECHILD on its first poll
     CHECK(::access(orphan_socket.c_str(), F_OK) == 0);   // stop left the path it no longer owns
     ::unlink(orphan_socket.c_str());
+  }
+
+  // A live replacement may take the old owned pathname. Recovery must treat it as external: do not
+  // unlink it, do not spawn over it, and do not stop it when this Sidecar is destroyed.
+  {
+    pid_t replacement = -1;
+    std::string path;
+    {
+      vision::Sidecar s =
+          vision::Sidecar::open({.socket = "on", .device = {}, .binary = daemon, .extra_args = {"--fake"}});
+      const pid_t first = s.pid();
+      path = s.socket();
+      live_daemon = first;
+      const auto expected = s.handshake();
+      CHECK(::kill(first, SIGKILL) == 0);
+      bool exited = false;
+      for (int tries = 0; tries < 100 && !exited; ++tries) {
+        siginfo_t info{};
+        if (::waitid(P_PID, first, &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid == first)
+          exited = true;
+        else
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      CHECK(exited);
+      replacement = vision::spawn_daemon({daemon, "--socket", path, "--fake"});
+      live_daemon = replacement;
+      auto replacement_client = greet(path, replacement);   // prove the replacement owns the path
+      s.ensure_connected(expected);
+      CHECK(s.pid() == -1);   // the live pathname is external now
+      CHECK(::kill(replacement, 0) == 0);
+      CHECK(::access(path.c_str(), F_OK) == 0);
+      const std::vector<uint8_t> image{5, 6, 7, 8};
+      CHECK(s.client().encode(image).features.size() == 4u * 64u);
+    }   // the external Sidecar leaves both the replacement and its pathname alone
+    CHECK(::kill(replacement, 0) == 0);
+    CHECK(::access(path.c_str(), F_OK) == 0);
+    CHECK(::kill(replacement, SIGTERM) == 0);
+    CHECK(::waitpid(replacement, nullptr, 0) == replacement);
+    live_daemon = -1;
+    ::unlink(path.c_str());
   }
 
   // A greeting that fails for reasons of its own - EACCES is not "not yet" - gives up now, and the

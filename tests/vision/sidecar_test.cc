@@ -1107,6 +1107,127 @@ int main(int argc, char** argv) {
     CHECK(!threw);
   }
 
+  // Automatic recovery is used by the production image path. It reconnects after a failure, but an
+  // intentional bye() remains terminal until reconnect() is called explicitly.
+  {
+    const std::string path = sock + "-ensure";
+    FakePeer peer(path);
+    std::thread answering([&] {
+      vision::Connection first(peer.accept_one());
+      vision::Frame hello_req;
+      CHECK(first.recv(hello_req));
+      auto hello = good_hello();
+      hello["digest_lookup"] = true;
+      first.send_json(vision::kHelloRes, hello_req.seq, hello);
+      vision::Frame lookup;
+      CHECK(first.recv(lookup));
+      first.close();
+
+      vision::Connection second(peer.accept_one());
+      CHECK(second.recv(hello_req));
+      hello["digest_lookup"] = false;
+      hello["device"]["index"] = 1;
+      hello["device"]["vram_bytes"] = 456;
+      second.send_json(vision::kHelloRes, hello_req.seq, hello);
+      vision::Frame req;
+      CHECK(second.recv(req));
+      CHECK_EQ(int(req.kind), int(vision::kEncodeReq));
+      vision::Frame body;
+      CHECK(second.recv(body));
+      CHECK_EQ(body.seq, req.seq);
+      std::vector<uint16_t> rows(4 * 64, 0x3f80);
+      second.send_json(vision::kEncodeRes, req.seq,
+                       {{"digest", server::sha256_hex(body.payload.data(), body.payload.size())},
+                        {"grid_t", 1}, {"grid_h", 4}, {"grid_w", 4},
+                        {"tokens", 4}, {"hidden", 64}, {"cache_hit", false}});
+      const std::span<const uint8_t> row_bytes{reinterpret_cast<const uint8_t*>(rows.data()),
+                                               rows.size() * sizeof(uint16_t)};
+      second.send(vision::kBodyRes, req.seq, row_bytes);
+
+      vision::Frame bye;
+      CHECK(second.recv(bye));
+      CHECK_EQ(int(bye.kind), int(vision::kBye));
+    });
+    vision::SidecarClient client(path);
+    const auto expected = client.handshake();
+    bool failed = false;
+    try {
+      (void)client.encode(bytes_of("ensure failure"));
+    } catch (const std::exception&) {
+      failed = true;
+    }
+    CHECK(failed);
+    client.ensure_connected(expected);
+    // Device and digest negotiation may refresh on replacement, but identity may not.
+    client.ensure_connected(expected);
+    const auto result = client.encode(bytes_of("ensure recovered"));
+    CHECK_EQ(result.features.size(), 4u * 64u);
+    client.bye();
+    bool terminal = false;
+    try {
+      client.ensure_connected(expected);
+    } catch (const std::runtime_error&) {
+      terminal = true;
+    }
+    CHECK(terminal);
+    answering.join();
+  }
+
+  // A replacement that advertises a different encoder is refused, and the client remains closed
+  // until a compatible replacement can be greeted.
+  {
+    const std::string path = sock + "-ensure-mismatch";
+    FakePeer peer(path);
+    nlohmann::json initial = good_hello();
+    initial["digest_lookup"] = true;
+    initial["encoder"]["model_id"] = "expected-model";
+    std::thread answering([&] {
+      vision::Connection first(peer.accept_one());
+      vision::Frame hello_req;
+      CHECK(first.recv(hello_req));
+      first.send_json(vision::kHelloRes, hello_req.seq, initial);
+      vision::Frame lookup;
+      CHECK(first.recv(lookup));
+      first.close();
+
+      vision::Connection second(peer.accept_one());
+      CHECK(second.recv(hello_req));
+      auto different = initial;
+      different["encoder"]["model_id"] = "different-model";
+      different["digest_lookup"] = false;
+      second.send_json(vision::kHelloRes, hello_req.seq, different);
+
+      vision::Connection third(peer.accept_one());
+      CHECK(third.recv(hello_req));
+      auto compatible = initial;
+      compatible["digest_lookup"] = false;
+      third.send_json(vision::kHelloRes, hello_req.seq, compatible);
+      vision::Frame bye;
+      CHECK(third.recv(bye));
+      CHECK_EQ(int(bye.kind), int(vision::kBye));
+    });
+    vision::SidecarClient client(path);
+    const auto expected = client.handshake();
+    bool failed = false;
+    try {
+      (void)client.encode(bytes_of("ensure mismatch failure"));
+    } catch (const std::exception&) {
+      failed = true;
+    }
+    CHECK(failed);
+    bool refused = false;
+    try {
+      client.ensure_connected(expected);
+    } catch (const vision::ProtocolError&) {
+      refused = true;
+    }
+    CHECK(refused);
+    // A rejected replacement leaves the client closed, so a later compatible peer can recover it.
+    client.ensure_connected(expected);
+    client.bye();
+    answering.join();
+  }
+
   // A daemon that died: ping says so, encode says so, and the one that comes back answers again.
   int dstat = 0;
   CHECK(kill(daemon, SIGKILL) == 0);

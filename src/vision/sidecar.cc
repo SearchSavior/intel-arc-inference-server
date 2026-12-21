@@ -44,6 +44,42 @@ std::string socket_dir() {
   return dir;
 }
 
+enum class SocketState { Missing, Dead, Live, Unknown };
+
+// Never unlink a pathname merely because our child is gone. A replacement may already be listening
+// there. Only a socket which refuses a connection (or has disappeared) is stale and removable.
+SocketState socket_state(const std::string& path) {
+  struct stat st{};
+  if (::lstat(path.c_str(), &st) != 0)
+    return errno == ENOENT ? SocketState::Missing : SocketState::Unknown;
+  if (!S_ISSOCK(st.st_mode)) return SocketState::Unknown;
+  try {
+    Connection probe(Connection::connect_to(path));
+    probe.close();
+    return SocketState::Live;
+  } catch (const std::system_error& e) {
+    const int why = e.code().value();
+    if (why == ECONNREFUSED || why == ENOENT) return SocketState::Dead;
+    return SocketState::Unknown;
+  } catch (...) {
+    return SocketState::Unknown;
+  }
+}
+
+bool remove_stale_socket(const std::string& path, dev_t expected_dev, ino_t expected_ino) {
+  if (expected_ino == 0) return false;
+  struct stat before {};
+  if (::lstat(path.c_str(), &before) != 0 || before.st_dev != expected_dev || before.st_ino != expected_ino)
+    return false;
+  if (socket_state(path) != SocketState::Dead) return false;
+  // The pathname may have been replaced while the probe was in flight. Check the inode again before
+  // taking it away; a live replacement is never our stale socket.
+  struct stat after {};
+  if (::lstat(path.c_str(), &after) != 0 || after.st_dev != expected_dev || after.st_ino != expected_ino)
+    return false;
+  return ::unlink(path.c_str()) == 0 || errno == ENOENT;
+}
+
 }  // namespace
 
 pid_t spawn_daemon(const std::vector<std::string>& argv) {
@@ -63,45 +99,18 @@ pid_t spawn_daemon(const std::vector<std::string>& argv) {
 Sidecar Sidecar::open(const SidecarSpec& spec) {
   Sidecar s;
   if (spec.socket == "on") {
-    std::string binary = spec.binary.empty() ? exe_dir() + "/b70-visiond" : spec.binary;
-    if (::access(binary.c_str(), X_OK) != 0)
-      throw std::runtime_error("vision: no runnable b70-visiond at '" + binary +
+    s.owned_ = true;
+    s.spec_ = spec;
+    if (s.spec_.binary.empty()) s.spec_.binary = exe_dir() + "/b70-visiond";
+    if (::access(s.spec_.binary.c_str(), X_OK) != 0)
+      throw std::runtime_error("vision: no runnable b70-visiond at '" + s.spec_.binary +
                                "' - build/install it, or name a daemon already listening by its socket path");
     s.path_ = socket_dir() + "/b70-visiond-" + std::to_string(::getpid()) + ".sock";
-    std::vector<std::string> args{binary, "--socket", s.path_};
-    if (spec.device) args.insert(args.end(), {"--device", std::to_string(*spec.device)});
-    args.insert(args.end(), spec.extra_args.begin(), spec.extra_args.end());
-    s.child_ = spawn_daemon(args);
+    s.start();
     try {
-      // Greet once it binds: taking the card can take seconds (the driver's own init under load), but
-      // a dead child is known between two tries - and its startup line, one line above ours in the
-      // same stderr, has already named the reason (an out-of-range device quotes the visible count).
-      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-      for (;;) {
-        try {
-          s.client_ = std::make_unique<SidecarClient>(s.path_);
-          break;
-        } catch (const std::system_error& e) {
-          // Only the answers that mean "not listening yet" retry: no file at the path, or a bound
-          // path nobody accepts on. Anything else - a path the user cannot read, no descriptor
-          // free - is a failure of the arrangement, not of timing, and says so now rather than
-          // after the whole budget spent on a daemon that will never bind.
-          const int why = e.code().value();
-          if (why != ENOENT && why != ECONNREFUSED) throw;
-        }
-        if (::waitpid(s.child_, nullptr, WNOHANG) == s.child_) {
-          s.child_ = -1;   // reaped; there is nothing left to stop
-          ::unlink(s.path_.c_str());
-          throw std::runtime_error("vision: b70-visiond died before its greeting (its line above names the reason)");
-        }
-        if (std::chrono::steady_clock::now() > deadline) {
-          s.stop();   // it holds our socket and answers nobody we can reach: stop waiting on it
-          throw std::runtime_error("vision: b70-visiond did not greet within a minute of being started");
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-      }
+      s.client_ = std::make_unique<SidecarClient>(s.path_);
     } catch (...) {
-      s.stop();   // a greeting refused or mismatched still leaves our daemon behind unless stop() takes it
+      s.stop();
       throw;
     }
   } else {
@@ -115,47 +124,212 @@ Sidecar Sidecar::open(const SidecarSpec& spec) {
   return s;
 }
 
-Sidecar::Sidecar(Sidecar&& other) noexcept
-    : client_(std::move(other.client_)), path_(std::move(other.path_)), child_(other.child_) {
-  other.child_ = -1;   // the moved-from object must not stop a daemon that is not its own anymore
+// Called with recovery_mu_ held during recovery, and before the object is shared during open().
+void Sidecar::start() {
+  if (child_ != -1) throw std::runtime_error("vision: an owned b70-visiond is already running");
+  if (!owned_) throw std::runtime_error("vision: cannot start an external daemon");
+  if (socket_owned_) remove_stale_socket(path_, socket_dev_, socket_ino_);
+  socket_owned_ = false;
+  socket_dev_ = socket_ino_ = 0;
+  std::vector<std::string> args{spec_.binary, "--socket", path_};
+  if (spec_.device) args.insert(args.end(), {"--device", std::to_string(*spec_.device)});
+  args.insert(args.end(), spec_.extra_args.begin(), spec_.extra_args.end());
+  child_ = spawn_daemon(args);
+  try {
+    // Taking the card can take seconds. A raw connection is not enough: SO_PEERCRED proves that
+    // this pathname belongs to the child we spawned, not to a replacement which won the race.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    for (;;) {
+      try {
+        Connection probe(Connection::connect_to(path_));
+        const pid_t peer = probe.peer_pid();
+        probe.close();
+        if (peer != child_)
+          throw std::runtime_error("vision: socket path " + path_ + " is owned by another daemon");
+        struct stat bound {};
+        if (::lstat(path_.c_str(), &bound) != 0)
+          throw std::system_error(errno, std::system_category(), "vision: stat spawned socket");
+        socket_dev_ = bound.st_dev;
+        socket_ino_ = bound.st_ino;
+        socket_owned_ = true;
+        break;
+      } catch (const std::system_error& e) {
+        // Only "not listening yet" is a retry. Permission and other arrangement errors are final.
+        const int why = e.code().value();
+        if (why != ENOENT && why != ECONNREFUSED) throw;
+      }
+
+      pid_t answer;
+      do {
+        answer = ::waitpid(child_, nullptr, WNOHANG);
+      } while (answer == -1 && errno == EINTR);
+      if (answer == child_) {
+        child_ = -1;
+        socket_owned_ = false;
+        if (socket_owned_) remove_stale_socket(path_, socket_dev_, socket_ino_);
+        throw std::runtime_error("vision: b70-visiond died before its greeting (its line above names the reason)");
+      }
+      if (answer == -1 && errno == ECHILD) {
+        child_ = -1;
+        owned_ = false;
+        socket_owned_ = false;
+        throw std::runtime_error("vision: b70-visiond was collected before its greeting");
+      }
+      if (answer == -1) throw std::system_error(errno, std::system_category(), "vision: waitpid b70-visiond");
+      if (std::chrono::steady_clock::now() > deadline)
+        throw std::runtime_error("vision: b70-visiond did not greet within a minute of being started");
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+  } catch (...) {
+    // Do not call stop(): its mutex is already held when start() is called from ensure_connected().
+    stop_unlocked();
+    throw;
+  }
 }
 
-Sidecar::~Sidecar() {
-  stop();
+void Sidecar::ensure_connected(const Handshake& expected) {
+  std::unique_lock<std::mutex> recovery(recovery_mu_);
+  if (!owned_) {
+    // An external daemon is left to its launcher. Do not hold the ownership lock while the client
+    // waits for active image requests.
+    recovery.unlock();
+    client_->ensure_connected(expected);
+    return;
+  }
+
+  bool invalidated = false;
+  if (child_ != -1) {
+    pid_t answer;
+    do {
+      answer = ::waitpid(child_, nullptr, WNOHANG);
+    } while (answer == -1 && errno == EINTR);
+    if (answer == child_) {
+      child_ = -1;
+      invalidated = true;
+      const bool had_socket = socket_owned_;
+      const dev_t old_dev = socket_dev_;
+      const ino_t old_ino = socket_ino_;
+      socket_owned_ = false;
+      socket_dev_ = socket_ino_ = 0;
+      // Our child is gone, but a replacement may have claimed its pathname since. Never unlink a
+      // live replacement; from this point the pathname is external and the launcher owns it.
+      const auto state = socket_state(path_);
+      if (state == SocketState::Live) {
+        owned_ = false;
+      } else if (state == SocketState::Unknown) {
+        throw std::runtime_error("vision: cannot verify the socket path " + path_);
+      } else if (had_socket) {
+        remove_stale_socket(path_, old_dev, old_ino);
+      }
+    } else if (answer == -1 && errno == ECHILD) {
+      // The child was collected behind our back. Do not signal a reused pid or remove its path.
+      child_ = -1;
+      owned_ = false;
+      socket_owned_ = false;
+      invalidated = true;
+    } else if (answer == -1) {
+      throw std::system_error(errno, std::system_category(), "vision: waitpid b70-visiond");
+    }
+  }
+
+  if (!owned_) {
+    recovery.unlock();
+    // The old owned streams are invalid even though this object no longer owns the endpoint.
+    client_->ensure_connected(expected, invalidated);
+    return;
+  }
+  if (child_ == -1) {
+    start();
+    invalidated = true;
+  }
+  // A respawn invalidates every old stream even if the client has not observed the failure yet.
+  // Keep recovery_mu_ through the reconnect so another image request cannot respawn or encode
+  // against the old streams while this replacement is being greeted.
+  client_->ensure_connected(expected, invalidated);
 }
+
+Sidecar::Sidecar(Sidecar&& other) noexcept
+    : client_(std::move(other.client_)), path_(std::move(other.path_)), child_(other.child_),
+      spec_(std::move(other.spec_)), owned_(other.owned_), socket_owned_(other.socket_owned_),
+      socket_dev_(other.socket_dev_), socket_ino_(other.socket_ino_) {
+  other.child_ = -1;   // the moved-from object must not stop a daemon that is not its own anymore
+  other.owned_ = false;
+  other.socket_owned_ = false;
+  other.socket_dev_ = other.socket_ino_ = 0;
+}
+
+Sidecar::~Sidecar() { stop(); }
 
 void Sidecar::stop() {
-  if (child_ == -1) return;   // a daemon named by its socket path is not ours to stop - nor its socket to remove
+  std::lock_guard<std::mutex> recovery(recovery_mu_);
+  stop_unlocked();
+}
+
+void Sidecar::stop_unlocked() {
+  if (!owned_) {
+    socket_owned_ = false;
+    return;   // a daemon named by its socket path is not ours to stop - nor its socket to remove
+  }
+  if (child_ == -1) {
+    // A failed start can leave a stale socket. Remove it only after proving that nobody is listening;
+    // a live replacement belongs to its launcher, not to this object.
+    if (owned_ && socket_owned_) {
+      const auto state = socket_state(path_);
+      if (state == SocketState::Live || state == SocketState::Unknown) owned_ = false;
+      else remove_stale_socket(path_, socket_dev_, socket_ino_);
+    }
+    socket_owned_ = false;
+    socket_dev_ = socket_ino_ = 0;
+    return;
+  }
+
   // SIGTERM's default action ends the daemon - but the wait is bounded at both stages, so a daemon
   // that traps the signal or is slow in the driver's teardown cannot hang the server's own exit:
   // five seconds on TERM, then SIGKILL, and past that only a task stuck in the kernel can still
-  // answer nothing - which is no longer ours to reap. Every answer counts: the child or ECHILD
-  // says it is gone, and a number we no longer own gets no signal - a reused pid belongs to
-  // somebody else - and no unlink: if ECHILD found it still running, its socket is that
-  // daemon's to keep. EINTR (another child dying) and 0 just mean: ask again.
+  // answer nothing. Every answer counts: the child or ECHILD says it is gone, and a number we no
+  // longer own gets no signal - a reused pid belongs to somebody else - and no unlink.
+  const pid_t child = child_;
   auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
   bool signalled = false, killed = false;
   for (;;) {
-    const pid_t answer = ::waitpid(child_, nullptr, WNOHANG);
-    if (answer == child_) break;   // ours to end, and ended
-    if (answer == -1 && errno == ECHILD) {
-      child_ = -1;   // reaped behind our back: never ours again - no signal, and the path is the daemon's
+    pid_t answer;
+    do {
+      answer = ::waitpid(child, nullptr, WNOHANG);
+    } while (answer == -1 && errno == EINTR);
+    if (answer == child) break;
+    if (answer == -1) {
+      // ECHILD and every other waitpid error mean we cannot prove ownership of this pid or path.
+      child_ = -1;
+      owned_ = false;
+      socket_owned_ = false;
       return;
     }
-    if (!signalled && answer == 0) {
-      ::kill(child_, SIGTERM);
+    if (!signalled) {
+      ::kill(child, SIGTERM);
       signalled = true;
     }
     if (std::chrono::steady_clock::now() > deadline) {
-      if (killed) break;
-      ::kill(child_, SIGKILL);
+      if (killed) {
+        // An uninterruptible child is no longer ours to reap or whose path we may remove.
+        child_ = -1;
+        owned_ = false;
+        socket_owned_ = false;
+        return;
+      }
+      ::kill(child, SIGKILL);
       killed = true;
       deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
   child_ = -1;
-  ::unlink(path_.c_str());   // a signal-killed daemon never unlinks its own socket file
+  if (owned_ && socket_owned_) {
+    const auto state = socket_state(path_);
+    if (state == SocketState::Live || state == SocketState::Unknown) owned_ = false;
+    else remove_stale_socket(path_, socket_dev_, socket_ino_);
+  }
+  socket_owned_ = false;
+  socket_dev_ = socket_ino_ = 0;
 }
 
 }  // namespace vision

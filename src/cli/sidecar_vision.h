@@ -16,28 +16,82 @@
 // run() moves them to the base, which owns the tracked allocation. Nothing is ever re-sent: an
 // image the base kept comes back from its own cache and none of the three steps runs.
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "cli/vision_side.h"   // VisionSide::max_patches and config, the sizing header() shares
 #include "server/images.h"
-#include "vision/client.h"
+#include "vision/sidecar.h"
 #include "vision/image.h"
 
 namespace cli {
 
+// The capabilities a real tower for `snapshot` must advertise with the effective processor bounds `cfg`.
+inline vision::Capabilities expected_sidecar_capabilities(const std::string& snapshot,
+                                                           const vision::ProcessorConfig& cfg) {
+  vision::Capabilities c;
+  c.name = "qwen-vit";
+  c.hidden = tower_desc_for_processor(snapshot, cfg).out_hidden;
+  c.merge = cfg.merge;
+  c.max_tokens = VisionSide::max_patches(cfg) / (cfg.merge * cfg.merge);
+  c.patch = cfg.patch;
+  c.temporal_patch = cfg.temporal_patch;
+  c.model_id = vision::snapshot_identity(snapshot);
+  c.processor_id = vision::processor_identity(cfg);
+  return c;
+}
+
+// Refuse a pairing before any image is encoded. The optional identity fields are required for a real
+// --vision sidecar, although older peers may still omit them when speaking the protocol to a test client.
+inline void check_sidecar_handshake(const vision::Handshake& actual, const vision::Capabilities& expected,
+                                    const std::string& socket) {
+  auto refuse = [&](const std::string& why) {
+    throw std::runtime_error("--vision-sidecar: the daemon on " + socket + " " + why);
+  };
+  if (actual.protocol != vision::kProtocol)
+    refuse("speaks protocol " + std::to_string(actual.protocol) + " instead of " + std::to_string(vision::kProtocol));
+  if (actual.encoder.name == "fake")
+    refuse("answers with the stand-in encoder: start it with --model the release whose tower to load (or let "
+           "--vision-sidecar on start it beside this server)");
+  if (actual.encoder.name != expected.name)
+    refuse("answers with encoder '" + actual.encoder.name + "' instead of '" + expected.name + "'");
+  if (actual.encoder.patch == 0 || actual.encoder.temporal_patch == 0 || actual.encoder.model_id.empty() ||
+      actual.encoder.processor_id.empty())
+    refuse("does not advertise complete model/processor identity; restart it with the current b70-visiond");
+  if (actual.encoder.hidden != expected.hidden)
+    refuse("writes image rows " + std::to_string(actual.encoder.hidden) + " wide; expected " +
+           std::to_string(expected.hidden));
+  if (actual.encoder.merge != expected.merge)
+    refuse("merges patches " + std::to_string(actual.encoder.merge) + " by " + std::to_string(actual.encoder.merge) +
+           "; expected " + std::to_string(expected.merge) + " by " + std::to_string(expected.merge));
+  if (actual.encoder.patch != expected.patch)
+    refuse("uses patch size " + std::to_string(actual.encoder.patch) + "; expected " + std::to_string(expected.patch));
+  if (actual.encoder.temporal_patch != expected.temporal_patch)
+    refuse("uses temporal patch size " + std::to_string(actual.encoder.temporal_patch) + "; expected " +
+           std::to_string(expected.temporal_patch));
+  if (actual.encoder.max_tokens != expected.max_tokens)
+    refuse("caps an image at " + std::to_string(actual.encoder.max_tokens) + " tokens; expected " +
+           std::to_string(expected.max_tokens));
+  if (actual.encoder.model_id != expected.model_id)
+    refuse("loaded a different model snapshot");
+  if (actual.encoder.processor_id != expected.processor_id)
+    refuse("uses a different image processor or pixel bounds");
+}
+
 class SidecarVisionSide : public server::VisionIface {
  public:
-  // `client`: the greeted sidecar whose handshake the caller has checked against the served model
+  // `sidecar`: the greeted sidecar whose handshake the caller has checked against the served model
   // (its encoder is a tower of the snapshot's width and merge side, not the stand-in).
   // `cfg`: the served snapshot's processor config with the --vision-max/min-pixels bounds
   // applied (VisionSide::config) - header() sizes images with it exactly as the in-process side
   // does, and decode() forwards its bounds to every daemon encode.
   // The chat client sends the whole history every turn: the base64 comes off here, and the encode
   // replays from the daemon's feature cache - a local socket round trip is all an image seen costs.
-  SidecarVisionSide(vision::SidecarClient& client, uint32_t image_token_id, vision::ProcessorConfig cfg)
-      : client_(client), pad_(image_token_id), cfg_(cfg) {}
+  SidecarVisionSide(vision::Sidecar& sidecar, uint32_t image_token_id, vision::ProcessorConfig cfg,
+                    const vision::Handshake& expected)
+      : sidecar_(sidecar), pad_(image_token_id), cfg_(cfg), expected_(expected) {}
 
   uint32_t pad_id() const override { return pad_; }
   uint32_t merge() const override { return cfg_.merge; }
@@ -60,15 +114,19 @@ class SidecarVisionSide : public server::VisionIface {
   // bounds it will not encode) arrives as SidecarRefused - the daemon's words, an
   // invalid_argument, the request's 400 like the in-process side's refusals.
   Decoded decode(const std::string& url) override {
-    vision::EncodeResult r = client_.encode(vision::decode_data_url(url), cfg_.min_pixels, cfg_.max_pixels);
+    // The request that observed the broken stream still fails. The next image request reconnects once,
+    // and the replacement handshake must retain the protocol and encoder identity accepted at startup.
+    sidecar_.ensure_connected(expected_);
+    vision::EncodeResult r = sidecar_.client().encode(vision::decode_data_url(url), cfg_.min_pixels, cfg_.max_pixels);
     return {{r.grid_t, r.grid_h, r.grid_w, r.digest, nullptr}, {}, std::move(r.features)};
   }
   std::vector<uint16_t> run(Decoded& d) override { return std::move(d.features); }
 
  private:
-  vision::SidecarClient& client_;
+  vision::Sidecar& sidecar_;
   uint32_t pad_;
   vision::ProcessorConfig cfg_;
+  vision::Handshake expected_;
 };
 
 }  // namespace cli

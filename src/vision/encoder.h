@@ -18,15 +18,22 @@ namespace vision {
 static_assert(std::endian::native == std::endian::little,
               "vision feature rows require a little-endian host");
 
-// What the encoder answers at the handshake: its name, and the two numbers the caller needs to lay
-// out the prompt around an image - `hidden` (the width of a feature row, bf16 words) and `merge`
-// (the patch merger's side: a grid_t x grid_h x grid_w patch grid yields grid_t*grid_h*grid_w / merge^2
-// feature rows). `max_tokens` is the biggest one image may reach, 0 for an encoder that sizes nothing.
+// What the encoder answers at the handshake: its name, and the numbers the caller needs to lay out
+// the prompt around an image - `hidden` (the width of a feature row, bf16 words), `merge` (the patch
+// merger's side), and `max_tokens` (the biggest one image may reach, 0 for an encoder that sizes nothing).
+// `patch` and `temporal_patch` name the preprocessing grid. `model_id` and `processor_id` are SHA-256
+// identities of the snapshot and the effective ProcessorConfig; the stand-in and older peers leave them
+// empty or zero. The fields are optional on the wire so an older peer keeps speaking protocol v1.
 struct Capabilities {
   std::string name;
   uint32_t hidden = 0;
   uint32_t merge = 0;
   uint32_t max_tokens = 0;
+  uint32_t patch = 0;
+  uint32_t temporal_patch = 0;
+  std::string model_id;
+  std::string processor_id;
+  bool operator==(const Capabilities&) const = default;
 };
 
 // The client-facing result owns its rows. SidecarClient receives the body directly into this vector.
