@@ -41,30 +41,94 @@ own greedy sets on one card (the bf16 releases loaded as int8, the same text) it
 calls against 3.06 and 3.28 on a 12k agentic session against 2.64; code, prose and plain 4k / 32k continuations are
 level.
 
-Several requests at once. BetterBench's concurrency sweep sends 48 requests at each level, at most N at a time. The
-total is all their ids over the level's wall time. The server runs with `--max-num-seqs` set to the largest N in the
-row. Total t/s at each level:
+Several requests at once, in three lanes. The server runs with `--max-num-seqs` set to the largest N in the row and
+the drafter on (`--spec auto`). One run a level, and every answer was read: none loops.
 
-| setup | profile | 1 request | 2 requests | 4 requests | 8 requests |
-|---|---|---:|---:|---:|---:|
-| one card | standard | 278 | 338 | 426 | |
-| two cards `tp` | standard | 319 | 399 | 485 | 577 |
-| two cards `replica` | standard | 274 | 506 | 572 | **750** |
-| two cards `replica` | greedy | 260 | 476 | 501 | **631** |
+**BetterBench, greedy.** Its corpus (29 prompts in 8 categories), 48 requests a level sent at most N at a time,
+temperature 0. The total is all their ids over the level's wall time, in t/s. Each row runs `--max-num-seqs 8
+--kv-cache int8` (Flash-Next also `--n-gram-location ssd --weights-cache`), levels 1 and 8 on one load after a warm-up
+sweep on the same load, with the CPU queue idle:
 
-The standard rows are the current build's, each cell the faster of two runs of it (the attention, PLE and indexer
-over every request in one launch lifted 4 requests on one card and every `tp` level); each request at the top level
-gets a median 129 t/s on one card (4 requests), 71 on `tp` and 124 on `replica` (8). The greedy row and the figures below were measured for 1.6.1: on
-`replica` with 8 requests, code alone writes 835 t/s in total (963 greedy) and prose 448 (484 greedy); each request
-gets about 108 t/s (121 greedy). With 2 requests on a `replica` server for 2 the total is 449 (499 greedy), code 606
-and prose 317.
+| setup | 1 request | 8 requests |
+|---|---:|---:|
+| Qwen4-35B-A3B, one card | 301 | 592 |
+| Qwen4-35B-A3B, two cards `tp` | 344 | 627 |
+| Qwen3.8-Flash-Next, two cards `tp` | 206 | 371 |
 
-Qwen3.8-Flash-Next, two cards `tp`, DFlash 2 (`--weights-cache`, the n-gram table on the drive), t/s:
+These are the README's cells (48 of 48 requests at every level). The warm-up sweep gave 305 / 597 on one card, 338 /
+615 on `tp` and 206 / 369 on Flash-Next. Each request's median decode and the median time to its first id, by level
+(1 / 8):
+
+| setup | each request's decode t/s | first id, ms |
+|---|---|---|
+| Qwen4-35B-A3B, one card | 392 / 95 | 66 / 92 |
+| Qwen4-35B-A3B, two cards `tp` | 484 / 106 | 107 / 131 |
+| Qwen3.8-Flash-Next, two cards `tp` | 285 / 60 | 209 / 248 |
+
+No answer loops (more than 30 % of its 16-id windows seen before in it), at either level or in the warm-up. BetterBench
+tags each prompt per run, so no prompt has the same ids at 1 and at 8 requests and their texts may part: read request
+by request (`served_compare.py`), 20 of 48 requests write the same text at both levels on one card, 21 on `tp` and 38
+on Flash-Next, each at x0.22-0.23 of its one-request speed. Two runs at the same level part as often (the warm-up
+against the measured sweep, one card: 24 and 26 of 48 on the same text, x1.005 and x0.989).
+
+The `replica` row (a model copy per card, `--max-num-seqs 8`, bf16 KV) was measured for 1.11.0 over levels 1 / 2 / 4 /
+8, together with the one-card and `tp` rows of that build:
+
+| setup | 1 request | 2 requests | 4 requests | 8 requests |
+|---|---:|---:|---:|---:|
+| one card | 289 | 380 | 456 | 555 |
+| two cards `tp` | 332 | 409 | 493 | 597 |
+| two cards `replica` | 277 | 506 | 643 | **802** |
+
+Each request's median decode and first id on that build, by level (1 / 2 / 4 / 8): one card 367 / 242 / 147 / 92 and
+66 / 75 / 84 / 94 ms, `tp` 459 / 280 / 164 / 102 and 106 / 109 / 117 / 126 ms, `replica` 362 / 362 / 235 / 139 and 94 /
+97 / 130 / 158 ms.
+
+The same sweep with the bf16 KV cache (the default), one card at `--max-num-seqs 4` and `tp` at 8, gives 293 / 379 /
+465 on one card and 326 / 411 / 497 / 595 on `tp`. Request by request (`served_compare.py`), the requests that write
+the same text decode x0.985-1.020 as fast with the int8 cache on one card and x0.979-1.018 on `tp`: level.
+
+**BetterBench, standard profile (sampled).** The same corpus, requests and levels at its default sampling:
+temperature 0.7, top-p 0.95, top-k 20, no fixed seed. Total t/s:
+
+| setup | 1 request | 2 requests | 4 requests | 8 requests |
+|---|---:|---:|---:|---:|
+| one card | 254 | 324 | 387 | |
+| two cards `tp` | 261 | 309 | 364 | 413 |
+| two cards `replica` | 274 | 506 | 572 | **750** |
+
+48 of 48 requests at every level. Each request's median decode by level is 327 / 203 / 121 t/s on one card and
+336 / 192 / 116 / 71 on `tp`; the first id comes after a median 66 / 75 / 85 ms on one card and 108 / 115 / 127 / 138
+on `tp`. The `replica` row was measured on an earlier build, each cell the faster of two runs. The figures below were
+measured for 1.6.1: on `replica` with 8 requests, code alone writes 835 t/s in total (963 greedy) and prose 448 (484
+greedy); each request gets about 108 t/s (121 greedy). With 2 requests on a `replica` server for 2 the total is 449
+(499 greedy), code 606 and prose 317.
+
+**Own concurrency set, sampled T 1.0.** The repository's prose, code and cjk prompts (`tests/golden/prompts`) and its
+36 tool-call requests (`tests/golden/toolcall-qwen4`), 39 requests of at most 256 ids, N sent together, at the
+model's own sampling settings (temperature 1.0, top-p 0.95, top-k 20) with seed 1234, levels 1 / 2 / 4 on one card
+and 1 / 2 / 4 / 8 on two. The total is all their ids over the requests' summed decode time, times N. One server load a
+setup: a warm-up pass of the set at the top level, then each level from the server's loaded state (its prefix cache
+empty). Total t/s:
+
+| setup | 1 request | 2 requests | 4 requests | 8 requests |
+|---|---:|---:|---:|---:|
+| one card | 247 | 363 | 498 | |
+| two cards `tp` | 296 | 444 | 592 | 680 |
+
+At every level 30 of the 36 tool-call requests end in a tool call. Greedy on the same set, measured on an earlier build
+(one load a level, after a warm-up run), the totals were 324 / 507 / 665 on one card and 380 / 575 / 766 / 835 on
+`tp`.
+
+Qwen3.8-Flash-Next, two cards `tp`, DFlash 2 (`--weights-cache`, the n-gram table on the drive), t/s. The int3 rows are
+the int3-experts export on the current build (58 of its 160 standard requests stop at the prompt's `max_tokens`); the
+int4 rows are the W4A16 export on an earlier build:
 
 | setup | profile | weighted | code | file_edit | json | reasoning | summarization | prose | chat | math |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| two cards `tp`, DFlash 2 | standard | 160 | 215 | 192 | 185 | 109 | 112 | 105 | 108 | 206 |
-| two cards `tp`, DFlash 2 | greedy | **147** | **190** | **178** | **170** | **102** | **105** | **104** | 97 | **188** |
+| two cards `tp`, DFlash 2, int3 experts | standard | **256** | **308** | **308** | **348** | **183** | **215** | **147** | **225** | **315** |
+| two cards `tp`, DFlash 2, int4 | standard | 160 | 215 | 192 | 185 | 109 | 112 | 105 | 108 | 206 |
+| two cards `tp`, DFlash 2, int4 | greedy | 147 | 190 | 178 | 170 | 102 | 105 | 104 | 97 | 188 |
 
 The README's projected PCIe 5.0 + DDR5 + AVX-512 row applies the `tp` shares below to these: decode x1.07-1.15, the
 prompt pass x1.05-1.13.
@@ -124,12 +188,15 @@ The prompt pass alone (`b70-decode`: no drafter, no prefix cache), t/s:
 
 | setup | 4k-token prompt | 32k-token prompt | 128k-token prompt |
 |---|---:|---:|---:|
-| two cards `tp` | 4,833 | 6,754 | 5,434 |
-| two cards `tp`, int8 prompt pass + int8 KV | **5,704** | **7,578** | 5,815 |
+| two cards `tp`, int3 experts | 5,882 | 6,261 | |
+| two cards `tp`, int3 experts, int8 prompt pass + int8 KV | **6,592** | 7,357 | |
+| two cards `tp`, int4 | 4,833 | 6,754 | 5,434 |
+| two cards `tp`, int4, int8 prompt pass + int8 KV | 5,704 | **7,578** | 5,815 |
 | two cards `tp`, PCIe 5.0 x16 + DDR5 (projected) | - | ~7,600-8,200 `l0-int8` | |
 
-The 4k and 32k figures are the current build's (`b70-decode --bench --prefill-length 4096,32768`); the 128k column
-predates them.
+The int3 rows are the current build's (`b70-decode --bench --prefill-length 4096,32768 --max-len 33280`); at 32k they
+run in 4096-row chunks where the int4 export takes 8192 (the wider scratch would move int3 experts off the cards). The
+int4 rows and the 128k column are an earlier build's.
 
 A short prompt (38-61 tokens, cold) gets its first token in 0.15-0.19 s on `tp`
 
@@ -592,6 +659,25 @@ cheaper (`qwen4_dflash_rounds`, 4k prompt, int8 cache), ms:
 
 Plain decode, t/s: Qwen4-35B-A3B one card 149.1 before and 149.6 after, Qwen3.8-Flash-Next `tp` 80.8 and 81.2.
 
+## Arc Pro B60
+
+Measured by a contributor on their Arc Pro B60 (one card, a 64 GB host), not on the owner's workstation: Qwen4-35B-A3B
+with DFlash 2 (up to 7 drafts a round), a 131,072-token context, the int8 KV cache, 2048-row prompt chunks,
+`--n-gram-location ram`, thinking off. The prompt pass is `--prefill-backend l0-int8` unless a row says `l0`.
+
+| What | Result |
+|---|---|
+| Decode, prose | 126-160 t/s |
+| Decode, code | 266-280 t/s |
+| Decode at a 64k context | 112-175 t/s |
+| Plain decode, no drafter | 116 t/s |
+| Prompt, 4k (`b70-decode`) | 6,300 t/s, 0.65 s; 17 % over `l0` |
+| Prompt, 16k | 5,500 t/s, 2.9 s |
+| Prompt, 64k | 5,200 t/s, 12.3 s |
+| Prompt, 110k, `l0` | 4,500 t/s, 24 s |
+| Time to first token, short prompt | 0.07-0.12 s |
+| VRAM | 21.05 of 23.91 GiB: all 10,240 experts resident, none in host memory; `l0-int8`'s int8 mixer slabs 1.28 GB |
+
 ## Reproducing these numbers
 
 Start the server for the row, wait until `GET /health` answers 200, then run the clients one after the other, nothing
@@ -657,7 +743,7 @@ host with one B70):
 | Qwen3.8-27B, one card | `urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ --parallel 1 --spec dflash --draft-model urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound` | `b70-decode` as above |
 | Qwen3.8-27B, two cards `tp` | the same with `--parallel tp` | `b70-decode` with `--parallel tp` |
 | Qwen3.8-27B, two cards `tp`, 8 requests, MTP | `urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ --parallel tp --max-num-seqs 8` | - |
-| Qwen3.8-Flash-Next, two cards `tp` | `urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ --parallel tp --n-gram-location ssd --weights-cache <DIR>` | `b70-decode` with `--parallel tp --weights-cache <DIR>` (the cell: 32k) |
+| Qwen3.8-Flash-Next, two cards `tp` | `urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ --parallel tp --n-gram-location ssd --weights-cache <DIR>` | `b70-decode` with `--parallel tp --weights-cache <DIR>` (the cell: 32k) |
 
 Everything else stays at its default: `--spec auto` (it takes the DFlash 2 drafter where one is downloaded; the
 startup line `spec: ...` names the proposer), `--max-len auto`, `--max-num-seqs 1`, `--kv-cache bf16` and

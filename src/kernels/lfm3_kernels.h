@@ -40,4 +40,24 @@ inline std::string quant_variant(unsigned K) { return name("quant", {K}); }
 inline std::string norm_quant_variant(bool sandwich, unsigned had_sg) { return name("norm_quant", {sandwich, had_sg}); }
 inline std::string sandwich_variant(unsigned had_sg, bool b16) { return name("sandwich", {had_sg, b16}); }
 
+// d1-Omni-2B's audio encoder (an LFM2 over one clip's rows) and its downsampler: hidden 768, 8 / 4 heads x 96,
+// q||k||v 1536, a causal window of 32, 3 conv taps; the downsampler's maps hold 256 channels over 128 mel bins. A clip
+// is at most kRows rows (the attention prep build's M).
+namespace audio {
+inline constexpr unsigned kRows = 7680, kHidden = 768, kQHeads = 8, kKvHeads = 4, kHd = 96;
+inline constexpr unsigned kQkvN = 1536, kWindow = 32, kTaps = 3;
+inline constexpr unsigned kMel = 128, kConvCh = 256;                  // lfm3_audio_conv's work-group is kConvCh
+inline constexpr unsigned kRpw = 16, kHpw = 2;                        // the flash: rows a sub-group, heads a work-group
+inline constexpr unsigned kG = 3;                                     // pf_res_fold / norm chunks (and the norm's WGs)
+// the 3x3 stride-2 convolutions: conv_in (one input channel, SiLU) or the depthwise ones
+inline std::string conv_variant(bool depthwise) { return name("audio_conv", {depthwise}); }
+inline std::string short_conv_variant() { return name("audio_short_conv"); }
+inline std::string attn_prep_variant() { return name("audio_attn_prep"); }
+inline std::string flash_variant() { return name("audio_flash"); }
+// pf_res_fold at 768: `fold` a linear's fp32 sums into the residual first, or the residual as it is
+inline std::string fold_variant(bool fold) { return name("audio_fold", {fold}); }
+inline std::string norm_variant() { return name("audio_norm"); }
+inline std::string ln_variant() { return name("audio_ln"); }   // the projector's LayerNorm (vis_ln)
+}  // namespace audio
+
 }  // namespace kernels::lfm3

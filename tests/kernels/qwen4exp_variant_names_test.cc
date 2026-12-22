@@ -110,6 +110,22 @@ std::set<std::string> set_bound_kv(const model::Qwen4ExpDesc& d) {
   if (!d.dense())   // the GDN step over their runs: 4 rows each, or beside the drafter one or two at 8
     for (unsigned M : {kq::kMtpVerifyRows, kq::kDfRows})
       for (unsigned n : {2u, 3u}) b.insert(kq::gdn_defer_runs_variant(M, n, sh));
+  if (kq::is_set(sh, kq::kQwen4Moe)) {   // q4m's one-card 32-row list over five to eight requests beside the drafter
+    const unsigned M = kq::kTpRows;
+    const kernels::LinearKind k = kernels::LinearKind::SmallM;
+    for (bool table : {false, true}) b.insert(kq::rows_moe_variant(M, table, sh));
+    b.insert(kq::gdn_defer_runs_variant(kq::kMtpVerifyRows, M / kq::kMtpVerifyRows, sh));
+    add({kq::embed_variant(M, sh), kq::route_variant(M, sh), kq::gated_head_q4_variant(M, sh), kq::argmax1_variant(M),
+         kq::qkvz_m_variant(M, k, sh), kq::out_m_variant(M, k, sh), kq::qkvg_m_variant(M, true, k, sh),
+         kq::lm_head_m_variant(M, true, k, sh)});
+    for (kq::HcSrc src : {kq::HcSrc::Embed, kq::HcSrc::Slices, kq::HcSrc::Y, kq::HcSrc::None})
+      b.insert(kq::hc_combine_norm_variant(M, src, kq::kHcSlicesInt4, true, sh));
+    b.insert(kq::hc_combine_norm_variant(M, kq::HcSrc::Y, 0, false, sh));   // the PLE prologue's
+    for (bool inject : {true, false}) {
+      b.insert(kq::hc_up_mix_variant(M, inject, true, sh));
+      b.insert(kq::hc_down_i8_variant(M, inject, kq::up_mix_act(M, inject, sh), sh, kq::hc_down_i8_mr(M)));
+    }
+  }
   if (!d.dense())   // one draft step over several requests (Qwen4ExpEngine::draft_rows): the head layer at a row each
     for (bool int8 : {false, true})
       for (unsigned M = 2; M <= kq::kMtpVerifyRows; ++M) add(kq::draft_rows_variants(M, int8, kernels::gemv_kind(M), sh));
@@ -130,7 +146,8 @@ model::Qwen4ExpDesc set_desc(const kq::Q4Shapes& sh) {
 }
 
 // Every name a tensor-parallel card's lists bind (bf16 and int8 KV): both ranks, the expert table or not, the CPU's
-// host-RAM half experts, decode and verify at M 1..4, the 16-row list and (q4m) the drafter's 8-row ones and 32-row one,
+// host-RAM half experts, decode and verify at M 1..4, the 16-row list and (q4m) the drafter's 8-row ones, the 32-row one
+// (q4m, Flash-Next),
 // the prompt pass at every chunk width and PLE scale form, the int8 walk.
 std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d);
 std::set<std::string> tp_bound(const model::Qwen4ExpDesc& d) {
@@ -164,8 +181,8 @@ std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d) {
       }
     for (unsigned M : {kq::kMtpVerifyRows, kq::kDfRows})   // the drafter's list over several requests' runs
       for (unsigned n : {2u, 3u}) b.insert(kq::tp_gdn_defer_runs_variant(M, n, sh));
-    if (kq::is_set(sh, kq::kQwen4Moe)) {   // q4m's 32-row list over five to eight requests
-      for (unsigned rank : {0u, 1u})
+    if (kq::is_set(sh, kq::kQwen4Moe) || kq::is_set(sh, kq::kFlashNext)) {   // the 32-row list over five to eight
+      for (unsigned rank : {0u, 1u})                                            // requests (q4m's, Flash-Next's)
         for (bool table : {false, true})
           add(kq::kv8_variants(kq::tp_wide_variants(model::q4_tp_card(d, rank), rank, table, kq::kTpRows, sh), d.kv8));
       add(kq::tp_rows_variants(sh));

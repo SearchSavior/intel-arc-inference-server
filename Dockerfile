@@ -51,6 +51,7 @@ FROM ${GCC_IMAGE} AS gcc
 
 # ---- Toolchain -----------------------------------------------------------------------------------------------------
 # Everything the build needs and none of the source: the host-test workflow builds the engine inside this stage.
+# libwebp7: the host tests decode their WebP images through it, as b70-serve does (the runtime stage installs it too).
 FROM ${UBUNTU} AS toolchain
 ARG RUST_VERSION
 # Intel's compute stack, the same packages and versions as the machine the engine is tested on, pinned by hand and moved
@@ -64,7 +65,7 @@ ARG INTEL_GMM_VERSION=22.10.2-1~26.04~ppa1
 ARG LEVEL_ZERO_VERSION=1.34.0-1~26.04~ppa1
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         software-properties-common ca-certificates curl git cmake ninja-build pkg-config python3 build-essential ccache \
-        libssl-dev \
+        libssl-dev libwebp7 \
     && add-apt-repository -y ppa:kobuk-team/intel-graphics \
     && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         libze1=${LEVEL_ZERO_VERSION} libze-dev=${LEVEL_ZERO_VERSION} \
@@ -77,16 +78,31 @@ RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-to
 ENV PATH=/root/.cargo/bin:${PATH}
 
 # ---- Builder -------------------------------------------------------------------------------------------------------
+# The kernel cache to start from: empty unless the build names one (--build-context ocloc-seed=<an ocloc cache
+# directory>, tools/ocloc_cache.py's layout, made by the same compiler on the same device for a hit).
+FROM scratch AS ocloc-seed
+
 FROM toolchain AS builder
+ARG B70_OCLOC_DEVICE=bmg-g31
 WORKDIR /opt/b70
 COPY . .
 # The kernel directory's path is compiled into the binaries, so the runtime stage keeps /opt/b70/build/kernels.
-# Every kernel is compiled fresh; ccache lives in a BuildKit cache mount, so a rebuild recompiles only changed C++.
-ENV B70_OCLOC_CACHE=0 CCACHE_DIR=/root/.cache/ccache
+# ccache and the kernel cache (tools/ocloc_cache.py) live in BuildKit cache mounts, so a rebuild recompiles only changed
+# C++ and kernels. A kernel's cache key is its compiler's identity (ocloc, libocloc and IGC: version, path, size and
+# mtime), the device, every option and every file its source can include, so an entry only ever replaces a compile
+# that would give the same binary. The seed's entries are copied in first (existing ones kept); the build prints its
+# hits and misses.
+ENV CCACHE_DIR=/root/.cache/ccache B70_OCLOC_CACHE_DIR=/root/.cache/b70-ocloc
 RUN --mount=type=cache,id=b70-ccache,target=/root/.cache/ccache \
-    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+    --mount=type=cache,id=b70-ocloc,target=/root/.cache/b70-ocloc \
+    --mount=type=bind,from=ocloc-seed,target=/opt/ocloc-seed \
+    (cp -rn /opt/ocloc-seed/?? /root/.cache/b70-ocloc/ 2>/dev/null || true) \
+    && python3 tools/ocloc_cache.py --zero-stats \
+    && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+        -DB70_OCLOC_DEVICE=${B70_OCLOC_DEVICE} \
         -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
     && cmake --build build -j"$(nproc)" \
+    && python3 tools/ocloc_cache.py --stats \
     && find build/kernels -name '*.spv' -delete   # the SPIR-V is a build step; the engine loads only the .bin files
 
 # ---- Runtime -------------------------------------------------------------------------------------------------------

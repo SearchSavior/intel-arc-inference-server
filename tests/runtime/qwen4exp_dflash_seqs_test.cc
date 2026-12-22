@@ -8,8 +8,8 @@
 // request 0 decodes. A round of request 0 held across request 1's calls (b70-serve's lone round, its commit deferred to
 // the request's next call: request 0 drafts and verifies, request 1 prefills its prompt and replays its last id, the
 // split-last one-row verify, then request 0 commits and goes on) is its rounds alone too: its commit's inputs (the
-// pending GDN rows, the wide form's commit list, the drafter session's taps) are its own. The drafter's sessions take the plan's bytes (dflash_seqs_bytes). One card (and tp beside
-// Qwen4-35B-A3B's drafter: a list a card over row cards of their own) also runs b70-serve's step of several requests (Qwen4ExpEngine / Qwen4ExpTpEngine::build_rows): both requests' blocks in one batched draft
+// pending GDN rows, the wide form's commit list, the drafter session's taps) are its own. The drafter's sessions take the plan's bytes (dflash_seqs_bytes). One card (and tp up to 8
+// requests: a list a card over row cards of their own) also runs b70-serve's step of several requests (Qwen4ExpEngine / Qwen4ExpTpEngine::build_rows): both requests' blocks in one batched draft
 // (draft_tap_rows), one verify over their rows (verify_rows), each commit, at K 3 (4 rows each, their 8-row list) and at two requests'
 // deepest K 7 (8 rows each); each request's ids are its ids alone at that K (the drafts may differ: the batched
 // draft's attention sums in another order), and its state saved after the row steps (the flush of its pending rows)
@@ -18,6 +18,9 @@
 // alone the same way; then three of them with the middle one at the deepest K (8 rows, the other two 4) against each
 // alone at its K; on tp with two groups, requests of both groups in one step (the 32-row list) at K 3 against each
 // alone, and a request idle through those steps alone against itself alone.
+// With seqs:N (N > 2) all N prompts - short completions beside long tool-call conversations - in one prefill_runs
+// call as b70-serve packs a burst (tp: passes of the scratch's rows, the run that crosses a pass cut on the 64-position
+// grid), each head after it: each request's state after its head and its rounds bitwise itself alone.
 // Then twelve rounds of all N on the row lists as b70-serve runs them (each commit of the ids a request kept deferred to
 // the next round; K 3, and K mixed 0..7), every kept logits row against the plain steps alone over the same ids.
 // Request 0's rounds alone keep at least floor=PCT % of their drafts (greedy ids stay right whatever the drafter
@@ -31,6 +34,7 @@
 #include <array>
 #include <barrier>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -470,6 +474,84 @@ int run(E& e, runtime::dflash::DFlashDrafter& d, const model::DFlashDesc& dd, lo
       }
     }
   }
+  // all N requests' prompts in one call as b70-serve packs a burst (prefill_runs; on tp passes of the scratch's rows,
+  // a run that crosses from one pass to the next cut on the 64-position grid), each head after it: short completions
+  // beside long tool-call conversations, the lengths cut to the room the scheduler leaves and to each request's share
+  // of the KV page pool (less its rounds' ids). Each request's state after its head, and its rounds, bitwise itself
+  // alone (its prompt prefilled alone, in prefill()'s own chunks)
+  if (e.seqs() > 2) {
+    constexpr bool tp = std::is_same_v<E, rq::Qwen4ExpTpEngine>;
+    const uint32_t n = e.seqs(), cap = e.model().pf_rows, passes = tp ? rq::kTpPfChunks : 1;
+    const uint32_t room = passes * cap - (passes - 1) * rq::kGdnChunk;
+    const uint32_t most = e.kv_pool_pages() ? e.kv_pool_pages() / n * runtime::kKvPage - 256 : UINT32_MAX;
+    constexpr uint32_t kLens[8] = {45, 2100, 60, 1700, 2500, 50, 1300, 2300};
+    uint64_t sum = 0;
+    for (uint32_t r = 0; r < n; ++r) sum += kLens[r % 8];
+    std::vector<Ids> ps(n);
+    for (uint32_t r = 0; r < n; ++r) {
+      const uint32_t L = std::clamp<uint32_t>(
+          uint32_t(sum > room ? kLens[r % 8] * uint64_t(room) / sum : kLens[r % 8]), 1, most);
+      const size_t at = size_t(r) * 256 % (base.size() - L);
+      ps[r].assign(base.begin() + std::ptrdiff_t(at), base.begin() + std::ptrdiff_t(at + L));
+    }
+    std::vector<typename E::PrefillRunIn> in;
+    uint32_t total = 0;
+    for (uint32_t r = 0; r < n; ++r) {
+      in.push_back({r, ps[r].data(), uint32_t(ps[r].size()), true});
+      total += uint32_t(ps[r].size());
+    }
+    uint32_t n_pass = 1, crossed = 0;
+    if constexpr (tp) {
+      std::vector<rq::TpPassRun> tr;
+      for (uint32_t r = 0; r < n; ++r) tr.push_back({0, uint32_t(ps[r].size()), 0});
+      const auto pp = rq::tp_pass_parts(tr, cap, passes);
+      n_pass = uint32_t(pp.size());
+      for (const auto& pass : pp)
+        for (const rq::TpPassPart& t : pass) crossed += t.pos != 0;
+    }
+    std::vector<std::vector<uint8_t>> st_alone(n);
+    std::vector<Run> alone_b(n), pass_b(n);
+    for (uint32_t r = 0; r < n; ++r) {
+      e.select(r);
+      e.reset();
+      e.prefill(ps[r]);
+      st_alone[r].resize(e.state_bytes());
+      e.save_state(st_alone[r].data());
+      rounds(e, alone_b[r]);
+      e.reset();
+    }
+    e.prefill_runs(in);
+    for (uint32_t r = 0; r < n; ++r) e.prefill_head(r);
+    std::vector<uint8_t> st(e.state_bytes());
+    std::vector<size_t> st_first(n, SIZE_MAX);
+    for (uint32_t r = 0; r < n; ++r) {
+      e.select(r);
+      e.save_state(st.data());
+      const auto m = std::mismatch(st.begin(), st.end(), st_alone[r].begin());
+      if (m.first != st.end()) st_first[r] = size_t(m.first - st.begin());
+      rounds(e, pass_b[r]);
+    }
+    for (uint32_t r = 0; r < n; ++r) {
+      e.select(r);
+      e.reset();
+    }
+    e.select(0);
+    std::printf("dflash seqs: all %u prompts in one call (%u rows, %u pass(es) of %u rows, %u run(s) crossing a pass)\n",
+                n, total, n_pass, cap, crossed);
+    const size_t ring_at = st.size() - d.ring_bytes();
+    for (uint32_t r = 0; r < n; ++r) {
+      const char* w = differs(pass_b[r], alone_b[r]);
+      const std::string where = st_first[r] == SIZE_MAX ? "bitwise"
+                                : "DIFFERS from byte " + std::to_string(st_first[r]) + " of " +
+                                      std::to_string(st.size()) + (st_first[r] >= ring_at ? " (the drafter's ring)" : "");
+      std::printf("dflash seqs: request %u (%zu ids) in the call of all: state after its head %s its state alone; its "
+                  "rounds %s\n", r, ps[r].size(), where.c_str(), w ? "DIFFER from itself alone" : "bitwise itself alone");
+      if (w || st_first[r] != SIZE_MAX) {
+        std::fprintf(stderr, "dflash seqs: request %u's prompt in the call of all differs from alone\n", r);
+        ++bad;
+      }
+    }
+  }
   if (e.rows_built()) {   // the step of several requests against each alone at the row lists' K
     // A request can skip drafting for consecutive shared verifies. Its committed taps must still
     // reach the ring before the next verify overwrites them.
@@ -564,7 +646,7 @@ int run(E& e, runtime::dflash::DFlashDrafter& d, const model::DFlashDesc& dd, lo
         bad += row_logits(e, ps, mixed, all, "all, K mixed 0..3");
         bad += row_logits(e, deep, mixed, all, "all at their own depths, K mixed 0..3");
         bad += row_logits(e, deep, std::vector<uint32_t>(n, 0), all, "all at K 0");
-        bad += row_logits(e, {deep[0], deep[1], deep[2], deep[3]}, {0, 2, 3, 1}, {0, 1, 2, 3}, "four, K mixed");
+        if (n >= 4) bad += row_logits(e, {deep[0], deep[1], deep[2], deep[3]}, {0, 2, 3, 1}, {0, 1, 2, 3}, "four, K mixed");
         bad += row_logits(e, {deep[0], deep[1]}, {e.rows_max_k(2), 0}, {0, 1}, "two, one at K 0");
         bad += row_logits(e, {deep[0], deep[1]}, {5, 2}, {0, 1}, "two at K 5 and 2");
         bad += row_logits(e, {deep[0], deep[1], deep[2]}, {0, e.rows_max_k(3), 1}, {0, 1, 2}, "three, K 0 / deepest / 1");
@@ -728,7 +810,7 @@ int main(int argc, char** argv) {
   if (mode == "tp") {
     rq::Qwen4ExpTpEngine e(*c0, *c1, std::move(model), s.max_len, {}, a.host_experts, &drafter.d);
     drafter.attach(e, ctx, s.max_len);
-    if (full.name == "qwen4-35b-a3b") {   // b70-serve's several requests on tp beside Qwen4-35B-A3B's drafter
+    if (rq::rows_drafter(e.model().desc)) {   // b70-serve's several requests on tp beside the batched drafter
       e.build_rows();
       CHECK(e.rows_built());
     }

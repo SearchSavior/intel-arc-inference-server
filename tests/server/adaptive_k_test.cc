@@ -408,6 +408,16 @@ void test_qwen4_rows_price() {
   namespace rq = runtime::qwen4exp;
   const rq::RowsPrice& one = rq::kRowsPriceOneCard;
   const rq::RowsPrice& tp = rq::kRowsPriceTp;
+  // Qwen3.8-Flash-Next's tp engine prices by its own table
+  model::Qwen4ExpDesc named{};
+  named.name = "qwen3.8-flash-next";
+  CHECK(&rq::rows_price_tp(named) == &rq::kRowsPriceFlashNextTp);
+  // its 32-row list priced at two .. eight requests (a step over both groups), rising with the requests
+  const rq::RowsPrice& fn = rq::kRowsPriceFlashNextTp;
+  CHECK(fn.list32[0] > fn.list16[2] && std::ranges::is_sorted(fn.list32));
+  CHECK_NEAR(rq::rows_list32_price(fn, {3, 3, 3, 3, 3}, 32), fn.list32[3] + fn.pass32, 1e-12);
+  named.name = "qwen4-35b-a3b";
+  CHECK(&rq::rows_price_tp(named) == &rq::kRowsPriceTp);
   constexpr uint32_t cap = rq::kDfRows;   // the drafter's 8-row passes
   constexpr double inf = std::numeric_limits<double>::infinity();
   // the static depth by a row group's requests, every list built: alone K 7 (its own 8-row lists), two 7 each, three
@@ -435,11 +445,16 @@ void test_qwen4_rows_price() {
   CHECK_NEAR(price1({1, 1, 1, 1}), one.list16[2] + one.pass, 1e-12);
   CHECK_NEAR(price1({0, 0, 0, 0}), one.list16[2], 1e-12);
   CHECK(price1({7, 3, 3, 3}) == inf);
-  // the int4 drafter's pass of four blocks (32 rows): every run in one pass, priced pass32 past 8 rows
+  // the int4 drafter's passes up to four blocks (32 rows): every run in one pass, priced by the 8-row blocks the runs'
+  // blocks pack into - one the 8-row pass, two pass16, more pass32
   const auto pass32 = [&](const std::vector<uint32_t>& k) { return rq::rows_group_price(one, k, true, true, 32); };
-  CHECK_NEAR(pass32({3, 3, 3, 3}), one.list16[2] + one.pass32, 1e-12);
-  CHECK_NEAR(pass32({7, 3}), one.list16[0] + one.pass32, 1e-12);
+  CHECK_NEAR(pass32({3, 3, 3, 3}), one.list16[2] + one.pass16, 1e-12);
+  CHECK_NEAR(pass32({7, 3}), one.list16[0] + one.pass16, 1e-12);
   CHECK_NEAR(pass32({1, 1, 1}), one.list16[1] + one.pass, 1e-12);
+  // (a group's 16 verify rows hold at most two 8-row blocks of drafts; tp's 32-row list over five requests three)
+  CHECK_NEAR(rq::rows_list32_price(rq::kRowsPriceTp, {3, 3, 3, 3, 3}, 32),
+             rq::kRowsPriceTp.list32[3] + rq::kRowsPriceTp.pass32, 1e-12);
+  CHECK_NEAR(pass32({2, 4, 1}), one.list84 + one.pass16, 1e-12);   // 3 + 5 in one block, 2 in the next
   // the deal: two at 0.7 keep the 8-row list, at 0.8 pay for the 16; three give the 8 rows to the likeliest; four K 3
   CHECK((server::deal_by_cost({0.7, 0.7}, {7, 7}, 16, price1) == std::vector<uint32_t>{3, 3}));
   CHECK((server::deal_by_cost({0.8, 0.8}, {7, 7}, 16, price1) == std::vector<uint32_t>{7, 7}));

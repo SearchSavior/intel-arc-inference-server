@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 #include "common/bf16.h"
+#include "common/json.h"
 #include "kernels/lfm3_kernels.h"
 #include "kernels/prefill/pf_kernels.h"
 #include "loader/lfm3_loader.h"
@@ -63,6 +64,26 @@ std::vector<uint32_t> question_spans(const Sequence& s) {
   return span;
 }
 
+void check_media(const Sequence& s, uint32_t audio_id, uint32_t hidden) {
+  const size_t C = s.ids.size();
+  size_t end = 0, rows = 0;
+  for (const runtime::PromptMedia::Rows& r : s.media) {
+    const size_t n = r.bf16.size() / hidden;
+    if (n == 0 || r.bf16.size() % hidden != 0)
+      throw std::invalid_argument("d1 pass: a media run's rows are not whole " + std::to_string(hidden) + "-wide rows");
+    if (r.at < end) throw std::invalid_argument("d1 pass: media runs overlap or are out of order");
+    if (r.at + n > C) throw std::invalid_argument("d1 pass: a media run past the sequence");
+    for (size_t i = r.at; i < r.at + n; ++i)
+      if (s.ids[i] != audio_id)
+        throw std::invalid_argument("d1 pass: a media run's row " + std::to_string(i) + " is not an <|audio|> id");
+    end = r.at + n;
+    rows += n;
+  }
+  if (size_t(std::count(s.ids.begin(), s.ids.end(), audio_id)) != rows)
+    throw std::invalid_argument("d1 pass: " + std::to_string(std::count(s.ids.begin(), s.ids.end(), audio_id)) +
+                                " <|audio|> ids and " + std::to_string(rows) + " media rows");
+}
+
 l0::Mem Pass::up(const void* p, size_t bytes) {
   l0::Mem m(ctx_, l0::MemKind::Device, bytes);
   l0::CmdList::immediate(ctx_).copy(m.ptr(), p, bytes);
@@ -80,6 +101,11 @@ Pass::Pass(l0::Context& ctx, const std::string& snapshot, bool w8a8)
   if (d_.hidden != kl::kHidden || d_.qkvg_n() != kl::kQkvN || d_.window != kl::kWindow)
     throw std::runtime_error("d1 pass: the kernels are built for d1-Omni-2B's widths");
   const loader::Lfm3Checkpoint ck(loader::resolve_snapshot(snapshot));
+  {
+    const common::json::Value cfg = loader::read_json(loader::resolve_snapshot(snapshot) + "config.json");
+    const common::json::Value* a = cfg.is_object() ? cfg.find("audio_token_id") : nullptr;
+    if (a != nullptr && a->is_number() && cfg.find("audio_encoder_config") != nullptr) audio_id_ = uint32_t(a->num());
+  }
   const uint32_t H = d_.hidden, I = d_.inter, HD = d_.head_dim;
   auto mk = [&](const void* p, size_t bytes) { return std::make_unique<l0::Mem>(up(p, bytes)); };
   std::unique_ptr<loader::Lfm3W8a8> q8;
@@ -183,10 +209,18 @@ const l0::Mem& Pass::signs(uint32_t Kq) {
 void Pass::linear(const Lin& w, const l0::Mem* x, uint32_t C, l0::Mem& out, bool silu, bool b16) {
   if (!w8a8_) {
     const GemmBatch gb{C, w.K, w.ld, 1, w.K, w.ld, silu ? 0 : w.ld, 0, 0, 0};
+    // pf_gemm_small up to C x ld = 2^20 outputs, pf_gemm past it: over the whole N with no dequant pf_gemm wins far
+    // below kPfSmallMaxRows (lfm3_kernels_test --bench-linears, card 0, us small / pf_gemm: gate||up 125 / 139 at 64
+    // rows, 246 / 140 at 128, 1706 / 484 at 1024; conv in_proj 41 / 70 at 128, 82 / 65 at 200; out_proj and down
+    // (ld 2048) small to 512 rows, 34 / 62 and 134 / 220, pf_gemm from 768, 115 / 58 and 506 / 207;
+    // q||k||v||gate alone turns at 200, 73 / 52, and keeps the small tile to 315 rows). Bitwise the same either way.
+    const uint32_t small_max = std::min(prefill::kPfSmallMaxRows, (1u << 20) / w.ld);
     if (silu)
-      prefill::gemm_l0_silu(cx_, kc_, gb, x->as<uint16_t>(), w.w->as<uint16_t>(), out.as<uint16_t>(), w.N / 2, false);
+      prefill::gemm_l0_silu(cx_, kc_, gb, x->as<uint16_t>(), w.w->as<uint16_t>(), out.as<uint16_t>(), w.N / 2, false,
+                            small_max);
     else
-      prefill::gemm_l0(cx_, kc_, gb, x->as<uint16_t>(), w.w->as<uint16_t>(), out.as<float>(), false);
+      prefill::gemm_l0(cx_, kc_, gb, x->as<uint16_t>(), w.w->as<uint16_t>(), out.as<float>(), false, false, false,
+                       small_max);
     return;
   }
   const uint32_t Mp = pad256(C), Kq = (w.K + 1023) / 1024 * 1024;
@@ -307,6 +341,10 @@ Answer Pass::run(const Sequence& s) {
   for (uint32_t id : s.ids)
     if (id >= d_.vocab) throw std::invalid_argument("d1 pass: a token id past the vocabulary");
   const std::vector<uint32_t> span = question_spans(s);
+  if (!s.media.empty()) {
+    if (audio_id_ == 0) throw std::invalid_argument("d1 pass: media rows, and " + d_.name + " has no audio encoder");
+    check_media(s, audio_id_, H);
+  }
   reserve(C);
   l0::CmdList imm = l0::CmdList::immediate(ctx_);
   imm.copy(ids_->ptr(), s.ids.data(), size_t(C) * 4);
@@ -364,6 +402,8 @@ Answer Pass::run(const Sequence& s) {
   stage("embed");
   go(kl::embed_variant(), "pf_embed_gather", 1, C, 1,
      {PtrArg(ids_->ptr()), PtrArg(embed_->ptr()), PtrArg(resid_->ptr()), arg_val(C)});
+  for (const runtime::PromptMedia::Rows& r : s.media)   // the audio rows over their runs' embedding
+    cx_.copy(resid_->as<uint16_t>() + size_t(r.at) * H, r.bf16.data(), r.bf16.size_bytes());
   stage("norm");
   if (w8a8_) {
     go(kl::norm_quant_variant(false, hsg), "pf_res_norm_quant", 1, C, 1,
