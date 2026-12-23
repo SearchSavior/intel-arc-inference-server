@@ -313,7 +313,7 @@ void case_sampling() {
     CHECK(f.engine.seen.front().presence_penalty == 0.0f && f.engine.seen.front().seen == nullptr);
   }
   {
-    Fixture f(/*kolibri=*/false);   // a Qwen-format server: Sampling{} exactly as before
+    Fixture f(/*kolibri=*/false);   // a Qwen-format server: Sampling{}
     f.script("a", 127906);
     post(f, body());
     const server::Sampling& s = f.engine.seen.front();

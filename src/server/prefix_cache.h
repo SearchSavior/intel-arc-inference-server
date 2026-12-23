@@ -46,6 +46,7 @@
 // Only such a snapshot is a restore point at len; every other one stays at <= len - 1.
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -71,8 +72,7 @@ class PrefixCache {
   using HashFn = std::function<uint64_t(uint64_t, const uint32_t*, size_t)>;
   // `kv_form`: the engine's KV cache form (EngineIface::kv_form, 0 = bf16), the
   // root of every hash chain - an entry's bytes are save_kv's host layout IN THAT FORM, so
-  // the same ids under another form are another key and never a hit. 0 leaves every hash
-  // what it was.
+  // the same ids under another form are another key and never a hit. 0 adds nothing to a hash.
   // `grid`: EngineIface::restore_grid - a snapshot the prompt pass wrote is a restore point that a prefill continues
   // from only at a multiple of it (or as a whole-prompt restore, which prefills nothing); one written with
   // `anywhere` (reserve) at any position. 1: every snapshot anywhere.
@@ -81,7 +81,7 @@ class PrefixCache {
   // `kv_bytes(n)`: the bytes save_kv writes for n positions from a block start - the engine's own
   // kv_bytes(n), which need not be n x kv_bytes(1): Qwen3.8-Flash-Next's blocks carry one compressed
   // indexer key every 4 positions (kv_bytes(1) holds none), so sizing by kv_bytes(1) x n under-allocates
-  // every entry and save_kv overruns it into the next (r34.serve, 2026-11-04). The server's constructor.
+  // an entry and save_kv would overrun it into the next. The server's constructor.
   using KvBytesFn = std::function<size_t(uint32_t)>;
   // `head_bytes`: EngineIface::head_bytes, the image a prompt-end snapshot may keep beside its state and
   // KV (0: none).
@@ -157,6 +157,14 @@ class PrefixCache {
   // Only snapshots the prompt pass wrote are restore points: one stored `anywhere` (decode wrote its last rows, or
   // --prefix-split-last's replay) never is (PrefixSession / PrefixSlots' `recompute_answers`).
   void prompt_pass_only(bool on) { prompt_pass_only_ = on; }
+  // The snapshot at `end` of ids[0:end) (0: none), as far as the store has it, counts as used now. A request path calls
+  // it with the end of the chat's system prompt and tools at every turn, also one that restores further on, so the
+  // point every new chat restores from is not evicted before the middles of chats that have moved past theirs.
+  // True when an earlier call named the same ids (the last kSystems different ones are known): only then is the
+  // snapshot worth taking, since a system prompt with a date or a folder in it comes in one chat alone.
+  bool used(const std::vector<uint32_t>& ids, uint32_t end)
+    pre(end <= ids.size());
+  static constexpr size_t kSystems = 64;
   // Unpins everything plan() and reserve() pinned; drops reserved entries never committed.
   void release();
   // an evicted session's entries - the blocks of ids[0:end) and the snapshot at `end`, as far as the store
@@ -210,6 +218,7 @@ class PrefixCache {
   std::vector<std::unique_ptr<Entry>> all_;
   std::vector<Entry*> pinned_;
   std::map<uint64_t, std::vector<Entry*>> kept_;   // keep()'s entries by handle
+  std::deque<uint64_t> systems_;                   // used()'s ids, hashed, the latest first
   uint64_t next_keep_ = 0;
   size_t used_ = 0;
   uint64_t clock_ = 0;
@@ -223,7 +232,7 @@ class PrefixCache {
   double promoted_ms_ = 0;
 };
 
-// The request path with the cache on; with budget 0 it is today's server:
+// The request path with the cache on; with budget 0 every request is a
 // reset() and a full prefill.
 class PrefixSession {
  public:
@@ -264,8 +273,12 @@ class PrefixSession {
   // no hook and the pass runs to its end.
   // `keys` (a prompt with images, server/images.h): the ids the cache matches and stores in place of `prompt`'s, which
   // the engine prefills.
+  // `system`: the ids of the prompt's start that are the chat's system prompt and tools (server::SystemEnd; 0: none).
+  // From the second chat with them on the prompt pass stores a snapshot at their end (PrefixCache::used,
+  // runtime::system_point), its own engine call up to there.
   Report begin(const std::vector<uint32_t>& prompt, bool split_last = false, bool defer_prompt_end = false,
-               const std::function<bool()>& cancelled = {}, const std::vector<uint32_t>* keys = nullptr);
+               const std::function<bool()>& cancelled = {}, const std::vector<uint32_t>* keys = nullptr,
+               uint32_t system = 0);
   // The deferred prompt-end snapshot's state and KV (nothing without one). Returns the store time in ms.
   double store_deferred();
   void fed(uint32_t id);                 // every id step() returned: its KV is written
@@ -304,7 +317,7 @@ class PrefixSession {
 const char* plan_kind_name(PrefixCache::Plan::Kind k);
 
 // the root of every hash chain (PrefixCache's `kv_form` argument) for an engine's KV form and drafter
-// (EngineIface::kv_form / drafter_key): `kv_form` itself without a drafter - every key what it was before drafters -
+// (EngineIface::kv_form / drafter_key): `kv_form` itself without a drafter -
 // and with one a mix of both, so neither a KV form nor a drafter ever restores another's bytes.
 uint64_t store_root(uint64_t kv_form, uint64_t drafter_key);
 

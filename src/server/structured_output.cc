@@ -605,6 +605,7 @@ std::string output_grammar_key(const OutputSpec& s) {
              {"strict_tools", s.out.strict_tools},
              {"calls", static_cast<int>(s.calls)},
              {"calls_allowed", s.calls_allowed},
+             {"call_required", s.call_required},
              {"starts_thinking", s.starts_thinking},
              {"opens_thinking", s.opens_thinking},
              {"eos", s.markers.eos}};
@@ -718,16 +719,24 @@ std::shared_ptr<const grammar::Grammar> output_grammar(const OutputSpec& spec) {
     g->alt(answer, {g->free({})});
   }
 
+  if (calls && spec.call_required && !spec.out.json) {
+    // the text before the required call neither ends the reply nor opens a reasoning
+    std::vector<uint32_t> stop = mk.eos;
+    stop.push_back(*mk.call_open);
+    if (mk.think_open) stop.push_back(*mk.think_open);
+    answer = g->seq({g->free(stop), g->marker({*mk.call_open}), Grammar::ref(call), Grammar::ref(answer)});
+  }
+
   std::vector<Elem> root;
+  // with a JSON answer or a required call the reasoning may not end the reply
+  std::vector<uint32_t> stop = spec.out.json || spec.call_required ? mk.eos : std::vector<uint32_t>{};
+  if (mk.think_close) stop.push_back(*mk.think_close);
   if (spec.starts_thinking && mk.think_close) {
-    // with a JSON answer the reasoning may not end the reply
-    std::vector<uint32_t> stop = spec.out.json ? mk.eos : std::vector<uint32_t>{};
-    stop.push_back(*mk.think_close);
     root = {g->free(stop), g->marker({*mk.think_close})};
   } else if (spec.opens_thinking && mk.think_open && mk.think_close) {
     const uint32_t think = g->add_rule();
     g->alt(think, {});
-    g->alt(think, {Grammar::ref(lead), g->marker({*mk.think_open}), g->free({*mk.think_close}),
+    g->alt(think, {Grammar::ref(lead), g->marker({*mk.think_open}), g->free(stop),
                    g->marker({*mk.think_close})});
     root = {Grammar::ref(think)};
   }

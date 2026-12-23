@@ -22,7 +22,7 @@
 #include "runtime/tp_engine.h"
 
 namespace {
-constexpr uint32_t kMaxLen = 16384, kGen = 64, kTail = 160;
+constexpr uint32_t kMaxLen = 16384, kGen = 64, kTail = 160, kChunk = 2048, kWideChunk = 4096;
 constexpr loader::LmHeadForm kHead = loader::LmHeadForm::Int8;
 struct Case {
   std::string name;
@@ -38,10 +38,10 @@ int gate(E& e, const std::vector<Case>& cases, const Pending& pending, const cha
   for (const Case& c : cases) {
     e.reset();
     if (tail && c.prompt.size() > kTail) {
-      e.prefill(std::vector<uint32_t>(c.prompt.begin(), c.prompt.end() - kTail));
-      e.prefill(std::vector<uint32_t>(c.prompt.end() - kTail, c.prompt.end()));
+      e.prefill(std::vector<uint32_t>(c.prompt.begin(), c.prompt.end() - kTail), kChunk);
+      e.prefill(std::vector<uint32_t>(c.prompt.end() - kTail, c.prompt.end()), kChunk);
     } else {
-      e.prefill(c.prompt);
+      e.prefill(c.prompt, kChunk);
     }
     CHECK_EQ(e.pos(), uint32_t(c.prompt.size()));
     std::vector<uint32_t> got;
@@ -79,8 +79,8 @@ int gate(E& e, const std::vector<Case>& cases, const Pending& pending, const cha
       std::printf("%s row %u: int8 %u, reference %u, f32 %s (%.2f ulp below top, near-miss bar %.0f)\n",
                   c.name.c_str(), i, got[i], c.ref[i], accepted ? "accepted" : "REJECTED", below,
                   golden::kNearMissUlp);
-      // accepted as a known divergence when the mixer linears went to bf16 on l0-int8 - 30.67
-      // ulp below the f32 top on two cards, while one card rejects 1 row there against 3 before the change.
+      // An accepted divergence of the bf16 mixer linears on l0-int8: 30.67
+      // ulp below the f32 top on two cards.
       const bool known = !accepted && c.name == "t2_explain-loader" && i == 32;
       if (known) std::printf("%s row %u: KNOWN divergence (accepted, not gated)\n", c.name.c_str(), i);
       if (!accepted)
@@ -89,7 +89,7 @@ int gate(E& e, const std::vector<Case>& cases, const Pending& pending, const cha
     }
   }
   e.reset();
-  e.prefill(cases[0].prompt);
+  e.prefill(cases[0].prompt, kChunk);
   for (uint32_t i = 0; i < kGen; ++i) {
     CHECK_EQ(pending(), first[i]);
     e.ingest({cases[0].ref[i]});
@@ -152,7 +152,26 @@ int main(int argc, char** argv) {
   // every linear's int8 slabs held for the session (the CLI holds as many as the plan leaves room for): the walk reads
   // them in place of its requant, the ids as main's
   e.set_prefill_resident_budget({SIZE_MAX, SIZE_MAX});
+  e.set_prefill_chunk_cap(kWideChunk);
   e.prepare_prefill();
+  // chunks past 2,048 rows (the attention in several launches): 6000 ids at chunk 4096 (3008 + 2992 rows) against chunk
+  // 2048, the KV and the first id bitwise
+  std::vector<uint32_t> six = golden::read_ids("tests/golden/prompts/long32k.ids");
+  six.resize(6000);
+  std::vector<uint8_t> at[2];
+  uint32_t first[2];
+  for (uint32_t i = 0; i < 2; ++i) {
+    e.reset();
+    e.prefill(six, i ? kWideChunk : kChunk);
+    l0::Mem h(d0, l0::MemKind::Host, e.kv_bytes(e.pos()));
+    e.save_kv(0, e.pos(), h.ptr());
+    at[i].assign(h.as<uint8_t>(), h.as<uint8_t>() + h.size());
+    first[i] = e.pending();
+  }
+  std::printf("chunk invariance (long32k[:6000], chunks of %u vs of %u): %s\n", kWideChunk, kChunk,
+              at[0] == at[1] && first[0] == first[1] ? "bitwise" : "DIFFERS");
+  CHECK(at[0] == at[1]);
+  CHECK_EQ(first[0], first[1]);
   return gate(e, cases, [&] {
     CHECK_EQ(e.control(0).cur_token[0], e.control(1).cur_token[0]);
     CHECK_EQ(e.control(0).pos, e.control(1).pos);

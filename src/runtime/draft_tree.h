@@ -3,8 +3,8 @@
 // 16 candidates scored with each of row j - 1's as the sender). A node is a path of candidate indices; its
 // log-probability is the sum along the path of the log-softmax over the 16 candidates of its row under its parent's
 // candidate as the sender. The tree is the `nodes` most probable nodes, best first (ties: score, row, candidate
-// index, then the path - tools/oracle/drafter_replay.py's heap order, which the replay's ids a round were measured
-// on), at most `depth` deep. List order: the walk's own chain first (rows 1..d at depth = row, the candidates the walk
+// index, then the path - tools/oracle/drafter_replay.py's heap order), at most `depth` deep. List order: the walk's own
+// chain first (rows 1..d at depth = row, the candidates the walk
 // chose - a node in the tree has its parent there, so the chain's nodes are a prefix of it), then the rest in the
 // order they were taken. A tree that is a chain is therefore the chain list exactly.
 #include <algorithm>

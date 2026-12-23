@@ -62,8 +62,7 @@ struct Picture {
 // now (the server's state, not the image's fault: its peak is charged from the header, within max_decoded_pixels).
 inline constexpr uint64_t max_decoded_pixels = 100'000'000;
 // stb_image puts no limit on a progressive JPEG's scans and each scan walks every block: a 485 KB file of 10,000 x
-// 10,000 gray pixels with 2,000 refinement scans decoded for 112 s (56 ms a scan, 100 scans 6.5 s; Pillow with
-// libjpeg-turbo 121 s). An encoder's progressive JPEG has about 10.
+// 10,000 gray pixels with 2,000 refinement scans would decode for minutes. An encoder's progressive JPEG has about 10.
 inline constexpr uint32_t max_jpeg_scans = 100;
 Image decode_image(std::span<const uint8_t> bytes);
 // WebP decodes through libwebp 1.x (libwebp.so.7), opened at run time: without it a WebP image is refused (the

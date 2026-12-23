@@ -1,5 +1,6 @@
 #include "server/chat_format.h"
 
+#include <algorithm>
 #include <format>
 #include <stdexcept>
 
@@ -197,6 +198,43 @@ std::string ToolOpener::take() {
 std::vector<std::string> tool_call_markers(const ChatFormat& format) {
   if (format.kind == ChatFormat::Kind::Inkling) return {"<|content_invoke_tool_json|>"};
   return {"<tool_call>"};
+}
+
+bool SystemEnd::opens(const ChatFormat& format, std::string_view prompt) {
+  switch (format.kind) {
+    case ChatFormat::Kind::Kolibri: return false;
+    case ChatFormat::Kind::Inkling: return prompt.starts_with("<|message_system|>");
+    default: return prompt.starts_with("<|im_start|>");
+  }
+}
+
+SystemEnd::SystemEnd(const ChatFormat& format, TokIface& tok) : inkling_(format.kind == ChatFormat::Kind::Inkling) {
+  if (format.kind == ChatFormat::Kind::Kolibri) return;
+  const std::vector<uint32_t> system = tok.encode(inkling_ ? "<|message_system|>" : "system");
+  if (system.size() != 1) return;
+  system_ = system[0];
+  const std::vector<std::string> openers =
+      inkling_ ? std::vector<std::string>{"<|message_user|>", "<|message_model|>", "<|message_tool|>"}
+               : std::vector<std::string>{"<|im_start|>"};
+  for (const std::string& marker : openers) {
+    const std::vector<uint32_t> id = tok.encode(marker);
+    if (id.size() != 1) {
+      open_.clear();
+      return;
+    }
+    open_.push_back(id[0]);
+  }
+}
+
+uint32_t SystemEnd::operator()(const std::vector<uint32_t>& ids) const {
+  uint32_t effort = 0;   // Inkling: the last system message so far
+  for (uint32_t i = 0; i < ids.size() && !open_.empty(); ++i) {
+    if (inkling_ && ids[i] == system_) effort = i;
+    if (std::find(open_.begin(), open_.end(), ids[i]) == open_.end()) continue;
+    if (inkling_) return effort;
+    if (i + 1 == ids.size() || ids[i + 1] != system_) return i;
+  }
+  return 0;
 }
 
 std::unique_ptr<OutputParser> make_output_parser(const ChatFormat& format, const std::string& prompt,

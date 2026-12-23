@@ -106,11 +106,15 @@ void CmdList::close() {
   if (grouped_ && pending_) barrier();
   ZE_CHECK(zeCommandListClose(l_));
 }
-void CmdList::host_synchronize() { ZE_CHECK(zeCommandListHostSynchronize(l_, UINT64_MAX)); }
+void CmdList::host_synchronize() {
+  const ze_result_t r = wait_in_pieces(UINT64_MAX, [&](uint64_t t) { return zeCommandListHostSynchronize(l_, t); });
+  check(r, "zeCommandListHostSynchronize");
+}
 bool CmdList::host_synchronize(uint64_t timeout_ns) {
-  const ze_result_t r = zeCommandListHostSynchronize(l_, timeout_ns);
+  const ze_result_t r = wait_in_pieces(timeout_ns, [&](uint64_t t) { return zeCommandListHostSynchronize(l_, t); });
+  overdue_.waited("zeCommandListHostSynchronize", timeout_ns, r);
   if (r == ZE_RESULT_NOT_READY) return false;
-  ZE_CHECK(r);
+  check(r, "zeCommandListHostSynchronize");
   return true;
 }
 }  // namespace l0

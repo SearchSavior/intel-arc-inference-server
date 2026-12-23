@@ -154,7 +154,7 @@ struct BatchEngineIface {
 
   // one drafter ring per slot, the draft list batching slots as the verify does:
   // speculative decoding under the scheduler. spec_k() == 0 (the default) means the scheduler calls step_batch()
-  // only, exactly as before. Otherwise step_spec(rows) runs ONE draft / verify / accept iteration over every row
+  // only. Otherwise step_spec(rows) runs ONE draft / verify / accept iteration over every row
   // (distinct slots, each with an id pending): row r drafts up to rows[r].k ids (<= spec_k(); 0 = a plain step; the
   // engine may draft fewer near max_len) from ITS SLOT'S proposer state alone - a DFlash drafter's ring per slot,
   // which no other slot's row reads or writes - verifies them, and keeps the longest acceptable prefix (greedy: the
@@ -183,14 +183,19 @@ struct BatchEngineIface {
     bool mtp_lookup = false;                                // lookup inside MTP (propose set)
     const EngineIface::DraftChoice* choose = nullptr;       // ... the request's per-step choice (server::StepK)
     const EngineIface::LookupConfirm* confirm = nullptr;    // ... confirmed entry
-    // under replica: lookup inside the card's tap drafter - EngineIface::step_drafts_or_many(*sampling, k,
-    // *propose), the serial server's lookup-inside-DFlash iteration (propose set).
+    // lookup inside the tap drafter (propose set): a row alone in its step is EngineIface::step_drafts_or_many(
+    // *sampling, k, *propose), the serial server's lookup-inside-DFlash iteration; in a step of several rows the row
+    // verifies the proposed drafts and the drafter's pass leaves it out.
     bool dflash_lookup = false;
     // with a lookup inside the proposer, where the card writes EngineIface::lookup_cap before it proposes
     // (the serial loop cuts the proposal to it).
     uint32_t* lookup_cap = nullptr;
     // Where the card writes EngineIface::drafted(k) after the row's iteration (the drafts it verified).
     uint32_t* drafted = nullptr;
+    // with dflash_lookup: the odds this request's lookup drafts are kept, each (LookupInDFlash::alpha), and where the
+    // engine writes the proposed drafts it verified when it verifies fewer (a step's drafts dealt by their odds).
+    double lookup_alpha = 1.0;
+    uint32_t* proposed = nullptr;
   };
   virtual uint32_t spec_k() { return 0; }
   virtual uint32_t verify_k() { return 0; }
@@ -206,7 +211,7 @@ struct BatchEngineIface {
   virtual uint32_t lookup_deep_k(uint32_t /*slot*/) { return 0; }
   virtual bool chooses_drafts() { return false; }
   // the 8-row budget: the most rows one step_spec may carry when `active` rows decode (each
-  // row's pending id counts one, each draft one more); 0 = no limit, every engine before slots. The scheduler clips the
+  // row's pending id counts one, each draft one more); 0 = no limit (the default). The scheduler clips the
   // rows' K to it - every row keeps its pending id, the drafts go to the longest-running requests first - and feeds
   // each request's policy the K it was given.
   virtual uint32_t row_budget(uint32_t /*active*/) { return 0; }
@@ -271,9 +276,9 @@ struct BatchEngineIface {
   // back to all of them; card_pages_free is the group's) - every card one group under pool_shared, else each its own;
   // --parallel replica of pooled engines: a group a physical card, its requests the cards.
   virtual uint32_t pool_group(uint32_t card) { return pool_shared() ? 0 : card; }
-  // Pairs of cards behind this engine that serve requests on their own (four cards: two tensor- or pipeline-parallel
+  // Pairs of cards behind this engine that serve requests on their own (four cards: two tensor-parallel
   // pairs): each pair's cards are the pool groups numbered below pairs(). The scheduler counts running requests,
-  // places new ones and queues waiting ones per pair. 1: today's one card, two cards or one pair.
+  // places new ones and queues waiting ones per pair. 1: one card, two cards or one pair.
   virtual uint32_t pairs() { return 1; }
   virtual bool take_pages(uint32_t /*slot*/, uint32_t /*upto*/) { return true; }
   // A pool that grows into the expert cache (kv_pool_ceiling(card) above card_pool_pages(card)): borrow_pages(card)
@@ -307,6 +312,11 @@ struct BatchEngineIface {
   virtual void load_state(uint32_t /*slot*/, const void*, uint32_t /*pos*/) { unsupported<int>(); }
   virtual void save_kv(uint32_t /*slot*/, uint32_t, uint32_t, void*) { unsupported<int>(); }
   virtual void load_kv(uint32_t /*slot*/, uint32_t, uint32_t, const void*) { unsupported<int>(); }
+  // Between snap_beside(true) and snap_beside(false) save_state and save_kv return with their copies to the host still
+  // running, beside the steps of the other slots; snap_beside_wait() waits for all of them. The engine waits itself
+  // before a call that changes a slot whose copies run. False: it copies within each call (the default).
+  virtual bool snap_beside(bool /*on*/) { return false; }
+  virtual void snap_beside_wait() {}
 
  private:
   template <class T>

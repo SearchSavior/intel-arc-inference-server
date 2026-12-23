@@ -36,9 +36,9 @@ bool says(const std::function<void()>& f, const char* what) {
 void check_parse() {
   cli::PipelineArgs p;
   CHECK(p.mode == cli::Parallel::Auto && !p.given());
-  // pipeline parallel was removed: both names refused with the modes that remain
-  CHECK(says([&] { cli::parse_parallel("pp", p); }, "--parallel pp was removed - use tp, replica or replica-tp"));
-  CHECK(says([&] { cli::parse_parallel("replica-pp", p); }, "--parallel replica-pp was removed"));
+  // the names of pipeline parallel are refused, with the modes there are
+  CHECK(says([&] { cli::parse_parallel("pp", p); }, "--parallel pp is not supported - use tp, replica or replica-tp"));
+  CHECK(says([&] { cli::parse_parallel("replica-pp", p); }, "--parallel replica-pp is not supported"));
   cli::parse_parallel("1", p);
   CHECK(p.mode == cli::Parallel::One && p.given());
   cli::parse_parallel("auto", p);
@@ -62,7 +62,7 @@ void check_parse() {
   CHECK(p.mode == cli::Parallel::Replica && p.replica() && p.given());
   CHECK(says([&] { cli::refuse_replica_in_decode(p); }, "--parallel replica is b70-serve's"));
   CHECK(says([] { cli::check_replica_model("LlamaForCausalLM", "llama"); },
-             "--parallel replica serves Qwen3.8 only"));
+             "--parallel replica does not run this model"));
   CHECK(says([] { cli::check_replica_model("", ""); }, "no readable config.json"));
   cli::check_replica_model("Qwen3_5ForConditionalGeneration", "Qwen3.8");     // no throw
   CHECK(says([] { cli::require_two_devices_for_replica(1); }, "--parallel replica needs two GPUs"));
@@ -126,15 +126,15 @@ void check_hardware_rule() {
   b65.eus = 160;
   b65.max_clock_mhz = 2400;
   cli::Hardware hw = cli::check_hardware({b70()}, false);
-  CHECK(hw.cards == 1 && hw.card_bytes == 32530000000ull && !hw.untested);
+  CHECK(hw.cards == 1 && hw.card_bytes == 32530000000ull && !hw.experimental);
   hw = cli::check_hardware({b70(32530000000ull), b70(32000000000ull)}, true);
-  CHECK(hw.cards == 2 && hw.card_bytes == 32000000000ull && !hw.untested);
+  CHECK(hw.cards == 2 && hw.card_bytes == 32000000000ull && !hw.experimental);
   hw = cli::check_hardware({b65}, false);
-  CHECK(hw.cards == 1 && hw.card_bytes == 32000000000ull && hw.untested);
+  CHECK(hw.cards == 1 && hw.card_bytes == 32000000000ull && !hw.experimental);
   auto smaller_b65 = b65;
   smaller_b65.memory_bytes = 31900000000ull;
   hw = cli::check_hardware({b65, smaller_b65}, true);
-  CHECK(hw.cards == 2 && hw.card_bytes == 31900000000ull && hw.untested);
+  CHECK(hw.cards == 2 && hw.card_bytes == 31900000000ull && !hw.experimental);
   CHECK(says([&] { cli::check_hardware({b65, b65}, false); }, "cannot access each other's memory"));
   CHECK(says([&] { cli::check_hardware({b70(), b65}, false); },
              "Intel Arc Pro B70 with an Intel Arc Pro B65: use one visible card"));
@@ -157,23 +157,28 @@ void check_hardware_rule() {
   g.name = "Intel(R) Graphics [0xe211]";
   g.memory_bytes = 25200000000ull;
   hw = cli::check_hardware({g}, false);
-  CHECK(hw.cards == 1 && hw.card_bytes == 25200000000ull && hw.untested);
+  CHECK(hw.cards == 1 && hw.card_bytes == 25200000000ull && !hw.experimental);
   CHECK_EQ(cli::check_hardware({g, g}, true).cards, 2u);
   CHECK(says([&] { cli::check_hardware({b70(), g}, true); },
              "Intel Arc Pro B70 with an Intel Arc Pro B60: use one visible card"));
   g.device_id = 0x56A0;
   CHECK(says([&] { cli::check_hardware({g}, false); },
-             "device id 0x56A0) is not a supported card: b70 supports the Intel Arc Pro B70, B65 and B60"));
+             "device id 0x56A0) is not a supported card: b70 supports the Intel Arc Pro B70, B65 and B60 and the D270"));
+  for (const uint32_t id : {0x674Cu, 0x6751u, 0x6756u}) {
+    g.device_id = id;
+    CHECK(cli::check_hardware({g}, false).experimental);
+  }
+  CHECK(says([&] { cli::check_hardware({b70(), g}, true); }, "Intel Arc Pro B70 with an Intel D270: use one visible card"));
   g = b70();
   g.xe_cores = 20;
   CHECK_EQ(cli::check_hardware({g}, false).cards, 1u);
   CHECK_EQ(cli::check_hardware({b70(), g}, true).cards, 2u);
-  std::printf("hardware gate: B70 and B65 pass with matching cards, B65 is untested, mixed pairs are refused, B60 is untested like the B65\n");
+  std::printf("hardware gate: B70, B65 and B60 pass with matching cards, mixed pairs are refused, the D270 is experimental\n");
 }
 }  // namespace
 
-// --max-num-seqs: tp 1..8 (one pool over both cards), replica 2..8 (2 unasked); auto with N > 1
-// is replica on two cards and one card's slots on one; 4 slots a card.
+// --max-num-seqs: tp 1..8 (one pool over both cards), replica 2..16 (2 unasked); auto with N > 1
+// is tp on two cards and one card's slots on one.
 void check_max_num_seqs() {
   cli::PipelineArgs a;
   CHECK_EQ(cli::check_max_num_seqs(a, 1, false), 1u);
@@ -192,23 +197,24 @@ void check_max_num_seqs() {
   cli::PipelineArgs rep;
   cli::parse_parallel("replica", rep);
   CHECK_EQ(cli::check_max_num_seqs(rep, 1, false), 2u);
-  CHECK_EQ(cli::check_max_num_seqs(rep, 8, true), 8u);
-  CHECK(says([&] { cli::check_max_num_seqs(rep, 9, true); }, "two cards run at most 8 requests"));
+  CHECK_EQ(cli::check_max_num_seqs(rep, 16, true), 16u);
+  CHECK(says([&] { cli::check_max_num_seqs(rep, 17, true); }, "two cards run at most 16 requests"));
   CHECK(says([&] { cli::check_max_num_seqs(rep, 1, true); }, "--parallel replica runs a request on each card"));
   // After the hardware gate.
   cli::PipelineArgs two;
   cli::resolve_max_num_seqs(two, 8, 2);
-  CHECK(two.replica());
+  CHECK(two.tp());
   cli::PipelineArgs one;
-  cli::resolve_max_num_seqs(one, 4, 1);
+  cli::resolve_max_num_seqs(one, 8, 1);
   CHECK(one.mode == cli::Parallel::One);
   cli::PipelineArgs auto1;
   cli::resolve_max_num_seqs(auto1, 1, 2);   // N = 1: --parallel auto's own choice later
   CHECK(auto1.mode == cli::Parallel::Auto);
-  CHECK(says([&] { cli::PipelineArgs x; cli::resolve_max_num_seqs(x, 5, 1); }, "one card runs at most 4 requests"));
-  CHECK(says([&] { cli::PipelineArgs x; cli::resolve_max_num_seqs(x, 9, 2); }, "two cards run at most 8 requests"));
-  CHECK(says([&] { cli::PipelineArgs x; cli::parse_parallel("1", x); cli::resolve_max_num_seqs(x, 5, 2); },
-             "--parallel replica runs up to 8 on two"));
+  CHECK(says([&] { cli::PipelineArgs x; cli::resolve_max_num_seqs(x, 9, 1); }, "one card runs at most 8 requests"));
+  CHECK(says([&] { cli::PipelineArgs x; cli::resolve_max_num_seqs(x, 9, 2); },
+             "--parallel tp runs at most 8 requests at once; --parallel replica (a model copy on each card) runs up to 16"));
+  CHECK(says([&] { cli::PipelineArgs x; cli::parse_parallel("1", x); cli::resolve_max_num_seqs(x, 9, 2); },
+             "--parallel replica runs up to 16 on two"));
   // Four cards: two pairs. auto with N > 1 is two tp pairs; replica-tp takes 1 to 16; the pair modes need four cards.
   CHECK_EQ(cli::pair_count(4), 2u);
   CHECK_EQ(cli::pair_count(2), 1u);

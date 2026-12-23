@@ -24,6 +24,7 @@ may pass 100 %). Kernels whose names this file does not know are counted under
 "other" at their activations' bytes.
 
 usage: step_budget.py <profile.out> [--model qwen4-35b-a3b] [--device 0] [--wall ms] [--experts n] [--gbs 600] [--rows M]
+                      [--requests N]   (several requests' row list, one per file: each request's own K, V and GDN state)
 
 --prompt: the prompt pass instead, from b70-decode --bench --prefill-length 4096,32768 run with B70_PREFILL_PROFILE=2
 (one card: the per-launch trace after each "pp:" line or before it; a qwen4_exp tp pair: the "tp prompt profile" table
@@ -41,7 +42,7 @@ move nothing a fused MoE would). The int8 pass (--int8) runs the dense
 linears, Inkling's experts and the full attention's scores at the int8 rate. Host gaps are the wall less the kernels'
 sum, against launches x --launch-us. The profiled run's wall carries its phase waits and events: pass the unprofiled
 run's rate (--tps 4096=10235,32768=9521, from a plain --bench) for the wall. A profile of "-" prints only the whole
-floor against --tps (Qwen3.8-27B's tp pass has no profile).
+floor against --tps.
 
 usage: step_budget.py --prompt <bench.log> --model qwen4-35b-a3b [--tp] [--int8] [--tps N=t/s,...] [--ghz 2.8]
 
@@ -90,6 +91,7 @@ MODELS = {
                            vocab=200064, group=32),
 }
 HIDDEN = HC = LOW = INTER = HEAD_DIM = IDX_DIM = IDX_HEADS = TOPB = VOCAB = GROUP = 0
+REQUESTS = 0  # --requests: the requests a several-requests row list steps (0: one list's own count, from the names)
 LIST = 2048   # the positions a QSA row attends (the 4k prompt: kernels::qwen4exp::kListMax's 2048 at most)
 DEPTH = 4096  # the positions the indexer scores (the prompt's length)
 
@@ -166,6 +168,8 @@ def launch_bytes(entry, v, rows, tp, experts):
     # steps r requests in one launch, each its own state and its M rows
     if entry in ("gdn_step",):
         gv, runs = num(r"V(\d+)", v, 48), num(r"_RUNS(\d+)", v, 1)
+        if REQUESTS and ("_RUNS" in v or "_rows_" in v):   # the requests' states, not the list's room for them
+            return "GDN core", REQUESTS * gv * 128 * 128 * 4 * 2 + rows * gv * 128 * 2 * 4
         return "GDN core", runs * (gv * 128 * 128 * 4 * 2 + M * gv * 128 * 2 * 4)
     if entry in ("prep_gated_head", "gdn_rows_prep"):
         gv = num(r"V(\d+)", v, 48)
@@ -174,7 +178,8 @@ def launch_bytes(entry, v, rows, tp, experts):
     # (--list: the positions), the prep and reduce the rows' q, k, v and partials
     if entry in ("attn_decode_v2", "attn_verify_dpas"):
         q, kv = num(r"Q(\d+)", v, 24), num(r"KV(\d+)", v, 4)
-        return "attention core", LIST * kv * HEAD_DIM * 2 * 2 + M * q * HEAD_DIM * 2 * 2
+        reqs = REQUESTS if REQUESTS and "_ROWS" in v else 1   # a row list reads each request's own K and V
+        return "attention core", reqs * LIST * kv * HEAD_DIM * 2 * 2 + M * q * HEAD_DIM * 2 * 2
     if entry in ("attn_prep", "attn_reduce_v2"):
         return "attention core", M * num(r"Q(\d+)", v, 24) * HEAD_DIM * 2 * 2
     if entry == "attn_verify_slice_merge":   # a tp card's split walk: the partial and two slices read, the partial written
@@ -193,7 +198,7 @@ def launch_bytes(entry, v, rows, tp, experts):
             return "QSA core", M * LIST * kv * (HEAD_DIM * 2 + 4) + M * 16 * HEAD_DIM * 2 * 2
         if entry == "q4_qsa_score":   # each request's int4 index keys of the depth once (a block of 4 positions: the
             # nibbles and an fp32 scale a 64-dim group); a RUNS build scores every request of the list (runs of 4 rows)
-            reqs = rows // 4 if "_RUNS" in v else 1
+            reqs = (REQUESTS or rows // 4) if "_RUNS" in v else 1
             return "QSA core", reqs * DEPTH // 4 * (IDX_DIM // 2 + IDX_DIM // 64 * 4)
         return "QSA core", M * 16 * HEAD_DIM * 2 * 2
     if "argmax" in entry:
@@ -209,20 +214,24 @@ def inkling(a):
     lines = open(a.profile).read().splitlines()
     hd, q, kv, dh, layers = 2304, 24, 8, 128, 24
     for i, l in enumerate(lines):
-        m = re.match(r"Inkling decode profile: (\d+)-row target at (\d+), (\d+) launches, ([\d.]+) ms wall", l)
-        if not m or int(m.group(1)) != (a.rows or 8):
+        m = re.match(r"Inkling (?:decode profile: |row step profile: (\d+) requests, )(\d+)-row target at (\d+), "
+                     r"(\d+) launches, ([\d.]+) ms wall", l)
+        if not m or int(m.group(2)) != (a.rows or 8) or int(m.group(1) or 0) != (a.requests or 0):
             continue
-        rows, depth, nl, wall = int(m.group(1)), int(m.group(2)), int(m.group(3)), float(m.group(4))
+        reqs = int(m.group(1) or 1)
+        rows, depth, nl, wall = int(m.group(2)), int(m.group(3)), int(m.group(4)), float(m.group(5))
         us, by, n = defaultdict(float), defaultdict(float), defaultdict(int)
         moe_mb = 0.0
-        for l2 in lines[i + 1:]:
-            e = re.match(r"Inkling %d-row experts fp[48]: .* ([\d.]+) MB of weights read" % rows, l2)
+        # one request's step prints its experts after the profile, a several-requests one just before it
+        for l2 in (lines[max(i - 2, 0):i] if a.requests else []) + lines[i + 1:]:
+            e = re.match(r"(?:Inkling|  ) ?%d-row (?:step )?experts fp[48]: .* ([\d.]+) MB (?:of weights )?read" % rows, l2)
             if e:
                 moe_mb += float(e.group(1))
                 continue
-            t = re.match(r"^\s+([\d.]+) ms\s+(\d+) launches\s+(.+)$", l2)
+            t = re.match(r"^\s+([\d.]+) ms\s+(\d+) launches\s+(?:[\d.]+ ms idle before\s+)?(.+)$", l2)
             if not t:
-                if l2.startswith("Inkling decode profile") or l2.startswith("Inkling draft profile"):
+                if l2.startswith(("Inkling decode profile", "Inkling draft profile", "Inkling row step profile",
+                                  "Inkling batched draft profile")):
                     break
                 continue
             ms, cnt, what = float(t.group(1)), int(t.group(2)), t.group(3)
@@ -233,9 +242,9 @@ def inkling(a):
             elif what.startswith("o_proj gemm"):
                 g, b = "attention linears", cnt * (q * dh * hd * 1.03 + rows * hd * 2)
             elif what.startswith("attention window kol_attn_decode"):
-                g, b = "attention core", cnt * min(depth, 1024) * kv * dh * 2 * 2
+                g, b = "attention core", cnt * reqs * min(depth, 1024) * kv * dh * 2 * 2
             elif what.startswith("attention full kol_attn_decode"):
-                g, b = "attention core", cnt * depth * kv * dh * 2 * 2
+                g, b = "attention core", cnt * reqs * depth * kv * dh * 2 * 2
             elif what.startswith("attention"):
                 g, b = "attention core", 0.0
             else:
@@ -248,7 +257,7 @@ def inkling(a):
             for g in by:
                 by[g] /= 2
         total = sum(us.values()) / 1000
-        print(f"{a.profile} (inkling-2-mini): {rows}-row target at depth {depth}, {'tp card' if a.tp else 'one card'}, floor at {a.gbs:g} GB/s "
+        print(f"{a.profile} (inkling-2-mini): {f'{reqs} requests, ' if a.requests else ''}{rows}-row target at depth {depth}, {'tp card' if a.tp else 'one card'}, floor at {a.gbs:g} GB/s "
               f"(attention: bf16 K and V of the window / the full depth)")
         print("| group | launches | MB | floor ms | measured ms | floor / measured |")
         print("|---|---|---|---|---|---|")
@@ -307,7 +316,8 @@ def span(n, cap):
 
 def prompt_work(name, n, chunk, tp, int8, routed_bits=4):
     """group -> ({dtype: FLOPs}, bytes) of an n-row prompt pass in chunks of `chunk` rows on one card (tp: a card's
-    half of the heads, experts and linears' columns; the hyper-connections, router, indexer and PLE stay whole)"""
+    half of the heads, experts and linears' columns, and half of the rows of the gated residuals, whose weights stay
+    whole; the router, indexer and PLE stay whole)"""
     m = PROMPT[name]
     t = 2 if tp else 1
     H, L, A = m["H"], m["layers"], m["attn"]
@@ -320,9 +330,10 @@ def prompt_work(name, n, chunk, tp, int8, routed_bits=4):
         f[dt] = f.get(dt, 0.0) + flops
         w[g] = (f, b + by)
 
-    def linears(g, shapes, dt, wbytes):   # shapes: (K, N, count) a row; weights once a chunk, activations in and out
-        add(g, n * sum(2 * k * c * cnt for k, c, cnt in shapes), dt,
-            chunks * sum(k * c * cnt * wbytes for k, c, cnt in shapes) + n * sum((k + c) * 2 * cnt for k, c, cnt in shapes))
+    # shapes: (K, N, count) a row; the weights once a chunk, the activations in and out
+    def linears(g, shapes, dt, wbytes, rows=n):
+        add(g, rows * sum(2 * k * c * cnt for k, c, cnt in shapes), dt,
+            chunks * sum(k * c * cnt * wbytes for k, c, cnt in shapes) + rows * sum((k + c) * 2 * cnt for k, c, cnt in shapes))
 
     def gdn(g, layers):   # a fused chunked delta rule (64-row sub-chunks): QK^T, A, the output's two terms and the state update
         gk, gv, dh = m["gk"] // t, m["gv"] // t, m["dh"]
@@ -353,7 +364,8 @@ def prompt_work(name, n, chunk, tp, int8, routed_bits=4):
         linears(g, [(H, (2 * gk * dh + 2 * gv * dh + 2 * gv) // t, G), (gv * dh // t, H, G),
                     (H, (2 * q * hd + 2 * kv * hd) // t, A), (q * hd // t, H, A)], lin, 1 if int8 else 0.5)
         linears(g, [(H, m["idxh"] * m["idxd"] + m["idxd"] + m["idxh"], A)], "bf16", 2)
-        linears(g, [(hcn, low + 16, 2 * L), (2 * low, hcn, 2 * L)], "bf16", 1)   # the HC down||inject and up GEMMs, int8 weights
+        # the HC down||inject and up GEMMs, int8 weights
+        linears(g, [(hcn, low + 16, 2 * L), (2 * low, hcn, 2 * L)], "bf16", 1, n / t)
         wb = 3.25 / 8 if routed_bits == 3 else 0.53   # a routed weight's bytes: int3 g64, or int4 g64
         add("experts", n * L * (k + 1) * 6 * H * I / t, lin,   # the int8 pass's expert GEMMs (pf_moe_i8_*) at the int8 rate
             chunks * L * (E * wb + 0.53) * 3 * H * I / t + n * L * H * 2 * 2)
@@ -363,7 +375,7 @@ def prompt_work(name, n, chunk, tp, int8, routed_bits=4):
         attention("attention core", A, m["budget"], 2, False)
         add("QSA indexer + select", 2 * m["idxh"] * m["idxd"] * span(n, n) / m["comp"] * A, "bf16",
             A * (span(n, n) / m["comp"] * 4 * 2 + n * m["budget"] * 4))
-        add("HC combine + norm", 0.0, "bf16", n * 2 * L * (2 * hcn * 2 + 2 * H * 2))
+        add("HC combine + norm", 0.0, "bf16", n / t * 2 * L * (2 * hcn * 2 + 2 * H * 2))
         add("PLE, embed", 0.0, "bf16", n * H * 2 * 4)
         add("head", 2 * H * m["vocab"] / t, "bf16", H * m["vocab"] / t)
     elif m["kind"] == "dense":
@@ -419,7 +431,7 @@ def prompt_work(name, n, chunk, tp, int8, routed_bits=4):
             n * (L * (qh * hd * 8 + qh * 16 * 8 + 2 * kvh * hd * 4) + (L - A) * 2 * kvh * hd * 2 + A * full))
         attention("attention core", L - A, m["window"], 2, False)
         attention("attention core", A, n, 1 if int8 else 2, int8)
-        add("glue (mixes, controllers, norms)", 0.0, "bf16", n * L * H * 2 * 8)
+        add("glue (mixes, controllers, norms)", 0.0, "bf16", n / t * L * H * 2 * 8)
         add("PLE, embed", 0.0, "bf16", n * H * 2)
         add("head", 2 * H * m["vocab"] / t, "bf16", H * m["vocab"] / t)
     return w
@@ -460,7 +472,7 @@ def prompt_group(model, stage, entry):
         return "GDN core"
     if entry.startswith("q4_qsa_"):
         return "QSA indexer + select"
-    if entry in ("attn_prep_kv8", "pf_attn_prep"):
+    if entry in ("attn_prep_kv8", "pf_attn_prep", "kv8_widen"):
         return "attention prep"
     if entry.startswith(("pf_flash_attn", "q4_pf_sparse_attn", "pf_attn", "attn_prep", "pf_softmax")):
         return "attention core"
@@ -468,7 +480,7 @@ def prompt_group(model, stage, entry):
         return "HC combine + norm"
     if entry.startswith(("pf_embed_gather", "q4_pf_ple", "q4_ple")):
         return "PLE, embed"
-    if entry.startswith(("pf_res_fold", "pf_res_norm", "pf_norm_finish", "pf_silu", "pf_rms")):
+    if entry.startswith(("pf_res_fold", "pf_tp_res_fold", "pf_res_norm", "pf_norm_finish", "pf_silu", "pf_rms")):
         return "norms, residual, SiLU"
     if entry.startswith(("pf_gemm", "pf_dequant", "pf_int4_slab", "kol_pf_bf16_slab", "q4_hc_slab_i8",
                          "q4_hc_up_slab_i8", "pf_quant_had", "pf_requant_rot", "pf_route_slab")):
@@ -526,7 +538,7 @@ def prompt_blocks(path):
             each = {}
             i += 1
             while i < len(lines):
-                t = re.match(r"^\s+([\d.]+) ms\s+(\d+) launches\s+(.+)$", lines[i])
+                t = re.match(r"^\s+([\d.]+) ms\s+(\d+) launches\s+(?:[\d.]+ ms idle before\s+)?(.+)$", lines[i])
                 if not t:
                     break
                 parts = t.group(3).rsplit(" ", 1)
@@ -748,10 +760,11 @@ def draft_bytes(entry, v, reqs=None):
         # by the reduce
         parts = q * (r // num(r"_P(\d+)", v, 64)) * M * (d + 2) * 4
         if entry == "df_attn_part":
-            # a request's own ring (its K and V, bf16): the batched forms (SEQS) bind four rings, eight at SEQS8 and M 64
+            # a request's own ring (its K and V, bf16): the batched forms (SEQS) bind four rings, eight at SEQS8 and M 64,
+            # sixteen at SEQS16
             rings = 1
             if "_SEQS" in v:
-                rings = 8 if v.endswith("_SEQS8") or M >= 64 else 4
+                rings = 16 if v.endswith("_SEQS16") else 8 if v.endswith("_SEQS8") or M >= 64 else 4
                 rings = min(reqs, rings) if reqs else rings
             return "attention + reduce", rings * r * kv * d * 2 * 2 + M * (q + 2 * kv) * d * 4 + parts
         return "attention + reduce", M * q * d * 4 * 2 + parts
@@ -833,6 +846,7 @@ def main():
                     help="a replayed list's launch with no work (measured 0.434-0.464 us)")
     ap.add_argument("--tp", action="store_true", help="Inkling: the profile is a tp card's (half the bytes)")
     ap.add_argument("--rows", type=int, help="the list size to read when the file holds several (default: the first)")
+    ap.add_argument("--requests", type=int, help="a several-requests row list: its requests (each its own K, V and state)")
     ap.add_argument("--prompt", action="store_true", help="the prompt pass's profile (B70_PREFILL_PROFILE=2)")
     ap.add_argument("--int8", action="store_true", help="--prompt: the run's --prefill-backend l0-int8")
     ap.add_argument("--tps", help="--prompt: the unprofiled run's rate a length, 4096=10235,32768=9521")
@@ -852,8 +866,8 @@ def main():
     if a.model == "inkling-2-mini":
         return inkling(a)
     model = use_model(a.model)
-    global LIST, DEPTH
-    LIST, DEPTH = a.list, a.depth
+    global LIST, DEPTH, REQUESTS
+    LIST, DEPTH, REQUESTS = a.list, a.depth, a.requests or 0
     lines = open(a.profile).read().splitlines()
     rx = re.compile(r"^launch (\d+)-row\s+([\d.]+) us\s+d(\d+) (\S+) (\S+) (\S+)")
     launches = [m.groups() for m in map(rx.match, lines) if m]
@@ -879,12 +893,14 @@ def main():
     qsa_layers = {l[3] for l in mine if l[4] == "q4_qsa_attn"}
     attn_layers = {l[3] for l in mine if l[4] in ("attn_decode_v2", "attn_verify_dpas")}
     us, by, n = defaultdict(float), defaultdict(float), defaultdict(int)
-    link = 0.0   # the bytes that cross to the peer: the MoE's routed and shared halves, the mixer's sum
+    link = 0.0   # the bytes that cross to the peer: the MoE's routed and shared halves, the mixer's sum, a send's rows
     for _, t, _, layer, entry, v in mine:
         if entry == "q4_moe_finish_mail":
             link += rows * 2 * HIDDEN * a.moe_wire_bytes
         elif entry == "tp_sum":
             link += rows * HIDDEN * 4
+        elif entry == "tp_send":   # Qwen3.8-27B's send, a launch of its own: the rows' sums, bf16 on a _BF16 wire
+            link += rows * HIDDEN * (2 if v.endswith("_BF16") else 4)
         g, b = launch_bytes(entry, v, rows, tp, experts)
         if g == "linear":
             if layer == "--":

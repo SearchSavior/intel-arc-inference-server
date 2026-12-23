@@ -150,13 +150,14 @@ struct TpPair {
     engine->set_prefill_resident_budget(planned.spare);
     engine->prepare_prefill();   // the two cards' prefill scratch, crossings and head rows at load, not in a request
     for (uint32_t r = 0; r < 2; ++r) std::print(stderr, "{}\n", engine->memory_line(r).c_str());
+    // DSpine's 15 drafts need its 16-row list, built beside one request: beside several, the 8-row lists' 7
+    const uint32_t k = a.dflash.on ? std::min(a.dflash.max_k, engine->max_draft()) : a.mtp_k;
     adapter = std::make_unique<cli::pp::PipelineEngineAdapterT<runtime::TpEngine>>(
-        *engine, vocab_used, model::Qwen35::kVocab, a.dflash.on ? a.dflash.max_k : a.mtp_k, false, a.dflash.on,
-        a.dflash_lookup);
+        *engine, vocab_used, model::Qwen35::kVocab, k, false, a.dflash.on, a.dflash_lookup);
     // several slots - the scheduler over cli::TpSlotsEngine (a tp adapter per slot, the row lists for a step of
     // several requests), as one card's slots.
     if (engine->slots() > 1)
-      slots_engine = std::make_unique<cli::TpSlotsEngine>(*engine, vocab_used, a.dflash.on ? a.dflash.max_k : a.mtp_k,
+      slots_engine = std::make_unique<cli::TpSlotsEngine>(*engine, vocab_used, k,
                                                           /*lookup=*/false, hooked, runtime::TpEngine::kMaxRows,
                                                           a.dflash.on);
   }

@@ -13,8 +13,8 @@
 //              (KT, RPW, HPW, QREG, EXP2)
 //   KV8_GATE   pf_attn_gate_kv8      pf_attn.cl's pf_attn_gate with the un-rotation first
 //
-// Every existing kernel source is untouched: these are new binaries (`*_KV8`, bound only
-// under --kv-cache int8), so `--kv-cache bf16` runs today's binaries bit for bit.
+// These are binaries of their own (`*_KV8`, bound only
+// under --kv-cache int8); `--kv-cache bf16` binds the bf16 ones.
 //
 // ---------------------------------------------------------------------------
 // The scheme (src/common/kv8.h is the host twin, kv8_scheme.h the signs and scale format; edit them together)
@@ -167,7 +167,7 @@
 
 // The model's dimensions (model::Qwen35; FA heads as attn.cl bakes them).
 // another head count comes in as -DFA_Q_HEADS / -DFA_KV_HEADS (attn.cl's override; the binary is
-// `_Q<q>KV<kv>_KV8`) - tensor parallel's per-card 12 / 2. Unset, the eight lines below are token for token as before.
+// `_Q<q>KV<kv>_KV8`) - tensor parallel's per-card 12 / 2. Unset: the eight lines below.
 #ifndef FA_Q_HEADS
 #define Q_HEADS 24
 #define KV_HEADS 4
@@ -218,8 +218,7 @@ inline float sigmoid_f32(float x) { return 1.0f / (1.0f + exp(-x)); }
 // takes element 32 (l % 8) + 4 s + l / 8 through `buf`, so stages 32..128 pair lanes too, and
 // the elements move back. The same additions in the same stage order as pairing through `buf`
 // at every stage: 4 barriers where that took 16. Element e sits at buf[e + 4 (e / 32)], so the
-// moved reads and writes hit 32 different banks. (SIMD32, the width the compiler picked for
-// these kernels before: forced to 16 they ran 1.76-1.87x slower.)
+// moved reads and writes hit 32 different banks. (SIMD32: SIMD16 is slower here.)
 #define KV8_SG 32
 #define KV8_XCH (HD + 4 * (HD / 32))
 inline float kv8_fwht(float v, uint i, __local float* buf) {
@@ -312,9 +311,8 @@ inline float kv8_unrotate(float y, uint i, __local float* buf) {
 
 // -DMROPE (the Qwen family's M-RoPE, mrope.h): the decode form (PF = 0) ropes row p at p + Control::rope_shift - with
 // BATCH_ROWS, at p + the row's own word BROW_SHIFT of the row table; the prefill form (PF = 1, MROPE_ROWS) reads each
-// frequency's position from the last argument `rpos`. Unset, ROPE_P is the identity and RCS(ii) the row pointer `cs`:
-// the source below is byte for byte what it was (the one-row form's call site holds ROPE_P in parentheses of its own,
-// so its shifted form needs none).
+// frequency's position from the last argument `rpos`. Unset, ROPE_P is the identity and RCS(ii) the row pointer `cs`
+// (the one-row form's call site holds ROPE_P in parentheses of its own, so its shifted form needs none).
 #ifdef MROPE
 #include "mrope.h"
 #if defined(MROPE_ROWS) != PF
@@ -720,17 +718,15 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
 // K: sub-group s owns position p; lane l's 16 elements are dims l + 16 t (two uchar8
 //    sub-group block reads, attn_v2.cl's order), dequantised as float(q8) * f16f(scale[p]).
 // V: packed 16-bit 2D reads; sub-group pairs share a block and take its low / high bytes, so
-//    a work-item's dim is v8_dim(sgid, lane), a fixed permutation of the work-group's 256
-//    (the previous reader shuffled each lane's byte in). One scale gather per lane supplies
+//    a work-item's dim is v8_dim(sgid, lane), a fixed permutation of the work-group's 256. One scale gather per lane
+//    supplies
 //    the wave through subgroup broadcasts; rows past `last` remain zero.
-// The online softmax and its orders are attn_v2.cl's, unchanged. Each (q head, row)
+// The online softmax and its orders are attn_v2.cl's. Each (q head, row)
 // pair's max, weights and sum are computed by one owner sub-group per wave and passed
-// through SLM (one more barrier a wave), where every sub-group used to repeat them; each
-// value is the same operation on the same operands, so the partials are bitwise the previous
-// reader's (tests/kernels/kv8_decode_bitwise_test.cc). Also at M = 1 the score dot's lane
+// through SLM (one more barrier a wave); tests/kernels/kv8_decode_bitwise_test.cc holds the partials to a
+// reference build. Also at M = 1 the score dot's lane
 // partials reach the owner through SLM (DOT_SLM), x s dequantises in one fma (kv8_deq), and
-// the K / V rows and scales PFD waves ahead are prefetched into the cache. At 150k this
-// reader takes ~0.53 of bf16's time where the previous one took ~1.27 (probe_kv8_decode).
+// the K / V rows and scales PFD waves ahead are prefetched into the cache.
 // ---------------------------------------------------------------------------
 #ifndef M
 #define M 1
@@ -758,10 +754,10 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
 #define NPR (M * GQA)
 #define NOWN ((NPR + SG - 1) / SG)   /* the (q head, row) pairs one sub-group owns */
 // The score dot's lane partials go through SLM and the owner sums them, the shuffle
-// tree's adds in its order, in its own lanes (M = 1: measured slower at M = 4).
+// tree's adds in its order, in its own lanes (M = 1 only: slower at M = 4).
 #define DOT_SLM (NPR <= 6)
-#define PFD 2u   /* waves ahead the cache prefetch runs (2 measured best of 2, 3, 4, 6) */
-#define SSCALE 0.0625f       /* attn_v2's shipped EXP2 = 0 form: exp and 1/16 */
+#define PFD 2u   /* waves ahead the cache prefetch runs */
+#define SSCALE 0.0625f       /* attn_v2's EXP2 = 0 form: exp and 1/16 */
 #define EXPF(x) exp(x)
 
 inline uint v2_ppw(uint len) {
@@ -910,7 +906,7 @@ __kernel void attn_decode_v2_kv8(__global const uint* restrict ctrl,
 
   // (q head, row) pair pr's running max and sum live in ONE sub-group, its owner
   // (pr % 16 == sgid), which computes the wave's weights once for the work-group; acc
-  // (lane = dim v8_dim) is every sub-group's. The values and their orders are unchanged.
+  // (lane = dim v8_dim) is every sub-group's.
   float mx[NOWN], sm[NOWN], acc[NPR];
   for (uint k = 0; k < NOWN; ++k) { mx[k] = -INFINITY; sm[k] = 0.0f; }
   for (uint q = 0; q < NPR; ++q) acc[q] = 0.0f;

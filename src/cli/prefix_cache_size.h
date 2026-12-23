@@ -5,7 +5,7 @@
 // and a restore copies back from it, so the card's size never limits it - the machine's RAM
 // does. Pinned pages cannot be swapped, so a cache sized past what the machine can spare
 // starves everything else on it rather than paging. `auto` therefore takes the smallest of
-//   - 32 GiB (the old fixed default, enough for ~500k positions of Qwen3.8 KV + snapshots),
+//   - 32 GiB (enough for ~500k positions of Qwen3.8 KV + snapshots),
 //   - half of the machine's RAM,
 //   - the RAM available when the cache is allocated (after the model is loaded) minus 8 GiB
 //     of headroom for the server, the tokenizer, the OS and whatever else runs there,

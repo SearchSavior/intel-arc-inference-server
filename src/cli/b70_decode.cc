@@ -20,7 +20,7 @@
 // `b70-decode … --ids p.ids --n 32 > out` is a file of ids.
 //
 // There is no tokenizer here (the tokenizer lives elsewhere): ids in, ids out.
-// tools/oracle/tokenize.py is what turns text into an `--ids` file today.
+// tools/oracle/tokenize.py is what turns text into an `--ids` file.
 #include <print>
 #include <unistd.h>
 
@@ -88,20 +88,15 @@ using model::Qwen35;
 using cli::kBenchPrompt;
 using cli::kBenchPromptLen;
 
-// The MBU line divides by two measured quantities, and only ONE of them is a
+// The MBU line divides by two quantities, and only ONE of them is a
 // constant:
 //   W  - bytes every token reads. **This is a property of the checkpoint, not
-//        of the engine**, and it is no longer one number:
-//        15.540 GB with a bf16 `lm_head`, 13.673 GB with a packed one (both
-//        measured 2026-08-26). It is therefore read from `LoadReport::
-//        read_per_token`, which is what this load actually made resident, and
-//        printed beside the percentage so a row always says which W it used.
-//        A hardcoded W would have reported the RTN checkpoint's 30.20 t/s as
-//        79.5% of the device when the honest figure is 70.0% (measured
-//        2026-08-26; 30.20 x 15.53998 / 590 = 79.54 against
-//        30.20 x 13.67261 / 590 = 69.99).
+//        of the engine**: 15.540 GB with a bf16 `lm_head`, 13.673 GB with a
+//        packed one. It is therefore read from `LoadReport::read_per_token`,
+//        which is what this load actually made resident, and printed beside
+//        the percentage so a row always says which W it used.
 //   BW - `tools/probe/probe_bw`, 590 GB/s median at 2 GB through the same
-//        Level Zero path this engine submits on (docs/01). That one IS a
+//        Level Zero path this engine submits on (docs/01-hardware.md). That one IS a
 //        device constant.
 constexpr double kDeviceGBs = 590.0;              // GB/s, measured
 
@@ -114,10 +109,11 @@ struct Flags {
   [[=Help("", "print Inkling's memory plan from checkpoint headers (both cards' with --parallel tp)")]] bool plan = false;
   [[=Help("<file>", "whitespace-separated token ids")]] std::string ids;
   [[=Help("<N>", "ids to generate, greedily; t/s on stderr")]] Arg<uint32_t> n;
-  [[=Help("", "run the prompt through the engine's prefill instead of one decode replay per id")]] bool prefill = false;
+  [[=Help("", "run the prompt through the engine's prefill instead of one decode replay per id\n"
+               "(on beside --bench --prefill-length)")]] bool prefill = false;
   [[=Help("S", "off, mtp (the MTP head for --ids, adaptive K <= --spec-max 1..3;\n"
                "Qwen3.8) or dflash (Qwen3.8's DFlash drafter, K <= --spec-max\n"
-               "1..7, one card; --draft-model PATH, required). Inkling accepts mtp or auto\n"
+               "1..7, DSpine 1..15; --draft-model PATH, required). Inkling accepts mtp or auto\n"
                "for its built-in DSpark drafter in --ids and --bench, and dflash with\n"
                "--draft-model for the DFlash 2 drafter.")]]
   Arg<std::string> spec{"off"};   // a developer tool: the plain list unless asked (cli/spec_args.h)
@@ -139,7 +135,7 @@ struct Flags {
   cli::Parallel parallel = cli::Parallel::Auto;
   [[=Help("N", "Qwen3.8-Flash-Next: load only the first N layers (development mode, tp).\n"
                "Without it the whole model loads on two cards: the experts that do not fit\n"
-               "them are read from pinned host memory.")]]
+               "them are computed from host memory.")]]
   Arg<std::string> layers;   // Qwen3.8-Flash-Next
   [[=Help("", "how experts held in host RAM are served: auto picks per step from a\n"
               "startup measurement (default), gpu reads them over PCIe into the card, cpu\n"
@@ -153,7 +149,7 @@ struct Flags {
   [[=Hidden{}]] Arg<cli::qwen4exp::DecodeArgs::PleTable> ple_table;   // --n-gram-location's name in 1.3.0, still read
   [[=Help("DIR", "Qwen3.8-Flash-Next: keep its repacked weights in DIR (53 GB int3, 68 GB int4). The\n"
                  "first load writes them; a later load of the same checkpoint and layout reads\n"
-                 "them instead of repacking (tp 70 -> 42 s). Off without it; other models load without it.")]]
+                 "them instead of repacking. Off without it; other models load without it.")]]
   std::string weights_cache;
   [[=Section("\ndeveloper (benchmarks and profiles):\n"),
     =Help("", "ingest --depth synthetic ids, then time --tg generated ones; a markdown row\non stdout. With --ids and --n:"
@@ -215,7 +211,7 @@ void usage() {
       "  ids in, ids out (no tokenizer: tools/oracle/tokenize.py turns text into an --ids file);\n"
       "  stdout is one generated id per line, everything else goes to stderr. The model is chosen\n"
       "  from the checkpoint's config.json; the lm_head is int8 and the device memory the plan leaves\n"
-      "  free is the engine's, as b70-serve. Cards: Intel Arc Pro B70 or B65. Two cards must be the same\n"
+      "  free is the engine's, as b70-serve. Cards: Intel Arc Pro B70, B65 or B60. Two cards must be the same\n"
       "  model with peer access. ZE_AFFINITY_MASK picks which the driver shows.\n"
       "\n"
       "  <snapshot-or-repo>  a snapshot directory, or an HF repo id resolved against the local\n"
@@ -315,14 +311,10 @@ void print_rollup(const char* title, const char* what, std::vector<Agg> rows, ui
 
 // --- --repeats: repeated-run averaging ---------------------
 //
-// The problem it exists for, measured: the profiler reproduces to 0.006% over
-// two runs three minutes apart, but across a day of work on the GPU machine the
-// *untouched* launches of the step drifted +0.30% / +0.50% / +0.56% across
-// three levers - 0.12 to 0.18 ms per comparison. Two levers in a row
-// then missed their in-situ→bench prediction in OPPOSITE directions (L1 by
-// +0.087 ms, L5 by −0.319), which is a resolution limit rather than a missing
-// constant, and every remaining candidate on the menu is smaller than it
-// (reassessment, its section 5.4).
+// A single profile reproduces closely minutes later, but the untouched launches
+// of a step drift by tenths of a percent over a day, which is as large as many
+// of the differences a profile is read for. The spread over repeated sessions
+// says how small a difference a run can resolve.
 //
 // A "session" here is `--steps` instrumented replays run after rewinding
 // `Control::pos` to the post-ingest value, so **every session profiles the
@@ -334,11 +326,9 @@ void print_rollup(const char* title, const char* what, std::vector<Agg> rows, ui
 //
 // **What this measures and what it does not.** Sessions are consecutive inside
 // one process, so the spread they report is short-timescale drift only. It is a
-// LOWER bound on the floor of a before/after comparison between two binaries,
-// which is a comparison across two processes and (usually) two build+sync
-// cycles. The honest attribution floor is the across-PROCESS spread of the same
-// family, obtained by running this command N times; docs/15's instrument
-// section records both and quotes the larger one.
+// LOWER bound on the floor of a comparison between two binaries, which runs in
+// two processes: that floor is the across-PROCESS spread of the same family,
+// obtained by running this command N times.
 struct Stat {
   double mean = 0.0, sd = 0.0, lo = 0.0, hi = 0.0;
   // The sample (n−1) standard deviation: the sessions are a sample of the
@@ -360,11 +350,10 @@ struct Stat {
     s.sd = std::sqrt(ss / double(v.size() - 1));
     return s;
   }
-  // The bar an A/B attribution has to clear. Two binaries measured with R
+  // The bar an A/B attribution has to clear. Two binaries with R
   // sessions each give two means whose difference has standard error
   // sd·sqrt(2/R) (both sides contribute, both are means of R). At 2σ the
-  // resolvable delta is therefore 2·sd·sqrt(2/R) - this is the number docs/15
-  // quotes as the instrument's floor, and it is per family because that is the
+  // resolvable delta is therefore 2·sd·sqrt(2/R) - per family, because that is the
   // unit an attribution is written in.
   double resolvable_2sigma(size_t sessions) const {
     return sessions < 2 ? 0.0 : 2.0 * sd * std::sqrt(2.0 / double(sessions));
@@ -396,9 +385,8 @@ void print_repeat_table(const char* title, const char* what, std::vector<Series>
 int run_profile(l0::Context& ctx, const loader::LoadedModel& model,
                 const std::vector<uint32_t>& ids, uint32_t steps, uint32_t repeats) {
   runtime::DecodeBuffers buffers(ctx, model.max_len, *model.desc);
-  // Two lists over ONE set of buffers - the pattern
-  // tests/runtime/profile_capture_test.cc proved and the golden gate already
-  // used. The plain list does the ingestion (an instrumented one would pay 774
+  // Two lists over ONE set of buffers (tests/runtime/profile_capture_test.cc
+  // checks the pattern). The plain list does the ingestion (an instrumented one would pay 774
   // host-scope flushes on each of ~4096 tokens for a number nobody reads); the
   // profiled list is the one that is measured. Both bake the same allocations,
   // so whichever is replayed advances the same state.
@@ -554,9 +542,8 @@ int run_profile(l0::Context& ctx, const loader::LoadedModel& model,
                instr.labels[i].c_str());
   }
 
-  // The three rollups. `family` is the entry point (what docs/12 has a section
-  // for); `variant` is the compiled binary (what docs/12's per-shape tables and
-  // the probe price); `layer kind` is the GDN / FA / token-boundary split.
+  // The three rollups. `family` is the entry point; `variant` is the compiled
+  // binary; `layer kind` is the GDN / FA / token-boundary split.
   std::vector<model::LayerDesc> layers = model.desc->layer_descs();
   std::vector<Agg> by_family, by_variant, by_kind;
   for (size_t i = 0; i < n; ++i) {
@@ -578,7 +565,7 @@ int run_profile(l0::Context& ctx, const loader::LoadedModel& model,
   }
   print_rollup("per-kernel-family rollup (measured, mean of every profiled replay)", "family",
                by_family, replays, sum_us);
-  print_rollup("per-variant rollup - the rows docs/12 and probe_gemv price", "variant", by_variant,
+  print_rollup("per-variant rollup", "variant", by_variant,
                replays, sum_us);
   print_rollup("per-layer-kind rollup", "layer kind", by_kind, replays, sum_us);
 
@@ -631,17 +618,15 @@ int run_profile(l0::Context& ctx, const loader::LoadedModel& model,
         "  standard error of sd*sqrt(2/R), so a family-level delta below the column is not a\n"
         "  measurement. It is a LOWER bound on the real floor -- these {:d} sessions are\n"
         "  consecutive inside ONE process, so they see short-timescale drift only, while a\n"
-        "  before/after comparison spans two processes and usually a build. The across-process\n"
-        "  figure is in docs/15-step-anatomy.md and it is the one to quote.\n",
+        "  before/after comparison spans two processes and usually a build.\n",
         repeats, repeats);
   }
 
   std::print(
       "\nreading these numbers\n"
-      "  - Per-kernel us are in-situ and flush-free: compare them directly with the\n"
-      "    probe-transplant floors in docs/12 (`gemv` -> Measured) and with docs/05's table.\n"
+      "  - Per-kernel us are in-situ and flush-free.\n"
       "  - The gap is NOT a dispatch cost this engine pays: subtract the flush\n"
-      "    (probe_replay's 0.52 us/kernel is the unprofiled estimate; docs/15 \"The dispatch gap\").\n"
+      "    (probe_replay's 0.52 us/kernel is the unprofiled estimate).\n"
       "  - The fence wall above is inflated by the same flushes and is NOT ms/token.\n"
       "    The recorded step time is the --bench median.\n"
       "  - A mean without a spread is not an attribution: run --repeats R (R >= 5) before\n"
@@ -657,7 +642,7 @@ int run_profile(l0::Context& ctx, const loader::LoadedModel& model,
 // prefix of drafts the main model's argmax agrees with, then commit. The pending id and the
 // accepted drafts are this iteration's ids, printed one per line as the plain loop does;
 // greedy acceptance keeps them equal to the plain run's ids, which is what the test machine's
-// long-context checks diff (queue row 6). The last positions of max_len fall back to K = 0
+// long-context checks diff. The last positions of max_len fall back to K = 0
 // (max_verify_k), and ids past --n are not printed.
 //
 // the same loop over runtime::TpEngine (`--parallel tp --spec mtp`): the engines share the
@@ -1220,7 +1205,7 @@ int run(int argc, char** argv) {
            repeats = f.repeats.value;
   cli::MaxLenArg max_len_arg = cli::parse_max_len(f.max_len.value);
   uint32_t max_len = max_len_arg.value;   // 0 for auto until cli::settle
-  // The zero-config cleanup: the engine decides the device memory the plan leaves free
+  // The engine decides the device memory the plan leaves free
   // (runtime::kDefaultReserveGb), the lm_head (int8, as b70-serve - loader::LmHeadForm stays the tests'
   // seam for the checkpoint's bf16 head) and the card (card 0 of what Level Zero shows; two cards: 0 and 1).
   const size_t mem_reserve = size_t(runtime::kDefaultReserveGb * 1e9);
@@ -1336,8 +1321,8 @@ int run(int argc, char** argv) {
   // max_len bound, the id vector, the tg row's depth column - is one number.
   if (have_prefill_len) depth = prefill_len;
   // Both synthetic modes exist to measure a step at a context depth, and the
-  // cost of a step depends on that depth (attention's live-block count is the
-  // measured example - docs/15). Depth 0 measures a shape nobody runs.
+  // cost of a step depends on that depth (attention's live-block count grows
+  // with it). Depth 0 measures a shape nobody runs.
   if (synthetic && depth == 0)
     throw std::runtime_error("--depth 0 would ingest nothing; --bench and --profile both measure"
                              " a step at a context depth");
@@ -1441,7 +1426,7 @@ int run(int argc, char** argv) {
   }
 
   const cli::Hardware hw = cli::hardware_gate();
-  // --parallel auto (the zero-config cleanup): one card when the model and the asked context fit it, else
+  // --parallel auto: one card when the model and the asked context fit it, else
   // tensor parallel (cli::fits_one_card, from the checkpoint's descriptor before the load).
   if (pipe.mode == cli::Parallel::Auto &&
       !cli::fits_one_card(snapshot_dir, max_len_arg, mtp_on, kv_cache, pp_path, hw.card_bytes, mem_reserve, 0)) {
@@ -1485,8 +1470,8 @@ int run(int argc, char** argv) {
     return loader::load(ctx, snapshot_dir, cli::load_len(max_len_arg, trained), /*mtp=*/mtp_on, lm_head);
   }();
   cli::dflash::main_candidate_head(ctx, model, mtp_on);   // before the plan
-  // the drafter beside the target, before the plan. Its load line goes to stderr like the target's (validation
-  // row 55, 2026-10-27: on stdout it put a line ahead of the ids and r55.decode's cmp against the plain run failed).
+  // the drafter beside the target, before the plan. Its load line goes to stderr like the target's: stdout carries only
+  // the ids.
   std::unique_ptr<cli::dflash::Loaded> drafter_load;
   if (dflash.on) {
     StdoutToStderr redirect;
@@ -1548,7 +1533,7 @@ int run(int argc, char** argv) {
   // every device byte this engine holds, before the first prefill.
   std::print(stderr, "{}\n", eng.memory_line().c_str());
   if (bench && ids_run) {
-    cli::ids_before_bench(eng, prompt, n, prefill, pp_chunk);
+    cli::ids_before_bench(eng, prompt, n, prefill, have_prefill_len, pp_chunk);
   }
   // --prefill-length a,b,...: every length on this load, in the order given, each from the loaded state (reset
   // between them, as --ids beside --bench)
@@ -1614,9 +1599,9 @@ int run(int argc, char** argv) {
                eng.last_gen_ms(), eng.last_fence_ms(), host_ms, ms_per_token,
                eng.last_fence_ms() / double(tg), host_ms / double(tg));
 
-    // MBU against the two measured constants, spelled out so the reader can
+    // MBU against the two constants, spelled out so the reader can
     // check the arithmetic without leaving the terminal. The kernel-count line
-    // is an *estimate* carried from probe_replay (0.52 µs/kernel; docs/15 "The dispatch gap") -
+    // is an *estimate* (0.52 µs a kernel, tools/probe/probe_replay) -
     // it is what the captured list costs in dispatch alone, and it is printed
     // beside the fence time to show how little of the fence it can explain.
     const double bytes_per_token = double(eng.model().report.read_per_token) / 1e9;
@@ -1646,7 +1631,7 @@ int run(int argc, char** argv) {
                                  (kv_cache == runtime::KvCache::Int8 ? " int8-kv" : "");
     std::print("| b70-decode {}{} | {:d} | {:d} | {:.2f} | {:.2f} |\n", sha, head_tag.c_str(), len, tg,
                eng.last_tok_per_s(), ms_per_token);
-    // The tg row above is byte-identical to what it always was, and the pp row
+    // The pp row
     // is a SECOND line rather than extra columns on it, so every existing parser
     // of the benchmark record's table keeps working (interfaces.md's CLI contract;
     // the benchmark harness reads both with --prefill-length).

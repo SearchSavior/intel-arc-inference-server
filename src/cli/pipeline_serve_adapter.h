@@ -48,6 +48,7 @@
 #include "runtime/prefill_chunks.h"   // kRestoreGrid (header-only)
 #include "runtime/prefill/attn.h"   // prefill_grid
 #include "cli/round_times.h"
+#include "common/round_parts.h"
 #include "server/adaptive_k.h"
 #include "server/deps.h"
 #include "server/spec_accept.h"
@@ -88,8 +89,8 @@ struct HasDeferredCommit : std::false_type {};
 template <class E>
 struct HasDeferredCommit<E, std::void_t<decltype(std::declval<E&>().commit(0u, 0u, true))>> : std::true_type {};
 
-// engines whose drafter can verify prompt-lookup drafts on its tap lists (runtime::TpEngine) - prompt lookup
-// inside DFlash is compiled only for those.
+// engines whose drafter can verify prompt-lookup drafts on its tap lists (runtime::TpEngine, both Qwen4 engines) -
+// prompt lookup inside DFlash is compiled only for those.
 template <class E, class = void>
 struct HasDrafterWindow : std::false_type {};
 template <class E>
@@ -268,6 +269,20 @@ struct PipelineEngineAdapterT : server::EngineIface {
     prefill_begin();
     eng.prefill(ids);
     prefill_end();
+  }
+  void prefill_part(const std::vector<uint32_t>& ids) override {
+    if constexpr (requires { eng.set_prefill_part(true); }) {
+      eng.set_prefill_part(true);
+      try {
+        prefill(ids);
+      } catch (...) {
+        eng.set_prefill_part(false);
+        throw;
+      }
+      eng.set_prefill_part(false);
+    } else {
+      prefill(ids);
+    }
   }
   // prefill()'s bookkeeping around the engine's prompt pass, apart: cli::SlotsEngine runs several slots' chunks in
   // one call (TpEngine::prefill_runs) between them.
@@ -660,7 +675,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
   }
   // A 16-row verify here costs ~4.4 plain steps and MTP keeps ~2.9 ids a plain step on tool calls, so a wide verify
   // pays from ~13 kept drafts: it needs and stays hot with 13, after two narrow lookup verifies in a row kept whole
-  // (2026-11-29, pp, served: the bars of 8 / 1 left tool calls at x0.95).
+  // (a lower bar slows tool calls).
   void lookup_policy(server::LookupInDFlashOptions& o) override {
     if constexpr (HasWideList<Engine>::value) {
       o.wide_keep = 13;
@@ -792,6 +807,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
   // `defer` (an engine with HasDeferredCommit): the drafter's projection stays pending for the next submit.
   void flush_commit(bool defer = false) {
     if (!pending_) return;
+    const common::RoundCommit commit_part;
     pending_ = false;
     row_ = pending_j_;
     pending_lookup_ = false;
@@ -839,7 +855,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
     eng.load_state(host, p);
   }
   // EngineAdapter's: the prompt pass's last logits row (fp32, V) then the pending id - read in the prompt-end
-  // hook, after the head on the last card (pp) / both cards' halves merged (tp) has left both. load_head puts the id back
+  // hook, after both cards' halves merged (tp) have left both. load_head puts the id back
   // on every card and keeps the row on the host for sample_first. What MTP drafts from (the head's hidden row and KV
   // layer) and the DFlash drafter's ring are in the state and the KV already.
   size_t head_bytes() override { return size_t(V_) * sizeof(float) + sizeof(uint32_t); }

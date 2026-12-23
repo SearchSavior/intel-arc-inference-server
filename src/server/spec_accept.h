@@ -32,6 +32,9 @@ struct FilteredProbs {
   std::vector<uint32_t> ids;
   std::vector<double> probs;
   double mass = 0.0;
+  // the top-k was not held whole (filter_top_penalised): probs and mass are the full top-k's times one common factor,
+  // which neither draw() nor prob() sees beyond a double's rounding
+  bool scaled = false;
   // Probability of `id` under the filtered, renormalised distribution; 0 when
   // the filter dropped it.
   double prob(uint32_t id) const;
@@ -72,8 +75,10 @@ bool top_rows_usable(const Sampling& s, uint32_t cover);
 // best raw logit - an id past the candidates has a raw logit at most that and a penalty only lowers it (strictly
 // above: an equal logit with a lower id would sort first). With a grammar (Sampling::grammar) the candidates it refuses
 // after `tail` are dropped first, and the bound must hold for top-k of the ones it allows - or the candidates hold every
-// id it allows (fewer than top-k: those). std::nullopt where neither holds: the whole row decides. top_rows_usable
-// must hold.
+// id it allows (fewer than top-k: those). Fewer than top-k above the bound still decide the row where top-p cuts among
+// them however much the ids at or below the bound weigh: the same ids, FilteredProbs::scaled. (Constrained decoding
+// lives there: the grammar refuses most of the 64 candidates, the top id holds nearly all of the mass.) std::nullopt
+// where none holds: the whole row decides. top_rows_usable must hold.
 std::optional<FilteredProbs> filter_top_penalised(const TopRows& p, uint32_t i, uint32_t vocab_used,
                                                   const Sampling& s, std::span<const uint32_t> tail);
 // Row i of the rows the candidates stand for, whole on the host ([vocab] logits): a row filter_top_penalised cannot

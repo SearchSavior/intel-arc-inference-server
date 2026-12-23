@@ -1,4 +1,4 @@
-// review: how loader::load_tp cuts the checkpoint per card, and how TpEngine puts the two
+// How loader::load_tp cuts the checkpoint per card, and how TpEngine puts the two
 // cards' state back into one card's host layout - host only.
 //
 //   columns  loader::tp_columns for every column-parallel linear: each card takes exactly its N columns, the two cards'

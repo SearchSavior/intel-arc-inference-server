@@ -358,10 +358,10 @@ void test_stress() {
 
 }  // namespace
 
-// r34.serve (2026-11-04): an engine whose save_kv writes more than n x kv_bytes(1) for n positions -
+// An engine whose save_kv writes more than n x kv_bytes(1) for n positions -
 // Qwen3.8-Flash-Next's blocks carry one compressed indexer key every 4 positions - gets entries sized by
-// its own kv_bytes(n): a block kv_bytes(block), a snapshot its state and kv_bytes(end - base) (two allocations). Sized by
-// kv_bytes(1) x n every entry was short and save_kv overran it into the next allocation.
+// its own kv_bytes(n): a block kv_bytes(block), a snapshot its state and kv_bytes(end - base) (two allocations).
+// Entries sized by kv_bytes(1) x n would be short, and save_kv would overrun them.
 void test_kv_bytes_fn() {
   MallocAlloc m;
   const auto kv = [](uint32_t n) { return size_t(n) * 8 + size_t(n / 4) * 5; };   // 8 B a position + 5 a 4-block
@@ -711,7 +711,58 @@ void test_prompt_pass_only() {
               "stay on the card; without it the request end restores OK\n");
 }
 
+// used(): the snapshot at the end of a chat's system prompt (12 ids) outlives the chat's later one (at 20) when the
+// store is full and its last use is the newer; without the call it is the oldest leaf and goes first, and a new chat
+// with that system prompt starts cold.
+void test_used() {
+  const Ids system = seq(12, 100), a = cat(system, seq(8, 900)), b = seq(4, 5000);
+  const Ids next = cat(system, seq(6, 700));
+  for (const bool use : {true, false}) {
+    MallocAlloc m;
+    PrefixCache c(5 * kB * kKv + 2 * kState, kState, kKv, kB, m);   // a's five blocks and its two snapshots, no more
+    store(c, a, 12);
+    store(c, a, 20);
+    c.release();
+    CHECK(!c.used(a, 8) && !c.used(a, 0));   // no snapshot there: nothing
+    if (use) CHECK(!c.used(a, 12) && c.used(next, 12));   // the second call names the same twelve ids
+    store(c, b, 4);
+    c.release();
+    const PrefixCache::Plan pl = c.plan(next, {}, false);
+    CHECK_EQ(pl.restart, use ? 12u : 0u);
+    if (use) check_plan(pl, next);
+    c.release();
+  }
+  MallocAlloc m;
+  PrefixCache c(5 * kB * kKv, kState, kKv, kB, m);
+  CHECK(!c.used(a, 12) && !c.used(a, 11) && !c.used(b, 4));
+  CHECK(c.used(a, 12) && c.used(a, 11) && c.used(b, 4));
+  for (uint32_t i = 1; i < PrefixCache::kSystems; ++i) CHECK(!c.used(seq(12, 10000 + 100 * i), 12));
+  CHECK(c.used(b, 4));      // the last kSystems are known
+  CHECK(!c.used(a, 12));
+  std::printf("used: a system prompt's snapshot in use outlives a chat's later one, a known one is told OK\n");
+}
+
+// runtime::system_end_point / system_point at the engines' block (2048) and grid (64), and on a pass without a grid.
+void test_system_point() {
+  using runtime::system_end_point, runtime::system_point;
+  CHECK_EQ(system_end_point(4000, 2048, 64), 3968u);
+  CHECK_EQ(system_end_point(4000, 2048, 1), 2048u);
+  CHECK_EQ(system_end_point(0, 2048, 64), 0u);
+  CHECK_EQ(system_point(3968, 0, 4100, 2048, 64), 3968u);
+  CHECK_EQ(system_point(3968, 0, 3968, 2048, 64), 0u);      // nothing of the prompt after it
+  CHECK_EQ(system_point(512, 0, 9000, 2048, 64), 512u);     // a quarter of a block to read
+  CHECK_EQ(system_point(448, 0, 9000, 2048, 64), 0u);       // fewer
+  CHECK_EQ(system_point(3968, 3456, 9000, 2048, 64), 3968u);
+  CHECK_EQ(system_point(3968, 3520, 9000, 2048, 64), 0u);   // restored to within a quarter of a block of it
+  CHECK_EQ(system_point(3968, 5000, 9000, 2048, 64), 0u);   // restored past it
+  CHECK_EQ(system_point(2048, 0, 4096, 2048, 1), 2048u);    // no grid: a whole block after it too
+  CHECK_EQ(system_point(2048, 0, 4095, 2048, 1), 0u);
+  std::printf("system point: on the grid, from a quarter of a block on OK\n");
+}
+
 int main() {
+  test_used();
+  test_system_point();
   test_grid();
   test_prompt_pass_only();
   test_session_cancel();

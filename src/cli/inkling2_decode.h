@@ -52,8 +52,8 @@ inline uint32_t served_max_len(const model::Inkling2Desc& d, const loader::Inkli
 }
 
 // --max-num-seqs N (Inkling's limits, before the device): one card up to kMaxSeqs requests (each beyond the first
-// costs ~0.7 GB of window rings, and a step carries 8 rows), `replica` 2..2 kMaxSeqs (a pool a card; 2 is one
-// request a card), `tp` up to kMaxTpSeqs on one pool over both cards (kDraftSeqs with the drafter). Several
+// costs ~0.7 GB of window rings, and a step carries up to kStepRows rows), `replica` 2..2 kMaxSeqs (a pool a card; 2 is one
+// request a card), `tp` up to kMaxTpSeqs on one pool over both cards. Several
 // requests draft with the DFlash 2 drafter (or none): DSpark (`--spec mtp`) keeps one request.
 inline void check_seqs(const std::string& parallel, uint32_t seqs, const std::string& spec) {
   namespace ri = runtime::inkling2;
@@ -65,11 +65,9 @@ inline void check_seqs(const std::string& parallel, uint32_t seqs, const std::st
                              std::to_string(seqs) + ", --parallel tp or replica");
   if (seqs <= 1) return;
   if (parallel == "tp" && seqs > ri::kMaxTpSeqs)
-    throw std::runtime_error(n + "--parallel tp serves at most " + std::to_string(ri::kMaxTpSeqs) + " requests at once");
-  if (parallel == "tp" && spec == "dflash" && seqs > ri::kDraftSeqs)
-    throw std::runtime_error(n + "under --parallel tp the DFlash 2 drafter serves at most " +
-                             std::to_string(ri::kDraftSeqs) + " requests at once; up to " +
-                             std::to_string(ri::kMaxTpSeqs) + " with --spec off");
+    throw std::runtime_error(n + "--parallel tp serves at most " + std::to_string(ri::kMaxTpSeqs) +
+                             " requests at once; --parallel replica (a model copy on each card) up to " +
+                             std::to_string(2 * ri::kMaxSeqs));
   if (parallel == "replica" && seqs > 2 * ri::kMaxSeqs)
     throw std::runtime_error(n + "--parallel replica serves at most " + std::to_string(2 * ri::kMaxSeqs) +
                              " requests at once (" + std::to_string(ri::kMaxSeqs) + " a card)");

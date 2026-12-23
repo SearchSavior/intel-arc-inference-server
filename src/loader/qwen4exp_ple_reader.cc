@@ -136,8 +136,8 @@ uint64_t Q4PleReader::issue(const uint64_t* ids, size_t n, uint8_t* dst) {
   const uint32_t H = heads();
   auto t = std::make_shared<Ticket>();
   // the missed rows, each with its read's key (head, page, two pages); the rows of one key share its read. Keys into
-  // job indices by a flat table (linear probing, at least twice the rows): a 4,096-position chunk's 65,536 rows took
-  // issue() 27 ms with a map and a vector a read, 7 ms so.
+  // job indices by a flat table (linear probing, at least twice the rows): a 4,096-position chunk has
+  // 65,536 rows, too many for a map and a vector a read.
   struct Miss {
     uint64_t key;
     uint32_t j, at;
@@ -206,16 +206,29 @@ uint64_t Q4PleReader::issue(const uint64_t* ids, size_t n, uint8_t* dst) {
     }
     q_.push_back(t);
   }
-  // The wake-ups outside the lock (a woken thread takes mu_ at once). A prompt chunk's reads wake the pool; a decode
-  // list's wake at most kWakeFirst threads and every thread that takes a read while more wait wakes one more (run):
-  // the issuing thread waits on the 8-row verify's submit (Qwen4-35B-A3B, the 7 draft rows' ~56 reads: a wake call
-  // each, under the lock, took it 147 us; one ticket and 8 wakes 22 us).
+  if (together_ == 0) {
+    wake(jobs);
+  } else {
+    unwoken_ += jobs;
+    if (together_ == 0) wake_first(unwoken_.exchange(0));   // the scope ended in between, on another thread
+  }
+  return ticket;
+}
+
+// Outside the lock (a woken thread takes mu_ at once). A prompt chunk's reads wake the pool; a decode step's wake at
+// most kWakeFirst threads and every thread that takes a read while more wait wakes one more (run): the issuing thread
+// waits on the 8-row verify's submit (Qwen4-35B-A3B, the 7 draft rows' ~56 reads: a wake call each, under the lock,
+// took it 147 us; one ticket and 8 wakes 22 us).
+void Q4PleReader::wake(size_t jobs) {
   if (jobs >= pool_.size()) {
     cv_.notify_all();
   } else {
-    for (size_t i = 0; i < std::min(jobs, kWakeFirst); ++i) cv_.notify_one();
+    wake_first(jobs);
   }
-  return ticket;
+}
+
+void Q4PleReader::wake_first(size_t jobs) {
+  for (size_t i = 0; i < std::min(jobs, kWakeFirst); ++i) cv_.notify_one();
 }
 
 void Q4PleReader::collect(uint64_t ticket) {
@@ -227,6 +240,7 @@ void Q4PleReader::collect(uint64_t ticket) {
     t = it->second;
     live_.erase(it);
   }
+  if (const size_t n = unwoken_.exchange(0)) wake_first(n);   // inside a Together scope: its reads may be this ticket's
   const auto t0 = std::chrono::steady_clock::now();
   std::unique_lock l(t->mu);
   t->cv.wait(l, [&] { return t->done; });

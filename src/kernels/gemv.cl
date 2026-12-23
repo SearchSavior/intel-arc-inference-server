@@ -7,7 +7,9 @@
 //
 // Compile-time: M (tokens), K, N, S (split-K slices, S | K/64), LAYOUT (0 GPTQ
 // native: w[K/8][N] u32 + scales[K/64][N] f16; 1 tiled: per (n_tile, g) 512 B
-// nibbles [k_octet][n] then 32 B of f16 scales, contiguous along K).
+// nibbles [k_octet][n] then 32 B of f16 scales, contiguous along K; 4 int8 GPTQ
+// native, the W8A16 export's dense linears: w[K/4][N] u32 - code k in byte k % 4
+// of word k / 4, stored q + 128 - + the same scales, 16 words a k-group).
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
@@ -32,7 +34,7 @@
 #endif
 // GEMV_KMAJOR 1 (layout 1 only): the 544 B tiles ordered [g][n_tile] instead of [n_tile][g]
 // (common::tiles_k_major, one repack at load), so at each k-group the launch's sub-groups read neighbouring tiles
-// rather than each walking its own slab of K. probe_bw measured the two fronts at ~603 against 495-584 GB/s. Same
+// rather than each walking its own slab of K, which reads faster. Same
 // loads, same arithmetic and order: bitwise the [n_tile][g] build.
 #ifndef GEMV_KMAJOR
 #define GEMV_KMAJOR 0
@@ -79,6 +81,14 @@
 #define G (K / GROUP)
 #define G_PER_S (G / S)
 #define TILE_U32 136   /* 128 u32 of nibbles + 8 u32 of scales = 544 B */
+#if LAYOUT == 4
+#define WPG 16   /* a k-group's words of a column: 4 int8 codes a word */
+#if GEMV_BLOCK2D || GEMV_DEQ_SHIFT || GEMV_KMAJOR
+#error "gemv LAYOUT 4: the plain int8 read (no 2D read, nibble shift or k-major tiles)"
+#endif
+#else
+#define WPG 8
+#endif
 // The host's require on N (capture.cc), here too: a binary built at any other shape would leave columns or k-groups
 // unread.
 #if N % WG_N != 0
@@ -176,6 +186,32 @@ inline float dot8(uint word, ushort8 xv) {
 #endif
 }
 
+#if LAYOUT == 4
+// 4 int8 codes of one u32 word times 4 consecutive activations: signext8(q ^ 0x80) == q - 128 for every byte q, the
+// products added in k order from 0 (dot8's chain at 4 a word).
+inline float dot4_i8(uint word, ushort4 xv) {
+  const uint u = word ^ 0x80808080u;
+  float a = 0.f;
+  a += (float)(((int)(u << 24)) >> 24) * bf16f(xv.s0);
+  a += (float)(((int)(u << 16)) >> 24) * bf16f(xv.s1);
+  a += (float)(((int)(u <<  8)) >> 24) * bf16f(xv.s2);
+  a += (float)(((int)(u      )) >> 24) * bf16f(xv.s3);
+  return a;
+}
+#if GEMV_XBCAST
+// dot4_i8 with the activations from the lanes: activation 4 j + i of the k-group is component i of lane j's xf.
+inline float dot4_i8_xb(uint word, const float* xf, const int j) {
+  const uint u = word ^ 0x80808080u;
+  float a = 0.f;
+  a += (float)(((int)(u << 24)) >> 24) * sub_group_broadcast(xf[0], j);
+  a += (float)(((int)(u << 16)) >> 24) * sub_group_broadcast(xf[1], j);
+  a += (float)(((int)(u <<  8)) >> 24) * sub_group_broadcast(xf[2], j);
+  a += (float)(((int)(u      )) >> 24) * sub_group_broadcast(xf[3], j);
+  return a;
+}
+#endif
+#endif
+
 #if GEMV_XBCAST
 // dot8's arithmetic with the activations from the lanes: activation 8 j + i of the k-group is component i % 4 of lane
 // 2 j + i / 4's xf.
@@ -252,7 +288,7 @@ __kernel void gemv(__global const uint* restrict w,
   for (int m = 0; m < M; ++m) acc[m] = 0.f;
 
   for (uint ga = G_FIRST(g0); ga < g1; ga += G_STRIDE) {
-    uint wva[GEMV_AHEAD][8];
+    uint wva[GEMV_AHEAD][WPG];
     float scalea[GEMV_AHEAD];
 #if GEMV_XBCAST
     ushort4 xua[GEMV_AHEAD][M];
@@ -263,8 +299,7 @@ __kernel void gemv(__global const uint* restrict w,
 #if LAYOUT == 0
 #if GEMV_BLOCK2D
       // One message reads this subgroup's 16 columns across the eight u32 rows
-      // of a 64-K group from the GPTQ-native [K/8][N] surface. This is the exact
-      // geometry measured by probe_gemv_loads.cl's l0b2ddeq cells.
+      // of a 64-K group from the GPTQ-native [K/8][N] surface.
       intel_sub_group_2d_block_read_32b_8r16x1c(
           (__global void*)(__global uint*)w, (int)(N * 4u), (int)(K / 8u), (int)(N * 4u),
           (int2)((int)(n_tile * SG), (int)(g * 8u)), wv);
@@ -272,6 +307,10 @@ __kernel void gemv(__global const uint* restrict w,
       __global const uint* wp = w + (size_t)(g * 8) * N + n;
       for (int j = 0; j < 8; ++j) wv[j] = wp[(size_t)j * N];
 #endif
+      scalea[a] = (float)scales[(size_t)g * N + n];
+#elif LAYOUT == 4
+      __global const uint* wp = w + (size_t)(g * 16) * N + n;
+      for (int j = 0; j < 16; ++j) wv[j] = wp[(size_t)j * N];
       scalea[a] = (float)scales[(size_t)g * N + n];
 #else
 #if GEMV_KMAJOR
@@ -301,8 +340,20 @@ __kernel void gemv(__global const uint* restrict w,
         xfa[m][0] = bf16f(xua[a][m].s0); xfa[m][1] = bf16f(xua[a][m].s1);
         xfa[m][2] = bf16f(xua[a][m].s2); xfa[m][3] = bf16f(xua[a][m].s3);
       }
+#if LAYOUT == 4
+      __attribute__((opencl_unroll_hint)) for (int j = 0; j < 16; ++j)
+        for (int m = 0; m < M; ++m) gacc[m] += dot4_i8_xb(wv[j], xfa[m], j);
+#else
       __attribute__((opencl_unroll_hint)) for (int j = 0; j < 8; ++j)
         for (int m = 0; m < M; ++m) gacc[m] += dot8_xb(wv[j], xfa[m], j);
+#endif
+#elif LAYOUT == 4
+      for (int j = 0; j < 16; ++j) {
+        for (int m = 0; m < M; ++m) {
+          ushort4 xv = vload4(0, x + (size_t)m * K + g * GROUP + j * 4);
+          gacc[m] += dot4_i8(wv[j], xv);
+        }
+      }
 #else
       for (int j = 0; j < 8; ++j) {
         for (int m = 0; m < M; ++m) {

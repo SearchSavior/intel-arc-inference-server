@@ -31,8 +31,9 @@
 // argv: [1] snapshot, [2] prompts dir, [3] backend l0 | l0-int8 (default: the build's),
 //       [4] near-tie flips allowed per sequence (default 1 on l0-int8, else 0),
 //       [5] split: 1 = PrefixSession's opt-in split_last (the plans above), 0 = the default
-//           (b restores at 3000, f and h whole at 3500, g splits the prefill at 3000 with
-//           no replay).
+//           (b restores at 3000 on l0-int8 and at 2944 on l0, whose prompt pass is continued only from
+//           the prompt's grid point, the last multiple of 64 at least 8 positions before turn 1's end; f and h
+//           whole at 3500; g splits the prefill where b restores, with no replay).
 //       [6] K: 0 (default) = no MTP head; K > 0 loads the head (`loader::load(..., true)`)
 //           and builds EngineAdapter with --mtp K (C2 with MTP on). The turns
 //           still decode by step(), so the rows compared are the same; what changes is
@@ -58,7 +59,9 @@
 #include "loader/loader.h"
 #include "model/qwen35.h"
 #include "runtime/engine.h"
+#include "runtime/prefill/attn.h"
 #include "runtime/prefill/backend.h"
+#include "runtime/prefill_chunks.h"
 #include "server/prefix_cache.h"
 
 namespace {
@@ -67,6 +70,12 @@ using Ids = std::vector<uint32_t>;
 constexpr uint32_t kMaxLen = 16384;
 constexpr uint32_t kGen = 32;
 bool g_split = false;   // argv[5]
+
+// Where b restores of turn 1's 3000 ids (argv[5]'s two modes).
+uint32_t b_restore(runtime::PrefillBackend b) {
+  if (g_split) return 2999;
+  return runtime::prefill::prefill_grid(b) ? uint32_t(runtime::prefill_grid_point(3000)) : 3000;
+}
 
 Ids slice(const Ids& v, size_t a, size_t b) { return Ids(v.begin() + a, v.begin() + b); }
 Ids cat(Ids a, const Ids& b) {
@@ -149,15 +158,16 @@ bool run_seq(Rig& rig, const Seq& want, const Ids& L, const Ids& C, uint32_t all
   server::PrefixSession::Report rep;
   if (want.name[0] == 'g') {
     // The control for b: no cache, the same final prompt prefilled as two calls split at
-    // 3000 -- the chunking difference alone, judged the same way.
+    // b's restore point -- the chunking difference alone, judged the same way.
     final_prompt = cat(slice(L, 0, 3000), slice(C, 0, 700));
+    const uint32_t b_at = b_restore(rig.eng.prefill_backend());
     if (g_split) {
-      rig.eng.prefill(slice(final_prompt, 0, 2999));
-      rig.eng.prefill(slice(final_prompt, 2999, final_prompt.size() - 1));
+      rig.eng.prefill(slice(final_prompt, 0, b_at));
+      rig.eng.prefill(slice(final_prompt, b_at, final_prompt.size() - 1));
       rig.eng.ingest({final_prompt.back()});
     } else {
-      rig.eng.prefill(slice(final_prompt, 0, 3000));
-      rig.eng.prefill(slice(final_prompt, 3000, final_prompt.size()));
+      rig.eng.prefill(slice(final_prompt, 0, b_at));
+      rig.eng.prefill(slice(final_prompt, b_at, final_prompt.size()));
     }
     rep.kind = want.kind;
     rep.restart = want.restart;
@@ -350,7 +360,7 @@ int main(int argc, char** argv) {
 
   using K = server::PrefixCache::Plan;
   const std::vector<Seq> seqs = {{"a continue", K::Continue, 3064},
-                                 {"b prompt end", K::Restore, g_split ? 2999u : 3000u},
+                                 {"b prompt end", K::Restore, b_restore(backend)},
                                  {"c mid-block", K::Restore, 4096},
                                  {"d block boundary", K::Restore, 4096},
                                  {"e side request", K::Restore, 5064},

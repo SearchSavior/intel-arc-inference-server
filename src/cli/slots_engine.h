@@ -3,21 +3,22 @@
 // server::BatchEngineIface and the scheduler (interface; cli::ReplicaEngine is its two-card twin).
 //
 // A step over ONE row (one request decoding) is that slot's own EngineAdapter (cli/serve_adapters.h) on the selected
-// slot: today's lists and today's host code - sampling, MTP drafts and acceptance, prompt lookup, the deferred commit,
+// slot: the same lists and the same host code - sampling, MTP drafts and acceptance, prompt lookup, the deferred
+// commit,
 // truncate_to - so a lone request is bitwise what the one-slot server computes. A step over SEVERAL rows is one
 // runtime::Engine::verify_rows replay over all of them (the row lists, the small-batch kernels): with MTP each row's
-// drafts come from its slot's own draft lists first (M = 1 per slot, first form), with prompt lookup
+// drafts come from its slot's own draft lists first (M = 1 per slot), with prompt lookup
 // from its request's proposer; the acceptance is EngineAdapter's rule per row (greedy: the target's argmax; sampled:
 // accept_sampled, the target's own draws keyed by the request's key and the row's position, so a seeded request
 // draws the same ids whatever shares the step), and each row's commit is deferred exactly as EngineAdapter's (truncate_to may keep fewer). A
-// batched row's output is judged by the f32 judge against its lone run (B1 - the M-row kernels round
-// differently from the M = 1 GEMV); the slots' isolation is bitwise (B3).
+// batched row's output differs from its lone run by rounding only (the M-row kernels round
+// differently from the M = 1 GEMV; the f32 judge holds it); the slots' isolation is bitwise.
 //
 // The row budget (row_budget): one row decoding - none (the slot's own verify lists, K <= 3); several - 8 rows a step
 // (runtime::Engine::kMaxRows; the engine's max_rows(), 32, where it has the wide lists - MTP, or a drafter
 // whose batched pass takes four blocks; Inkling's 16 from three requests), and with more than mtp_active_max rows
 // decoding no drafts at all (plain
-// batched decode: the measured costs decide). The scheduler clips the rows' K to it; with the wide lists it deals them
+// batched decode). The scheduler clips the rows' K to it; with the wide lists it deals them
 // by row_cost (server::RowCost: the measured cost of a step's rows and drafts).
 //
 // `--spec dflash` beside slots: a lone row is its slot's EngineAdapter::step_dflash (bitwise the one-slot
@@ -25,6 +26,8 @@
 // block of k + 1 rows, k by the row budget and its slot's 4 GDN states - 3 at most in a further slot), then the row
 // verify, the acceptance per row as step_dflash's (greedy: the argmax prefix; sampled: accept_sampled with the
 // request's key, the walk keyed by it too), and the deferred commits' projection as ONE rows projection at the next step.
+// A row whose request repeats earlier text (its lookup inside the drafter answers) verifies the lookup's drafts and is
+// left out of the draft pass; its committed rows are projected as the others', so the drafter goes on from them.
 //
 // One device, one thread: every call comes from the scheduler's tick thread (under --parallel replica, from its card's
 // worker thread - cli::ReplicaEngine); nothing here is thread-safe.
@@ -50,6 +53,7 @@
 #include "cli/inkling2_serve.h"
 #include "cli/pipeline_serve_adapter.h"
 #include "cli/serve_adapters.h"
+#include "common/round_parts.h"
 #include "runtime/engine.h"
 #include "runtime/inkling2/inkling2_engine.h"
 #include "runtime/inkling2/inkling2_tp_engine.h"
@@ -78,9 +82,11 @@ template <> struct SlotsTraits<runtime::Engine> {
   static constexpr size_t V = model::Qwen35::kVocab;
   static constexpr bool kMtp = true;              // the MTP head's batched path (batched())
   static constexpr bool kCommitTogether = false;  // a slot's batched commit is its own
-  static constexpr bool kLookupInside = false;    // no lookup inside the drafter beside slots
+  // a row the lookup answers also takes the rows the deal left unused (lists that take any split of their rows), and
+  // two requests keep the 8-row lists: Inkling's
+  static constexpr bool kSpareRows = false;
   static std::unique_ptr<Adapter> adapter(runtime::Engine& e, uint32_t vocab, uint32_t k, bool lookup, bool dflash) {
-    return std::make_unique<EngineAdapter>(e, vocab, k, lookup, dflash);
+    return std::make_unique<EngineAdapter>(e, vocab, k, lookup && !dflash, dflash, lookup && dflash);
   }
   static l0::Context& context(runtime::Engine& e) { return e.context(); }
   static uint32_t prefill_tail(runtime::Engine&) { return 0; }   // Engine::prefill's own cut
@@ -148,9 +154,9 @@ template <> struct SlotsTraits<runtime::TpEngine> {
   using Adapter = pp::PipelineEngineAdapterT<runtime::TpEngine>;
   using Run = runtime::TpEngine::Run;
   static constexpr size_t V = model::Qwen35::kVocab;
-  static constexpr bool kMtp = true, kCommitTogether = false, kLookupInside = false;
+  static constexpr bool kMtp = true, kCommitTogether = false, kSpareRows = false;
   static std::unique_ptr<Adapter> adapter(runtime::TpEngine& e, uint32_t vocab, uint32_t k, bool lookup, bool dflash) {
-    return std::make_unique<Adapter>(e, vocab, uint32_t(V), k, lookup, dflash);
+    return std::make_unique<Adapter>(e, vocab, uint32_t(V), k, lookup && !dflash, dflash, lookup && dflash);
   }
   static l0::Context& context(runtime::TpEngine& e) { return e.context(0); }
   static uint32_t prefill_tail(runtime::TpEngine&) { return 1; }   // a pair stops at the prompt's last block end
@@ -221,7 +227,7 @@ struct InklingSlotsTraits {
     uint32_t slot, k;
   };
   static constexpr size_t V = model::Inkling2Desc::vocab_used;
-  static constexpr bool kMtp = false, kCommitTogether = true, kLookupInside = true;
+  static constexpr bool kMtp = false, kCommitTogether = true, kSpareRows = true;
   // several requests' chunks in one prompt pass where the engine has it (the one-card pool engine)
   static constexpr bool kPass = requires(E& e) { e.prefill_head(0u); };
   // tp: two chunks in flight, each at most chunk_rows(prefill_rows()) rows
@@ -296,7 +302,8 @@ class SlotsEngineT : public server::BatchEngineIface {
   static constexpr bool kPass = Traits::kPass;
 
  public:
-  // `mtp_k` / `lookup`: the server's --spec (EngineAdapter's arguments, every slot alike). `hooked`: the prefix cache
+  // `mtp_k` / `lookup`: the server's --spec (EngineAdapter's arguments, every slot alike; with `dflash`, `lookup` is
+  // prompt lookup inside the drafter). `hooked`: the prefix cache
   // is on - a prompt is then cut where the serial server's hooked Engine::prefill call cuts it (prefill_cut).
   // `mtp_active_max`: above this many decoding rows a step drafts nothing.
   // `dflash`: the engine's drafter proposes, `mtp_k` is then its deepest K (--spec-max).
@@ -315,6 +322,7 @@ class SlotsEngineT : public server::BatchEngineIface {
     }
     e_.select(0);
     pending_.resize(e_.slots());
+    saving_.assign(e_.slots(), false);
     masked_.resize(e_.slots());
     constexpr size_t V = Traits::V;
     // Pinned readback rows (EngineAdapter's): q [max_rows][V] (each row's drafts), p [kMaxRows][V] (one run's rows).
@@ -322,7 +330,7 @@ class SlotsEngineT : public server::BatchEngineIface {
                                       size_t(e_.max_rows() + E::kMaxRows) * V * 4);
   }
 
-  // Tests and the record.
+  // For tests.
   EngineAdapter& adapter(uint32_t slot) { return *adapters_.at(slot); }
 
   // b70-serve's reconfigure in place, with no request running: every slot's proposer at K (at most the slot's own
@@ -333,7 +341,7 @@ class SlotsEngineT : public server::BatchEngineIface {
       const uint32_t ks = std::min(k, built_k_[s]);
       EngineAdapter& a = on(s);   // its batched commit made, the slot selected
       if constexpr (requires { a.set_spec(ks, lookup_, df_built_, false); })
-        a.set_spec(ks, lookup_, ks > 0 && df_built_, false);
+        a.set_spec(ks, lookup_ && !df_built_, ks > 0 && df_built_, ks > 0 && lookup_ && df_built_);
       else
         a.set_spec(ks, lookup_);
     }
@@ -390,6 +398,7 @@ class SlotsEngineT : public server::BatchEngineIface {
     return on(slot).pos();
   }
   void reset(uint32_t slot) override {
+    saved(slot);
     pending_.at(slot).on = false;   // discarded, as EngineAdapter::reset discards its own
     masked_.at(slot) = nullptr;
     on(slot).reset();
@@ -399,8 +408,7 @@ class SlotsEngineT : public server::BatchEngineIface {
   }
 
   // The serial server's cut (ReplicaEngine's): the whole prompt in the engine's own chunks, so a prompt prefilled
-  // alone is bitwise the one-slot server's. A chunk stalls every decoding slot for its duration (the record measures
-  // it).
+  // alone is bitwise the one-slot server's. A chunk stalls every decoding slot for its duration.
   uint32_t prefill_cut(uint32_t /*slot*/, uint32_t pos, uint32_t remaining) override {
     return runtime::prefill_chunk_rows(pos, remaining, Traits::prefill_cap(e_), hooked_, E::kBlock,
                                        /*wide_stride=*/true, Traits::prefill_tail(e_), restore_grid() > 1);
@@ -437,6 +445,7 @@ class SlotsEngineT : public server::BatchEngineIface {
     return 1;
   }
   void prefill(const std::vector<Chunk>& chunks) override {
+    for (const Chunk& c : chunks) saved(c.slot);
     if constexpr (kPass) {
       // the call's prompt chunks as ONE pass; then each chunk that ends its prompt has its head run and its first id
       // drawn (the slots share the logits row: one head at a time); then the split-last replays, in order.
@@ -528,7 +537,7 @@ class SlotsEngineT : public server::BatchEngineIface {
     // their drafts pay for the 16.
     if constexpr (requires { Traits::row_price(e_, slots, ks); })
       if (df_) return Traits::row_price(e_, slots, ks);
-    if constexpr (Traits::kLookupInside) {   // Inkling's 8-row lists: the model's table (the plain step the unit)
+    if constexpr (Traits::kSpareRows) {   // Inkling's 8-row lists: the model's table (the plain step the unit)
       if (!live_) return 0;
       server::RowCost c = live_->row_cost(live_pos_);
       c.dflash = df_;
@@ -554,11 +563,8 @@ class SlotsEngineT : public server::BatchEngineIface {
     live_ = live;
     for (auto& a : adapters_) a->set_live_costs(live);
   }
-  // lookup inside the drafter (Inkling's: its adapter's window), a lone row's and a batched row's alike
-  uint32_t dflash_window() override {
-    if constexpr (Traits::kLookupInside) return adapters_[0]->dflash_window();
-    return 0;
-  }
+  // lookup inside the drafter (the drafter's window), a lone row's and a batched row's alike
+  uint32_t dflash_window() override { return adapters_[0]->dflash_window(); }
   std::vector<std::vector<uint32_t>> step_spec(const std::vector<SpecRow>& rows) override {
     if (rows.size() == 1) {
       ++lone_steps_;
@@ -601,16 +607,41 @@ class SlotsEngineT : public server::BatchEngineIface {
   size_t state_bytes() override { return adapters_[0]->state_bytes(); }
   size_t kv_bytes(uint32_t n) override { return adapters_[0]->kv_bytes(n); }
   uint64_t kv_form() override { return adapters_[0]->kv_form(); }
-  void save_state(uint32_t slot, void* host) override { on(slot).save_state(host); }
+  void save_state(uint32_t slot, void* host) override {
+    saving_.at(slot) = saving_[slot] || beside_;
+    on(slot).save_state(host);
+  }
   void load_state(uint32_t slot, const void* host, uint32_t p) override {
+    saved(slot);
     pending_.at(slot).on = false;
     masked_.at(slot) = nullptr;
     on(slot).load_state(host, p);
   }
-  void save_kv(uint32_t slot, uint32_t b, uint32_t en, void* host) override { on(slot).save_kv(b, en, host); }
-  void load_kv(uint32_t slot, uint32_t b, uint32_t en, const void* host) override { on(slot).load_kv(b, en, host); }
+  void save_kv(uint32_t slot, uint32_t b, uint32_t en, void* host) override {
+    saving_.at(slot) = saving_[slot] || beside_;
+    on(slot).save_kv(b, en, host);
+  }
+  void load_kv(uint32_t slot, uint32_t b, uint32_t en, const void* host) override {
+    saved(slot);
+    on(slot).load_kv(b, en, host);
+  }
+  bool snap_beside(bool on) override {
+    e_.snap_beside(on);
+    beside_ = on;
+    return true;
+  }
+  void snap_beside_wait() override {
+    e_.snap_beside_wait();
+    saving_.assign(saving_.size(), false);
+  }
 
  private:
+  bool beside_ = false;        // snap_beside
+  std::vector<bool> saving_;   // the slots whose snapshot copies may still run
+  // Before a call that changes `slot`: its snapshot's copies have read it.
+  void saved(uint32_t slot) {
+    if (saving_.at(slot)) snap_beside_wait();
+  }
   uint32_t pass_cap_ = 0;   // set_pass_cap: the next prefill()'s, then 0
   // redraw_banned's settling points: the prompt's last chunk (its mask named from here on), a lone step's or
   // truncate_to's pending id (the slot's adapter, the slot selected), a batched run's id at row `row` of the step's
@@ -636,7 +667,11 @@ class SlotsEngineT : public server::BatchEngineIface {
   std::vector<uint32_t> lone_spec(const SpecRow& r) {
     EngineAdapter& a = on(r.slot);
     if (r.dflash_lookup) {   // the serial server's lookup-inside-the-drafter iteration (ReplicaEngine's)
-      if (r.lookup_cap != nullptr) *r.lookup_cap = a.lookup_cap(*r.sampling);
+      if (r.lookup_cap != nullptr) {
+        *r.lookup_cap = a.lookup_cap(*r.sampling);
+        // the drafts the slot's verify takes, so the request's policy observes what was verified
+        if constexpr (!Traits::kSpareRows) *r.lookup_cap = std::min({*r.lookup_cap, a.mtp_k(), e_.max_verify_k()});
+      }
       auto run = a.step_drafts_or_many(*r.sampling, r.k, *r.propose);
       if (r.drafted != nullptr) *r.drafted = a.drafted(r.k);
       return run;
@@ -683,12 +718,18 @@ class SlotsEngineT : public server::BatchEngineIface {
   void flush(uint32_t slot) {
     Pending& q = pending_.at(slot);
     if (!q.on) return;
+    const common::RoundCommit commit_part;
     q.on = false;
     e_.select(slot);
     // beside a drafter: one rows projection for every slot
     Traits::commit(e_, *adapters_.at(slot), q.j, q.next, /*defer_projection=*/true);
   }
   void flush_all() {
+    const common::RoundCommit commit_part;
+    [[maybe_unused]] const auto together = [&] {   // every commit's reads for the next step (Qwen4's n-gram rows)
+      if constexpr (requires { e_.reads_together(); }) return e_.reads_together();
+      else return 0;
+    }();
     for (uint32_t s = 0; s < e_.slots(); ++s) {
       flush(s);
       e_.select(s);
@@ -802,7 +843,9 @@ class SlotsEngineT : public server::BatchEngineIface {
         looked[i] = true;
         ks[i] = std::min<uint32_t>({static_cast<uint32_t>(d.size()), E::kMaxDraft, e_.max_verify_k()});
         if (r.mtp_lookup && ks[i] > r.k) {
-          const uint32_t extra = std::min(ks[i] - r.k, spare);
+          // (the scheduler took the pages of r.k: a deeper run takes its own, or keeps to r.k where none is free)
+          uint32_t extra = std::min(ks[i] - r.k, spare);
+          if (extra > 0 && !take_pages(r.slot, ns[i] + r.k + extra + 1)) extra = 0;
           ks[i] = r.k + extra;
           spare -= extra;
         }
@@ -833,9 +876,9 @@ class SlotsEngineT : public server::BatchEngineIface {
     // sampled row draws its own k drafts with its own key (the extra ones keep the argmax: no draw).
     uint32_t deepest = 0;
     for (size_t i : mtp) deepest = std::max(deepest, ks[i]);
-    for (size_t i : mtp) {   // every row needs room for the deepest K
+    for (size_t i : mtp) {   // every row needs room and pages for the deepest K
       e_.select(rows[i].slot);
-      if (e_.max_verify_k() < deepest) deepest = 0;
+      if (deepest > 0 && (e_.max_verify_k() < deepest || !take_pages(rows[i].slot, ns[i] + deepest))) deepest = 0;
     }
     // The repetition penalty's tail for a sampled draft: the row's pending id and the drafts it has drawn so far.
     std::vector<std::vector<uint32_t>> hist(rows.size());
@@ -914,6 +957,7 @@ class SlotsEngineT : public server::BatchEngineIface {
     e_.verify_rows(runs);
     const uint32_t* ids = e_.rows_ids();
     const StepTop st = step_top(rows, runs);
+    common::round_accept();
     std::vector<std::vector<uint32_t>> out(rows.size());
     uint32_t r0 = 0;
     for (size_t i = 0; i < rows.size(); ++i) {
@@ -957,7 +1001,7 @@ class SlotsEngineT : public server::BatchEngineIface {
   }
 
   // the class comment's DFlash step of several rows (and Inkling's plain one: no row drafts). A row whose request's
-  // lookup inside the drafter answers verifies the lookup's drafts instead of drafting (Inkling's dflash_window).
+  // lookup inside the drafter answers verifies the lookup's drafts instead of drafting (dflash_window).
   std::vector<std::vector<uint32_t>> batched_dflash(const std::vector<SpecRow>& rows) {
     ++batched_steps_;
     flush_all();
@@ -972,8 +1016,9 @@ class SlotsEngineT : public server::BatchEngineIface {
     std::vector<bool> looked(rows.size(), false);   // the row verifies its request's lookup drafts
     std::vector<uint32_t> slots;                    // each row's request
     for (const SpecRow& r : rows) slots.push_back(r.slot);
-    // A row the lookup answers verifies its drafts within the step's rows: its K, then the rows the deal left unused.
-    uint32_t spare = step_rows(uint32_t(rows.size()));
+    // A row the lookup answers verifies its drafts within the step's rows: its K (the deal gives a request inside a
+    // lookup run the drafts that run keeps), then on Inkling's lists the rows the deal left unused.
+    uint32_t spare = Traits::kSpareRows ? step_rows(uint32_t(rows.size())) : 0;
     for (const SpecRow& r : rows) spare = spare > r.k + 1 ? spare - (r.k + 1) : 0;
     for (size_t i = 0; i < rows.size(); ++i) {
       const SpecRow& r = rows[i];
@@ -986,21 +1031,27 @@ class SlotsEngineT : public server::BatchEngineIface {
         kmax = std::min(kmax, Traits::row_k(e_, slots, r.slot));
       uint32_t k = std::min({r.k, a.mtp_k(), kmax});
       if (r.dflash_lookup && r.propose != nullptr) {
-        if (r.lookup_cap != nullptr) *r.lookup_cap = a.lookup_cap(*r.sampling);
+        if (r.lookup_cap != nullptr) {
+          *r.lookup_cap = a.lookup_cap(*r.sampling);
+          // what the verify checks, so the request's policy observes that
+          if constexpr (!Traits::kSpareRows) *r.lookup_cap = std::min({*r.lookup_cap, r.k, kmax});
+        }
         std::vector<uint32_t> d = (*r.propose)(xs[i]);
+        const uint32_t extra = d.size() > r.k ? std::min(uint32_t(d.size()) - r.k, spare) : 0;
         if (!d.empty()) {
           looked[i] = true;
-          const uint32_t extra = d.size() > r.k ? std::min(uint32_t(d.size()) - r.k, spare) : 0;
           spare -= extra;
           d.resize(std::min<size_t>({d.size(), size_t(r.k) + extra, kmax}));
-          drafts[i] = d;
           k = uint32_t(d.size());
+          if constexpr (requires { Traits::set_draft(e_, 0u, 0u); })
+            for (uint32_t t = 0; t < k; ++t) Traits::set_draft(e_, t, d[t]);
+          drafts[i] = std::move(d);
         }
       }
       if (!looked[i] && !r.sampling->greedy && !Traits::samples(e_)) k = 0;
-      if (Traits::kLookupInside && r.drafted != nullptr) *r.drafted = k;
+      if (Traits::kSpareRows && r.drafted != nullptr) *r.drafted = k;
       runs.push_back({r.slot, k});
-      Traits::count_k(a, k);
+      if (!looked[i]) Traits::count_k(a, k);
       if (k == 0 || looked[i]) continue;
       SlotDraft d{r.slot, k, 0.0f, 0};
       if (!r.sampling->greedy) {   // step_dflash's keying: the request's own key
@@ -1018,7 +1069,8 @@ class SlotsEngineT : public server::BatchEngineIface {
         drafts[i].assign(o.ids, o.ids + runs[i].k);
       }
     std::vector<std::array<float, server::DraftCalib::kPositions>> p(rows.size());
-    const bool cut = calib_ && !draft.empty() && std::ranges::none_of(looked, [](bool b) { return b; }) &&
+    const bool cut = calib_ && !draft.empty() &&
+                     !(Traits::kSpareRows && std::ranges::any_of(looked, [](bool b) { return b; })) &&
                      row_cost(slots, std::vector<uint32_t>(rows.size(), 0)) > 0;
     if (cut) {   // the confidence cut (set_draft_calib)
       std::vector<std::vector<double>> kept(rows.size());
@@ -1028,8 +1080,12 @@ class SlotsEngineT : public server::BatchEngineIface {
         want[i] = std::min(runs[i].k, server::DraftCalib::kPositions);
         budget += want[i] + 1;
         if (want[i] == 0) continue;
-        const runtime::dflash::DFlashDraftOut& o = Traits::readback(e_, rows[i].slot);
         double s = 1.0;
+        if (looked[i]) {   // the lookup's drafts at the rate its request keeps them
+          for (uint32_t j = 0; j < want[i]; ++j) kept[i].push_back(s *= rows[i].lookup_alpha);
+          continue;
+        }
+        const runtime::dflash::DFlashDraftOut& o = Traits::readback(e_, rows[i].slot);
         for (uint32_t j = 0; j < want[i]; ++j) {
           p[i][j] = float(server::dflash_q(o.cand_row(j), o.scores_row(j), runtime::dflash::DFlashDraftOut::kTopK,
                                            temps[i] > 0 ? temps[i] : 1.0f)
@@ -1043,10 +1099,12 @@ class SlotsEngineT : public server::BatchEngineIface {
         runs[i].k = ks[i];
         drafts[i].resize(ks[i]);
         if (rows[i].drafted != nullptr) *rows[i].drafted = ks[i];
+        if (looked[i] && rows[i].proposed != nullptr) *rows[i].proposed = ks[i];
       }
     }
     const uint32_t* ids = Traits::verify_rows(e_, runs, xs, drafts);
     const StepTop st = step_top(rows, runs);
+    common::round_accept();
     std::vector<std::vector<uint32_t>> out(rows.size());
     uint32_t r0 = 0;
     for (size_t i = 0; i < rows.size(); ++i) {
@@ -1067,7 +1125,7 @@ class SlotsEngineT : public server::BatchEngineIface {
                                            step_row(a, p_host, r0))
                   : server::accept_sampled(p_host, drafts[i].data(), k, vocab_used_, V, *r.sampling, n, history);
       }
-      if (cut)   // the verified drafts up to the first rejection
+      if (cut && !looked[i])   // the drafter's verified drafts up to the first rejection
         for (uint32_t j = 0; j < k && j <= acc.accepted; ++j) calib_->observe(j, p[i][j], j < acc.accepted);
       Pending& pd = pending_[r.slot];
       pd.on = true;
@@ -1079,7 +1137,16 @@ class SlotsEngineT : public server::BatchEngineIface {
       pd.drafts = drafts[i];
       out[i].push_back(xs[i]);
       out[i].insert(out[i].end(), drafts[i].begin(), drafts[i].begin() + acc.accepted);
-      Traits::count(a, k, acc.accepted, uint32_t(out[i].size()));
+      uint32_t made = k;
+      if constexpr (requires { a.lk_iters_; })
+        if (looked[i]) {   // counted apart, as the adapter's own lookup round (Inkling's counts every round alike)
+          ++a.lk_iters_;
+          a.lk_drafted_ += k;
+          a.lk_accepted_ += acc.accepted;
+          a.lk_ids_ += out[i].size();
+          made = 0;
+        }
+      Traits::count(a, made, acc.accepted, uint32_t(out[i].size()));
       r0 += k + 1;
     }
     return out;
@@ -1088,7 +1155,7 @@ class SlotsEngineT : public server::BatchEngineIface {
   // The rows a step of `requests` decoding rows may carry: the engine's; Inkling's 16-row lists from three requests on
   // (two keep the 8-row lists).
   uint32_t step_rows(uint32_t requests) const {
-    if constexpr (Traits::kLookupInside)
+    if constexpr (Traits::kSpareRows)
       if (requests <= 2) return std::min<uint32_t>(e_.max_rows(), E::kMaxRows);
     return e_.max_rows();
   }
@@ -1099,7 +1166,7 @@ class SlotsEngineT : public server::BatchEngineIface {
   uint32_t mtp_active_max_;
   bool df_ = false;   // --spec dflash: the engine's drafter proposes
   bool df_built_;     // ... built so (set_spec switches df_)
-  bool lookup_;       // the adapters' prompt lookup as built
+  bool lookup_;       // the adapters' prompt lookup as built (inside the drafter with df_built_)
   std::vector<uint32_t> built_k_;   // each slot's deepest K as built
   std::vector<std::unique_ptr<EngineAdapter>> adapters_;
   std::vector<Pending> pending_;

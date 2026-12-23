@@ -17,8 +17,7 @@ namespace server {
 // asks for more (kStallFixedFactor).
 inline constexpr double kStallBudgetMs = 200;
 // A cut call's budget is at least this many times the call's fitted fixed cost, so that cost stays at or under a
-// quarter of each call: Qwen4-35B-A3B tp's calls cost ~130 ms whatever their rows, and calls of a 200 ms budget spent
-// half their time on it (a 32k prompt beside 4 decoding requests 2.46 -> 5.13 s to its first id).
+// quarter of each call: Qwen4-35B-A3B tp's calls cost ~130 ms whatever their rows, over half of a 200 ms budget.
 inline constexpr double kStallFixedFactor = 4;
 inline constexpr uint32_t kStallGrid = 64;   // runtime::kRestoreGrid
 inline constexpr double kPassCostDecay = 0.75;

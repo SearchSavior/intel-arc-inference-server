@@ -8,7 +8,8 @@
 // int8 file read per head and held to the descriptor (check_q4_ple); nothing unconsumed; the plan of the
 // 4-layer model with the head fits one 32.53 GB card. Every layer's two tensor-parallel halves
 // (loader::q4_tp_layer) joined back equal the one-card repack bitwise - the column cuts' columns each placed once, the
-// K cuts and the experts' halves concatenated - and each half's bytes = q4_layer_bytes(q4_tp_card).
+// K cuts and the experts' halves concatenated, a||b's columns whole on both cards - and each half's bytes =
+// q4_layer_bytes(q4_tp_card).
 #include <array>
 #include <cstring>
 #include <vector>
@@ -100,9 +101,13 @@ void check_tp_halves(const model::Qwen4ExpDesc& d, uint32_t l, const loader::Q4H
     const std::vector<uint32_t> c[2] = {loader::q4_tp_columns(d, Q4LinearId::GdnQkvz, 0),
                                         loader::q4_tp_columns(d, Q4LinearId::GdnQkvz, 1)};
     join_cols(full.gdn_qkvz, {h[0].gdn_qkvz, h[1].gdn_qkvz}, c);
-    const std::vector<uint32_t> ab[2] = {loader::q4_tp_columns(d, Q4LinearId::GdnAb, 0),
-                                         loader::q4_tp_columns(d, Q4LinearId::GdnAb, 1)};
-    join_cols(full.gdn_ab, {h[0].gdn_ab, h[1].gdn_ab}, ab);
+    // a||b: the same tiles on both cards, every real column once and the padding zero
+    const std::vector<uint32_t> ab = loader::q4_tp_columns(d, Q4LinearId::GdnAb, 0);
+    CHECK_EQ(ab.size(), size_t(2) * d.gdn_v_heads);
+    CHECK(ab == loader::q4_tp_columns(d, Q4LinearId::GdnAb, 1) && h[0].gdn_ab.tiles == h[1].gdn_ab.tiles);
+    join_cols(full.gdn_ab, {h[0].gdn_ab, h[1].gdn_ab}, {ab, {}});
+    CHECK(h[0].gdn_ab.tiles == loader::q4_tiles_cols(full.gdn_ab.tiles, full.gdn_ab.shape.K, full.gdn_ab.shape.N, ab,
+                                                     full.gdn_ab.shape.N));
     join_krows(full.gdn_out, {h[0].gdn_out, h[1].gdn_out});
     // the small block: each card's conv channels' taps, its v-heads' two rows, the gated norm whole
     const loader::SmallLayout s1 = loader::q4_gdn_small(d), sc = loader::q4_gdn_small(model::q4_tp_card(d, 0));

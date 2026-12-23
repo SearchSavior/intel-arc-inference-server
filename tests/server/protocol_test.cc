@@ -702,6 +702,80 @@ void case_tool_calls() {
   CHECK(!body.at("usage").contains("prompt_tokens_details"));
 }
 
+// The model ends inside its thinking on a complete call: a tool call, the thinking before it reasoning_content, the
+// finish_reason tool_calls - body and stream alike. Text after the call, a cut by max_tokens or tool_choice none: all of
+// it is reasoning.
+void case_open_thinking_call() {
+  const std::string call = "<tool_call>\n<function=read>\n<parameter=filePath>\n/w/x.cc\n</parameter>\n</function>\n</tool_call>";
+  struct Want {
+    std::string text;
+    json extra;
+    std::string reasoning, finish;
+    bool call;
+  };
+  for (const Want& w : {Want{"plan it\n\n" + call, json::object(), "plan it", "tool_calls", true},
+                        Want{"plan it\n" + call + "\nNo.", json::object(), "plan it\n" + call + "\nNo.", "stop", false},
+                        Want{"plan it\n" + call, json{{"tool_choice", "none"}}, "plan it\n" + call, "stop", false},
+                        Want{"plan it\n" + call, json{{"max_tokens", 34}}, "plan it\n" + call, "length", false}}) {
+    Fixture fixture;
+    fixture.tmpl.think_tag = true;
+    std::vector<uint32_t> script = fixture.tok.raw(w.text, 3);
+    const size_t generated = w.extra.contains("max_tokens") ? w.extra.at("max_tokens").get<size_t>() : script.size();
+    CHECK_EQ(generated, script.size());   // the length case ends right after the call too
+    script.push_back(248046);
+    fixture.engine.script = script;
+    auto client = fixture.client();
+    json request = tool_body();
+    request.update(w.extra);
+    const auto response = client.Post("/v1/chat/completions", request.dump(), "application/json");
+    CHECK(response);
+    CHECK_EQ(response->status, 200);
+    const json body = json::parse(response->body);
+    const json& choice = body.at("choices").at(0);
+    CHECK_EQ(choice.at("finish_reason"), json(w.finish));
+    CHECK_EQ(choice.at("message").at("reasoning_content"), json(w.reasoning));
+    CHECK_EQ(choice.at("message").contains("tool_calls"), w.call);
+    CHECK_EQ(choice.at("message").at("content"), w.call ? json(nullptr) : json(""));
+    if (w.call) {
+      CHECK_EQ(choice.at("message").at("tool_calls").size(), 1U);
+      check_call(choice.at("message").at("tool_calls").at(0), 0, false);
+    }
+    CHECK_EQ(body.at("usage").at("completion_tokens").get<size_t>(), generated);
+    const uint32_t counted = body.at("usage").at("completion_tokens_details").at("reasoning_tokens");
+    if (w.call) CHECK_EQ(counted, 3U);   // "plan it" in pieces of 3 bytes: the call's ids are not reasoning
+
+    request["stream"] = true;
+    request["stream_options"] = {{"include_usage", true}};
+    const StreamReply reply = stream(client, "/v1/chat/completions", request);
+    CHECK_EQ(reply.status, 200);
+    std::string reasoning, content, finish;
+    std::vector<json> calls;
+    uint32_t streamed_count = 0;
+    for (const std::string& frame : sse_frames(reply.body)) {
+      if (frame == "data: [DONE]") continue;
+      const json j = frame_json(frame);
+      if (j.contains("usage") && j.at("usage").is_object())
+        streamed_count = j.at("usage").at("completion_tokens_details").at("reasoning_tokens");
+      if (j.at("choices").empty()) continue;
+      const json& c = j.at("choices").at(0);
+      const json& delta = c.at("delta");
+      if (delta.contains("reasoning_content")) {
+        CHECK(calls.empty());
+        reasoning += delta.at("reasoning_content").get<std::string>();
+      }
+      if (delta.contains("content")) content += delta.at("content").get<std::string>();
+      if (delta.contains("tool_calls")) calls.push_back(delta.at("tool_calls").at(0));
+      if (!c.at("finish_reason").is_null()) finish = c.at("finish_reason").get<std::string>();
+    }
+    CHECK_EQ(reasoning, w.reasoning);
+    CHECK(content.empty());
+    CHECK_EQ(finish, w.finish);
+    CHECK_EQ(calls.size(), w.call ? size_t(1) : size_t(0));
+    if (w.call) check_call(calls[0], 0, true);
+    CHECK_EQ(streamed_count, counted);
+  }
+}
+
 // --log-requests writes each request with its ids.
 void case_request_log() {
   char dir_template[] = "/tmp/b70_reqlog_XXXXXX";
@@ -755,6 +829,7 @@ int main() {
   case_fifo_and_overload();
   case_unknown_fields();
   case_tool_calls();
+  case_open_thinking_call();
   case_request_log();
   case_first_id_before_step();
   case_first_id_ends();

@@ -24,6 +24,7 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include "common/card_fault.h"
 #include "server/anthropic.h"
 #include "server/api_key.h"
 #include "server/batch_engine.h"
@@ -95,11 +96,17 @@ struct Deadline {
   bool passed() const { return at != 0 && steady_seconds() >= at; }
 };
 
+// The request's API key name for the log, the metrics and the trace: "-" for --api-key's unnamed key, "" for none.
+std::string key_name(const Request& r) { return r.key ? r.key->name() : ""; }
+
 // The request was cancelled (its client hung up, or the server is stopping) before its prefill (the serial server's
 // queue): nothing ran, nobody reads the reply.
 struct ClientGone : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
+
+bool has_image_parts(const Request& r);
+void refuse_failed(httplib::Response& response, bool messages, const std::exception& error);
 
 // The 400 of a request's image `k` (from 0) of `n` that the vision side refused: what is wrong with it (VisionIface's
 // std::invalid_argument).
@@ -202,7 +209,7 @@ LoadingListener::LoadingListener(const Options& opts) : impl_(std::make_unique<I
       response.set_content(R"({"status":"loading"})", "application/json");
     });
   version_route(impl_->svr);
-  require_api_key(impl_->svr, opts.api_key);
+  require_api_key(impl_->svr, opts.api_keys);
 }
 
 LoadingListener::~LoadingListener() { stop(); }
@@ -262,6 +269,7 @@ struct Server::Impl {
   // GuardTags::close_text tokenised (under prompt_mutex, on first use).
   std::string guard_close_text;
   std::vector<uint32_t> guard_close;
+  std::optional<SystemEnd> system_end;   // the chat format's (under prompt_mutex, on first use)
   // The tool-call block's open and close marker ids (GuardSection::Call), tokenised once (under prompt_mutex) on the
   // first request with an exempt server-side penalty; nullopt: either marker is not one id.
   bool call_marks_read = false;
@@ -273,6 +281,11 @@ struct Server::Impl {
   static constexpr size_t kGrammars = 64;
   // stop() sets it first: every request's cancel signal (beside its own client's hang-up) from then on.
   std::atomic<bool> stopping{false};
+  // note_failed / note_done: the failures in a row a full card explains.
+  std::mutex full_mutex;
+  uint32_t full_fails = 0;
+  uint64_t full_refused = 0;   // common::refused_count() at the last one
+  double full_at = 0;          // when the last one failed
   std::unique_ptr<Metrics> metrics;   // --metrics (null: off)
   std::unique_ptr<Tracer> tracer;     // --metrics --otlp-traces-endpoint (null: off)
   std::string fingerprint;            // system_fingerprint(opts_.fingerprint_setup); empty: none
@@ -333,7 +346,17 @@ Server::Server(Deps deps, Options opts, BatchEngineIface* batch)
   }
   if (impl_->batch) start_scheduler(false);
   impl_->svr.set_tcp_nodelay(opts_.tcp_nodelay);
-  require_api_key(impl_->svr, opts_.api_key);
+  // what no route caught (a request waiting for its turn when a card is lost): httplib's own reply has no body
+  impl_->svr.set_exception_handler([](const httplib::Request& request, httplib::Response& response, std::exception_ptr e) {
+    try {
+      std::rethrow_exception(e);
+    } catch (const std::exception& error) {
+      refuse_failed(response, request.path.starts_with(kMessagesRoute), error);
+    } catch (...) {
+      refuse_failed(response, request.path.starts_with(kMessagesRoute), std::runtime_error("unknown error"));
+    }
+  });
+  require_api_key(impl_->svr, opts_.api_keys);
   // With images a request body holds them as base64: 64 screenshots of 1,920 x 1,080 as PNG are up to 8.3 MB each
   // (6.2 MB of pixels that do not compress), 530 MB together - past httplib's 100 MB.
   if (opts_.vision) impl_->svr.set_payload_max_length(size_t(640) << 20);
@@ -430,7 +453,7 @@ Server::Server(Deps deps, Options opts, BatchEngineIface* batch)
   if (opts_.metrics) {
     impl_->metrics = std::make_unique<Metrics>(opts_.served_model,
                                                impl_->batch ? impl_->batch->max_len() : deps_.engine.max_len(),
-                                               opts_.parallel_desc);
+                                               opts_.parallel_desc, opts_.api_keys && opts_.api_keys->named());
     if (!opts_.otlp_traces_endpoint.empty())
       impl_->tracer = std::make_unique<Tracer>(opts_.otlp_traces_endpoint, opts_.otlp_queue_spans);
     impl_->svr.Get(kMetricsRoute, [this](const httplib::Request&, httplib::Response& response) {
@@ -475,6 +498,7 @@ void Server::configure_spec() {
     LookupInDFlashOptions o;
     o.window = deps_.engine.dflash_window();
     o.max_k = deps_.engine.mtp_k();
+    o.first_match = opts_.spec_dflash_first_match;
     impl_->lookup_in_dflash.emplace(o);
   }
   if (!opts_.spec_dflash_lookup && !opts_.spec_mtp_lookup) impl_->lookup_in_dflash.reset();
@@ -515,6 +539,8 @@ void Server::start_scheduler(bool restart) {
   so.lookup_adaptive = opts_.lookup_adaptive;
   so.mtp_lookup = opts_.spec_mtp_lookup;   // per request on its card
   so.dflash_lookup_window = opts_.spec_dflash_lookup ? b.dflash_window() : 0;   // the same in a drafter
+  so.dflash_first_match = opts_.spec_dflash_first_match;
+  so.dflash_lookup_deal = opts_.spec_dflash_deal;
   so.step_k = impl_->step_k;
   so.kv_usage = opts_.metrics;
   so.pool_status = true;   // GET /v1/status
@@ -544,9 +570,11 @@ void Server::restart_scheduler() {
 bool Server::batch_turn(bool if_idle) {
   std::unique_lock<std::mutex> lock(impl_->state_mutex);
   if (if_idle && (impl_->turn || impl_->runs != 0)) return false;
-  impl_->queue_changed.wait(lock, [this] { return !impl_->turn; });
+  impl_->queue_changed.wait(lock, [this] { return !impl_->turn || common::card_faulted(); });
+  common::throw_if_faulted();
   impl_->turn = true;
-  impl_->queue_changed.wait(lock, [this] { return impl_->runs == 0; });
+  impl_->queue_changed.wait(lock, [this] { return impl_->runs == 0 || common::card_faulted(); });
+  common::throw_if_faulted();
   return true;
 }
 
@@ -648,6 +676,33 @@ void Server::stop() {
   if (impl_->thread.joinable()) impl_->thread.join();
 }
 
+void Server::fault() {
+  { std::lock_guard<std::mutex> lock(impl_->state_mutex); }   // a waiter is either before its check or in its wait
+  impl_->queue_changed.notify_all();
+  stop();
+}
+
+void Server::note_failed(const Request& r, double t_start) {
+  constexpr uint32_t kFull = 3;
+  if (has_image_parts(r)) return;   // the tower's memory grows with the image: that request's own failure
+  {
+    std::lock_guard<std::mutex> lock(impl_->full_mutex);
+    const uint64_t refused = common::refused_count();
+    if (refused == impl_->full_refused || t_start < impl_->full_at) return;
+    impl_->full_refused = refused;
+    impl_->full_at = steady_seconds();
+    if (++impl_->full_fails < kFull) return;
+  }
+  common::begin_card_fault("a card stays out of memory: " + std::to_string(kFull) + " requests in a row failed and none "
+                           "ran in between. Stop what else holds the card's memory or lower --max-len, then start the "
+                           "server again");
+}
+
+void Server::note_done() {
+  std::lock_guard<std::mutex> lock(impl_->full_mutex);
+  impl_->full_fails = 0;
+}
+
 bool Server::stopping() const { return impl_->stopping.load(std::memory_order_relaxed); }
 
 int Server::bound_port() const {
@@ -665,7 +720,7 @@ Server::Turn Server::acquire(uint64_t& ticket, bool queue, double until) {
   ticket = impl_->next_ticket++;
   if (ticket == impl_->serving) return Turn::Taken;
   ++impl_->waiting;
-  const auto turn = [this, ticket] { return ticket == impl_->serving; };
+  const auto turn = [this, ticket] { return ticket == impl_->serving || common::card_faulted(); };
   bool taken = true;
   if (until == 0) {
     impl_->queue_changed.wait(lock, turn);
@@ -676,6 +731,7 @@ Server::Turn Server::acquire(uint64_t& ticket, bool queue, double until) {
     if (!taken) impl_->left.insert(ticket);
   }
   --impl_->waiting;
+  common::throw_if_faulted();
   return taken ? Turn::Taken : Turn::Late;
 }
 
@@ -826,12 +882,15 @@ ImagePrompt Server::with_images(std::vector<uint32_t> ids, const std::vector<std
       throw image_refusal(k, images.size(),
                           std::format("the request's images before it took {:.1f} s to decode, over the limit of {:g} "
                                       "s: send fewer or smaller images", decode_s, opts_.image_decode_s));
-    if (gone())
+    if (gone()) {
+      common::throw_if_faulted();
       throw ClientGone("the request was cancelled (the client hung up or the server is stopping) before its image " +
                        std::to_string(k + 1) + " of " + std::to_string(images.size()));
+    }
     try {
       encoded.push_back(opts_.vision->encode(images[k], probes[k], gone));
     } catch (const VisionIface::Cancelled&) {
+      common::throw_if_faulted();
       throw ClientGone("the request was cancelled (the client hung up or the server is stopping) in its image " +
                        std::to_string(k + 1) + " of " + std::to_string(images.size()));
     } catch (const std::invalid_argument& error) {
@@ -886,8 +945,10 @@ Server::Outcome Server::generate(const Request& r, const std::shared_ptr<Session
   const uint32_t budget = static_cast<uint32_t>(max_len - outcome.prompt_ids.size());
   const uint32_t max_tokens = std::min(r.max_tokens.value_or(budget), budget);
   outcome.usage.prompt_tokens = static_cast<uint32_t>(outcome.prompt_ids.size());
-  if (gone())
+  if (gone()) {
+    common::throw_if_faulted();
     throw ClientGone("the request was cancelled (the client hung up or the server is stopping) before it started");
+  }
 
   // restart from the resident session or the deepest host snapshot, prefill
   // the tail (the block hook writes it through); with the cache off, reset() + prefill.
@@ -900,9 +961,10 @@ Server::Outcome Server::generate(const Request& r, const std::shared_ptr<Session
   // The prompt-end snapshot's state and KV are stored after the first id is out (generate_tail). A cancel stops the
   // prompt pass at its next snapshot point (with the prefix cache on): the ids before it stay stored, the request ends
   // as one cancelled in decode does.
+  const uint32_t system = session.enabled() ? system_ids(r, prompt, outcome.prompt_ids) : 0;
   try {
     outcome.prefix = session.begin(outcome.prompt_ids, r.chat && opts_.prefix_split_last, /*defer_prompt_end=*/true,
-                                   gone, ip.media ? &ip.keys : nullptr);
+                                   gone, ip.media ? &ip.keys : nullptr, system);
   } catch (const PrefixSession::Cancelled& c) {
     outcome.cancelled = true;
     outcome.finish_reason = "length";
@@ -948,6 +1010,13 @@ std::unique_ptr<LoopGuard> Server::make_guard(const Request& r, const std::strin
   const bool detect = opts_.loop_guard && !r.ignore_eos;
   if (!detect && budget < 0) return nullptr;
   return std::make_unique<LoopGuard>(guard_tags(opts_.chat_format, prompt), detect, budget);
+}
+
+uint32_t Server::system_ids(const Request& r, const std::string& prompt, const std::vector<uint32_t>& ids) {
+  if (!r.chat || !SystemEnd::opens(opts_.chat_format, prompt)) return 0;
+  std::lock_guard<std::mutex> lock(impl_->prompt_mutex);   // the tokenizer is one thread's at a time
+  if (!impl_->system_end) impl_->system_end.emplace(opts_.chat_format, deps_.tok);
+  return (*impl_->system_end)(ids);
 }
 
 const std::vector<uint32_t>& Server::guard_close_ids(const std::string& close_text) {
@@ -997,7 +1066,10 @@ void Server::log_guard(const std::string& id, const Outcome& outcome) {
       std::print(stderr, "loop guard: request {} ended its thinking: a {:d}-id cycle repeated {:d} times at {:d} of its output\n",
                  id, v.period, v.repeats, v.at);
   }
-  if (!outcome.guard_notes.empty()) std::fflush(stderr);
+  if (outcome.open_calls != 0)
+    std::print(stderr, "tool calls: request {} ended inside its thinking on {:d} complete call{}: returned as tool calls\n",
+               id, outcome.open_calls, outcome.open_calls == 1 ? "" : "s");
+  if (!outcome.guard_notes.empty() || outcome.open_calls != 0) std::fflush(stderr);
 }
 
 // One request's text rules, the serial loop's and the scheduler's alike: each id's text through the streamer and the
@@ -1019,6 +1091,7 @@ struct Server::TextRouter {
   bool keep_reasoning_ids = false;
   bool reasoning_seen = false, reasoning_kept = false;
   std::vector<uint32_t> reasoning_ids;
+  std::vector<size_t> text_ends;   // ... and, per generated id, out.raw_text's size after it
   // tool_choice required or a named tool: the call written where the answer starts (null: neither). `banned`: the
   // ids the request's sampler masks (Sampling::banned points here).
   std::unique_ptr<ToolOpener> opener;
@@ -1064,9 +1137,14 @@ struct Server::TextRouter {
         reasoning_seen = true;
       } else if (keep_reasoning_ids && reasoning_seen && !reasoning_kept) {
         reasoning_kept = true;
-        reasoning_ids = out.out_ids;
-        out.reasoning_end = out.out_ids.size();
+        size_t n = out.out_ids.size();
+        // a call the open reasoning ended in: the reasoning's ids are those before the first such call's marker
+        if (d.open_bytes != 0)
+          n = size_t(std::ranges::upper_bound(text_ends, out.raw_text.size() - d.open_bytes) - text_ends.begin());
+        reasoning_ids.assign(out.out_ids.begin(), out.out_ids.begin() + n);
+        out.reasoning_end = n;
       }
+      if (d.open_bytes != 0) ++out.open_calls;
       if (d.kind == Delta::Content) {
         pending += d.text;
         continue;
@@ -1105,6 +1183,7 @@ struct Server::TextRouter {
         else verdict = guard->push(id, piece);
       }
     }
+    if (keep_reasoning_ids) text_ends.push_back(out.raw_text.size());
     for (const std::string& stop : stops) {
       const size_t at = pending.find(stop);
       if (at != std::string::npos) {
@@ -1121,7 +1200,7 @@ struct Server::TextRouter {
   // The end of a request that stopped on EOS (`eos_stop`), a stop string or the length.
   void finish(bool eos_stop) {
     if (out.finish_reason == "length") add_text(streamer->flush());
-    if (parser && (eos_stop || out.finish_reason == "length")) route(parser->finish());
+    if (parser && (eos_stop || out.finish_reason == "length")) route(parser->finish(eos_stop));
     flush_pending(true);
     if (eos_stop && !out.parsed.tool_calls.empty()) out.finish_reason = "tool_calls";
   }
@@ -1151,6 +1230,7 @@ std::unique_ptr<grammar::Constraint> Server::make_constraint(const Request& r, c
     spec.tools = r.tools;
     spec.calls = kind == ChatFormat::Kind::Kolibri ? CallSyntax::HermesJson : CallSyntax::QwenXml;
     spec.calls_allowed = r.tools.is_array() && !r.tools.empty() && r.tool_choice != Request::ToolChoice::None;
+    spec.call_required = r.tool_choice == Request::ToolChoice::Required || r.tool_choice == Request::ToolChoice::Named;
     spec.starts_thinking = guard_tags(opts_.chat_format, prompt).starts_thinking;
     spec.opens_thinking = kind == ChatFormat::Kind::Kolibri;
     spec.markers.think_open = one("<think>");
@@ -1201,6 +1281,9 @@ void Server::tool_choice_setup(const Request& r, const std::string& prompt, Text
                                bool redraws) {
   using C = Request::ToolChoice;
   if (!r.chat || r.tool_choice == C::Auto) return;
+  // none: no call at all. Inkling's calls close the thinking they stand in, and the server then writes the required one.
+  if (r.tool_choice == C::None || opts_.chat_format.kind == ChatFormat::Kind::Inkling)
+    text.parser->set_open_calls(false);
   if (r.tool_choice == C::None) {
     std::lock_guard<std::mutex> lock(impl_->prompt_mutex);   // the tokenizer is one thread's at a time
     for (const std::string& marker : tool_call_markers(opts_.chat_format))
@@ -1251,9 +1334,10 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
   // A speculative step's drafts verified and kept, for the loop guard (looping text is accepted almost whole) and
   // --metrics.
   Metrics* const metrics = impl_->metrics.get();
+  const std::string key = key_name(r);
   const auto guard_step = [&](uint32_t drafted, uint32_t kept) {
     if (metrics) {
-      metrics->spec_step(drafted, kept);
+      metrics->spec_step(drafted, kept, key);
       outcome.spec_step(drafted, kept);
     }
     if (text.guard) text.guard->step(drafted, kept);
@@ -1414,7 +1498,7 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
         if (mtp_lookup) lid.observe_head(made, kept);
         guard_step(made, kept);
       } else if (metrics) {   // a fixed K: no policy learns, the drafts are still counted
-        metrics->spec_step(deps_.engine.drafted(k), kept);
+        metrics->spec_step(deps_.engine.drafted(k), kept, key);
         outcome.spec_step(deps_.engine.drafted(k), kept);
       }
     }
@@ -1566,7 +1650,7 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
     // a new call, unless it only returned the peeked first id again
     if (metrics && (!bursts || burst_at == 1) && !(generated == 0 && first && burst.size() <= 1)) {
       const double now = steady_seconds();
-      if (t_step != 0) metrics->inter_token(now - t_step);
+      if (t_step != 0) metrics->inter_token(now - t_step, key);
       t_step = now;
       metrics->set_kv_usage(double(deps_.engine.pos()) / deps_.engine.max_len());
     }
@@ -1660,6 +1744,7 @@ std::string with_timings(const std::string& body, const nlohmann::json& timings)
 
 void Server::log_request(const Request& r, const std::string& body, double t_start,
                          const Outcome& outcome) {
+  if (!outcome.cancelled) note_done();
   const double t_end = steady_seconds();
   const double t_first = outcome.t_first_token == 0 ? t_start : outcome.t_first_token;
   // Every request's speeds on one line (always, with or without --log-requests): the prompt ids this request
@@ -1682,13 +1767,15 @@ void Server::log_request(const Request& r, const std::string& body, double t_sta
       lookup_stats = std::format("; session lookup: {:d} entries, {:d} drafts, {:d} accepted",
                                  c.entries, c.drafted, c.accepted);
     }
+    // the key's tokens_per_minute counts the request's ids once it ends
+    if (r.key) r.key->spend(outcome.usage.prompt_tokens + outcome.usage.completion_tokens, t_end);
     std::print(stderr,
                "request: prompt {:d} ids ({:d} cached, {:d} read), first token after {:.2f} s = {:.0f} t/s read;"
-               " {:d} ids generated in {:.2f} s = {:.1f} t/s; context {:d} of {:d} ({:.0f} %){}{}\n",
+               " {:d} ids generated in {:.2f} s = {:.1f} t/s; context {:d} of {:d} ({:.0f} %){}{}{}\n",
                prompt, cached, prompt - cached, first_s, read_tps, out, decode_s, gen_tps, used, capacity,
                capacity ? 100.0 * double(used) / double(capacity) : 0.0,
                outcome.slot >= 0 ? (std::string(", slot ") + std::to_string(outcome.slot)).c_str() : "",
-               lookup_stats);
+               lookup_stats, r.key ? "; key=" + r.key->name() : "");
     // The serial path's host stages to the first id, in ms from arrival. The prompt pass is its wall time with the
     // snapshot hooks inside it: an engine that stores mid-prompt block ends while the next chunks run (pp, tp) keeps
     // the cards busy through them, so their host time is not the first id's cost - shown as a figure within the pass.
@@ -1747,6 +1834,7 @@ void Server::log_request(const Request& r, const std::string& body, double t_sta
     record["reasoning_ids"] = outcome.usage.reasoning_tokens;
     record["t_reasoning_end"] = outcome.t_reasoning_end;
   }
+  if (r.key) record["key"] = r.key->name();
   if (outcome.slot >= 0) record["slot"] = outcome.slot;   // which card (the serial record is unchanged)
   if (outcome.slot >= 0 && impl_->batch != nullptr && impl_->batch->overlaps_prefill())   // replica x slots: the card
     record["card"] = impl_->batch->card_of(static_cast<uint32_t>(outcome.slot));
@@ -1782,14 +1870,16 @@ void Server::meter(const Request& r, double t_start, const Outcome& outcome) {
   // it left the queue: the serial server's turn, the scheduler's grant (never granted: it waited to its end)
   q.scheduled = outcome.t_generate != 0 ? outcome.t_generate : outcome.t_granted != 0 ? outcome.t_granted : q.finished;
   q.prefix_cache = opts_.prefix_cache_bytes != 0;
+  q.key = key_name(r);
   m->finished(q);
   if (!impl_->batch) m->set_kv_usage(0);
   if (impl_->tracer) trace(r, q, &outcome, nullptr);
 }
 
 void Server::meter_failed(const Request& r, double t_start, bool gone, const char* error) {
+  if (!gone) note_failed(r, t_start);
   if (!impl_->metrics) return;
-  impl_->metrics->failed(gone ? "abort" : "error");
+  impl_->metrics->failed(gone ? "abort" : "error", key_name(r));
   if (!impl_->batch) impl_->metrics->set_kv_usage(0);
   if (impl_->tracer) {
     Metrics::Request q;
@@ -1814,6 +1904,7 @@ void Server::trace(const Request& r, const Metrics::Request& q, const Outcome* o
                                                 str_attr("gen_ai.request.model", model),
                                                 str_attr("gen_ai.response.model", opts_.served_model),
                                                 str_attr("b70.mode", mode_of(opts_.parallel_desc))});
+  if (r.key) attrs.push_back(str_attr("b70.api_key", r.key->name()));
   if (r.max_tokens) attrs.push_back(int_attr("gen_ai.request.max_tokens", *r.max_tokens));
   attrs.push_back(double_attr("gen_ai.request.temperature", r.sampling.greedy ? 0.0 : r.sampling.temperature));
   if (!r.sampling.greedy) attrs.push_back(double_attr("gen_ai.request.top_p", r.sampling.top_p));
@@ -2285,9 +2376,11 @@ void refuse(httplib::Response& response, bool messages, int status, const std::s
 }
 // A request the full queue refused: 503 server_overloaded, or with --max-queued-requests (`limited`) 429 and a
 // Retry-After of 1 s - a place frees as soon as one running request ends, and the client's own back-off grows from there.
-void refuse_full(httplib::Response& response, bool messages, bool limited, const std::string& message) {
+// An API key's limit refuses with the 429 too, `retry_after` the seconds its limit names.
+void refuse_full(httplib::Response& response, bool messages, bool limited, const std::string& message,
+                 uint32_t retry_after = 1) {
   if (!limited) return refuse(response, messages, 503, message, "server_overloaded");
-  response.set_header("Retry-After", "1");
+  response.set_header("Retry-After", std::to_string(retry_after));
   refuse(response, messages, 429, message, "rate_limit_exceeded");
 }
 std::string error_frame(bool messages, const std::string& message, const std::string& type) {
@@ -2377,6 +2470,15 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
     refuse(response, messages, 400, why, "invalid_request_error");
     return;
   }
+  if (opts_.api_keys) {   // the pre-routing check let the key in: its name and its limits
+    bool sent = false;
+    const std::shared_ptr<const ApiKey> key = opts_.api_keys->match(request, messages, sent);
+    if (!key) return refuse_api_key(response, messages, sent);   // the file changed in between
+    std::string why;
+    uint32_t retry_after = 1;
+    parsed.key = ApiKeys::admit(key, t_start, why, retry_after);
+    if (!parsed.key) return refuse_full(response, messages, true, why, retry_after);
+  }
   if (impl_->tracer) parsed.traceparent = request.get_header_value("traceparent");
   {
     std::lock_guard<std::mutex> lock(impl_->state_mutex);
@@ -2442,6 +2544,7 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
       Outcome outcome = generate(parsed, store_request.store(), [](const Delta&) {},
                                  [&] { return stopping() || request.is_connection_closed() || deadline.passed(); },
                                  images.get());
+      if (outcome.cancelled) common::throw_if_faulted();
       if (outcome.cancelled && deadline.passed() && !stopping()) outcome.finish_reason = "timeout";
       meter(parsed, t_start, outcome);
       log_request(parsed, request.body, t_start, outcome);
@@ -2509,6 +2612,7 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
             ping();
             return !alive || stopping() || closed() || deadline.passed();
           }, images.get());
+          if (outcome.cancelled) common::throw_if_faulted();
           if (outcome.cancelled && deadline.passed() && !stopping()) outcome.finish_reason = "timeout";
           meter(parsed, t_start, outcome);
           send_role();
@@ -2594,7 +2698,8 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r, std
   const auto enter = [&] {
     {
       std::unique_lock<std::mutex> lock(impl_->state_mutex);
-      impl_->queue_changed.wait(lock, [this] { return !impl_->turn; });
+      impl_->queue_changed.wait(lock, [this] { return !impl_->turn || common::card_faulted(); });
+      common::throw_if_faulted();
       ++impl_->runs;
       sched = impl_->sched.get();
     }
@@ -2652,8 +2757,7 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r, std
       r.chat ? make_output_parser(opts_.chat_format, prompt, r.template_kwargs, r.tools) : nullptr, r.stop,
       [rp = run.get()](const Delta& d) {
         std::lock_guard<std::mutex> lock(rp->mu);
-        rp->deltas.push_back(d);
-        rp->cv.notify_all();
+        rp->deltas.push_back(d);   // the HTTP thread is woken by on_ready
       });
   run->text->guard = make_guard(r, prompt);
   run->text->keep_reasoning_ids = r.messages_api;
@@ -2666,6 +2770,7 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r, std
   sr.min_tokens = r.min_tokens;
   sr.ignore_eos = r.ignore_eos;
   sr.split_last = r.chat && opts_.prefix_split_last;
+  if (impl_->slot_cache) sr.system = system_ids(r, prompt, outcome.prompt_ids);
   sr.sampling = request_sampling(r, prompt, run->seen);
   if (store_request) sr.session_store = store_request->store();
   const bool penalised = sr.sampling.penalised();
@@ -2680,13 +2785,14 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r, std
   const std::shared_ptr<Run> rp = run;   // the callbacks keep the run alive until the scheduler drops them
   const std::set<uint32_t>* eos = &impl_->eos;
   Metrics* const metrics = impl_->metrics.get();
-  sr.on_token = [rp, eos, penalised, metrics](uint32_t id) {
+  const std::string key = key_name(r);
+  sr.on_token = [rp, eos, penalised, metrics, key](uint32_t id) {
     Outcome& o = rp->out;
     if (penalised) rp->seen.add_output(id);
     if (o.out_ids.empty() && o.t_first_token == 0) o.t_first_token = steady_seconds();
     if (metrics && rp->forced_left == 0 && (!rp->stepped || rp->t_step == 0)) {   // not the close's replayed ids
       const double now = steady_seconds();
-      if (rp->t_step != 0) metrics->inter_token(now - rp->t_step);
+      if (rp->t_step != 0) metrics->inter_token(now - rp->t_step, key);
       rp->t_step = now;
     }
     const bool is_eos = eos->count(id) != 0;
@@ -2700,17 +2806,25 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r, std
     }
     return !rp->stopped;
   };
+  sr.on_ready = [rp] {
+    bool any;
+    {
+      std::lock_guard<std::mutex> lock(rp->mu);
+      any = !rp->deltas.empty();
+    }
+    if (any) rp->cv.notify_all();
+  };
   // the grammar moves on as the slot consumes each id: the next step's rows are read after them
   if (run->text->grammar) sr.on_fed = [rp](uint32_t id) { rp->text->consume(id); };
   // A speculative iteration's drafts verified and kept, for the loop guard (looping text is accepted almost whole) and
   // --metrics.
-  sr.on_step = [rp, metrics](uint32_t drafted, uint32_t kept) {
+  sr.on_step = [rp, metrics, key](uint32_t drafted, uint32_t kept) {
     if (metrics) {
-      metrics->spec_step(drafted, kept);
+      metrics->spec_step(drafted, kept, key);
       rp->out.spec_step(drafted, kept);
       rp->stepped = true;
       const double now = steady_seconds();
-      if (rp->t_step != 0) metrics->inter_token(now - rp->t_step);
+      if (rp->t_step != 0) metrics->inter_token(now - rp->t_step, key);
       rp->t_step = now;
     }
     if (rp->text->guard) rp->text->guard->step(drafted, kept);
@@ -2819,6 +2933,7 @@ Server::Outcome Server::wait_batched(BatchedRun& r, std::function_ref<bool(const
       }
     }
     if (done) break;
+    common::throw_if_faulted();   // the scheduler has stopped; the run is shared with it and stays valid
     if (alive && gone()) {
       alive = false;
       cancel_batched(*run);
@@ -2830,6 +2945,7 @@ Server::Outcome Server::wait_batched(BatchedRun& r, std::function_ref<bool(const
                outcome.prompt_ids.size());
     std::fflush(stderr);
   }
+  if (fin.reason != Finish::Stop && fin.reason != Finish::Length) common::throw_if_faulted();
   if (fin.reason == Finish::Error) throw std::runtime_error(fin.error);
   if (!run->error.empty()) throw std::runtime_error(run->error);
   run->out.slot = fin.slot;

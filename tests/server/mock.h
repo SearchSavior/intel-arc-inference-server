@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -16,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/beside_wait.h"
 #include "runtime/prefill_chunks.h"
 #include "server/batch_engine.h"
 #include "server/deps.h"
@@ -97,8 +99,22 @@ struct MockTok : server::TokIface {
 
 struct MockTemplate : server::TemplateIface {
   bool think_tag = false;  // end a thinking prompt in "<think>\n" as the real template does
-  std::string render(const nlohmann::ordered_json& messages, const nlohmann::ordered_json&, bool think) override {
+  // ChatML turns, the tools in the system turn before the system text, each marker a word of its own (one MockTok id)
+  bool chatml = false;
+  std::string render(const nlohmann::ordered_json& messages, const nlohmann::ordered_json& tools, bool think) override {
     std::string text;
+    if (chatml) {
+      const auto turn = [&text](const std::string& role, const std::string& body) {
+        text += "<|im_start|> " + role + " \n " + body + " <|im_end|> \n ";
+      };
+      const auto said = [&messages](size_t i) { return messages[i].at("content").get<std::string>(); };
+      const bool system = !messages.empty() && messages[0].at("role") == "system";
+      if (system || !tools.empty())
+        turn("system", (tools.empty() ? std::string() : tools.dump() + " \n ") + (system ? said(0) : std::string()));
+      for (size_t i = system ? 1 : 0; i < messages.size(); ++i)
+        turn(messages[i].at("role").get<std::string>(), said(i));
+      return text + "<|im_start|> assistant \n" + (think ? " <think> \n" : "");
+    }
     for (const auto& message : messages) {
       text += message.at("role").get<std::string>() + ": " +
               message.at("content").get<std::string>() + "\n";
@@ -333,6 +349,7 @@ struct StateMockEngine : server::EngineIface {
   uint64_t state = 0;
   uint32_t p = 0, cur = 0;
   BlockHook hook;
+  std::vector<uint32_t> parts;   // where each prefill_part ended
   uint64_t rng = 0;
   size_t prefilled = 0, ingested = 0, resets = 0, state_loads = 0, kv_loaded = 0;
   std::shared_ptr<const runtime::PromptMedia> media;   // set_media's (reset() keeps it)
@@ -399,6 +416,10 @@ struct StateMockEngine : server::EngineIface {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     for (const LateCopy& c : std::exchange(late, {})) std::memcpy(c.host, kv.data() + c.b, size_t(c.e - c.b) * 4);
   }
+  void prefill_part(const std::vector<uint32_t>& ids) override {
+    parts.push_back(p + uint32_t(ids.size()));
+    prefill(ids);
+  }
   uint32_t step(const server::Sampling& s) override {
     const uint32_t id = cur;
     consume(id);
@@ -456,8 +477,8 @@ struct StateMockEngine : server::EngineIface {
 // "projection" (a hash of the ids up to and including p, as the real projection is a function of position p's taps).
 // It fills the ring as runtime::Engine does: a prefill call projects only the positions inside the window of the
 // call's end (so a mid-call block end's snapshot may hold unprojected positions), every decode step and ingested id
-// projects its own position, reset() zeroes it. With `ring_in_state` (the current engine) save_state / load_state
-// carry the ring after the target's state; without it (the older engine, the mutant) a restore leaves the ring as it was.
+// projects its own position, reset() zeroes it. With `ring_in_state` (the engine's form) save_state / load_state
+// carry the ring after the target's state; without it (the mutant) a restore leaves the ring as it was.
 struct DrafterMockEngine : StateMockEngine {
   uint32_t window = 4;
   bool ring_in_state = true;
@@ -595,6 +616,23 @@ struct MockBatchEngine : server::BatchEngineIface {
   // an engine that commits a step's runs together (Inkling's): a snapshot commits every slot's last run, which no
   // truncate_to can shorten after
   bool commit_together = false;
+  // snapshot copies that run on beside the steps (snap_beside): taken only when they are waited for, from the slot as it
+  // is then, so a call that changed it first without waiting shows in the stored bytes
+  static inline bool besides = false;   // every engine built from here on has them
+  bool has_beside = besides, beside = false;
+  std::vector<std::pair<uint32_t, std::function<void()>>> copies;
+  size_t steps_beside = 0;               // steps that ran while copies did
+  bool snap_beside(bool on) override {
+    beside = has_beside && on;
+    return has_beside;
+  }
+  void snap_beside_wait() override {
+    for (const auto& c : std::exchange(copies, {})) c.second();
+  }
+  void saved(uint32_t i) {   // the engine's own wait before a call that changes slot i
+    for (const auto& c : copies)
+      if (c.first == i) return snap_beside_wait();
+  }
 
   static uint64_t projection(const Slot& s, uint32_t at) {
     uint64_t h = 0x51ED27;
@@ -842,6 +880,7 @@ struct MockBatchEngine : server::BatchEngineIface {
     slot.at(i).media = std::move(m);
   }
   void reset(uint32_t i) override {
+    saved(i);
     Slot& s = slot.at(i);
     std::fill(s.kv.begin(), s.kv.end(), 0);
     s.state = 0;
@@ -853,6 +892,7 @@ struct MockBatchEngine : server::BatchEngineIface {
     events.push_back(ev("reset", i, 0));
   }
   void prefill(const std::vector<Chunk>& chunks) override {
+    for (const Chunk& c : chunks) saved(c.slot);
     if (pass != 0) pass_caps.push_back(std::exchange(next_cap, 0u));
     std::string e = chunks.size() == 1 && chunks[0].replay ? "replay" : "prefill";
     uint32_t total = 0;
@@ -897,7 +937,16 @@ struct MockBatchEngine : server::BatchEngineIface {
     events.push_back(e);
     if (any_failed) throw server::SlotsFailed(errors, {});
   }
+  // the engine's wait for a card: the work its thread put off runs, then `at_wait` (a test's look at what it did)
+  bool waits = true;
+  std::function<void()> at_wait;
+  void wait_card() {
+    if (!waits) return;
+    common::beside_wait();
+    if (at_wait) at_wait();
+  }
   std::vector<uint32_t> step_batch(const std::vector<Row>& rows) override {
+    wait_card();
     if (step_us != 0) std::this_thread::sleep_for(std::chrono::microseconds(step_us));
     std::vector<uint32_t> out;
     std::string e = "step";
@@ -927,6 +976,7 @@ struct MockBatchEngine : server::BatchEngineIface {
     clock += step_cost;
     events.push_back(e);
     ++steps;
+    steps_beside += !copies.empty();
     if (any_failed) throw server::SlotsFailed(errors, runs);
     return out;
   }
@@ -935,6 +985,7 @@ struct MockBatchEngine : server::BatchEngineIface {
   uint32_t spec_k() override { return spec; }
   std::vector<std::vector<uint32_t>> step_spec(const std::vector<SpecRow>& rows) override {
     if (spec == 0 && lookup == 0) throw std::logic_error("mock: step_spec with spec_k 0");
+    wait_card();
     if (step_us != 0) std::this_thread::sleep_for(std::chrono::microseconds(step_us));
     std::vector<std::vector<uint32_t>> out;
     std::string e = "spec";
@@ -990,6 +1041,7 @@ struct MockBatchEngine : server::BatchEngineIface {
     clock += step_cost;
     events.push_back(e);
     ++steps;
+    steps_beside += !copies.empty();
     return out;
   }
   void truncate_to(uint32_t i, uint32_t at) override {
@@ -1028,14 +1080,19 @@ struct MockBatchEngine : server::BatchEngineIface {
     if (commit_together)
       for (uint32_t x = 0; x < slot.size(); ++x) run_of(x).clear();
     const Slot& sl = slot.at(i);
-    std::memcpy(host, sl.snap_view ? &sl.snap_state : &sl.state, sizeof(uint64_t));
-    if (spec && ring_in_state) {
-      if (sl.snap_view) throw std::logic_error("mock: no ring at a snapshot point");
-      std::memcpy(static_cast<uint8_t*>(host) + 8, slot[i].ring.data(), window * sizeof(uint64_t));
-    }
+    if (spec && ring_in_state && sl.snap_view) throw std::logic_error("mock: no ring at a snapshot point");
+    const auto copy = [this, i, host] {
+      const Slot& s = slot.at(i);
+      std::memcpy(host, s.snap_view ? &s.snap_state : &s.state, sizeof(uint64_t));
+      if (spec && ring_in_state)
+        std::memcpy(static_cast<uint8_t*>(host) + 8, s.ring.data(), window * sizeof(uint64_t));
+    };
+    if (beside) copies.emplace_back(i, copy);
+    else copy();
     events.push_back(ev("save_state", i, sl.snap_view ? sl.snap_at : sl.p));
   }
   void load_state(uint32_t i, const void* host, uint32_t at) override {
+    saved(i);
     Slot& s = slot.at(i);
     std::memcpy(&s.state, host, sizeof(uint64_t));
     if (spec && ring_in_state)
@@ -1046,9 +1103,12 @@ struct MockBatchEngine : server::BatchEngineIface {
     events.push_back(ev("load_state", i, at));
   }
   void save_kv(uint32_t i, uint32_t b, uint32_t e, void* host) override {
-    std::memcpy(host, slot.at(i).kv.data() + b, size_t(e - b) * 4);
+    const auto copy = [this, i, b, e, host] { std::memcpy(host, slot.at(i).kv.data() + b, size_t(e - b) * 4); };
+    if (beside) copies.emplace_back(i, copy);
+    else copy();
   }
   void load_kv(uint32_t i, uint32_t b, uint32_t e, const void* host) override {
+    saved(i);
     if (pool != 0) {   // a restore takes the pages it fills (the engine's load_kv), the write starting at b
       const uint32_t at = slot.at(i).p;
       slot.at(i).p = b;

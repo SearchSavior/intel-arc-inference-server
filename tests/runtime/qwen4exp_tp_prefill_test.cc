@@ -20,6 +20,9 @@
 //       QSA layer's block scores to <rows file> (no decode fill)
 //   tpdump  tp's (1) and (2) and its <rows file>.tp, then stops (no one-card rows, no decode fill); n a comma list:
 //       each length in one load (reset between), <rows file>-<len>.tp each
+//   tpnear:<bar>  tp's (1) and (2), then the last logits' relative distance from <rows file> - onedump's at the same
+//       layers, n, backend and scratch - at most <bar>. For a truncated model on l0-int8, whose ids against one card
+//       are printed, not gated: rows computed with the other card's heads' weights show here
 //   tphook  the prefix cache's walk, each length of n (a comma list; <rows file> unused): (a) the prompt without a
 //       block hook (the bench's walk) and with one that saves the state and the KV [0, end) at every snapshot point -
 //       the mid-prompt saves made beside the cards' next set (save_state from the walk's shadow, save_kv on the copy
@@ -35,7 +38,7 @@
 //   tpwidths <widths>: one tp load whose scratch is the widest of the comma list (2048,4096,8192), then a
 //       prefill at each width as the chunk (reset between): each one's launches, and against the first width's the
 //       first id and 32 greedy ids (gated) and its last logits and both cards' H (printed: two widths' H differ in the
-//       last bits - 2048 against 4096, 36000 ids, 2026-12-01)
+//       last bits)
 //   bench > 0: only the timing - a 2048-id warm-up prefill, then `bench` prefills of each length in n (a comma list,
 //   one load), each one's t/s; under B70_PREFILL_PROFILE=1 each one's phases (runtime/prefill/profile.h)
 //   [backend l0 | l0-int8 | l0-against]: the engine under test prefills on that backend
@@ -48,7 +51,7 @@
 //   greedy ids printed.
 //   [scratch rows]: the prefill scratch (2048 default; 4096, 8192), its prompt walked at the engine's own chunk rows
 //   (Qwen4ExpTpEngine::prefill_chunk, Qwen4ExpEngine::prefill_chunk) - a dump's rows of one build against another's.
-//   [kv8]: tp's KV cache int8 (--kv-cache int8).
+//   [kv8]: the KV cache int8 (--kv-cache int8).
 // Exit 77 (SKIP) with one GPU or without the checkpoint.
 #include <algorithm>
 #include <chrono>
@@ -128,7 +131,7 @@ int main(int argc, char** argv) {
   }
   qwen4exp_rig::open(rig, 2);
   const uint32_t max_len = std::max<uint32_t>(16384, (n + 64 + 1023) / 1024 * 1024);
-  const bool kv8 = argc > 10 && std::string(argv[10]) == "kv8";   // [kv8]: tp's KV cache int8
+  const bool kv8 = argc > 10 && std::string(argv[10]) == "kv8";   // [kv8]: the KV cache int8
   const model::Qwen4ExpDesc d = loader::qwen4exp_checkpoint_desc(snap, layers, kv8, i8);
   const std::vector<uint32_t> src = qwen4exp_rig::read_ids(argv[2], d.vocab);
   CHECK(!src.empty() && n >= 1);
@@ -136,8 +139,9 @@ int main(int argc, char** argv) {
   for (uint32_t i = 0; i < n; ++i) prompt[i] = src[i % src.size()];
   const bool dump = std::string(argv[3]) == "tpdump" || std::string(argv[3]) == "onedump";
   const bool widths = std::string(argv[3]) == "tpwidths";
+  const double near = std::string(argv[3]).rfind("tpnear:", 0) == 0 ? std::atof(argv[3] + 7) : 0;
   const bool hooks = std::string(argv[3]) == "tphook" || std::string(argv[3]) == "onehook";
-  const std::string mode = std::string(argv[3]).rfind("one", 0) == 0 ? "one" : dump || widths || hooks ? "tp" : argv[3];
+  const std::string mode = std::string(argv[3]).rfind("one", 0) == 0 ? "one" : dump || near > 0 || widths || hooks ? "tp" : argv[3];
   const std::string rows_path = argv[4];
   std::vector<uint32_t> ws;   // tpwidths: the chunk widths, the scratch the widest
   for (const char* p = widths ? argv[4] : ""; *p;) {
@@ -233,8 +237,8 @@ int main(int argc, char** argv) {
     const auto set_hook = [&](auto h) { one ? one->set_block_hook(h) : tp->set_block_hook(h); };
     // A hook saves the KV rows since the previous point (or the restored run's start, `from`), as the server's prefix
     // cache copies blocks: the hook's copies share the copy engine with the next pair's read ahead, and the whole
-    // [0, point) a hook (1.42 GB of bf16 KV at 57,344 positions, 24,792 B a position, into pageable memory) held a
-    // device's walk past the driver's 5 s job timeout - an engine reset, the host left spinning in save_kv.
+    // [0, point) a hook (1.42 GB of bf16 KV at 57,344 positions, 24,792 B a position, into pageable memory) holds a
+    // device's walk past the driver's 5 s job timeout, which resets the engine.
     const auto saver = [&](std::map<uint32_t, Saved>& into, const Saved* from, uint32_t from_end) {
       return [&into, from, from_end, &one, &tp](uint32_t end, bool) {
         const auto next = into.lower_bound(end);
@@ -326,7 +330,7 @@ int main(int argc, char** argv) {
       for (uint32_t p = 0; p < n; p += w) {
         const uint32_t C = std::min(w, n - p);
         want += 2 * (rq::prefill_device_launches(c0, model::Q4Placement::one(c0), 0, p, C, false, false, false) +
-                     rq::tp_packed_launches(c0, p, C));
+                     rq::tp_packed_launches(c0, p, C) + rq::tp_i8_sum_launches(c0, C));
       }
       CHECK_EQ(tp->prefill_launches() - l0, want);
       const std::vector<float> lg = logits();
@@ -462,7 +466,7 @@ int main(int argc, char** argv) {
     for (uint32_t p = 0; p < len; p += cw) {
       const uint32_t C = std::min(cw, len - p);
       want += 2 * (rq::prefill_device_launches(c0, model::Q4Placement::one(c0), 0, p, C, false, false, false) +
-                   rq::tp_packed_launches(c0, p, C));
+                   rq::tp_packed_launches(c0, p, C) + rq::tp_i8_sum_launches(c0, C));
     }
     CHECK_EQ(tp->prefill_launches() - l0, want);
     CHECK_EQ(tp->pos(), len);
@@ -497,6 +501,22 @@ int main(int argc, char** argv) {
     return 0;
   }
   walk(n, rows_path + ".tp", a, a_first, tr);
+  if (near > 0) {
+    std::vector<float> o(V);
+    FILE* f = std::fopen(rows_path.c_str(), "rb");
+    CHECK(f && std::fread(o.data(), 4, V, f) == V);
+    std::fclose(f);
+    double num = 0, den = 0;
+    for (uint32_t i = 0; i < V; ++i) {
+      num += std::pow(double(a[i]) - o[i], 2);
+      den += std::pow(double(o[i]), 2);
+    }
+    const double rel = std::sqrt(num / den);
+    std::printf("tp-prefill: the last logits' relative distance from one card's: %.4f (at most %.4f)\n", rel, near);
+    CHECK(rel <= near);
+    std::printf("qwen4exp_tp_prefill_test OK\n");
+    return 0;
+  }
   // (3) against one card's prefill
   std::vector<float> pl(V);
   uint32_t p_first = 0;

@@ -106,7 +106,7 @@ enum class Admission { Interleave, Batched };
 // A prompt pass's sharing (Scheduler's pack_pass): each request's share of a pass is a multiple of kPassRowAlign
 // rows and at least kMinPassRun, unless its whole next cut is smaller. kMinPassRun: the smallest multiple of 64 at
 // which a pass full of minimum runs pays at most 5 % of the pass in per-run costs (a further run's own GDN chains
-// and attention ~3.7 ms on Qwen3.8 one card, 352 launches; a 2,048-row pass 1,094 ms: 10 runs of 192, 3.0 %).
+// and attention).
 inline constexpr uint32_t kPassRowAlign = 64, kMinPassRun = 192;
 // The longest an idle pass engine holds a waiting request for others still being rendered (Scheduler::holds).
 inline constexpr double kPassGatherS = 0.25;
@@ -141,9 +141,14 @@ struct SchedulerOptions {
   // spec's max_k and cost, the engine's chooses_drafts()).
   bool mtp_lookup = false;
   bool step_k = false;
-  // under replica: prompt lookup inside a tap drafter per request (server.cc's lookup inside DFlash, one
-  // request a card) - the drafter's window (BatchEngineIface::dflash_window); 0 = off. Not beside mtp_lookup or lookup.
+  // prompt lookup inside a tap drafter per request (server.cc's lookup inside DFlash) - the drafter's window
+  // (BatchEngineIface::dflash_window); 0 = off. Not beside mtp_lookup or lookup.
   uint32_t dflash_lookup_window = 0;
+  uint32_t dflash_first_match = 8;   // the policy's first ENTER (LookupInDFlashOptions::first_match)
+  // A copy is taken only where its drafts keep more ids than the drafter's at the same rows (each by the request's own
+  // acceptance), and a request inside one is dealt rows by the rate it keeps them. Off: a match is always taken, dealt
+  // the drafter's K.
+  bool dflash_lookup_deal = false;
   // b70-serve --metrics: kv_usage() kept current after every tick.
   bool kv_usage = false;
   // b70-serve's /v1/status: pool_status() kept current after every tick.
@@ -186,6 +191,9 @@ struct SchedRequest {
   // --prefix-split-last (a chat request): prefill to len - 1, the last id by the
   // decode replay, so the prompt-end snapshot sits at len - 1. Only with a cache.
   bool split_last = false;
+  // the ids of the prompt's start that are the chat's system prompt and tools (server::SystemEnd; 0: none): their end
+  // is a snapshot point (SlotCacheIface::system_point)
+  uint32_t system = 0;
   Sampling sampling;
   std::shared_ptr<SessionStore> session_store;
   // Tick thread, in order: every id the request keeps (an EOS that ends it is not passed).
@@ -196,6 +204,10 @@ struct SchedRequest {
   std::function<void(uint32_t)> on_fed;
   // Tick thread, before a speculative iteration's ids go to on_token: the drafts verified and the ones kept.
   std::function<void(uint32_t drafted, uint32_t kept)> on_step;
+  // Tick thread: the ids on_token took since the last call can go to the request's reader now. For a step's ids it comes
+  // while the next step's lists run on the cards (one wake a request a step, beside them), for the first id and with no
+  // step to come at once; not after on_done.
+  std::function<void()> on_ready;
   // The loop guard / thinking budget (server/loop_guard.h) and tool_choice's call (server/chat_format.h ToolOpener):
   // after an id on_token kept, force_due() true means the server writes ids here (the reasoning's close, the call).
   // The scheduler hands back the slot's unconsumed ids, calls take_forced(room) - the ids to write, at most `room`,
@@ -234,6 +246,7 @@ class Job {
   Finish fin;
   std::unique_ptr<AdaptiveK> policy;   // this request's K (speculative engines)
   bool split = false;        // split_last honoured (a cache is present)
+  uint32_t system_at = 0;    // the snapshot point at the end of the system prompt and tools (0: none)
   // prompt lookup: the row's proposer over the slot's matcher, this iteration's K,
   // the drafts it proposed, whether the pending id went into the matcher, and the ids kept
   // (for lookup_history).
@@ -275,11 +288,19 @@ struct SlotCacheIface {
   // At the slot grant: plan `prompt` against the slot's resident session and the host
   // store, restore into the slot; returns the positions reused (< prompt.size()).
   virtual uint32_t begin(uint32_t slot, const std::vector<uint32_t>& prompt) = 0;
+  // After begin(): the prompt's first `system` ids are its chat's system prompt and tools. Returns the snapshot point
+  // at their end that the prompt pass stops at (runtime::system_point; 0: none, also when no earlier request had them),
+  // where prefilled() stores a snapshot;
+  // one the store already has counts as used.
+  virtual uint32_t system_point(uint32_t /*slot*/, uint32_t /*system*/, uint32_t /*pass_end*/) { return 0; }
   // After a prefill call: the slot holds prompt[0:end); `last` when the prompt is in. `pass_end`: where the prompt
   // pass ends (len, or len - 1 under --prefix-split-last), whose grid point is a snapshot point.
   virtual void prefilled(uint32_t slot, uint32_t end, bool last, uint32_t pass_end) = 0;
   virtual void fed(uint32_t slot, uint32_t id) = 0;   // every id a step consumed
   virtual void end(uint32_t slot) = 0;   // request end: snapshot the slot's final state
+  // The request-end snapshots whose copies run beside the steps (BatchEngineIface::snap_beside) are waited for and
+  // become restorable. The scheduler calls it after the step that followed them, or when no step runs.
+  virtual void settle() {}
   virtual void fail(uint32_t slot) = 0;  // the slot's session is unknown after an error
   // positions the slot's resident session holds (what a grant there would evict);
   // the grant prefers, among equal matches, the slot that holds least.
@@ -296,7 +317,8 @@ struct SlotCacheIface {
 
 // The prefix cache per slot: one host store (PrefixCache) shared by the slots, one resident
 // session per slot. Blocks and a snapshot are stored after the prefill call that reaches a
-// block end or the prompt pass's grid point (the engine's cut ends a call there; no in-prefill
+// block end, the prompt pass's grid point or the end of the chat's system prompt and tools
+// (the engine's cut, or the scheduler's, ends a call there; no in-prefill
 // hook: a chunk that is not a block multiple stores its crossed blocks at the next such call).
 // The prompt's end is stored only on the grid. `--prefix-split-last`
 //: the scheduler calls prefilled(slot, len - 1, true, len - 1) after the prefill to len - 1
@@ -308,11 +330,14 @@ class PrefixSlots : public SlotCacheIface {
   // a page another slot's answer wrote), so the prompt pass computes an earlier answer's ids again.
   PrefixSlots(BatchEngineIface& engine, size_t budget_bytes, HostAlloc& alloc, const DiskConfig* disk = nullptr,
               bool recompute_answers = false);
+  ~PrefixSlots() override { settle(); }
   uint32_t match(uint32_t slot, const std::vector<uint32_t>& prompt) override;
   uint32_t begin(uint32_t slot, const std::vector<uint32_t>& prompt) override;
+  uint32_t system_point(uint32_t slot, uint32_t system, uint32_t pass_end) override;
   void prefilled(uint32_t slot, uint32_t end, bool last, uint32_t pass_end) override;
   void fed(uint32_t slot, uint32_t id) override;
   void end(uint32_t slot) override;
+  void settle() override;   // never throws: a copy that failed is said, its slot's session given up
   void fail(uint32_t slot) override;
   uint32_t held(uint32_t slot) override;
   uint32_t evict(uint32_t slot, uint32_t upto) override;
@@ -327,6 +352,7 @@ class PrefixSlots : public SlotCacheIface {
     bool valid = false;
     bool decoded = false;             // decode wrote the resident session's last rows (PrefixSession::decoded_)
     uint32_t pass_end = 0;            // resident[0:pass_end) the prompt pass wrote
+    uint32_t system_at = 0;           // system_point's
     PrefixCache::Plan::Kind kind = PrefixCache::Plan::Cold;
   };
   // evicted sessions' ids and their held entries (PrefixCache::keep), oldest first, as many as slots.
@@ -335,7 +361,15 @@ class PrefixSlots : public SlotCacheIface {
     uint64_t handle = 0;
   };
   std::deque<Held> held_;
-  void store(uint32_t slot, uint32_t end, bool anywhere = false);
+  // request-end snapshots whose copies run beside the steps: reserved in the store, committed by settle()
+  struct Open {
+    uint32_t slot = 0, end = 0;
+    PrefixCache::Slot entries;
+  };
+  std::vector<Open> open_;
+  void stored(uint32_t slot, uint32_t end) const;   // says so when the request end is not in the store
+  // `beside`: the copies may run on beside the steps (then open_ holds the entries).
+  void store(uint32_t slot, uint32_t end, bool anywhere = false, bool beside = false);
   int donor_of(uint32_t slot, const std::vector<uint32_t>& prompt, uint32_t upto) const;
 
   BatchEngineIface& engine_;
@@ -395,7 +429,7 @@ class Scheduler {
   bool prefill_plan(PrefillCall& call);
   // a pass engine's call over call.jobs (oldest first) on `card`; `decoding`: requests decode there (the stall budget)
   void pack_pass(PrefillCall& call, bool decoding, uint32_t card);
-  void prefill_timed(uint32_t card, const PrefillCall& call, double ms);   // the call's time into the card's PassCost
+  void prefill_timed(uint32_t card, uint32_t rows, size_t requests, double ms);   // the call's time into the card's PassCost
   void prefill_done(PrefillCall& call, std::exception_ptr error);
   void peek_first(const std::shared_ptr<Job>& job);
   // The guard's close of the reasoning for requests whose on_token left force_due() true, after their step's runs are
@@ -419,8 +453,11 @@ class Scheduler {
   // several pairs (BatchEngineIface::pairs): what a slot's request counts against, where a new request queues
   uint32_t pair_of(uint32_t slot) const;
   int pick_pair(const Job& job, const std::vector<size_t>& queued) const;   // -1: every pair's queue is full
+  void ready_later(const std::shared_ptr<Job>& j);   // its on_ready, at the thread's next wait for a card
+  void ready_now() noexcept;                         // every one put off
   void place_waiting();
   void steal(uint32_t pair, size_t n, std::vector<std::shared_ptr<Job>>& into);
+  bool fail_held(const std::string& error);
   // a KV page pool: the reservation, the eviction of idle sessions, a running request's growth.
   uint32_t reserve_upto(const Job& job, uint32_t slot) const;
   int oldest_idle(uint32_t keep) const;

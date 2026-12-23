@@ -114,15 +114,18 @@ DrafterPlan drafter_plan(const model::DFlashDesc& d, uint32_t target_hidden, uin
   p.rows = rows_sizes(one, 2).total() +
            (sizes(d, target_hidden, head_rows, 4096, f, candidate_head, seqs_rows(f, candidate_head)).total() -
             one.total());
+  p.rows_eight = rows_sizes(one, kd::kSeqsWide).total() - rows_sizes(one, 2).total();
   return p;
 }
 
 RowsSizes rows_sizes(const DFlashSizes& s, uint32_t seqs) {
   RowsSizes r;
   if (seqs < 2) return r;
-  r.seqs = r.proj_seqs = seqs > kd::kSeqs ? (size_t(kd::kSeqsRowsWide) + 8 * kd::kSeqsWide) * 4
-                                          : (size_t(kd::kSeqsRows) + 8 * kd::kSeqs) * 4;   // the widest list's table
-  r.rows_taps = s.taps / kd::kM * DecodeScratchDims::kWideRowsM;   // the 32-row lists' rows
+  const auto table = [](size_t rows, size_t blocks) { return (rows + 8 * blocks) * 4; };   // the widest list's
+  const bool halves = seqs > kd::kSeqsWide;   // a tp card's 64-row list: the rows projection in two halves
+  r.seqs = seqs > kd::kSeqs ? table(kd::kSeqsRowsWide, kd::seqs_blocks(seqs)) : table(kd::kSeqsRows, kd::kSeqs);
+  r.proj_seqs = halves ? 2 * table(kd::kSeqsRowsWide, kd::kSeqsWide) : r.seqs;
+  r.rows_taps = s.taps / kd::kM * (halves ? kd::kSeqsRowsWide : DecodeScratchDims::kWideRowsM);   // the lists' rows
   return r;
 }
 

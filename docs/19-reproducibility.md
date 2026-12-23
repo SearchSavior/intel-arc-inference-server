@@ -1,25 +1,25 @@
 # Reproducibility
 
 The same request gives the same output. A prompt sent with the same sampling fields to a server with the same setup
-returns the same token ids whatever else that server is doing: alone or beside other requests, in any slot, with
+returns the same token ids whatever else that server is doing: alone or beside other requests, with
 the speculative proposer on or off, cold or after a prefix cache hit. Greedy requests repeat as they are; sampled
 requests repeat when they carry a `seed`.
 
-This page says what is guaranteed, on which model and mode, what it costs, and how to check it yourself. The
-mechanisms are explained in [17-running-models.md](17-running-models.md#reproducible-output).
+This page says what is guaranteed, on which model and mode, what it costs, and how to check it.
 
 ## What the guarantee covers
 
 A request's ids do not depend on:
 
 - **other requests.** Up to `--max-num-seqs` requests share each step; a request's rows give the same bits as the
-  same request run alone, in whatever slot it lands and whatever the others' lengths, depths and draft counts.
+  same request run alone, whatever the others' lengths, depths and draft counts.
 - **the speculative proposer.** Drafts change how many ids a step accepts, never which ids. Greedy verify rows run
   the plain step's arithmetic; a sampled id is the model's own draw at its position, `argmax(log p + g)` with Gumbel
   noise keyed by the request's `seed`, the position and the token id, and a draft is kept only where that draw
   picks it.
 - **the prefix cache.** A prompt that starts with an earlier prompt restores the cached state and computes the rest
-  exactly as a cold run computes it. With `--deterministic`, a follow-up turn that resends an earlier answer also gets
+  exactly as a cold run computes it: a hit restores at a multiple of 64 positions, so up to 63 positions are computed
+  again. With `--deterministic`, a follow-up turn that resends an earlier answer also gets
   a cold run's ids: the answer is computed again by the prompt pass instead of reusing the state decode wrote.
 
 ## Per model and mode
@@ -43,11 +43,9 @@ Follow-up turns over an earlier answer hold on every model with `--deterministic
   pass: about 0.17 ms an answer id on Qwen4-35B-A3B one card, so a 377-id answer adds 48 ms to the next turn's first
   id.
 - **Qwen3.8-27B on `--prefill-backend l0-int8`.** By default a prompt pass of 640 rows or fewer runs its linears in
-  bf16 for speed, a longer one in int8, so a row's bits depend on the width of the pass it falls in. A prefix cache
-  hit reads its tail in a shorter pass than a cold run; prompts that arrive together share one pass; a prompt read
-  while other requests decode is cut into passes of at least 704 rows (so a cut itself never takes the bf16 form),
-  which still end elsewhere than the prompt's chunks alone. The flag keeps the int8 linears at every pass width, so
-  each of these rounds as the prompt alone does. On the default `--prefill-backend l0` they hold without the flag.
+  bf16 for speed, a longer one in int8, so a row's bits depend on the width of the pass it falls in: a prefix cache
+  hit reads its tail in a shorter pass than a cold run, and prompts that arrive together share one pass. The flag keeps
+  the int8 linears at every pass width. On the default `--prefill-backend l0` the guarantee holds without the flag.
 - **Inkling 2 Mini deep verify.** Past 16,384 positions, verify rows by default take a faster split attention. The
   flag keeps the row attention there.
 
@@ -69,7 +67,7 @@ count, which costs about 2 % of decode speed.
   wrote, which keeps agentic sessions fast; its ids can part from a cold run's. `--prefix-split-last` puts the last
   prompt id through decode and is outside the guarantee the same way.
 
-## Check it yourself
+## Checking a model
 
 ```
 tools/serve/determinism.py <b70-serve> <model> --out DIR [--parallel 1|tp|replica] [-- <b70-serve flags>]

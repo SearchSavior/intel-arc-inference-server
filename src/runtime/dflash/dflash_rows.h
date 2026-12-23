@@ -21,7 +21,7 @@
 namespace runtime::dflash {
 
 // A batched list a drafter has: its rows (8, 16, 32, 64) and the blocks it binds (its requests' rings, Controls and
-// readbacks: 4, or 8 for the lists over a tp card's eight requests).
+// readbacks: 4, 8 for the lists over five to eight requests, 16 for the 64-row list over nine to sixteen).
 struct SeqsList {
   uint32_t rows = 0, slots = 0;
 };
@@ -32,6 +32,17 @@ struct RowsPack {
   std::vector<uint32_t> row0;
   uint32_t used = 0;   // the rows the 8-row blocks in use span (a multiple of 8, or the rows used when one block)
 };
+
+// The rows of the batched lists over every one of `sessions` requests (the pass both session groups' runs share),
+// ascending, on a draft scratch of `draft_rows` rows: 32, and 64 where the scratch holds them; past kSeqsWide requests
+// the 64-row list alone (the one built over sixteen rings). Each binds kernels::dflash::seqs_blocks(sessions) blocks.
+std::vector<uint32_t> every_list_rows(uint32_t sessions, uint32_t draft_rows);
+
+// The most requests one pass over both session groups drafts, by the drafter's hidden size. Past it each group has a
+// pass and the two overlap on the cards: Flash-Next's drafter (2560) past eight - at sixteen requests its one pass of 64
+// rows takes 6.50 ms against 6.41; at two, four and eight requests over both groups 3.55 against 3.78, 4.01 against 4.11
+// and 4.75 against 4.81.
+uint32_t one_pass_requests(uint32_t hidden);
 
 // Packs blocks of `need[i]` rows (each 1..8) into 8-row blocks first fit, in run order, and picks the first list of
 // `lists` (ascending by rows) whose rows hold the blocks used and whose slots hold the runs.

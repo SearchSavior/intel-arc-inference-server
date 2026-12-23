@@ -81,7 +81,7 @@ struct TpEngine::Card {
   mutable l0::CmdList imm;
   // The Control the host reads and writes: host memory, copied into persist.control (device memory) at the start of
   // every list the card runs and back at its end (run()) - no Shared page migrates between a step's lists (Flash-Next
-  // tp's form; Qwen3.8 tp spent ~0.49 ms of host time a 18.4 ms step). The prompt pass's head writes it directly.
+  // tp's form). The prompt pass's head writes it directly.
   [[=gs::Outside("host memory: the host's copy of the card's Control")]] l0::Mem ctl_host;
   Control* ctl;
   l0::Mem land;                    // written by the OTHER card's tp_send, read by this card's tp_res_fold

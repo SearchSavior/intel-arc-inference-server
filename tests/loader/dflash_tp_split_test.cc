@@ -7,7 +7,7 @@
 //           weight and the row halves' tiles are disjoint and cover it; int8's row scales whole on both row halves; the
 //           conv kernel projections whole on both cards.
 //   plan    at 262,144 positions a card with the drafter's half fits a 32.53 GB card with the 1.5 GB reserve
-//           (`--max-len auto` = 262,144), printed; a TP plan without a drafter is byte for byte what it was.
+//           (`--max-len auto` = 262,144), printed; a TP plan without a drafter counts no drafter bytes.
 // Host only.
 #include <array>
 #include <cstdint>

@@ -19,13 +19,13 @@
 // **Refused by name** (each throw names the key): a quantization_config other than an AutoRound int4 export's
 // (quant_method auto-round or gptq; its arithmetic held by loader::DFlashCheckpoint), an activation other than silu,
 // a rope_type other than default or partial rotary, `sample_from_anchor` (not DFlash), `use_aux_hidden_state` false (no fc), target_layer_ids not strictly increasing,
-// a draft vocabulary of the drafter's own (`draft_vocab_size` != vocab_size: d2t - undefined for DFlash 2 upstream,
-// not built for v1), attention biases, an attention value scale or sink bias (no checkpoint we serve has one), a conv
+// a draft vocabulary of the drafter's own (`draft_vocab_size` != vocab_size: d2t, which DFlash 2 does not define),
+// attention biases, an attention value scale or sink bias (no checkpoint we serve has one), a conv
 // group that does not divide the hidden size, a block below 2 rows.
 namespace model {
 
 // Whose semantics a drafter follows. Vllm: (DFlash / DFlash 2 from vLLM's qwen3_dflash*.py - every field
-// below). (1 was Muse form, dropped with Muse-Glimmer on 2026-10-27; 2 another dropped model's form.)
+// below).
 //
 // Kolibri DSpark: DSpark (`DSparkDraftModel`, a vllm-project/speculators 0.8 checkpoint - intuit/Kolibri-1-dspark beside
 // Kolibri-1; vLLM's qwen3_dspark.py + spec_decode/dspark/speculator.py, its config through transformers_utils/configs/

@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "common/round_parts.h"
 #include "l0/error.h"
 #include "model/qwen35.h"
 #include "runtime/qwen4exp/qwen4exp_media.h"
@@ -127,10 +128,6 @@ TpEngine::TpEngine(l0::Context& d0, l0::Context& d1, std::array<loader::LoadedMo
     throw std::invalid_argument("runtime::TpEngine: sequence slots are built for the folded crossing");
   if (opt.deterministic && crossing_ != model::TpCrossing::Folded)
     throw std::invalid_argument("runtime::TpEngine: the deterministic lists are built for the folded crossing");
-  if (lens.size() > TpTapDrafter::kMaxSlots && drafter_)
-    throw std::invalid_argument("runtime::TpEngine: DFlash under tensor parallel serves up to " +
-                                std::to_string(TpTapDrafter::kMaxSlots) + " requests (" + std::to_string(lens.size()) +
-                                " asked) - more with --spec mtp");
   if (lens.size() > 1 && drafter_) drafter_->add_sessions(uint32_t(lens.size()));
   layout_ = tp::layout(*desc, crossing_);
   const bool folded = crossing_ == model::TpCrossing::Folded;
@@ -214,7 +211,7 @@ void TpEngine::setup_slots(const std::vector<uint32_t>& lens, uint32_t pool_page
     // `first` numbers them as the row lists' pool does (index i >= 1 at the pool's state i - 1)
     seqs_[q].first = q == 0 ? 0 : seqs_[q - 1].first + seqs_[q - 1].states;
   }
-  for (uint32_t r = 0; r < model::kTpSize; ++r) {   // slot 0: the card's own state, today's binding
+  for (uint32_t r = 0; r < model::kTpSize; ++r) {   // slot 0: the card's own state
     Card& c = cd(r);
     SlotCard& z = seqs_[0].card[r];
     z.ctl = c.ctl;
@@ -322,7 +319,7 @@ void TpEngine::setup_slots(const std::vector<uint32_t>& lens, uint32_t pool_page
 }
 
 // Slot q's own lists on both cards, bound to its state there (SlotCard::bind): the plain list, with MTP its draft and
-// verify lists, beside a drafter its tap verify lists. Slot 0 of one sequence: today's lists (the residual tap too).
+// verify lists, beside a drafter its tap verify lists. Slot 0 of one sequence: the residual tap too.
 void TpEngine::capture_slot(uint32_t q) {
   Seq& s = seqs_[q];
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
@@ -368,21 +365,24 @@ const void* TpEngine::slot_device_control(uint32_t slot, uint32_t card) const {
 void TpEngine::draft_tap_rows(const std::vector<DraftRun>& runs) {
   if (!drafter_) throw std::runtime_error("runtime::TpEngine::draft_tap_rows: no drafter (built without --spec dflash)");
   const uint32_t keep = cur_;
-  if (drafter_->batched()) {   // one batched draft list a card, the merge, the tails
-    std::vector<TpTapDrafter::SeqsRun> sr;
+  if (drafter_->batched()) {   // one batched draft list a card (a group's, past four slots), the merge, the tails
+    std::array<std::vector<TpTapDrafter::SeqsRun>, 2> sr;
     for (const DraftRun& r : runs) {
       select(r.slot);
       if (r.k == 0 || r.k > max_verify_k())
         throw std::runtime_error("runtime::TpEngine::draft_tap_rows: slot " + std::to_string(r.slot) + "'s k " +
                                  std::to_string(r.k) + " is outside [1, " + std::to_string(max_verify_k()) +
                                  "] at pos " + std::to_string(pos()));
-      sr.push_back({r.slot, r.k, pos(), pending(), r.temperature, r.seed});
+      sr[drafter_->seqs_group(r.slot)].push_back({r.slot, r.k, pos(), pending(), r.temperature, r.seed});
     }
     select(keep);
     if (pending_tail_[0] || pending_tail_[1])
       throw std::logic_error("runtime::TpEngine::draft_tap_rows: the last block's drafts were never verified");
-    run_aux(drafter_->draft_seqs(sr), "batched draft list");   // a deferred projection lands first
-    run_lists(drafter_->merge_seqs(), false, "batched drafter tail");
+    for (const std::vector<TpTapDrafter::SeqsRun>& g : sr) {
+      if (g.empty()) continue;
+      run_aux(drafter_->draft_seqs(g), "batched draft list");   // a deferred projection lands first
+      run_lists(drafter_->merge_seqs(), false, "batched drafter tail");
+    }
     return;
   }
   for (const DraftRun& r : runs) {
@@ -653,6 +653,7 @@ void TpEngine::fail(const std::string& what) {
 }
 
 void TpEngine::step_once() {
+  common::round_verify();
   const size_t pos = sc(0).ctl->pos, n = sc(0).ctl->n_active;
   if (pos + n > size_t(max_len()))
     throw std::runtime_error("runtime::TpEngine: pos " + std::to_string(pos) + " + n_active " + std::to_string(n) +
@@ -675,16 +676,30 @@ void TpEngine::run_lists(const std::array<l0::CmdList*, model::kTpSize>& lists, 
     h.push_back(lists[r]->handle());
     cd(r).run(h);
   };
+  // both joined before either error is thrown (the side's task reads this frame's references), each card that took its
+  // list marked: reset() waits for it
+  std::exception_ptr err;
   if (drop != 1) side_.start([&] { submit(1); });
   try {
-    if (drop != 0) submit(0);
+    if (drop != 0) {
+      submit(0);
+      pending_[0] = true;
+    }
   } catch (...) {
-    if (drop != 1) side_.join();   // its task reads this frame's references
-    throw;
+    err = std::current_exception();
   }
-  if (drop != 1) side_.join();
-  for (uint32_t r = 0; r < model::kTpSize; ++r)
-    if (int(r) != drop) pending_[r] = true;
+  try {
+    if (drop != 1) {
+      side_.join();
+      pending_[1] = true;
+    }
+  } catch (...) {
+    if (!err) err = std::current_exception();
+  }
+  if (err) {   // one card's list without the other's: the crossings are out of step
+    broken_ = true;
+    std::rethrow_exception(err);
+  }
   const std::string dropped =
       drop >= 0 ? " [card " + std::to_string(drop) + "'s list was not submitted: drop_next()]" : std::string();
   for (uint32_t r = 0; r < model::kTpSize; ++r)
@@ -734,6 +749,7 @@ TpEngine::Front TpEngine::take_front(bool tails) {
 }
 
 void TpEngine::flush_projection() {
+  const common::RoundCommit commit_part;
   stage_rows();
   if (pending_projection_[0].empty() && pending_projection_[1].empty()) return;
   // every committed slot's projection in one submit a card: the last its list, the others in front of it
@@ -885,9 +901,13 @@ l0::CmdList& TpEngine::snap_copy(uint32_t card) const {
   return snap_copy_[card];
 }
 
+void TpEngine::snap_beside_wait() const {
+  for (l0::CmdList& l : snap_copy_) l.host_synchronize();
+}
+
 // The one-card layout (tp::gather_state's) written straight from each card by 2D copies on its copy engine, both cards
-// at once: each layer's GDN heads and each conv row's q / k / v parts are card 0's then card 1's. Through a pageable
-// staging and the host's gather a snapshot cost 181 ms on Qwen3.8-27B.
+// at once: each layer's GDN heads and each conv row's q / k / v parts are card 0's then card 1's. No pageable
+// staging and no gather on the host.
 void TpEngine::save_state(void* host) const {
   const_cast<TpEngine*>(this)->flush_projection();   // the logical session is unchanged (Engine::save_state's rule)
   const_cast<TpEngine*>(this)->flush_gdn(cur_);      // the pending delta-net rows into the state saved
@@ -911,8 +931,8 @@ void TpEngine::save_state(void* host) const {
     const size_t off = state_bytes() - hid_bytes(d);
     snap_copy(0).copy(h + off, sc(0).hh, hid_bytes(d));
   }
-  for (uint32_t r = 0; r < model::kTpSize; ++r) snap_copy(r).host_synchronize();
-  if (drafter_) drafter_->save_ring(h + state_bytes() - drafter_->ring_bytes());
+  if (drafter_) drafter_->save_ring({&snap_copy(0), &snap_copy(1)}, h + state_bytes() - drafter_->ring_bytes());
+  if (!snap_beside_) snap_beside_wait();
 }
 
 void TpEngine::load_state(const void* host, uint32_t pos) {
@@ -921,8 +941,7 @@ void TpEngine::load_state(const void* host, uint32_t pos) {
                              std::to_string(max_len()));
   // A restore replaces the whole session, so it clears a failed crossing as reset() does (the crossings' buffers,
   // counters and state words zeroed after both cards settle) - the prefix cache's hit path calls no reset() first, and
-  // without this every later request on the engine failed (the TP DFlash replay, 2026-11-14: 1 stale crossing, then 8
-  // requests refused).
+  // without this every later request on the engine would fail.
   if (broken_) {
     for (uint32_t r = 0; r < model::kTpSize; ++r)
       if (!settle(r))
@@ -1069,7 +1088,7 @@ void TpEngine::save_kv(uint32_t begin, uint32_t end, void* host) const {
       at += run.bytes;
     }
   }
-  for (uint32_t r = 0; r < model::kTpSize; ++r) snap_copy(r).host_synchronize();
+  if (!snap_beside_) snap_beside_wait();
 }
 
 void TpEngine::load_kv(uint32_t begin, uint32_t end, const void* host) {
@@ -1223,6 +1242,7 @@ void TpEngine::draft(uint32_t k, std::optional<std::function_ref<uint32_t(uint32
 bool TpEngine::draft_probs() const { return mtp_ && !sc(0).draft_probs.empty(); }
 
 void TpEngine::verify(uint32_t k) {
+  common::round_verify();
   require_spec("verify");
   Seq& s = seq();
   const uint32_t pos = sc(0).ctl->pos;
@@ -1361,6 +1381,7 @@ void TpEngine::mtp_step1() {
 // --- several slots' rows in one step ------------------------------------------------------------------------------
 
 void TpEngine::verify_rows(const std::vector<Run>& runs) {
+  common::round_verify();
   if (slots() < 2) throw std::logic_error("runtime::TpEngine::verify_rows: one sequence slot");
   // the list's width first: its own at M <= 8, else the 16- or 32-row one whose rows M.. are the table's padding.
   uint32_t M = 0;
@@ -1528,6 +1549,7 @@ void TpEngine::merge_rows(Control& a, Control& b, uint32_t n, uint32_t W) {
 }
 
 void TpEngine::flush_gdn(uint32_t slot) {
+  const common::RoundCommit commit_part;
   Seq& s = seqs_.at(slot);
   if (!s.card[0].pend || (s.card[0].ctl->gdn_pend & 0xFFu) == 0) return;
   uint32_t n[model::kTpSize];

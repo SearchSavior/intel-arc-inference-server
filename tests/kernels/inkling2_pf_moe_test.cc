@@ -262,7 +262,7 @@ void check_s4(l0::Context& ctx, l0::CmdList& list, const S4Gemm& g) {
 }
 
 // --bench: a 4k chunk's gate||up at one layer (4,096 tokens x 8 routes = 256 rows on each of the 128 experts; and a
-// 2,048-row chunk's 128), today's NVFP4 form (kol_pf_gather + pf_moe_q4gemm) against the s4 copy's (ink_quant_rot +
+// 2,048-row chunk's 128), the NVFP4 form (kol_pf_gather + pf_moe_q4gemm) against the s4 copy's (ink_quant_rot +
 // pf_moe_gather_i8g + pf_moe_w4a8), each also the GEMM alone; 10 launch sets a list, 3 warm-up replays, 3 rounds of 5
 // replays interleaved, the median round.
 double median3(std::vector<double> v) {

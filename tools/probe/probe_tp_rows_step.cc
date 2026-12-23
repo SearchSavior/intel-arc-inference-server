@@ -14,6 +14,8 @@
 // (TpEngine::profile_rows), N replays: ms a step per kernel family on each card (a crossing's wait is in its launch;
 // events add a flush each: shares, not times). --launches also prints every profiled launch with its mean device time in
 // tools/probe/step_budget.py's line form ("launch <rows>-row <us> us d<card> <layer> <entry> <variant>").
+// --arms n x rows,...: these row arms only (up to 8 requests), each profiled after its rounds under a "== rows profile"
+// line.
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -23,7 +25,9 @@
 #include <map>
 #include <memory>
 #include <regex>
+#include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "l0/context.h"
@@ -111,6 +115,7 @@ std::map<uint32_t, double> g_tot[2];
 std::vector<uint32_t> g_widths;
 uint32_t g_prof = 0;
 bool g_launches = false;   // --launches
+bool g_arms = false;       // --arms: main profiles each arm
 
 void profile(TpEngine& e, uint32_t rows) {
   const std::regex m_part("_M[0-9]+|_W[0-9]+");
@@ -175,7 +180,7 @@ void rows(TpEngine& e, bool dflash, uint32_t n, uint32_t k, uint32_t rounds) {
   }
   report(std::to_string(n) + " x " + std::to_string(k + 1) + " rows", p, rounds, n);
   const uint32_t r = n * (k + 1);
-  if (g_prof && (r == 8 || r == 16 || r == 32) &&
+  if (g_prof && !g_arms && (r == 8 || r == 16 || r == 32) &&
       std::find(g_widths.begin(), g_widths.end(), r) == g_widths.end())
     profile(e, r);
 }
@@ -183,11 +188,13 @@ void rows(TpEngine& e, bool dflash, uint32_t n, uint32_t k, uint32_t rounds) {
 
 int run(int argc, char** argv) {
   if (argc < 3 || (std::string(argv[2]) == "dflash" && argc < 4)) {
-    std::fprintf(stderr, "usage: probe_tp_rows_step SNAPSHOT dflash DRAFTER | mtp [--depth N] [--rounds N] [--profile N] [--launches]\n");
+    std::fprintf(stderr, "usage: probe_tp_rows_step SNAPSHOT dflash DRAFTER | mtp [--depth N] [--rounds N] [--profile N] [--launches] [--arms NxR,..] [--deterministic]\n");
     return 2;
   }
   const bool dflash = std::string(argv[2]) == "dflash";
   uint32_t depth = 4096, rounds = 32;
+  runtime::TpOptions opt;   // --deterministic: the lists b70-serve runs
+  std::vector<std::pair<uint32_t, uint32_t>> arms;   // --arms: requests, rows a request
   for (int i = dflash ? 4 : 3; i < argc; i += 2) {
     const std::string a = argv[i];
     if (a == "--launches") {
@@ -195,7 +202,19 @@ int run(int argc, char** argv) {
       --i;
       continue;
     }
+    if (a == "--deterministic") {
+      opt.deterministic = true;
+      --i;
+      continue;
+    }
     if (i + 1 >= argc) break;
+    if (a == "--arms") {
+      std::istringstream in(argv[i + 1]);
+      for (std::string p; std::getline(in, p, ',');)
+        arms.emplace_back(std::stoul(p), std::stoul(p.substr(p.find('x') + 1)));
+      g_arms = true;
+      continue;
+    }
     const uint32_t v = uint32_t(std::atoi(argv[i + 1]));
     if (a == "--depth") depth = v;
     else if (a == "--rounds") rounds = v;
@@ -206,7 +225,9 @@ int run(int argc, char** argv) {
     std::fprintf(stderr, "tests/golden/prompts/long32k.ids not found (run from the source tree)\n");
     return 77;
   }
-  const uint32_t seqs = dflash ? 4 : 8, cap = 32768;
+  uint32_t seqs = dflash ? 4 : 8;
+  for (const auto& [n, m] : arms) seqs = std::max(seqs, n);
+  const uint32_t cap = 32768;
   const uint32_t pages = seqs * cap / runtime::kKvPage, max_len = pages * runtime::kKvPage;
   l0::Context d0(0u);
   l0::Context d1(d0, 1u);
@@ -224,7 +245,7 @@ int run(int argc, char** argv) {
                                                                   std::move(halves), max_len, 7,
                                                                   runtime::CaptureOptions{}, seqs);
   }
-  TpEngine e(d0, d1, std::move(cards), max_len, runtime::TpOptions{}, runtime::KvCache::Bf16, drafter.get(),
+  TpEngine e(d0, d1, std::move(cards), max_len, opt, runtime::KvCache::Bf16, drafter.get(),
              std::vector<uint32_t>(seqs, cap), pages);
   if (drafter) drafter->attach(e);
   std::printf("tp pool: %u pages, %u requests up to %u, depth %u, max_rows %u, %s\n", pages, seqs, cap, depth,
@@ -234,6 +255,16 @@ int run(int argc, char** argv) {
     for (uint32_t i = 0; i < depth; ++i) ids[i] = file[(size_t(s) * depth + i) % file.size()];
     e.select(s);
     e.prefill(ids);
+  }
+  if (!arms.empty()) {
+    if (!g_prof) g_prof = 16;
+    for (const auto& [n, m] : arms) {
+      rows(e, dflash, n, m - 1, rounds);
+      std::printf("== rows profile: %u requests at K %u\n", n, m - 1);
+      g_widths.clear();
+      profile(e, n * m);
+    }
+    return 0;
   }
   if (dflash) {
     lone(e, true, 7, rounds);

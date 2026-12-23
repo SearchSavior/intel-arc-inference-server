@@ -3,10 +3,10 @@
 // does (tests/server/mock.h DrafterMockEngine: a prefill call projects the window of its end, every decode step its
 // own position) and rides in save_state / load_state as the engine's does.
 //
-//   K   the store's key carries the drafter: server::store_root(kv_form, 0) is kv_form (every key without a drafter
-//       is what it was), with a drafter it differs from kv_form and between two drafters and two KV forms; a
+//   K   the store's key carries the drafter: server::store_root(kv_form, 0) is kv_form,
+//       with a drafter it differs from kv_form and between two drafters and two KV forms; a
 //       PrefixSession's chain root is store_root(engine.kv_form(), engine.drafter_key()).
-//   R1  restore-and-continue (DFlash's deferred minor 8): turn 1 (prompt A, 6 ids generated, the request-end snapshot),
+//   R1  restore-and-continue: turn 1 (prompt A, 6 ids generated, the request-end snapshot),
 //       a side request that overwrites the ring, then turn 2 = turn 1 + its ids + B - restored from turn 1's
 //       request-end snapshot - leaves the ring EQUAL to that of the uninterrupted session (turn 1 then turn 2 by
 //       Continue), after the tail and after 6 more ids. The mutant without the ring in the snapshot (DFlash's engine)

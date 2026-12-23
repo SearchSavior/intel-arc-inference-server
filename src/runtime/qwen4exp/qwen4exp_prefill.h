@@ -172,11 +172,12 @@ struct Q4TpPrefill {
   void* peer_lists = nullptr;   // the peer's selection rows of this chunk (its scratch's lists, or its `lists`)
   void* packed = nullptr;
   // The gated residuals split by rows (Q4TpChunk::rsplit): each card folds, norms and up-mixes its rows only - card 0
-  // [0, tp_rows_cut(C)), card 1 the rest - and the cards exchange those rows' x (bf16 [rows][hidden]) before each
-  // block, and at the PLE layer card 0 the residual rows card 1's PLE rows start with (pctl). `x` the chunk's own x
-  // rows (the first chunk's: the scratch's x, every chunk its own so a chunk's x outlives the next chunk's gated
-  // residual); the peer's x and residual rows of this chunk. Events from ev_off: x ready / sent (8 + card, 10 + card)
-  // and the residual rows' (12 + card, 14 + card), each x units.
+  // [0, tp_rows_cut(C)), card 1 the rest - and the cards exchange those rows' x (bf16 [rows][hidden]; on l0-int8's GDN
+  // layers a||b's rows in its place, fp32 [rows][256], tp_ab_at) before each block, and at the PLE layer card 0 the
+  // residual rows card 1's PLE rows start with (pctl). `x` the chunk's own x rows (the first chunk's: the scratch's x,
+  // every chunk its own so a chunk's x outlives the next chunk's gated residual); the peer's x and residual rows of this
+  // chunk. Events from ev_off: x ready / sent (8 + card, 10 + card) and the residual rows' (12 + card, 14 + card), each
+  // x units.
   void* x = nullptr;
   void* peer_x = nullptr;
   void* peer_H = nullptr;
@@ -235,9 +236,7 @@ struct Q4PfRing {
   bool issue_rest = true;                 // this walk releases each buffer and copies the layers after (tp: the last)
   // tp's 8192-row walk with its crossings on the copy-engine list: the layers after the first two copy there, a piece after each
   // crossing or, under the row split, at each block's start (Q4PfRingState::defer), instead of on `list` beside it - the one copy engine time-slices the two lists,
-  // and a crossing queued beside a layer's whole copy waited for it (b70-decode tp 32k: ~9 ms before one mixer block a
-  // layer, 0.43 / 0.52 s a card of the 0.75 / 0.85 s idle; in 24 MB pieces here the idle 0.50 / 0.62 s, 32k 6,214 ->
-  // 6,410 t/s, `l0-int8` 6,651 -> 6,778)
+  // and a crossing queued beside a layer's whole copy would wait for it.
   std::deque<Q4PfRingPiece>* defer = nullptr;
 };
 // The ring's buffers, rows, events and list on one device for its part's layers; null without the expert table (the
@@ -574,10 +573,11 @@ void prefill_head(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefil
 // into b.control's out_token / out_value; the host merges the two cards'). kPrefillHeadLaunches launches.
 // `H` / `inj`: the last chunk's rows when not the chunk scratch's (Q4TpPrefill::H / inj). `R_last` (the MTP head's
 // card): the head's pass materialised the rows and then wrote the head's input over H, so the final mixer reads that
-// row of R with nothing pending (combine _X), as prefill_head's R_last.
+// row of R with nothing pending (combine _X), as prefill_head's R_last. `i8_sums` (tp_i8_sums of the last chunk): the
+// slot holds the two halves added, one bf16 row set (tp_i8_slot), folded by combine _Y.
 void prefill_head_tp(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefillScratch& s, const loader::Q4LoadedModel& m,
                      const loader::Q4DevicePart& part, Qwen4ExpBuffers& b, uint32_t last_row, const float* fold,
                      uint32_t rows, uint32_t rank, const model::Qwen4ExpDesc& card, const void* H = nullptr, const void* inj = nullptr,
-                     const void* R_last = nullptr);
+                     const void* R_last = nullptr, bool i8_sums = false);
 
 }  // namespace runtime::qwen4exp

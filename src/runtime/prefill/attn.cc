@@ -29,21 +29,15 @@ std::atomic<int> g_mode{int(AttnMode::Flash)};   // the flash attention unless a
 std::atomic<int> g_split{int(FlashSplit::Auto)};  // the rule unless a test sets Off / On
 std::atomic<bool> g_row_invariant{false};   // set_prefill_row_invariant
 
-// The split-K rule, from flash_split_test --time (16 FA layers, interleaved, card 1). The one-pass grid is ceil(C / 8)
+// The split-K rule. The one-pass grid is ceil(C / 8)
 // x kv-heads work-groups, each walking every key; the card keeps ~5 of these 96-lane 256-GRF work-groups per Xe core
 // resident (32 cores), so a short chunk deep in the cache leaves most of the card idle. The split runs a work-group a
 // span of kFoldSpan keys over [0, pos + C) - the walk's own spans (attn.h), so the split changes no bit of a row - and
-// pf_flash_merge folds them. It is taken for C <= kSplitMaxRows (attn.h) at pos >= kSplitMinPos (at 512 keys a 64-row
-// split was slower: 1.19 -> 1.42 ms for 16 layers), its partials in PrefillScratch::pf_split_buffer at any depth;
-// larger chunks keep the one-pass walk (C = 256 deep in the cache would gain too - 0.88 x at 8192, 0.73 x at 131072).
-// A short turn's whole chunk, walk -> split (probe_turn_chunks, card 0, ms): bf16 KV at 8192 / 32768 keys 16 rows
-// 74.5 / 116.3 -> 65.5 / 72.5, 64 rows 93.0 / 137.5 -> 90.8 / 104.3, 128 rows 149.0 / 240.8 -> 129.6 / 157.4; int8 KV
-// 128 rows at 32768 192.2 -> 174.7. The fixed span costs a short turn its work-groups: 16 rows at 8192 keys are 5
-// spans x 2 row blocks x 4 kv heads = 40 work-groups of the ~128 the card holds, each walking 2048 keys, where an
-// adaptive span count (32 spans of 256 keys) ran 61.3 ms - more spans need a smaller kFoldSpan for every walk.
+// pf_flash_merge folds them. It is taken for C <= kSplitMaxRows (attn.h) at pos >= kSplitMinPos (shallower the split
+// is slower), its partials in PrefillScratch::pf_split_buffer at any depth; larger chunks take the one-pass walk.
 constexpr uint32_t kSplitMinPos = 1024;
-// int8 KV: up to this many rows the split reads the int8 rows in place (no kv8_widen of pos + C rows - the
-// widening alone is ~1 ms a layer at 32k); above it, kv8_widen + the raw split (its tiles convert nothing).
+// int8 KV: up to this many rows the split reads the int8 rows in place (no kv8_widen of pos + C rows); above it,
+// kv8_widen + the raw split (its tiles convert nothing).
 constexpr uint32_t kSplitInPlaceMaxRows = 64;
 
 // Where a split chunk's spans go - PrefillScratch::pf_split_buffer: the unnormalised O [n][q-heads][c8][256], then m
@@ -277,18 +271,12 @@ void attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, u
   // covering [r0, r1) with `N_b = pad256(pos + r1)` -- the causal limit of its
   // LAST row, rounded up to the tile pf_gemm already works in.
   //
-  // **QK^T only, and P·V deliberately whole -- that is a MEASUREMENT, not an
-  // oversight.** The stage as designed blocked both. Profiled at 4096 ids in two
-  // 2048 chunks (device 1, B70_PREFILL_PROFILE=1, one run each, diagnostic):
-  // QK^T 59.0 -> 44.3 ms of L0 GPU time, but P·V 31.9 -> 66.3 ms, a net loss of
-  // 19.7 ms on the two rows. The asymmetry is occupancy. P·V's N axis is ONE
+  // **QK^T only; P·V stays whole.** P·V's N axis is ONE
   // 256-wide tile (`kHeadDim`), so its whole grid is (M/256, 1, 6) = 48
-  // workgroups; blocking M to 256 leaves (1, 1, 6) = 6 workgroups per launch and
-  // the card idles through eight serialized launches to save 29% of the MACs.
+  // workgroups; blocking M to 256 would leave (1, 1, 6) = 6 workgroups per launch and
+  // most of the card idle.
   // QK^T's N axis is `npad`/256 = 8..16 tiles, so a blocked launch still carries
-  // 48-96 workgroups and keeps the saving. Blocking P·V is therefore recorded as
-  // rejected on measurement; re-opening it needs a kernel that splits P·V's N or
-  // its K, which is not this stage (runtime only).
+  // 48-96 workgroups.
   //
   // **Bitwise identity, and where it comes from.** Each QK^T output column is an
   // independent dot product, so dropping columns changes no surviving one, and
@@ -296,10 +284,9 @@ void attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, u
   // 2 (sum) both scan `j < nvalid = pos + m + 1` and nothing past it, and its
   // pass 3 stores an exact +0.0 in [nvalid, npad) without reading `s` there.
   // Every row of block b has `nvalid <= pos + r1 <= N_b`, so the columns the
-  // block no longer computes are exactly the columns no pass touches -- they now
-  // hold a stale `pf_s` value instead of a score computed from unwritten cache
-  // rows, and neither is reachable. `p` is still written over all of [0, npad),
-  // so P·V below contracts the identical operands it always did.
+  // block does not compute are exactly the columns no pass touches -- they
+  // hold a stale `pf_s` value, which is not reachable. `p` is still written over all of [0, npad),
+  // so P·V below contracts the same operands as an unblocked walk.
   const uint32_t blocks = attn_row_blocks(C, backend);
   for (uint32_t j = 0; j < kv_heads; ++j) {
     // S[l][m][n] = q_l[m] . k[n], the `group` q-heads of kv group j against its K cache rows,

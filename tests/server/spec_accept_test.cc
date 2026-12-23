@@ -291,10 +291,24 @@ void candidate_rows_case() {
               "candidates: the same drafts; a plain step's draw the same id\n");
 }
 
+// `c`, a row filtered from its candidates, is `f`, the whole row's: bit for bit, or (`scaled`) the same ids with the
+// probabilities one common factor apart
+void check_same_filter(const server::FilteredProbs& c, const server::FilteredProbs& f) {
+  CHECK(c.ids == f.ids);
+  if (!c.scaled) {
+    CHECK(c.probs == f.probs);
+    CHECK(c.mass == f.mass);
+    return;
+  }
+  CHECK(c.mass >= f.mass * (1.0 - 1e-12));
+  for (size_t i = 0; i < f.ids.size(); ++i)
+    CHECK(std::abs(c.probs[i] / c.mass - f.probs[i] / f.mass) <= 1e-12 * (f.probs[i] / f.mass));
+}
+
 // A presence / frequency penalty on the candidate rows (the server's loop default, 1.5 with thinking off): where
-// filter_top_penalised decides a row, it is filter_probs over the penalised whole row bit for bit, and the acceptance
-// (a row it cannot decide read whole) agrees, one card's list and tp's halves, the tool-call exemption on and off; a
-// penalty that pushes the row's leaders under its 64th logit leaves the row undecided.
+// filter_top_penalised decides a row, it is filter_probs over the penalised whole row (check_same_filter), and the
+// acceptance (a row it cannot decide read whole) agrees, one card's list and tp's halves, the tool-call exemption on
+// and off; a penalty that pushes the row's leaders under its 64th logit leaves the row undecided.
 void penalised_candidate_rows_case() {
   constexpr uint32_t V = 8192, used = 8000, half = 4096, C = 64, R = 8, K = R - 1;
   constexpr uint32_t open = 7000, close = 7001;   // the tool-call markers
@@ -363,9 +377,7 @@ void penalised_candidate_rows_case() {
           if (!c) continue;
           ++covered;
           const server::FilteredProbs f = server::filter_probs(p.data() + size_t(r) * V, used, s, tail);
-          CHECK(c->ids == f.ids);
-          CHECK(c->probs == f.probs);
-          CHECK(c->mass == f.mass);
+          check_same_filter(*c, f);
         }
         const auto whole = [&](uint32_t i) { return p.data() + size_t(i) * V; };
         const server::AcceptResult rb = server::accept_sampled(*t, d, K, used, s, n, hist, whole);
@@ -385,8 +397,8 @@ void penalised_candidate_rows_case() {
     CHECK(!server::filter_top_penalised(two, 0, used, hard, h0));
   }
   CHECK(covered * 10 >= tried * 9);   // the server's 1.5 keeps nearly every row on the candidates
-  std::printf("penalised candidate rows: %u of %u rows decided on the candidates, filter_top_penalised == "
-              "filter_probs bit for bit there and the same acceptance, one card and tp halves, exemption off and on; a "
+  std::printf("penalised candidate rows: %u of %u rows decided on the candidates, filter_top_penalised is "
+              "filter_probs there and the same acceptance, one card and tp halves, exemption off and on; a "
               "30 penalty on the leaders leaves the row to the whole row\n",
               covered, tried);
 }
@@ -665,9 +677,7 @@ void penalised_fallback_rows_case() {
           const std::optional<server::FilteredProbs> c = server::filter_top_penalised(*t, r, used, s, tail);
           if (c) {
             ++decided[w];
-            CHECK(c->ids == f.ids);
-            CHECK(c->probs == f.probs);
-            CHECK(c->mass == f.mass);
+            check_same_filter(*c, f);
           } else {
             ++fell[w];
           }
@@ -707,7 +717,7 @@ void penalised_fallback_rows_case() {
     }
   for (uint32_t w = 0; w < 2; ++w) CHECK(decided[w] > 0 && fell[w] > 0);
   std::printf("penalised candidate rows, bound and fallback: %u / %u rows decided on the candidates (one card / tp halves), %u / %u read "
-              "whole; filter_top_penalised == filter_probs bit for bit where decided, draws, accept_sampled, the tree "
+              "whole; filter_top_penalised is filter_probs where decided, draws, accept_sampled, the tree "
               "and the head's drafts the whole rows' over 40 keys x 4 samplings\n",
               decided[0], decided[1], fell[0], fell[1]);
 }

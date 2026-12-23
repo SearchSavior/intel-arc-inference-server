@@ -67,7 +67,7 @@ struct Server {
   Server(const std::string& snapshot, size_t audio_budget) : port(free_port()) {
     t = std::thread([this, snapshot, audio_budget] {
       try {
-        cli::d1::serve(snapshot, false, "d1-test", "127.0.0.1", port, true, std::nullopt, "", [] {}, svr, audio_budget);
+        cli::d1::serve(snapshot, false, "d1-test", "127.0.0.1", port, true, std::nullopt, nullptr, [] {}, svr, audio_budget);
       } catch (const std::exception& e) {
         std::fprintf(stderr, "serve: %s\n", e.what());
         std::exit(1);

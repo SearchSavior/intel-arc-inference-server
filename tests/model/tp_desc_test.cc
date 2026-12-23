@@ -1,4 +1,4 @@
-// review: a tensor-parallel card's descriptor, plan and kernel names - host only.
+// A tensor-parallel card's descriptor, plan and kernel names - host only.
 //
 //   desc    model::tp_card_desc(qwen38, crossing) against the per-card table: heads, widths, every
 //           linear's K / N / S / layout (the row-parallel S halved under slices, kept under folded), a||b's padding,

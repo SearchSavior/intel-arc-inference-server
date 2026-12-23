@@ -5,7 +5,7 @@ dequant_gptq computes w = (q - 8) * scale with the product in fp32 and ONE
 cast to bf16 - the same single-rounding path as common::f32_to_bf16 on the
 C++ side, which is what makes the fixture bit-exact comparable.
 
-Conventions (docs/02, docs/03): qweight int32 [K/8, N], nibble i of word
+Conventions (docs/02-formats.md, docs/03-models.md): qweight int32 [K/8, N], nibble i of word
 (r, n) is k = r*8 + i (low nibble first); scales f16 [K/64, N]; symmetric,
 zero point 8 (the checkpoint's v1 qzeros store 7 == zero-1; dropped).
 

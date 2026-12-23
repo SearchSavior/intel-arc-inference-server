@@ -7,7 +7,8 @@
 //   4. the server over the mock engine, the serial loop (plain and speculative) and the scheduler: the forced ids land
 //      right after the reasoning's end (or first, with thinking off), the reply holds the forced call; none bans the
 //      call opener on the request's sampling; on an engine that redraws banned ids the greedy request keeps the device
-//      path and its drafter, a run is cut just before the banned id and the masked argmax takes its place.
+//      path and its drafter, a run is cut just before the banned id and the masked argmax takes its place;
+//   5. a call the thinking ends in, never closed, on the scheduler: a call with auto, reasoning with none.
 #include <algorithm>
 #include <cstdio>
 #include <map>
@@ -376,6 +377,29 @@ void batched(uint32_t spec) {
               spec ? " (speculative)" : "");
 }
 
+// The scheduler, the model ending inside its thinking on a complete call.
+void batched_open_thinking(uint32_t spec) {
+  const std::string call = "<tool_call>\n<function=get_weather>\n" + kArgs;
+  for (const char* choice : {"auto", "none"}) {
+    Fixture<ExactTok> f(/*batched=*/true, spec);
+    f.eng.redraws = true;   // none keeps the request greedy: the script is what it generates
+    const std::vector<uint32_t> prompt = f.tok.encode("user: hi there\nassistant:\n<think>\n");
+    f.eng.scripts[prompt[1]] = f.tok.raw("Plan it.\n" + call, 1);
+    const json reply = f.post("/v1/chat/completions", chat_body(choice));
+    const json& c = reply.at("choices")[0];
+    if (choice == std::string("auto")) {
+      check_call(reply, "get_weather");
+      CHECK_EQ(c.at("message").at("reasoning_content"), json("Plan it."));
+    } else {
+      CHECK_EQ(c.at("finish_reason"), json("stop"));
+      CHECK(!c.at("message").contains("tool_calls"));
+      CHECK_EQ(c.at("message").at("reasoning_content"), json("Plan it.\n" + call));
+    }
+  }
+  std::printf("batched%s: a call the open thinking ends in is a call with auto, reasoning with none\n",
+              spec ? " (speculative)" : "");
+}
+
 // none: the call opener (one id) banned on every step's sampling, a greedy request taken on the host.
 void none() {
   Fixture<MockTok> f;
@@ -461,6 +485,8 @@ int main() {
   messages();
   batched(0);
   batched(3);
+  batched_open_thinking(0);
+  batched_open_thinking(3);
   none();
   serial_redraw(0);
   serial_redraw(3);

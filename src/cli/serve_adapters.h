@@ -26,6 +26,7 @@
 #include "runtime/prefill/attn.h"
 #include "runtime/prefill/backend.h"
 #include "cli/round_times.h"
+#include "common/round_parts.h"
 #include "server/adaptive_k.h"
 #include "server/chat_qwen4.h"
 #include "server/deps.h"
@@ -76,7 +77,7 @@ struct TokAdapter : server::TokIface {
 
 struct TemplateAdapter : server::TemplateIface {
   explicit TemplateAdapter(const std::string& dir) : tmpl(dir) {}
-  // a --chat-template FILE - the template from `file` ("" = the snapshot's own).
+  // the template from `file` ("" = the snapshot's own).
   TemplateAdapter(const std::string& dir, const std::string& file) : tmpl(dir, file) {}
 
   std::string render(const nlohmann::ordered_json& messages, const nlohmann::ordered_json& tools,
@@ -146,8 +147,7 @@ struct EngineAdapter : server::EngineIface {
     }
     if (k_ > 0 && !df_ && !eng.mtp()) throw std::runtime_error("--spec mtp needs the model's MTP head loaded");
     if (lookup_ && k_ > 0) throw std::runtime_error("external prompt-lookup drafts and the MTP head are one proposer each; pick one");
-    // TODO(engine part, card): a model without an MTP head has no verify lists
-    // today; it needs the M = 2..8 verify lists captured on their own.
+    // A model without an MTP head has no verify lists.
     if (lookup_ && !eng.mtp())
       throw std::runtime_error("external prompt-lookup drafts need the verify lists, which runtime::Engine "
                                "captures with the MTP head loaded (Qwen3.8); this model has none");
@@ -234,6 +234,16 @@ struct EngineAdapter : server::EngineIface {
     prefill_begin();
     eng.prefill(ids);
     prefill_end();
+  }
+  void prefill_part(const std::vector<uint32_t>& ids) override {
+    eng.set_prefill_part(true);
+    try {
+      prefill(ids);
+    } catch (...) {
+      eng.set_prefill_part(false);
+      throw;
+    }
+    eng.set_prefill_part(false);
   }
   // prefill()'s bookkeeping around the engine's prompt pass, apart: cli::SlotsEngine runs several slots' chunks as
   // one pass (Engine::prefill_runs) between them.
@@ -615,8 +625,6 @@ struct EngineAdapter : server::EngineIface {
   // At pos = n with x_n pending: propose(x_n) -> d_1..d_k written to cur_token[1..k] (the
   // verify list's inputs; Engine::draft writes the same slots) -> verify(k) -> accept on the
   // host (greedy: argmax; sampled: the target's draws) -> the commit deferred as above.
-  // **Unvalidated on the card** (written on the Mac): the greedy-lossless check (greedy output == --spec off on the
-  // golden set and A4) and the sampled run's reproducibility are card rows.
   uint32_t verify_k() override { return lookup_ ? runtime::Engine::kMaxDraft : 0; }
 
   std::vector<uint32_t> step_drafts(const server::Sampling& sampling,
@@ -692,7 +700,7 @@ struct EngineAdapter : server::EngineIface {
 
   uint32_t lookup_cap(const server::Sampling& sampling) override {
     if (!mtp_lookup() || !eng.wide_built()) return UINT32_MAX;
-    const uint32_t mk = eng.max_wide_k();   // 0 (no room for a wide list): lookup_run's own bound, as before
+    const uint32_t mk = eng.max_wide_k();   // 0 (no room for a wide list): lookup_run's own bound
     return mk == 0 ? UINT32_MAX : sampling.greedy && !masked_ ? mk : std::min(mk, runtime::Engine::kWideK);
   }
 
@@ -829,6 +837,7 @@ struct EngineAdapter : server::EngineIface {
   }
 
   void flush_commit(bool defer_projection = false) {
+    const common::RoundCommit commit_part;
     if (pending_) {
       row_ = verify_row(pending_path_.empty() ? pending_j_ : pending_path_.back());
       pending_ = false;
@@ -1030,18 +1039,17 @@ struct EngineAdapter : server::EngineIface {
 };
 
 // the prefix cache's pinned host memory. l0::MemKind::HostLocked allocations of the
-// whole budget at server start (the P0 probe measured ~100 ms per GiB to allocate, too slow
+// whole budget at server start (~100 ms per GiB to allocate, too slow
 // per entry), carved first-fit in 64 KiB units with coalescing frees. Host-resident and
-// device-visible, so the engine's snapshot copies run at the probe's 12-14 GB/s.
+// device-visible, so the engine's snapshot copies run at 12-14 GB/s.
 //
-// The budget is kPiece allocations, not one (2026-11-11). On two cards the runtime gives the
+// The budget is kPiece allocations, not one. On two cards the runtime gives the
 // second card a dma-buf import of the first card's allocation and maps it there at the first
-// copy that needs it. The kernel (7.4) builds that mapping from one scatterlist segment per
+// copy that needs it. The kernel builds that mapping from one scatterlist segment per
 // physically contiguous run (up to 4 GiB each) and the IOMMU pads a segment that would cross
 // a 4 GiB boundary of the mapping; when two long runs sit there, the padding overflows the
 // 32-bit segment length, the map fails, xe reports EBUSY and the runtime retries the bind
-// forever - the first prefix restore (TP) or snapshot (replica) hung at 100 % CPU. An
-// allocation of at most 4 GiB never crosses such a boundary.
+// forever. An allocation of at most 4 GiB never crosses such a boundary.
 struct PinnedAlloc : server::HostAlloc {
   static constexpr size_t kUnit = size_t(64) << 10;
   static constexpr size_t kPiece = size_t(2) << 30;

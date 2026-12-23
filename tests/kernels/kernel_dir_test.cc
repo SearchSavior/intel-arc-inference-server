@@ -44,7 +44,7 @@ void check_lookup() {
   { std::FILE* f = std::fopen((root / "kernels" / "extra_a.bin").string().c_str(), "w"); CHECK(f); std::fclose(f); }
   CHECK_EQ(kernels::variant_path(kd, "a"), kd + "/extra_a.bin");
   CHECK_EQ(kernels::variant_path(kd, "b"), kd + "/b.bin");
-  setenv("B70_EXTRA_KERNELS", "0", 1);   // the public form, as a test of it runs
+  setenv("B70_EXTRA_KERNELS", "0", 1);   // the variant's own binary, as a test of it runs
   CHECK_EQ(kernels::variant_path(kd, "a"), kd + "/a.bin");
   unsetenv("B70_EXTRA_KERNELS");
   fs::remove_all(root);

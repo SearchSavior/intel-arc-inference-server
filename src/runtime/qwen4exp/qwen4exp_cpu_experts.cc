@@ -93,7 +93,7 @@ CpuExperts::CpuExperts(const std::vector<l0::Context*>& ctxs, const loader::Q4Lo
       isa_ = avx2_forced_ ? cpu::Isa::Avx2 : cpu::best_isa();
       if (!pool_) pool_ = std::make_shared<cpu::Pool>(cores_, cpu::pick_cpus(100));
       if (pool_of) {   // another request's route on the same CPU pool and link: its startup costs, not a second
-                       // timing (one taken beside the others' work read 199 against 112-125 us an expert)
+                       // timing beside the others' work
         cpu_us_ = pool_of->startup_cpu_us_;
       } else {
         const Card* c = nullptr;
@@ -247,9 +247,7 @@ void CpuExperts::measure(const std::vector<l0::Context*>& ctxs) {
 // k beside the card's reads of the rest's gate||up (2/3 of an expert's bytes), the rest's down after the wait:
 // max(hand-off + k cpu, (n - k) pcie 2/3) + (n - k) pcie / 3. The CPU-route list runs at M when an expert on the CPU
 // plus a hand-off costs less than one over the link. Under tp the costs are a card's half expert's: the CPU's in the
-// batch of both cards' halves (measured and observed that way), each card's link its own (2026-11-26, served with MTP:
-// counting the CPU twice for the two cards sent auto back to PCIe at 1-4 rows, tool calls 98.5 t/s geomean against
-// 112.5 with every host half expert on the CPU).
+// batch of both cards' halves, each card's link its own (the CPU is not counted twice for the two cards).
 bool CpuExperts::route() {
   const std::array<bool, kRows + 1> was = on_;
   uint32_t* dec = dec_->as<uint32_t>();
@@ -267,9 +265,8 @@ bool CpuExperts::route() {
       }
       dec[size_t(M) * (kMaxN + 1) + n] = mode_ == Mode::All ? n : best;
     }
-    // Which row counts hand off at all is the startup measurement's: a drift's observed cost (b70-decode at one row:
-    // 106 -> 236-380 us an expert against PCIe's 232) turned one row off and a two-card plain step went 15.2 -> 22.2 ms
-    // (2026-12-03), while lists kept on ran 15.2 under the same observation. A drift re-splits the misses (dec) only.
+    // Which row counts hand off at all is the startup measurement's, never a drift's: the observed cost of a shared CPU
+    // says nothing about a row count that is off. A drift re-splits the misses (dec) only.
     on_[M] = mode_ == Mode::All || (mode_ == Mode::Adaptive && startup_cpu_us_[M] + h < p);
   }
   return was != on_;
@@ -303,8 +300,7 @@ void CpuExperts::decide(bool log) {
                  hi == kRows ? "" : ", read over PCIe above", costs.c_str());
   if (lo && isa_ == cpu::Isa::Avx512)
     std::fprintf(stderr,
-                 "experts: warning: host-RAM experts use the AVX-512 kernel, which has not yet been tested; if output "
-                 "looks wrong (garbage, wrong tokens), please report it and set B70_CPU_EXPERTS_AVX2=1 to use the AVX2 "
+                 "experts: host-RAM experts use the AVX-512 kernel (experimental); B70_CPU_EXPERTS_AVX2=1 selects the AVX2 "
                  "kernel\n");
 }
 

@@ -37,6 +37,15 @@ void mark_rows(uint32_t* t, uint32_t M, uint32_t slots, std::span<const B> block
 }
 }  // namespace
 
+std::vector<uint32_t> every_list_rows(uint32_t sessions, uint32_t draft_rows) {
+  std::vector<uint32_t> v;
+  if (draft_rows >= kd::kSeqsRows && sessions <= kd::kSeqsWide) v.push_back(kd::kSeqsRows);
+  if (draft_rows >= kd::kSeqsRowsWide) v.push_back(kd::kSeqsRowsWide);
+  return v;
+}
+
+uint32_t one_pass_requests(uint32_t hidden) { return hidden == kd::kFlashNextHidden ? kd::kSeqsWide : kd::kSeqsMost; }
+
 RowsPack pack_rows(std::span<const uint32_t> need, std::span<const SeqsList> lists) {
   RowsPack p;
   std::vector<uint32_t> room;   // each 8-row block's free rows

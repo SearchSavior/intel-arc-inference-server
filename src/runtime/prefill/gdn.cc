@@ -97,48 +97,9 @@ void dump_gdn_inputs(Context& cx, const PrefillScratch& s, uint32_t C) {
 // The scan entry the walk binds.
 static const char* gdn_scan_entry() {
   static const char* const entry = [] {
-    // **The default is the SPLIT-BF16 scan since 2026-09-23**, promoted on the
-    // evidence recorded in docs/12-kernels.md ("How the prefill kernels got here") and in
-    // the parity program: `prefill_gate_l0_test` 93/93 with prose
-    // 0.999912369, code 0.999712545 and cjk 0.999901750 all over the > 0.999
-    // bar, determinism / consistency / replay green, the vector entry unchanged
-    // at 0.999903435 / 0.999189068 / 0.999903208, and every one of those runs
-    // carrying its own dispatch proof ("gdn scan entry LAUNCHED: ...") read back
-    // from the pointer `gdn_chunk` handed the launch.
-    //
-    // This is the ONE default in the prefill walk whose arithmetic is not
-    // bitwise equal to what it replaced. `vn` inside the A2 term is still a
-    // single BF16 operand -- measured harmless on three prompts of one
-    // checkpoint, not proven in general. `vector` keeps the old kernel.
-    //
-    // The history below is kept because it is the reason this default carries a
-    // dispatch proof at all. The split entry was promoted once before, on
-    // 2026-09-22, and reverted the same hour because it FAILED
-    // `prefill_gate_l0_test`: 92/93 determined rows,
-    // the code prompt's L60 `gdn_state` cosine 0.996344994 against a > 0.999 bar
-    // (`$HOME/split-default-suite.log`, reproduced to nine digits on device 0 in
-    // `$HOME/split-dev0.log`). The cause was found on 2026-09-23 and fixed --
-    // `A2` was the last single-BF16 DPAS operand and it feeds `o` directly, so
-    // it now carries hi/lo limbs like `S` and `D` (pf_gdn_scan.cl entry (3), and
-    // docs/12-kernels.md ("How the prefill kernels got here") for the 2x2 that attributed
-    // it). The fixed entry passes the gate at 93/93 with every cosine over the
-    // bar, and it is 2.33x faster than the vector scan on the `gdn_scan` profile
-    // row -- but it was still approximate arithmetic behind an opt-in selector,
-    // and promoting it is a separate decision with its own evidence. The next
-    // person to try it re-runs the gates AND proves the dispatch (see gdn.h).
-    //
-    // **One claim in the reverted note was wrong and is corrected here.** It
-    // also blamed "`gdn_chunk_test`'s pre-registered band ... rel L2 2.7395e-03,
-    // max rel 2.9650e-02". Those two numbers are `attn_chunk_test`'s standing
-    // band MISS against the L1-engine pre-registration, not `gdn_chunk_test`'s
-    // and not the scan's: the identical pair is printed by
-    // an earlier suite log (2026-09-18) and `$HOME/suite-igc2415.log`
-    // (2026-09-19), both under the vector default, and attention runs no GDN
-    // kernel. `gdn_chunk_test` prints no rel L2 at all.
-    //
-    // **The selector is gone since the zero-config cleanup**: the
-    // split scan is the only one the walk binds. The vector entry stays compiled in the
-    // same binary (removing it would change the binary's bytes, which G0 compares).
+    // The split scan: S, D and A2 as hi / lo bf16 limbs on the DPAS (pf_gdn_scan.cl entry (3)). It is judged, not
+    // bitwise the vector scan: `vn` inside the A2 term is a single BF16 operand. The vector entry (`pf_gdn_scan`) is
+    // compiled in the same binary for the tests; the walk does not bind it.
     return "pf_gdn_scan_dpas_split";
   }();
   return entry;
@@ -159,24 +120,24 @@ static std::atomic<const char*> g_scan_launched{nullptr};
 // Qwen3.8 on one card (the reference 16 / 48 heads) runs the bundled GDN forms: the conv +
 // l2norm as one launch (pf_gdn_front_PL), the scan writing o as bf16 words (pf_gdn_scan_OB) and the sub-group head
 // reading them (pf_gated_head_OB), and pf_gdn_wu staging vb / kb as bf16 words (pf_gdn_wy_WB). A tensor-parallel
-// card's 8 / 24 heads keep the plain binaries.
-static bool dense_bundle(const model::ModelDesc& d) {
-  return d.gdn_k_heads == kernels::kRefGdnKHeads && d.gdn_v_heads == kernels::kRefGdnVHeads;
-}
+// card runs the same forms at its 8 / 24 heads, but for its scan (tp_scan_v16).
+static bool dense_bundle(const model::ModelDesc& d) { return runtime::prefill_gdn_bundle(d); }
 // Qwen3.8's tensor-parallel card (8 / 24 heads): the scan at 16 state columns a work-group (_OB_V16: 192 work-groups a
 // chunk, 96 left part of the card idle) on the one-card scan's bf16 o, which the sub-group head reads (_OB) - bitwise
 // the plain scan and head.
 static bool tp_scan_v16(const model::ModelDesc& d) {
   return d.gdn_k_heads * 2 == kernels::kRefGdnKHeads && d.gdn_v_heads * 2 == kernels::kRefGdnVHeads;
 }
-// Qwen3.8's one-card walk (not a pipeline stage's) binds launches 5-8 as one (pf_gdn_intra at 16 / 48 heads) on
-// both backends.
-static bool intra_one_launch(const model::ModelDesc& d, bool one_card) { return dense_bundle(d) && one_card; }
+// Qwen3.8's one-card walk (16 / 48 heads) and its tp card (8 / 24) bind launches 5-8 as one (pf_gdn_intra) on both
+// backends.
+static bool intra_one_launch(const model::ModelDesc& d, bool one_card) {
+  return dense_bundle(d) && (one_card || tp_scan_v16(d));
+}
 size_t gdn_chunk_launches(const model::ModelDesc& d, bool one_card) {
   return kGdnChunkLaunches - (dense_bundle(d) ? 1 : 0) - (intra_one_launch(d, one_card) ? 3 : 0);
 }
 uint32_t gdn_call_rows(const model::ModelDesc& d, bool one_card) {
-  return intra_one_launch(d, one_card) ? 256 : tp_scan_v16(d) ? 1024 : PrefillScratchDims::kCMax;
+  return tp_scan_v16(d) ? 1024 : intra_one_launch(d, one_card) ? 256 : PrefillScratchDims::kCMax;
 }
 size_t gdn_rows_launches(const model::ModelDesc& d, bool one_card, uint32_t C) {
   const uint32_t w = gdn_call_rows(d, one_card);
@@ -200,19 +161,18 @@ bool qkvz_bf16(const model::ModelDesc& d, uint32_t C) {
 const char* gdn_scan_entry_name() { return gdn_scan_entry(); }
 const char* gdn_scan_launched_entry() { return g_scan_launched.load(); }
 
-// Stage S4's solve: `pf_gdn_solve`. The register entry (`pf_gdn_solve_register`, bit-identical
-// by construction) and its B70_PREFILL_GDN_SOLVE selector went in the zero-config cleanup; the
-// entry stays compiled in the same binary (gdn_wy_test still grades it), unbound.
+// The solve: `pf_gdn_solve`. The register entry (`pf_gdn_solve_register`, bit-identical
+// by construction) is compiled in the same binary for gdn_wy_test, unbound.
 static const char* gdn_solve_entry() { return "pf_gdn_solve"; }
 
-bool gdn_head_had(const model::ModelDesc& d) { return dense_bundle(d) || tp_scan_v16(d); }
+bool gdn_head_had(const model::ModelDesc& d) { return dense_bundle(d); }
 
 void gdn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, uint32_t C,
                const void* qkvz_partials, const float* ab_out, float* gdn_state,
                uint16_t* conv_ring, const void* small, uint16_t* y, bool partials_bf16, bool one_card,
                const float* had_sgn, void* xq, float* xs) {
   require(!partials_bf16 || dense_bundle(s.desc()),
-          "bf16 qkv||z partials are read by pf_gdn_front: Qwen3.8's 16 / 48 heads");
+          "bf16 qkv||z partials are read by pf_gdn_front: Qwen3.8's heads");
   require(C > 0, "C must be > 0");
   require(C <= s.chunk_cap(),
           "C = " + std::to_string(C) + " exceeds the scratch's chunk cap " +
@@ -243,7 +203,7 @@ void gdn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, ui
   const bool dense = dense_bundle(d);
   const std::string wy = kernels::pf_gdn_wy_variant(k_heads, heads) + (dense ? "_WB" : "");
   const bool v16 = tp_scan_v16(d);
-  const std::string scan = kernels::pf_gdn_scan_variant(k_heads, heads) + (dense ? "_OB" : v16 ? "_OB_V16" : "");
+  const std::string scan = kernels::pf_gdn_scan_variant(k_heads, heads) + (v16 ? "_OB_V16" : dense ? "_OB" : "");
 
   //  1 - lift the ring's three older slots (pos-3..pos-1) into a flat seed.
   cx.launch(kc(conv, "pf_gdn_seed"), conv_groups, 1, 1,
@@ -253,7 +213,7 @@ void gdn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, ui
     //  2-3 - the conv1d + SiLU and the q / k l2norm in one launch (pf_gdn_front.cl),
     //      bitwise the pair below; FB = 32 positions a work-group.
     const std::string front =
-        kernels::pf_gdn_front_variant(k_heads, heads) + (partials_bf16 ? "_PB" : "_PL");
+        kernels::pf_gdn_front_variant(k_heads, heads) + (!partials_bf16 ? "_PL" : v16 ? "_PL_PB" : "_PB");
     cx.launch(kc(front, "pf_gdn_front"), conv_groups, (C + 31) / 32, 1,
               {PtrArg(qkvz_partials), PtrArg(p_seed), PtrArg(small), PtrArg(p_xb), PtrArg(conv_ring),
                arg_val(pos), arg_val(C)});
@@ -284,7 +244,7 @@ void gdn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, ui
     //  5-8 - A, T, w / u and A2 in one launch: pf_gdn_intra.cl, one work-group per
     //      (v-head, sub-chunk), the scan's inputs in its layouts. Judged, not bitwise: DPAS dots, a blocked
     //      solve, T as hi / lo limbs (Q1-Q4 bf16 as before). Qwen3.8: the one-card walk
-    //      on both backends at 16 / 48 heads (INTRA_WU2).
+    //      at 16 / 48 heads and the tp card at 8 / 24, on both backends (INTRA_WU2).
     cx.launch(kc(kernels::pf_gdn_intra_variant(k_heads, heads), "pf_gdn_intra"), heads, nch, 1,
               {PtrArg(p_xb), PtrArg(p_g), PtrArg(p_beta), PtrArg(p_w), PtrArg(p_u), PtrArg(p_A2),
                arg_val(C)});
@@ -298,10 +258,10 @@ void gdn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, ui
     //  6 - T = (I + A)^-1, IN PLACE over A. **`(I + A)`, not `(I - A)`**: FLA
     //      negates A at staging (solve_tril.py:82), which `pf_gdn_wy.cl`'s entry
     //      (3) derives at length and `gdn_wy_test`'s case 2 checks as an
-    //      identity. This comment said `(I - A)` until stage S4.
+    //      identity.
     cx.launch(kc(wy, solve_entry), heads, nch, 1, {PtrArg(p_A), arg_val(C)});
     profile_wait(cx, Phase::kGdnSolve);
-    //  7 - vb/kb, then u = T vb and w = T kb. Grid.z is A27's column split: a
+    //  7 - vb/kb, then u = T vb and w = T kb. Grid.z is the column split: a
     //      work-group owns 64 of the 128 output columns, which is what lets the
     //      operands be staged fp32 in the same SLM budget class.
     cx.launch(kc(wy, "pf_gdn_wu"), heads, nch, 2,
@@ -309,7 +269,7 @@ void gdn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, ui
                arg_val(C)});
     profile_wait(cx, Phase::kGdnWu);
     //  8 - A2 = (q_i . k_j) exp(gc_i - gc_j), j <= i. NOTE the diagonal.
-    //      Grid.z is A28's quadrant split: a work-group owns a 32 x 32 block of
+    //      Grid.z is the quadrant split: a work-group owns a 32 x 32 block of
     //      the 64 x 64 tile, which is what lets both operands be staged fp32 in
     //      32,768 B = four resident work-groups per Xe-core. Written as the
     //      scan's packed hi / lo bf16 words, not as fp32.
@@ -326,12 +286,12 @@ void gdn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, ui
   // 10 - the gated head. It belongs to the mixer, not to the caller. Qwen3.8's one-card walk and its tp card run
   //      one sub-group a (position, head), 8 heads a work-group, on the bf16 o the scan wrote (pf_gated_head.cl).
   //      The int8 pass: pf_gated_head_had, a position's heads a work-group, the row rotated and quantised into xq / xs.
-  require(!xq || ((dense || v16) && had_sgn && xs), "the int8 head is the sub-group form's, with its signs and scales");
+  require(!xq || (dense && had_sgn && xs), "the int8 head is the sub-group form's, with its signs and scales");
   const std::string head = kernels::pf_gated_head_variant(k_heads, heads) + (partials_bf16 ? "_PB" : "_OB");
   if (xq)
     cx.launch(kc.get(kernels::fp32_form(head, fp32_operands()), "pf_gated_head_had"), 1, C, 1,
               {PtrArg(qkvz_partials), PtrArg(p_o), PtrArg(gated_w), PtrArg(had_sgn), PtrArg(xq), PtrArg(xs)});
-  else if (dense || v16)
+  else if (dense)
     cx.launch(kc.get(head, "pf_gated_head_sg"), heads / 8, C, 1,
               {PtrArg(qkvz_partials), PtrArg(p_o), PtrArg(gated_w), PtrArg(y), arg_val(C)});
   else

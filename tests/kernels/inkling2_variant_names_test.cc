@@ -150,7 +150,8 @@ int main() {
       prompt.insert(ink::prefill_expert(format, gate_up));
       prompt.insert(ink::tp_prefill_expert(format, gate_up));
     }
-  for (const std::string_view n : {ink::kPrefillGlue, ink::kTpPrefillGlue, ink::kPrefillMoe, ink::kTpPrefillMoe})
+  for (const std::string_view n :
+       {ink::kPrefillGlue, ink::kTpPrefillGlue, ink::kPrefillMoe, ink::kTpPrefillMoe, ink::kTpPrefillSumsI8})
     prompt.emplace(n);
   for (const std::string_view prep : {ink::kPrefillPrep, ink::kTpPrefillPrep}) {
     prompt.emplace(prep);

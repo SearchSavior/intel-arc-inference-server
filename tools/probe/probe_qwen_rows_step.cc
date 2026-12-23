@@ -1,7 +1,8 @@
 // Qwen3.8-27B one card, the KV page pool of 4 requests with the DFlash 2 drafter: what a step of several requests costs
 // against one request's round, and where it goes.
-//   probe_qwen_rows_step SNAPSHOT DRAFTER [--depth 4096] [--rounds 48] [--profile N]
-// Every request is prefilled with `depth` ids of tests/golden/prompts/long32k.ids from its own offset. Then, greedy,
+//   probe_qwen_rows_step SNAPSHOT DRAFTER [--depth 4096] [--rounds 48] [--profile N] [--arms 2x8,4x4,8x4] [--launches]
+// Every request is prefilled with `depth` ids of tests/golden/prompts/long32k.ids from its own offset (the file read
+// as a ring). Then, greedy,
 // `rounds` rounds of each arm, each round's wall split into its submissions as the server makes them:
 //   lone s<q> K 7   request q alone, the served lone path (EngineAdapter::step_dflash): the draft list with the verify
 //                   riding inside it (one submission), the acceptance, the commit with its projection deferred
@@ -12,6 +13,9 @@
 // --profile N: then each row list (8 / 16 / 32 rows, as the last arm at that width staged it) built again with
 // per-launch events, N replays: ms a step per kernel family (events add a flush each: shares, not times); the 8-row
 // list twice, its attention as the engine binds it and on attn_v2's row build.
+// --arms n x rows,...: these arms only (up to 8 requests, the same pool shared), each profiled after its rounds under a
+// "== rows profile" line; --launches prints every profiled launch in tools/probe/step_budget.py's line form
+// ("launch <rows>-row <us> us d0 <layer> <entry> <variant>") and the replays' mean wall ("<rows>-row list: ...").
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -19,7 +23,9 @@
 #include <map>
 #include <memory>
 #include <regex>
+#include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "l0/context.h"
@@ -132,6 +138,8 @@ void rows(Engine& e, runtime::dflash::DFlashDrafter& d, uint32_t n, uint32_t k, 
   report(std::to_string(n) + " x " + std::to_string(k + 1) + " rows", p, rounds, n);
 }
 
+bool g_launches = false;   // --launches
+
 // The row list at `rows` rows over the table the last verify_rows staged, built with per-launch events.
 // `dpas`: an 8-row list's attention on the DPAS row build (the engine's beside the wide lists) or attn_v2's; the
 // column is keyed rows + 1 for the attn_v2 form.
@@ -148,15 +156,20 @@ void profile(l0::Context& ctx, Engine& e, uint32_t rows, uint32_t reps, bool dpa
   runtime::CapturedStep l =
       runtime::build_rows(ctx, e.model(), e.buffers(), rb, rows <= Engine::kMaxRows + 1 ? Engine::kMaxRows : rows, &prof);
   std::vector<double> acc(l.kernel_count, 0.0);
+  double wall = 0;
   for (uint32_t i = 0; i < reps + 4; ++i) {
     for (l0::Event& ev : prof.events) ev.reset();
+    const auto t0 = Clock::now();
     pq.execute(l.list, &pf);
     pf.wait();
+    if (i >= 4) wall += ms_since(t0);
     if (i >= 4)
       for (size_t j = 0; j < l.kernel_count; ++j) acc[j] += prof.events[j].duration_us();
   }
+  if (g_launches) std::printf("%u-row list: %.3f ms wall (profiled)\n", rows, wall / reps);
   for (size_t j = 0; j < l.kernel_count; ++j) {
     const std::string& lb = l.labels[j];
+    if (g_launches) std::printf("launch %u-row %9.3f us  d0 %s\n", rows, acc[j] / reps, lb.c_str());
     const std::string key = std::regex_replace(lb.substr(lb.find(' ') + 1), m_part, "");
     fam[key][rows] += acc[j] / reps / 1e3;
     tot[rows] += acc[j] / reps / 1e3;
@@ -166,23 +179,38 @@ void profile(l0::Context& ctx, Engine& e, uint32_t rows, uint32_t reps, bool dpa
 
 int main(int argc, char** argv) {
   if (argc < 3) {
-    std::fprintf(stderr, "usage: probe_qwen_rows_step SNAPSHOT DRAFTER [--depth N] [--rounds N] [--profile N]\n");
+    std::fprintf(stderr, "usage: probe_qwen_rows_step SNAPSHOT DRAFTER [--depth N] [--rounds N] [--profile N] [--arms NxR,..] [--launches]\n");
     return 2;
   }
   uint32_t depth = 4096, rounds = 48, prof_reps = 0;
-  for (int i = 3; i + 1 < argc; i += 2) {
+  std::vector<std::pair<uint32_t, uint32_t>> arms;   // --arms: requests, rows a request
+  for (int i = 3; i < argc; i += 2) {
     const std::string a = argv[i];
+    if (a == "--launches") {
+      g_launches = true;
+      --i;
+      continue;
+    }
+    if (i + 1 >= argc) break;
+    if (a == "--arms") {
+      std::istringstream in(argv[i + 1]);
+      for (std::string p; std::getline(in, p, ',');)
+        arms.emplace_back(std::stoul(p), std::stoul(p.substr(p.find('x') + 1)));
+      continue;
+    }
     const uint32_t v = uint32_t(std::atoi(argv[i + 1]));
     if (a == "--depth") depth = v;
     else if (a == "--rounds") rounds = v;
     else if (a == "--profile") prof_reps = v;
   }
   const std::vector<uint32_t> file = read_ids("tests/golden/prompts/long32k.ids");
-  if (file.size() < 4 * size_t(depth)) {
-    std::fprintf(stderr, "tests/golden/prompts/long32k.ids not found or short (run from the source tree)\n");
+  if (file.empty()) {
+    std::fprintf(stderr, "tests/golden/prompts/long32k.ids not found (run from the source tree)\n");
     return 77;
   }
-  constexpr uint32_t kSeqs = 4, kCap = 32768;
+  uint32_t kSeqs = 4;
+  for (const auto& [n, m] : arms) kSeqs = std::max(kSeqs, n);
+  const uint32_t kCap = 4 * 32768 / kSeqs;
   const uint32_t pages = kSeqs * kCap / runtime::kKvPage, max_len = pages * runtime::kKvPage;
   l0::Context ctx(0);
   loader::LoadedModel model = loader::load(ctx, argv[1], max_len, /*mtp=*/false, loader::LmHeadForm::Int8);
@@ -198,7 +226,19 @@ int main(int argc, char** argv) {
               depth, e.max_rows(), d.draft_rows_max(), e.memory_line().c_str());
   for (uint32_t s = 0; s < kSeqs; ++s) {
     e.select(s);
-    e.prefill(std::vector<uint32_t>(file.begin() + size_t(s) * depth, file.begin() + size_t(s + 1) * depth));
+    std::vector<uint32_t> ids(depth);   // each request from its own offset, the file read as a ring
+    for (uint32_t i = 0; i < depth; ++i) ids[i] = file[(size_t(s) * depth + i) % file.size()];
+    e.prefill(ids);
+  }
+  if (!arms.empty()) {
+    std::map<std::string, std::map<uint32_t, double>> fam;
+    std::map<uint32_t, double> tot;
+    for (const auto& [n, m] : arms) {
+      rows(e, d, n, m - 1, rounds);
+      std::printf("== rows profile: %u requests at K %u\n", n, m - 1);
+      profile(ctx, e, n * m, prof_reps ? prof_reps : 8, true, fam, tot);
+    }
+    return 0;
   }
   lone(e, d, 0, 7, rounds);
   lone(e, d, 1, 7, rounds);

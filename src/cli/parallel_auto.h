@@ -44,7 +44,7 @@ inline bool int8_context_model(const std::string& path) {
   }
 }
 
-// The zero-config cleanup's `--parallel auto` for the Qwen family (Qwen3.8): one card
+// `--parallel auto` for the Qwen family (Qwen3.8): one card
 // when the model and the asked context fit it, else tensor parallel. Decided before the load, from the
 // checkpoint's descriptor (config.json architectures[0]) and the planner's weight model
 // (runtime::pp_weights at the int8 head, plus the MTP head when it loads); `--max-len auto` asks for
@@ -73,10 +73,8 @@ inline bool fits_one_card(const std::string& snapshot_dir, const MaxLenArg& max_
 // Qwen3.8 (config.json's architectures[0]) on two or four visible B70s (the hardware gate holds each pair to peer access both
 // ways), when the context is auto and nothing asked is something TP does not run (`blocked`: the l0-int8 prefill;
 // --spec dflash serves tp beside its drafter). An asked --max-len keeps auto's one-card / tp rule; --max-num-seqs
-// above 1 never comes here (replica or one card's slots: cli::resolve_max_num_seqs).
-// ON since 2026-11-10: the speed bar holds (1.46x / 1.47x) and the f32-judged
-// twin count finds TP no worse than one card's own paths per divergence
-// (0.30 against 0.55 rejected) and on every path; the remaining divergences are roundings one card shows too.
+// above 1 never comes here (tp or one card's slots: cli::resolve_max_num_seqs).
+// The f32 judge finds TP's divergences no worse than one card's own paths.
 inline constexpr bool kTpAuto = true;
 inline bool tp_auto(const std::string& snapshot_dir, const MaxLenArg& max_len, uint32_t cards, bool blocked) {
   if (!kTpAuto || (cards != 2 && cards != 4) || !max_len.is_auto || blocked) return false;

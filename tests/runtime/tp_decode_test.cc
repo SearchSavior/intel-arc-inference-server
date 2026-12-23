@@ -1,4 +1,4 @@
-// review, Tasks 2-4: decode with tensor parallelism over two B70s.
+// Decode with tensor parallelism over two B70s.
 //
 //   reference  one card (runtime::Engine on card 0, the whole model): the prose prompt ingested, then 64 greedy ids -
 //              each step's logits row (the row that decided the id), and at the end the per-layer residual taps, the

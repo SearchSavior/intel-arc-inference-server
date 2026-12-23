@@ -17,17 +17,9 @@
 // `step = launch index`, every element must equal sum_{i<1024} i = 523776. A
 // frozen argument gives 0; a lost or duplicated increment gives anything else.
 //
-// **Where the teeth actually are, measured rather than assumed (2026-09-05,
-// card 1).** Two mutations were run and reverted:
-//
-//   * `arg_val(steps[i])` -> `arg_val(steps[0])` in `chain()`: FAILS at line
-//     "CHECK_EQ failed: host[i] != kExpected". Property (a) is covered.
-//   * `ZE_COMMAND_QUEUE_FLAG_IN_ORDER` removed from src/sycl/context.cc: still
-//     PASSES, 523776. This driver already dispatches a legacy immediate list to
-//     one hardware queue in submission order, so this test does NOT distinguish
-//     the flag being set from it being absent, and must not be cited as proof
-//     that it is. The flag stays for the documented guarantee; src/sycl/
-//     context.cc says so in the same words.
+// What it covers: property (a) - `arg_val(steps[0])` in place of `arg_val(steps[i])` in `chain()` fails the sum. What
+// it does NOT cover: ZE_COMMAND_QUEUE_FLAG_IN_ORDER in src/l0/cmdlist.cc. The driver dispatches a legacy immediate list
+// to one hardware queue in submission order with or without the flag; the flag is set for the documented guarantee.
 #include <cstdint>
 #include <cstdio>
 #include <string>

@@ -27,8 +27,9 @@ std::string with_slash(const std::string& d) { return d.empty() || d.back() == '
 std::vector<uint64_t> i64s(const SafetensorsSet& set, const std::string& dir, const std::string& name) {
   auto it = set.tensors().find(name);
   if (it == set.tensors().end())
-    throw std::runtime_error("n-gram table file " + dir + ": no tensor '" + name + "' (tools/quantize/qwen4exp/ple_int8.py "
-                             "writes it)");
+    throw std::runtime_error("n-gram table file " + dir + ": no tensor '" + name + "' (the quantizer repo's "
+                             "tools/quantize/qwen4exp/ple_int8.py writes it, "
+                             "https://github.com/urakozz/intel-arc-inference-server-quantizer)");
   const TensorInfo t = it->second;   // a copy (loader.cc's -Wdangling-reference note)
   if (t.dtype != "I64" || t.shape.size() != 1)
     throw std::runtime_error("n-gram table file " + dir + ": '" + name + "' is " + t.dtype + " rank " +
@@ -52,7 +53,7 @@ std::string show(const A& v, const B& w) {
   return s + (w.size() > 4 ? ", ...]" : "]");
 }
 
-uint64_t fnv1a(const std::string& s) {   // FNV-1a 64, the record's name hash
+uint64_t fnv1a(const std::string& s) {   // FNV-1a 64, the file's name hash
   uint64_t x = 0xcbf29ce484222325ull;
   for (unsigned char c : s) x = (x ^ c) * 0x100000001b3ull;
   return x;
@@ -297,7 +298,9 @@ std::string q4_ple_dir(const std::string& snapshot_dir) {
     throw std::runtime_error("no int8 n-gram table at " + inside + " or " + dir + ": the engine reads the n-gram "
                              "table as int8 rows - it ships as ple-int8/ in urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ "
                              "and urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ (download that folder too), or make it "
-                             "from a checkpoint's bf16 table with: python3 tools/quantize/qwen4exp/ple_int8.py " +
+                             "from a checkpoint's bf16 table with the quantizer repo's tools/quantize/qwen4exp/ple_int8.py "
+                             "(https://github.com/urakozz/intel-arc-inference-server-quantizer), run from that repo's root: "
+                             "python3 tools/quantize/qwen4exp/ple_int8.py " +
                              snapshot_dir + " " + dir);
   return dir;
 }
