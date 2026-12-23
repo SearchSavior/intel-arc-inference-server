@@ -14,6 +14,13 @@ API built for long coding-agent sessions.
 
 [Performance](#performance) · [Models](#models) · [Install](#install) · [Run](#run) · [Docs](#docs)
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://github.com/urakozz/intel-arc-inference-server/releases/latest/download/speeds-dark.png">
+  <img src="https://github.com/urakozz/intel-arc-inference-server/releases/latest/download/speeds-light.png" width="900" alt="Writing and prompt speeds of Qwen4-35B-A3B and Qwen3.8-Flash-Next on two Arc Pro B70">
+</picture>
+
+<sub>Speeds of the latest release, [how they are measured](#performance)</sub>
+
 </div>
 
 ---
