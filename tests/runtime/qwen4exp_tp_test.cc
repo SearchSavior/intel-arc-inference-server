@@ -90,7 +90,7 @@ int main(int argc, char** argv) {
   std::unique_ptr<rq::Qwen4ExpEngine> one;
   std::unique_ptr<rq::Qwen4ExpTpEngine> tp;
   // The whole model: each engine's expert tier as the CLI plans it (the routing profile's most-routed experts, the
-  // budget with the prefill scratch planned, 32.53 GB cards less the 1.5 GB reserve); --layers N: every expert resident.
+  // budget with the prefill scratch planned, 32.53 GB cards less the default reserve); --layers N: every expert resident.
   const bool whole = layers == loader::qwen4exp_checkpoint_desc(snap).layers;
   const std::array<size_t, model::kTpSize> caps = {rig.c0->memory_bytes(), rig.c1->memory_bytes()};
   const size_t reserve = size_t(runtime::kDefaultReserveGb * 1e9);

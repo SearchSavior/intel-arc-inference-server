@@ -21,9 +21,9 @@ API built for long coding-agent sessions.
 ## Highlights
 
 - **Fast writing, on by default.** Every generating model drafts ahead with its MTP head or a DFlash 2 drafter. Qwen4-35B-A3B
-  writes code at **375 t/s** on a single card. Qwen3.8-27B can also take Tencent's DSpine drafter, which guesses up to
+  writes code at **378 t/s** on a single card. Qwen3.8-27B can also take Tencent's DSpine drafter, which guesses up to
   15 tokens at a time: JSON at **230 t/s** and file edits at 212 t/s on one card.
-  Qwen3.8-Flash-Next writes code at **352 t/s** on two cards.
+  Qwen3.8-Flash-Next writes code at **321 t/s** on two cards.
 - **Fast prompts.** Qwen4-35B-A3B reads a 32k prompt at **18,911 t/s** on two cards, a 4k prompt at 11,944 t/s on one card.
 - **Long context on modest hardware.** Qwen3.8-27B's full 262k tokens on one 32 GB card, Qwen4-35B-A3B's 524k, and
   1M tokens on two cards.
@@ -44,8 +44,8 @@ fast a prompt is read: 4k / 32k.
 
 | Setup | Score | Code | File edits | JSON | Reasoning | Summaries | Prose | Chat | Math | Prompt |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **One card** | **336** | **375** | 354 | 555 | 238 | 288 | 188 | 313 | 435 | 11,944 (4k, int8) |
-| Two cards, `tp` | 400 | 456 | 431 | 658 | 286 | 330 | 209 | 381 | 530 | 18,911 (32k, int8) |
+| **One card** | **337** | **378** | 354 | 555 | 238 | 288 | 188 | 313 | 435 | 11,944 (4k, int8) |
+| Two cards, `tp` | 400 | 457 | 431 | 658 | 286 | 330 | 209 | 381 | 530 | 18,911 (32k, int8) |
 | Two cards, `tp`, high precision (W8A16) | 311 | 347 | 337 | 478 | 240 | 282 | 168 | 279 | 407 | 16,746 (32k, int8) |
 
 The high-precision row runs [Qwen4-35B-A3B-W8A16](https://huggingface.co/urakozz/Qwen4-35B-A3B-W8A16-g64-AutoRound-GPTQ)
@@ -56,7 +56,7 @@ divergence 0.020 against 0.083, and the same top token 97.0 % of the time agains
 
 | Setup | Score | Code | File edits | JSON | Reasoning | Summaries | Prose | Chat | Math | Prompt |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Two cards, `tp`** | **275** | **352** | 321 | 362 | 192 | 225 | 150 | 227 | 334 | 7,265 (32k, int8) |
+| **Two cards, `tp`** | **275** | **321** | 316 | 393 | 207 | 238 | 149 | 219 | 328 | 7,568 (32k, int8) |
 
 <details>
 <summary><b>Several requests at once</b></summary>
@@ -71,7 +71,7 @@ alone, for scale.
 | Qwen4-35B-A3B | Two cards, `tp` | 358 | 692 | 785 |
 | Qwen4-35B-A3B | Two cards, `replica` (a model copy per card) | 277 | 802 | - |
 | Qwen4-35B-A3B, high precision (W8A16) | Two cards, `tp` | 276 | 520 | - |
-| Qwen3.8-Flash-Next | Two cards, `tp` | 225 | 429 | 450 |
+| Qwen3.8-Flash-Next | Two cards, `tp` | 217 | 421 | 450 |
 | Qwen3.8-27B | One card | 121 | 302 | - |
 | Qwen3.8-27B | Two cards, `tp` | 179 | 402 | - |
 | Qwen3.8-27B | Two cards, `replica` (a model copy per card) | - | - | 452 |

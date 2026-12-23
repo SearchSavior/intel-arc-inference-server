@@ -9,9 +9,7 @@
 #
 # Run it in the Dockerfile's builder stage (Ubuntu 26.04, GCC 16.2), so the glibc floor is that release's:
 #
-#   docker build --target tarball -t urakozz/intel-arc-inference-server:tarball .
-#   docker create --name tarball urakozz/intel-arc-inference-server:tarball
-#   docker cp tarball:/out/. <output dir>/ && docker rm tarball
+#   docker build --target tarball --output <output dir> .
 #
 # The B60's tarball: the same with --build-arg B70_OCLOC_DEVICE=bmg-g21 on the docker build.
 set -eu

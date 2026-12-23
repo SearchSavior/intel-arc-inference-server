@@ -27,7 +27,7 @@ using runtime::SlotSpec;
 constexpr size_t kLmBf16 = 2542796800ull, kLmInt8 = 1271398400ull + 993280ull;
 constexpr size_t kQwenInt8Weights = 18086971392ull - 4194304ull - kLmBf16 + kLmInt8;   // 16,812,371,968
 constexpr size_t kMtpWeights = 424673280ull * 2 + 5ull * 5120 * 4 + 2048;               // 849,451,008
-// 32.53 GB, the 1.5 GB reserve.
+// 32.53 GB less the default reserve.
 constexpr size_t kBudget = 32530000000ull - size_t(runtime::kDefaultReserveGb * 1e9);
 constexpr double kGB = 1e9;
 
@@ -155,12 +155,14 @@ void check_memory() {
   CHECK_NEAR(gb(qd.weights), 17.70, 0.015);
   CHECK_NEAR(gb(qd.scratch), 1.038 + stage + raw128 + split(131072), 0.015);   // the decode scratch at 16 rows
   CHECK_NEAR(gb(qd.total()), 29.323 - states12 + stage + raw128 + split(131072), 0.015);
-  // The spare rows are priced against the 1.5 GB reserve (runtime::kDefaultReserveGb).
-  CHECK_NEAR((double(kBudget) - double(qd.total())) / kGB, 1.707 + states12 - stage - raw128 - split(131072), 0.015);
+  // The spare rows: what the layouts leave of the card, less the reserve.
+  CHECK_NEAR((double(kBudget) - double(qd.total())) / kGB,
+             3.207 - runtime::kDefaultReserveGb + states12 - stage - raw128 - split(131072), 0.015);
   const runtime::BatchMemory q4 = runtime::batch_memory(q, mk(4, 65536, 65536, true), KvCache::Int8, kQwenInt8Weights, kMtpWeights);
   print("Qwen3.8 4 x 65536, MTP", q4);
   CHECK_NEAR((double(kBudget) - double(q4.total())) / kGB,
-             0.574 + states12 - stage - gb(size_t{65536} * 4 * 256 * 2 * 2) - split(65536), 0.015);
+             2.074 - runtime::kDefaultReserveGb + states12 - stage - gb(size_t{65536} * 4 * 256 * 2 * 2) -
+                 split(65536), 0.015);
   print("Qwen3.8 1 x 131072 + 3 x 32768, MTP, bf16 KV",
         runtime::batch_memory(q, mk(4, 131072, 32768, true), KvCache::Bf16, kQwenInt8Weights, kMtpWeights));
   print("Qwen3.8 1 x 131072 (today's engine), MTP",

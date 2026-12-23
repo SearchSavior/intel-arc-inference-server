@@ -314,7 +314,7 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
   const std::array<size_t, model::kQ4TpCards> dev = runtime::less_vision(card_bytes, a.vision_bytes);
   // One card past 4 requests at a --max-len whose bf16 KV cache leaves the card short of every routed expert runs with
   // the int8 KV cache only (the trained 1M: with the MTP head it does not fit at all - 32.0 GB of the card's 32.5 before
-  // the 1.5 GB reserve - and with the drafter it moves experts to host memory): the refusal names it
+  // the reserve - and with the drafter it moves experts to host memory): the refusal names it
   const bool kv_bound = !a.pipe.tp() && !a.kv8 && !a.max_len.is_auto && a.seqs > rq::kWideRows / rq::kVerifyRows;
   const auto kv_refusal = [&](const std::string& why) {
     return std::runtime_error(std::format("--max-len {:d} with {:d} requests on one card does not fit with the bf16 KV "

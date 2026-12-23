@@ -28,6 +28,7 @@
 #include "loader/quant.h"
 #include "loader/safetensors.h"
 #include "model/qwen4exp.h"
+#include "runtime/memory_plan.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"
 
 namespace {
@@ -192,7 +193,7 @@ int main(int argc, char** argv) {
     CHECK_EQ(table.bytes(), loader::q4_ple_table_bytes(c.sizes, d.ple_dim, table.scale()));
     const std::array<size_t, model::kQ4TpCards> caps = {32530000000ull, 32530000000ull};
     runtime::qwen4exp::require_fits(runtime::qwen4exp::plan(d, model::Q4Placement::one(d), 32768, true, true), caps,
-                                    1500000000ull);
+                                    size_t(runtime::kDefaultReserveGb * 1e9));
     std::printf("  %s: %zu tensors, forms dense %s / shared %s / experts g64, 4 layers + the MTP head repacked "
                 "(bytes = the layout), 128 PLE shards skipped by design, the int8 file (%s scales, %zu B) = the "
                 "descriptor, 0 unconsumed; both tensor-parallel halves of every layer join back bitwise\n",

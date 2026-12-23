@@ -128,3 +128,9 @@ add_custom_target(prune_stale_kernels ALL
   COMMAND ${CMAKE_COMMAND} -DDIR=${B70_KERNEL_DIR} -DMANIFEST=${CMAKE_BINARY_DIR}/kernel_manifest.txt
           -P ${CMAKE_SOURCE_DIR}/cmake/prune_kernels.cmake
   VERBATIM)
+# What the Docker image and the tarball hold: the two programs and every device binary, no tests and no probes.
+add_custom_target(release_files)
+add_dependencies(release_files b70-serve b70-decode prune_stale_kernels)
+foreach(_name IN LISTS _kernel_names)
+  add_dependencies(release_files "kernel_${_name}")
+endforeach()

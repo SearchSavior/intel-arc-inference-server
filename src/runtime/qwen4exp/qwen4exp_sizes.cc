@@ -1273,7 +1273,7 @@ uint32_t auto_resident_len(const model::Qwen4ExpDesc& d, uint32_t floor, uint32_
   };
   uint32_t best = 0;
   for (uint32_t len = floor; len <= cap && resident(len, rows); len *= 2) best = len;
-  if (best == 0 && rows > kPfC && resident(floor, kPfC)) best = floor;
+  if (best == 0 && d.seqs == 1 && rows > kPfC && resident(floor, kPfC)) best = floor;
   return best;
 }
 

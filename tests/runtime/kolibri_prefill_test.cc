@@ -53,6 +53,7 @@
 #include "kolibri_rig.h"
 #include "runtime/control.h"
 #include "runtime/kolibri/kolibri_sizes.h"
+#include "runtime/memory_plan.h"
 
 namespace {
 
@@ -349,7 +350,7 @@ int main(int argc, char** argv) {
     }
   }
   const model::Kolibri1Desc pre = loader::kolibri1_checkpoint_desc(snapdir);
-  if (!rk::fits_one_card(pre, o.int8_head, size_t(32530000000ull), size_t(1.5e9), true)) {
+  if (!rk::fits_one_card(pre, o.int8_head, size_t(32530000000ull), size_t(runtime::kDefaultReserveGb * 1e9), true)) {
     std::printf("SKIP: %s (%u layers) does not fit one card with the prefill scratch\n", snapdir.c_str(), pre.layers);
     return 77;
   }

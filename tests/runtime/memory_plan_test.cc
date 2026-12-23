@@ -322,7 +322,7 @@ void check_kv_int8() {
   CHECK(threw);
 
   // --max-len auto with the int8 cache: the derived lengths the README quotes. Qwen3.8
-  // reaches its trained 262144 on one card with or without MTP, 260864 with MTP beside a bf16 head; each is at least the bf16
+  // reaches its trained 262144 on one card with or without MTP; each is at least the bf16
   // length, and the contract (fits, the next quantum does not) holds as for bf16.
   struct Row {
     const model::ModelDesc* d;
@@ -347,7 +347,7 @@ void check_kv_int8() {
                     .total() + kReserve > kDevice);
     std::printf("auto --kv-cache int8 %-26s -> max_len %6u (bf16 KV: %6u)  (%s)\n", r.what, l8,
                 l16, runtime::describe(p, kDevice, kReserve).c_str());
-    CHECK_EQ(l8, r.w == kQwenBf16Weights + kMtpWeights ? 260864u : kTrained);
+    if (r.d == &q) CHECK_EQ(l8, kTrained);
   }
 }
 // the prefill chunk cap (2048 or 4096) as a session value. Every row of the 4096

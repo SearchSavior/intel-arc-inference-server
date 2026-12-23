@@ -20,16 +20,16 @@ per card ([running on two cards](17-running-models.md#two-cards)).
 
 Measured through `b70-serve` with [BetterBench](https://github.com/GGZ14/BetterBench) 0.6.1 (corpus v1: 29 chat prompts
 in 8 categories, up to 800 tokens each), its **standard** profile: sampled at temperature 0.7, top-p 0.95, top-k 20.
-Thinking is off and the drafter is on (`--spec auto`). A category's figure is the median of its 20 measured requests,
-decode only: the tokens after the first, over the time from the first to the last. **Score** is BetterBench's weighted
+Thinking is off and the drafter is on (`--spec auto`). A category's figure is the median of its 20 measured requests
+(100 for code on Qwen4-35B-A3B W4A16 and Qwen3.8-Flash-Next), decode only: the tokens after the first, over the time from the first to the last. **Score** is BetterBench's weighted
 mix (code 0.3, reasoning 0.2, prose 0.15, JSON 0.15, file edits 0.1, summaries 0.1).
 
 ### Qwen4-35B-A3B
 
 | Setup | Score | Code | File edits | JSON | Reasoning | Summaries | Prose | Chat | Math |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| One card | 336 | 375 | 354 | 555 | 238 | 288 | 188 | 313 | 435 |
-| Two cards, `tp` | 400 | 456 | 431 | 658 | 286 | 330 | 209 | 381 | 530 |
+| One card | 337 | 378 | 354 | 555 | 238 | 288 | 188 | 313 | 435 |
+| Two cards, `tp` | 400 | 457 | 431 | 658 | 286 | 330 | 209 | 381 | 530 |
 | Two cards, `tp`, W8A16 | 311 | 347 | 337 | 478 | 240 | 282 | 168 | 279 | 407 |
 
 W8A16 is the high-precision export `urakozz/Qwen4-35B-A3B-W8A16-g64-AutoRound-GPTQ`: every quantised linear is int8,
@@ -45,7 +45,7 @@ original, over 46 agentic contexts in fp32:
 
 | Setup | Score | Code | File edits | JSON | Reasoning | Summaries | Prose | Chat | Math |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Two cards, `tp` | 275 | 352 | 321 | 362 | 192 | 225 | 150 | 227 | 334 |
+| Two cards, `tp` | 275 | 321 | 316 | 393 | 207 | 238 | 149 | 219 | 328 |
 
 At the model's own sampling settings (temperature 1.0, top-p 0.95, top-k 20) with `--kv-cache int8`:
 
@@ -87,7 +87,7 @@ for the 16-request cells.
 | Qwen4-35B-A3B | Two cards, `tp` | 358 | 463 | 561 | 692 | 785 |
 | Qwen4-35B-A3B | Two cards, `replica` | 277 | 506 | 643 | 802 | - |
 | Qwen4-35B-A3B W8A16 | Two cards, `tp` | 276 | 353 | 440 | 520 | - |
-| Qwen3.8-Flash-Next | Two cards, `tp` | 225 | 301 | 375 | 429 | 450 |
+| Qwen3.8-Flash-Next | Two cards, `tp` | 217 | 281 | 340 | 421 | 450 |
 | Qwen3.8-27B | One card | 121 | - | - | 302 | - |
 | Qwen3.8-27B | Two cards, `tp` | 179 | - | - | 402 | - |
 | Qwen3.8-27B | Two cards, `replica` | - | - | - | - | 452 |
@@ -126,7 +126,7 @@ The prompt pass alone (`b70-decode --bench`: no drafter, no prefix cache). **int
 | Qwen4-35B-A3B W8A16 | Two cards, `tp` | bf16 | 12,616 | 14,568 |
 | Qwen4-35B-A3B W8A16 | Two cards, `tp` | int8 | 13,654 | 16,746 |
 | Qwen3.8-Flash-Next | Two cards, `tp` | bf16 | 5,938 | 6,273 |
-| Qwen3.8-Flash-Next | Two cards, `tp` | int8 | 6,507 | 7,265 |
+| Qwen3.8-Flash-Next | Two cards, `tp` | int8 | 6,941 | 7,568 |
 | Inkling 2 Mini | One card | bf16 | 5,512 | 4,787 |
 | Inkling 2 Mini | One card | int8 | 5,742 | 4,880 |
 | Inkling 2 Mini | Two cards, `tp` | bf16 | 7,563 | 7,431 |

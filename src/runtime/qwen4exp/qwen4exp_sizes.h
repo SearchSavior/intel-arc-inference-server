@@ -1478,8 +1478,8 @@ uint32_t pf_asked_rows(uint32_t C, uint32_t widest);
 bool all_resident(const model::Qwen4ExpDesc& d, const ExpertBudget& b, bool tp);
 // --max-len auto's residency bound: the longest of floor, 2 floor, ... up to cap whose budget `at(len, rows)` keeps every
 // routed expert on the cards (all_resident) at the prompt chunk the plan prefers, `rows` - a host expert is read over PCIe
-// 3.0, far past the planner's 1 % slack. The floor when only the kPfC-row chunk's scratch leaves them there (the chunk
-// choice then takes kPfC rows); 0 when the floor keeps them at neither.
+// 3.0, far past the planner's 1 % slack. One request: the floor when only the kPfC-row chunk's scratch leaves them there (the
+// chunk choice then takes kPfC rows); several share the pool, which grows into the expert cache instead. 0 otherwise.
 uint32_t auto_resident_len(const model::Qwen4ExpDesc& d, uint32_t floor, uint32_t cap, uint32_t rows,
                            std::function_ref<ExpertBudget(uint32_t len, uint32_t rows)> at, bool tp);
 // One card's chunk rows: kPfCWide as pf_chunk_choice picks it against kPfC; then, when `long_ok` and `widest`

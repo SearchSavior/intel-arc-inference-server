@@ -821,10 +821,10 @@ b70-serve $I --parallel replica --max-num-seqs 16 --kv-cache int8
 
 | `--max-num-seqs` | mode | shared context (DFlash 2) |
 |---|---|---|
-| 4 | one card | 225,280 tokens (bf16 cache), 444,416 (int8) |
-| 8 | one card | 137,216 tokens (bf16 cache), 272,384 (int8) |
+| 4 | one card | 264,192 tokens (bf16 cache), 522,240 (int8) |
+| 8 | one card | 178,176 tokens (bf16 cache), 350,208 (int8) |
 | 16 | `replica` | as 8 on one card, on each |
-| 8 | `tp` | 1,542,144 tokens (int8), one request up to 1,048,576 |
+| 8 | `tp` | 1,697,792 tokens (int8), one request up to 1,048,576 |
 
 - **Reasoning.** `reasoning_effort` is `none`, `minimal`, `low`, `medium`, `high` (the default), `xhigh`, `max`, or a
   number from 0 to 0.99. `none`, `enable_thinking: false` and `"thinking": {"type": "disabled"}` turn it off. The

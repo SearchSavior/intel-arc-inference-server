@@ -147,7 +147,7 @@ constexpr uint32_t kMinAutoMaxLen = 4096;
 // prefill), the int8 sign tables, Int8State's per-weight colmax temporaries, the
 // prompt chunks' rotary positions with a vision tower (12 B a chunk row), the
 // allocator's slack. An estimate.
-constexpr double kDefaultReserveGb = 1.5;
+constexpr double kDefaultReserveGb = 1.25;
 
 // The largest multiple of kMaxLenQuantum, at most `cap` (the trained context),
 // whose plan total + `reserve_bytes` <= `device_bytes`. 0 when not even

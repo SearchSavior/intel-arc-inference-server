@@ -5,7 +5,7 @@
 //   1. the persistent sizes: KV + indexer keys a position, the GDN state of 36 layers, a 262144-position plan,
 //      the PLE state on the PLE layer's device only, empty groups one line;
 //   2. layers_that_fit at 32768 / 131072 with the int8 head, one 32.53 GB card
-//      and a 1.5 GB reserve: N fits and N + 1 does not;
+//      and the default reserve: N fits and N + 1 does not;
 //   3. require_fits: the full model refused on one card naming the tier plan, --layers 38 refused on
 //      one card naming its bytes, the synthetic's N = 4 planned on one card;
 //   5. max_len_that_fits, describe's text, the host PLE table's bytes;
@@ -13,7 +13,7 @@
 //      injected run, the synthetic's 75), the decode scratch at 262144 (the score row is the term that scales),
 //      the plan with the scratch at --layers 18 at 32768, the full model refused;
 //   7. The routed-expert budget (expert_budget) - for the published 48 layers, one 32.53 GB
-//      card, the 1.5 GB reserve, the int8 head, max_len 4096 / 32768 / 131072 / 262144,
+//      card, the default reserve, the int8 head, max_len 4096 / 32768 / 131072 / 262144,
 //      with and without the MTP head and the prefill scratch: non_routed + the device's routed blocks == plan()'s
 //      total byte for byte, cache = capacity - reserve - non_routed (0 below), f = min(1, sum(cache) / routed_total).
 //      Every case prints `budget-json {...}`; `--budget-json FILE` also writes them to FILE, one a line (the
@@ -87,7 +87,7 @@
 //       and 65536: one request keeps a fixed pool; several get whole segments of 16 pages, borrowable down to each
 //       card's floor and never past every request at the cap, and the plan with the segments fits.
 //   21. Flash-Next with int3 experts and its DFlash 2 drafter under tp, l0 / l0-int8 x kv bf16 / int8, one request:
-//       --max-len auto is 65536 with every routed expert on the cards.
+//       --max-len auto keeps every routed expert on the cards, 65536 with the bf16 KV cache.
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -1093,7 +1093,7 @@ int main(int argc, char** argv) {
     }
   }
   // --- 9. The prompt pass's chunk rows (pf_chunk_choice) ----------------------------------------------------
-  // The 4096-row scratch against the 2048-row one at the default settings (the int8 head, the MTP head, the 1.5 GB
+  // The 4096-row scratch against the 2048-row one at the default settings (the int8 head, the MTP head, the default
   // reserve, 32.53 GB cards) - the whole model one card and tp (the embedding in host RAM):
   // what it adds to each card's plan (the prompt pass's experts), what of that decode keeps out of the experts' reach,
   // the projected decode either way and the rule's pick, with the routes uniform (no profile here: the test machine's profile,
@@ -2139,7 +2139,7 @@ int main(int argc, char** argv) {
                                                           drafter ? &qd : nullptr, snapshot);
               CHECK(at.slabs_held[0] != 0);
               // one card past 4 requests at the trained 1M with bf16 KV leaves the card short of every routed expert
-              // (MTP: 32.008 GB of the card's 32.53 before the 1.5 GB reserve; the drafter: experts to host memory):
+              // (MTP: 32.008 GB of the card's 32.53 before the default reserve; the drafter: experts to host memory):
               // refused with a line that names --kv-cache int8, the MTP head and the drafter alike; with int8 KV every
               // case starts (any other refusal stops the test)
               const bool bf16_bound = !tp && n > 4 && !kv8;
@@ -2792,22 +2792,45 @@ int main(int argc, char** argv) {
     std::printf("Flash-Next's KV pool growing into the expert cache under tp: %zu plans, %zu of them may borrow, up to "
                 "%u segments\n", es.cases, es.growing, es.most);
   }
-  // --- 21. Flash-Next with int3 experts and its DFlash 2 drafter under tp, one request: --max-len auto is 64k with every
-  // routed expert on the cards (at the 2048-row chunk: the 4096-row one's scratch would move experts off card 1) --------
+  // --- 21. Flash-Next with int3 experts and its DFlash 2 drafter under tp, one request: --max-len auto keeps
+  // every routed expert on the cards - 64k with the bf16 KV cache, where the default pass takes its 4096-row chunk ------
   {
+    constexpr size_t kB70 = 33557000000ull;   // what Level Zero reports for an Arc Pro B70
     SlabStat st;
     Qwen4ExpDesc d = ours;
     d.forms.routed_bits.assign(d.layers, 3);
     const model::DFlashDesc drafter = flash_next_drafter(d);
+    // the length and the chunk are those of a build with the 4096-row prompt binaries (none in a B70_DEVICE_KERNELS=OFF one)
+    const bool wide = rq::pf_widest_built(d, true, false, [](const std::string& v) {
+      return std::ifstream(kernels::path(v)).good();
+    }) >= rq::kPfCWide;
     for (const bool i8 : {false, true})
       for (const bool kv8 : {false, true}) {
         d.pf_int8 = i8;
         d.kv8 = kv8;
-        const cli::qwen4exp::Settled s = slab_case(st, d, true, cli::MaxLenArg{true, 0}, false, &drafter, snapshot);
+        const cli::qwen4exp::Settled s =
+            slab_case(st, d, true, cli::MaxLenArg{true, 0}, false, &drafter, snapshot, {kB70, kB70});
         CHECK(s.tier->all() && s.tier1->all());
-        CHECK_EQ(s.max_len, 65536u);
+        if (wide && !kv8) CHECK_EQ(s.max_len, 65536u);
+        if (wide && !kv8 && !i8) CHECK_EQ(s.pf_rows, rq::kPfCWide);
       }
-    std::printf("Flash-Next, int3 experts, tp, --max-len auto: 65536 with every expert resident in %zu plans\n", st.cases);
+    std::printf("Flash-Next, int3 experts, tp, --max-len auto: every expert resident in %zu plans\n", st.cases);
+    // where only the 2048-row chunk leaves the experts there at 64k, that bounds one request's context alone: several
+    // requests share a pool that grows into the expert cache instead
+    d.pf_int8 = d.kv8 = false;
+    constexpr size_t kLess = kB70 - 250000000ull;   // short of the 4096-row chunk's scratch at 64k
+    for (const uint32_t n : {1u, 2u, 4u, 8u, 16u}) {
+      d.seqs = n;
+      const auto at = [&](uint32_t len, uint32_t rows) {
+        return rq::tp_expert_budget(d, Q4Placement::tp2(d, model::Q4TpEnds::Split), len, true, false, true,
+                                    {kLess, kLess}, kReserve, rows, &drafter, loader::DraftFormat::Int4G64);
+      };
+      const uint32_t R = rq::auto_resident_len(d, 65536, d.trained_max_len, rq::kPfCWide, at, true);
+      const bool wide_fits = rq::all_resident(d, at(65536, rq::kPfCWide), true);
+      std::printf("Flash-Next, int3 experts, tp, %u request(s): bounded to %u by the experts\n", n, R);
+      if (n == 1) CHECK(!wide_fits && R == 65536u);
+      CHECK(n == 1 || wide_fits || R == 0);
+    }
   }
   std::filesystem::remove_all(snapshot);
   std::printf("qwen4exp_plan_test OK: N at 32768 = %u on one card; the host PLE table "

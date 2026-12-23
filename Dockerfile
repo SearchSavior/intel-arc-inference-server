@@ -101,7 +101,7 @@ RUN --mount=type=cache,id=b70-ccache,target=/root/.cache/ccache \
     && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
         -DB70_OCLOC_DEVICE=${B70_OCLOC_DEVICE} \
         -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-    && cmake --build build -j"$(nproc)" \
+    && cmake --build build --target release_files -j"$(nproc)" \
     && python3 tools/ocloc_cache.py --stats \
     && find build/kernels -name '*.spv' -delete   # the SPIR-V is a build step; the engine loads only the .bin files
 
@@ -147,8 +147,11 @@ ENTRYPOINT ["/opt/b70/build/src/cli/b70-serve"]
 # release's): tools/release/make_tarball.sh assembles intel-inference-server-<version>/ and writes
 # intel-inference-server-<version>-linux-x86_64.tar.gz to /out.
 #
-#   docker build --target tarball -t urakozz/intel-arc-inference-server:tarball .
-#   docker create --name tarball urakozz/intel-arc-inference-server:tarball
-#   docker cp tarball:/out/. <output dir>/ && docker rm tarball
-FROM builder AS tarball
+# The tarball stage holds that file alone, and --output writes it to a directory of the host:
+#
+#   docker build --target tarball --output <output dir> .
+FROM builder AS tarball-build
 RUN mkdir -p /out && tools/release/make_tarball.sh build /out
+
+FROM scratch AS tarball
+COPY --from=tarball-build /out/ /

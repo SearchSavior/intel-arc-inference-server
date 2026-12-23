@@ -2202,7 +2202,7 @@ endif()
 
 # max_len auto: the memory plan against the card - every planned component
 # and every buffer equal to what the engine allocated, at max_len 16384 and at `auto`
-# (the largest the plan fits with the default 1.5 GB reserve, reached as the CLIs reach
+# (the largest the plan fits with the default reserve, reached as the CLIs reach
 # it). At `auto` the engine fills the card to the reserve, so this is also where a
 # too-small reserve shows up as an allocation failure. Depends on the whole kernel set,
 # like the CLIs: the MTP variant captures the draft and verify lists.

@@ -39,6 +39,7 @@
 #include "model/model_desc.h"
 #include "model/qwen35.h"
 #include "runtime/buffer_sizes.h"
+#include "runtime/memory_plan.h"
 #include "runtime/tp_engine.h"
 
 namespace {
@@ -196,7 +197,7 @@ int main(int argc, char** argv) {
   }
   if (a.snapshot_dir.back() != '/') a.snapshot_dir += '/';
   a.max_len_arg = {false, 8192};
-  a.mem_reserve = size_t(1.5e9);
+  a.mem_reserve = size_t(runtime::kDefaultReserveGb * 1e9);
   a.trained = loader::trained_context(a.snapshot_dir);
   a.backend = runtime::PrefillBackend::L0;
   if (a.dflash.on) cli::dflash::resolve_format(a.dflash);

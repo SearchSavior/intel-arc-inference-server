@@ -246,7 +246,12 @@ int main(int argc, char** argv) {
             const std::string why = refusal(run);
             CHECK(full ? !why.empty() : why.empty());   // one card never holds 1,048,576
             if (full) {
-              if (n > 1) CHECK(why.find(kv8 ? "--parallel tp --kv-cache int8" : "--kv-cache int8") != std::string::npos);
+              if (n > 1) {   // the refusal names two cards with the int8 cache where they hold it
+                const auto two_cards = ri::tp_pool_that_fits(cd, w, std::min(n, ri::kMaxTpSeqs), kCapacity, kReserve,
+                                                             kMillion, draft, kChunk, true, int8_pass, 0);
+                CHECK((why.find(cli::inkling2::kTwoCardFlags) != std::string::npos) ==
+                      (two_cards.pages != 0 && two_cards.cap >= kMillion));
+              }
               if (n == 2 && !int8_pass && drafter == 1) std::printf("one card N 2 refusal (%s): %s\n", form, why.c_str());
             }
           }
@@ -295,7 +300,13 @@ int main(int argc, char** argv) {
               if (n > 1) tp_cap[n] = cli::inkling2::served_tp_pool(cd, w, kCapacity, kReserve, length, n, draft,
                                                                    kChunk, kv8, int8_pass).cap;
             } else if (!kv8) {
-              CHECK(!why.empty() && (n == 1 || why.find("--kv-cache int8") != std::string::npos));
+              CHECK(!why.empty());
+              if (n > 1) {   // the refusal names the int8 cache where it holds the length
+                const auto int8 = ri::tp_pool_that_fits(cd, w, n, kCapacity, kReserve, kMillion, draft, kChunk, true,
+                                                        int8_pass, 0);
+                CHECK((why.find(cli::inkling2::kInt8CacheFlag) != std::string::npos) ==
+                      (int8.pages != 0 && int8.cap >= kMillion));
+              }
             } else if (n == 1) {   // the one-request planner
               std::printf("tp N 1, %s int8, drafter %s, --max-len 1048576: %s\n", pass, who, why.empty() ? "starts" : why.c_str());
             } else if (!int8_pass) {
