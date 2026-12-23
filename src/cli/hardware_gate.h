@@ -36,7 +36,7 @@ inline Hardware hardware_gate() {
   if (!hw.pairs.empty()) active_pair = hw.pairs[0];
   for (uint32_t i = 0; i < hw.visible; ++i) std::println(stderr, "{}", card_line(hw.gpus[i], i));
   if (hw.visible == 3 && !hw.pairs.empty())
-    std::println(stderr, "sorry only 2 out of 3 GPUs could be used at the moment, we support 1, 2, 4; "
+    std::println(stderr, "3 GPUs are visible and 1, 2 or 4 can be used: "
                          "using pair {{{}, {}}} ({:.1f} GB/s)",
                  hw.pairs[0][0], hw.pairs[0][1], hw.pair_bw_gbps[0]);
   else if (hw.visible == 4 && hw.pairs.size() == 2)
@@ -45,9 +45,8 @@ inline Hardware hardware_gate() {
                  hw.pairs[1][0], hw.pairs[1][1], hw.pair_bw_gbps[1]);
   for (const std::string& line : guc_warnings(hw)) std::println(stderr, "{}", line);
   if (const std::string line = driver_warning(hw.driver_build); !line.empty()) std::println(stderr, "{}", line);
-  if (hw.untested)
-    std::println(stderr, "note: this engine is tuned and tested on the Intel Arc Pro B70; the {} runs the same "
-                         "kernels but has not been tested", card_model(hw.gpus[0].device_id)->name);
+  if (hw.experimental)
+    std::println(stderr, "note: {} support is experimental", card_model(hw.gpus[0].device_id)->name);
   return hw;
 }
 

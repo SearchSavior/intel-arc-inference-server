@@ -40,6 +40,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "server/deps.h"
 #include "server/toolcall.h"
 
 namespace server {
@@ -75,7 +76,7 @@ void check_template_kwargs(const ChatFormat& format, const nlohmann::json& kwarg
 // `reasoning_effort` (null: absent) mapped where a format has one. Kolibri-1: the template's own `reasoning_effort` variable (one of its seven efforts, else
 // std::invalid_argument), unless the kwargs name it. Inkling: the same (one of its seven names or a number in [0, 0.99]),
 // and `enable_thinking` false (`thinking`, the request's) is effort none where neither names an effort. Every other
-// format: the kwargs unchanged (reasoning_effort ignored, as before).
+// format: the kwargs unchanged (reasoning_effort ignored).
 nlohmann::json request_template_kwargs(const ChatFormat& format, const nlohmann::json& kwargs,
                                        const nlohmann::json& reasoning_effort, bool thinking = true);
 
@@ -132,6 +133,28 @@ class ToolOpener {
 // tool_choice none: the format's call markers, masked on the logits for the whole request (Qwen, Qwen4, Kolibri
 // <tool_call>; Inkling <|content_invoke_tool_json|>)
 std::vector<std::string> tool_call_markers(const ChatFormat& format);
+
+// Where the system prompt and tools that open a chat's prompt end, in the prompt's ids: the ids below it are the same
+// in every chat with the same system prompt and tools (and, where the template writes it before them, the same
+// reasoning effort). Read from the message markers, each an added token, so no text is encoded again:
+//   Qwen, Qwen4   the first <|im_start|> that opens another role than system (the tools are in the system turn)
+//   Inkling       the last <|message_system|> before another role's message: the template writes the thinking effort
+//                 there, after the tools and the system prompt, so chats at different efforts share what is before it
+//   Kolibri       none: its prompt pass stores a snapshot at every block end already
+// A marker spelled out inside a system prompt can only end it early, at ids those chats share as well.
+class SystemEnd {
+ public:
+  // Whether a rendered prompt opens with a message marker of the format: only such a prompt has an end to read.
+  static bool opens(const ChatFormat& format, std::string_view prompt);
+  SystemEnd(const ChatFormat& format, TokIface& tok);
+  // 0: the prompt opens with no system prompt or tools, or the tokenizer has no such markers
+  uint32_t operator()(const std::vector<uint32_t>& ids) const;
+
+ private:
+  bool inkling_ = false;
+  std::vector<uint32_t> open_;   // <|im_start|>; Inkling: the openers of every other role. Empty: no markers
+  uint32_t system_ = 0;          // "system", the id after <|im_start|>; Inkling: <|message_system|>
+};
 
 // The parser of one chat request's output. `prompt` is the rendered prompt (its ending says
 // whether the output opens with reasoning), `kwargs` the request's chat_template_kwargs,

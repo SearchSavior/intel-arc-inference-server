@@ -449,6 +449,97 @@ void rows_case(Dev& d, const std::string& vc, const std::string& twin, uint32_t 
   std::printf("bench-rows %u / %u heads, %u sequences, %u rows%s: %s %.1f us, %s %.1f us a layer (%.2fx)\n", KH, VH,
               NSEQ, M, wide ? " (prep + step)" : "", vb.c_str(), tb[1], vc.c_str(), ta[1], tb[1] / ta[1]);
 }
+// The 16-row DEFERRED step at any heads (gdn_step_defer_M16[_GK..][_G1]) against the 8-row one twice: rows 0..7 to parity 1,
+// then rows 8..15, that launch replaying the first eight into the state. gdn_o over the 16 rows, the ring and the sixteen
+// pending rows bitwise. `layers`: 48, or 1 (_G1: a layer's own buffer, 64 columns a work-group).
+void defer_halves_case(Dev& d, uint32_t KH, uint32_t VH, uint32_t layers) {
+  const uint32_t conv = (2 * KH + VH) * kDim, qn = conv + VH * kDim, nega_off = 4 * conv;
+  const uint32_t chunks = layers == 1 ? kC64Chunks : defer_chunks(VH);
+  const std::string g = layers == 1 ? "_G1" : "";
+  const std::string v16 = kernels::gdn_step_defer_variant(16, 48, KH, VH) + g;
+  const std::string v8 = kernels::gdn_step_defer_variant(8, 48, KH, VH) + g;
+  const size_t state_n = size_t(VH) * kDim * kDim, ring_n = size_t(kRing) * conv, o_n = size_t(16) * VH * kDim,
+               par = kernels::gdn_pend_parity_bytes(layers, KH, VH), kf = size_t(KH) * kDim * 2, vb = size_t(VH) * kDim * 2,
+               sc = size_t(VH) * 2 * 4;
+  const std::vector<float> qkvz = normal(size_t(16) * qn, 821, 1.f), ab = normal(size_t(16) * kAbStride, 822, 1.f);
+  std::vector<float> small = normal(kSmallFloats, 823, 0.3f);
+  std::mt19937 rng(824);
+  std::uniform_real_distribution<float> alog(-4.0f, 0.5f), dtb(-1.0f, 1.0f);
+  for (uint32_t h = 0; h < VH; ++h) {
+    small[nega_off + h] = -std::exp(alog(rng));
+    small[nega_off + VH + h] = dtb(rng);
+  }
+  std::vector<uint16_t> ring0(ring_n);
+  for (size_t i = 0; i < ring0.size(); ++i) ring0[i] = common::f32_to_bf16(float(int(i * 7919 % 4001) - 2000) / 1000.f);
+  const std::vector<float> state0 = normal(state_n, 825, 0.5f);
+  l0::Mem qb(d.ctx, l0::MemKind::Device, qkvz.size() * 4), abb(d.ctx, l0::MemKind::Device, ab.size() * 4),
+      sb(d.ctx, l0::MemKind::Device, small.size() * 4), ctrl(d.ctx, l0::MemKind::Shared, sizeof(runtime::Control));
+  d.imm.copy(qb.ptr(), qkvz.data(), qkvz.size() * 4);
+  d.imm.copy(abb.ptr(), ab.data(), ab.size() * 4);
+  d.imm.copy(sb.ptr(), small.data(), small.size() * 4);
+  std::vector<float> o[2];
+  std::vector<uint16_t> ring[2];
+  std::vector<uint8_t> pend[2];
+  for (const bool halves : {false, true}) {
+    const uint32_t M = halves ? 8 : 16;
+    l0::Mem st(d.ctx, l0::MemKind::Device, state_n * 4), rb(d.ctx, l0::MemKind::Device, ring_n * 2),
+        ob(d.ctx, l0::MemKind::Device, o_n * 4), pb(d.ctx, l0::MemKind::Device, 2 * par);
+    d.imm.copy(st.ptr(), state0.data(), state_n * 4);
+    d.imm.copy(rb.ptr(), ring0.data(), ring_n * 2);
+    d.imm.fill(ob.ptr(), 0u, ob.size());
+    d.imm.fill(pb.ptr(), 0u, pb.size());
+    l0::Module mod(d.ctx, kernels::path(halves ? v8 : v16));
+    for (uint32_t r0 = 0; r0 < 16; r0 += M) {
+      runtime::Control* c = ctrl.as<runtime::Control>();
+      *c = runtime::Control{};
+      c->pos = 200 + r0;
+      c->n_active = M;
+      c->gdn_pend = r0 ? r0 | (1u << 8) : 0;
+      l0::Kernel k(mod, "gdn_step");
+      k.group_size(256);
+      k.arg_ptr(0, ctrl.ptr());
+      k.arg_ptr(1, qb.as<float>() + size_t(r0) * qn);
+      k.arg_ptr(2, abb.as<float>() + size_t(r0) * kAbStride);
+      k.arg_ptr(3, sb.ptr());
+      k.arg_ptr(4, rb.ptr());
+      k.arg_ptr(5, st.ptr());
+      k.arg_ptr(6, ob.as<float>() + size_t(r0) * VH * kDim);
+      k.arg_ptr(7, pb.ptr());
+      run(d, k, VH, chunks);
+    }
+    o[halves].resize(o_n);
+    ring[halves].resize(ring_n);
+    d.imm.copy(o[halves].data(), ob.ptr(), o_n * 4);
+    d.imm.copy(ring[halves].data(), rb.ptr(), ring_n * 2);
+    // the sixteen rows of a pending layer: kf bf16 [64][k-heads][128], v bf16 [64][v-heads][128], {decay, beta} fp32
+    // [64][v-heads]
+    const auto rows = [&](uint32_t parity, uint32_t n) {
+      size_t at = size_t(parity) * par;
+      for (const size_t row : {kf, vb, sc}) {
+        std::vector<uint8_t> b(row * n);
+        d.imm.copy(b.data(), static_cast<const uint8_t*>(pb.ptr()) + at, b.size());
+        pend[halves].insert(pend[halves].end(), b.begin(), b.end());
+        at += row * 64;
+      }
+    };
+    rows(1, M);
+    if (halves) rows(0, 8);
+  }
+  std::vector<uint8_t> joined;   // each half's rows behind one another, as the 16-row build keeps them
+  const size_t half = 8 * (kf + vb + sc);
+  for (size_t at = 0; const size_t row : {kf, vb, sc}) {
+    for (const size_t h : {size_t(0), half})
+      joined.insert(joined.end(), pend[1].begin() + h + at, pend[1].begin() + h + at + 8 * row);
+    at += 8 * row;
+  }
+  bool finite = true;
+  for (const float x : o[0]) finite = finite && std::isfinite(x);
+  const bool ok = std::memcmp(o[0].data(), o[1].data(), o_n * 4) == 0 && ring[0] == ring[1] && pend[0] == joined;
+  std::printf("%s over 16 rows against %s twice: gdn_o, ring and pending rows %s\n", v16.c_str(), v8.c_str(),
+              ok ? "bitwise" : "DIFFER");
+  CHECK(ok && finite);
+}
+
 // The verify lists' DEFERRED build at one card's heads (gdn_step_defer_M<M>, grid (48, defer_chunks)) against its
 // 64-column twin (_C64, grid (48, 2)) at M rows: both from the same Control (pos 200), ring, state and pending rows, a
 // step that leaves M rows to parity 1 and then one that replays 4 of them: gdn_o, state, ring and both parities bitwise
@@ -941,6 +1032,10 @@ int main(int argc, char** argv) {
   rows_case(d, "gdn_step_rows_defer_M8_W32", "_C64", 16, 48, 37748736, 15728640, 103022592, 51511296, 40960, cols);
   for (uint32_t M : {4u, 8u, 16u}) defer_cols_case(d, M, cols);
   if (cols) return 0;
+  // Qwen3.8 on one card and a tp card, then a layer of Flash-Next's and Qwen4-35B-A3B's lists on both
+  for (const auto& [kh, vh, layers] : {std::tuple{16u, 48u, 48u}, {8u, 24u, 48u}, {16u, 48u, 1u}, {8u, 24u, 1u},
+                                       {16u, 32u, 1u}, {8u, 16u, 1u}})
+    defer_halves_case(d, kh, vh, layers);
   l0::Mem spec(d.ctx, l0::MemKind::Device, size_t(kMaxSlots - 1) * kSlotStride * 4);
   uint32_t seed = 100;
   for (uint32_t M = 1; M <= 4; ++M)

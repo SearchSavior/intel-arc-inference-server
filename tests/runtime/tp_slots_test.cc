@@ -6,9 +6,10 @@
 // (their first kPrompt ids, fed one replay at a time). Every row list keeps its runs' delta-net rows pending (the
 // deferred row build beside the 16- and 32-row lists).
 //
-//   L1  a slot alone is today's tp engine: the session (the prompt, 16 plain steps, 6 MTP iterations at K = 2) in a
+//   L1  a slot alone is the one-sequence tp engine: the session (the prompt, 16 plain steps, 6 MTP iterations at K = 2)
+//   in a
 //       one-sequence TpEngine (loaded, run and freed first) and in slot 2 of the pool's engine gives the same ids and
-//       the last verify's full logits row bitwise (a slot's lists are today's kernels over its own state and pages).
+//       the last verify's full logits row bitwise (a slot's lists are the kernels over its own state and pages).
 //   L2  the page table: after every pool operation (takes, a shared page, a private copy, a reset) both cards'
 //       device tables equal the host's.
 //   L3  the row lists, bitwise: slots 0 and 1 at K = 1 in ONE verify_rows step (4 rows) against each run alone
@@ -38,7 +39,8 @@
 //       at the prompt's last position but one, restored into slot 0 (load_kv / load_state through slot 0's pages) and
 //       the last id prefilled, decodes slot 2's 16 ids.
 // `dflash [drafter]` (tp_slots_dflash_test; z-lab/Qwen3.8-27B-DFlash2 by default): the engine with the DFlash drafter split over the cards, 2 slots, no MTP head:
-//   D1  a slot alone against today's tp DFlash engine: the prose prompt and 6 greedy rounds at K 7 in a one-sequence
+//   D1  a slot alone against the one-sequence tp DFlash engine: the prose prompt and 6 greedy rounds at K 7 in a
+//   one-sequence
 //       engine and in slot 1 give the same first id (the pool's lists bind their own linear and
 //       attention forms and its drafter's rows projection another form, so its ids may part from the one-sequence
 //       engine's at a near tie and its rounds accept other counts: the ids that agree are printed);
@@ -237,7 +239,7 @@ int dflash_mode(l0::Context& d0, l0::Context& d1, const std::string& ckpt, const
     dflash_rounds(*one.e, {0}, 6, 7, true, ref);
   }
   WithDrafter pool(d0, d1, ckpt, path, kPages * runtime::kKvPage,
-                   std::vector<uint32_t>(runtime::SlotDims::kMaxTpDflashSeqs, kCap), kPages);
+                   std::vector<uint32_t>(kSlots, kCap), kPages);
   TpEngine& e = *pool.e;
   std::vector<std::vector<uint32_t>> got(2);
   e.select(1);
@@ -480,7 +482,7 @@ int runs_mode(l0::Context& d0, l0::Context& d1, const std::string& ckpt, runtime
   };
   std::unique_ptr<WithDrafter> wd;
   std::unique_ptr<TpEngine> own;
-  const uint32_t slots = drafter ? runtime::SlotDims::kMaxTpDflashSeqs : kSlots;
+  const uint32_t slots = kSlots;
   if (drafter)
     wd = std::make_unique<WithDrafter>(d0, d1, ckpt, drafter, kPages * runtime::kKvPage,
                                        std::vector<uint32_t>(slots, kCap), kPages);
@@ -598,6 +600,18 @@ void snapshot(TpEngine& e, const std::vector<uint32_t>& long_ids) {
   std::vector<uint8_t> state(e.state_bytes()), kvb(e.kv_bytes(at));
   e.save_state(state.data());
   e.save_kv(0, at, kvb.data());
+  {   // the same snapshot with its copies beside slot 0's prompt (TpEngine::snap_beside): the same bytes
+    std::vector<uint8_t> s(state.size()), k(kvb.size());
+    e.snap_beside(true);
+    e.save_state(s.data());
+    e.save_kv(0, at, k.data());
+    e.snap_beside(false);
+    e.select(0);
+    e.prefill(head);
+    e.snap_beside_wait();
+    CHECK(s == state && k == kvb);
+    e.select(2);
+  }
   e.prefill(last);
   const std::vector<uint32_t> want = e.generate(16);
   e.select(0);
@@ -658,7 +672,7 @@ int main(int argc, char** argv) {
   if (argc > 2 && std::string(argv[2]) == "dflash")
     return dflash_mode(d0, d1, ckpt, argc > 3 ? argv[3] : "z-lab/Qwen3.8-27B-DFlash2", prose, code);
 
-  // L1's reference: today's one-sequence engine.
+  // L1's reference: the one-sequence engine.
   Session ref;
   std::vector<uint32_t> ref_pf;   // P1's: the long prompt prefilled, 16 greedy ids
   {
@@ -680,7 +694,7 @@ int main(int argc, char** argv) {
   // L1
   e.select(2);
   const Session got = session(e, prose);
-  // the pool's attention is its one form (runtime/verify_attn.h, pool_attn), the one-sequence engine's the measured
+  // the pool's attention is its one form (runtime/verify_attn.h, pool_attn), the one-sequence engine's the attention
   // table: the same ids, the rows a rounding apart
   CHECK(got.ids == ref.ids);
   float worst = 0.0f;

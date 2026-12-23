@@ -11,6 +11,7 @@
 //      read_row; the drive's rotational flag and the reader's counters printed.
 #include <unistd.h>
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -130,6 +131,34 @@ int main(int argc, char** argv) {
     std::vector<uint64_t> fresh;
     for (uint32_t hd = 0; hd < 3; ++hd) fresh.push_back(h.offsets[hd] + p[hd] / 2 + 17);
     check_ticket(rd, h, fresh);
+    // tickets issued together (one wake for all): each lands, one collected inside the scope too
+    {
+      std::array<std::vector<uint64_t>, 5> part;
+      std::array<std::vector<uint8_t>, 5> got;
+      std::array<uint64_t, 5> ticket{};
+      loader::Q4PleReader cold(h, 16, 4096);   // its row cache empty: every row is a read
+      const auto issue = [&](size_t t) {
+        for (uint64_t k = 0; k < 4; ++k)
+          for (uint32_t hd = 0; hd < 3; ++hd) part[t].push_back(h.offsets[hd] + p[hd] / 3 + 501 * t + 37 * k);
+        got[t].assign(part[t].size() * 160, 0xA5);
+        ticket[t] = cold.issue(part[t].data(), 4, got[t].data());
+      };
+      {
+        const loader::Q4PleReader::Together together(&cold);
+        issue(0);
+        issue(1);
+        cold.collect(ticket[0]);
+        for (size_t t = 2; t < 5; ++t) issue(t);
+      }
+      for (size_t t = 1; t < 5; ++t) cold.collect(ticket[t]);
+      CHECK_EQ(cold.counters().hits, uint64_t(0));   // read, not cached
+      std::vector<uint8_t> want(160), scale(4);
+      for (size_t t = 0; t < 5; ++t)
+        for (size_t j = 0; j < part[t].size(); ++j) {
+          h.read_row(uint32_t(j % 3), part[t][j] - h.offsets[j % 3], reinterpret_cast<int8_t*>(want.data()), scale.data());
+          CHECK(std::memcmp(got[t].data() + j * 160, want.data(), 160) == 0);
+        }
+    }
     std::printf("synthetic: %zu rows checked (%zu straddlers); %s\n", ids.size() + 2 * rep.size() + fresh.size(),
                 straddlers, rd.line().c_str());
     // a shard cut short after the host opened it: refused naming it
@@ -146,7 +175,7 @@ int main(int argc, char** argv) {
   fs::remove_all(dir);
 
   // --- 2. the real snapshot, sampled -------------------------------------------------------------------------------
-  const std::string arg = argc > 1 ? argv[1] : "urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ";
+  const std::string arg = argc > 1 ? argv[1] : "urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ";
   std::string ple;
   try {
     ple = loader::q4_ple_dir(loader::resolve_snapshot(arg));

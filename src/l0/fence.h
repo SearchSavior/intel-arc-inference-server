@@ -1,4 +1,5 @@
 #pragma once
+#include "l0/error.h"
 #include "l0/queue.h"
 
 namespace l0 {
@@ -20,5 +21,6 @@ class Fence {
 
  private:
   ze_fence_handle_t f_ = nullptr;
+  Overdue overdue_;
 };
 }  // namespace l0

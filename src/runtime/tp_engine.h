@@ -115,11 +115,9 @@ namespace runtime {
 
 struct TpPrefill;   // runtime/prefill/tp_prefill.cc
 
-// review: the crossing a `--parallel tp` engine runs. One constant. The rule
-// recorded with the decision - slices (bitwise one card) unless they cost more than ~5 % against folded - chose folded
-// on row 79's first measurement (2026-11-10, depth 4096, interleaved, median of 3: one card 33.5 t/s, slices 50.0
-// (1.49x), folded 53.9 (1.61x): slices 7.3 % slower). Folded is bitwise between the cards and judged against one card
-// (tp_decode_test: identical ids on the gate prompts); Slices stays built and tested, one word to switch back.
+// The crossing a `--parallel tp` engine runs. One constant. Folded is bitwise between the cards and judged against one
+// card (tp_decode_test: identical ids on the gate prompts); Slices is bitwise one card, slower, and stays built and
+// tested.
 constexpr model::TpCrossing kTpDefaultCrossing = model::TpCrossing::Folded;
 
 struct TpOptions {
@@ -130,7 +128,8 @@ struct TpOptions {
   // adds whatever its landing slot holds - so the wall is the cards' compute alone. The numbers are WRONG; never set
   // outside that measurement.
   bool prefill_timing_no_crossing = false;
-  // `--deterministic` (TpLink::deterministic): every decode, verify and row list in one form at every row count, so a
+  // TpLink::deterministic, always set by b70-serve for Qwen3.8-27B under tp: every decode, verify and row list in one
+  // form at every row count, so a
   // request's ids do not depend on the lists that compute its rows (the other requests in a step, the drafts)
   bool deterministic = false;
 };
@@ -142,8 +141,8 @@ class TpEngine {
   // landing buffer).
   // `drafter` (`--spec dflash`): borrowed, it must outlive the engine; its halves' tap buffers are bound
   // into the verify lists here, then drafter->attach(engine) captures its draft lists (TpDFlashDrafter).
-  // `slot_lens` and `pool_pages` (the header's **Sequence slots**): empty and 0 - one sequence of max_len, today's
-  // engine. Several sequences (2..SlotDims::kMaxTpSeqs, every cap equal) share `pool_pages` pages of kKvPage positions
+  // `slot_lens` and `pool_pages` (the header's **Sequence slots**): empty and 0 - one sequence of max_len.
+  // Several sequences (2..SlotDims::kMaxTpSeqs, every cap equal) share `pool_pages` pages of kKvPage positions
   // on both cards (max_len = pool_pages x kKvPage, the cards loaded at it); several without a pool throw.
   TpEngine(l0::Context& d0, l0::Context& d1, std::array<loader::LoadedModel, 2> cards, uint32_t max_len,
            const TpOptions& opt = {}, KvCache kv = default_kv_cache(), TpTapDrafter* drafter = nullptr,
@@ -229,6 +228,11 @@ class TpEngine {
   size_t kv_bytes(uint32_t n_pos) const;
   void save_state(void* host) const;
   void save_kv(uint32_t begin, uint32_t end, void* host) const;
+  // Between snap_beside(true) and snap_beside(false) save_state and save_kv return with their device-to-host copies
+  // still running on the copy engine, beside whatever the engine is asked to run next; snap_beside_wait() waits for
+  // all of them. Until then the caller leaves the session they read (and the host memory) alone.
+  void snap_beside(bool on) { snap_beside_ = on; }
+  void snap_beside_wait() const;
   void load_state(const void* host, uint32_t pos);
   void load_kv(uint32_t begin, uint32_t end, const void* host);
   // under TP (runtime/prefill/tp_prefill.cc): called after a pair of chunks that ends on a block end of
@@ -237,6 +241,9 @@ class TpEngine {
   // 2048 - rule (A) for a chunk wider than a block); a pair never straddles one.
   using BlockHook = std::function<void(uint32_t end_pos, bool is_block_end)>;
   void set_block_hook(BlockHook hook) { block_hook_ = std::move(hook); }
+  // The next prefill() calls end at a snapshot point inside a prompt, not at a prompt's end: with a hook they cut their
+  // chunks at the hook's stride alone, not also near their end (runtime::prefill_grid_point).
+  void set_prefill_part(bool on) { prefill_part_ = on; }
 
   // --- MTP (the header's **MTP**) ------------------------------------------------------------------------
   static constexpr uint32_t kMaxDraft = MtpBuffers::kMaxK;   // 3
@@ -380,7 +387,7 @@ class TpEngine {
   struct Card;
   // One sequence slot (Engine::Seq's, on both cards): its region of the page table, its GDN states, the session
   // state the single-sequence calls act on, and per card its Controls, state addresses and lists. Slot 0 of one
-  // sequence is today's engine: its bind all null, its Control the card's host copy, its lists today's.
+  // sequence: its bind all null, its Control the card's host copy.
   static constexpr uint32_t kNoVerify = 0xFFFFFFFFu;
   struct SlotCard {
     SlotBind bind;                    // what its lists were captured with
@@ -475,6 +482,7 @@ class TpEngine {
   // each card's copy-engine list: save_state / save_kv's 2D copies into the one-card host layouts (lazy)
   mutable std::vector<l0::CmdList> snap_copy_;
   l0::CmdList& snap_copy(uint32_t card) const;
+  bool snap_beside_ = false;
   bool broken_ = false;
   int drop_ = -1;
   std::array<bool, model::kTpSize> pending_{};
@@ -509,6 +517,7 @@ class TpEngine {
   void stage_rows();
   std::array<l0::CmdList*, model::kTpSize> pending_tail_{};
   BlockHook block_hook_;
+  bool prefill_part_ = false;   // set_prefill_part
   [[=gs::Outside("pinned host memory: outside the device plan")]] std::unique_ptr<l0::Mem> host_rows_;
   std::array<std::string, model::kTpSize> top_variant_;   // read_top_logits_into's binaries, a card's half each
   // the prefill half (allocated by prepare_prefill; deleted through the pointer prefill code set, so this

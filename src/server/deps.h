@@ -147,7 +147,7 @@ struct Sampling {
   // a model's logit transform before temperature / top-k / top-p, applied on the host
   // inside server::filter_probs (so sampling and every acceptance path see the same p): z' = logit_mult x z, then
   // with softcap > 0, softcap x tanh(z' / softcap) - fp32, monotone (greedy, the device argmax over the raw row, is
-  // unchanged). No served model sets it today (1 and 0: filter_probs untransformed).
+  // unchanged). No served model sets it (1 and 0: filter_probs untransformed).
   // Model properties, set with the server's sampling defaults - never request fields.
   float logit_mult = 1.0f;
   float softcap = 0.0f;
@@ -218,6 +218,10 @@ struct EngineIface {
   // prefill scratch to the expert tier) puts it back; the default is reset().
   virtual void reset_to_load() { reset(); }
   virtual void prefill(const std::vector<uint32_t>& ids) = 0;
+  // prefill() of a prompt's ids up to a snapshot point, the rest of the prompt in the next call. The block hook runs at
+  // its end as at every prefill's; an engine that cuts a prompt at its grid point (runtime::prefill_grid_point) cuts
+  // none here, since the end is a restore point itself. The default is prefill().
+  virtual void prefill_part(const std::vector<uint32_t>& ids) { prefill(ids); }
   virtual uint32_t step(const Sampling& s) = 0;
   virtual uint32_t max_len() = 0;
   virtual uint32_t pos() = 0;
@@ -267,7 +271,7 @@ struct EngineIface {
   virtual void ingest(const std::vector<uint32_t>&) { unsupported<int>(); }
 
   // speculative decoding. mtp_k() == 0 (the default) means the
-  // server calls step() only, exactly as before. Otherwise step_many(s, k) runs one
+  // server calls step() only. Otherwise step_many(s, k) runs one
   // draft/verify/accept iteration with k drafts (k <= mtp_k(); `--spec mtp`
   // chooses k per iteration, k = 0 is one plain step) and returns 1 .. k + 1 ids in
   // order, the first being what step() would have returned; pos() then counts all of

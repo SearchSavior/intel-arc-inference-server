@@ -22,7 +22,8 @@
 // tabs of indent), numbers to 20 integer and 20 fraction digits: a model cannot loop inside the JSON on whitespace or
 // digits.
 //
-// The output grammar: the reasoning (free, up to the model's close of it), then the answer. With a response_format the
+// The output grammar: the reasoning (free, up to the model's close of it; where the answer is JSON or holds a required
+// call the EOS cannot end it), then the answer. With a response_format the
 // answer is the JSON value and then the EOS; where the request may call tools the answer may instead be calls, each
 // followed by another call or the EOS. A call is left alone (free up to its close) unless its tool is strict: then its
 // function name is one of the tools' and its arguments follow the tool's parameter schema, in the format's call syntax
@@ -77,6 +78,7 @@ struct OutputSpec {
   nlohmann::ordered_json tools;   // the request's (OpenAI form)
   CallSyntax calls = CallSyntax::None;
   bool calls_allowed = false;   // tools given and tool_choice not none
+  bool call_required = false;   // tool_choice required or a named tool: the server writes the call after the reasoning
   bool starts_thinking = false; // the prompt ended in the reasoning's open
   bool opens_thinking = false;  // the model may open its own reasoning first (Kolibri-1)
   OutputMarkers markers;

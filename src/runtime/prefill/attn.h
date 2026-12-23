@@ -18,10 +18,8 @@ namespace runtime::prefill {
 //   O = P V     gemm_l0(L = 6, strideB = 0)
 //   out = O . sigmoid(gate)                       pf_attn_gate
 //
-// **Label, everywhere this is timed: "L1 functional, untuned."** The tuned version
-// and its 85-100 ms/chunk pre-registration are separate. What this file
-// does NOT do, deliberately: no head tiling beyond one kv group (`Lh` = 6,
-// recorded design fact), no depth-adaptive `Lh`, no fusion of the
+// This file has no head tiling beyond one kv group (`Lh` = 6),
+// no depth-adaptive `Lh`, no fusion of the
 // softmax's three passes, no reuse of `S` between the two GEMMs.
 //
 // **GQA is a kv-head loop with the six sharing q-heads folded into the batch**
@@ -52,7 +50,7 @@ inline uint32_t attn_rows(uint32_t C, PrefillBackend) { return pad256(C); }
 // Spec S3: each kv
 // group's QK^T is issued in row blocks of `kPfGemmTile`, so block b computes only the columns
 // causality can reach (`pad256(pos + r1)`) instead of the whole padded depth. P·V is NOT
-// blocked -- attn.cc records the occupancy measurement that rejected it.
+// blocked -- attn.cc says why.
 inline uint32_t attn_row_blocks(uint32_t C, PrefillBackend b) { return attn_rows(C, b) / kPfGemmTile; }
 
 // which prefill attention `attn_chunk` runs.
@@ -61,8 +59,7 @@ inline uint32_t attn_row_blocks(uint32_t C, PrefillBackend b) { return attn_rows
 //   Composed - the QK^T / softmax / PV path below, kept as the correctness
 //              reference the tests grade flash against (attn_chunk_test, flash_long_test,
 //              prefill_smoke_test, probe_flash_attn). `pf_s` / `pf_p` exist only once it has
-//              run (PrefillScratch::pf_s_buffer()). Since the zero-config cleanup (2026-11-06)
-//              nothing but set_attn_mode_for_test reaches it (B70_PREFILL_ATTN is gone).
+//              run (PrefillScratch::pf_s_buffer()). Only set_attn_mode_for_test reaches it.
 enum class AttnMode { Flash, Composed };
 // The process-wide mode: Flash, unless a test has set it.
 AttnMode attn_mode();
@@ -88,11 +85,9 @@ enum class FlashSplit { Auto, Off, On };
 FlashSplit flash_split_mode();
 void set_flash_split_for_test(FlashSplit m);
 // The one span of every span-fold launch of the engine, walks and splits alike: never a function of the chunk, so a
-// row folds the same spans in every chunk. Whole 64-key tiles. The fold walk against the plain one-pass walk
-// (probe_turn_chunks, card 0, a short turn's whole chunk): bf16 KV 16 rows at 8192 keys 83.1 -> 83.9 ms, at 32768
-// 128.3 -> 130.0, 128 rows at 32768 258.2 -> 263.2; int8 KV at 32768 16 rows 144.9 -> 148.0, 128 rows 206.7 -> 208.4.
+// row folds the same spans in every chunk. Whole 64-key tiles.
 inline constexpr uint32_t kFoldSpan = PrefillScratchDims::kFoldSpan;
-// The most rows a split chunk has; larger chunks walk (attn.cc has the rule's numbers).
+// The most rows a split chunk has; larger chunks walk (attn.cc has the rule).
 inline constexpr uint32_t kSplitMaxRows = PrefillScratchDims::kSplitMaxRows;
 static_assert(kFoldSpan > 0 && kFoldSpan % 64 == 0, "a fold span is whole 64-key tiles");
 // The span-fold flash forms exist at these heads (Qwen3.8 one card, a tp card): the split and its count apply here only.
@@ -189,10 +184,9 @@ void attn_gate_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32
 inline constexpr size_t kAttnPrepLaunches = 1;
 inline constexpr size_t kAttnGateLaunches = 1;
 
-// What `attn_chunk` appends to the L0 list (spec S3): per kv group one pf_gemm per
+// What `attn_chunk` appends to the L0 list: per kv group one pf_gemm per
 // QK^T row block, one softmax and one P·V -- so this, and only this, makes the chunk's
-// launch count a function of C. At C <= 256 there is one block and the count is what it was
-// before S3.
+// launch count a function of C. At C <= 256 there is one block.
 //
 // in Flash mode the whole thing is ONE `pf_flash_attn` launch and
 // the count stops depending on C. `attn_chunk_launches_composed` is the composed count
@@ -204,9 +198,7 @@ inline size_t attn_chunk_launches_composed(const model::ModelDesc& d, uint32_t C
 // a whole chunk's pair form runs as launches of at most this many rows (rows r.. as their own chunk at pos + r,
 // q and the outputs offset by r: every row's walk, value and order is the one launch's, bitwise). One 4096-row
 // launch keeps three times the work-groups of the card in flight that drift apart over the long causal walk;
-// tools/probe/probe_pf_attn_long --sub, card 0, ratio to the 8-row kernel, one 4096-row launch -> 2048-row launches:
-// Qwen3.8 at 64k keys 0.733 -> 0.668, 128k 0.706 -> 0.677. 1024-row launches
-// time as 2048 (Qwen3.8 C 2048 at 128k 0.616 vs 0.626 whole), 512 lose (0.804): too few work-groups.
+// 512-row launches have too few work-groups (tools/probe/probe_pf_attn_long --sub times the split).
 constexpr uint32_t kPairLaunchRows = 2048;
 // A split chunk (flash_split_span at `pos`) adds the merge. A whole chunk on Qwen3.8's heads (pair
 // form, paged or int8 cache alike) is ceil(C / kPairLaunchRows) launches, any other chunk one.

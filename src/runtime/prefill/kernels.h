@@ -17,9 +17,7 @@ class Context;
 // The prefill path's module/kernel cache - `kernel(variant,
 // entry)`, living **beside** `Context` rather than on it.
 //
-// **Why it is not a member of `Context`.** It was placed here while `Context` was
-// compiled into a separate shared library (the sycl-tla backend's, gone since
-// 2026-10-27), and it stays: `l0::Module` and `l0::Kernel` are `b70_l0` symbols
+// **Why it is not a member of `Context`.** `l0::Module` and `l0::Kernel` are `b70_l0` symbols
 // with out-of-line constructors, and this class hands `Context` a
 // `ze_kernel_handle_t` through `l0::Kernel::handle()`, which is inline.
 //

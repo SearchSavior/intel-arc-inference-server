@@ -8,6 +8,7 @@
 //      drawn from the masked row;
 //   5. the 400s: a strict schema keyword the grammar cannot enforce, named, through both APIs.
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <memory>
 #include <random>
@@ -245,6 +246,21 @@ void output_cases() {
   const auto g2 = server::output_grammar(spec);
   CHECK(walks(g2, seq({think, {v.think_close}, v.encode("hello world\n"), call, v.encode("\nhello"), {v.eos}})));
   CHECK(walks(g2, seq({think, {v.eos}})));   // without a JSON answer the reasoning may end the reply
+  // ... unless a call is required (tool_choice), also where the model opens the reasoning itself
+  {
+    server::OutputSpec must = spec;
+    must.call_required = true;
+    CHECK(server::output_grammar_key(must) != server::output_grammar_key(spec));
+    const auto g3 = server::output_grammar(must);
+    CHECK(!walks(g3, seq({think, {v.eos}})));
+    CHECK(!walks(g3, seq({think, {v.think_close}, v.encode("hello"), {v.eos}})));
+    CHECK(walks(g3, seq({think, {v.think_close}, call, {v.eos}})));
+    must.starts_thinking = false;
+    must.opens_thinking = true;
+    const auto g4 = server::output_grammar(must);
+    CHECK(!walks(g4, seq({{v.think_open}, v.encode("hello world"), {v.eos}})));
+    CHECK(walks(g4, seq({{v.think_open}, v.encode("hello world"), {v.think_close}, call, {v.eos}})));
+  }
   CHECK(!walks(g2, seq({{v.think_close}, {v.call_open}, v.encode("\n<function=get_weather>\n<parameter=nope>")})));
 }
 
@@ -276,7 +292,7 @@ void sampler_cases() {
   const uint32_t vu = v.table->size();
   std::mt19937 rng(7);
   // a constrained row: every draw allowed, and the candidates decide it as the whole row does
-  uint32_t decided = 0, handed = 0;
+  uint32_t decided = 0, handed = 0, scaled = 0;
   for (int trial = 0; trial < 200; ++trial) {
     Constraint c(g, v.table);
     const std::vector<uint32_t> pre = v.encode(R"({"name":"x","kind":)");
@@ -304,8 +320,14 @@ void sampler_cases() {
     if (const auto f = server::filter_top_penalised(top, 0, vu, s, {})) {
       ++decided;
       CHECK(f->ids == whole.ids);
-      CHECK(f->probs == whole.probs);
-      CHECK(f->mass == whole.mass);
+      if (f->scaled) {   // decided on fewer than top-k candidates: the probabilities one common factor apart
+        ++scaled;
+        for (size_t i = 0; i < whole.ids.size(); ++i)
+          CHECK(std::abs(f->probs[i] / f->mass - whole.probs[i] / whole.mass) <= 1e-12);
+      } else {
+        CHECK(f->probs == whole.probs);
+        CHECK(f->mass == whole.mass);
+      }
     } else {
       ++handed;
     }
@@ -315,6 +337,7 @@ void sampler_cases() {
   }
   CHECK(decided > 0);
   CHECK(handed > 0);
+  CHECK(scaled > 0);
   // the draft check: drafts the grammar allows are kept while the target draws them, the first it refuses ends the
   // acceptance, and the id in its place is the masked row's
   {

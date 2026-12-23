@@ -454,9 +454,11 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   // sets), the hook at the prompt's end after it.
   const bool hooked = static_cast<bool>(block_hook_);
   const uint32_t N = base + uint32_t(ids.size());
-  const uint32_t last_end = hooked ? (N - 1) / kBlock * kBlock : 0;   // the prompt's last block end below N
+  const bool ends = hooked && !prefill_part_;   // the cuts near a prompt's end: its last block end, its grid point
+  const uint32_t last_end = ends ? (N - 1) / kBlock * kBlock : 0;   // the prompt's last block end below N
   const auto chunk_rows = [&](uint32_t pos) {
-    const uint32_t c = prefill_chunk_rows(pos, N - pos, chunk, hooked, kBlock, /*wide_stride=*/true);
+    const uint32_t c = prefill_chunk_rows(pos, N - pos, chunk, hooked, kBlock, /*wide_stride=*/true,
+                                          /*tail=*/0, /*grid=*/ends);
     return pos < last_end ? std::min(c, last_end - pos) : c;
   };
   struct Chunk {
@@ -472,12 +474,12 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   // over both runs' rows at once, each run's own state parts in order, the state at the point between them copied into
   // its shadow before the second run's part of each layer. Each run's rows are what the chunk alone leaves where both
   // are past prefill::kPfSmallMaxRows rows (the GEMM class of the chunk alone and of the pass): only then, so the served
-  // outputs are those of the chunks. The 4096-id prompt of a benchy run: 555 ms of walk as two 2048-row chunks, 512 ms
-  // as one pass. With the drafter each run taps its own rows (Q4PfRun::taps) and project_unit projects them chunk by
+  // outputs are those of the chunks. With the drafter each run taps its own rows (Q4PfRun::taps) and project_unit
+  // projects them chunk by
   // chunk. The chunk from the prompt's grid point to its end (at most 63 + kGridMargin rows) always joins the chunk before it, and
   // that one then joins nothing before it: the grid point's snapshot is taken between the two runs of one pass, not
-  // after a call of its own, which read every weight again for those few rows (~45 ms a turn on Qwen4-35B-A3B).
-  const uint32_t grid_at = hooked ? uint32_t(prefill_grid_point(N)) : 0;
+  // after a call of its own, which would read every weight again for those few rows.
+  const uint32_t grid_at = ends ? uint32_t(prefill_grid_point(N)) : 0;
   const auto grid_tail = [&](uint32_t j) { return j < n && j > 0 && chunks[j].pos == grid_at; };
   const auto joins = [&](uint32_t j) {
     if (j + 1 >= n || inj || chunks[j].C + chunks[j + 1].C > wrows) return false;
@@ -643,7 +645,7 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
       uint32_t row0 = 0;
       // --n-gram-location ssd: rows still being read - the pass is appended at once and waits on the device for
       // q().ple_ready before the PLE layer, which the host signals once they have landed: the reads overlap the
-      // host's appends, the embedding and layer 0 (a 4,096-id prompt's rows read from the drive: its pass ~12 ms sooner)
+      // host's appends, the embedding and layer 0
       const bool gate = ple && (ple_live[j0] || ple_live[j0 + 1]);
       if (gate) q().ple_ready->host_reset();
       for (uint32_t h = 0; h < m; ++h) {
@@ -680,10 +682,7 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
             if (!err) err = std::current_exception();
           }
         q().ple_ready->host_signal();
-        if (err) {
-          D.cx.wait_for(tmo);
-          std::rethrow_exception(err);
-        }
+        if (err) std::rethrow_exception(err);
       }
     }
     for (const Snap& sn : snaps[u])   // its end's state into the shadow
@@ -738,6 +737,24 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     for (const Snap& sn : snaps[u]) hooks.emplace_back(sn.at, sn.sh);
   };
 
+  // A walk or the head that throws part way (a launch the driver refused): what was appended may wait for ple_ready,
+  // which only the host signals - released here, or the list never ends and neither does reset() or the destructor.
+  // The state is part of the prompt's: broken until a reset.
+  struct Unwind {
+    Seq& s;
+    prefill::Context& cx;
+    uint64_t tmo;
+    bool done = false;
+    ~Unwind() {
+      if (done) return;
+      s.broken = true;
+      try {
+        if (s.ple_ready) s.ple_ready->host_signal();
+        cx.wait_for(tmo);
+      } catch (...) {   // the walk's own error is the one thrown
+      }
+    }
+  } unwind{q(), D.cx, tmo};
   run_unit(0);
   ple_unit(1);
   for (uint32_t u = 0; u < nunit; ++u) {
@@ -778,12 +795,14 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   if (kv_queued &&   // the hooks' KV copies behind the read ahead's
       zeCommandListHostSynchronize(D.ring->list, tmo) != ZE_RESULT_SUCCESS)
     fail("a block hook's KV copies did not finish within " + std::to_string(opt_.prefill_timeout_ms) + " ms");
+  unwind.done = true;
   if (hooked) {   // the prompt end, the first generated id in cur_token
     const uint32_t end = base + uint32_t(ids.size());
     block_hook_(end, end % kBlock == 0);
   }
   moe_counts_flush();
-  if (D.lend) D.lend->fill();   // the scratch is idle until the next prefill: lend it to the tier
+  // the scratch is idle until the next prefill: lend it to the tier (a prompt's part: that prefill is next)
+  if (D.lend && !prefill_part_) D.lend->fill();
 }
 
 
@@ -1000,8 +1019,24 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
         for (const ShadowCopy& c : sn.sc)
           if (c.layer == l && c.ple == at_ple) D.cx.copy(sn.sh + c.at, c.dev, c.bytes);
   };
-  prefill_pass(D.cx, D.kc, D.s, model_, model_.parts[0], pc, pr, rs ? &ring : nullptr, wrows,
-               snaps.empty() ? std::function<void(uint32_t, uint32_t, bool)>() : before);
+  // a pass that throws part way leaves part of it in every run's state: broken until a reset
+  const auto broke = [&] {
+    for (const PrefillRunIn& r : runs) {
+      use(r.slot);
+      q().broken = true;
+    }
+    try {
+      D.cx.wait_for(tmo);
+    } catch (...) {   // the pass's own error is the one thrown
+    }
+  };
+  try {
+    prefill_pass(D.cx, D.kc, D.s, model_, model_.parts[0], pc, pr, rs ? &ring : nullptr, wrows,
+                 snaps.empty() ? std::function<void(uint32_t, uint32_t, bool)>() : before);
+  } catch (...) {
+    broke();
+    throw;
+  }
   if (!D.cx.wait_for(tmo))
     fail("the prefill pass of " + std::to_string(K) + " runs (" + std::to_string(total) +
          " rows) did not finish within " + std::to_string(opt_.prefill_timeout_ms) + " ms");
@@ -1088,7 +1123,12 @@ void Qwen4ExpEngine::prefill_head(uint32_t slot) {
   const void* R_last = q().mtp ? q().mtp->hh_row(0) : nullptr;
   Qwen4ExpBuffers& hb = stage_buffers();
   stage_imm().copy(hb.control.ptr(), stage_control(), sizeof(Control));
-  runtime::qwen4exp::prefill_head(D.cx, D.kc, D.s, model_, model_.parts[0], hb, h.row, R_last);
+  try {
+    runtime::qwen4exp::prefill_head(D.cx, D.kc, D.s, model_, model_.parts[0], hb, h.row, R_last);
+  } catch (...) {
+    q().broken = true;
+    throw;
+  }
   if (!D.cx.wait_for(P.timeout_ns))
     fail("request " + std::to_string(slot) + "'s prefill head did not finish within " +
          std::to_string(opt_.prefill_timeout_ms) + " ms");

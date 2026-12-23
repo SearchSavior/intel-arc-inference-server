@@ -18,7 +18,6 @@
 #include <format>
 #include <fstream>
 #include <functional>
-#include <map>
 #include <print>
 #include <memory>
 #include <stdexcept>
@@ -506,55 +505,12 @@ std::vector<uint32_t> Qwen4ExpTpEngine::read_prefill_routes() {
   return v;
 }
 
-// Each card's kernel time of the call against its wall: busy = the sum of its kernels' device times over the wall, the
-// rest is the card waiting (for the other card's rows, its copy engine, the host experts' read ahead, the host).
-// B70_PREFILL_PROFILE=2 adds the kernels by entry name, the largest first, each card's launches and ms.
-void Qwen4ExpTpEngine::profile_report_tp(size_t ids, double wall_ms) {
-  std::array<prefill::Context::LaunchMetrics, 2> m{pf_->dev[0]->cx.take_launch_metrics(),
-                                                   pf_->dev[1]->cx.take_launch_metrics()};
-  std::print(stderr, "tp prompt profile: {} ids in {:.1f} ms; card 0 kernels {:.1f} ms in {} launches (busy {:.1f} %), "
-             "card 1 {:.1f} ms in {} launches (busy {:.1f} %)\n", ids, wall_ms, m[0].gpu_ms, m[0].launches,
-             100.0 * m[0].gpu_ms / wall_ms, m[1].gpu_ms, m[1].launches, 100.0 * m[1].gpu_ms / wall_ms);
-  if (m[0].each.empty()) return;
-  std::map<std::string, std::array<std::pair<size_t, double>, 2>> by;
-  for (uint32_t r = 0; r < 2; ++r)
-    for (const auto& [name, ms] : m[r].each) {
-      auto& e = by[name][r];
-      ++e.first;
-      e.second += ms;
-    }
-  std::vector<std::pair<std::string, std::array<std::pair<size_t, double>, 2>>> rows(by.begin(), by.end());
-  std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
-    return a.second[0].second + a.second[1].second > b.second[0].second + b.second[1].second;
-  });
-  // the gaps: a card's idle between one launch's end and the next one's start, charged to the launch that waited (the
-  // expert GEMM after a host experts' copy, the kernel after the other card's rows, ...); a gap across a timer wrap or
-  // an overlap counts 0
-  std::array<std::map<std::string, double>, 2> gap;
-  std::array<double, 2> gaps{};
-  for (uint32_t r = 0; r < 2; ++r)
-    for (size_t i = 1; i < m[r].span.size(); ++i) {
-      const double g = m[r].span[i].first - m[r].span[i - 1].second;
-      if (g <= 0 || g > wall_ms) continue;
-      gap[r][m[r].each[i].first] += g;
-      gaps[r] += g;
-    }
-  std::print(stderr, "  card 0 ms  share  launches   idle before | card 1 ms  share  launches   idle before | kernel "
-             "(idle between launches: card 0 {:.1f} ms, card 1 {:.1f} ms)\n", gaps[0], gaps[1]);
-  for (const auto& [name, e] : rows)
-    std::print(stderr, "  {:9.1f} {:5.1f} % {:8} {:9.1f} ms | {:9.1f} {:5.1f} % {:8} {:9.1f} ms | {}\n", e[0].second,
-               100.0 * e[0].second / wall_ms, e[0].first, gap[0][name], e[1].second, 100.0 * e[1].second / wall_ms,
-               e[1].first, gap[1][name], name);
-}
-
 uint32_t Qwen4ExpTpEngine::prefill_chunk(size_t n) const {
   static_assert(kTpPfChunks == 4, "pf_long_chunk's quarter is a chunk of the four in flight");
   // every routed expert on the cards: kPfCWide rows once the second chunk past kPfCWide is split by rows itself (more
-  // than kPfSmallMaxRows rows) - two wide chunks in flight against three or four narrow ones (b70-decode --parallel
-  // tp, Qwen4-35B-A3B, l0 ms: 5376 ids 497.5 -> 457.8, 6000 530.1 -> 490.0, 7168 689.9 -> 565.3, 8192 736.1 ->
-  // 628.0); a shorter second chunk runs whole beside the first and loses (4608 ids 397.1 -> 429.3, one 4096-row chunk
-  // alone 333.4 -> 420.7). Experts in host memory: up to kTpPfChunks x kPfC ids in kPfC rows, whose walk leaves the
-  // lent tails in place (Qwen3.8-Flash-Next l0-int8 tp, 6000 ids 1,154.8 -> 1,241.7 ms in 4096 rows)
+  // than kPfSmallMaxRows rows) - two wide chunks in flight are faster than three or four narrow ones; a shorter second
+  // chunk would run whole beside the first. Experts in host memory: up to kTpPfChunks x kPfC ids in kPfC rows, whose
+  // walk leaves the lent tails in place
   if (asked_) return asked_;
   const bool resident = model_.tier.all() && model_.tier1.all();
   const size_t narrow = resident ? size_t(kPfCWide) + prefill::kPfSmallMaxRows : size_t(kTpPfChunks) * kPfC;
@@ -599,11 +555,14 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
   need_pages(base + uint32_t(ids.size()), "a prompt");   // several requests: the prompt's KV pages first
   prepare_prefill();
   Q4TpPrefillState& P = *pf_;
-  // the walk's card descriptor is the selected request's (its buffers were built over that Card's copy; the state is
-  // shared by every request)
+  // the walk's card descriptor and failure record are the selected request's (its buffers were built over that Card's
+  // copy; the rest of the state is shared by every request)
   for (uint32_t r = 0; r < 2; ++r)
     for (auto& per_width : P.dev[r]->tp)
-      for (Q4TpPrefill& t : per_width) t.card = &q().cards[r]->desc;
+      for (Q4TpPrefill& t : per_width) {
+        t.card = &q().cards[r]->desc;
+        if (t.rot_box) t.state = static_cast<uint32_t*>(q().cards[r]->state.ptr());   // the failure record it checks
+      }
   // B70_PREFILL_PROFILE=1 or 2: every launch of this call timed on each card (no extra waits), reported at its end
   const bool profiled = prefill::profile_enabled();
   const auto t_call = std::chrono::steady_clock::now();
@@ -700,9 +659,11 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
   // after the head as before.
   const bool hooked = static_cast<bool>(block_hook_);
   const uint32_t N = base + uint32_t(ids.size());
-  const uint32_t last_end = hooked ? (N - 1) / kBlock * kBlock : 0;   // the prompt's last block end below N
+  const bool ends = hooked && !prefill_part_;   // the cuts near a prompt's end: its last block end, its grid point
+  const uint32_t last_end = ends ? (N - 1) / kBlock * kBlock : 0;   // the prompt's last block end below N
   const auto chunk_rows = [&](uint32_t pos) {
-    const uint32_t c = prefill_chunk_rows(pos, N - pos, chunk, hooked, kBlock, /*wide_stride=*/true);
+    const uint32_t c = prefill_chunk_rows(pos, N - pos, chunk, hooked, kBlock, /*wide_stride=*/true,
+                                          /*tail=*/0, /*grid=*/ends);
     return pos < last_end ? std::min(c, last_end - pos) : c;
   };
   uint32_t tail_at = 0;   // the last chunk start at or below N - kPrefillTail (0: none)
@@ -824,8 +785,8 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
   // The grid tail - the chunk from the prompt's grid point to its end, at most 63 + kGridMargin rows - runs as a second run of the
   // chunk before it, the grid point's snapshot taken between the two runs (Q4TpChunk::before), not as a walk of its
   // own that reads every weight again for those rows; so it never leads a set.
-  const uint32_t grid = hooked ? uint32_t(prefill_grid_point(N)) : 0;
-  const auto grid_tail = [&](uint32_t p) { return hooked && p == grid && p > base && p < N; };
+  const uint32_t grid = ends ? uint32_t(prefill_grid_point(N)) : 0;
+  const auto grid_tail = [&](uint32_t p) { return ends && p == grid && p > base && p < N; };
   for (size_t off = 0; off < ids.size();) {
     uint32_t pos[kTpPfChunks], C[kTpPfChunks], n = 0;
     for (size_t o = off; n < kTpPfChunks && o < ids.size(); ++n) {
@@ -855,24 +816,18 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
     std::array<std::array<Q4TpChunk, 2>, kTpPfChunks> k{};
     std::array<std::array<Q4PfRing, 2>, kTpPfChunks> rv{};   // the read ahead: chunk A copies the first layers, the last releases
     // a chunk alone, or a pair of short chunks, reads its experts in place (kPfRingMinRows): the ring copies the whole
-    // mirror for every pair (16-row chunks: 375-456 ms a chunk through it against 82-144 alone)
+    // mirror for every pair
     uint32_t rest = 0;   // the rows past the first chunk
     for (uint32_t h = 1; h < nw; ++h) rest += wC[h];
     const bool ring = nw >= 2 && pf_ring_staged(wC[0], rest);
     // the gated residuals split by rows, chunk by chunk (a set's short last chunk runs whole beside the others): no
     // head's pass (it reads every row's residual rows); the drafter's taps each card's own rows, card 0's into its own
-    // staging. Where it pays (b70-decode --parallel tp, prefill_pair_tp's order: each chunk a stage behind the one
-    // before): one chunk in flight (2048 rows: +2.7 %), two (4096 ids: Qwen4-35B-A3B +9.2 %), three and four with
-    // every expert resident (Qwen4-35B-A3B 397.3 -> 361.5 ms at 4100 ids, 535.1 -> 493.6 at 6000, 993.5 -> 914.2 at
-    // 12000, 2764.0 -> 2553.6 at 32768 in 4096-row chunks), with host experts read through the ring as well: three or
-    // four 2048- or 4096-row chunks lost there when first split (6000 ids 1164.9 -> 1197.9 ms), before the read ahead
-    // was fed at each block's start and the PLE, indexer and router rows were split; they pay now (Qwen3.8-Flash-Next
-    // l0-int8 int8 KV: 6000 ids in 2048-row chunks 1153.9 -> 1067.9 ms, 12000 ids in 4096-row chunks 1912.0 -> 1837.7;
-    // profiled at 6000, each card's idle before the gated residuals' combine 91 -> 28 ms).
+    // staging. It pays with one chunk in flight and more (prefill_pair_tp's order: each chunk a stage behind the one
+    // before), with host experts read through the ring as well: the read ahead
+    // is fed at each block's start and the PLE, indexer and router rows are split.
     bool rsplit[kTpPfChunks] = {};   // a walk of two runs is not split (prefill_pair_tp)
     for (uint32_t h = 0; h < nw; ++h) rsplit[h] = !q().mtp && !(two_runs && h + 1 == nw) && tp_rsplit_rows(wC[h]);
-    // the layer copies in pieces on the crossing lists on the 8192-row walk and on a split set (Q4PfRing::defer;
-    // measured there: Qwen3.8-Flash-Next l0-int8, 4100 ids split 1047.6 ms with the copies whole, 867.2 in pieces)
+    // the layer copies in pieces on the crossing lists on the 8192-row walk and on a split set (Q4PfRing::defer)
     const bool defer = P.dev[0]->bcs && P.dev[1]->bcs && (wC[0] >= kPfCLong || std::count(rsplit, rsplit + nw, true));
     for (uint32_t h = 0; h < nw; ++h)
       for (uint32_t r = 0; r < 2; ++r)
@@ -1031,12 +986,16 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
     q().cards[r]->ctl->n_active = 1;
   }
   const uint32_t last_slot = (P.units - 1) & 1u;
+  const bool i8_sums = tp_i8_sums(d, last_C);
   if (last_split) {   // card 1 folded the last row: its bf16 partial (the MoE's), residual row and inject weights to card 0's
     const Q4TpPrefill& t0 = P.dev[0]->tp[wide][last_h];
     const Q4TpPrefill& t1 = P.dev[1]->tp[wide][last_h];
-    const size_t f = (size_t(t0.rows) + last_C - 1) * d.hidden;   // slice 1, the last row
-    P.dev[0]->cx.copy(reinterpret_cast<uint16_t*>(t0.fold[last_slot]) + f,
-                      reinterpret_cast<const uint16_t*>(t1.fold[last_slot]) + f, size_t(d.hidden) * 2);
+    const TpI8Slot z = tp_i8_slot(d, t0.rows);
+    const size_t row = size_t(last_C - 1) * d.hidden * 2;
+    // slice 1 on both; the int8 sums: card 1's sum of the halves (in slice 0's place there) to card 0's
+    P.dev[0]->cx.copy(reinterpret_cast<uint8_t*>(t0.fold[last_slot]) + z.half[1] + row,
+                      reinterpret_cast<const uint8_t*>(t1.fold[last_slot]) + z.half[i8_sums ? 0 : 1] + row,
+                      size_t(d.hidden) * 2);
     const size_t hr = size_t(last_C - 1) * d.hc_n() * 2, ir = size_t(last_C - 1) * d.hc * 4;
     P.dev[0]->cx.copy(static_cast<uint8_t*>(t0.H ? t0.H : P.dev[0]->s.H.ptr()) + hr,
                       static_cast<const uint8_t*>(t1.H ? t1.H : P.dev[1]->s.H.ptr()) + hr, size_t(d.hc_n()) * 2);
@@ -1051,7 +1010,7 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
     const void* R_last = q().mtp && r == 1 ? static_cast<const uint8_t*>(D.mtp_R->ptr()) + size_t(last_R) * d.hc_n() * 2
                                         : nullptr;   // the head's pass left the last run's last row in R row C
     prefill_head_tp(D.cx, D.kc, D.s, model_, model_.parts[r], q().cards[r]->buffers, last_C - 1, t.fold[last_slot], t.rows, r,
-                    q().cards[r]->desc, t.H, t.inj, R_last);
+                    q().cards[r]->desc, t.H, t.inj, R_last, i8_sums);
   }
   run_hooks();   // the last set's, beside the head
   drain(base + uint32_t(ids.size()) - 1, "head");
@@ -1063,16 +1022,18 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
     c->imm.copy(c->ctl_host.ptr(), c->buffers.control.ptr(), sizeof(Control));
     c->imm.copy(c->state_host.ptr(), c->state.ptr(), c->state.size());
   }
+  check_crossings("prompt pass");   // before its first id is used
   moe_counts_flush();
-  if (profiled) profile_report_tp(ids.size(), std::chrono::duration<double, std::milli>(
-                                                  std::chrono::steady_clock::now() - t_call).count());
+  if (profiled)
+    prefill::profile_report_tp(P.dev[0]->cx, P.dev[1]->cx, ids.size(),
+                               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_call).count());
   merge_heads();
   if (hooked) {   // the prompt end, the first generated id pending
     const uint32_t end = base + uint32_t(ids.size());
     block_hook_(end, end % kBlock == 0);
   }
-  for (auto& D : P.dev)   // the scratch is idle until the next prefill: lend it to the tier
-    if (D->lend) D->lend->fill();
+  for (auto& D : P.dev)   // the scratch is idle until the next prefill: lend it to the tier (a part: that one is next)
+    if (D->lend && !prefill_part_) D->lend->fill();
 }
 
 void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t pass_cap) {
@@ -1116,8 +1077,12 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t
     q().snap_at = 0;
     q().snap_view = false;
   }
-  if (K == 1) {   // one run: prefill() of its ids, its head with it; a snapshot point: prefill() up to it, its state
-                  // saved into the shadow, then the rest (two calls cut there)
+  // One run: prefill() of its ids, its head with it. A run of at most kPfC rows with a snapshot point goes through
+  // the passes below instead: its two parts in one pass, the state copied at the point inside it, not two walks with
+  // save_state between (a short walk costs about the same whatever its rows). A longer run with a point: prefill() up
+  // to it, its state
+  // saved into the shadow, then the rest (two calls cut there).
+  if (K == 1 && (!runs[0].snap || runs[0].n > kPfC)) {
     use(runs[0].slot);
     const PrefillRunIn& r = runs[0];
     const uint32_t cut = r.snap ? r.snap - q().cards[0]->ctl->pos : r.n;
@@ -1188,7 +1153,10 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t
   use(runs[0].slot);
   for (uint32_t r = 0; r < 2; ++r)   // the walk's card descriptor: the requests' (one copy a card)
     for (auto& per_width : P.dev[r]->tp)
-      for (Q4TpPrefill& t : per_width) t.card = &q().cards[r]->desc;
+      for (Q4TpPrefill& t : per_width) {
+        t.card = &q().cards[r]->desc;
+        if (t.rot_box) t.state = static_cast<uint32_t*>(q().cards[r]->state.ptr());   // the failure record it checks
+      }
   const bool staged = total >= kPfRingMinRows;
   for (uint32_t r = 0; r < 2; ++r)
     if (Q4LendState* L = P.dev[r]->lend.get()) {
@@ -1353,6 +1321,12 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t
           if (c.card == r && c.unit == u && c.ple == ple) P.dev[r]->cx.copy(m.sh + c.at, c.dev, c.bytes);
   };
   const bool at_start = std::any_of(snaps.begin(), snaps.end(), [](const Snap& m) { return m.i == 0; });
+  const auto break_runs = [&] {   // the passes hold every run's rows: a failed one leaves none of the requests valid
+    for (const PrefillRunIn& r : runs) {
+      use(r.slot);
+      q().broken = true;
+    }
+  };
   try {
     prefill_pair_tp(model_, k, pos, C, n,
                     at_start ? std::optional<std::function_ref<void(uint32_t, uint32_t, uint32_t, bool)>>(before)
@@ -1360,7 +1334,7 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t
   } catch (...) {   // a walk's own error (a missing binary, a shape check): release what waits, then throw
     P.release();
     for (auto& dv : P.dev) dv->cx.wait_for(tmo);
-    q().broken = true;
+    break_runs();
     throw;
   }
   for (uint32_t r = 0; r < 2; ++r)
@@ -1368,6 +1342,7 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t
       P.release();
       P.dev[1 - r]->cx.wait_for(tmo);
       P.dev[r]->cx.wait_for(tmo);
+      break_runs();
       fail("card " + std::to_string(r) + "'s prefill of " + std::to_string(K) + " runs (" + std::to_string(total) +
            " rows) did not finish within " + std::to_string(opt_.timeout_ms) + " ms");
     }
@@ -1426,6 +1401,13 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t
     q().mtp->hctl.as<Control>()->pos = mp[j].hctl->pos;
     q().mtp->hctl.as<Control>()->n_active = mp[j].hctl->n_active;
   }
+  use(runs[0].slot);   // the passes' failure record is the first run's: read before any run's first id is used
+  for (auto& c : q().cards) c->imm.copy(c->state_host.ptr(), c->state.ptr(), c->state.size());
+  for (uint32_t r = 0; r < 2; ++r)
+    if (const std::string e = crossing_error(*q().cards[r], r, "prompt pass"); !e.empty()) {
+      break_runs();
+      fail(e);
+    }
   std::vector<std::pair<uint32_t, uint32_t>> last_at(K);   // each run's last part: its pass, its last row there
   for (uint32_t h = 0; h < n; ++h)
     for (const Part& t : parts[h]) last_at[t.k] = {h, t.row0 + t.rows - 1};
@@ -1436,7 +1418,7 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t
     if (q().ple) q().ple->note(base[kk], in.ids, in.n);
     const uint32_t end = base[kk] + in.n;
     if (in.last) {
-      pass_heads_.push_back({in.slot, last_at[kk].first, last_at[kk].second, end});
+      pass_heads_.push_back({in.slot, last_at[kk].first, last_at[kk].second, end, fill[last_at[kk].first]});
     } else {   // where prefill()'s head leaves the request
       for (auto& c : q().cards) {
         c->ctl->pos = end;
@@ -1481,7 +1463,7 @@ void Qwen4ExpTpEngine::prefill_head(uint32_t slot) {
     // with the MTP head its pass left the run's last R row in the head's hh row 0
     const void* R_last = q().mtp && r == 1 ? q().mtp->hh_row(0) : nullptr;
     prefill_head_tp(D.cx, D.kc, D.s, model_, model_.parts[r], q().cards[r]->buffers, h.row, t.fold[last_slot], t.rows,
-                    r, q().cards[r]->desc, t.H, t.inj, R_last);
+                    r, q().cards[r]->desc, t.H, t.inj, R_last, tp_i8_sums(model_.desc, h.rows));
   }
   for (uint32_t r = 0; r < 2; ++r)
     if (!P.dev[r]->cx.wait_for(P.timeout_ns)) {
@@ -1494,6 +1476,7 @@ void Qwen4ExpTpEngine::prefill_head(uint32_t slot) {
     c->imm.copy(c->ctl_host.ptr(), c->buffers.control.ptr(), sizeof(Control));
     c->imm.copy(c->state_host.ptr(), c->state.ptr(), c->state.size());
   }
+  check_crossings("prompt head");
   merge_heads();
   if (pass_heads_.empty())
     for (auto& D : P.dev)

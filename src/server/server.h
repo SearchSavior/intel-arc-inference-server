@@ -16,6 +16,7 @@
 #include "server/grammar.h"
 #include "server/images.h"
 #include "server/loop_guard.h"
+#include "server/lookup_in_dflash.h"
 #include "server/metrics.h"
 #include "server/openai.h"
 #include "server/prefix_cache.h"
@@ -29,6 +30,8 @@ struct Response;
 }  // namespace httplib
 
 namespace server {
+
+class ApiKeys;
 
 // POST /v1/control/reconfigure (docs/17-running-models.md): b70-serve's settings switched on the loaded model. The
 // reply lists every key of the request as applied (the flag without "--", the old and the new value) or refused (why).
@@ -74,9 +77,9 @@ struct Options {
   // --request-timeout S: a request still running S seconds after it arrived (its wait in the queue counted) stops and
   // answers with the output it has, finish_reason "timeout" (the Messages API's stop_reason max_tokens). 0: no limit.
   double request_timeout_s = 0;
-  // --api-key / B70_API_KEY (server/api_key.h): a request that sends a key with another value gets 401; one that sends
-  // none is served. Empty: nothing checked. Never printed.
-  std::string api_key;
+  // --api-key / B70_API_KEY or --api-keys / B70_API_KEYS_FILE (server/api_key.h): a request that sends another key or
+  // none gets 401; a named key's limits refuse with 429. Null: nothing checked.
+  std::shared_ptr<ApiKeys> api_keys;
   bool tcp_nodelay = true;
   std::vector<uint32_t> eos_ids;
   // the model's chat format (template variables, reasoning tags, tool-call syntax);
@@ -108,7 +111,7 @@ struct Options {
   bool recompute_answers = false;
   // `--spec mtp`: with an MTP engine (mtp_k() > 0), choose each iteration's K
   // per request (server::AdaptiveK, K <= min(mtp_adaptive.max_k, mtp_k())). Off: every
-  // iteration drafts mtp_k(), as before.
+  // iteration drafts mtp_k().
   bool mtp_auto = false;
   AdaptiveKOptions mtp_adaptive;
   // external drafts: prompt-lookup speculative decoding. Each iteration's drafts
@@ -133,6 +136,11 @@ struct Options {
   // only DFlash iterations feed). Through EngineIface::step_drafts_or_many; needs an engine with mtp_k() > 0 and
   // dflash_window() > 0, and not spec_lookup - the Server constructor refuses anything else. Off: nothing here runs.
   bool spec_dflash_lookup = false;
+  // ... the ids ENTER needs until the request has copied a passage (LookupInDFlashOptions::first_match), and under the
+  // scheduler whether a request's copy is priced against its drafter's drafts and dealt rows by its own odds
+  // (SchedulerOptions::dflash_lookup_deal)
+  uint32_t spec_dflash_first_match = LookupInDFlash::kEnterMatch;
+  bool spec_dflash_deal = false;
   // under `--spec auto` / `mtp`: prompt lookup inside MTP. spec_dflash_lookup's policy
   // with no window (the head attends to the whole context: any earlier source counts) and K up to mtp_k(); without
   // lookup drafts the iteration is an MTP one - the per-step draft choice (server::StepK) for greedy requests where
@@ -220,7 +228,7 @@ class Server {
   // cli::ReplicaEngine - one engine per card) every request goes through server::Scheduler: up to slots() at once,
   // each granted a slot, its prefix cache per slot (PrefixSlots over the one host store), --prefix-split-last,
   // MTP / prompt lookup per request, the request log, a client disconnect cancelling its request. `deps.engine`
-  // is then not driven (only its properties are read). Null, or one slot: today's serial server, unchanged.
+  // is then not driven (only its properties are read). Null, or one slot: the serial server.
   Server(Deps deps, Options opts, BatchEngineIface* batch = nullptr);
   ~Server();
 
@@ -229,6 +237,8 @@ class Server {
   // Cancels every request (each stops at its next decode step or prompt chunk; work already on a card finishes),
   // stops listening and waits for the request threads. Not for a signal handler: b70-serve calls it from a thread.
   void stop();
+  // After a card fault (common/card_fault.h): the same stop, each request ended with the fault as its error.
+  void fault();
   int bound_port() const;
 
  private:
@@ -244,6 +254,7 @@ class Server {
     // A Messages API request: the generated ids when the first output after the reasoning came (0: none came) - its
     // thinking block is signed over them, streamed or not.
     size_t reasoning_end = 0;
+    uint32_t open_calls = 0;   // the tool calls its open reasoning ended in (server/toolcall.h)
     double t_first_token = 0;
     double t_reasoning_end = 0;   // chat: when the last id whose text was reasoning came (usage.reasoning_tokens)
     // The serial path's host stages (steady seconds, 0 on the scheduler path): generate() entered, the template
@@ -379,22 +390,29 @@ class Server {
   // engine error, or `gone`: cancelled before its prefill).
   void meter(const Request& r, double t_start, const Outcome& outcome);
   void meter_failed(const Request& r, double t_start, bool gone, const char* error);
+  // A card that stays full: three text requests in a row fail, the driver refused memory in each (l0::Error's count), each
+  // started after the one before had failed, none succeeds in between - the process ends (common/card_fault.h).
+  void note_failed(const Request& r, double t_start);
+  void note_done();
   // --otlp-traces-endpoint: the request's spans to the exporter - the request (its parent the traceparent header's),
   // and below it the queue wait, the prompt pass and the decode, from the times `q` holds; a failed request (null
   // `outcome`) is its request span alone, its status the error.
   void trace(const Request& r, const Metrics::Request& q, const Outcome* outcome, const char* error);
-  // The loop guard's and the thinking budget's lines for the request `id`.
+  // The loop guard's and the thinking budget's lines for the request `id`, and the one of its calls in open thinking.
   static void log_guard(const std::string& id, const Outcome& outcome);
   // The ids of the model's close-of-reasoning text, tokenised once on first use (GuardTags::close_text).
   const std::vector<uint32_t>& guard_close_ids(const std::string& close_text);
+  // The ids of a chat prompt's start that are its system prompt and tools (SystemEnd); 0 for a completion.
+  uint32_t system_ids(const Request& r, const std::string& prompt, const std::vector<uint32_t>& ids);
   // The request's sampling with the server-side penalties (with_loop_default: the model's loop default for the
   // prompt's mode unless the override names presence_penalty), the tool-call markers set in `seen` for the exemption.
   Sampling request_sampling(const Request& r, const std::string& prompt, SeenIds& seen);
   // The guard of one chat request (null when neither the loop guard nor a budget applies to it).
   std::unique_ptr<LoopGuard> make_guard(const Request& r, const std::string& prompt) const;
   // tool_choice (Request::ToolChoice) on one chat request's text rules and sampling: none's call markers banned from
-  // the first id, required's or a named tool's ToolOpener set. Where a ban may apply, a greedy request on an engine
-  // that redraws banned ids (`redraws`) keeps `s` and gets TextRouter::masked; any other samples on the host.
+  // the first id and its calls in open thinking left as reasoning, required's or a named tool's ToolOpener set. Where a
+  // ban may apply, a greedy request on an engine that redraws banned ids (`redraws`) keeps `s` and gets
+  // TextRouter::masked; any other samples on the host.
   void tool_choice_setup(const Request& r, const std::string& prompt, TextRouter& text, Sampling& s, bool redraws);
   // Structured output (server/structured_output.h): the request's grammar over its output (null: it asks for none),
   // compiled once a spec and kept; `prompt` says whether the output opens in the reasoning. Throws BadRequest.

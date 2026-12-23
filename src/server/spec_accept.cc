@@ -1,5 +1,6 @@
 #include "server/spec_accept.h"
 
+#include "common/round_parts.h"
 #include "server/grammar.h"
 
 #include <algorithm>
@@ -22,6 +23,14 @@ double FilteredProbs::prob(uint32_t id) const {
 }
 
 namespace {
+// The model's logit transform (Sampling's multiplier and softcap, fp32): monotone, so an order by the raw logits is the
+// transformed order. Unset (1, 0): the raw logit.
+float shaped(float z, const Sampling& s) {
+  if (s.softcap <= 0.0f && s.logit_mult == 1.0f) return z;
+  const float x = z * s.logit_mult;
+  return s.softcap > 0.0f ? s.softcap * std::tanh(x / s.softcap) : x;
+}
+
 // HF's repetition penalty on one logit: the whole row's and the candidates' operation.
 float repeated(float l, float penalty) { return l < 0 ? l * penalty : l / penalty; }
 
@@ -31,21 +40,12 @@ void weigh(FilteredProbs& f, const std::vector<float>& z_raw, const Sampling& s)
   std::vector<uint32_t>& idx = f.ids;
   const uint32_t k = static_cast<uint32_t>(idx.size());
   const float temperature = s.temperature > 0.0f ? s.temperature : 1.0f;
-  // the model's logit transform (Sampling's multiplier and softcap, fp32) on the k candidates only - it
-  // is monotone, so the top-k / top-p order by the raw logits is the transformed order. Unset (1, 0): the raw logits,
-  // exactly as before.
-  const bool shaped = s.softcap > 0.0f || s.logit_mult != 1.0f;
-  const auto shape = [&s](float z) {
-    const float x = z * s.logit_mult;
-    return s.softcap > 0.0f ? s.softcap * std::tanh(x / s.softcap) : x;
-  };
-  const float top_logit = shaped ? shape(z_raw[0]) : z_raw[0];
+  const float top_logit = shaped(z_raw[0], s);
   std::vector<double>& probs = f.probs;
   probs.resize(k);
   double sum = 0.0;
   for (uint32_t i = 0; i < k; ++i) {
-    const float z = shaped ? shape(z_raw[i]) : z_raw[i];
-    probs[i] = std::exp(static_cast<double>((z - top_logit) / temperature));
+    probs[i] = std::exp(static_cast<double>((shaped(z_raw[i], s) - top_logit) / temperature));
     sum += probs[i];
   }
   for (double& p : probs) p /= sum;
@@ -255,6 +255,25 @@ FilteredProbs filter_values(const uint32_t* ids, const float* logits, uint32_t c
   weigh(f, z, s);
   return f;
 }
+
+// The row from the `ids` above `bound` alone, fewer than its top-k, where top-p's cut is certain: each of the `missing`
+// ids has a logit at most `bound`, so together they add at most missing x exp((bound - top) / temperature) to the
+// softmax's sum (nothing once min_p drops an id at the bound), and the cut stands at the same id with that much more.
+// The kept ids are filter_probs', their probabilities up to one factor (FilteredProbs::scaled). std::nullopt: the
+// missing ids could move the cut.
+std::optional<FilteredProbs> certain_cut(const std::vector<uint32_t>& ids, const std::vector<float>& logits,
+                                         float bound, uint32_t missing, uint32_t vocab_used, const Sampling& s) {
+  if (ids.empty()) return std::nullopt;
+  const float temperature = s.temperature > 0.0f ? s.temperature : 1.0f;
+  const float top = shaped(*std::ranges::max_element(logits), s);
+  const double at_bound = std::exp(static_cast<double>((shaped(bound, s) - top) / temperature));
+  const double rest = at_bound < static_cast<double>(s.min_p) ? 0.0 : missing * at_bound;
+  FilteredProbs f = filter_values(ids.data(), logits.data(), static_cast<uint32_t>(ids.size()), vocab_used, s, true);
+  // probs[0] = 1 / the sum of the known weights, the top's being 1; the slack is far above the sums' rounding
+  if (f.mass < static_cast<double>(s.top_p) * (1.0 + rest * f.probs[0]) + 1e-9) return std::nullopt;
+  f.scaled = true;
+  return f;
+}
 }  // namespace
 
 FilteredProbs filter_top(const uint32_t* ids, const float* logits, uint32_t c, uint32_t vocab_used,
@@ -338,6 +357,7 @@ std::span<const uint32_t> row_tail(std::span<const uint32_t> history, uint32_t i
 }  // namespace
 
 AcceptResult accept_greedy(const uint32_t* verify_argmax, const uint32_t* drafts, uint32_t k) {
+  common::round_accept();
   uint32_t j = 0;
   while (j < k && drafts[j] == verify_argmax[j]) ++j;
   return {j, verify_argmax[j]};
@@ -412,25 +432,27 @@ std::optional<FilteredProbs> filter_top_penalised(const TopRows& p, uint32_t i, 
   }
   const uint32_t k = std::min(s.top_k, vocab_used);
   if (!mask) {
-    uint32_t above = 0;
+    std::vector<uint32_t> above_ids;
+    std::vector<float> above;
     for (uint32_t c = 0; c < p.c; ++c)
-      if (ids[c] < vocab_used && pen[c] > bound) ++above;
-    if (!every && above < k) return std::nullopt;
+      if (ids[c] < vocab_used && pen[c] > bound) above_ids.push_back(ids[c]), above.push_back(pen[c]);
+    if (!every && above.size() < k)
+      return certain_cut(above_ids, above, bound, k - static_cast<uint32_t>(above.size()), vocab_used, s);
     return filter_values(ids, pen.data(), p.c, vocab_used, s);
   }
-  std::vector<uint32_t> kept_ids;
-  std::vector<float> kept;
-  uint32_t above = 0;
+  std::vector<uint32_t> kept_ids, above_ids;
+  std::vector<float> kept, above;
   for (uint32_t c = 0; c < p.c; ++c) {
     if (ids[c] >= vocab_used || !mask->allows(ids[c])) continue;
     kept_ids.push_back(ids[c]);
     kept.push_back(values[c]);
-    if (values[c] > bound) ++above;
+    if (values[c] > bound) above_ids.push_back(ids[c]), above.push_back(values[c]);
   }
   bool fewer = every;
-  if (!every && above < k) {
-    // fewer than top-k allowed above the bound: the candidates still decide the row when they hold every id the
-    // grammar allows (a key's or an enum's few)
+  if (!every && above.size() < k) {
+    // fewer than top-k allowed above the bound: the candidates still decide the row when top-p cuts among them whatever
+    // the others are, or when they hold every id the grammar allows (a key's or an enum's few)
+    if (auto f = certain_cut(above_ids, above, bound, k - static_cast<uint32_t>(above.size()), vocab_used, s)) return f;
     const std::vector<uint64_t>& bits = mask->bits();
     uint32_t outside = 0;
     for (size_t w = 0; w < bits.size() && outside == 0; ++w)
@@ -459,16 +481,19 @@ FilteredProbs top_row(const TopRows& p, uint32_t i, uint32_t vocab_used, const S
 
 AcceptResult accept_sampled(const float* p_rows, const uint32_t* drafts, uint32_t k, uint32_t vocab_used,
                             size_t row_stride, const Sampling& s, Noise n, std::span<const uint32_t> history) {
+  common::round_accept();
   return sampled_rule(full_rows(p_rows, vocab_used, row_stride, s, history), drafts, k, n);
 }
 
 AcceptResult accept_sampled(const TopRows& p, const uint32_t* drafts, uint32_t k, uint32_t vocab_used,
                             const Sampling& s, Noise n) {
+  common::round_accept();
   return sampled_rule(top_rows(p, vocab_used, s), drafts, k, n);
 }
 
 AcceptResult accept_sampled(const TopRows& p, const uint32_t* drafts, uint32_t k, uint32_t vocab_used,
                             const Sampling& s, Noise n, std::span<const uint32_t> history, WholeRow whole) {
+  common::round_accept();
   return sampled_rule([&](uint32_t i) { return top_row(p, i, vocab_used, s, row_tail(history, i), whole); }, drafts,
                       k, n);
 }
@@ -546,6 +571,7 @@ TreeAcceptResult sampled_tree_rule(const P& p_row, uint32_t rows, const uint8_t*
 
 TreeAcceptResult accept_sampled_tree(const float* p_rows, uint32_t rows, const uint8_t* parent, const uint32_t* id,
                                      uint32_t vocab_used, size_t row_stride, const Sampling& s, Noise n, uint32_t x) {
+  common::round_accept();
   return sampled_tree_rule(
       [&](uint32_t r, const std::vector<uint8_t>& path) {
         const bool tailed = s.penalised() || s.grammar;
@@ -560,12 +586,14 @@ TreeAcceptResult accept_sampled_tree(const float* p_rows, uint32_t rows, const u
 
 TreeAcceptResult accept_sampled_tree(const TopRows& p, uint32_t rows, const uint8_t* parent, const uint32_t* id,
                                      uint32_t vocab_used, const Sampling& s, Noise n) {
+  common::round_accept();
   const auto row = top_rows(p, vocab_used, s);
   return sampled_tree_rule([&](uint32_t r, const std::vector<uint8_t>&) { return row(r); }, rows, parent, id, n);
 }
 
 TreeAcceptResult accept_sampled_tree(const TopRows& p, uint32_t rows, const uint8_t* parent, const uint32_t* id,
                                      uint32_t vocab_used, const Sampling& s, Noise n, uint32_t x, WholeRow whole) {
+  common::round_accept();
   return sampled_tree_rule(
       [&](uint32_t r, const std::vector<uint8_t>& path) {
         std::vector<uint32_t> tail{x};

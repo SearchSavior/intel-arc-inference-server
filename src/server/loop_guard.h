@@ -58,8 +58,8 @@ GuardTags guard_tags(const ChatFormat& format, const std::string& prompt);
 inline constexpr uint32_t kLoopMinPeriod = 16, kLoopMaxPeriod = 256, kLoopRepeats = 3;
 
 // Longer verbatim cycles, up to kLoopLongMaxPeriod ids: a model that drafts a whole file and its deliberation in the
-// reasoning can write the same 2,743 ids eleven times over (a 32k-id greedy reasoning of Qwen4-35B-A3B at 55k of
-// context), far past a counter per period. Each id's last kLoopWindow ids are hashed; the window's previous end, when
+// reasoning can write the same few thousand ids many times over, far past a counter per period. Each id's last
+// kLoopWindow ids are hashed; the window's previous end, when
 // more than kLoopMaxPeriod and at most kLoopLongMaxPeriod ids back and its ids equal, is a candidate period, followed
 // id by id while the ids keep equal to the ones that far back. One hash and one map lookup an id.
 inline constexpr uint32_t kLoopWindow = 32, kLoopLongMaxPeriod = 16384;

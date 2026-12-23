@@ -38,6 +38,15 @@ std::vector<std::vector<bool>> full_peer(uint32_t n) {
 }  // namespace
 
 int main() {
+  // 0. A D270 runs its own kernel build only; every card id of the D270's in the table is one.
+  for (const cli::CardModel& m : cli::kCardModels) {
+    const bool d270 = std::string(m.name) == "Intel D270";
+    CHECK(l0::is_d270(m.device_id) == d270);
+    CHECK(l0::runs_build(m.device_id, "cri"));
+    CHECK(l0::runs_build(m.device_id, "bmg-g31") == !d270);
+    CHECK(l0::runs_build(m.device_id, "unknown") == !d270);
+  }
+
   // 1. Switch-local 4-card topology: {0,2} and {1,3} share fast switches (24 GB/s) vs slow root complex (11 GB/s).
   {
     const auto gpus = std::vector<l0::GpuInfo>(4, make_b70());

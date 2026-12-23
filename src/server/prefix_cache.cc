@@ -11,6 +11,8 @@
 #include <string>
 #include <utility>
 
+#include "runtime/prefill_chunks.h"
+
 namespace server {
 
 struct PrefixCache::Entry {
@@ -373,6 +375,25 @@ void PrefixCache::unkeep(uint64_t handle) {
   if (it == kept_.end()) return;
   for (Entry* e : it->second) --e->pins;
   kept_.erase(it);
+}
+
+bool PrefixCache::used(const std::vector<uint32_t>& ids, uint32_t end) {
+  if (end == 0) return false;
+  const uint64_t h = hash(end, ids.data(), end);
+  const bool known = std::erase(systems_, h) != 0;
+  systems_.push_front(h);
+  if (systems_.size() > kSystems) systems_.pop_back();
+  Entry* node = root_.get();
+  while (node->end + block_ <= end) {
+    Entry* b = find_block(node, ids.data() + node->end);
+    if (b == nullptr) return known;
+    node = b;
+  }
+  if (Entry* s = find_snap(node, ids.data() + node->end, end); s != nullptr && s->ready) {
+    s->lru = ++clock_;
+    touch(s);
+  }
+  return known;
 }
 
 PrefixCache::Plan PrefixCache::plan(const std::vector<uint32_t>& prompt,
@@ -812,7 +833,7 @@ void PrefixSession::fail() {
 
 PrefixSession::Report PrefixSession::begin(const std::vector<uint32_t>& prompt, bool split_last,
                                            bool defer_prompt_end, const std::function<bool()>& cancelled,
-                                           const std::vector<uint32_t>* keys) {
+                                           const std::vector<uint32_t>* keys, uint32_t system) {
   Report r;
   const std::vector<uint32_t>& key = keys ? *keys : prompt;
   if (!cache_) {
@@ -833,6 +854,9 @@ PrefixSession::Report PrefixSession::begin(const std::vector<uint32_t>& prompt, 
           ? cache_->plan(key, std::vector<uint32_t>(resident_.begin(), resident_.begin() + pass_end_), valid_,
                          !split_last, false)
           : cache_->plan(key, resident_, valid_, !split_last, continues);
+  const uint32_t block = cache_->block(), grid = cache_->grid();
+  const uint32_t system_end = runtime::system_end_point(system, block, grid);
+  const bool again = cache_->used(key, system_end);   // an earlier chat had this system prompt and these tools
   r.plan_ms = ms_since(t_plan);
   valid_ = false;
   store_ms_ = 0;
@@ -865,7 +889,12 @@ PrefixSession::Report PrefixSession::begin(const std::vector<uint32_t>& prompt, 
       prefill_end_ = end;
       cancelled_at_ = 0;
       cache_->hold_writes(true);
-      engine_.prefill(std::vector<uint32_t>(prompt.begin() + plan.restart, prompt.begin() + end));
+      uint32_t from = plan.restart;
+      if (const uint32_t at = again ? runtime::system_point(system_end, from, end, block, grid) : 0; at != 0) {
+        engine_.prefill_part(std::vector<uint32_t>(prompt.begin() + from, prompt.begin() + at));
+        from = at;
+      }
+      engine_.prefill(std::vector<uint32_t>(prompt.begin() + from, prompt.begin() + end));
       cache_->hold_writes(false);
       defer_ = false;
       split_ = false;

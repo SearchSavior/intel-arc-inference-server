@@ -241,7 +241,7 @@ void test_beats_per_request() {
 
 // Qwen4-35B-A3B tp's verify by rows at 4,096 positions (ms; the 4-row list, every row the plain step's arithmetic,
 // dearer than the 5-row one): three sure drafts and an unsure fourth verify four on the 5-row list. Pricing each width
-// at least as the narrower ones (the earlier price) verified three, on the 4-row list.
+// at least as the narrower ones would verify three, on the 4-row list.
 void test_dflash_stop() {
   MtpCost c;
   c.verify = {6.27, 7.64, 9.21, 10.13, 9.51, 10.15, 11.13, 11.74};

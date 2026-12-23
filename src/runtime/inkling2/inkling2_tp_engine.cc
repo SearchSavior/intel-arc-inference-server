@@ -7,7 +7,9 @@
 #include <string>
 #include <utility>
 
+#include "common/round_parts.h"
 #include "runtime/dflash/dflash_control.h"
+#include "runtime/prefill/tp_i8_sums.h"
 #include "runtime/tp_protocol.h"
 
 namespace runtime::inkling2 {
@@ -36,7 +38,7 @@ TpEngine::TpEngine(l0::Context& card0, l0::Context& card1, const loader::Inkling
 TpEngine::TpEngine(l0::Context& card0, l0::Context& card1, const loader::Inkling2Checkpoint& checkpoint,
                    uint32_t max_len, const PoolShape& pool, bool draft, uint32_t prefill_rows, bool kv8,
                    bool int8_pass, uint32_t timeout_ms, uint32_t prefill_timeout_ms)
-    : prefill_rows_(prefill_rows), timeout_ns_(uint64_t(timeout_ms) * 1000000),
+    : prefill_rows_(prefill_rows), i8_sums_(prefill::tp_i8_sums(int8_pass)), timeout_ns_(uint64_t(timeout_ms) * 1000000),
       prefill_timeout_ns_(uint64_t(prefill_timeout_ms) * 1000000), pool_(pool) {
   if (card1.handle() != card0.handle())
     throw std::invalid_argument("Inkling tp: card 1 is not a view of card 0's Level Zero context");
@@ -146,6 +148,7 @@ std::vector<uint32_t> TpEngine::page_table(uint32_t card) const {
 }
 
 std::span<const uint32_t> TpEngine::verify_rows(std::span<const RowRun> runs) {
+  common::round_verify();
   if (broken_) throw std::runtime_error("Inkling tp: an all-reduce failed earlier; reset every request first");
   for (auto& e : cards_) e->flush_rows();
   // every run's pages on both cards in pairs before either card's row step (a pool that cannot cover a run leaves
@@ -215,14 +218,24 @@ void TpEngine::run(std::array<l0::CmdList*, 2> lists, const char* what) {
   const auto submit = [&](uint32_t r) {
     if (int(r) != drop) cards_[r]->queue_.execute(*lists[r], fences_[r].get());
   };
+  // both joined before a refused submit fails the step (the side's task reads this frame's references)
+  std::array<std::string, 2> refused;
   side_.start([&] { submit(1); });
   try {
     submit(0);
-  } catch (...) {
-    side_.join();   // its task reads this frame's references
-    throw;
+  } catch (const std::exception& e) {
+    refused[0] = e.what();
   }
-  side_.join();
+  try {
+    side_.join();
+  } catch (const std::exception& e) {
+    refused[1] = e.what();
+  }
+  for (uint32_t r = 0; r < 2; ++r)
+    if (!refused[r].empty()) {   // the other card's list ends within its bound
+      if (refused[1 - r].empty() && int(1 - r) != drop) fences_[1 - r]->wait_for(timeout_ns_);
+      fail(std::string(what) + " on card " + std::to_string(r) + ": " + refused[r]);
+    }
   for (uint32_t r = 0; r < 2; ++r)
     if (int(r) != drop && !fences_[r]->wait_for(timeout_ns_))
       fail(std::string(what) + " on card " + std::to_string(r) + " did not finish within " +
@@ -231,6 +244,7 @@ void TpEngine::run(std::array<l0::CmdList*, 2> lists, const char* what) {
 }
 
 std::span<const uint32_t> TpEngine::verify(std::span<const uint32_t> ids) {
+  common::round_verify();
   if (pending()) throw std::logic_error("Commit pending Inkling rows before verifying again");
   if (ids.empty() || ids.size() > kRows || ids.size() > max_len() - position())
     throw std::invalid_argument("Inkling input rows exceed the context or verify width");
@@ -242,7 +256,7 @@ std::span<const uint32_t> TpEngine::verify(std::span<const uint32_t> ids) {
     Engine& e = *cards_[r];
     auto& list = target(r, m);
     if (list) continue;
-    list = std::make_unique<l0::CmdList>(l0::CmdList::regular(e.ctx_));
+    list = std::make_unique<l0::CmdList>(Engine::verify_list(e.ctx_, m));
     const auto first = e.kernels_.size();
     e.record_target(*list, m);
     if (m == 1) e.record_commit(*list, m, 1);
@@ -267,6 +281,7 @@ std::span<const uint32_t> TpEngine::verify(std::span<const uint32_t> ids) {
 }
 
 void TpEngine::commit(uint32_t rows) {
+  const common::RoundCommit commit_part;
   const uint32_t m = pending();
   if (rows == 0 || rows > m) throw std::invalid_argument("Inkling commit must consume a prefix of the pending rows");
   if (lead().row_run_ >= 0) {   // its run of a row step: the count, committed with every run's at the next call
@@ -278,7 +293,7 @@ void TpEngine::commit(uint32_t rows) {
       Engine& e = *cards_[r];
       auto& list = commit_list(r, m, rows);
       if (list) continue;
-      list = std::make_unique<l0::CmdList>(l0::CmdList::regular(e.ctx_));
+      list = std::make_unique<l0::CmdList>(Engine::verify_list(e.ctx_, m));
       const auto first = e.kernels_.size();
       e.record_commit(*list, m, rows);
       e.commit_launches_[m - 1][rows - 1] = e.kernels_.size() - first;
@@ -328,10 +343,15 @@ std::span<const uint32_t> TpEngine::propose(uint32_t anchor, uint32_t count, flo
 
 void TpEngine::draft_rows(std::span<const DraftRun> runs) {
   prepare(0, "draft_rows");
-  std::array<l0::CmdList*, 2> lists{};
-  for (uint32_t r = 0; r < 2; ++r)
-    lists[r] = &cards_[r]->draft_rows_list(runs, [&, r](l0::CmdList& l) { close(l, r); });
-  run(lists, "a batched draft pass");
+  std::array<std::vector<DraftRun>, kDraftGroups> by;   // a pass a group (Engine::draft_rows)
+  for (const DraftRun& d : runs) by.at(lead().draft_group(d.slot)).push_back(d);
+  for (const std::vector<DraftRun>& g : by) {
+    if (g.empty()) continue;
+    std::array<l0::CmdList*, 2> lists{};
+    for (uint32_t r = 0; r < 2; ++r)
+      lists[r] = &cards_[r]->draft_rows_list(g, [&, r](l0::CmdList& l) { close(l, r); });
+    run(lists, "a batched draft pass");
+  }
   const Engine::KeepSelected keep0{*cards_[0], selected()}, keep1{*cards_[1], selected()};
   for (const DraftRun& d : runs) {
     for (auto& e : cards_) e->select(d.slot);
@@ -389,7 +409,7 @@ uint32_t TpEngine::step_drafted(uint32_t anchor, uint32_t max_drafts, std::vecto
       Engine& e = *cards_[r];
       auto& list = e.rounds_[k - 1];
       if (list) continue;
-      list = std::make_unique<l0::CmdList>(l0::CmdList::regular(e.ctx_));
+      list = std::make_unique<l0::CmdList>(l0::CmdList::regular(e.ctx_));   // in order, as one card's drafted round
       e.record_step_inputs(*list);
       e.record_draft(*list);
       e.record_target(*list, k + 1, true);
@@ -429,6 +449,7 @@ uint32_t TpEngine::step_drafted(uint32_t anchor, uint32_t max_drafts, std::vecto
 }
 
 uint32_t TpEngine::append(uint32_t token) {
+  common::round_verify();
   if (pending()) throw std::logic_error("Commit pending Inkling rows before appending");
   if (position() >= max_len()) throw std::invalid_argument("Inkling input rows exceed the context");
   if (token >= D::vocab) throw std::invalid_argument("An Inkling input token is outside its embedding table");
@@ -437,7 +458,7 @@ uint32_t TpEngine::append(uint32_t token) {
     Engine& e = *cards_[r];
     auto& list = e.plain_;
     if (list) continue;
-    list = std::make_unique<l0::CmdList>(l0::CmdList::regular(e.ctx_));
+    list = std::make_unique<l0::CmdList>(l0::CmdList::regular_grouped(e.ctx_));
     e.record_step_inputs(*list);
     e.record_target(*list, 1, true);
     e.record_commit(*list, 1, 1);
@@ -501,12 +522,14 @@ size_t TpEngine::kv_bytes(uint32_t positions) const {
   return n;
 }
 
+void TpEngine::snap_beside_wait() {
+  for (auto& e : cards_) e->snap_beside_wait();
+}
+
 void TpEngine::save_state(void* host) {
   prepare(0, "save_state");
   for (auto& e : cards_) e->queue_.synchronize();
   // The copy engines, as Engine::save_state's (the rings' device-to-host runs at ~2/3 of the compute engine's time).
-  std::array<l0::CmdList, 2> lists{l0::CmdList::immediate_copy(cards_[0]->ctx_),
-                                   l0::CmdList::immediate_copy(cards_[1]->ctx_)};
   auto* h = static_cast<std::byte*>(host);
   const uint32_t pos = shadow_ >= 0 ? shadow_pos_ : position();
   in_host_order({lead().state_runs(pos), cards_[1]->state_runs(pos)}, false,
@@ -521,10 +544,10 @@ void TpEngine::save_state(void* host) {
                            e.shadow_image(t) + r.offset - part;
                   }
                   if (r.zero) std::memset(h, 0, r.bytes);   // positions before 0: never read
-                  else lists[c].copy(h, from, r.bytes);
+                  else cards_[c]->snap_end().copy(h, from, r.bytes);
                   h += r.bytes;
                 });
-  for (auto& l : lists) l.host_synchronize();
+  if (!snap_beside_) snap_beside_wait();
 }
 
 void TpEngine::load_state(const void* host, uint32_t pos) {
@@ -556,7 +579,6 @@ void TpEngine::save_kv(uint32_t begin, uint32_t end, void* host) {
   // Inside a mid-prompt hook the positions are final: the copies run on each card's copy engine beside the next
   // chunks (Engine::kv_store_) and are joined at the prompt's end.
   std::array<l0::CmdList*, 2> lists{};
-  std::array<std::optional<l0::CmdList>, 2> own;
   for (uint32_t c = 0; c < 2; ++c) {
     Engine& e = *cards_[c];
     if (overlap_kv_) {
@@ -564,7 +586,7 @@ void TpEngine::save_kv(uint32_t begin, uint32_t end, void* host) {
       lists[c] = e.kv_store_.get();
     } else {
       e.queue_.synchronize();
-      lists[c] = &own[c].emplace(l0::CmdList::immediate_async(e.ctx_));
+      lists[c] = &e.snap_end();
     }
   }
   auto* h = static_cast<std::byte*>(host);
@@ -573,8 +595,7 @@ void TpEngine::save_kv(uint32_t begin, uint32_t end, void* host) {
                   lists[c]->copy(h, static_cast<const std::byte*>(r.mem->ptr()) + r.offset, r.bytes);
                   h += r.bytes;
                 });
-  if (!overlap_kv_)
-    for (auto& l : lists) l->host_synchronize();
+  if (!overlap_kv_ && !snap_beside_) snap_beside_wait();
 }
 
 void TpEngine::load_kv(uint32_t begin, uint32_t end, const void* host) {

@@ -29,7 +29,7 @@
 //     rows at once (project_wide), or where that is not built at most kernels' 8 rows a replay through the same
 //     projection(pos, n) with taps() refilled per group;
 //   - Engine::reset() calls reset(): the drafter's ring holds no position afterwards (a cold drafter);
-//   - (as ruled there): Engine::save_state / load_state carry the ring - save_ring / load_ring,
+//   - Engine::save_state / load_state carry the ring - save_ring / load_ring,
 //     ring_bytes() of it after the target's state - so a prefix-cache restore resumes the drafter exactly where the
 //     snapshot left it; and key() names the drafter in the prefix store's keys (server::store_root).
 // Everything runs on the Engine's queue. A deferred commit's projection may precede the next draft and verify
@@ -140,7 +140,7 @@ class TapDrafter : public TapSink {
   // a drafter beside n sequence slots (runtime::Engine's): add_sessions(n) gives it a session per slot -
   // its own ring, taps, control block, readback and lists, the weights and scratch shared - and select(q) makes slot q's
   // the one every call above acts on (Engine::select forwards; reset() then zeroes that session only). One session
-  // (never added to) is today's drafter.
+  // (never added to) is the one-request drafter.
   virtual void add_sessions(l0::Context& ctx, uint32_t n) = 0;
   // The same sessions beside a target whose requests take turns, each drafting and verifying its own block
   // (Qwen3.8-Flash-Next): no row lists and no batched draft.
@@ -188,15 +188,20 @@ class TapDrafter : public TapSink {
     (void)runs, (void)at, (void)replay;
     throw std::logic_error("runtime::TapDrafter: this drafter has no batched draft beside this target");
   }
-  // the same split over two cards (split(), after attach_split_rows): `layers` runs the layers' list, then `head` the
-  // head's, each waiting for it
-  virtual void draft_rows_with(const std::vector<DraftRun>& runs, std::function_ref<SlotAt(uint32_t)> at,
-                               std::function_ref<void(l0::CmdList&)> layers,
-                               std::function_ref<void(l0::CmdList&)> head) {
-    (void)runs, (void)at, (void)layers, (void)head;
+  // the same split over two cards (split(), after attach_split_rows): one pass over `runs` written into its row tables
+  // and its pair of lists, `layers` for the drafter's card and `head` for the other, which waits on the device for the
+  // layers' rows - both submitted at once. Two passes of different session groups may be on the cards together (the
+  // second's layers beside the first's head): each group has its own tables and hand-off. split_rows_done(runs) after
+  // both cards' waits: each run drafted its k.
+  struct SplitRows {
+    l0::CmdList *layers = nullptr, *head = nullptr;
+  };
+  virtual SplitRows split_rows(const std::vector<DraftRun>& runs, std::function_ref<SlotAt(uint32_t)> at) {
+    (void)runs, (void)at;
     throw std::logic_error("runtime::TapDrafter: this drafter has no split batched draft");
   }
-  // whether the split draft takes these runs (of both session groups) in one pair of lists (draft_rows_with over all
+  virtual void split_rows_done(const std::vector<DraftRun>& runs) { (void)runs; }
+  // whether the split draft takes these runs (of both session groups) in one pair of lists (split_rows over all
   // of them at once) rather than one pair a group
   virtual bool draft_rows_one_pass(const std::vector<DraftRun>& runs) const {
     (void)runs;
@@ -232,7 +237,6 @@ class TapDrafter : public TapSink {
 // session's taps before its projection.
 class TpTapDrafter {
  public:
-  static constexpr uint32_t kMaxSlots = SlotDims::kMaxTpDflashSeqs;   // a TpEngine's slots beside the drafter
   virtual ~TpTapDrafter() = default;
   virtual TapSink& card(uint32_t r) = 0;
   virtual bool project_wide(uint32_t r, prefill::Context& cx, prefill::KernelCache& kc, PrefillScratch& s,
@@ -242,7 +246,8 @@ class TpTapDrafter {
   virtual const dflash::DFlashDraftOut& readback() const = 0;
   virtual bool samples() const = 0;
   virtual size_t ring_bytes() const = 0;
-  virtual void save_ring(void* host) const = 0;
+  // both cards' halves into one card's layout, appended to each card's list; the caller waits for both
+  virtual void save_ring(std::array<l0::CmdList*, 2> lists, void* host) const = 0;
   virtual void load_ring(const void* host) = 0;
   virtual uint64_t key() const = 0;
   virtual void add_sessions(uint32_t n) = 0;
@@ -264,6 +269,12 @@ class TpTapDrafter {
     uint64_t seed = 0;
   };
   virtual bool batched() const = 0;
+  // the batched lists' group of `slot` (0 or 1: past four slots two groups of lists, four blocks each); one
+  // draft_seqs call takes the runs of one group
+  virtual uint32_t seqs_group(uint32_t slot) const {
+    (void)slot;
+    return 0;
+  }
   virtual std::array<l0::CmdList*, 2> draft_seqs(const std::vector<SeqsRun>& runs) = 0;
   virtual std::array<l0::CmdList*, 2> merge_seqs() = 0;
 };

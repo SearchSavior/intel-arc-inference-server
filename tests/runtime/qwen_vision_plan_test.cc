@@ -2,7 +2,7 @@
 // own planners: cli::served_max_len, served_pool and served_chunk_cap (settle's arithmetic: one card, each --parallel
 // replica card), cli::served_tp_pair (cli::TpPair's: tp, each replica-tp pair), cli::tower_bytes_on (which card or pair
 // runs the tower) and cli::VisionSide::planned_bytes (the tower's bytes at the default --vision-max-pixels). Every
-// combination b70-serve starts - one card 1..4 requests, replica 2..8 (card 0 the odd one), tp 1..8 (4 beside a
+// combination b70-serve starts - one card 1..8 requests, replica 2..16 (card 0 the odd one), tp 1..8 (4 beside a
 // drafter), replica-tp 1..16 on two pairs (8 beside a drafter) x --prefill-backend l0 / l0-int8 (on the int8 cache)
 // x --kv-cache bf16 / int8 x no proposer / MTP / DFlash 2 / DSpine (their int4 exports) x --max-len auto / 32768 /
 // 262144 - is planned with the tower and without:
@@ -265,7 +265,6 @@ int main(int argc, char** argv) {
       for (int proposer = 0; proposer < 4; ++proposer)
         for (const cli::MaxLenArg& length : lengths) {
           const Ask a{backend, kv, proposer, length};
-          const bool drafter = proposer >= 2;
           const std::string len_name = length.is_auto ? "auto" : std::to_string(length.value);
           const auto name = [&](const char* mode, uint32_t n) {
             return std::string(mode) + " " + std::to_string(n) + " request(s), " +
@@ -298,14 +297,12 @@ int main(int argc, char** argv) {
           }
           // tp: the tower on card 0 of the pair
           for (uint32_t n = 1; n <= runtime::SlotDims::kMaxTpSeqs; ++n) {
-            if (drafter && n > runtime::SlotDims::kMaxTpDflashSeqs) continue;
             for (const bool v : {false, true}) two[n][v] = tp_pair(card, a, dr, n, v ? tower : 0);
             compare(t, 2, two[n][0], two[n][1], n, a, tower, tp_pos(n), name("tp", n).c_str());
           }
           // replica-tp: pair 0's first card holds the tower, pair 1 plans the text alone
           for (uint32_t n = 1; n <= 2 * runtime::SlotDims::kMaxTpSeqs; ++n) {
             const uint32_t each = cli::per_pair_requests(n, 2);
-            if (drafter && each > runtime::SlotDims::kMaxTpDflashSeqs) continue;
             const Plan pair0 = tp_pair(card, a, dr, each, cli::tower_bytes_on(0, tower));
             const Plan pair1 = tp_pair(card, a, dr, each, cli::tower_bytes_on(1, tower));
             compare(t, 3, two[each][0], pair0, each, a, tower, tp_pos(each), name("replica-tp pair 0 of", n).c_str());

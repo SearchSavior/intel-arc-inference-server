@@ -183,14 +183,16 @@ const ojson* image_ref(const ojson& part) {
   return nullptr;
 }
 
-// Messages as OpenAI clients send them: content may be null (an assistant turn
-// holding only tool calls) or a list of text and image parts; tool-call arguments arrive as a
+// Messages as OpenAI clients send them: content may be null, or left out of an assistant turn, which reads as null (a
+// turn holding only tool calls), or a list of text and image parts; tool-call arguments arrive as a
 // JSON string and the chat template iterates them as an object (parsed in its own key order, as vLLM's json.loads).
 ojson normalize_message(const ojson& message) {
   ojson out = message;
   // OpenAI's `developer` role is the newer name for `system`; the chat templates know `system` only.
   if (out.at("role") == "developer") out["role"] = "system";
-  const ojson& content = message.at("content");
+  static const ojson kNull;
+  const ojson& content = message.contains("content") ? message.at("content") : kNull;
+  if (content.is_null()) out["content"] = nullptr;
   if (content.is_array()) {
     for (size_t i = 0; i < content.size(); ++i) {
       const ojson& part = content[i];
@@ -396,12 +398,15 @@ Request parse_request(const std::string& body, bool chat, const Sampling& defaul
     const ojson& messages = request.at("messages");
     if (!messages.is_array()) invalid("messages must be an array");
     if (messages.empty()) invalid("messages must not be empty");
-    for (const ojson& message : messages) {
+    for (size_t m = 0; m < messages.size(); ++m) {
+      const ojson& message = messages[m];
       if (!message.is_object()) invalid("messages entries must be objects");
       if (!message.contains("role") || !message.at("role").is_string()) {
         invalid("message role must be a string");
       }
-      if (!message.contains("content")) invalid("content must be a string");
+      if (!message.contains("content") && message.at("role") != "assistant")
+        invalid("messages[" + std::to_string(m) + "]: a message of role '" + message.at("role").get<std::string>() +
+                "' needs content (the key is missing)");
     }
     out.messages = ojson::array();
     for (const ojson& message : messages) out.messages.push_back(normalize_message(message));

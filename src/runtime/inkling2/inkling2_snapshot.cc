@@ -167,12 +167,20 @@ size_t Engine::kv_bytes(uint32_t positions) const {
   return n;
 }
 
+l0::CmdList& Engine::snap_end() {
+  if (!snap_end_) snap_end_ = std::make_unique<l0::CmdList>(l0::CmdList::immediate_copy(ctx_));
+  return *snap_end_;
+}
+
+void Engine::snap_beside_wait() {
+  if (snap_end_) snap_end_->host_synchronize();
+}
+
 void Engine::save_state(void* host) {
   queue_.synchronize();
   if (pool_) flush_rows();
-  // The copy engine: the window rings' device-to-host runs at ~2/3 of the compute engine's time (request-end store
-  // 36 -> 23 ms at 32k).
-  auto list = l0::CmdList::immediate_copy(ctx_);
+  // The copy engine: faster than the compute engine for the window rings' device-to-host runs.
+  l0::CmdList& list = snap_end();
   auto* h = static_cast<std::byte*>(host);
   // inside a mid-prompt hook: the block end's image (record_state_shadow), in the host's layout
   const std::byte* image = shadow_ ? static_cast<const std::byte*>(buffers_.shadow.snapshot_shadow->ptr()) : nullptr;
@@ -183,7 +191,7 @@ void Engine::save_state(void* host) {
     h += r.bytes;
     if (image) image += r.bytes;
   }
-  list.host_synchronize();
+  if (!snap_beside_) list.host_synchronize();
 }
 
 void Engine::load_state(const void* host, uint32_t pos) {
@@ -210,14 +218,13 @@ void Engine::save_kv(uint32_t begin, uint32_t end, void* host) {
   queue_.synchronize();
   if (pool_) flush_rows();
   if (overlap_kv_ && !kv_store_) kv_store_ = std::make_unique<l0::CmdList>(l0::CmdList::immediate_copy(ctx_));
-  auto own = overlap_kv_ ? std::optional<l0::CmdList>{} : std::optional<l0::CmdList>{l0::CmdList::immediate_async(ctx_)};
-  l0::CmdList& list = overlap_kv_ ? *kv_store_ : *own;
+  l0::CmdList& list = overlap_kv_ ? *kv_store_ : snap_end();
   auto* h = static_cast<std::byte*>(host);
   for (const SnapRun& r : kv_runs(begin, end)) {
     list.copy(h, static_cast<const std::byte*>(r.mem->ptr()) + r.offset, r.bytes);
     h += r.bytes;
   }
-  if (!overlap_kv_) list.host_synchronize();
+  if (!overlap_kv_ && !snap_beside_) list.host_synchronize();
 }
 
 void Engine::load_kv(uint32_t begin, uint32_t end, const void* host) {

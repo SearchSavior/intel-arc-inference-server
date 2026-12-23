@@ -50,6 +50,7 @@
 #include <vector>
 
 #include "cli/round_times.h"
+#include "common/round_parts.h"
 #include "runtime/dflash/dflash_control.h"   // DFlashDraftOut: a plain struct
 #include "runtime/prefill_chunks.h"   // kRestoreGrid (header-only)
 #include "server/adaptive_k.h"
@@ -109,6 +110,20 @@ struct Inkling2EngineAdapterT : server::EngineIface {
       prefill_end(eng.prefill(ids, std::min(chunk_, eng.chunk_rows(ids.size()))));
     else
       prefill_end(eng.prefill(ids, chunk_));
+  }
+  void prefill_part(const std::vector<uint32_t>& ids) override {
+    if constexpr (requires { eng.set_prefill_part(true); }) {
+      eng.set_prefill_part(true);
+      try {
+        prefill(ids);
+      } catch (...) {
+        eng.set_prefill_part(false);
+        throw;
+      }
+      eng.set_prefill_part(false);
+    } else {
+      prefill(ids);
+    }
   }
   // prefill()'s bookkeeping around the engine's prompt pass, apart: cli::SlotsEngine runs several requests' chunks as
   // one pass (Engine::prefill_runs) between them; `first` the head's id.
@@ -226,6 +241,7 @@ struct Inkling2EngineAdapterT : server::EngineIface {
 
   void flush_commit() {
     if (!pending_) return;
+    const common::RoundCommit commit_part;
     pending_ = false;
     next_ = unbanned(pending_next_, pending_j_);
     eng.commit(pending_j_ + 1);
@@ -526,8 +542,7 @@ struct Inkling2EngineAdapterT : server::EngineIface {
   uint32_t verified_ = 0;     // the drafts the last step_many verified
   server::LiveCost* live_ = nullptr;   // set_live_costs
   // The selector's probabilities against the drafts kept, by position. The DFlash 2 drafter starts from the
-  // measured per-(position, bin) rates (kDflash2CalibSeed) as its prior at weight 100, not the stated
-  // probability - chosen on the held-out sets by tools/oracle/price_stop.py.
+  // per-(position, bin) rates of kDflash2CalibSeed as its prior at weight 100, not the stated probability.
   server::DraftCalib calib_{server::kDflash2CalibSeed, 100.0};
   bool lookup_;
   bool pending_ = false;      // a run's commit is deferred

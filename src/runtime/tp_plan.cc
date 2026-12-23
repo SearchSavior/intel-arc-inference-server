@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "kernels/dflash_dims.h"
 #include "kernels/kernels.h"
 #include "kernels/prefill/pf_kernels.h"
 #include "kernels/tp_kernels.h"
@@ -140,10 +141,6 @@ MemoryPlan tp_card_plan(const model::ModelDesc& card, model::TpCrossing c, uint3
 
 MemoryPlan tp_plan_pool(const model::ModelDesc& card, model::TpCrossing c, const PoolShape& s, size_t model_bytes,
                         KvCache kv, const PrefillPath& path, bool mtp, const DrafterPlan& drafter) {
-  if (drafter.on() && s.seqs > SlotDims::kMaxTpDflashSeqs)
-    throw std::invalid_argument("runtime::tp_plan_pool: --spec dflash under tp serves up to " +
-                                std::to_string(SlotDims::kMaxTpDflashSeqs) + " requests (" + std::to_string(s.seqs) +
-                                " asked) - use --spec mtp for more");
   const uint32_t positions = static_cast<uint32_t>(s.positions());
   MemoryPlan p = tp_card_plan(card, c, positions, model_bytes, kv, path, mtp, drafter);
   // the drafter reaches one request's cap; the int8 prefill widens one sequence's rows (TpEngine sizes it at the cap)
@@ -167,6 +164,7 @@ MemoryPlan tp_plan_pool(const model::ModelDesc& card, model::TpCrossing c, const
   // the 16- and 32-row lists; beside a drafter its row tables, row taps and batched scratch too
   if (mtp || drafter.on()) p.slot_state += tp_wide_rows_bytes(card, c, s.seqs);
   if (drafter.on()) p.slot_state += drafter.rows;
+  if (drafter.on() && s.seqs > kernels::dflash::kSeqs) p.slot_state += drafter.rows_eight;   // two groups' tables
   if (mtp) {   // every further sequence's hidden rows (may be negative: one sequence's 65 hh rows)
     const int64_t more = int64_t(MtpDims::tp_sizes(positions, card, model::qwen38(), kv, s.seqs).total()) -
                          int64_t(MtpDims::tp_sizes(positions, card, model::qwen38(), kv).total());
@@ -257,8 +255,7 @@ uint32_t tp_chunk_cap_that_fits(const model::ModelDesc& card, model::TpCrossing 
         return false;
     return true;
   };
-  // The int8 pass requantises its weights once a chunk: Qwen3.8 tp 32k 4,156 -> 4,215 t/s and 64k 3,517 -> 3,570 with
-  // 16384-row chunks (8192 rows 4,176 / 3,537) at --max-len 131072, ids equal. A wider chunk is taken while
+  // The int8 pass requantises its weights once a chunk, so its wider chunks are faster. One is taken while
   // kWideSlabRoom stays free on both cards; the bf16 pass keeps 4096.
   if (path.backend == PrefillBackend::L0Int8)
     for (const uint32_t cap : {PrefillScratchDims::kCHuge, PrefillScratchDims::kCLong})

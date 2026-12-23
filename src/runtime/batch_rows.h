@@ -55,8 +55,7 @@ static_assert(sizeof(BatchRowTable) == 1024, "the table is 32 rows of 32 B");
 using RowTable = std::inplace_vector<BatchRow, DecodeScratchDims::kWideRowsM>;
 
 // One slot of a layout: its positions and whether it carries the MTP head's state (the engine's MTP
-// setting holds for every slot of a served layout; the planner's arithmetic below takes it per slot so the
-// alternatives that were ruled out can be priced too).
+// setting holds for every slot of a served layout; the planner's arithmetic below takes it per slot).
 struct SlotSpec {
   uint32_t max_len = 0;
   bool mtp = true;

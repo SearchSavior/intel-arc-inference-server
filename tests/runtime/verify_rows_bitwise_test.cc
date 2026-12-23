@@ -14,7 +14,13 @@
 // 104; random rows), the model loaded with the vision tower (the _MR builds: every list, the tree's included, at the
 // media's rope shift). `kv8` / `l0-int8`: the int8 KV cache, the int8 prompt pass.
 //
-// usage: verify_rows_bitwise_test <target snapshot> <drafter> [--steps N (256)]
+// `--seqs N` (2..8): in place of the one-request engine, N slots on one KV page pool (each up to 8192), each holding
+// the prompt - the reference slot 0's own plain steps (a pool binds its one form, so a one-request engine's lists
+// round apart by design); slot 0's own lists at M = 2..8 (MTP: 2..4), then the row lists across slots
+// (Engine::verify_rows: R runs of W rows each, every run the reference's ids) at 2..8, 16 and 32 rows, every row's
+// head input and argmax against the plain step's. `mtp` in place of the drafter: the MTP head as the proposer.
+//
+// usage: verify_rows_bitwise_test <target snapshot> <drafter | mtp> [--steps N (256)] [--seqs N]
 //        [--prompts code,prose,cjk,long4k,images] [kv8] [l0-int8]
 // SKIP (77) when either checkpoint is missing.
 #include <algorithm>
@@ -182,6 +188,36 @@ void dump(Ctx& c, const Snap& s0, const Ref& ref, uint32_t M, uint32_t s, runtim
   c.e.recapture_verify(base);
 }
 
+// the row lists: R slots (each at its snapshot) as R runs of W rows, every run the reference's ids
+Walk walk_rows(Ctx& c, const std::vector<Snap>& s0, const Ref& ref, uint32_t R, uint32_t W) {
+  for (uint32_t q = 0; q < R; ++q) {
+    c.e.select(q);
+    c.ctl = c.e.control();
+    s0[q].restore(c);
+  }
+  Walk w;
+  std::vector<runtime::Engine::Run> runs;
+  for (uint32_t q = 0; q < R; ++q) runs.push_back({q, W - 1});
+  for (uint32_t i = 0; i + W <= ref.h.size(); i += W) {
+    for (uint32_t q = 0; q < R; ++q) {
+      c.e.select(q);
+      for (uint32_t r = 1; r < W; ++r) c.e.control()->cur_token[r] = ref.g[i + r];
+    }
+    c.e.verify_rows(runs);
+    const std::vector<uint16_t> h = c.rows(R * W);
+    for (uint32_t q = 0; q < R; ++q)
+      for (uint32_t r = 0; r < W; ++r)
+        check_row(w, ref, h.data() + size_t(q * W + r) * c.hidden, c.hidden, c.e.rows_ids()[q * W + r], i + r);
+    for (uint32_t q = 0; q < R; ++q) {
+      c.e.select(q);
+      c.e.commit(W - 1, ref.g[i + W]);
+    }
+  }
+  c.e.select(0);
+  c.ctl = c.e.control();
+  return w;
+}
+
 std::vector<std::string> split(const std::string& s) {
   std::vector<std::string> v;
   std::stringstream in(s);
@@ -193,14 +229,15 @@ std::vector<std::string> split(const std::string& s) {
 
 int main(int argc, char** argv) {
   std::string snap, dsnap;
+  const bool mtp = argc > 2 && std::string(argv[2]) == "mtp";
   try {
     snap = loader::resolve_snapshot(argc > 1 ? argv[1] : "urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ");
-    dsnap = loader::resolve_snapshot(argc > 2 ? argv[2] : "urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound");
+    if (!mtp) dsnap = loader::resolve_snapshot(argc > 2 ? argv[2] : "urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound");
   } catch (const std::exception& ex) {
     std::printf("SKIP: %s\n", ex.what());
     return 77;
   }
-  uint32_t steps = 256;
+  uint32_t steps = 256, seqs = 0;
   std::vector<std::string> prompts{"code", "prose", "cjk", "long4k"};
   runtime::CaptureOptions opt;   // diagnosis: --force-linear gemv|smallm, --force-attn v2|dpas
   bool diag = false, kv8 = false, pf_int8 = false;
@@ -211,6 +248,7 @@ int main(int argc, char** argv) {
     else if (a == "l0-int8") pf_int8 = true;
     else if (i + 1 >= argc) throw std::runtime_error("option " + a + " needs a value");
     else if (a == "--steps") steps = uint32_t(std::stoul(argv[++i]));
+    else if (a == "--seqs") seqs = uint32_t(std::stoul(argv[++i]));
     else if (a == "--prompts") prompts = split(argv[++i]);
     else if (a == "--force-linear") opt.force_linear = std::string(argv[++i]) == "gemv" ? runtime::LinearForce::Gemv
                                                                                        : runtime::LinearForce::SmallM;
@@ -218,29 +256,53 @@ int main(int argc, char** argv) {
                                                                                  : runtime::VerifyAttnForce::Dpas;
     else throw std::runtime_error("unknown option " + a);
   }
+  if (mtp && seqs < 2) throw std::runtime_error("mtp: the slots' lists only (--seqs N)");
+  if (seqs == 1 || seqs > runtime::SlotDims::kMaxSeqs)
+    throw std::runtime_error("--seqs 2.." + std::to_string(runtime::SlotDims::kMaxSeqs));
   constexpr uint32_t kMaxLen = 8192;
+  // with --seqs, a pool of every slot's kMaxLen
+  const uint32_t pages = seqs >= 2 ? seqs * (kMaxLen / runtime::kKvPage) : 0;
+  const uint32_t len = pages != 0 ? pages * runtime::kKvPage : kMaxLen;
   l0::Context ctx(0);
-  loader::LoadedModel model = loader::load(ctx, snap, kMaxLen, /*mtp=*/false, loader::LmHeadForm::Int8);
+  loader::LoadedModel model = loader::load(ctx, snap, len, mtp, loader::LmHeadForm::Int8);
   model.mrope = std::find(prompts.begin(), prompts.end(), "images") != prompts.end();   // the vision tower's builds
-  const loader::DFlashCheckpoint ck(dsnap);
-  const loader::DraftFormat format = ck.packed() ? loader::DraftFormat::Int4G64 : loader::DraftFormat::Int8;
-  loader::DFlashWeights w = loader::load_drafter(ctx, dsnap, model, format, 0, /*candidate_head=*/true);
-  const uint32_t max_k = w.desc.max_k();
-  const uint32_t head_rows = model.linears.at({loader::kTopLevel, model::LinearId::LmHead}).shape.N;
-  runtime::dflash::DFlashDrafter d(ctx, std::move(w), head_rows, kMaxLen, max_k);
-  runtime::Engine e(ctx, std::move(model), kMaxLen, /*debug_resid=*/false,
-                    kv8 ? runtime::KvCache::Int8 : runtime::default_kv_cache(), &d);
-  d.attach(e);
+  std::unique_ptr<runtime::dflash::DFlashDrafter> dp;
+  uint32_t max_k = runtime::Engine::kMaxDraft;
+  if (!mtp) {
+    const loader::DFlashCheckpoint ck(dsnap);
+    const loader::DraftFormat format = ck.packed() ? loader::DraftFormat::Int4G64 : loader::DraftFormat::Int8;
+    loader::DFlashWeights w = loader::load_drafter(ctx, dsnap, model, format, 0, /*candidate_head=*/true);
+    max_k = w.desc.max_k();
+    const uint32_t head_rows = model.linears.at({loader::kTopLevel, model::LinearId::LmHead}).shape.N;
+    dp = std::make_unique<runtime::dflash::DFlashDrafter>(ctx, std::move(w), head_rows, len, max_k,
+                                                          std::max(seqs, 1u));
+  }
+  runtime::Engine e(ctx, std::move(model), len, /*debug_resid=*/false,
+                    kv8 ? runtime::KvCache::Int8 : runtime::default_kv_cache(), dp.get(),
+                    pages != 0 ? std::vector<uint32_t>(seqs, kMaxLen) : std::vector<uint32_t>{}, pages);
+  if (dp) dp->attach(e);
   if (pf_int8) e.set_prefill_backend(runtime::PrefillBackend::L0Int8);
   e.greedy_head(true);
   if (opt.force_linear != runtime::LinearForce::Auto || opt.force_attn != runtime::VerifyAttnForce::Auto)
     e.recapture_verify(opt);
   Ctx c{ctx, e, e.buffers().control.as<runtime::Control>(), l0::CmdList::immediate(ctx), e.model().desc->hidden};
   std::vector<uint32_t> widths;
-  for (uint32_t M = 2; M <= std::min(max_k + 1, runtime::DecodeBuffers::kM); ++M) widths.push_back(M);
-  if (max_k >= 15) widths.push_back(16);
-  std::printf("drafter max_k %u, kv cache %s, tree list %s, %u plain steps a prompt\n", max_k,
-              runtime::kv_cache_name(e.kv_cache()), e.tree_built() ? "built" : "none", steps);
+  for (uint32_t M = 2; M <= std::min(std::min(max_k, e.max_draft()) + 1, runtime::DecodeBuffers::kM); ++M)
+    widths.push_back(M);
+  if (max_k >= 15 && seqs < 2 && e.wide_built()) widths.push_back(16);   // not on the int8 KV cache
+  // --seqs: (runs, rows a run) - 2..8 rows, and 16 and 32 where the wide lists are built
+  const uint32_t own = std::min(e.max_draft() + 1, runtime::DecodeBuffers::kM);
+  std::vector<std::pair<uint32_t, uint32_t>> combos;
+  for (uint32_t M = 2; seqs >= 2 && M <= runtime::Engine::kMaxRows; ++M)
+    for (uint32_t R = 2; R <= std::min(seqs, M); ++R)
+      if (M % R == 0 && M / R <= own) combos.push_back({R, M / R});
+  for (uint32_t M : {16u, 32u})
+    if (seqs >= 2 && M <= e.max_rows())
+      for (uint32_t R = 2; R <= seqs; R *= 2)
+        if (M % R == 0 && M / R <= own) combos.push_back({R, M / R});
+  std::printf("%s max_k %u, kv cache %s, tree list %s, %u plain steps a prompt, %u slots\n",
+              mtp ? "MTP head" : "drafter", max_k, runtime::kv_cache_name(e.kv_cache()),
+              e.tree_built() ? "built" : "none", steps, e.slots());
 
   bool ok = true;
   for (const std::string& p : prompts) {
@@ -256,9 +318,18 @@ int main(int argc, char** argv) {
     } else {
       ids = golden::read_ids("tests/golden/prompts/" + p + ".ids");
     }
-    e.set_media(media);   // held through the walks' restores (load_state keeps it)
-    e.reset();
-    e.prefill(ids);
+    std::vector<Snap> slots;   // --seqs: every slot at the prompt's end
+    slots.reserve(e.slots());
+    for (uint32_t q = 0; q < e.slots(); ++q) {
+      e.select(q);
+      c.ctl = e.control();
+      e.set_media(media);   // held through the walks' restores (load_state keeps it)
+      e.reset();
+      e.prefill(ids);
+      if (e.slots() > 1) slots.emplace_back(c);
+    }
+    e.select(0);
+    c.ctl = e.control();
     const Snap s0(c);
     const Ref ref = plain(c, s0, steps);
     auto report = [&](const std::string& list, const Walk& wk) {
@@ -275,7 +346,9 @@ int main(int argc, char** argv) {
       report("M " + std::to_string(M), wk);
       if (diag && wk.first != UINT32_MAX && M <= runtime::DecodeBuffers::kM) dump(c, s0, ref, M, wk.first, opt);
     }
-    if (e.tree_built()) report("tree 16", tree_chain(c, d, s0, ref));
+    if (dp && e.tree_built()) report("tree 16", tree_chain(c, *dp, s0, ref));
+    for (const auto& [R, W] : combos)
+      report("rows " + std::to_string(R) + "x" + std::to_string(W), walk_rows(c, slots, ref, R, W));
   }
   std::printf("%s\n", ok ? "PASS" : "FAIL");
   return ok ? 0 : 1;

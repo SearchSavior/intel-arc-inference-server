@@ -43,9 +43,10 @@ SyncEvent::~SyncEvent() {
 void SyncEvent::host_reset() { ZE_CHECK(zeEventHostReset(e_)); }
 void SyncEvent::host_signal() { ZE_CHECK(zeEventHostSignal(e_)); }
 bool SyncEvent::host_wait(uint64_t timeout_ns) const {
-  const ze_result_t r = zeEventHostSynchronize(e_, timeout_ns);
+  const ze_result_t r =
+      wait_in_pieces(timeout_ns, [&](uint64_t t) { return zeEventHostSynchronize(e_, t); });
   if (r == ZE_RESULT_NOT_READY) return false;
-  ZE_CHECK(r);
+  check(r, "zeEventHostSynchronize");
   return true;
 }
 
@@ -89,9 +90,10 @@ SyncEventPool::~SyncEventPool() {
 void SyncEventPool::host_reset(uint32_t i) { ZE_CHECK(zeEventHostReset(e_.at(i))); }
 void SyncEventPool::host_signal(uint32_t i) { ZE_CHECK(zeEventHostSignal(e_.at(i))); }
 bool SyncEventPool::host_wait(uint32_t i, uint64_t timeout_ns) const {
-  const ze_result_t r = zeEventHostSynchronize(e_.at(i), timeout_ns);
+  const ze_event_handle_t e = e_.at(i);
+  const ze_result_t r = wait_in_pieces(timeout_ns, [&](uint64_t t) { return zeEventHostSynchronize(e, t); });
   if (r == ZE_RESULT_NOT_READY) return false;
-  ZE_CHECK(r);
+  check(r, "zeEventHostSynchronize");
   return true;
 }
 

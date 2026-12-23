@@ -23,6 +23,12 @@ get_property(ALL_KERNELS DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels PROPERTY BUIL
 get_property(PF_KERNELS DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels/prefill
              PROPERTY BUILDSYSTEM_TARGETS)
 add_dependencies(b70-decode ${ALL_KERNELS} ${PF_KERNELS})
+# the same binaries' names, one a line: scratch_size_test's list
+list(TRANSFORM ALL_KERNELS REPLACE "^kernel_" "" OUTPUT_VARIABLE _engine_kernels)
+list(TRANSFORM PF_KERNELS REPLACE "^kernel_" "" OUTPUT_VARIABLE _pf_kernels)
+list(JOIN _engine_kernels "\n" _engine_kernels)
+list(JOIN _pf_kernels "\n" _pf_kernels)
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/engine_kernels.txt" CONTENT "${_engine_kernels}\n${_pf_kernels}\n")
 
 # b70-visiond: the vision sidecar daemon (docs/19-vision-sidecar.md). No tokenizer: it is the socket,
 # the handshake and - with --model - the tower and preprocess the text process deliberately does not run.

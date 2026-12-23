@@ -1,5 +1,5 @@
 // runtime/gpu_state.h's rules and walks on a fixture (a fake allocation type, no device), and
-// Flash-Next's reflected sums against the hand-written sums they replaced. Host only.
+// Flash-Next's reflected sums against the hand-written sums. Host only.
 //
 // The build-failure half is gpu_state_fail.cc (tests/CMakeLists.txt: gpu_state_unannotated_test,
 // gpu_state_unplanned_test): a sizes member without an annotation, and a buffer without a sizes member (idx_q4),
@@ -145,7 +145,7 @@ int main() {
   gs::zero<FakeMem, ChunkSizes>(c, [&](FakeMem&) { ++zeroed_chunks; });
   CHECK_EQ(zeroed_chunks, size_t(1));
 
-  // Flash-Next: the reflected sums equal the hand-written ones they replaced, at the real 48 layers on one card and a
+  // Flash-Next: the reflected sums equal the hand-written ones, at the real 48 layers on one card and a
   // tp card (q4_tp_card at one card's placement), with and without the head's verify rows.
   const model::Qwen4ExpDesc& d = model::qwen4exp();
   for (const model::Qwen4ExpDesc& c : {d, model::q4_tp_card(d, 0)}) {

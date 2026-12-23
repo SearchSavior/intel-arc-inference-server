@@ -4,7 +4,7 @@
 // serial server's call sequence); each card's calls run on that card's own thread, the two cards' steps at once; a
 // failure on one card ends that card's request only; a snapshot saved on card 0 restores on card 1 (one shared host
 // store); the prompt cut where one runtime::Engine::prefill call cuts it; --prefix-split-last's replay; a lookup
-// row's proposer reaches its card; cards that differ are refused. Replica x slots (2026-11-10): cards with several
+// row's proposer reaches its card; cards that differ are refused. Replica x slots: cards with several
 // slots (SlotsCard, a host stand-in for cli::SlotsEngine) - one call per card per step on its thread, ids as alone,
 // the routing (affinity, then the card with the most free slots), a card's chunk and its decoding rows alternating,
 // a card's failed row failing alone. A masked request's redraw (tool_choice none) reaches its card on the card's thread,
@@ -319,6 +319,24 @@ void test_prefill_cut() {
     drain(s);
     CHECK(c0.prefill_calls == std::vector<size_t>({8, 8, 4, 4, 4, 2}));
   }
+  {
+    // on the engines' block and restore grid: a chunk of the scheduler's reaches the card whole, only the prompt's own
+    // grid point (8960 of 9000 ids) is one more cut
+    CardMock c0, c1;
+    for (CardMock* c : {&c0, &c1}) {
+      setup(*c, 16384);
+      c->blk = 2048;
+      c->grid = 64;
+    }
+    cli::ReplicaEngine eng({{&c0, 4096}, {&c1, 4096}}, true, true);
+    MallocAlloc alloc;
+    server::PrefixSlots cache(eng, 1 << 20, alloc);
+    Scheduler s(eng, SchedulerOptions{}, &cache);
+    Out a;
+    CHECK(s.submit(req(P(7, 9000), 2, a)) != nullptr);
+    drain(s);
+    CHECK(c0.prefill_calls == std::vector<size_t>({4096, 4096, 768, 40}));
+  }
   std::printf("prefill cut: 8/8/8/6 hooked, a continuation from 32 cut at 40; unhooked from the call's start\n");
 }
 
@@ -359,7 +377,7 @@ void test_split_last_and_lookup() {
   std::printf("split-last: prefill 8 + 3, the last id ingested; lookup rows reach each card's step_drafts\n");
 }
 
-// Review: the cards do not wait on each other. Card 1's long prefill (8 calls of 40 ms) leaves card 0's
+// The cards do not wait on each other. Card 1's long prefill (8 calls of 40 ms) leaves card 0's
 // decode rate as it was idle; two prompts arriving together prefill on both cards at once. The scheduler's own
 // thread (start()) drives it, as in the server.
 void test_cards_do_not_wait() {

@@ -11,7 +11,7 @@
 //   3. Engine numerics (bf16 GEMV inputs, a bf16 ring, the GEMVs' device forms): bf16 drafter + bf16 head gated on
 //      the rows (cosine >= 0.9999) and the scores (cosine >= 0.99); the top-16 order / sets and the walk printed. The
 //      int8 drafter + int8 head arm is reported only. The tiny random drafter's score margins are not the real
-//      checkpoint's (measured here: rows 0.99996, scores 0.9989-0.99999, walks 7 / 9): the reference gate gates the real drafter on
+//      checkpoint's: the reference gate gates the real drafter on
 //      the test machine (tools/oracle/dflash_d1.py).
 //   4. The pieces: the window bound per row (a key at p + r - WIN is invisible, at p + r - WIN + 1 visible), the conv's
 //      look-back (row 0 never reads row -1; row r reads r - 1 only), top-k's tie / NaN / mask rules, murmur3 against

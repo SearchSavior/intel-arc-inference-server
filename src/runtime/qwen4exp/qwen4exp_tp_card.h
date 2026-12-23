@@ -80,7 +80,7 @@ struct Qwen4ExpTpEngine::Card {
   mutable l0::CmdList imm;
   // The Control the host reads and writes: host memory, copied into buffers.control (device memory) at the start of
   // every list this card runs and back at its end (run()) - the host never touches a page the device holds, so no
-  // Shared page migrates between a step's lists (0.24 ms of host reads and ~0.37 ms of executes a tp step).
+  // Shared page migrates between a step's lists.
   [[=gs::Outside("host memory: the host's copy of the card's Control")]] l0::Mem ctl_host;
   Control* ctl;
   tp::Layout lo, lm;   // out_proj / o_proj's crossing, the MoE's (a dense model: its down's, out_proj's layout)

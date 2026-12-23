@@ -8,7 +8,7 @@ each candidate's first call - its name and raw argument strings - with the refer
 Validity: every first call is also checked against the scenario's
 files - tests/golden/toolcall/tree.json, the repository the 36 conversations were made from (its file
 list and the full text of the six files they read; revision in the file, the one whose lines every
-prompt's read results show; Agnes's and Flash-Next's sets re-render the same
+prompt's read results show; Flash-Next's set re-renders the same
 conversations, and so does Inkling 2 Mini's). Not for `--format hermes`: Kolibri-1's German set was made from a later tree. A call is
 'invalid' when it does not parse ('incomplete') or when its
 arguments would not work there:
