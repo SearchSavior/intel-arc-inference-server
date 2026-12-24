@@ -161,6 +161,10 @@ void Buffers::zero(l0::Context& ctx, uint32_t written, uint32_t max_len, uint32_
   };
   gs::zero<Mem, PersistentSizes>(persistent, clear);
   gs::zero<Mem, DraftSizes>(draft, clear);
+  zero_crossings(list);
+}
+
+void Buffers::zero_crossings(l0::CmdList& list) {
   gs::zero<Mem, TpSizes>(tp, [&](Mem& mem) {
     if (mem.kind() == MemKind::Shared) std::memset(mem.ptr(), 0, mem.size());
     else list.fill(mem.ptr(), 0, mem.size());

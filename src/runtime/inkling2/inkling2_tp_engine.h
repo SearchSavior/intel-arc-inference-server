@@ -30,7 +30,8 @@ namespace runtime::inkling2 {
 // then card 1's and waits on
 // both fences with a bound; then it reads both cards' crossing state words (a wait that ran out its bound, or a
 // stale chunk, throws naming the card) and holds both cards' ids equal (a difference throws: the cards diverged).
-// After any failure the engine stays failed until reset().
+// After any failure no request's state is valid: each is refused until its own reset() or load_state(), the first of
+// which restarts the crossings on both cards.
 //
 // **The prompt pass** (prefill, inkling2_tp_prefill.cc): two chunks in flight, the crossings on the copy engine.
 //
@@ -106,6 +107,8 @@ class TpEngine {
 
   static constexpr uint32_t kBlock = Engine::kBlock;
   using BlockHook = Engine::BlockHook;
+  // A mid-prompt hook may throw (a cancelled request): prefill() rethrows once both cards are idle, and the request is
+  // refused until its reset() or load_state().
   void set_block_hook(BlockHook hook) { block_hook_ = std::move(hook); }
   // The next prefill() calls end at a snapshot point inside a prompt, not at a prompt's end: with a hook they cut their
   // chunks at the hook's stride alone, not also near their end (runtime::prefill_grid_point).
@@ -182,9 +185,15 @@ class TpEngine {
   void pull_state();
   void check_crossings(const char* what);
   [[noreturn]] void fail(const std::string& what);
+  // Throws when request `slot`'s state is not valid (lost_).
+  void need_state(uint32_t slot) const;
+  // After a failed crossing: waits for every list of the failed call, then both cards' crossings start from zero. Every
+  // request's buffers and pages stay as they are.
+  void restart_crossings();
   void set_position(uint32_t committed, uint32_t pending);
-  // Several requests: every card's last row step committed and the selected request's pages up to `upto` taken, the
-  // same on both cards (their pools are driven alike); throws with nothing written when the pool cannot cover them.
+  // The selected request's state valid, else it throws. Several requests: every card's last row step committed and the
+  // selected request's pages up to `upto` taken, the same on both cards (their pools are driven alike); throws with
+  // nothing written when the pool cannot cover them.
   void prepare(uint32_t upto, const char* what, uint32_t from);
   void prepare(uint32_t upto, const char* what) { prepare(upto, what, position()); }
   // both cards' list slots for the selected request (Engine's, swapped by select)
@@ -212,7 +221,8 @@ class TpEngine {
   std::array<std::unique_ptr<l0::Mem>, 2> state_host_;
   SideThread side_;   // card 1's submits
   const PoolShape pool_;
-  bool prefill_logits_ = false, broken_ = false;
+  bool prefill_logits_ = false;
+  bool broken_ = false;   // a crossing failed: no list runs before restart_crossings()
   // prefill_runs' ending runs, for prefill_head: each slot's prompt end, its chunk and row (walked: the single run's
   // head ran in its walk, `first` its id)
   struct PassHead {
@@ -221,8 +231,8 @@ class TpEngine {
   };
   std::vector<PassHead> pass_heads_;
   int drop_ = -1;
-  // Several requests: after a failed crossing every request is reset before the cards' crossing state restarts
-  // (the requests still to reset); each card's state is invalid until then.
+  // The requests whose state is not valid until their own reset() or load_state(): every one after a failed crossing,
+  // the one whose prompt pass its hook stopped.
   std::vector<bool> lost_;
   BlockHook block_hook_;
   bool prefill_part_ = false;   // set_prefill_part

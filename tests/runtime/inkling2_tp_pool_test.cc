@@ -25,8 +25,11 @@
 //       0's next lone rounds its ids alone, then both in row steps with the batched draft (both cards' drafts equal).
 //   T5  a row step the pool cannot cover (one request's run takes the last free page, the next run needs one more):
 //       refused, both cards' pools and tables alike and every card on the request selected before.
-//   T4  a crossing that fails (one card's list left out) with several requests: every step fails until every
-//       request is reset, then a request runs the same ids as before.
+//   T4  a crossing that fails (one card's list left out) with several requests: every request is refused until its own
+//       reset, and one that was reset runs the same ids as before beside those still to reset.
+//   T10 request 0's prompt pass stopped by its hook at the first snapshot point, stored there (a cancelled request),
+//       beside request 1: request 1's ids stay its own, request 0 is refused until the restore, which needs no reset,
+//       and then gives the cold run's ids.
 //   inkling2_tp_pool_test <snapshot> <golden dir> [kv8] dflash8=<DFlash 2 drafter>: eight requests, the drafter's
 //   two groups of four -
 //   T9  the batched draft of all eight (a pass a group, both cards' drafts equal) against each request's own draft:
@@ -571,9 +574,13 @@ int main(int argc, char** argv) {
     return false;
   };
   CHECK(throws([&] { (void)e.append(first); }));
-  e.reset();   // request 0 alone: request 1's state is lost too, the engine stays failed
-  CHECK(throws([&] { (void)e.prefill(code, chunk); }));
+  CHECK(throws([&] { (void)e.append(first); }));
+  e.reset();   // request 0 alone: it runs again, request 1's state is lost until its own reset
+  CHECK(clean_run() == clean);
   e.select(1);
+  CHECK(throws([&] { (void)e.append(first); }));
+  e.reset();
+  e.select(0);
   e.reset();
   for (uint32_t s = 2; s < 4; ++s) {
     e.select(s);
@@ -595,7 +602,61 @@ int main(int argc, char** argv) {
     }
     CHECK(clean_run() == clean);
   }
-  std::puts("T4: a failed crossing fails every step until every request is reset; then the same ids as before");
+  std::puts("T4: a failed crossing refuses every request until its own reset; then the same ids as before");
+
+  // T10: a prompt pass its hook stopped: a restore goes on with no reset between
+  for (uint32_t s = 0; s < 4; ++s) {
+    e.select(s);
+    e.reset();
+  }
+  {
+    const std::vector<uint32_t> p(agentic.begin(), agentic.begin() + 5000);
+    const auto steps = [&](uint32_t id) {   // the selected request's next ids from `id`
+      std::vector<uint32_t> out{id};
+      for (uint32_t i = 0; i < 8; ++i) out.push_back(e.append(out.back()));
+      return out;
+    };
+    e.select(1);
+    const uint32_t x1 = e.prefill(chat, chunk);
+    std::vector<std::byte> state1(e.state_bytes());
+    e.save_state(state1.data());
+    const auto want1 = steps(x1);
+    const auto rewind1 = [&] {   // request 1 at its prompt's end again: its state alone, its KV rows are on the cards
+      e.select(1);
+      e.load_state(state1.data(), uint32_t(chat.size()));
+    };
+    e.select(0);
+    const uint32_t x0 = e.prefill(p, chunk);
+    const auto want0 = steps(x0);
+    e.reset();
+    rewind1();
+    uint32_t at = 0;
+    std::vector<std::byte> state0(e.state_bytes()), kv0;
+    e.select(0);
+    e.set_block_hook([&](uint32_t end, bool) {
+      at = end;
+      e.save_state(state0.data());
+      kv0.resize(e.kv_bytes(end));
+      e.save_kv(0, end, kv0.data());
+      throw std::runtime_error("cancelled");
+    });
+    CHECK(throws([&] { (void)e.prefill(p, chunk); }));
+    e.set_block_hook({});
+    CHECK(at > 0 && at < p.size());
+    const auto retry0 = [&] {
+      e.select(0);
+      e.load_state(state0.data(), at);
+      e.load_kv(0, at, kv0.data());
+      CHECK(e.prefill(std::vector<uint32_t>(p.begin() + at, p.end()), chunk) == x0);
+      CHECK(steps(x0) == want0);
+    };
+    CHECK(throws([&] { (void)e.append(x0); }));
+    e.select(1);
+    CHECK(steps(x1) == want1);
+    retry0();
+    same_tables(e, "the restore after a stopped prompt pass");
+  }
+  std::puts("T10: a prompt pass its hook stopped: its restore gives the same ids, the request beside it keeps its own");
   std::puts("inkling2_tp_pool_test OK");
   return 0;
 }

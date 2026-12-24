@@ -91,18 +91,35 @@ MemoryComponents TpEngine::memory(uint32_t i) const {
 
 void TpEngine::reset() {
   // both idle: the crossing's counters and landings restart together. Several requests: the selected request's state
-  // and pages, the crossings' state words untouched (the other requests' steps keep counting) - after a failed
-  // crossing nothing of the last step is committed, and once every request is reset both cards restart whole.
-  if (slots() > 1 && broken_)
-    for (auto& e : cards_) e->drop_all_runs();
+  // and pages, the crossings' state words untouched (the other requests' steps keep counting) unless one failed.
+  if (broken_) restart_crossings();
   for (auto& e : cards_) e->reset();
   prefill_logits_ = false;
-  if (slots() > 1 && broken_) {
-    lost_[selected()] = false;
-    if (std::find(lost_.begin(), lost_.end(), true) != lost_.end()) return;
-    for (auto& e : cards_) e->zero_all();
-  }
   for (auto& s : state_host_) std::memset(s->ptr(), 0, s->size());
+  lost_[selected()] = false;
+}
+
+void TpEngine::need_state(uint32_t slot) const {
+  if (lost_.at(slot))
+    throw std::runtime_error("Inkling tp: the request's state is not valid (an all-reduce failed or its prompt pass "
+                             "was stopped); reset or restore it first");
+}
+
+void TpEngine::restart_crossings() {
+  for (uint32_t r = 0; r < 2; ++r) {
+    for (l0::CmdList* l : {compute_[r].get(), copy_[r].get(), cards_[r]->kv_store_.get()})
+      if (l && !l->host_synchronize(prefill_timeout_ns_))
+        throw std::runtime_error("Inkling tp: card " + std::to_string(r) + "'s failed prompt pass is still running");
+    cards_[r]->queue_.synchronize();   // a step's waits for the other card are bounded
+  }
+  for (uint32_t r = 0; r < 2; ++r) {
+    Engine& e = *cards_[r];
+    e.drop_all_runs();   // nothing of a failed row step is committed
+    auto list = l0::CmdList::immediate(e.ctx_);
+    e.buffers_.zero_crossings(list);
+    std::memset(state_host_[r]->ptr(), 0, state_host_[r]->size());
+    fences_[r] = std::make_unique<l0::Fence>(e.queue_);   // the failed step's may have been left unread
+  }
   broken_ = false;
 }
 
@@ -116,8 +133,8 @@ void TpEngine::select(uint32_t slot) {
 }
 
 void TpEngine::prepare(uint32_t upto, const char* what, uint32_t from) {
+  need_state(selected());
   if (slots() == 1) return;
-  if (broken_) throw std::runtime_error("Inkling tp: an all-reduce failed earlier; reset every request first");
   for (auto& e : cards_) e->flush_rows();
   if (upto) {
     lead().need_pages(upto, what, from);   // throws with nothing taken; the other card's pool then takes the same
@@ -149,7 +166,8 @@ std::vector<uint32_t> TpEngine::page_table(uint32_t card) const {
 
 std::span<const uint32_t> TpEngine::verify_rows(std::span<const RowRun> runs) {
   common::round_verify();
-  if (broken_) throw std::runtime_error("Inkling tp: an all-reduce failed earlier; reset every request first");
+  for (const RowRun& r : runs)
+    if (r.slot < slots()) need_state(r.slot);
   for (auto& e : cards_) e->flush_rows();
   // every run's pages on both cards in pairs before either card's row step (a pool that cannot cover a run leaves
   // both cards' pools as they were before it), then the requests selected as before
@@ -176,9 +194,8 @@ std::span<const uint32_t> TpEngine::verify_rows(std::span<const RowRun> runs) {
 
 void TpEngine::fail(const std::string& what) {
   broken_ = true;
-  if (slots() == 1) throw std::runtime_error("Inkling tp: " + what + ". The session's state is not valid; reset first.");
   lost_.assign(slots(), true);
-  throw std::runtime_error("Inkling tp: " + what + ". No request's state is valid; reset every request.");
+  throw std::runtime_error("Inkling tp: " + what + ". No request's state is valid; reset or restore each first.");
 }
 
 void TpEngine::set_position(uint32_t committed, uint32_t pending) {
@@ -213,7 +230,7 @@ void TpEngine::check_crossings(const char* what) {
 }
 
 void TpEngine::run(std::array<l0::CmdList*, 2> lists, const char* what) {
-  if (broken_) throw std::runtime_error("Inkling tp: an all-reduce failed earlier in this session; reset first");
+  if (broken_) throw std::runtime_error("Inkling tp: an all-reduce failed earlier; reset or restore the request first");
   const int drop = std::exchange(drop_, -1);
   const auto submit = [&](uint32_t r) {
     if (int(r) != drop) cards_[r]->queue_.execute(*lists[r], fences_[r].get());
@@ -342,7 +359,8 @@ std::span<const uint32_t> TpEngine::propose(uint32_t anchor, uint32_t count, flo
 }
 
 void TpEngine::draft_rows(std::span<const DraftRun> runs) {
-  prepare(0, "draft_rows");
+  for (const DraftRun& d : runs) need_state(d.slot);
+  for (auto& e : cards_) e->flush_rows();
   std::array<std::vector<DraftRun>, kDraftGroups> by;   // a pass a group (Engine::draft_rows)
   for (const DraftRun& d : runs) by.at(lead().draft_group(d.slot)).push_back(d);
   for (const std::vector<DraftRun>& g : by) {
@@ -551,6 +569,11 @@ void TpEngine::save_state(void* host) {
 }
 
 void TpEngine::load_state(const void* host, uint32_t pos) {
+  // A restore replaces the request's state, so it ends a failure as reset() does. The KV rows on the cards stay: the
+  // caller loads those it does not count on (load_kv), and a failed call wrote only its own requests' rows, from their
+  // positions on.
+  if (broken_) restart_crossings();
+  lost_[selected()] = false;
   if (slots() > 1)
     for (auto& e : cards_) e->drop_row_run();   // its rows of the last row step: a commit of none (as reset())
   prepare(0, "load_state");

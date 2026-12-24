@@ -8,7 +8,9 @@
 // shadows while the next chunks run), and from each stored point a restore that prefills the rest: every cache and
 // history but the rings (a restore brings back their window's rows only) and the logits equal the uncached run; from
 // the prompt-end snapshot (a repeated prompt, nothing prefilled) the plain ids equal the cold run's; the prompt cut off
-// the 64-grid in two calls: the logits and first id of one call. Ids against one card are the f32 judge's
+// the 64-grid in two calls: the logits and first id of one call; the prompt stopped by its hook at the first stored
+// point (a cancelled request): a step is refused, and a restore of that point with no reset between prefills the rest
+// to the uncached run's bytes. Ids against one card are the f32 judge's
 // (inkling2_decode_test ... tp). kv8: the int8 cache; int8: the int8 prompt pass on it. Two cards; skipped (77) with
 // one.
 #include <algorithm>
@@ -16,7 +18,9 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 #include "check.h"
@@ -106,6 +110,15 @@ void same(const State& a, const State& b, const std::vector<float>& la, const st
   for (size_t i = 0; i < la.size(); ++i) equal = equal && std::bit_cast<uint32_t>(la[i]) == std::bit_cast<uint32_t>(lb[i]);
   CHECK(equal);
   std::printf("%s: every cache, history and logit equal\n", what);
+}
+
+bool throws(const std::function<void()>& f) {
+  try {
+    f();
+  } catch (const std::runtime_error&) {
+    return true;
+  }
+  return false;
 }
 }  // namespace
 
@@ -215,5 +228,27 @@ int main(int argc, char** argv) {
                 off ? "bitwise" : "DIFFER");
     CHECK(off);
   }
+  // The prompt pass stopped by its hook once the first point is stored, as the prefix cache stops a cancelled one.
+  Stored cut{};
+  tp.reset();
+  tp.set_block_hook([&](uint32_t end, bool) {
+    cut.end = end;
+    cut.state.resize(tp.state_bytes());
+    tp.save_state(cut.state.data());
+    cut.kv.resize(tp.kv_bytes(end));
+    tp.save_kv(0, end, cut.kv.data());
+    throw std::runtime_error("cancelled");
+  });
+  CHECK(throws([&] { (void)tp.prefill(prompt, chunk); }));
+  tp.set_block_hook({});
+  CHECK(cut.end == stored.front().end && cut.state == stored.front().state && cut.kv == stored.front().kv);
+  const auto retry = [&](const char* what) {   // the same prompt again: its restore calls no reset
+    CHECK(throws([&] { (void)tp.append(first); }));
+    tp.load_state(cut.state.data(), cut.end);
+    tp.load_kv(0, cut.end, cut.kv.data());
+    CHECK_EQ(tp.prefill({prompt.data() + cut.end, prompt.size() - cut.end}, chunk), first);
+    same(overlapped, state(tp), top, logits(tp), what, false);
+  };
+  retry("restored after a prompt pass its hook stopped");
   std::printf("inkling2_tp_test: PASS\n");
 }

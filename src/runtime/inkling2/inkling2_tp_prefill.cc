@@ -97,7 +97,6 @@ void TpEngine::send_part(l0::CmdList& copy, const PrefillBuffers& s, const Prefi
 }
 
 uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
-  if (broken_) throw std::runtime_error("Inkling tp: an all-reduce failed earlier in this session; reset first");
   // TODO(gcc17): GCC 16.2 drops a lone contract_assert in a loop body; recheck and go back to the plain form
   contract_assert(std::ranges::all_of(ids, [](uint32_t id) { return id < D::vocab; }));
   cap = std::min(cap, chunk_rows(ids.size()));
@@ -163,12 +162,14 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
     if (!compute_[r]) compute_[r] = std::make_unique<l0::CmdList>(l0::CmdList::immediate_async(cards_[r]->ctx_));
     if (!copy_[r]) copy_[r] = std::make_unique<l0::CmdList>(l0::CmdList::immediate_copy(cards_[r]->ctx_));
   }
-  const auto drain = [&] {   // release every list waiting on an event that will not come
+  // release every list waiting on an event that will not come; true when every list, the hooks' KV stores too, ended
+  const auto drain = [&] {
     for (uint32_t i = 0; i < events; ++i) pool.host_signal(i);
-    for (uint32_t r = 0; r < 2; ++r) {
-      compute_[r]->host_synchronize(prefill_timeout_ns_);
-      copy_[r]->host_synchronize(prefill_timeout_ns_);
-    }
+    bool idle = true;
+    for (uint32_t r = 0; r < 2; ++r)
+      for (l0::CmdList* l : {compute_[r].get(), copy_[r].get(), cards_[r]->kv_store_.get()})
+        if (l) idle = l->host_synchronize(prefill_timeout_ns_) && idle;
+    return idle;
   };
 
   // Each chunk's walk on each card, its units recorded so far, the crossing its last unit left.
@@ -205,8 +206,13 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
     } catch (...) {
       shadow_ = -1;
       overlap_kv_ = false;
-      drain();
-      broken_ = true;
+      // The chunks past the snapshot point ran on over the request's rings and histories: its state is lost. Once both
+      // cards are idle no crossing is open (the steps' counters are not the prompt pass's): the engine goes on.
+      lost_[selected()] = true;
+      if (!drain()) {
+        broken_ = true;
+        lost_.assign(slots(), true);
+      }
       throw;
     }
     shadow_ = -1;
@@ -349,7 +355,6 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
 
 void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs, uint32_t pass_cap) {
   auto bad = [](const std::string& what) { throw std::runtime_error("inkling2::TpEngine::prefill_runs: " + what); };
-  if (broken_) throw std::runtime_error("Inkling tp: an all-reduce failed earlier in this session; reset first");
   if (runs.empty() || runs.size() > slots()) bad(std::to_string(runs.size()) + " runs");
   if (pass_heads_.size() != slots()) pass_heads_.assign(slots(), PassHead{});
   if (runs.size() == 1) {   // one request: prefill() of its ids (its head in the walk)
@@ -372,6 +377,7 @@ void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs, uint32_t
   for (size_t k = 0; k < runs.size(); ++k) {   // every run checked and placed before any takes pages
     const Engine::PrefillRunIn& r = runs[k];
     if (r.n == 0 || r.ids == nullptr || r.slot >= slots()) bad("a run without ids, or of no slot");
+    need_state(r.slot);
     for (size_t j = 0; j < k; ++j)
       if (runs[j].slot == r.slot) bad("slot " + std::to_string(r.slot) + " has two runs");
     select(r.slot);
