@@ -82,8 +82,8 @@ class VisionIface {
   // A side's steps, on the request's thread; each throws std::invalid_argument for what is wrong with the image.
   // header(): the image's tokens, the host memory its decode and preprocess hold at their peak (vision::ImageInfo::
   // peak_bytes and the preprocess's) and its pixels, from its header alone. decode(): the image decoded
-  // and preprocessed - the Image's grid and digest (features null) and the patches the tower takes. run(): the tower
-  // over them, its features (encode() holds the tower for it).
+  // and preprocessed - the Image's grid and digest (features null) and the patches the in-process tower takes.
+  // The sidecar instead carries its rows in features. run() returns the rows to encode(), which holds the tower for it.
   struct Header {
     uint32_t tokens = 0;
     uint64_t bytes = 0;
@@ -92,10 +92,11 @@ class VisionIface {
   struct Decoded {
     Image image;
     std::vector<uint16_t> patches;
+    std::vector<uint16_t> features;  // sidecar rows; empty for the in-process tower
   };
   virtual Header header(const std::string& url) = 0;
   virtual Decoded decode(const std::string& url) = 0;
-  virtual std::vector<uint16_t> run(const Decoded& d) = 0;
+  virtual std::vector<uint16_t> run(Decoded& d) = 0;
   uint64_t live_limit_ = kLiveBytes;   // (a test sets it lower)
 
  private:

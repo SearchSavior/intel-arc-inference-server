@@ -13,6 +13,7 @@ speeds and the quick start.
 | [kubernetes.md](kubernetes.md) | the Helm chart: the GPU device plugin, cards per pod, probes, the model volume |
 | [benchmarks.md](benchmarks.md) | measured speeds per model and setup, and how to measure them |
 | [19-reproducibility.md](19-reproducibility.md) | which outputs are identical from run to run, per model and mode, and `--deterministic` |
+| [19-vision-sidecar.md](19-vision-sidecar.md) | the vision encoder in a process of its own: the Unix-socket protocol, its own view of the cards (the sidecar can sit on a different one), and what each failure looks like |
 
 ## How it works
 

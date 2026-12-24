@@ -13,6 +13,7 @@
 
 #include "check.h"
 #include "cli/inkling_vision_side.h"
+#include "cli/sidecar_vision.h"
 #include "cli/vision_side.h"
 
 namespace {
@@ -47,6 +48,10 @@ int main(int argc, char** argv) {
   vision::ProcessorConfig c = VisionSide::config(dir, kMax);
   CHECK(c.min_pixels == 65536 && c.max_pixels == kMax);
   CHECK(VisionSide::config(dir, 1048576).max_pixels == 1048576);
+  // Zero means the checkpoint default on both execution paths, not a literal zero cap.
+  const auto checkpoint = vision::processor_config(dir);
+  CHECK(VisionSide::config(dir, 0).max_pixels == checkpoint.max_pixels);
+  CHECK(VisionSide::config(dir, 0, 524288).max_pixels == checkpoint.max_pixels);
   // --vision-min-pixels: the smallest image; the largest and the tower's patches stay what --vision-max-pixels says
   c = VisionSide::config(dir, kMax, 524288);
   CHECK(c.min_pixels == 524288 && c.max_pixels == kMax);
@@ -105,6 +110,51 @@ int main(int argc, char** argv) {
                  "--vision P: its vision tower writes image rows 4608 wide, and the served model's hidden size is "
                  "2304");
   std::filesystem::remove_all(widths);
+
+  // The sidecar handshake must name the complete tower and processor, not just compatible row widths.
+  vision::Capabilities expected;
+  expected.name = "qwen-vit";
+  expected.hidden = 2048;
+  expected.merge = 2;
+  expected.max_tokens = 4096;
+  expected.patch = 16;
+  expected.temporal_patch = 2;
+  expected.model_id = "model-a";
+  expected.processor_id = "processor-a";
+  vision::Handshake actual;
+  actual.protocol = vision::kProtocol;
+  actual.encoder = expected;
+  cli::check_sidecar_handshake(actual, expected, "test.sock");
+  auto different = [&](const char* field, const char* mentions) {
+    actual.encoder = expected;
+    if (std::string(field) == "name") actual.encoder.name = "other-tower";
+    if (std::string(field) == "hidden") actual.encoder.hidden = 1024;
+    if (std::string(field) == "merge") actual.encoder.merge = 4;
+    if (std::string(field) == "patch") actual.encoder.patch = 8;
+    if (std::string(field) == "temporal_patch") actual.encoder.temporal_patch = 4;
+    if (std::string(field) == "max_tokens") actual.encoder.max_tokens = 2048;
+    if (std::string(field) == "model_id") actual.encoder.model_id = "model-b";
+    if (std::string(field) == "processor_id") actual.encoder.processor_id = "processor-b";
+    expect_refusal([&] { cli::check_sidecar_handshake(actual, expected, "test.sock"); }, mentions);
+  };
+  different("name", "instead of 'qwen-vit'");
+  different("hidden", "writes image rows 1024 wide");
+  different("merge", "merges patches 4 by 4");
+  different("patch", "uses patch size 8");
+  different("temporal_patch", "uses temporal patch size 4");
+  different("max_tokens", "caps an image at 2048 tokens");
+  different("model_id", "loaded a different model snapshot");
+  different("processor_id", "uses a different image processor or pixel bounds");
+  actual.encoder = expected;
+  actual.encoder.model_id.clear();
+  expect_refusal([&] { cli::check_sidecar_handshake(actual, expected, "test.sock"); },
+                 "does not advertise complete model/processor identity");
+  actual.encoder = expected;
+  actual.encoder.name = "fake";
+  expect_refusal([&] { cli::check_sidecar_handshake(actual, expected, "test.sock"); }, "stand-in encoder");
+  actual.encoder = expected;
+  actual.protocol = vision::kProtocol + 1;
+  expect_refusal([&] { cli::check_sidecar_handshake(actual, expected, "test.sock"); }, "speaks protocol 2");
   std::printf("vision_side_test: ok\n");
   return 0;
 }

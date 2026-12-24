@@ -33,6 +33,7 @@
 #include "server/loop_guard.h"
 #include "server/lookup_in_dflash.h"
 #include "server/metrics.h"
+#include "server/export_digest.h"
 #include "server/prompt_lookup.h"
 #include "server/scheduler.h"
 #include "server/sha256.h"
@@ -2028,25 +2029,7 @@ std::string hex(const std::array<uint8_t, 32>& d, size_t n) {
 }  // namespace
 
 std::string export_digest(const std::string& snapshot) {
-  namespace fs = std::filesystem;
-  const auto read = [](const fs::path& p) {
-    std::ifstream in(p, std::ios::binary);
-    return std::string(std::istreambuf_iterator<char>(in), {});
-  };
-  const fs::path dir(snapshot);
-  if (!fs::is_regular_file(dir / "config.json")) return "";
-  std::string bytes = "config.json\n" + read(dir / "config.json");
-  if (fs::is_regular_file(dir / "model.safetensors.index.json")) {
-    bytes += "model.safetensors.index.json\n" + read(dir / "model.safetensors.index.json");
-  } else {
-    std::vector<std::string> files;
-    for (const auto& e : fs::directory_iterator(dir))
-      if (e.path().extension() == ".safetensors")
-        files.push_back(std::format("{} {:d}", e.path().filename().string(), fs::file_size(e.path())));
-    std::ranges::sort(files);
-    for (const std::string& f : files) bytes += f + "\n";
-  }
-  return hex(sha256(bytes.data(), bytes.size()), 32);
+  return snapshot_export_digest(snapshot);
 }
 
 std::string system_fingerprint(const std::map<std::string, std::string>& setup) {

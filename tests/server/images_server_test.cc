@@ -186,9 +186,9 @@ struct FakeVision : server::VisionIface {
     if (name.starts_with("sleep")) std::this_thread::sleep_for(std::chrono::milliseconds(250));
     if (name.starts_with("late bad")) throw std::invalid_argument("cannot decode '" + name + "'");
     if (name.starts_with("oom")) throw std::bad_alloc();
-    return {grid(name), std::vector<uint16_t>(name.begin(), name.end())};   // the run reads the name back
+    return {grid(name), std::vector<uint16_t>(name.begin(), name.end()), {}};   // the run reads the name back
   }
-  std::vector<uint16_t> run(const Decoded& d) override {
+  std::vector<uint16_t> run(Decoded& d) override {
     const std::string name(d.patches.begin(), d.patches.end());
     ++runs;
     if (name.starts_with("hold")) {

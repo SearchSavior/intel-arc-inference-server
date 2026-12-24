@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <memory>
 #include <new>
 #include <stdexcept>
 
@@ -107,10 +108,13 @@ VisionIface::Image VisionIface::encode(const std::string& url, const Probe& prob
     const auto t_tower = std::chrono::steady_clock::now();
     std::vector<uint16_t> features = run(d);
     tower_s = seconds(t_tower);
-    const uint64_t n = features.size() * 2;
+    // Allocate the vector object before charging the live bytes. If the shared_ptr control block cannot
+    // be allocated, its constructor invokes this deleter, which restores the charge and frees the vector.
+    auto tracked = std::make_unique<std::vector<uint16_t>>(std::move(features));
+    const uint64_t n = tracked->size() * sizeof(uint16_t);
     *live_ += n;
     im.features = std::shared_ptr<const std::vector<uint16_t>>(
-        new std::vector<uint16_t>(std::move(features)), [live = live_, n](const std::vector<uint16_t>* v) {
+        tracked.release(), [live = live_, n](const std::vector<uint16_t>* v) {
           *live -= n;
           delete v;
         });

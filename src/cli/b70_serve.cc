@@ -52,6 +52,7 @@
 #include "cli/serve_adapters.h"
 #include "cli/inkling_vision_side.h"   // --vision: Inkling 2 Mini's image input
 #include "cli/vision_side.h"           // --vision: the Qwen family's image input
+#include "cli/sidecar_vision.h"        // --vision-sidecar: the same, with the tower in the daemon
 #include "common/card_fault.h"
 #include "common/json.h"
 #include "kernels/dflash_kernels.h"   // the Flash-Next drafter's candidate count
@@ -77,6 +78,7 @@
 #include "runtime/tp_plan.h"
 #include "runtime/verify_attn.h"   // the 64-row list's per-depth cap (the startup line)
 #include "runtime/vram_bars.h"
+#include "vision/sidecar.h"   // --vision-sidecar
 #include "cli/tp_dflash.h"
 #include "cli/tp_pair.h"
 #include "runtime/dflash/tp_dflash_drafter.h"
@@ -233,6 +235,7 @@ using cli::StdoutToStderr;
 server::LoadingListener* g_loading = nullptr;
 
 std::atomic<httplib::Server*> g_d1{nullptr};   // d1-Omni-2B's route while it listens
+vision::Sidecar* g_sidecar = nullptr;   // --vision-sidecar: the greeted daemon; attach_vision answers through it
 
 // The flags (cli/flags.h: each member is its flag, its default and its --help text).
 using cli::flags::Arg;
@@ -390,6 +393,18 @@ struct Flags {
                  "first load writes them; a later load of the same checkpoint and layout reads\n"
                  "them instead of repacking. Off without it; other models load without it.")]]
   std::string weights_cache;
+  [[=Help("on|PATH", "the vision encoder in a process of its own (b70-visiond): on starts it beside\n"
+                "this binary on a socket of this server's own and greets it; PATH connects to a daemon\n"
+                "already listening there. The startup line names the card the daemon holds and the\n"
+                "encoder behind it. With --vision on, image requests encode through it: the daemon\n"
+                "loads the tower and its weights (the plans keep their bytes off card 0 wherever the\n"
+                "daemon sits), and this process loads no vision weights - text serving does not\n"
+                "notice a daemon that is not there.")]]
+  std::string vision_sidecar;
+  [[=Help("N", "--vision-sidecar on: the card the daemon seats itself on, counted in its own\n"
+               "process's view of the cards (the text process's ZE_AFFINITY_MASK never reaches\n"
+               "the daemon).")]]
+  Arg<uint32_t> vision_device;
   [[=Section("\n  Number formats:\n"),
     =Help("bf16|int8", "the KV cache's form; int8 halves it.", "bf16")]]
   std::string kv_cache;   // empty: runtime::default_kv_cache()
@@ -650,6 +665,9 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
   if (f.draft_model.given && f.spec != "dflash" && f.spec != "auto")
     throw std::runtime_error("--draft-model names the DFlash 2 drafter: use it with --spec dflash or auto");
   if (f.layers.given) throw std::runtime_error("--layers belongs to Qwen3.8-Flash-Next; Inkling 2 Mini loads every layer");
+  if (!f.vision_sidecar.empty())
+    throw std::runtime_error("--vision-sidecar: the sidecar serves the Qwen family's tower; Inkling 2 Mini's vision "
+                             "stays in this process - drop --vision-sidecar");
   if (f.host_experts != runtime::qwen4exp::CpuExperts::Mode::Adaptive)
     throw std::runtime_error("--host-experts: Inkling 2 Mini keeps every expert on the card; drop the flag");
   const runtime::PrefillBackend backend = f.prefill_backend.value;
@@ -1294,12 +1312,31 @@ void check_mrope(const std::string& flag, const std::string& snapshot_dir) {
 }
 
 // The tower on card 0 (the embedding's), in the VRAM the plan kept for it, into options.vision: every request's images
-// reach the engine through it (replica: card 1's requests too - the features cross in host memory).
+// reach the engine through it (replica: card 1's requests too - the features cross in host memory). With
+// --vision-sidecar the same options.vision is the daemon's answer instead: this process loads no tower, and the
+// daemon's handshake must be the snapshot's own tower before the first image is taken.
 VisionHeld attach_vision(server::Options& options, l0::Context& card0, const std::string& snapshot_dir,
                          const QwenVision& v) {
   if (v.dir.empty()) return {options};
   const auto t0 = std::chrono::steady_clock::now();
   const uint32_t pad = image_token_id("--vision " + v.dir, snapshot_dir, v.dir);
+  if (g_sidecar != nullptr) {
+    const vision::Handshake h = g_sidecar->handshake();
+    if (h.encoder.name == "fake")
+      throw std::runtime_error("--vision-sidecar: the daemon on " + g_sidecar->socket() +
+                               " answers with the stand-in encoder: start it with --model the release whose " +
+                               "tower to load (or let --vision-sidecar on start it beside this server)");
+    const vision::ProcessorConfig cfg = cli::VisionSide::config(v.dir, v.max_pixels, v.min_pixels);
+    const vision::Capabilities expected = cli::expected_sidecar_capabilities(v.dir, cfg);
+    cli::check_sidecar_handshake(h, expected, g_sidecar->socket());
+    options.vision = std::make_shared<cli::SidecarVisionSide>(*g_sidecar, pad, cfg, h);
+    std::print(stderr,
+               "vision: images encode through the sidecar on {} ({}, rows {:d}, at most {:d} tokens an image): "
+               "this process loads no vision weights; images from {:d} to {:d} pixels, from {}\n",
+               g_sidecar->socket(), h.encoder.name, h.encoder.hidden, h.encoder.max_tokens, cfg.min_pixels, cfg.max_pixels,
+               v.dir.c_str());
+    return {options};
+  }
   auto side = std::make_shared<cli::VisionSide>(card0, v.dir, pad, v.max_pixels, v.min_pixels);
   const uint32_t tokens = cli::VisionSide::max_patches(side->processor()) / (side->merge() * side->merge());
   std::print(stderr, "vision: the tower on card 0 ({:.2f} GB) in {:.0f} ms; images from {:d} to {:d} pixels "
@@ -2417,12 +2454,18 @@ int run(int argc, char** argv) {
     return 0;
   }
   cli::refuse_dropped_model(path);
+  if (!f.vision_sidecar.empty() && f.vision == "off")
+    throw std::runtime_error("--vision-sidecar requires --vision on|RELEASE");
   // The compiled device binaries: the compiled-in directory (the Docker image, a build tree) or, in an extracted
   // release tarball, the one beside this executable - resolved once here, so a missing one fails at startup.
   (void)kernels::kernel_dir();
   server::Options options;
   options.host = f.host;
   if (f.port > 65535) throw std::runtime_error("--port is out of range");
+  if (f.vision_device.given && f.vision_sidecar != "on")
+    throw std::runtime_error(
+        "--vision-device belongs to a sidecar started here (--vision-sidecar on); a daemon named by its socket path "
+        "picked its card when it started");
   options.port = static_cast<int>(f.port);
   options.log_requests_dir = f.log_requests;
   options.metrics = f.metrics;
@@ -2501,7 +2544,7 @@ int run(int argc, char** argv) {
   if (d1 && f.request_timeout != 0)
     throw std::runtime_error("--request-timeout: d1-Omni-2B and d1-2B answer each request in one pass, with no partial "
                              "output to end early on; drop the flag");
-  if (d1 && (f.vision != "off" || f.vision_max_pixels.given || f.vision_min_pixels.given))
+  if (d1 && (f.vision != "off" || f.vision_max_pixels.given || f.vision_min_pixels.given || !f.vision_sidecar.empty()))
     throw std::runtime_error("--vision: d1-Omni-2B and d1-2B answer on text ids and read no images; drop the --vision "
                              "flags");
   // --prefix-cache-disk: the directory and its cap are checked before the model loads.
@@ -2724,6 +2767,26 @@ int run(int argc, char** argv) {
     if (!options.prefix_disk.dir.empty())
       options.prefix_disk.model += cli::VisionSide::cache_identity(vision_dir, f.vision_max_pixels.value,
                                                                    f.vision_min_pixels.value);
+  }
+  // The vision encoder's own process (docs/19-vision-sidecar.md), after --vision chose the release and
+  // before any engine loads: a daemon that cannot seat (a --vision-device past the visible cards, a
+  // --model holding no tower) names itself in seconds, not after the minutes a model takes. --vision on
+  // starts it with the same tower release and the same image bounds, so both ends size the same
+  // images. The local outlives every dispatch below it, and its daemon goes with this process.
+  std::optional<vision::Sidecar> sidecar;
+  if (!f.vision_sidecar.empty()) {
+    vision::SidecarSpec spec;
+    spec.socket = f.vision_sidecar;
+    if (f.vision_device.given) spec.device = f.vision_device.value;
+    if (!vision_dir.empty())
+      spec.extra_args = {"--model", vision_dir,
+                         "--max-pixels", std::to_string(f.vision_max_pixels.value),
+                         "--min-pixels", std::to_string(f.vision_min_pixels.value)};
+    sidecar.emplace(vision::Sidecar::open(spec));
+    const vision::Handshake h = sidecar->handshake();
+    std::print(stderr, "b70-serve: vision sidecar on {}: card '{}' is its device {} ({:.1f} GB), encoder '{}' speaks protocol {}\n",
+               sidecar->socket(), h.device_name, h.device_index, double(h.vram_bytes) / 1e9, h.encoder.name, h.protocol);
+    g_sidecar = &*sidecar;
   }
   const bool q4_seqs = max_num_seqs > 1 && is_q4;
   if (q4_seqs) cli::qwen4exp::check_seqs(pipe, max_num_seqs, cli::qwen4exp::model_name(path));
@@ -3032,8 +3095,13 @@ int run(int argc, char** argv) {
   QwenVision qwen_vision{vision_dir, f.vision_max_pixels.value, f.vision_min_pixels.value, 0};
   if (!vision_dir.empty()) {
     qwen_vision.bytes = cli::VisionSide::planned_bytes(vision_dir, qwen_vision.max_pixels, qwen_vision.min_pixels);
-    std::print(stderr, "vision: card 0 keeps {:.3f} GB for the tower beside the context; --vision off gives it back to "
-               "the context, --vision-max-pixels N shrinks the tower's scratch\n", qwen_vision.bytes / 1e9);
+    if (g_sidecar != nullptr)
+      std::print(stderr, "vision: card 0 keeps {:.3f} GB for the tower's weights and scratch - the sidecar's process "
+                 "allocates them, on this card unless --vision-device says otherwise; --vision off gives them back "
+                 "to the context\n", qwen_vision.bytes / 1e9);
+    else
+      std::print(stderr, "vision: card 0 keeps {:.3f} GB for the tower beside the context; --vision off gives it back to "
+                 "the context, --vision-max-pixels N shrinks the tower's scratch\n", qwen_vision.bytes / 1e9);
   }
   runtime::PrefillPath pp_path = cli::prefill_path(
       true, have_pp_backend ? pp_backend : runtime::prefill::default_prefill_backend());

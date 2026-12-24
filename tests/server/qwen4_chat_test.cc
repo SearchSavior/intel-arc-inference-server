@@ -88,7 +88,7 @@ struct FakeVision : server::VisionIface {
     d.image.grid_w = 6;
     return d;
   }
-  std::vector<uint16_t> run(const Decoded&) override { return std::vector<uint16_t>(kTokens * 8, uint16_t(0)); }
+  std::vector<uint16_t> run(Decoded&) override { return std::vector<uint16_t>(kTokens * 8, uint16_t(0)); }
 };
 
 struct NoTemplate : server::TemplateIface {
