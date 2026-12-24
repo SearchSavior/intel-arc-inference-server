@@ -1472,8 +1472,9 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds,
   uint32_t C = 0;
   for (uint32_t off = 0; off < P; off += C) {
     const uint32_t c0 = start + off;
-    C = block_hook_ ? runtime::prefill_chunk_rows(c0, P - off, chunk_limit, true, kBlock, false, 0, grid_on)
-                    : std::min(chunk_limit, P - off);
+    C = block_hook_
+            ? runtime::prefill_chunk_rows(c0, P - off, chunk_limit, true, kBlock, true, runtime::kPrefillTail, grid_on)
+            : std::min(chunk_limit, P - off);
     imm_.copy(pf_ids_->ptr(), ids.data() + off, size_t(C) * 4);
     Control c{};
     c.pos = c0;

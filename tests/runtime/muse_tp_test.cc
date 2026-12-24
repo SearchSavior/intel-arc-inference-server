@@ -210,7 +210,32 @@ int main(int argc, char** argv) {
     CHECK_EQ(id_cold, id_warm);
     CHECK(log_cold == log_warm);
     CHECK(gen_cold == gen_warm);
-    std::printf("  [3] 2-chunk-in-flight prefill (cos=%.6f) + 2048-block hook snapshot/restore bitwise OK\n", cos_ch);
+
+    // Mid-prompt hook cancellation: saving at 2048 then throwing must recover directly via load_state() without reset().
+    eng.reset();
+    bool hook_cancelled = false;
+    eng.set_block_hook([&](uint32_t end_pos, bool is_block) {
+      if (end_pos == 2048 && is_block) {
+        eng.save_state(snap_state.data());
+        eng.save_kv(0, 2048, snap_kv.data());
+        throw std::runtime_error("simulated mid-prompt cancel");
+      }
+    });
+    try {
+      (void)eng.prefill(p_long, nullptr, nullptr, /*chunk_rows=*/1024);
+    } catch (const std::runtime_error&) {
+      hook_cancelled = true;
+    }
+    eng.set_block_hook(nullptr);
+    CHECK(hook_cancelled);
+    eng.load_state(snap_state.data(), 2048);
+    eng.load_kv(0, 2048, snap_kv.data());
+    const uint32_t id_rec = eng.prefill(tail, nullptr, nullptr, /*chunk_rows=*/1024);
+    CHECK_EQ(id_rec, id_cold);
+    CHECK(eng.logits() == log_cold);
+    CHECK(eng.generate(4) == gen_cold);
+    std::printf("  [3] 2-chunk-in-flight prefill (cos=%.6f) + 2048-block hook snapshot/restore & cancel recovery OK\n",
+                cos_ch);
   }
 
   // 4. DFlash 2 TP drafter: greedy speculative decode == plain decode bit-for-bit + snapshot/restore.

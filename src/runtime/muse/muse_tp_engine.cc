@@ -832,9 +832,10 @@ uint32_t MuseTpEngine::prefill(const std::vector<uint32_t>& ids, double* seconds
   std::vector<ChunkPlan> chunks;
   for (uint32_t off = 0; off < P;) {
     const uint32_t c0 = start + off;
-    const uint32_t C = block_hook_
-                           ? runtime::prefill_chunk_rows(c0, P - off, chunk_limit, true, kBlock, false, 0, grid_on)
-                           : std::min(chunk_limit, P - off);
+    const uint32_t C =
+        block_hook_
+            ? runtime::prefill_chunk_rows(c0, P - off, chunk_limit, true, kBlock, true, runtime::kPrefillTail, grid_on)
+            : std::min(chunk_limit, P - off);
     ChunkPlan cp{off, c0, C};
     if (has_drafter()) {
       if (block_hook_) {
@@ -937,10 +938,13 @@ uint32_t MuseTpEngine::prefill(const std::vector<uint32_t>& ids, double* seconds
   }
   const auto drain = [&] {
     for (uint32_t i = 0; i < events; ++i) pool.host_signal(i);
+    bool ok = true;
     for (uint32_t r = 0; r < 2; ++r) {
-      compute_[r]->host_synchronize(prefill_timeout_ns_);
-      copy_[r]->host_synchronize(prefill_timeout_ns_);
+      if (!compute_[r]->host_synchronize(prefill_timeout_ns_)) ok = false;
+      if (!copy_[r]->host_synchronize(prefill_timeout_ns_)) ok = false;
+      if (kv_copy_[r] && !kv_copy_[r]->host_synchronize(prefill_timeout_ns_)) ok = false;
     }
+    return ok;
   };
 
   std::array<std::unique_ptr<MuseEngine::Prof>, 2> profs;
@@ -1017,8 +1021,15 @@ uint32_t MuseTpEngine::prefill(const std::vector<uint32_t>& ids, double* seconds
           try {
             invoke_mid_hook(cp.pos + cp.C);
           } catch (...) {
-            drain();
-            broken_ = true;
+            const bool drained = drain();
+            const uint32_t dirty_end = lag_j < n ? chunks[lag_j].pos + chunks[lag_j].C : cp.pos + cp.C;
+            for (auto& e : cards_) e->cur().kv_dirty_pos = std::max(e->cur().kv_dirty_pos, dirty_end);
+            if (!drained) {
+              broken_ = true;
+              if (slots() > 1) lost_.assign(slots(), true);
+            } else {
+              for (auto& e : cards_) e->reset();
+            }
             throw;
           }
         }
@@ -1101,6 +1112,9 @@ void MuseTpEngine::save_state(void* host) {
 
 void MuseTpEngine::load_state(const void* host, uint32_t pos) {
   if (pos > max_len()) throw std::out_of_range("muse tp: load_state pos past max_len");
+  // A restore replaces the session state, so clear any prior broken latch (e.g. a mid-prompt hook cancellation
+  // whose saved prefix snapshot the next request restores without calling reset() first).
+  if (broken_) reset();
   const auto* src = static_cast<const uint8_t*>(host);
   const size_t rb = cards_[0]->rings_state_bytes();
   cards_[0]->load_rings(src, pos);
