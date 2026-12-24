@@ -41,6 +41,9 @@ add_subdirectory(kolibri)
 # Qwen3.8-Flash-Next's planner (its engine is in this directory too) - its own directory.
 add_subdirectory(qwen4exp)
 
+# Muse Glimmer 1.5's decode on one card (runtime::muse::MuseEngine) - its own directory.
+add_subdirectory(muse)
+
 # the DFlash drafter's buffers, planner term and its two captured lists (draft, projection) - its own
 # directory, beside the engines it serves (runtime::Engine wires it in).
 add_subdirectory(dflash)

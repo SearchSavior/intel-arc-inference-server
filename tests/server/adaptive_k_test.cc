@@ -836,6 +836,24 @@ void test_dspine_block16() {
   CHECK(chosen(1) <= 7u);   // the 8-row lists pay: K 7's 2.46 ids at 1.25 plain steps, K 15's 2.50 at 1.41
   std::print("a block of 16: K 1..15 priced (8-row lists, then the 16-row list), the live prior of 16 rows, the policy "
              "to 15 at high acceptance and inside the 8-row lists at low and at a prose request's 0.6\n");
+
+  // Muse Glimmer 1.5 depth-indexed tables (1-card and TP=2): 16-row LiveCost interpolates across 4k..474k, drops to
+  // K = 3 at deep low-acceptance reasoning (alpha 0.50), and keeps K = 15 on high acceptance (alpha 0.95).
+  for (const bool tp : {false, true}) {
+    const auto table = MtpCost::muse_dflash_by_depth(tp);
+    LiveCost mlive(table);
+    CHECK_EQ(mlive.at(4096).verify.size(), size_t(16));
+    CHECK(mlive.at(474496).verify[15] > mlive.at(4096).verify[15]);
+    CHECK(mlive.at(474496).verify[3] < mlive.at(474496).verify[1]);   // shared-KV M=4 beats per-row M=2 at 474k
+    AdaptiveKOptions mo;
+    mo.max_k = 15;
+    mo.cost = tp ? MtpCost::muse_dflash_tp() : MtpCost::muse_dflash();
+    mo.live = [&](uint32_t pos) { return mlive.at(pos); };
+    AdaptiveK mk(mo);
+    (void)mk.next(474496);
+    CHECK_EQ(mk.best(0.95), 15u);
+    CHECK_EQ(mk.best(0.50), 3u);
+  }
 }
 
 int main() {

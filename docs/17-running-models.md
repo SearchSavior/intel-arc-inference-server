@@ -534,7 +534,7 @@ correct guess is a token almost for free, and a wrong one is discarded, so the m
 |---|---|---|
 | `auto` (the default) | the model's DFlash 2 drafter when it is in the Hugging Face cache, else its own head | as below |
 | `mtp` | the model's own head: the MTP head of the Qwen models, the DSpark drafter of Inkling 2 Mini | up to 3; DSpark up to 7 |
-| `dflash` | a separate draft model: DFlash 2, or DSpine for Qwen3.8-27B | up to 7; DSpine up to 15 |
+| `dflash` | a separate draft model: DFlash 2, or DSpine for Qwen3.8-27B | up to 7; DSpine and Muse Glimmer 1.5 up to 15 |
 | `off` | nothing | |
 
 The engine picks how many drafts to check in each step from the request's recent acceptance and the measured cost of a
@@ -547,6 +547,7 @@ several requests Inkling 2 Mini takes DFlash 2, and decodes without a drafter wh
 | Qwen3.8-Flash-Next | `urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound` | 0.5 GB |
 | Qwen3.8-27B | `urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound` | 1.2 GB |
 | Inkling 2 Mini | `urakozz/Inkling-2-Mini-DFlash2-W4A16-g64-AutoRound` | 0.4 GB |
+| Muse Glimmer 1.5 | `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant` | 1.75 GB |
 
 The bf16 releases these were made from (`incoai/Qwen4-35B-A3B-DFlash2`, `incoai/Qwen3.8-Flash-Next-DFlash2`,
 `z-lab/Qwen3.8-27B-DFlash2`) load too, as int8. A draft model's weights and its state per request come out of the
@@ -578,19 +579,19 @@ or after a prefix cache hit on an earlier prompt. Greedy requests repeat as they
 
 ## Which models, and what each supports
 
-| | Qwen4-35B-A3B | Qwen3.8-Flash-Next | Qwen3.8-27B | Inkling 2 Mini | d1-Omni-2B, d1-2B |
-|---|---|---|---|---|---|
-| cards | 1, 2 or 4 | 2 or 4 | 1, 2 or 4 | 1, 2 or 4 | 1 |
-| `tp` | yes | yes | yes | yes | no |
-| `replica` | yes | no | yes | yes | no |
-| `--spec mtp` | MTP head | MTP head | MTP head | DSpark | none |
-| `--spec dflash` | DFlash 2 | DFlash 2 | DFlash 2, DSpine | DFlash 2 | none |
-| `--kv-cache int8` | yes | yes | yes | yes | no KV cache |
-| `--prefill-backend l0-int8` | yes | yes | yes | yes | d1-Omni-2B |
-| images | yes | yes | yes | yes | no |
-| structured output | yes | yes | yes | no | own answer types |
-| trained context | 1,048,576 | 262,144 | 262,144 | 1,048,576 | 65,536 |
-| KV cache per position, bf16 | 20.18 KiB | 24.21 KiB | 64 KiB | 32 KiB | - |
+| | Qwen4-35B-A3B | Qwen3.8-Flash-Next | Qwen3.8-27B | Inkling 2 Mini | Muse Glimmer 1.5 | d1-Omni-2B, d1-2B |
+|---|---|---|---|---|---|---|
+| cards | 1, 2 or 4 | 2 or 4 | 1, 2 or 4 | 1, 2 or 4 | 1 or 2 | 1 |
+| `tp` | yes | yes | yes | yes | yes | no |
+| `replica` | yes | no | yes | yes | no | no |
+| `--spec mtp` | MTP head | MTP head | MTP head | DSpark | none | none |
+| `--spec dflash` | DFlash 2 | DFlash 2 | DFlash 2, DSpine | DFlash 2 | DFlash 2 | none |
+| `--kv-cache int8` | yes | yes | yes | yes | no: its own 4-bit cache | no KV cache |
+| `--prefill-backend l0-int8` | yes | yes | yes | yes | yes | d1-Omni-2B |
+| images | yes | yes | yes | yes | yes | no |
+| structured output | yes | yes | yes | no | no | own answer types |
+| trained context | 1,048,576 | 262,144 | 262,144 | 1,048,576 | 1,048,576 | 65,536 |
+| KV cache per position, bf16 | 20.18 KiB | 24.21 KiB | 64 KiB | 32 KiB | 4.06 KiB (4-bit) | - |
 
 A checkpoint of another model is refused at startup by name.
 
@@ -960,3 +961,56 @@ b70-decode LiquidAI/d1-Omni-2B --bench --audio-seconds 10,60,600     # the audio
   on d1-Omni-2B `b70:d1_audio_clips_total` and `b70:d1_audio_seconds_total`
 - `b70-decode` runs only `--bench`: each length with 1 and 16 questions, the median of five passes, and with
   `--audio-seconds` the audio encoder and the pass over a noise clip of each length.
+
+## Muse Glimmer 1.5
+
+Meta's dense 30B hybrid sliding/global model (`meta-models/Muse-Glimmer-1.5-30B-INT4`, `model_type: muse_glimmer`) runs
+on one B70 card, or split over two (`--parallel tp`), with its trained QAT recipe (int4 g256 `fractional_q4` weights, per-token int8 activations, 4-bit
+interleaved K/V on the 13 global layers and bf16 rings on the 39 sliding layers):
+
+```sh
+hf download meta-models/Muse-Glimmer-1.5-30B-INT4
+hf download meta-models/Muse-Glimmer-1.5-30B-INT4-assistant
+
+./build/src/cli/b70-serve meta-models/Muse-Glimmer-1.5-30B-INT4
+./build/src/cli/b70-serve meta-models/Muse-Glimmer-1.5-30B-INT4 --spec off
+./build/src/cli/b70-serve meta-models/Muse-Glimmer-1.5-30B-INT4 --prefill-backend l0-int8
+./build/src/cli/b70-serve meta-models/Muse-Glimmer-1.5-30B-INT4 --vision on
+./build/src/cli/b70-serve meta-models/Muse-Glimmer-1.5-30B-INT4 --parallel tp
+./build/src/cli/b70-serve meta-models/Muse-Glimmer-1.5-30B-INT4 --max-num-seqs 8
+./build/src/cli/b70-decode meta-models/Muse-Glimmer-1.5-30B-INT4 --bench --prefill-length 4096,32768 --tg 512
+./build/src/cli/b70-decode meta-models/Muse-Glimmer-1.5-30B-INT4 --ids tests/golden/prompts/muse_code.ids --prefill --n 128 --spec dflash
+```
+
+- **Context and memory:** 14.36 GB of text weights, 327.2 MB of fixed sliding-window rings, and 4,160 B/pos of 4-bit
+  global K/V fit the full trained 1,048,576-token context (`--max-len auto`) on a single 32 GB card (~21.1 GB total
+  including scratch; ~23.1 GB with the DFlash 2 drafter attached).
+- **Speculative decoding (DFlash 2):** `--spec auto` (default in `b70-serve`) attaches
+  `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant` (~1.96 GB on card 0, `K <= 15`) when cached, or pass
+  `--spec dflash` (with optional `--draft-model` and `--spec-max 1..15`) or `--spec off` to decode plain. Because
+  `muse_sm_fq4` is bitwise row-independent across `M = 1, 2, 4, 8, 16`, `--spec dflash` matches `--spec off` bit for
+  bit on both greedy and seeded sampled requests, and greedy verify runs argmax on the GPU (reading back only the 256 B
+  control block). Plain single-card decode runs at 37.65 t/s (depth 64, 87.2% MBU) / 36.56 t/s (depth 4096); with
+  DFlash 2 (`AdaptiveK`, verify 27.4 / 28.4 / 31.9 ms at `M = 4 / 8 / 16`, draft 5.4-5.5 ms), single-card throughput
+  reaches ~56 t/s on prose (1.5x) and ~195 t/s on code completions (5.2x).
+- **Prefill backends:** `--prefill-backend l0` (default) uses `muse_pf_gemm_fq4` for short chunks (`C <= 320`) and
+  exact `muse_dequant + pf_gemm_T0_B16_RG8` (with bf16 weight caching in spare VRAM) for longer chunks (~1,954 t/s at
+  4k, ~1,720 t/s at 32k). `--prefill-backend l0-int8` uses native group-256 W4A8 XMX DPAS (`muse_pf_gemm_w4a8`) with
+  fused int8 activation prep (~3,858 t/s at 4k, ~3,309 t/s at 32k). Add `--deterministic` with `l0-int8` to keep W4A8
+  at short chunks (`C <= 320`) so prefix-cache tail chunks match cold runs bit for bit.
+- **Prefix cache:** enabled by default (`--prefix-cache-gb auto`): snapshots hold the 39 sliding layers' last 2,047
+  rows (81.75 MB), the DFlash 2 drafter's 2,048-slot ring when attached (10.5 MB, keyed separately by `drafter_key()`),
+  and 4,160 B/pos of global 4-bit K/V on the 64-position restore grid and 2,048-position block grid.
+- **Chat, reasoning and tool calls:** `server::ChatFormat::muse()` renders `chat_template.jinja` (with
+  `reasoning_effort` in `{low, medium, high, xhigh}`), parses `to=self` reasoning channels and `<atem:function_calls>`
+  tool calls, and stops on EOS ids `200001` (`<|end_of_text|>`) and `200008` (`<|eot|>`).
+- **Vision:** `--vision on` loads the 50-layer quantized vision tower (~2.12 GB on card 0) and accepts image parts on
+  the `/v1/chat/completions` route. Without `--vision on`, image parts are refused with a clear message; video parts
+  are always refused.
+- **Two cards and several requests:** `--parallel tp` splits every layer over two cards, and `--parallel auto` takes
+  it when the asked context does not fit one card. `--max-num-seqs` serves up to 8 requests at once, on one card or
+  on two.
+- **Tool choice and structured output:** `tool_choice` `none`, `required` and a named tool are served; `required`
+  opens a message and the model names its recipient. `response_format` is refused with a 400.
+- **Refused flags:** `--parallel replica` / `replica-tp`, `--max-num-seqs` above 8, `--spec mtp` / `lookup`,
+  `--kv-cache`, `--layers`, `--host-experts`, `--vision-min-pixels` and `--vision-sidecar` are refused by name.

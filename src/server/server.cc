@@ -28,6 +28,7 @@
 #include "server/anthropic.h"
 #include "server/api_key.h"
 #include "server/batch_engine.h"
+#include "server/chat_muse.h"
 #include "server/chat_qwen4.h"
 #include "server/json_struct.h"
 #include "server/loop_guard.h"
@@ -800,6 +801,10 @@ std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pi
       pieces = qwen4_prompt(r.messages, r.tools, qwen4_controls(r.template_kwargs, r.reasoning_effort), &images,
                             &r.reasoning_ids);
       for (const PromptPiece& p : pieces) prompt += p.text;
+    } else if (opts_.chat_format.kind == ChatFormat::Kind::Muse) {
+      // Muse Glimmer 1.5's native renderer (server/chat_muse.h, O(M) tool-call lookup, no Jinja).
+      prompt = muse_prompt(r.messages, r.tools, muse_controls(r.template_kwargs, r.reasoning_effort, r.enable_thinking),
+                           &images);
     } else if (opts_.chat_format.template_kwargs()) {   // (Kolibri-1)
       // The top-level reasoning_effort becomes a template kwarg where the format reads one.
       const nlohmann::json kwargs =
@@ -837,6 +842,8 @@ std::vector<uint32_t> Server::probe_images(const std::vector<uint32_t>& ids, con
     throw BadRequest(std::to_string(images.size()) + " images in one request; this server takes at most " +
                      std::to_string(opts_.image_limit) + " (--limit-mm-per-prompt)");
   std::vector<uint32_t> tokens;
+  const auto wrap = opts_.vision->wrap_ids();
+  const uint64_t wrap_extra = (wrap.first != 0 ? 1 : 0) + (wrap.second != 0 ? 1 : 0);
   uint64_t len = ids.size();   // the prompt with every image's pad expanded
   uint64_t pixels = 0;
   for (size_t k = 0; k < images.size(); ++k) {
@@ -848,7 +855,7 @@ std::vector<uint32_t> Server::probe_images(const std::vector<uint32_t>& ids, con
       throw no_image_memory(k, images.size());
     }
     tokens.push_back(probes.back().tokens);
-    len += uint64_t(tokens.back()) - 1;
+    len += uint64_t(tokens.back()) + wrap_extra - 1;
     pixels += probes.back().pixels;
   }
   if (pixels > VisionIface::kRequestPixels)
@@ -864,7 +871,7 @@ std::vector<uint32_t> Server::probe_images(const std::vector<uint32_t>& ids, con
                      std::to_string(images.size()) + " image parts: it writes no image in a message of some role "
                      "(an image in a system, assistant or tool message); send the images in user messages");
   try {
-    return expand_pads(ids, tokens, opts_.vision->pad_id());
+    return expand_pads(ids, tokens, opts_.vision->pad_id(), wrap);
   } catch (const std::invalid_argument& error) {   // the text holds the image token itself
     throw BadRequest(std::string(error.what()) + ": the image token is written by image parts only");
   }
@@ -907,8 +914,11 @@ ImagePrompt Server::with_images(std::vector<uint32_t> ids, const std::vector<std
   times.decode_s = decode_s;
   times.count = uint32_t(images.size());
   // the pads were checked against the images with their headers (probe_images)
-  ImagePrompt p = opts_.chat_format.kind == ChatFormat::Kind::Inkling   // image tokens in the ordinary 1D positions
-                      ? expand_inkling_images(ids, encoded, opts_.vision->pad_id(), opts_.vision->merge())
+  const bool linear_pos =
+      opts_.chat_format.kind == ChatFormat::Kind::Inkling || opts_.chat_format.kind == ChatFormat::Kind::Muse;
+  ImagePrompt p = linear_pos   // image tokens in the ordinary 1D positions
+                      ? expand_inkling_images(ids, encoded, opts_.vision->pad_id(), opts_.vision->merge(),
+                                              opts_.vision->wrap_ids())
                       : expand_images(ids, encoded, opts_.vision->pad_id(), opts_.vision->merge());
   std::print(stderr, "images: {:d} ({:d} tokens) in {:.1f} ms\n", images.size(), p.ids.size() - ids.size() + images.size(),
              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
@@ -1210,6 +1220,8 @@ struct Server::TextRouter {
 std::string Server::structured_refusal(const Request& r) const {
   if (r.structured.json && opts_.chat_format.kind == ChatFormat::Kind::Inkling && r.chat)
     return "response_format: structured output is not supported for this model's chat format (Inkling 2 Mini)";
+  if (r.structured.json && opts_.chat_format.kind == ChatFormat::Kind::Muse && r.chat)
+    return "response_format: structured output is not supported for this model's chat format (Muse Glimmer 1.5)";
   return "";
 }
 
@@ -1218,7 +1230,8 @@ std::unique_ptr<grammar::Constraint> Server::make_constraint(const Request& r, c
   OutputSpec spec;
   spec.out = r.structured;
   const ChatFormat::Kind kind = opts_.chat_format.kind;
-  if (r.chat && kind == ChatFormat::Kind::Inkling) {   // calls in their own blocks: strict tools are not enforced
+  // calls in their own blocks (Inkling) or messages (Muse): strict tools are not enforced
+  if (r.chat && (kind == ChatFormat::Kind::Inkling || kind == ChatFormat::Kind::Muse)) {
     if (!spec.out.json) return nullptr;
     throw BadRequest(structured_refusal(r));
   }
@@ -1285,6 +1298,8 @@ void Server::tool_choice_setup(const Request& r, const std::string& prompt, Text
   // none: no call at all. Inkling's calls close the thinking they stand in, and the server then writes the required one.
   if (r.tool_choice == C::None || opts_.chat_format.kind == ChatFormat::Kind::Inkling)
     text.parser->set_open_calls(false);
+  // Muse's calls are messages with no marker of one id: under none a message to a tool is read as content.
+  if (r.tool_choice == C::None && opts_.chat_format.kind == ChatFormat::Kind::Muse) text.parser->set_parse_calls(false);
   if (r.tool_choice == C::None) {
     std::lock_guard<std::mutex> lock(impl_->prompt_mutex);   // the tokenizer is one thread's at a time
     for (const std::string& marker : tool_call_markers(opts_.chat_format))
@@ -2389,7 +2404,9 @@ constexpr double kPingSeconds = 10;
 
 std::string Server::sign_thinking(const std::vector<uint32_t>& out_ids, const std::string& text) {
   // the ids before the model's close of its reasoning (all of them when it never closed it)
-  const char* close_text = opts_.chat_format.kind == ChatFormat::Kind::Inkling ? "<|end_message|>" : "</think>";
+  const ChatFormat::Kind kind = opts_.chat_format.kind;
+  const char* close_text =
+      kind == ChatFormat::Kind::Inkling ? "<|end_message|>" : kind == ChatFormat::Kind::Muse ? "<|eom|>" : "</think>";
   std::vector<uint32_t> close;
   {
     std::lock_guard<std::mutex> lock(impl_->prompt_mutex);   // the tokenizer is one thread's at a time

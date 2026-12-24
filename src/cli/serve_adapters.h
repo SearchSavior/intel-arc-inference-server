@@ -93,9 +93,8 @@ struct TemplateAdapter : server::TemplateIface {
   chat::Template tmpl;
 };
 
-// A chat format that builds its prompt without a Jinja template (Qwen4: the release's encoder, server/chat_qwen4.h):
-// the snapshot's template is not loaded - Qwen4's chat_template.jinja (tokenizer-compat/'s) uses what the renderer
-// cannot evaluate, and the server never renders through it.
+// A chat format that builds its prompt without a Jinja template (Qwen4: server/chat_qwen4.h; Muse: server/chat_muse.h):
+// the snapshot's template is not loaded and the server never renders through Minja.
 struct NoTemplate : server::TemplateIface {
   std::string render(const nlohmann::ordered_json&, const nlohmann::ordered_json&, bool) override {
     throw std::logic_error("this chat format renders without a chat template");

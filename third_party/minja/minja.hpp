@@ -3126,18 +3126,48 @@ inline std::shared_ptr<Context> Context::builtins() {
   globals.set("in", simple_function("in", { "item", "items" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
       return in(args.at("item"), args.at("items"));
   }));
-  globals.set("unique", simple_function("unique", { "items" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
+  // b70 patch: Jinja's unique(items, case_sensitive=False) and sort(value, reverse=False, case_sensitive=False).
+  globals.set("unique", simple_function("unique", { "items", "case_sensitive" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
       auto & items = args.at("items");
       if (!items.is_array()) throw std::runtime_error("object is not iterable");
+      const bool case_sensitive = args.contains("case_sensitive") && args.at("case_sensitive").to_bool();
       std::unordered_set<Value> seen;
       auto result = Value::array();
       for (size_t i = 0, n = items.size(); i < n; i++) {
-        auto pair = seen.insert(items.at(i));
+        Value item = items.at(i);
+        Value key = item;
+        if (!case_sensitive && key.is_string()) {
+          std::string s = key.get<std::string>();
+          for (char & c : s) c = static_cast<char>(::tolower(static_cast<unsigned char>(c)));
+          key = Value(s);
+        }
+        auto pair = seen.insert(key);
         if (pair.second) {
-          result.push_back(items.at(i));
+          result.push_back(item);
         }
       }
       return result;
+  }));
+  globals.set("sort", simple_function("sort", { "value", "reverse", "case_sensitive" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
+      auto & items = args.at("value");
+      if (!items.is_array()) throw std::runtime_error("object is not iterable");
+      const bool reverse = args.contains("reverse") && args.at("reverse").to_bool();
+      const bool case_sensitive = args.contains("case_sensitive") && args.at("case_sensitive").to_bool();
+      const auto folded = [&](const Value & v) -> Value {
+        if (case_sensitive || !v.is_string()) return v;
+        std::string s = v.get<std::string>();
+        for (char & c : s) c = static_cast<char>(::tolower(static_cast<unsigned char>(c)));
+        return Value(s);
+      };
+      std::vector<Value> elems;
+      elems.reserve(items.size());
+      for (size_t i = 0, n = items.size(); i < n; ++i) elems.push_back(items.at(i));
+      std::stable_sort(elems.begin(), elems.end(), [&](const Value & a, const Value & b) {
+        return reverse ? folded(b) < folded(a) : folded(a) < folded(b);
+      });
+      auto out = Value::array();
+      for (auto & e : elems) out.push_back(e);
+      return out;
   }));
   auto make_filter = [](const Value & filter, Value & extra_args) -> Value {
     return simple_function("", { "value" }, [=](const std::shared_ptr<Context> & context, Value & args) {

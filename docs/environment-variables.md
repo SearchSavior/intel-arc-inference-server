@@ -60,6 +60,7 @@ Each variable replaces a choice the engine makes itself.
 | `B70_Q4_RESIDENT` | Qwen3.8-Flash-Next | the planner's choice | where the routed experts are placed: `all`, `none`, `random:<fraction>:<seed>` or `adversarial`, which puts the most used experts in host memory. The output is the same for every placement |
 | `B70_CPU_EXPERTS_AVX2` | experts computed on the CPU | off | `1` uses the AVX2 code path on a CPU with AVX-512 |
 | `B70_REQUIRE_GPU_LOCK` | every program that opens a card | off | for machines on which GPU jobs share a lock: opening a card fails unless `B70_GPU_LOCK_HELD` is set too, which the lock's wrapper does |
+| `MUSE_W4A8` | `b70-decode` and `muse_golden_test`, Muse Glimmer 1.5 | `0` | `1` takes the `l0-int8` prompt pass when `--prefill-backend` is not on the command line |
 
 ## Scripts in `tools/`
 
@@ -89,7 +90,7 @@ candidates' scores may be before a test treats the choice between them as undete
 | `B70_Q4_TIE_TOL`, `B70_Q4_SEL_TOL` | `qwen4exp_golden_test`, `qwen4exp_partial_test` | `1e-3` | the tie tolerances of the expert routing and of the sparse attention's block selection |
 | `B70_Q4_EXPERT_CHECK` | `qwen4exp_tier_synth_test` | on | `off` skips the check of the expert blocks after loading |
 | `B70_SNAPSHOT_DIR` | `template_test`, `prompt_order_test` | Qwen3.8-27B's snapshot | the snapshot whose chat template is rendered |
-| `B70_Q4EXP_TOKENIZER_JSON`, `B70_INKLING2_TOKENIZER_JSON` | the Qwen3.8-Flash-Next and Inkling 2 Mini tokenizer tests | the snapshot's file | the `tokenizer.json` to test |
+| `B70_Q4EXP_TOKENIZER_JSON`, `B70_INKLING2_TOKENIZER_JSON`, `B70_MUSE15_TOKENIZER_JSON` | the Qwen3.8-Flash-Next, Inkling 2 Mini and Muse Glimmer 1.5 tokenizer tests | the snapshot's file | the `tokenizer.json` to test |
 | `B70_DUMP_FORCED`, `B70_FORCED_JUDGE`, `B70_FORCED_BF16` | the fp32 judge (`tests/golden/forced_judge.h`, `tests/server/spec_judge.h`) | unset | directories: where forced-token runs are written, the fp32 references, and the bf16 references ([14-golden-gate.md](14-golden-gate.md)) |
 | `B70_MTP_JUDGE` | `mtp_head_test` | unset | the directory of the MTP head's fp32 references |
 | `B70_SERVE_ARGS`, `B70_SERVE_WAIT_S`, `B70_SERVE_CLIENTS`, `B70_SERVE_DECODE_AFTER` | `golden_server_test` | unset, `300`, unset, unset | more `b70-serve` arguments; the seconds to wait for the server; the number of clients that send every prompt at once; `1` to compare the responses with `b70-decode` after the server stops |

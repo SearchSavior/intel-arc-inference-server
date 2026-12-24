@@ -61,6 +61,9 @@
 #ifndef RASTER
 #define RASTER 0
 #endif
+#ifndef RASTER_G
+#define RASTER_G 1
+#endif
 #if SILU_EPI && TRANSB
 #error "pf_gemm: the SiLU epilogue belongs to the gate||up slab GEMM, whose B is [K][N]"
 #endif
@@ -282,6 +285,17 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
                       ulong strideA, ulong strideB, ulong strideC NORM_ARGS) {
 #endif
 #if RASTER
+#if RASTER_G > 1
+  // Grouped 2D raster: groups of RASTER_G row blocks walked M-fastest inside each group and N-outer, so a 32-WG wave
+  // over a wide full-N launch holds RASTER_G row blocks x (32 / RASTER_G) column blocks inside L2 without slabs.
+  const uint wid = get_group_id(0) + get_num_groups(0) * get_group_id(1);
+  const uint nn = (uint)get_num_groups(1), nm = (uint)get_num_groups(0);
+  const uint g0 = wid / ((uint)RASTER_G * nn) * (uint)RASTER_G;
+  const uint gm = min((uint)RASTER_G, nm - g0);
+  const uint t = wid - g0 * nn;
+  const uint gx = g0 + t % gm;
+  const uint gy = t / gm;
+#else
   // The work-group order with the N axis fastest: the dispatch walks group ids x-first, so
   // consecutive work-groups take the same row block's column blocks (a 1024-column slab is 4
   // of them) and a wave of 32 holds 8 row blocks x 4 column blocks of the tile grid instead
@@ -289,6 +303,7 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
   const uint wid = get_group_id(0) + get_num_groups(0) * get_group_id(1);
   const uint gx = wid / get_num_groups(1);   // M axis
   const uint gy = wid % get_num_groups(1);   // N axis
+#endif
 #else
   const uint gx = get_group_id(0);   // M axis: consecutive ids share a B column block
   const uint gy = get_group_id(1);   // N axis

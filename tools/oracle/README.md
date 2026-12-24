@@ -25,6 +25,7 @@ Some references need another version of `transformers` and run in their own Pyth
 | Qwen4-35B-A3B, Qwen3.8-Flash-Next (`qwen4exp_ref.py`), image fixtures and vision towers | 5.26 | `torchvision` and `pillow` for images |
 | Inkling 2 Mini (`inkling_ref.py`) | the commit in its requirements file | `inkling2_requirements.txt` |
 | d1-Omni-2B, d1-2B (`d1_ref.py`) | 5.19.0 | `d1_requirements.txt` |
+| Muse Glimmer 1.5 (`muse_ref.py`) | 5.27.1 | `muse_requirements.txt` |
 
 ## Running it
 
@@ -109,6 +110,7 @@ Each tool's docstring holds its full usage.
 | `qwen4exp_mtp.py`, `mtp_ref.py` | the MTP heads of the Qwen4 family and of Qwen3.8-27B |
 | `inkling_ref.py` | Inkling 2 Mini: `run`, `forced`, `acceptance` |
 | `d1_ref.py`, `d1_golden.py` | d1-Omni-2B and d1-2B: one pass over a request, and the golden request set |
+| `muse_ref.py`, `muse_golden.sh` | Muse Glimmer 1.5: `run`, `facts`, `weights`, `hfcheck`, and the golden set ([below](#muse-glimmer-15-text-reference)) |
 | `d1_serve_check.py` | the decision API of a running `b70-serve` against the model's own runner |
 | `device.py` | runs the fp32 references on a GPU (`--device xpu`), after checking the GPU's fp32 precision |
 | `ref_compare.py` | compares two reference sets of the same contexts |
@@ -146,8 +148,8 @@ Each tool's docstring holds its full usage.
 ## Fixtures
 
 Several C++ tests read small committed fixtures that these tools write: `qwen4exp_fixture.py`, `qwen4exp_ple_fixture.py`,
-`qwen4exp_mtp_fixture.py`, `qwen4_mrope_fixture.py`, `dflash_fixture.py`, `kv8_sim_fixture.py`, `d1_decide_fixture.py`. Each
-docstring holds the command and the target file. For example:
+`qwen4exp_mtp_fixture.py`, `qwen4_mrope_fixture.py`, `dflash_fixture.py`, `kv8_sim_fixture.py`, `d1_decide_fixture.py`,
+`muse_fixture.py`. Each docstring holds the command and the target file. For example:
 
 ```sh
 tools/oracle/run_in_container.sh 'python3 tools/oracle/qwen4exp_ple_fixture.py \
@@ -166,3 +168,43 @@ tools/oracle/run_in_container.sh 'python3 tools/oracle/test_dflash_ref.py'
 python -m pytest -q tools/oracle/test_inkling_ref.py
 python -m pytest -q tools/oracle/test_d1_ref.py
 ```
+
+## Muse Glimmer 1.5 text reference
+
+`muse_ref.py` restates two implementations and is held to each bitwise on a tiny checkpoint in the release's own
+packed form: `--recipe hf` is transformers 5.27.1's `modeling_muse_glimmer.py` on the dequantised weights (W4A16), and
+`--recipe qat` (the default) is the recipe the INT4 release was trained for (`qat_quantization_spec.json`: per-token int8
+activations into every linear and the head, 4-bit K/V on the 13 global layers) with the roundings of Meta's ExecuTorch
+port (`pytorch/executorch` `examples/models/muse-glimmer`, what `muse-inference` serves). The docstring lists every
+rounding. Two facts the spec does not say and the port does: the activation's `codes * scale` is rounded to bf16 before
+the GEMM, and K's 4-bit groups of 32 run in the port's interleaved head_dim order (its converter interleaves the q/k rows
+the release stores half-split), so in the release's order group j of K holds dims 16j..16j+15 and 64+16j..64+16j+15.
+The tiny model's query scale is the port's `43.7840518911 / sqrt(head_dim)`, which is the 30B's 3.87.
+
+Set up a CPU venv from `tools/oracle/muse_requirements.txt` (torch 2.16 from PyTorch's CPU index first, pinned
+`transformers==5.27.1`). Then, from the repository root:
+
+```sh
+MUSE_ET=<executorch checkout>/examples/models/muse-glimmer python -m pytest -q tools/oracle/test_muse_ref.py
+python -m tools.oracle.muse_make_tiny $B70_DATA/oracle-out/muse/tiny --layers 2 --real-widths
+S=<snapshot of meta-models/Muse-Glimmer-1.5-30B-INT4>
+BF16=<snapshot of meta-models/Muse-Glimmer-1.5-30B>
+python tools/oracle/muse_ref.py facts $S
+python tools/oracle/muse_ref.py weights $S $BF16
+python tools/oracle/muse_ref.py hfcheck $S --layers 4 --gen 4
+python tools/oracle/muse_ref.py hfcheck $BF16 --layers 4 --gen 4
+PYTHON=<venv>/bin/python SNAP=$S tools/oracle/muse_golden.sh
+```
+
+`muse_ref.py weights` checks all 627 language-model tensors between `Muse-Glimmer-1.5-30B-INT4` (`a40eef96`) and the
+BF16 release (`4bc2b405`): 0/627 are byte-exact because the INT4 release is QAT-trained from BF16 (unquantised norms
+match to cos 0.999999 / max abs 0.03125; quantized linears match within ~0.5 quantization step, worst cos 0.977729 on
+`layers.51.self_attn.v_proj`). Both checkpoints pass `muse_ref.py hfcheck` bitwise against `transformers==5.27.1` on
+4 real layers (3 sliding + 1 global, 16 prompt ids + 4 cached decode steps).
+
+Without `MUSE_ET`, or without torchao, the two ExecuTorch tests skip and the other nine run (including `dequant.py`
+parity, window boundaries 6/8/12, and high start position `pos0 = 1,000,000`). The tokenizer prepends BOS `200000`, so
+the committed prompt id files live at `tests/golden/prompts/muse_{prose,code,cjk,long,4k,agentic}.ids` and
+`muse_golden.sh` regenerates `$B70_DATA/oracle-out/muse/qat-{bf16,f32}/{prose,code,cjk}.golden.safetensors` (`--gen
+32`). The golden file holds `embed`, `mixer.L*`, `mlp.L*`, `resid.L*` (prompt rows), `logits` (every row), `tokens`
+and `nll`.

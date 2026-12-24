@@ -202,6 +202,9 @@ add_ocloc_kernel(pf_gemm_T0_B16 SOURCE ${PF_GEMM_CL} DEFINES TRANSB=0 C_BF16=1
 # its raster form (a chunk past one wave a slab: Qwen3.8's, Qwen3.8-Flash-Next's 4096-row chunk)
 add_ocloc_kernel(pf_gemm_T0_B16_R SOURCE ${PF_GEMM_CL} DEFINES TRANSB=0 C_BF16=1 RASTER=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
+# grouped 2D raster over full-N launches without slabs (bit-identical to pf_gemm_T0_B16; RG8 beat RG4 and RG0)
+add_ocloc_kernel(pf_gemm_T0_B16_RG8 SOURCE ${PF_GEMM_CL} DEFINES TRANSB=0 C_BF16=1 RASTER=1 RASTER_G=8
+                 OPTIONS -cl-intel-256-GRF-per-thread)
 # Qwen3.8-Flash-Next's hyper-connection up-mix with q4_hc_up_fin in the epilogue (HC_FIN = the hidden width), and its
 # raster form, at 128 rows a work-group (WG_M 128: two work-groups a core, one's fin beside the other's DPAS), the gate
 # from the table (HC_SIG). Additive.

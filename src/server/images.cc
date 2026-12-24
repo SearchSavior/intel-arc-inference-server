@@ -181,7 +181,7 @@ ImagePrompt expand_images(const std::vector<uint32_t>& ids, const std::vector<Vi
 }
 
 ImagePrompt expand_inkling_images(const std::vector<uint32_t>& ids, const std::vector<VisionIface::Image>& images,
-                                  uint32_t pad, uint32_t merge) {
+                                  uint32_t pad, uint32_t merge, std::pair<uint32_t, uint32_t> wrap) {
   check_pads(ids, images.size(), pad);
   ImagePrompt out;
   out.media = std::make_shared<runtime::PromptMedia>();
@@ -194,23 +194,37 @@ ImagePrompt expand_inkling_images(const std::vector<uint32_t>& ids, const std::v
     }
     const VisionIface::Image& im = images[k++];
     const uint32_t tokens = im.grid_t * (im.grid_h / merge) * (im.grid_w / merge);
+    if (wrap.first != 0) {
+      out.ids.push_back(wrap.first);
+      out.keys.push_back(wrap.first);
+    }
     out.media->rows.emplace_back(uint32_t(out.ids.size()), im.features);
     for (uint32_t j = 0; j < tokens; ++j) {
       out.ids.push_back(pad);
       out.keys.push_back(image_key(im.digest, j));
+    }
+    if (wrap.second != 0) {
+      out.ids.push_back(wrap.second);
+      out.keys.push_back(wrap.second);
     }
   }
   for (size_t i = 0; i < images.size(); ++i) key_window(out.keys, out.media->rows[i].at, images[i].digest);
   return out;
 }
 
-std::vector<uint32_t> expand_pads(const std::vector<uint32_t>& ids, const std::vector<uint32_t>& tokens, uint32_t pad) {
+std::vector<uint32_t> expand_pads(const std::vector<uint32_t>& ids, const std::vector<uint32_t>& tokens, uint32_t pad,
+                                  std::pair<uint32_t, uint32_t> wrap) {
   check_pads(ids, tokens.size(), pad);
   std::vector<uint32_t> out;
   size_t k = 0;
   for (const uint32_t id : ids) {
-    if (id != pad) out.push_back(id);
-    else out.insert(out.end(), tokens[k++], pad);
+    if (id != pad) {
+      out.push_back(id);
+    } else {
+      if (wrap.first != 0) out.push_back(wrap.first);
+      out.insert(out.end(), tokens[k++], pad);
+      if (wrap.second != 0) out.push_back(wrap.second);
+    }
   }
   return out;
 }
