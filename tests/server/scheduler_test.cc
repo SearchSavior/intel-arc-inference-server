@@ -2515,6 +2515,44 @@ void test_stall_budget() {
     CHECK_EQ(at, 4000u);
     same_as_alone("stall budget at the engine's floor, B", {P(302, 4000), 4, {}}, b, 8192);
   }
+  for (const uint32_t passes : {1u, 2u}) {   // three prompts beside A whose rests are all under the floor: the runs that take
+      // their whole cut stay within the engine's passes, the others wait, and no call but a prompt's last rows is under
+      // the floor
+    MockBatchEngine eng(4, 8192);
+    configure(eng);
+    eng.cut = 2048;
+    eng.pass = 2048 / passes;
+    eng.n_passes = passes;
+    eng.min_pass = 704;
+    eng.step_cost = 0.01;
+    eng.prefill_rate = 10000;
+    eng.prefill_fixed = 0.02;
+    SchedulerOptions o = opts();
+    o.clock = [&eng] { return eng.clock; };
+    o.stall_ms = 50;
+    Out a, b[3];
+    size_t before = 0;
+    {
+      Scheduler s(eng, o);
+      CHECK(s.submit(make({P(301, 1000), 300, {}}, a, eng)) != nullptr);
+      while (a.ids.empty()) s.tick();
+      before = pass_calls(eng).size();
+      for (uint32_t i = 0; i < 3; ++i) CHECK(s.submit(make({P(310 + i, 800), 4, {}}, b[i], eng)) != nullptr);
+      drain(s);
+    }
+    const auto calls = pass_calls(eng);
+    uint32_t at = 0;
+    for (size_t k = before; k < calls.size(); ++k) {
+      uint32_t n = 0;
+      for (const auto& c : calls[k]) n += c.second;
+      CHECK(n <= 2048u);
+      CHECK(n >= 704u);
+      at += n;
+    }
+    CHECK_EQ(at, 2400u);
+    for (uint32_t i = 0; i < 3; ++i)
+      same_as_alone("several rests under the engine's floor", {P(310 + i, 800), 4, {}}, b[i], 8192);
+  }
   {   // two passes in flight (tp): a cut call runs as two halves on the grid, the first rounded up; a call whose second
       // half would be under a minimum run (192) stays one pass; the ids as alone
     MockBatchEngine eng(2, 8192);

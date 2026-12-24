@@ -1034,8 +1034,21 @@ void Scheduler::pack_pass(PrefillCall& call, bool decoding, uint32_t card) {
     }
     for (size_t i : by_rest)   // a run below the minimum waits for a later pass (unless it is its whole cut)
       if (share[i] < kMinPassRun && share[i] != cuts[i].n) share[i] = 0;
-    for (size_t i : by_rest)
-      if (share[i] != 0 && cuts[i].n - share[i] < floor) share[i] = cuts[i].n;
+    // a run that would leave fewer rows than the floor takes its whole cut where the passes hold it; where they do not,
+    // it leaves the floor's rows, or waits for a later pass
+    uint32_t spare = rows * passes - (passes > 1 && jobs.size() > 1 ? (passes - 1) * kPassRowAlign : 0);
+    for (const uint32_t n : share) spare -= std::min(spare, n);
+    for (size_t i : by_rest) {
+      const uint32_t rest_rows = cuts[i].n - share[i];
+      if (share[i] == 0 || rest_rows == 0 || rest_rows >= floor) continue;
+      uint32_t n = cuts[i].n;
+      if (rest_rows > spare) {
+        n = n > floor ? (n - floor) / kPassRowAlign * kPassRowAlign : 0;
+        if (n < kMinPassRun) n = 0;
+      }
+      spare = spare + share[i] - n;
+      share[i] = n;
+    }
   }
   call.jobs.clear();
   call.chunks.clear();
