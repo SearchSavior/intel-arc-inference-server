@@ -1,11 +1,12 @@
 #pragma once
-// The framing b70-visiond and its client speak (docs/19-vision-sidecar.md): frames over one blocking
+// The framing b70-visiond and its client speak (docs/20-vision-sidecar.md): frames over one blocking
 // AF_UNIX stream. Every frame is a 16-byte header and a payload; control payloads are JSON documents,
 // body payloads are raw bytes. Little-endian throughout - a same-host socket, both ends x86-64 today,
 // spelled out so a second host architecture cannot read the frames wrong silently.
 #include <sys/types.h>
 
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -23,7 +24,7 @@ static_assert(std::endian::native == std::endian::little,
 
 // The protocol both ends speak; a mismatch is refused at the handshake, before any pixel travels.
 // Digest lookup is an optional extension of this version, negotiated by the hello rather than by a
-// version bump: a peer that does not advertise it keeps using the original encode exchange.
+// version bump: a peer that does not advertise it uses the plain encode exchange.
 inline constexpr uint32_t kProtocol = 1;
 
 // 'B', 'V', '1', 0 read little-endian.
@@ -38,13 +39,14 @@ enum Kind : uint8_t {
   kHelloRes = 2,   // <- {protocol, digest_lookup?, device, encoder} (client.cc's Handshake)
   kEncodeReq = 3,  // -> {min_pixels, max_pixels}; the image follows in a kBodyReq frame
   kBodyReq = 4,    // -> raw encoded-image bytes
-  kEncodeRes = 5,  // <- {digest, grid_t, grid_h, grid_w, tokens, hidden, cache_hit}, or {error} naming why
+  kEncodeRes = 5,  // <- {digest, grid_t, grid_h, grid_w, tokens, hidden, cache_hit, decode_s, tower_s}, or
+                   //    {error} naming why, with no_memory: true when the daemon's host has no room for it
   kBodyRes = 6,    // <- bf16 feature rows [tokens][hidden], little-endian
   kPing = 7,       // -> empty; answered kPong with the same seq
   kPong = 8,       // <- empty
   kBye = 9,        // -> empty: the client is done; the daemon keeps listening for the next one
   kLookupReq = 10, // -> {image_sha256, min_pixels, max_pixels}; no image body follows
-  kLookupRes = 11, // <- {hit: false}, or {error}; a hit is the ordinary kEncodeRes + kBodyRes instead
+  kLookupRes = 11, // <- {hit: false}, or kEncodeRes' {error}; a hit is the ordinary kEncodeRes + kBodyRes instead
 };
 
 class ProtocolError : public std::runtime_error {
@@ -73,6 +75,8 @@ class Connection {
   // Receive a payload straight into caller-owned storage. A length mismatch is a ProtocolError; the
   // caller must close the stream because the unread payload remains on it.
   bool recv_into(uint8_t& kind, uint32_t& seq, std::span<std::byte> out);
+  // Bound every read from here on: one that waits longer throws std::system_error (ETIMEDOUT). 0: no bound.
+  void limit_receive(std::chrono::milliseconds limit);
   void close();
   // The peer process credential for an AF_UNIX stream, used to verify owned-daemon startup.
   pid_t peer_pid() const;

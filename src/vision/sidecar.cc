@@ -1,5 +1,6 @@
 #include "vision/sidecar.h"
 
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -27,16 +28,18 @@ std::string exe_dir() {
   return std::filesystem::path(std::string(buf.data(), size_t(n))).parent_path().string();
 }
 
-// Where an owned daemon's socket lives: a directory named for this uid, private (0700) and refused
-// unless it is truly ours - in a shared /tmp another user can plant their own socket at a guessed
-// name and make our startup fight it. The daemon guards the socket inside (0600); the directory
-// keeps even the path out of other users' reach.
+// Where an owned daemon's socket lives: a directory named for this uid in $XDG_RUNTIME_DIR, or in /tmp
+// without one, private (0700) and refused unless it is truly ours - in a shared /tmp another user can
+// plant their own socket, or a link to a directory of ours, at a guessed name. The daemon guards the
+// socket inside (0600); the directory keeps even the path out of other users' reach.
 std::string socket_dir() {
-  const std::string dir = "/tmp/b70-visiond-" + std::to_string(::getuid());
+  const char* const runtime = std::getenv("XDG_RUNTIME_DIR");
+  const std::string dir = std::string(runtime != nullptr && *runtime != '\0' ? runtime : "/tmp") + "/b70-visiond-" +
+                          std::to_string(::getuid());
   if (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST)
     throw std::system_error(errno, std::system_category(), "vision: mkdir " + dir);
   struct stat st{};
-  if (::stat(dir.c_str(), &st) != 0)
+  if (::lstat(dir.c_str(), &st) != 0)
     throw std::system_error(errno, std::system_category(), "vision: stat " + dir);
   if (!S_ISDIR(st.st_mode) || st.st_uid != ::getuid())
     throw std::runtime_error("vision: '" + dir + "' is not this user's directory - remove it, or start "
@@ -85,10 +88,10 @@ bool remove_stale_socket(const std::string& path, dev_t expected_dev, ino_t expe
 
 }  // namespace
 
-pid_t spawn_daemon(const std::vector<std::string>& argv) {
+pid_t spawn_daemon(const std::vector<std::string>& argv, bool all_cards, int lifeline) {
   if (argv.empty()) throw std::invalid_argument("vision: empty daemon argument vector");
   // Everything allocating or reading the environment happens before fork. The child only calls the
-  // async-signal-safe execve and _Exit, which matters when the server has other threads running.
+  // async-signal-safe fcntl, execve and _Exit, which matters when the server has other threads running.
   std::vector<char*> args;
   for (const auto& s : argv) args.push_back(const_cast<char*>(s.c_str()));
   args.push_back(nullptr);
@@ -96,7 +99,7 @@ pid_t spawn_daemon(const std::vector<std::string>& argv) {
   constexpr char affinity_mask[] = "ZE_AFFINITY_MASK";
   constexpr size_t affinity_mask_len = sizeof(affinity_mask) - 1;
   for (char** entry = ::environ; entry != nullptr && *entry != nullptr; ++entry) {
-    if (std::strncmp(*entry, affinity_mask, affinity_mask_len) == 0 &&
+    if (all_cards && std::strncmp(*entry, affinity_mask, affinity_mask_len) == 0 &&
         ((*entry)[affinity_mask_len] == '=' || (*entry)[affinity_mask_len] == '\0'))
       continue;
     envp.push_back(*entry);
@@ -110,6 +113,7 @@ pid_t spawn_daemon(const std::vector<std::string>& argv) {
   const pid_t child = ::fork();
   if (child < 0) throw std::system_error(errno, std::system_category(), "vision: fork b70-visiond");
   if (child == 0) {
+    if (lifeline >= 0) ::fcntl(lifeline, F_SETFD, 0);   // in the child alone: no other process started here gets it
     ::execve(executable, child_args, child_envp);
     ::_Exit(127);   // the parent's greeting loop learns of it as a child that died before binding
   }
@@ -164,7 +168,20 @@ void Sidecar::start() {
   std::vector<std::string> args{spec_.binary, "--socket", path_};
   if (spec_.device) args.insert(args.end(), {"--device", std::to_string(*spec_.device)});
   args.insert(args.end(), spec_.extra_args.begin(), spec_.extra_args.end());
-  child_ = spawn_daemon(args);
+  // Both ends close on exec, from their creation: the write end stays with this process alone, whatever
+  // it or another of its threads starts, and the child takes only the read end across its exec.
+  close_lifeline();
+  int ends[2];
+  if (::pipe2(ends, O_CLOEXEC) != 0) throw std::system_error(errno, std::system_category(), "vision: pipe");
+  lifeline_ = ends[1];
+  args.insert(args.end(), {"--lifeline", std::to_string(ends[0])});
+  try {
+    child_ = spawn_daemon(args, spec_.device.has_value(), ends[0]);
+  } catch (...) {
+    ::close(ends[0]);
+    throw;
+  }
+  ::close(ends[0]);
   dev_t observed_dev = 0, observed_ino = 0;
   bool observed_valid = false;
   auto observe_socket = [&] {
@@ -303,15 +320,24 @@ void Sidecar::ensure_connected(const Handshake& expected) {
 
 Sidecar::Sidecar(Sidecar&& other) noexcept
     : client_(std::move(other.client_)), path_(std::move(other.path_)), child_(other.child_),
-      spec_(std::move(other.spec_)), owned_(other.owned_), socket_owned_(other.socket_owned_),
-      socket_dev_(other.socket_dev_), socket_ino_(other.socket_ino_) {
+      lifeline_(other.lifeline_), spec_(std::move(other.spec_)), owned_(other.owned_),
+      socket_owned_(other.socket_owned_), socket_dev_(other.socket_dev_), socket_ino_(other.socket_ino_) {
+  other.lifeline_ = -1;
   other.child_ = -1;   // the moved-from object must not stop a daemon that is not its own anymore
   other.owned_ = false;
   other.socket_owned_ = false;
   other.socket_dev_ = other.socket_ino_ = 0;
 }
 
-Sidecar::~Sidecar() { stop(); }
+Sidecar::~Sidecar() {
+  stop();
+  close_lifeline();
+}
+
+void Sidecar::close_lifeline() {
+  if (lifeline_ >= 0) ::close(lifeline_);
+  lifeline_ = -1;
+}
 
 void Sidecar::stop() {
   std::lock_guard<std::mutex> recovery(recovery_mu_);

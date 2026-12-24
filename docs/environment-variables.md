@@ -17,6 +17,7 @@ same setting. The diagnostic and test variables are for development; leave them 
 | `B70_LOOP_GUARD` | `on` | `off` turns the [repetition guard](#the-repetition-guard) of `b70-serve` off |
 | `B70_KV_CACHE` | `bf16` | the default of `--kv-cache`: `bf16` or `int8` |
 | `XDG_CACHE_HOME` | `~/.cache` | the cache directory. `b70/session-lookup/` under it holds the session recordings (`--session-record`, `--session-lookup`), and `b70/` the record of the n-gram table's check |
+| `XDG_RUNTIME_DIR` | `/tmp` | where `--vision-sidecar on` makes the private directory of the daemon's socket |
 | `XDG_STATE_HOME` | `~/.local/state` | the state directory. `b70/thinking/` under it holds the signature key and the ids of the signed thinking blocks of `/v1/messages`. With `--prefix-cache-disk DIR` they are in `DIR/thinking` |
 
 A variable with a value outside its list or range is refused at start.

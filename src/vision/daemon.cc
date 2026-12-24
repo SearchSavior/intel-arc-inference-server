@@ -7,7 +7,11 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <new>
 #include <optional>
 #include <print>
 #include <span>
@@ -15,6 +19,7 @@
 #include <system_error>
 #include <thread>
 
+#include "common/card_fault.h"
 #include "vision/protocol.h"
 
 namespace vision {
@@ -62,7 +67,9 @@ void send_result(Connection& conn, uint32_t seq, const DaemonEncodeResult& r, ui
                                    {"grid_w", r.grid_w},
                                    {"tokens", r.features->size() / hidden},
                                    {"hidden", hidden},
-                                   {"cache_hit", r.cache_hit}});
+                                   {"cache_hit", r.cache_hit},
+                                   {"decode_s", r.decode_s},
+                                   {"tower_s", r.tower_s}});
   conn.send(kBodyRes, seq, as_bytes(*r.features));
 }
 
@@ -72,6 +79,10 @@ VisionDaemon::VisionDaemon(DaemonOptions options) : shared_(std::make_shared<Sha
 
 VisionDaemon::~VisionDaemon() {
   if (listen_fd_ >= 0) ::close(listen_fd_);
+  remove_socket();
+}
+
+void VisionDaemon::remove_socket() {
   // Only a path we bound is ours to remove. The refusal of a path a live daemon holds throws
   // with our socket fd open and that daemon's name on it: closing ours is right, unlinking
   // there would take the live daemon's pathname from every client that connects from then on.
@@ -169,18 +180,31 @@ std::string VisionDaemon::describe() const {
 
 void VisionDaemon::run() {
   for (;;) {
-    pollfd pfd{listen_fd_, POLLIN, 0};
+    pollfd fds[2] = {{listen_fd_, POLLIN, 0}, {shared_->options.lifeline, 0, 0}};   // poll skips a lifeline of -1
     int ready;
     do {
-      ready = ::poll(&pfd, 1, -1);
+      ready = ::poll(fds, 2, -1);
     } while (ready < 0 && errno == EINTR);
     if (ready < 0) throw std::system_error(errno, std::system_category(), "vision: poll");
+    if (fds[1].revents != 0) {
+      // Workers may be inside the driver or a transfer, so nothing is destroyed: the process ends here and
+      // the kernel frees the card. The server is gone, so the socket file is this process's to remove.
+      remove_socket();
+      std::fputs("b70-visiond: the server that started this daemon is gone; the daemon ends\n", stderr);
+      std::fflush(stderr);
+      std::_Exit(0);
+    }
+    const pollfd& pfd = fds[0];
     if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
       throw std::runtime_error("vision: listener poll events " + std::to_string(pfd.revents));
     if (!(pfd.revents & POLLIN)) continue;
     const int fd = ::accept(listen_fd_, nullptr, nullptr);
     if (fd < 0) {
-      if (errno == EINTR) continue;
+      if (errno == EINTR || errno == ECONNABORTED) continue;   // the client hung up before its turn
+      if (errno == EMFILE || errno == ENFILE) {   // the client stays in the backlog until a connection closes
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        continue;
+      }
       throw std::system_error(errno, std::system_category(), "vision: accept");
     }
     try {
@@ -214,8 +238,7 @@ void VisionDaemon::serve(const std::shared_ptr<Shared>& shared, int fd) {
   const auto& caps = shared->encoder->capabilities();
   hello["encoder"] = {{"name", caps.name}, {"hidden", caps.hidden}, {"merge", caps.merge},
                       {"max_tokens", caps.max_tokens}};
-  // Real towers advertise the complete identity. The stand-in omits the optional fields, preserving
-  // the original hello for protocol tests and older peers.
+  // Real towers advertise the complete identity. The stand-in has none and omits the optional fields.
   if (caps.patch != 0) hello["encoder"]["patch"] = caps.patch;
   if (caps.temporal_patch != 0) hello["encoder"]["temporal_patch"] = caps.temporal_patch;
   if (!caps.model_id.empty()) hello["encoder"]["model_id"] = caps.model_id;
@@ -224,18 +247,34 @@ void VisionDaemon::serve(const std::shared_ptr<Shared>& shared, int fd) {
   bool lookup_enabled = false;
   Frame f;
 
-  auto encode_and_send = [&](std::span<const uint8_t> image, uint32_t seq, uint32_t min_pixels, uint32_t max_pixels) {
-    DaemonEncodeResult r;
+  // Run `call` on the encoder, or answer `kind` with why this image has no result (false; the connection
+  // stays). Only the image's own fault and a host without memory for it are answers. Anything else - a card
+  // the driver gave up on, first of all - would fail every later image too: the daemon ends, the request
+  // sees its stream break, and the server's next image request starts a new daemon.
+  auto on_encoder = [&](uint8_t kind, uint32_t seq, auto&& call) {
+    nlohmann::json refusal;
     try {
       // Only the encoder call is serialized. Socket writes happen after this lock is released, so
       // one slow client cannot block another client's transfer or cache lookup.
       const std::lock_guard<std::mutex> lock(shared->encoder_mu);
-      r = shared->encoder->encode(image, min_pixels, max_pixels);
+      call(*shared->encoder);
+      return true;
+    } catch (const std::invalid_argument& e) {
+      refusal["error"] = e.what();
+    } catch (const std::bad_alloc&) {
+      refusal["error"] = "the daemon's host has no memory for this image now";
+      refusal["no_memory"] = true;
     } catch (const std::exception& e) {
-      conn.send_json(kEncodeRes, seq, {{"error", e.what()}});  // this image failed; the connection stays
-      return;
+      std::fprintf(stderr, "b70-visiond: the encoder failed: %s; the daemon ends\n", e.what());
+      common::exit_faulted();
     }
-    send_result(conn, seq, r, shared->encoder->capabilities().hidden);
+    conn.send_json(kind, seq, refusal);
+    return false;
+  };
+  auto encode_and_send = [&](std::span<const uint8_t> image, uint32_t seq, uint32_t min_pixels, uint32_t max_pixels) {
+    DaemonEncodeResult r;
+    if (on_encoder(kEncodeRes, seq, [&](Encoder& e) { r = e.encode(image, min_pixels, max_pixels); }))
+      send_result(conn, seq, r, shared->encoder->capabilities().hidden);
   };
 
   for (;;) {
@@ -277,13 +316,7 @@ void VisionDaemon::serve(const std::shared_ptr<Shared>& shared, int fd) {
         const uint32_t min_pixels = req.at("min_pixels").get<uint32_t>();
         const uint32_t max_pixels = req.at("max_pixels").get<uint32_t>();
         std::optional<DaemonEncodeResult> hit;
-        try {
-          const std::lock_guard<std::mutex> lock(shared->encoder_mu);
-          hit = shared->encoder->lookup(key, min_pixels, max_pixels);
-        } catch (const std::exception& e) {
-          conn.send_json(kLookupRes, f.seq, {{"error", e.what()}});
-          break;
-        }
+        if (!on_encoder(kLookupRes, f.seq, [&](Encoder& e) { hit = e.lookup(key, min_pixels, max_pixels); })) break;
         if (hit) {
           // A hit is the ordinary final answer: no image body is requested or sent.
           hit->cache_hit = true;

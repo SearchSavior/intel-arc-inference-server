@@ -1,5 +1,5 @@
 #pragma once
-// The text process's side of the sidecar (docs/19-vision-sidecar.md): a small lazy pool of
+// The text process's side of the sidecar (docs/20-vision-sidecar.md): a small lazy pool of
 // connections to b70-visiond, with the handshake held and encode() calls carried across. Thread-safe
 // for a server that encodes on its HTTP threads: each connection carries one ordered round trip at
 // a time, while overlapping requests use different connections. The daemon still encodes one image
@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -27,13 +28,20 @@ class SidecarRefused : public std::invalid_argument {
   using std::invalid_argument::invalid_argument;
 };
 
+// The daemon's host has no memory for this image now: the 503 the in-process side's own std::bad_alloc gets.
+// A complete answer, so the connection stays, which a std::bad_alloc of this process's own does not promise.
+class SidecarNoMemory : public std::bad_alloc {
+ public:
+  const char* what() const noexcept override { return "vision: the sidecar has no memory for the image"; }
+};
+
 struct Handshake {
   uint32_t protocol = 0;
   uint32_t device_index = 0;
   std::string device_name;  // what the sidecar's card calls itself ("fake" in --fake mode)
   uint64_t vram_bytes = 0;  // the sidecar's card, for the vision-on VRAM bar when the two sit apart
   Capabilities encoder;
-  // A missing field in an older daemon's hello means false, preserving the original exchange.
+  // A hello without the field means false: every image takes the plain encode exchange.
   bool digest_lookup = false;
 };
 
@@ -48,8 +56,8 @@ class SidecarClient {
 
   // One image's features. `image`: the encoded bytes; min/max_pixels bound the resized area.
   // A daemon-side refusal (an image the encoder rejects) throws SidecarRefused - the daemon's own
-  // words, the caller's error; a protocol or connection fault throws too - the caller decides
-  // whether the sidecar may be restarted.
+  // words, the caller's error - and one that has no memory for the image SidecarNoMemory; a protocol
+  // or connection fault throws too - the caller decides whether the sidecar may be restarted.
   EncodeResult encode(std::span<const uint8_t> image, uint32_t min_pixels = 0, uint32_t max_pixels = 0);
 
   // Is the sidecar still there? False if the round trip failed; the client is then closed, and

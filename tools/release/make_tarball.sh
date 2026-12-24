@@ -29,7 +29,7 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/$name/bin" "$stage/$name/kernels" "$stage/$name/lib"
 
-cp "$build/src/cli/b70-serve" "$build/src/cli/b70-decode" "$stage/$name/bin/"
+cp "$build/src/cli/b70-serve" "$build/src/cli/b70-decode" "$build/src/cli/b70-visiond" "$stage/$name/bin/"
 cp -a "$build/kernels/." "$stage/$name/kernels/"
 # GCC 16's libstdc++ and libgcc_s, which the binaries find through their $ORIGIN/../lib rpath.
 cxx=${CXX:-/usr/local/bin/g++-16.2}

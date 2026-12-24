@@ -244,8 +244,8 @@ way. Its GPU packages are fetched on a connected machine with the same Ubuntu re
 <summary><b>Without Docker: the tarball</b></summary>
 <br>
 
-`intel-inference-server-<version>-linux-x86_64.tar.gz` holds `bin/b70-serve`, `bin/b70-decode` and the compiled
-kernels. The host also needs the GPU packages the Docker image and the kernels are built with - compute runtime
+`intel-inference-server-<version>-linux-x86_64.tar.gz` holds `bin/b70-serve`, `bin/b70-decode`, `bin/b70-visiond` and
+the compiled kernels. The host also needs the GPU packages the Docker image and the kernels are built with - compute runtime
 26.44.40734.11, IGC 2.43.10, gmmlib 22.10.2 and the Level Zero loader 1.34.0, from Intel's graphics PPA (the
 command below) - and glibc 2.43 or newer; libwebp 7 (`libwebp7`) for WebP image input (without it b70-serve starts,
 says so, and refuses WebP images).

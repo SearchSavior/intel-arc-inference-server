@@ -68,7 +68,7 @@ class VisionSide : public server::VisionIface {
                                  std::to_string(token) + " pixels; give at least that");
       c.min_pixels = min_pixels;
     }
-    if (max_pixels != 0) c.max_pixels = std::min(c.max_pixels, max_pixels);
+    c.max_pixels = std::min(c.max_pixels, max_pixels);
     if (c.max_pixels < c.min_pixels) {
       if (min_pixels != 0)
         throw std::runtime_error("--vision-min-pixels " + std::to_string(min_pixels) + " is above the largest image, " +

@@ -1,7 +1,7 @@
 #pragma once
 // b70-serve's vision side (server::VisionIface) for the Qwen family when the tower sits in the
 // sidecar: an image part's data URL comes off its base64 here and the bytes cross the socket
-// (vision::SidecarClient, docs/19-vision-sidecar.md); the daemon's answer is the feature rows. The
+// (vision::SidecarClient, docs/20-vision-sidecar.md); the daemon's answer is the feature rows. The
 // preprocess, the tower and the daemon's own feature cache are the daemon's - and they are the
 // same code and the same digest (the grid and the patches, vision/image.h) the in-process side
 // runs (vision_side.h), so a prefix-cache entry written by either backend is a hit for the other.
@@ -15,6 +15,7 @@
 // is the same number. decode() sends the bytes and puts the returned rows in Decoded::features;
 // run() moves them to the base, which owns the tracked allocation. Nothing is ever re-sent: an
 // image the base kept comes back from its own cache and none of the three steps runs.
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -43,8 +44,8 @@ inline vision::Capabilities expected_sidecar_capabilities(const std::string& sna
   return c;
 }
 
-// Refuse a pairing before any image is encoded. The optional identity fields are required for a real
-// --vision sidecar, although older peers may still omit them when speaking the protocol to a test client.
+// Refuse a pairing before any image is encoded. The identity fields, which the protocol leaves optional
+// for the stand-in, are required of a real --vision sidecar.
 inline void check_sidecar_handshake(const vision::Handshake& actual, const vision::Capabilities& expected,
                                     const std::string& socket) {
   auto refuse = [&](const std::string& why) {
@@ -97,9 +98,10 @@ class SidecarVisionSide : public server::VisionIface {
   uint32_t merge() const override { return cfg_.merge; }
 
  protected:
-  // The image's tokens and decoded pixels, from its header alone - vision::probe_image and
-  // vision::patch_grid, the in-process side's own two calls; the refusal and its words are theirs
-  // too, so a too-large image is refused identically with or without a daemon.
+  // The image's tokens, the host memory its decode holds (in the daemon here) and its pixels, from
+  // its header alone - vision::probe_image and vision::patch_grid, the in-process side's own two
+  // calls; the refusal and its words are theirs too, so a too-large image is refused identically
+  // with or without a daemon.
   Header header(const std::string& url) override {
     const vision::ImageInfo info = vision::probe_image(vision::decode_data_url(url));
     const vision::PatchGrid g = vision::patch_grid(info.height, info.width, cfg_);
@@ -108,17 +110,21 @@ class SidecarVisionSide : public server::VisionIface {
                                   std::to_string(g.w * cfg_.patch) + " pixels, over --vision-max-pixels " +
                                   std::to_string(cfg_.max_pixels) + ": send a smaller image or lower " +
                                   "--vision-min-pixels");
-    return {g.tokens(cfg_.merge), uint64_t(info.width) * info.height};
+    return {g.tokens(cfg_.merge),
+            std::max(info.peak_bytes, vision::preprocess_peak_bytes(info.height, info.width, cfg_)),
+            uint64_t(info.width) * info.height};
   }
   // One daemon encode end to end: preprocess, tower, rows. The daemon's refusal (a bad image,
   // bounds it will not encode) arrives as SidecarRefused - the daemon's words, an
-  // invalid_argument, the request's 400 like the in-process side's refusals.
+  // invalid_argument, the request's 400 like the in-process side's refusals. The times are the
+  // daemon's: this call also waits for the daemon's encoder and runs the tower, and only the decode
+  // counts against the request's decode limit.
   Decoded decode(const std::string& url) override {
     // The request that observed the broken stream still fails. The next image request reconnects once,
     // and the replacement handshake must retain the protocol and encoder identity accepted at startup.
     sidecar_.ensure_connected(expected_);
     vision::EncodeResult r = sidecar_.client().encode(vision::decode_data_url(url), cfg_.min_pixels, cfg_.max_pixels);
-    return {{r.grid_t, r.grid_h, r.grid_w, r.digest, nullptr}, {}, std::move(r.features)};
+    return {{r.grid_t, r.grid_h, r.grid_w, r.digest, nullptr, r.decode_s, r.tower_s}, {}, std::move(r.features), true};
   }
   std::vector<uint16_t> run(Decoded& d) override { return std::move(d.features); }
 

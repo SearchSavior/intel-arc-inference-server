@@ -1,5 +1,5 @@
 // b70-visiond - the vision sidecar: an image-encoding process of its own, reachable over one Unix
-// socket (docs/19-vision-sidecar.md). b70-serve holds no vision weights and never encodes: it asks
+// socket (docs/20-vision-sidecar.md). b70-serve holds no vision weights and never encodes: it asks
 // this daemon, across the socket, for the feature rows a prompt splices in.
 //
 //   b70-visiond --socket PATH [--device N] [--model DIR] [--max-pixels N] [--min-pixels N] [--fake]
@@ -34,6 +34,8 @@ void usage() {
              "                 checkpoint's own)\n"
              "  --min-pixels N the smallest image scaled up to - b70-serve's --vision-min-pixels\n"
              "                 (default: the checkpoint's own)\n"
+             "  --lifeline FD  the read end of a pipe the daemon ends with: b70-serve passes one to the daemon it\n"
+             "                 starts, whose write end closes when the server ends, however it ends\n"
              "  --fake         no Level Zero at all: handshake and encodes answered by the stand-in\n");
 }
 
@@ -76,6 +78,11 @@ int main(int argc, char** argv) {
         if (parsed.ec != std::errc() || parsed.ptr != v.data() + v.size())
           throw std::runtime_error("--device: not a number: " + v);  // from_chars: no throw, reports the reason
         o.device = n;
+      } else if (arg == "--lifeline") {
+        const std::string v = need_value("--lifeline");
+        const auto parsed = std::from_chars(v.data(), v.data() + v.size(), o.lifeline);
+        if (parsed.ec != std::errc() || parsed.ptr != v.data() + v.size() || o.lifeline < 0)
+          throw std::runtime_error("--lifeline: not a file descriptor: " + v);
       } else if (arg == "--fake") {
         o.fake = true;
       } else {

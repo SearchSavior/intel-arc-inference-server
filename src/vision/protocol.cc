@@ -1,6 +1,7 @@
 #include "vision/protocol.h"
 
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -21,6 +22,11 @@ uint32_t get_le(const uint8_t* p) {
          static_cast<uint32_t>(p[3]) << 24;
 }
 
+[[noreturn]] void read_failed() {
+  // EAGAIN on a blocking socket: limit_receive()'s bound has passed
+  throw std::system_error(errno == EAGAIN ? ETIMEDOUT : errno, std::system_category(), "vision: read");
+}
+
 struct Header {
   uint8_t kind = 0;
   uint32_t seq = 0;
@@ -33,7 +39,7 @@ bool read_header(int fd, Header& out) {
     const ssize_t n = ::read(fd, head + off, 16 - off);
     if (n < 0) {
       if (errno == EINTR) continue;  // a signal is not a broken connection; the read simply begins again
-      throw std::system_error(errno, std::system_category(), "vision: read");
+      read_failed();
     }
     if (n == 0 && off == 0) return false;  // clean close at a frame boundary
     if (n == 0) throw ProtocolError("vision: peer closed inside a frame header");
@@ -55,7 +61,7 @@ void read_exact(int fd, void* data, size_t len) {
     const ssize_t n = ::read(fd, p + off, len - off);
     if (n < 0) {
       if (errno == EINTR) continue;
-      throw std::system_error(errno, std::system_category(), "vision: read");
+      read_failed();
     }
     if (n == 0) throw ProtocolError("vision: peer closed inside a frame");
     off += static_cast<size_t>(n);
@@ -71,6 +77,14 @@ void Connection::close() {
     ::close(fd_);
     fd_ = -1;
   }
+}
+
+void Connection::limit_receive(std::chrono::milliseconds limit) {
+  timeval tv{};
+  tv.tv_sec = limit.count() / 1000;
+  tv.tv_usec = limit.count() % 1000 * 1000;
+  if (::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) != 0)
+    throw std::system_error(errno, std::system_category(), "vision: SO_RCVTIMEO");
 }
 
 pid_t Connection::peer_pid() const {

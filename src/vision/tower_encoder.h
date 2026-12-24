@@ -1,5 +1,5 @@
 #pragma once
-// The daemon's real encoder (docs/19-vision-sidecar.md): the Qwen family's vision tower
+// The daemon's real encoder (docs/20-vision-sidecar.md): the Qwen family's vision tower
 // (runtime/vision/vision_tower.h) and its host preprocess (vision/image.h), running in b70-visiond
 // behind the same Encoder interface the stand-in does - the same code the text process would run
 // in-process (src/cli/vision_side.h), so an image's patches, digest and feature rows are identical

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <list>
 #include <memory>
@@ -88,7 +89,12 @@ class TowerEncoder : public Encoder {
     c.min_pixels = bounds.min_pixels;
     c.max_pixels = bounds.max_pixels;
 
+    const auto seconds = [](std::chrono::steady_clock::time_point t0) {
+      return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    };
+    const auto t_decode = std::chrono::steady_clock::now();
     const Patches p = preprocess(decode_image(image), c);
+    const double decode_s = seconds(t_decode);
     // The scale-up rounds each side up to the patch grid, so an image may come out a little over
     // max_pixels when the two bounds are close; the tower's scratch is the line it may not cross.
     if (uint64_t(p.grid_t) * p.grid_h * p.grid_w > tower_.max_patches())
@@ -97,7 +103,9 @@ class TowerEncoder : public Encoder {
                                   std::to_string(cfg_.max_pixels) + " pixels: send a smaller image or lower " +
                                   "--vision-min-pixels");
     auto features = std::make_shared<std::vector<uint16_t>>(size_t(p.tokens(c.merge)) * desc_.out_hidden);
+    const auto t_tower = std::chrono::steady_clock::now();
     tower_.encode(p.bf16.data(), p.grid_t, p.grid_h, p.grid_w, features->data());
+    const double tower_s = seconds(t_tower);
     std::print(stderr, "vision: an image of {:d} x {:d} patches, {:d} tokens, encoded in {:.1f} ms\n", p.grid_h,
                p.grid_w, p.tokens(c.merge), tower_.last_ms());
 
@@ -113,6 +121,8 @@ class TowerEncoder : public Encoder {
       bytes_ -= kept_.back().result.features->size() * 2;
       kept_.pop_back();
     }
+    r.decode_s = decode_s;   // after the kept copy, whose times stay 0
+    r.tower_s = tower_s;
     return r;
   }
 

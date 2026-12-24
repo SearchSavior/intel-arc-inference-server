@@ -30,7 +30,7 @@ list(JOIN _engine_kernels "\n" _engine_kernels)
 list(JOIN _pf_kernels "\n" _pf_kernels)
 file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/engine_kernels.txt" CONTENT "${_engine_kernels}\n${_pf_kernels}\n")
 
-# b70-visiond: the vision sidecar daemon (docs/19-vision-sidecar.md). No tokenizer: it is the socket,
+# b70-visiond: the vision sidecar daemon (docs/20-vision-sidecar.md). No tokenizer: it is the socket,
 # the handshake and - with --model - the tower and preprocess the text process deliberately does not run.
 add_executable(b70-visiond b70_visiond.cc)
 target_include_directories(b70-visiond PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -77,7 +77,7 @@ if(TARGET b70-serve)
 endif()
 
 # and image input (src/cli/vision_side.h, inkling_vision_side.h): the host preprocess (b70_vision) and the tower on
-# card 0; --vision-sidecar (docs/19-vision-sidecar.md) adds the client and the spawn rules around the daemon.
+# card 0; --vision-sidecar (docs/20-vision-sidecar.md) adds the client and the spawn rules around the daemon.
 if(TARGET b70-serve)
   target_link_libraries(b70-serve PRIVATE b70_vision b70_vision_tower b70_sidecar)
   add_dependencies(b70-serve ${B70_VISION_KERNELS})

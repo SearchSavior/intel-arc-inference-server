@@ -397,13 +397,14 @@ struct Flags {
                 "this binary on a socket of this server's own and greets it; PATH connects to a daemon\n"
                 "already listening there. The startup line names the card the daemon holds and the\n"
                 "encoder behind it. With --vision on, image requests encode through it: the daemon\n"
-                "loads the tower and its weights (the plans keep their bytes off card 0 wherever the\n"
-                "daemon sits), and this process loads no vision weights - text serving does not\n"
-                "notice a daemon that is not there.")]]
+                "loads the tower and its weights (the plan keeps their bytes off this server's card 0\n"
+                "wherever the daemon sits), and this process loads no vision weights - text serving\n"
+                "does not notice a daemon that is not there.")]]
   std::string vision_sidecar;
-  [[=Help("N", "--vision-sidecar on: the card the daemon seats itself on, counted in its own\n"
-               "process's view of the cards (the text process's ZE_AFFINITY_MASK never reaches\n"
-               "the daemon).")]]
+  [[=Help("N", "--vision-sidecar on: the card the daemon seats itself on, counted over every card of the\n"
+               "machine (ZE_AFFINITY_MASK does not reach the daemon then). Without it the daemon takes\n"
+               "the first card this server sees. Name a card this server does not use: the memory plan leaves room\n"
+               "for the tower on card 0 alone, not on another card of this server.")]]
   Arg<uint32_t> vision_device;
   [[=Section("\n  Number formats:\n"),
     =Help("bf16|int8", "the KV cache's form; int8 halves it.", "bf16")]]
@@ -2768,7 +2769,7 @@ int run(int argc, char** argv) {
       options.prefix_disk.model += cli::VisionSide::cache_identity(vision_dir, f.vision_max_pixels.value,
                                                                    f.vision_min_pixels.value);
   }
-  // The vision encoder's own process (docs/19-vision-sidecar.md), after --vision chose the release and
+  // The vision encoder's own process (docs/20-vision-sidecar.md), after --vision chose the release and
   // before any engine loads: a daemon that cannot seat (a --vision-device past the visible cards, a
   // --model holding no tower) names itself in seconds, not after the minutes a model takes. --vision on
   // starts it with the same tower release and the same image bounds, so both ends size the same

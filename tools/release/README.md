@@ -25,7 +25,8 @@ cd intel-inference-server-1.13.0
 intel-inference-server-1.13.0/
 ├── bin/
 │   ├── b70-serve     # the server, port 8000 by default
-│   └── b70-decode    # greedy decoding from token ids, benchmarks and profiles
+│   ├── b70-decode    # greedy decoding from token ids, benchmarks and profiles
+│   └── b70-visiond   # the image encoder b70-serve starts with --vision-sidecar on
 ├── kernels/          # the compiled GPU kernels
 ├── lib/              # GCC 16's libstdc++ and libgcc_s, found through the binaries' rpath
 ├── README.md
@@ -71,5 +72,5 @@ hf download urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ
 ```
 
 `HF_HOME` names another cache directory, and `ZE_AFFINITY_MASK` selects the cards (`ZE_AFFINITY_MASK=0,1`). `--help` lists
-every flag of both programs. The documentation of every model and flag is in the
+every flag of each program. The documentation of every model and flag is in the
 [repository](https://github.com/urakozz/intel-arc-inference-server/blob/main/docs/17-running-models.md).

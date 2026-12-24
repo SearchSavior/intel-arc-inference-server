@@ -6,7 +6,7 @@ target_include_directories(b70_vision PUBLIC ${CMAKE_SOURCE_DIR}/src)
 # it refuses WebP images alone.
 target_link_libraries(b70_vision PRIVATE b70_third_party_stb ${CMAKE_DL_LIBS})
 
-# The vision sidecar's shared parts (docs/19-vision-sidecar.md): the framing both ends speak, the
+# The vision sidecar's shared parts (docs/20-vision-sidecar.md): the framing both ends speak, the
 # daemon body b70-visiond runs, the client the text process holds with the spawn rules around the
 # daemon, and the encoder interface with its deterministic stand-in. No kernels: nothing here touches
 # the card but the handshake line.

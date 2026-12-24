@@ -1,7 +1,8 @@
 // cli::VisionSide's host side for the Qwen towers' image processor: the smallest and largest image it is given
 // (--vision-min-pixels / --vision-max-pixels) and its refusals, the prefix cache's disk namespace part that names the
 // tower and the sizes, and the refusal of a tower whose rows are not the served model's width (cli::InklingVisionSide's
-// too). The processor's own numbers are image_test's. Usage: vision_side_test <fixtures dir with
+// too); and cli::SidecarVisionSide over a daemon with the stand-in encoder: what a header gives and whose times an image
+// has. The processor's own numbers are image_test's. Usage: vision_side_test <fixtures dir with
 // preprocessor_config.json>
 #include <unistd.h>
 
@@ -10,11 +11,13 @@
 #include <functional>
 #include <iterator>
 #include <string>
+#include <thread>
 
 #include "check.h"
 #include "cli/inkling_vision_side.h"
 #include "cli/sidecar_vision.h"
 #include "cli/vision_side.h"
+#include "vision/daemon.h"
 
 namespace {
 
@@ -37,6 +40,20 @@ void expect_refusal(const std::function<void()>& fn, const char* mentions) {
   }
 }
 
+std::string data_url(const std::string& b) {
+  static const char* a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string s = "data:image/png;base64,";
+  const auto at = [&](size_t i) { return i < b.size() ? uint32_t(uint8_t(b[i])) : 0u; };
+  for (size_t i = 0; i < b.size(); i += 3) {
+    const uint32_t v = at(i) << 16 | at(i + 1) << 8 | at(i + 2);
+    s += a[v >> 18];
+    s += a[v >> 12 & 63];
+    s += i + 1 < b.size() ? a[v >> 6 & 63] : '=';
+    s += i + 2 < b.size() ? a[v & 63] : '=';
+  }
+  return s;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -48,10 +65,6 @@ int main(int argc, char** argv) {
   vision::ProcessorConfig c = VisionSide::config(dir, kMax);
   CHECK(c.min_pixels == 65536 && c.max_pixels == kMax);
   CHECK(VisionSide::config(dir, 1048576).max_pixels == 1048576);
-  // Zero means the checkpoint default on both execution paths, not a literal zero cap.
-  const auto checkpoint = vision::processor_config(dir);
-  CHECK(VisionSide::config(dir, 0).max_pixels == checkpoint.max_pixels);
-  CHECK(VisionSide::config(dir, 0, 524288).max_pixels == checkpoint.max_pixels);
   // --vision-min-pixels: the smallest image; the largest and the tower's patches stay what --vision-max-pixels says
   c = VisionSide::config(dir, kMax, 524288);
   CHECK(c.min_pixels == 524288 && c.max_pixels == kMax);
@@ -64,6 +77,7 @@ int main(int argc, char** argv) {
                  "--vision-min-pixels 4194305 is above the largest image, 4194304 pixels; lower it or raise "
                  "--vision-max-pixels");
   expect_refusal([&] { VisionSide::config(dir, 65535); }, "--vision-max-pixels 65535 is below the image processor's");
+  expect_refusal([&] { VisionSide::config(dir, 0); }, "--vision-max-pixels 0 is below the image processor's");
   expect_refusal([&] { VisionSide::config(dir, 65535, 70000); }, "--vision-min-pixels 70000 is above the largest image");
 
   // the disk namespace's part: the tower and the sizes the processor runs at
@@ -155,6 +169,44 @@ int main(int argc, char** argv) {
   actual.encoder = expected;
   actual.protocol = vision::kProtocol + 1;
   expect_refusal([&] { cli::check_sidecar_handshake(actual, expected, "test.sock"); }, "speaks protocol 2");
+
+  // The sidecar's side of server::VisionIface over a daemon with the stand-in encoder, in this process
+  {
+    vision::DaemonOptions options;
+    options.socket_path = "/tmp/vision_side_test_" + std::to_string(::getpid()) + ".sock";
+    options.fake = true;
+    auto* const daemon = new vision::VisionDaemon(options);   // run() does not return: it lives as long as the process
+    daemon->open();
+    std::thread([daemon] { daemon->run(); }).detach();
+    vision::Sidecar sidecar =
+        vision::Sidecar::open({.socket = options.socket_path, .device = {}, .binary = {}, .extra_args = {}});
+    ::unlink(options.socket_path.c_str());
+    const vision::ProcessorConfig cfg = VisionSide::config(dir, kMax);
+    cli::SidecarVisionSide side(sidecar, 1, cfg, sidecar.handshake());
+
+    // an image's header gives its tokens, the host memory of its decode and its pixels (the 400 MP limit of a request)
+    std::ifstream in(dir + "/rgb_512x208_min_524288.png", std::ios::binary);
+    const std::string png((std::istreambuf_iterator<char>(in)), {});
+    CHECK(!png.empty());
+    const server::VisionIface::Probe picture = side.probe(data_url(png));
+    CHECK(picture.pixels == 512u * 208u);
+    CHECK(picture.tokens == vision::patch_grid(208, 512, cfg).tokens(cfg.merge));
+    CHECK(picture.bytes >= vision::preprocess_peak_bytes(208, 512, cfg));
+
+    // an image's times are the daemon's own: the decode does not count the tower's run or the wait for the encoder
+    const auto never = [] { return false; };
+    server::VisionIface::Probe probe;
+    probe.key.fill(7);
+    probe.bytes = 1;
+    const server::VisionIface::Image slow = side.encode(data_url("fake:slow"), probe, never);
+    CHECK(slow.decode_s == vision::kFakeDecodeSeconds && slow.tower_s == vision::kFakeSlowSeconds);
+    // and 0 when nothing ran: the features kept here, and a hit in the daemon's cache
+    const server::VisionIface::Image kept = side.encode(data_url("fake:slow"), probe, never);
+    CHECK(kept.decode_s == 0 && kept.tower_s == 0);
+    probe.key.fill(8);
+    const server::VisionIface::Image hit = side.encode(data_url("fake:slow"), probe, never);
+    CHECK(hit.decode_s == 0 && hit.tower_s == 0);
+  }
   std::printf("vision_side_test: ok\n");
   return 0;
 }

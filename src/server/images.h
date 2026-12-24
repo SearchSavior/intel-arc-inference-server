@@ -93,6 +93,7 @@ class VisionIface {
     Image image;
     std::vector<uint16_t> patches;
     std::vector<uint16_t> features;  // sidecar rows; empty for the in-process tower
+    bool timed = false;   // image.decode_s and tower_s are the side's own times (the daemon's), not encode()'s clock
   };
   virtual Header header(const std::string& url) = 0;
   virtual Decoded decode(const std::string& url) = 0;

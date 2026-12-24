@@ -5,10 +5,13 @@
 #include <unistd.h>
 
 #include <array>
+#include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <span>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -141,6 +144,29 @@ int main() {
       threw = true;
     }
     CHECK(threw);
+  }
+
+  // A bounded read with nothing to read ends as a timeout; without the bound it waits again.
+  {
+    auto sv = pair_of();
+    vision::Connection a(sv[0]), b(sv[1]);
+    b.limit_receive(std::chrono::milliseconds(50));
+    vision::Frame f;
+    bool timed_out = false;
+    try {
+      b.recv(f);
+    } catch (const std::system_error& e) {
+      timed_out = e.code().value() == ETIMEDOUT;
+    }
+    CHECK(timed_out);
+    b.limit_receive(std::chrono::milliseconds(0));
+    std::thread late([&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      a.send(vision::kPing, 9, {});
+    });
+    CHECK(b.recv(f));
+    late.join();
+    CHECK_EQ(f.seq, 9u);
   }
 
   std::printf("vision_protocol_test ok\n");

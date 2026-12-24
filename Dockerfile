@@ -126,7 +126,8 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 # GCC 16.2's libstdc++ and libgcc_s are newer than the system's; the binaries find them through the rpath the build
 # links in (/usr/local/lib64).
 COPY --from=gcc /gcc-root/usr/local/lib64/libstdc++.so.6* /gcc-root/usr/local/lib64/libgcc_s.so.1 /usr/local/lib64/
-COPY --from=builder /opt/b70/build/src/cli/b70-serve /opt/b70/build/src/cli/b70-decode /opt/b70/build/src/cli/
+COPY --from=builder /opt/b70/build/src/cli/b70-serve /opt/b70/build/src/cli/b70-decode \
+     /opt/b70/build/src/cli/b70-visiond /opt/b70/build/src/cli/
 COPY --from=builder /opt/b70/build/kernels /opt/b70/build/kernels
 COPY --from=builder /opt/b70/LICENSE /opt/b70/LICENSING.md /opt/b70/ADDITIONAL-PERMISSIONS.md /opt/b70/THIRD-PARTY-NOTICES \
      /opt/b70/LICENSES/LicenseRef-Proprietary-Components.txt /opt/b70/

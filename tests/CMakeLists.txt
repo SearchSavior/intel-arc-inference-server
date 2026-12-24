@@ -6521,7 +6521,7 @@ add_test(NAME inkling_vision_plan_test COMMAND inkling_vision_plan_test)
 set_tests_properties(inkling_vision_plan_test PROPERTIES LABELS vision)
 # ==== Inkling 2 Mini's vision tower ==== (end) ====
 
-# The vision sidecar (docs/19-vision-sidecar.md): the framing on a socketpair, and the whole daemon
+# The vision sidecar (docs/20-vision-sidecar.md): the framing on a socketpair, and the whole daemon
 # round trip over a spawned b70-visiond - --fake, so no card. The daemon's device-handshake check
 # inside vision_sidecar_test runs only where a Level Zero driver answers, and skips itself naming it
 # where none does.
@@ -6536,9 +6536,9 @@ target_link_libraries(vision_sidecar_test PRIVATE b70_sidecar)
 add_dependencies(vision_sidecar_test b70-visiond)
 add_test(NAME vision_sidecar_test COMMAND vision_sidecar_test $<TARGET_FILE:b70-visiond>)
 
-# The serve-side spawn rules: the mask that does not cross, the daemon that outlives a connecting
-# object, and the owned daemon that does not. Its spawned-daemon checks need a card and skip
-# themselves, naming it, where none is in view.
+# The serve-side spawn rules: the mask that crosses unless the daemon has a card of its own, the daemon
+# that outlives a connecting object, and the owned daemon that outlives neither its object nor a killed
+# server. The check of a daemon on a real card skips itself, naming it, where none is in view.
 add_executable(vision_spawn_test vision/spawn_test.cc)
 target_include_directories(vision_spawn_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(vision_spawn_test PRIVATE b70_sidecar)
@@ -6576,7 +6576,8 @@ set(B70_HOST_TESTS
   cli_reject_serve_qwen4exp_seqs_five cli_reject_serve_qwen4exp_seqs_one cli_reject_serve_qwen4exp_seqs_replica
   cli_reject_serve_qwen4exp_tokenizer cli_reject_serve_flash_next_one cli_reject_serve_flash_next_replica
   cli_reject_serve_flash_next_layers_auto cli_reject_serve_replica_no_architecture cli_reject_serve_replica_no_model
-  cli_reject_serve_spec_value cli_reject_serve_vision_device_alone cli_reject_tg_with_ids cli_reject_tp_profile
+  cli_reject_serve_spec_value cli_reject_serve_vision_device_alone cli_reject_serve_sidecar_without_vision
+  cli_reject_tg_with_ids cli_reject_tp_profile
   cli_reject_tp_spec cli_reject_turbo_unknown cli_reject_unknown_flag cli_serve_help
   contract_loop_lint contract_loop_test copy_chunks_test
   cpu_expert_q4_test cpu_expert_test ct_loader_test dequant_fixture_test dflash_accept_test

@@ -1,6 +1,7 @@
 #include "vision/client.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <span>
 #include <stdexcept>
@@ -49,16 +50,21 @@ T want_as(const nlohmann::json& o, const char* name) {
   }
 }
 
+// The daemon listens before its tower is loaded and answers a hello after it: a load takes seconds.
+constexpr std::chrono::seconds kHelloWait{60};
+
 Handshake greet_connection(Connection& conn, uint32_t& seq) {
   Handshake hello;
   try {
     const uint32_t greeting_seq = ++seq;
+    conn.limit_receive(kHelloWait);
     conn.send_json(kHelloReq, greeting_seq, {{"protocol", kProtocol}, {"digest_lookup", true}});
     Frame f;
     // The answer must carry the greeting's own sequence, as every later response does: a hello that
     // answers some other exchange is not this connection's hello.
     if (!conn.recv(f) || f.kind != kHelloRes || f.seq != greeting_seq)
       throw ProtocolError("vision: no hello from the sidecar");
+    conn.limit_receive(std::chrono::seconds(0));   // an encode waits its turn behind other images' runs
     const auto j = f.json();
     if (j.contains("error"))
       throw std::runtime_error("vision: the sidecar refused the handshake: " + want_as<std::string>(j, "error"));
@@ -286,6 +292,7 @@ EncodeResult SidecarClient::encode(std::span<const uint8_t> image, uint32_t min_
         throw ProtocolError("vision: no cache lookup answer from the sidecar");
       if (f.kind == kLookupRes) {
         const auto lookup = f.json();
+        if (lookup.value("no_memory", false)) throw SidecarNoMemory();
         if (lookup.contains("error"))
           throw SidecarRefused("vision: sidecar refused the image: " + lookup.at("error").get<std::string>());
         if (lookup.at("hit").get<bool>())
@@ -307,6 +314,7 @@ EncodeResult SidecarClient::encode(std::span<const uint8_t> image, uint32_t min_
     }
 
     const auto j = f.json();
+    if (j.value("no_memory", false)) throw SidecarNoMemory();
     if (j.contains("error")) throw SidecarRefused("vision: sidecar refused the image: " + j.at("error").get<std::string>());
     EncodeResult r;
     r.digest = unhex_digest(j.at("digest").get<std::string>());
@@ -315,8 +323,14 @@ EncodeResult SidecarClient::encode(std::span<const uint8_t> image, uint32_t min_
     r.grid_w = j.at("grid_w").get<uint32_t>();
     const uint32_t tokens = j.at("tokens").get<uint32_t>(), hidden = j.at("hidden").get<uint32_t>();
     r.cache_hit = j.at("cache_hit").get<bool>();
+    r.decode_s = j.value("decode_s", 0.0);
+    r.tower_s = j.value("tower_s", 0.0);
     if (hidden == 0 || size_t(tokens) > (kMaxPayload / sizeof(uint16_t)) / hidden)
       throw ProtocolError("vision: feature rows are too large or have a zero hidden size");
+    const Capabilities& encoder = state.hello.encoder;
+    if (hidden != encoder.hidden || encoder.merge == 0 ||
+        tokens != uint64_t(r.grid_t) * (r.grid_h / encoder.merge) * (r.grid_w / encoder.merge))
+      throw ProtocolError("vision: the sidecar's answer does not match its hello or its own grid");
     r.features.resize(size_t(tokens) * hidden);
     std::span<uint16_t> rows(r.features);
     uint8_t body_kind = 0;
@@ -330,6 +344,9 @@ EncodeResult SidecarClient::encode(std::span<const uint8_t> image, uint32_t min_
   } catch (const SidecarRefused&) {
     // A per-image refusal is a complete response; the connection is still synchronized.
     lease.healthy = true;
+    throw;
+  } catch (const SidecarNoMemory&) {
+    lease.healthy = true;   // as complete a response as a refusal
     throw;
   } catch (...) {
     // A short frame, a bad length or a socket error can leave unread bytes on the stream.

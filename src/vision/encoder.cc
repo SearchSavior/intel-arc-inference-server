@@ -1,6 +1,11 @@
 #include "vision/encoder.h"
 
+#include <chrono>
 #include <list>
+#include <new>
+#include <stdexcept>
+#include <string_view>
+#include <thread>
 #include <unordered_map>
 
 #include "server/sha256.h"  // header-only FIPS 180-4, the same one the session store digests with
@@ -45,6 +50,12 @@ class FakeEncoder final : public Encoder {
     (void)max_pixels;
     const std::array<uint8_t, 32> digest = server::sha256(image.data(), image.size());
     if (auto hit = lookup(digest, min_pixels, max_pixels)) return *hit;
+    const std::string_view text(reinterpret_cast<const char*>(image.data()), image.size());
+    if (text == "fake:refuse") throw std::invalid_argument("the stand-in refuses this image");
+    if (text == "fake:no memory") throw std::bad_alloc();
+    if (text == "fake:fault") throw std::runtime_error("the stand-in's card is lost");
+    const bool slow = text == "fake:slow";
+    if (slow) std::this_thread::sleep_for(std::chrono::duration<double>(kFakeSlowSeconds));
     DaemonEncodeResult r;
     r.digest = digest;
     r.grid_t = 1;
@@ -68,6 +79,8 @@ class FakeEncoder final : public Encoder {
     }
     order_.push_front(digest);
     cache_.emplace(digest, Entry{order_.begin(), r});
+    r.decode_s = kFakeDecodeSeconds;   // after the cache's copy, whose times stay 0
+    r.tower_s = slow ? kFakeSlowSeconds : 0;
     return r;
   }
 

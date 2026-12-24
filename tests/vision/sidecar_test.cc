@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <span>
 #include <string>
 #include <thread>
@@ -223,14 +224,18 @@ int main(int argc, char** argv) {
   }
   // An out-of-range card is named at startup, with the visible count - only where a driver answers
   // (a machine without one has no card numbers to get wrong; the same line prints its driver error).
+  uint32_t n = 0;
   try {
-    const uint32_t n = l0::Context::gpu_count();
+    n = l0::Context::gpu_count();
+  } catch (const std::exception&) {   // no driver, or a card this process may not open
+  }
+  if (n != 0) {
     Run r = run_to_end({binary, "--socket", sock, "--device", std::to_string(n + 99)});
     CHECK_EQ(r.code, 1);
     CHECK(r.out.find("--device " + std::to_string(n + 99)) != std::string::npos);
     CHECK(r.out.find("out of range") != std::string::npos);
-  } catch (const std::exception& e) {
-    std::printf("device checks skipped: %s\n", e.what());
+  } else {
+    std::printf("device checks skipped: no card in view\n");
   }
 
   // The happy path against the stand-in encoder.
@@ -259,6 +264,29 @@ int main(int argc, char** argv) {
   CHECK(!r3.cache_hit);
   CHECK(r3.digest != r1.digest);
   CHECK(r3.features != r1.features);
+
+  // The daemon's times: a fresh encode's, none for a cache hit.
+  CHECK(r1.decode_s == vision::kFakeDecodeSeconds && r1.tower_s == 0);
+  CHECK(r2.decode_s == 0 && r2.tower_s == 0);
+
+  // An image refused and a host without memory for one are two answers (the request's 400 and 503), and
+  // the connection stays after both. (What else an encoder throws ends the daemon: vision_spawn_test.)
+  {
+    bool refused = false, no_memory = false;
+    try {
+      (void)client->encode(bytes_of("fake:refuse"));
+    } catch (const vision::SidecarRefused& e) {
+      refused = std::string(e.what()).find("the stand-in refuses this image") != std::string::npos;
+    }
+    CHECK(refused);
+    try {
+      (void)client->encode(bytes_of("fake:no memory"));
+    } catch (const std::bad_alloc&) {
+      no_memory = true;
+    }
+    CHECK(no_memory);
+    CHECK(client->ping());
+  }
 
   // The LRU holds eight: nine distinct images and the first one is gone, and the daemon is still fine.
   for (int i = 0; i < 8; ++i) client->encode(bytes_of("image " + std::to_string(i)));
@@ -745,7 +773,7 @@ int main(int argc, char** argv) {
     CHECK(client->ping());
   }
 
-  // An older client that does not advertise digest lookup keeps the original encode exchange, and
+  // A client that does not advertise digest lookup gets the plain encode exchange, and
   // the daemon does not advertise the extension to it.
   {
     const int fd = vision::Connection::connect_to(sock);
@@ -756,7 +784,7 @@ int main(int argc, char** argv) {
     CHECK(old.recv(hello));
     CHECK_EQ(int(hello.kind), int(vision::kHelloRes));
     CHECK(!hello.json().contains("digest_lookup"));
-    const std::string old_image = "older client";
+    const std::string old_image = "no lookup";
     const uint32_t seq = 2;
     old.send_json(vision::kEncodeReq, seq, {{"min_pixels", 0}, {"max_pixels", 0}});
     old.send(vision::kBodyReq, seq, bytes_of(old_image));
@@ -839,18 +867,16 @@ int main(int argc, char** argv) {
   }
 
   // A probe that gets neither an answer nor a dead-endpoint error cannot prove the path dead,
-  // and an unproven path is never unlinked: a socket its permissions hide (mode 0000 - the
-  // kernel answers EACCES before anything else about it) is refused by name, inode and all.
-  // Unfixed, the daemon unlinked the name, rebound its own inode under it and started serving.
+  // and an unproven path is never unlinked: a socket of another type (a datagram one, which answers
+  // a connect with EPROTOTYPE to every user, root included) is refused by name, inode and all.
   {
     const std::string path = sock + "-locked";
-    const int locked = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    const int locked = ::socket(AF_UNIX, SOCK_DGRAM, 0);
     CHECK(locked >= 0);
     sockaddr_un locked_addr{};
     locked_addr.sun_family = AF_UNIX;
     std::memcpy(locked_addr.sun_path, path.c_str(), path.size());
     CHECK(::bind(locked, reinterpret_cast<sockaddr*>(&locked_addr), sizeof locked_addr) == 0);
-    CHECK(::chmod(path.c_str(), 0000) == 0);
     struct stat bound{};
     CHECK(::stat(path.c_str(), &bound) == 0);   // the identity the pathname must keep
     const std::string out_path = path + ".out";
@@ -873,7 +899,7 @@ int main(int argc, char** argv) {
       exited = waitpid(locked_daemon, &status, WNOHANG) == locked_daemon;
       if (!exited) std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    if (!exited) {  // unfixed code starts serving at the stolen name: end it and let the CHECKs speak
+    if (!exited) {  // a daemon that took the name serves on: end it and let the CHECKs speak
       kill(locked_daemon, SIGKILL);
       CHECK(waitpid(locked_daemon, &status, 0) == locked_daemon);
     }
@@ -885,19 +911,18 @@ int main(int argc, char** argv) {
     }
     ::unlink(out_path.c_str());
     CHECK(out.find("not replacing '" + path + "'") != std::string::npos);
-    CHECK(out.find("Permission denied") != std::string::npos);
     struct stat at_path{};
     CHECK(::stat(path.c_str(), &at_path) == 0);
     // The same inode under the same name - fstat of the fd is no guide here: a socket's fd
     // answers with its sockfs identity, never the bound path's, so only path over time proves
-    // the refusal left the file alone. Still a socket, still mode 0000, still the probe's match.
+    // the refusal left the file alone.
     CHECK(at_path.st_dev == bound.st_dev && at_path.st_ino == bound.st_ino);
-    CHECK(S_ISSOCK(at_path.st_mode) && (at_path.st_mode & 07777) == 0000);
+    CHECK(S_ISSOCK(at_path.st_mode) && at_path.st_mode == bound.st_mode);
     ::close(locked);
     ::unlink(path.c_str());
   }
 
-  // An older daemon that omits digest_lookup from its hello gets the original encode exchange.
+  // A daemon that omits digest_lookup from its hello gets the plain encode exchange.
   {
     const std::string path = sock + "-fallback";
     FakePeer peer(path);

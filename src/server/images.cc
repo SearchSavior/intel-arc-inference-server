@@ -100,14 +100,15 @@ VisionIface::Image VisionIface::encode(const std::string& url, const Probe& prob
   }
   done();
   Image im = d.image;
-  const double decode_s = seconds(t_decode);
-  double tower_s = 0;
+  const double decode_s = d.timed ? im.decode_s : seconds(t_decode);
+  double tower_s = im.tower_s;
+  im.decode_s = im.tower_s = 0;   // as the features are kept; this request's copy gets its times at the end
   {
     const std::lock_guard<std::mutex> tower(tower_mu_);
     if (gone()) throw Cancelled("the request was cancelled before its image's tower run");
     const auto t_tower = std::chrono::steady_clock::now();
     std::vector<uint16_t> features = run(d);
-    tower_s = seconds(t_tower);
+    if (!d.timed) tower_s = seconds(t_tower);
     // Allocate the vector object before charging the live bytes. If the shared_ptr control block cannot
     // be allocated, its constructor invokes this deleter, which restores the charge and frees the vector.
     auto tracked = std::make_unique<std::vector<uint16_t>>(std::move(features));

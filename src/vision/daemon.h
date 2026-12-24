@@ -1,5 +1,5 @@
 #pragma once
-// b70-visiond's body (docs/19-vision-sidecar.md): the Unix socket, the handshake, and the request
+// b70-visiond's body (docs/20-vision-sidecar.md): the Unix socket, the handshake, and the request
 // loop in front of one Encoder. Several client streams can be accepted and drained concurrently;
 // the shared encoder mutex serializes only cache lookup and tower calls, never socket reads or writes.
 #include <sys/types.h>
@@ -22,6 +22,9 @@ struct DaemonOptions {
   bool fake = false;    // report no device at all: the host-test mode, which never opens Level Zero
   std::string model;    // the release whose tower to load (--model); empty: the stand-in
   uint32_t max_pixels = 0, min_pixels = 0;  // the tower's image bounds, 0: the checkpoint's own
+  // The read end of a pipe whose write end only the server that owns this daemon holds: its hang-up is that
+  // server's end, however it came, and ends the daemon. -1: nobody owns it.
+  int lifeline = -1;
   // What stands behind the socket, built at open() once the card is in hand: b70-visiond gives the
   // real tower for --model and leaves this empty for the stand-in (--fake, or a card with no
   // release given). A factory, so the tower's device code stays out of everything that only
@@ -41,7 +44,7 @@ class VisionDaemon {
   // One line for the log, after open(): the socket, the encoder behind it, and whose card it holds.
   std::string describe() const;
   // Poll the listener, accept clients, and serve each stream on its own worker until the process is
-  // stopped. The workers share the encoder but serialize its calls.
+  // stopped or the lifeline hangs up. The workers share the encoder but serialize its calls.
   [[noreturn]] void run();
 
  private:
@@ -57,6 +60,7 @@ class VisionDaemon {
     std::mutex encoder_mu;  // lookup and encode only; never held during socket I/O
   };
   static void serve(const std::shared_ptr<Shared>& shared, int client_fd);
+  void remove_socket();   // the path, when it is still the socket this process bound
 
   std::shared_ptr<Shared> shared_;
   int listen_fd_ = -1;

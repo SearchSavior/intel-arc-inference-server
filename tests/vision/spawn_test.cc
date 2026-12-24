@@ -1,8 +1,9 @@
-// The sidecar's serve-side process rules (docs/19-vision-sidecar.md): a spawned daemon must not see
-// the text process's ZE_AFFINITY_MASK (every other environment reaches it), a daemon named by its
-// socket path is only greeted and must outlive the Sidecar object, and a daemon the object started
-// must be gone before the object is.
+// The sidecar's serve-side process rules (docs/20-vision-sidecar.md): a spawned daemon sees the text
+// process's ZE_AFFINITY_MASK unless it is given a card of its own (every other environment reaches it),
+// a daemon named by its socket path is only greeted and must outlive the Sidecar object, a daemon the
+// object started must be gone before the object is, and must end when its server ends without a word.
 // argv[1] is the daemon binary ($<TARGET_FILE:b70-visiond>).
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -18,12 +19,15 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <thread>
 #include <vector>
 
 #include "check.h"
+#include "l0/context.h"
 #include "vision/client.h"
 #include "vision/daemon.h"
 #include "vision/protocol.h"
@@ -60,6 +64,10 @@ std::unique_ptr<vision::SidecarClient> greet(const std::string& sock, pid_t chil
   std::exit(1);
 }
 
+std::span<const uint8_t> bytes_of(const std::string& s) {
+  return {reinterpret_cast<const uint8_t*>(s.data()), s.size()};
+}
+
 std::string read_environ(pid_t pid) {
   const int fd = ::open(("/proc/" + std::to_string(pid) + "/environ").c_str(), O_RDONLY);
   CHECK(fd >= 0);
@@ -80,7 +88,7 @@ std::string read_environ(pid_t pid) {
 int main(int argc, char** argv) {
   // A spawned copy of this test binary can bind a socket and exit before speaking the protocol.
   // That gives Sidecar::start an early child death with a real stale socket to clean up.
-  if (argc == 4 && std::string(argv[1]) == "--socket" && std::string(argv[3]) == "--early-socket") {
+  if (argc == 6 && std::string(argv[1]) == "--socket" && std::string(argv[3]) == "--early-socket") {
     const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     CHECK(fd >= 0);
     sockaddr_un addr{};
@@ -92,6 +100,24 @@ int main(int argc, char** argv) {
     CHECK(::close(fd) == 0);
     return 0;
   }
+  // ... or bind a socket that refuses every stream, for any user, and ignore SIGTERM. Its pid goes beside it.
+  if (argc == 6 && std::string(argv[1]) == "--socket" && std::string(argv[3]) == "--deaf-socket") {
+    CHECK(std::signal(SIGTERM, SIG_IGN) != SIG_ERR);
+    std::FILE* f = std::fopen((std::string(argv[2]) + ".pid").c_str(), "w");
+    CHECK(f != nullptr);
+    std::fprintf(f, "%d\n", int(::getpid()));
+    CHECK(std::fclose(f) == 0);
+    const int fd = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    CHECK(fd >= 0);
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    const size_t len = std::strlen(argv[2]);
+    CHECK(len < sizeof addr.sun_path);
+    std::memcpy(addr.sun_path, argv[2], len + 1);
+    CHECK(::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == 0);
+    std::this_thread::sleep_for(std::chrono::seconds(60));
+    return 0;
+  }
   if (argc != 2) {
     std::fprintf(stderr, "usage: vision_spawn_test <b70-visiond>\n");
     return 2;
@@ -99,15 +125,15 @@ int main(int argc, char** argv) {
   const std::string daemon = argv[1];
   std::atexit(cleanup);
 
-  // The text process is masked and carries one variable a daemon must inherit: the mask is the only
-  // thing that may not.
-  CHECK(::setenv("ZE_AFFINITY_MASK", "0", 1) == 0);
+  // The text process is masked (as it was started, else to card 0) and carries one more variable.
+  CHECK(::setenv("ZE_AFFINITY_MASK", "0", 0) == 0);
+  CHECK(::unsetenv("XDG_RUNTIME_DIR") == 0);   // the owned sockets below are under /tmp
   CHECK(::setenv("B70_VISION_SPAWN_KEEP", "42", 1) == 0);
 
   // What a spawned child sees - a --fake daemon, so these run on any machine:
   const std::string sock_a = socket_path("-a");
   {
-    const pid_t d = vision::spawn_daemon({daemon, "--socket", sock_a, "--fake"});
+    const pid_t d = vision::spawn_daemon({daemon, "--socket", sock_a, "--fake"}, /*all_cards=*/true);
     live_daemon = d;
     {
       const std::unique_ptr<vision::SidecarClient> c = greet(sock_a, d);
@@ -165,7 +191,129 @@ int main(int argc, char** argv) {
     struct stat sock_st{};
     CHECK(::stat(s.socket().c_str(), &sock_st) == 0);
     CHECK((sock_st.st_mode & 0777) == 0600);
+    // no card of its own: the daemon keeps to the cards this process was given
+    CHECK(read_environ(s.pid()).find("ZE_AFFINITY_MASK=") != std::string::npos);
     live_daemon = -1;   // the scope end stops the daemon and waits for it
+  }
+  {   // --vision-device: its number counts every card of the machine
+    vision::Sidecar s =
+        vision::Sidecar::open({.socket = "on", .device = 0u, .binary = daemon, .extra_args = {"--fake"}});
+    live_daemon = s.pid();
+    CHECK(read_environ(s.pid()).find("ZE_AFFINITY_MASK=") == std::string::npos);
+    live_daemon = -1;
+  }
+
+  // With $XDG_RUNTIME_DIR the directory is made there; a link in its place is refused, wherever it leads.
+  {
+    char runtime[] = "/tmp/b70-visiond-runtime-XXXXXX";
+    CHECK(::mkdtemp(runtime) != nullptr);
+    CHECK(::setenv("XDG_RUNTIME_DIR", runtime, 1) == 0);
+    const std::string dir = std::string(runtime) + "/b70-visiond-" + std::to_string(::getuid());
+    {
+      vision::Sidecar s =
+          vision::Sidecar::open({.socket = "on", .device = {}, .binary = daemon, .extra_args = {"--fake"}});
+      live_daemon = s.pid();
+      CHECK(s.socket().starts_with(dir + "/"));
+      live_daemon = -1;
+    }
+    CHECK(::rename(dir.c_str(), (dir + "-real").c_str()) == 0);
+    CHECK(::symlink((dir + "-real").c_str(), dir.c_str()) == 0);
+    std::string why;
+    try {
+      vision::Sidecar s =
+          vision::Sidecar::open({.socket = "on", .device = {}, .binary = daemon, .extra_args = {"--fake"}});
+    } catch (const std::exception& e) {
+      why = e.what();
+    }
+    CHECK(why.find("is not this user's directory") != std::string::npos);
+    CHECK(::unsetenv("XDG_RUNTIME_DIR") == 0);
+    std::filesystem::remove_all(runtime);
+  }
+
+  // A server that ends without destructors - killed here, as by a crash - takes its daemon along, with a
+  // client connected and an encode running, although another process the server started lives on.
+  {
+    struct Started {
+      pid_t daemon, other;
+      char socket[108];
+    } started{};
+    CHECK(::prctl(PR_SET_CHILD_SUBREAPER, 1) == 0);   // both become this process's children when the server ends
+    int told[2];
+    CHECK(::pipe2(told, O_CLOEXEC) == 0);
+    const pid_t server = ::fork();
+    CHECK(server >= 0);
+    if (server == 0) {
+      try {
+        vision::Sidecar s =
+            vision::Sidecar::open({.socket = "on", .device = {}, .binary = daemon, .extra_args = {"--fake"}});
+        started.daemon = s.pid();
+        started.other = ::fork();
+        if (started.other == 0) {
+          ::execl("/bin/sleep", "sleep", "60", static_cast<char*>(nullptr));
+          ::_Exit(127);
+        }
+        std::memcpy(started.socket, s.socket().c_str(), s.socket().size() + 1);
+        if (::write(told[1], &started, sizeof started) != ssize_t(sizeof started)) ::_Exit(1);
+        for (;;) ::pause();
+      } catch (const std::exception& e) {
+        std::fprintf(stderr, "vision_spawn_test: the server to be killed: %s\n", e.what());
+      }
+      ::_Exit(1);
+    }
+    CHECK(::close(told[1]) == 0);
+    CHECK(::read(told[0], &started, sizeof started) == ssize_t(sizeof started));
+    CHECK(::close(told[0]) == 0);
+    live_daemon = started.daemon;
+    vision::SidecarClient client(started.socket);
+    std::thread encode([&] {
+      try {
+        (void)client.encode(bytes_of("fake:slow"));
+      } catch (const std::exception&) {   // the daemon ended under it
+      }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK(::kill(server, SIGKILL) == 0);
+    CHECK(::waitpid(server, nullptr, 0) == server);
+    int status = 0;
+    pid_t ended = 0;
+    for (int tries = 0; tries < 500 && ended == 0; ++tries) {
+      ended = ::waitpid(started.daemon, &status, WNOHANG);
+      if (ended == 0) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ::kill(started.other, SIGKILL);
+    ::waitpid(started.other, nullptr, 0);
+    CHECK(ended == started.daemon);
+    live_daemon = -1;
+    encode.join();
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(::access(started.socket, F_OK) == -1);   // nobody is left to remove it but the daemon
+    CHECK(::prctl(PR_SET_CHILD_SUBREAPER, 0) == 0);
+  }
+
+  // An encoder that fails for a reason that is not the image's ends the daemon: this request fails, not
+  // as a refused image, and the next one gets a fresh daemon.
+  {
+    vision::Sidecar s =
+        vision::Sidecar::open({.socket = "on", .device = {}, .binary = daemon, .extra_args = {"--fake"}});
+    const pid_t first = s.pid();
+    live_daemon = first;
+    const auto expected = s.handshake();
+    bool refused = false, failed = false;
+    try {
+      (void)s.client().encode(bytes_of("fake:fault"));
+    } catch (const std::invalid_argument&) {
+      refused = true;
+    } catch (const std::exception&) {
+      failed = true;
+    }
+    CHECK(failed && !refused);
+    siginfo_t info{};
+    CHECK(::waitid(P_PID, first, &info, WEXITED | WNOWAIT) == 0);   // left for ensure_connected() to collect
+    s.ensure_connected(expected);
+    live_daemon = s.pid();
+    CHECK(s.pid() > 0 && s.pid() != first);
+    CHECK(s.client().encode(bytes_of("after the fault")).features.size() == 4u * 64u);
+    live_daemon = -1;
   }
 
   // An owned daemon that has died is started again with the same arguments, and the existing
@@ -288,32 +436,25 @@ int main(int argc, char** argv) {
     ::unlink(path.c_str());
   }
 
-  // A greeting that fails for reasons of its own - EACCES is not "not yet" - gives up now, and the
+  // A greeting that fails for reasons of its own - EPROTOTYPE is not "not yet" - gives up now, and the
   // stop that follows is bounded even against a child that ignores SIGTERM: this whole open ends in
   // seconds, not in the minute the retry budget grants a daemon that will never bind. The stand-in
-  // daemon creates its socket path as a file nothing can connect to (mode 0000 at creation - the
-  // kernel checks permissions before the file type), then outlives SIGTERM.
+  // daemon (--deaf-socket above) binds a socket no stream can connect to, whoever the user is.
   {
-    const std::string script = "/tmp/b70-visiond-spawn-" + std::to_string(::getpid()) + "-stubborn.sh";
-    const std::string pid_file = script + ".pid";
-    {
-      std::FILE* sh = std::fopen(script.c_str(), "w");
-      CHECK(sh != nullptr);
-      std::fprintf(sh, "#!/bin/sh\ntrap '' TERM\necho $$ > '%s'\n(umask 0777; touch \"$2\")\nexec sleep 60\n",
-                   pid_file.c_str());
-      CHECK(std::fclose(sh) == 0);
-    }
-    CHECK(::chmod(script.c_str(), 0755) == 0);
+    const std::string deaf_socket = "/tmp/b70-visiond-" + std::to_string(::getuid()) +
+                                    "/b70-visiond-" + std::to_string(::getpid()) + ".sock";
+    const std::string pid_file = deaf_socket + ".pid";
+    ::unlink(deaf_socket.c_str());
     const auto began = std::chrono::steady_clock::now();
-    std::string why;
+    int why = 0;
     try {
       vision::Sidecar s =
-          vision::Sidecar::open({.socket = "on", .device = {}, .binary = script, .extra_args = {"--fake"}});
-    } catch (const std::exception& e) {
-      why = e.what();
+          vision::Sidecar::open({.socket = "on", .device = {}, .binary = argv[0], .extra_args = {"--deaf-socket"}});
+    } catch (const std::system_error& e) {
+      why = e.code().value();
     }
     const auto took = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - began).count();
-    CHECK(why.find("connect") != std::string::npos && why.find("Permission denied") != std::string::npos);
+    CHECK(why == EPROTOTYPE);
     CHECK(took < 20);   // fail now, then at most the two bounded stop windows
     int pid = -1;
     {
@@ -324,13 +465,17 @@ int main(int argc, char** argv) {
     }
     CHECK(::kill(pid, 0) == -1 && errno == ESRCH);   // the TERM-ignoring stand-in was killed and reaped
     ::unlink(pid_file.c_str());
-    ::unlink(script.c_str());
+    ::unlink(deaf_socket.c_str());
   }
 
-  // A Sidecar object's own daemon seats a real card in its own view and dies with the object. A
-  // machine with no card in view cannot run such a daemon at all - it dies before greeting, which
-  // is exactly the skip line below:
+  // A Sidecar object's own daemon seats a real card in its own view and dies with the object. Skipped
+  // on a machine with no card in view, which cannot run such a daemon at all.
+  uint32_t cards = 0;
   try {
+    cards = l0::Context::gpu_count();
+  } catch (const std::exception&) {   // no driver, or a card this process may not open
+  }
+  if (cards != 0) {
     pid_t spawned_pid = -1;
     std::string spawned_socket;
     {
@@ -345,8 +490,8 @@ int main(int argc, char** argv) {
     CHECK(::kill(spawned_pid, 0) == -1);   // the object waited for it: gone, not merely dead
     CHECK(::access(spawned_socket.c_str(), F_OK) == -1);   // and its socket file with it
     live_daemon = -1;
-  } catch (const std::exception& e) {
-    std::printf("spawned-sidecar checks skipped: %s\n", e.what());
+  } else {
+    std::printf("spawned-sidecar checks skipped: no card in view\n");
   }
 
   std::printf("vision_spawn_test: ok\n");
