@@ -81,7 +81,7 @@ struct TpEngine::Card {
   mutable l0::CmdList imm;
   // The Control the host reads and writes: host memory, copied into persist.control (device memory) at the start of
   // every list the card runs and back at its end (run()) - no Shared page migrates between a step's lists (Flash-Next
-  // tp's form; Qwen3.8 tp spent ~0.49 ms of host time a 18.4 ms step). The prompt pass's head writes it directly.
+  // tp's form). The prompt pass's head writes it directly.
   [[=gs::Outside("host memory: the host's copy of the card's Control")]] l0::Mem ctl_host;
   Control* ctl;
   l0::Mem land;                    // written by the OTHER card's tp_send, read by this card's tp_res_fold
@@ -94,7 +94,8 @@ struct TpEngine::Card {
   // every sequence's pending delta-net rows (sequence q at q x two parities), null without a proposer.
   std::unique_ptr<l0::Mem> land_w, send_ctr_w, fold_ctr_w, gdn_pend;
   l0::CmdList ctl_in, ctl_out;     // the two copies run() puts around a submission
-  std::unique_ptr<TopLogits> top;  // read_top_logits_into's kernels (made at the first call)
+  std::unique_ptr<TopLogits> top;  // read_top_logits_into's kernels (made and warmed at load)
+  std::optional<l0::CmdList> top_list;   // their verify rows' reads, asynchronous: both cards' started, then waited
   // the link every list is captured with (kept for deep lists) and the 16- and 32-row lists' (their landing and
   // counters), the MTP head's buffers (null without the head; with several slots every slot's head states and hh
   // rows, MtpDims::tp_sizes' `seqs`).

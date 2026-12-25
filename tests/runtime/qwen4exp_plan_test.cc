@@ -5,7 +5,7 @@
 //   1. the persistent sizes: KV + indexer keys a position, the GDN state of 36 layers, a 262144-position plan,
 //      the PLE state on the PLE layer's device only, empty groups one line;
 //   2. layers_that_fit at 32768 / 131072 with the int8 head, one 32.53 GB card
-//      and a 1 GB reserve: N fits and N + 1 does not;
+//      and the default reserve: N fits and N + 1 does not;
 //   3. require_fits: the full model refused on one card naming the tier plan, --layers 38 refused on
 //      one card naming its bytes, the synthetic's N = 4 planned on one card;
 //   5. max_len_that_fits, describe's text, the host PLE table's bytes;
@@ -13,7 +13,7 @@
 //      injected run, the synthetic's 75), the decode scratch at 262144 (the score row is the term that scales),
 //      the plan with the scratch at --layers 18 at 32768, the full model refused;
 //   7. The routed-expert budget (expert_budget) - for the published 48 layers, one 32.53 GB
-//      card, the 1 GB reserve, the int8 head, max_len 4096 / 32768 / 131072 / 262144,
+//      card, the default reserve, the int8 head, max_len 4096 / 32768 / 131072 / 262144,
 //      with and without the MTP head and the prefill scratch: non_routed + the device's routed blocks == plan()'s
 //      total byte for byte, cache = capacity - reserve - non_routed (0 below), f = min(1, sum(cache) / routed_total).
 //      Every case prints `budget-json {...}`; `--budget-json FILE` also writes them to FILE, one a line (the
@@ -38,7 +38,7 @@
 //       drafter - its two buffers hold each device's misses a layer under the tier at the rows startup picks, and the
 //       plan with that tier fits.
 //   13. The prompt pass's widths a shape set is built at: no chunk wider than the widest whose binaries exist.
-//   14. Several requests on the KV page pool (--max-num-seqs 2..4): the pool's pages and bytes on each device (every
+//   14. Several requests on the KV page pool (--max-num-seqs 2..16): the pool's pages and bytes on each device (every
 //       request's K / V, scales and keys at the cap, the table), a request's own state, the plan's kv the pool's plus
 //       each request's tails; paged_kv_runs over a scattered table (every piece inside one page, the host order and
 //       bytes kv_runs'); and every mode the requests run in - one card (the arithmetic only: Flash-Next never fits
@@ -46,7 +46,7 @@
 //       requests, at 65536 and the longest --max-len auto keeps an expert cache on every card at: the plan with the
 //       tier fits, none refuses to start; with the drafter its term is one request's plus a session a further request
 //       and the row tables (dflash_seqs_bytes, on the drafter's card; under tp on card 0, beside its layers).
-//   15. A model without a PLE layer (q4d's widths: HC low rank 640, the trained 1M): every pass and mode, 1, 4 and 8
+//   15. A model without a PLE layer (q4d's widths: HC low rank 640, the trained 1M): every pass and mode, 1, 4, 8 and 16
 //       requests, at 65536, the longest --max-len auto's plan fits the cards at and the trained 1M: no PLE bytes, and
 //       the prompt pass's down pitch and hyper-connection slabs at the 656 down rows.
 //   16. Qwen4-35B-A3B from its config (q4m's widths): one card and tp x l0 / l0-int8 x kv bf16 / int8 x 1, 2, 4 and (tp) 8
@@ -58,19 +58,36 @@
 //   17. The vision tower's bytes on device 0 under Qwen4-35B-A3B's plan; under tp the prompt pass's rows startup picks
 //       fit what the tower leaves.
 //   18. The same for Flash-Next (out_hidden 2560): one card (--layers auto) and tp x l0 / l0-int8 x kv bf16 / int8 x
-//       the MTP head or the DFlash drafter x 1, 2 and 4 requests (tp) at 65536 and the longest context that keeps
-//       every card an expert cache: the tower's bytes come off device 0, every plan builds and fits what is left
+//       the MTP head or the DFlash drafter x 1, 2, 4, 8 and 16 requests (tp) at 65536 and the longest context that
+//       keeps every card an expert cache: the tower's bytes come off device 0, every plan builds and fits what is left
 //       (under tp at the prompt pass's rows startup picks too), the tier sized without the tower would not fit; the
 //       experts moved to the host tier, the projected decode and the context lost are printed per mode.
-//   In both, b70-serve's own planner too (cli::qwen4exp::settle, the tower's bytes in DecodeArgs::vision_bytes as
+//   In 17 and 18, b70-serve's own planner too (cli::qwen4exp::settle, the tower's bytes in DecodeArgs::vision_bytes as
 //   b70-serve sets them; one card's whole model and --layers auto, tp) at --max-len auto and 65536, with the tower and
 //   without: the plan it settles with the tower - context, prompt rows, layers, expert tiers - fits the cards with
 //   the tower's bytes off device 0, and the one it settles without does not fit there wherever the tower moved
-//   experts, rows or context (printed: how often). Under tp with card 0 20 GB smaller: the longest explicit
+//   experts, rows or context (printed: how often). Under tp with card 0 19.5 GB smaller: the longest explicit
 //   --max-len settled without the tower, where the tower shortens it, is refused with the tower before the load.
 //   And at the flags left at their defaults there (one and two requests, the l0 pass): --max-len 262144 (started with
 //   the tower or refused naming it), tp on cards 4 GB apart, --prefill-chunk 2048 and 4096, towers of 0.6 and 3 GB;
 //   the plans whose tier keeps no routed expert on a card (the expert cache clamped to 0) are counted.
+//   19. Several requests' prompt runs in one tp call (tp_pass_parts, Qwen4ExpTpEngine::prefill_runs' passes): every
+//       part starts on the 64-position grid and ends on it or at its run's end, the parts cover each run in order and
+//       fill each pass from row 0 up to its rows; a run that crosses a pass splits at the last grid point that fits
+//       (3000 + 3000 rows in 4096-row passes: 1088 of the second run in the first pass, not 1096), at its snapshot
+//       point inside a pass, and runs that need more than the passes are refused; 2000 calls of 2-8 runs at grid
+//       starts whose rows are within the room the scheduler leaves (passes x rows less 64 a crossing) all fit.
+//   16 also settles the prompt pass's resident slabs as b70-serve does (slab_case): every mode, pass, KV form, 1 and
+//       the most requests (and tp's 8), the MTP head or the DFlash 2 drafter, at --max-len auto and the trained 1M - held only with
+//       every routed expert on the cards and then reserved whole, the plan with its slabs fits, auto at or above
+//       65536; and both sides of the rule on smaller cards (held on the smallest that keeps them, at 65536; 64 MB
+//       less, auto settles without holding them, every expert still resident).
+//   20. The KV page pool's growth into the expert cache (elastic_case: b70-serve's settle with the MTP head) -
+//       Qwen4-35B-A3B one card and tp, Flash-Next tp, l0 / l0-int8 x kv bf16 / int8 x 1 to 16 requests at --max-len auto
+//       and 65536: one request keeps a fixed pool; several get whole segments of 16 pages, borrowable down to each
+//       card's floor and never past every request at the cap, and the plan with the segments fits.
+//   21. Flash-Next with int3 experts and its DFlash 2 drafter under tp, l0 / l0-int8 x kv bf16 / int8, one request:
+//       --max-len auto keeps every routed expert on the cards, 65536 with the bf16 KV cache.
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -81,7 +98,9 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -91,6 +110,7 @@
 #include "contract_death.h"
 #include "cli/pipeline_args.h"
 #include "cli/qwen4exp_decode.h"
+#include "cli/qwen4exp_serve.h"
 #include "common/json.h"
 #include "kernels/qwen4exp_kernels.h"
 #include "loader/dflash_layout.h"
@@ -100,6 +120,7 @@
 #include "runtime/control.h"
 #include "runtime/dflash/dflash_sizes.h"
 #include "runtime/memory_plan.h"
+#include "runtime/prefill/tp_i8_sums.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"
 #include "runtime/vision/vision_tower.h"
 
@@ -156,6 +177,24 @@ model::DFlashDesc flash_next_drafter(const Qwen4ExpDesc& d) {
 template <class S>
 size_t gs_kv(const S& s) {
   return runtime::gpu_state::bytes(s, runtime::gpu_state::Group::Kv);
+}
+
+// A tp plan's bytes on each card of one more card at a request's 16 rows beside the drafter (a request's own, or a
+// row card: Qwen4ExpTpEngine::build_rows): its scratch, state and crossings - the plan `pd` of d.seqs requests against
+// d.seqs - 1, the page table's row out.
+std::array<size_t, model::kQ4TpCards> tp_card_bytes(const Qwen4ExpDesc& d, const Q4Placement& pl, uint32_t L,
+                                                     const model::DFlashDesc* df, loader::DraftFormat f,
+                                                     const std::vector<rq::DevicePlan>& pd) {
+  Qwen4ExpDesc fewer = d;
+  fewer.seqs = d.seqs - 1;
+  const std::vector<rq::DevicePlan> p = rq::tp_plan(fewer, pl, L, true, false, false, true, rq::kPfC, df, f);
+  std::array<size_t, model::kQ4TpCards> out{};
+  for (uint32_t r = 0; r < model::kQ4TpCards; ++r) {
+    const Qwen4ExpDesc c = model::q4_tp_card(d, r);
+    const size_t table = rq::pool_sizes(c, Q4Placement::one(c), L).page_table / d.seqs;
+    out[r] = pd[r].scratch + pd[r].state + pd[r].link - p[r].scratch - p[r].state - p[r].link - table;
+  }
+  return out;
 }
 
 // Whether N layers fit one card (the brute force layers_that_fit must agree with).
@@ -217,6 +256,7 @@ struct CliTower {
   size_t refused = 0;      // refused beside the tower where it started without (TowerAsk::may_refuse), naming it
   size_t zero_cache = 0;   // plans whose expert tier keeps no routed expert on a card
   size_t refused_without = 0;   // TowerAsk::may_refuse asks refused without the tower too
+  size_t unbuilt = 0;   // --prefill-chunk asks past the widest built, refused naming it
 };
 // The flags a cli_tower call varies beyond b70-serve's defaults: the cards' memory, --prefill-chunk, and whether the
 // plan may be refused beside the tower (an explicit --max-len it no longer holds).
@@ -271,6 +311,22 @@ void cli_tower(CliTower& st, const Qwen4ExpDesc& d, bool tp, bool layers_auto, c
   cli::qwen4exp::DecodeArgs a = serve_args(d, tp, layers_auto, len, mtp, df);
   a.pp_chunk = ask.pp_chunk;
   const std::array<size_t, model::kQ4TpCards> caps = ask.caps, less = runtime::less_vision(caps, vision);
+  // a --prefill-chunk wider than this build's prompt-pass binaries (none in a B70_DEVICE_KERNELS=OFF build) is refused
+  // naming the widest built, with the tower or without: settle reads the same files
+  const uint32_t widest = rq::pf_widest_built(d, tp, false, [](const std::string& v) {
+    return std::ifstream(kernels::path(v)).good();
+  });
+  if (ask.pp_chunk != 0 && rq::pf_wide_rows(ask.pp_chunk) > widest) {
+    a.vision_bytes = vision;
+    try {
+      settle_quiet(d, a, snapshot, caps);
+      CHECK(false);
+    } catch (const std::exception& e) {
+      CHECK(std::string(e.what()).find(std::format("binaries are built up to {:d} rows", widest)) != std::string::npos);
+    }
+    ++st.unbuilt;
+    return;
+  }
   if (ask.may_refuse) {   // starts without the tower: with it, it starts (and is checked below) or names the tower
     try {
       settle_quiet(d, a, snapshot, caps);
@@ -304,6 +360,8 @@ void cli_tower(CliTower& st, const Qwen4ExpDesc& d, bool tp, bool layers_auto, c
     std::vector<rq::DevicePlan> pl =
         tp ? rq::tp_plan(s.desc, s.placement, s.max_len, true, mtp, false, true, s.pf_rows, df, a.df_format)
            : rq::plan(s.desc, s.placement, s.max_len, true, mtp, false, true, s.pf_rows, df, a.df_format);
+    if (s.desc.pool_borrow != 0)   // the KV pool's segments, out of the expert cache
+      for (rq::DevicePlan& p : pl) p.kv += size_t(s.desc.pool_borrow) * rq::pool_seg(s.desc, tp, mtp).bytes[p.device];
     if (s.tier && tp)
       for (uint32_t r = 0; r < 2; ++r) {
         std::vector<rq::DevicePlan> c{pl[r]};
@@ -355,14 +413,14 @@ void tower_flags(CliTower& st, const Qwen4ExpDesc& d, bool tp, bool mtp, const m
     cli_tower(st, d, tp, false, automatic, mtp, df, v, snapshot);
 }
 
-// b70-serve's planner under tp at an explicit --max-len, card 0 (the tower's) 20 GB smaller than card 1: the longest
+// b70-serve's planner under tp at an explicit --max-len, card 0 (the tower's) 19.5 GB smaller than card 1: the longest
 // --max-len (steps of 4096) it settles without the tower's `vision` bytes, and with them. Where the tower shortens it,
 // that length is refused with the tower before the load, naming the tower - never planned over what card 0 holds
 // beside it. Two 32.53 GB cards keep both an expert cache at every --max-len up to the trained context (1 to 8
 // requests, both models), so only a smaller card 0 reaches the refusal. Returns the positions the tower takes.
 uint32_t tp_refused_beside_tower(const Qwen4ExpDesc& d, bool mtp, const model::DFlashDesc* df, size_t vision,
                                  const std::string& snapshot) {
-  const std::array<size_t, model::kQ4TpCards> caps{kCard - 20000000000ull, kCard};
+  const std::array<size_t, model::kQ4TpCards> caps{kCard - 19500000000ull, kCard};
   cli::qwen4exp::DecodeArgs a = serve_args(d, true, false, cli::MaxLenArg{false, 65536}, mtp, df);
   const auto settles = [&](uint32_t len, size_t bytes) {
     a.max_len = cli::MaxLenArg{false, len};
@@ -395,6 +453,181 @@ uint32_t tp_refused_beside_tower(const Qwen4ExpDesc& d, bool mtp, const model::D
 
 }  // namespace
 
+
+// The KV page pool's growth into the expert cache as b70-serve settles it (cli::qwen4exp::settle, the MTP head): one
+// request keeps a fixed pool; several get the pool's pages in whole segments (runtime::seg_pages over every device's
+// slices) and up to pool_borrow of them out of the expert cache - never past every request's KV at the cap, never
+// taking a card's cache below its floor (rq::elastic_plan of the budget before the segments), and the plan with the
+// smaller tier and the segments still fits the cards.
+struct ElasticStat {
+  size_t cases = 0, growing = 0;
+  uint32_t most = 0;   // the most segments any case may borrow
+};
+void elastic_case(ElasticStat& st, const Qwen4ExpDesc& d0, bool tp, bool i8, bool kv8, uint32_t n, cli::MaxLenArg len,
+                  const std::string& snapshot) {
+  Qwen4ExpDesc d = d0;
+  d.kv8 = kv8;
+  d.pf_int8 = i8;
+  d.seqs = n;
+  const std::string what = std::format("{} {}, {}, kv {}, {} request(s), --max-len {}", d.name, tp ? "tp" : "one card",
+                                       i8 ? "l0-int8" : "l0", kv8 ? "int8" : "bf16", n,
+                                       len.is_auto ? "auto" : std::to_string(len.value));
+  const cli::qwen4exp::DecodeArgs a = serve_args(d, tp, false, len, true, nullptr);
+  std::optional<cli::qwen4exp::Settled> got;
+  try {
+    got = settle_quiet(d, a, snapshot);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "settle refused (%s): %s\n", what.c_str(), e.what());
+    CHECK(false);
+    return;
+  }
+  const cli::qwen4exp::Settled& s = *got;
+  ++st.cases;
+  if (n == 1) {
+    CHECK_EQ(s.desc.pool_seg, 0u);
+    CHECK_EQ(s.desc.pool_borrow, 0u);
+    return;
+  }
+  const rq::PoolSeg seg = rq::pool_seg(s.desc, tp, true);
+  CHECK_EQ(s.desc.pool_seg, seg.pages);
+  CHECK(seg.pages == 16u);   // the B70's 64 KiB / 2 MiB pages over these widths
+  const uint32_t base = rq::pool_pages(s.desc, s.max_len), cap = runtime::kv_pages(s.max_len);
+  CHECK(base % seg.pages == 0 && base >= cap && base < cap + seg.pages);
+  const uint32_t ceiling = rq::pool_ceiling(s.desc, s.max_len);
+  CHECK(ceiling < std::max(base, n * cap) + seg.pages);   // never past every request at the cap
+  // the pool and the experts are planned beside the prompt pass's slabs where settle keeps them resident
+  const std::array<size_t, model::kQ4TpCards> caps = {kCard - s.slabs_held[0], kCard - s.slabs_held[1]};
+  const rq::ExpertBudget b0 =
+      tp ? rq::tp_expert_budget(s.desc, s.placement, s.max_len, true, true, true, caps, kReserve, s.pf_rows)
+         : rq::expert_budget(s.desc, s.placement, s.max_len, true, true, true, caps, kReserve, s.pf_rows);
+  const rq::ElasticPlan ep = rq::elastic_plan(b0, seg.bytes, (n * cap - std::min(n * cap, base) + seg.pages - 1) / seg.pages);
+  CHECK_EQ(s.desc.pool_borrow, ep.segments);   // 1 TB of host memory: the cache alone decides
+  for (uint32_t r = 0; r < b0.devices; ++r)
+    CHECK(b0.cache[r] + 2 * b0.ring[r] >= ep.floor[r] + size_t(ep.segments) * seg.bytes[r]);
+  std::vector<rq::DevicePlan> pl = tp ? rq::tp_plan(s.desc, s.placement, s.max_len, true, true, false, true, s.pf_rows)
+                                      : rq::plan(s.desc, s.placement, s.max_len, true, true, false, true, s.pf_rows);
+  for (rq::DevicePlan& p : pl) p.kv += size_t(s.desc.pool_borrow) * seg.bytes[p.device];
+  if (tp)
+    for (uint32_t r = 0; r < 2; ++r) {
+      std::vector<rq::DevicePlan> c{pl[r]};
+      rq::apply_tier(c, model::q4_tp_card(s.desc, r), r == 0 ? *s.tier : *s.tier1);
+      pl[r] = c[0];
+    }
+  else
+    rq::apply_tier(pl, s.desc, *s.tier);
+  CHECK(rq::fits(pl, caps, kReserve));
+  st.growing += s.desc.pool_borrow > 0;
+  st.most = std::max(st.most, s.desc.pool_borrow);
+  std::printf("%s: max_len %u, the pool %u pages, up to %u segments of %u (%.3f GB a segment on card 0) to %u; the "
+              "cache keeps %.3f GB\n", what.c_str(), s.max_len, base, s.desc.pool_borrow, seg.pages,
+              seg.bytes[0] / 1e9, ceiling, ep.floor[0] / 1e9);
+}
+
+// The prompt pass's resident slabs as b70-serve settles them (cli::qwen4exp::settle, the MTP head or the drafter `df`)
+// on cards of `caps`: held (slabs_held) only with every routed expert on the cards, then reserved whole on every
+// device (the mixer and hyper-connection slabs, resident_slab_bytes); otherwise only what the plan leaves room for.
+// Either way the plan settled - context, prompt rows, the pool's segments, the expert tiers - fits the cards with the
+// slabs it reserved, and --max-len auto stays at or above 65536. Returns what settle chose.
+struct SlabStat {
+  size_t cases = 0, kept = 0;
+};
+// `refused` given: a refusal is returned there (its line printed) instead of failing the test.
+cli::qwen4exp::Settled slab_case(SlabStat& st, const Qwen4ExpDesc& d, bool tp, cli::MaxLenArg len, bool mtp,
+                                 const model::DFlashDesc* df, const std::string& snapshot,
+                                 const std::array<size_t, model::kQ4TpCards>& caps = {kCard, kCard},
+                                 std::string* refused = nullptr) {
+  const cli::qwen4exp::DecodeArgs a = serve_args(d, tp, false, len, mtp, df);
+  const std::string what = std::format("{} {}, {}, kv {}, {} request(s), {}, --max-len {}, cards {:.2f} GB", d.name,
+                                       tp ? "tp" : "one card", d.pf_int8 ? "l0-int8" : "l0", d.kv8 ? "int8" : "bf16",
+                                       d.seqs, df ? "DFlash" : mtp ? "MTP" : "-",
+                                       len.is_auto ? "auto" : std::to_string(len.value), caps[0] / 1e9);
+  std::optional<cli::qwen4exp::Settled> got;
+  try {
+    got = settle_quiet(d, a, snapshot, caps);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "settle refused (%s): %s\n", what.c_str(), e.what());
+    if (!refused) std::exit(1);
+    *refused = e.what();
+    return {};
+  }
+  const cli::qwen4exp::Settled& s = *got;
+  if (len.is_auto) CHECK(s.max_len >= 65536u);
+  std::vector<rq::DevicePlan> pl =
+      tp ? rq::tp_plan(s.desc, s.placement, s.max_len, true, mtp, false, true, s.pf_rows, df, a.df_format)
+         : rq::plan(s.desc, s.placement, s.max_len, true, mtp, false, true, s.pf_rows, df, a.df_format);
+  const std::array<size_t, model::kQ4TpCards> full = rq::resident_slab_bytes(s.desc, s.placement, pl);
+  if (s.desc.pool_borrow != 0)   // the KV pool's segments, out of the expert cache
+    for (rq::DevicePlan& p : pl) p.kv += size_t(s.desc.pool_borrow) * rq::pool_seg(s.desc, tp, mtp).bytes[p.device];
+  size_t host = 0;
+  for (uint32_t r = 0; r < pl.size(); ++r) {
+    const Qwen4ExpDesc card = tp ? model::q4_tp_card(s.desc, r) : s.desc;
+    const rq::ExpertTier& t = r == 0 ? *s.tier : *s.tier1;
+    std::vector<rq::DevicePlan> c{pl[r]};
+    rq::apply_tier(c, card, t);
+    pl[r] = c[0];
+    host += t.host_bytes(card);
+  }
+  const bool held = s.slabs_held[0] != 0;
+  for (uint32_t r = 0; r < pl.size(); ++r) {
+    const size_t reserved = s.mixer_slab_bytes[r] + s.hc_slab_bytes[r];
+    CHECK(full[r] > 0);
+    if (held) {   // every routed expert resident, the slabs whole beside them
+      CHECK_EQ(s.slabs_held[r], full[r]);
+      CHECK_EQ(reserved, full[r]);
+    } else {
+      CHECK_EQ(s.slabs_held[r], size_t(0));
+    }
+    pl[r].prefill_scratch += reserved;
+  }
+  if (held) CHECK_EQ(host, size_t(0));
+  {
+    uint32_t vram = ~0u;   // the fewest experts a layer resident on any card
+    for (uint32_t r = 0; r < pl.size(); ++r) vram = std::min(vram, (r == 0 ? *s.tier : *s.tier1).n_vram(0));
+    std::printf("settled: %s -> --max-len %u, chunk %u, %s (%u experts a layer resident, %.3f GB of experts in host "
+                "memory), the pool borrows up to %u segments\n", what.c_str(), s.max_len, s.pf_rows,
+                host == 0 ? "every expert resident" : "experts on the host", vram, host / 1e9, s.desc.pool_borrow);
+  }
+  if (!rq::fits(pl, caps, kReserve)) std::fprintf(stderr, "does not fit with its slabs: %s\n", what.c_str());
+  CHECK(rq::fits(pl, caps, kReserve));
+  ++st.cases;
+  st.kept += held;
+  return s;
+}
+
+namespace {
+// tp's partial sums as int8 rows: on every chunk of Qwen4-35B-A3B's l0-int8 pass, on none of l0's or Flash-Next's,
+// whatever the KV form; under the switch on every chunk of either model's l0-int8 pass and on l0's past 1024 rows;
+// a fold slot holds the halves, the int8 rows, their scales and the sum apart; the binaries are bound
+void check_i8_sums(const Qwen4ExpDesc& base) {
+  for (const bool int8 : {false, true})
+    for (const bool kv8 : {false, true})
+      for (const uint32_t rows : {rq::kPfC, rq::kPfCWide, 8192u, rq::kPfCMax}) {
+        Qwen4ExpDesc d = base;
+        d.pf_int8 = int8;
+        d.kv8 = kv8;
+        const bool on = int8 && d.experts == 256;
+        for (const uint32_t C : {1u, 160u, 1024u, 1025u, rows}) {
+          CHECK_EQ(rq::tp_i8_sums(d, C), on);
+          CHECK_EQ(rq::tp_i8_sums(model::q4_tp_card(d, 1), C), on);
+          CHECK_EQ(rq::tp_i8_sum_launches(d, C), on ? size_t(4) * d.layers : 0);
+          runtime::prefill::testing::set_tp_i8_sums(1);
+          CHECK_EQ(rq::tp_i8_sums(d, C), int8 || C > 1024);
+          runtime::prefill::testing::set_tp_i8_sums(0);
+          CHECK(!rq::tp_i8_sums(d, C));
+          runtime::prefill::testing::set_tp_i8_sums(-1);
+        }
+        const rq::TpI8Slot z = rq::tp_i8_slot(d, rows);
+        const size_t row = size_t(rows) * d.hidden;
+        const size_t slot = rq::tp_pf_dev_sizes(d, rows, false).fold / (rq::kTpPfChunks * 2);
+        CHECK(z.half[0] == 0 && z.half[1] == 2 * row);   // where the bf16 halves lie without them
+        CHECK(z.q[0] >= z.half[1] + 2 * row && z.q[1] >= z.q[0] + row && z.s[0] >= z.q[1] + row &&
+              z.s[1] >= z.s[0] + row / 16 && slot >= z.s[1] + row / 16);
+        const std::vector<std::string> v = kernels::qwen4exp::tp_prefill_variants(d, true, rows);
+        CHECK(std::count(v.begin(), v.end(), kernels::pf_tp_i8_variant(d.hidden)) == 1);
+      }
+}
+}  // namespace
+
 int main(int argc, char** argv) {
   fp32_operands_from_env();   // the *_fp32_operands twin: the fp32 forms' plans
   const char* budget_path = nullptr;
@@ -405,6 +638,33 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "usage: qwen4exp_plan_test [--budget-json FILE]\n");
       return 2;
     }
+  }
+  // the row lists' scoring launch: just the work-groups that hold a complete block of a row that ends at `end`
+  // (q4_qsa.cl's n = (pos + m + 1) / BLK, a work-group kScoreWg blocks), at least one; a list's reach covers every end
+  for (uint32_t end : {1u, 3u, 4u, 1023u, 1024u, 1027u, 1028u, 2048u, 2052u, 65536u, 65537u, 262143u, 1048576u}) {
+    namespace kq = kernels::qwen4exp;
+    uint32_t groups = 0;
+    while (groups * kq::kScoreWg < end / kq::kBlock) ++groups;
+    CHECK_EQ(kq::score_groups(end), std::max(groups, 1u));
+    const uint32_t reach = runtime::qwen4exp::rows_reach(runtime::qwen4exp::kRowsReach, end, 1048576);
+    CHECK(reach >= end && kq::score_groups(reach) >= kq::score_groups(end) &&
+          reach < 2 * std::max(end, runtime::qwen4exp::kRowsReach));
+  }
+  {   // a list is captured again past its reach, and once a long request has been gone for kShallowSteps steps
+    namespace rq = runtime::qwen4exp;
+    struct {
+      uint32_t reach, shallow;
+    } list{rq::kRowsReach, 0};
+    const auto step = [&](uint32_t end) { return rq::list_reach(list, rq::kRowsReach, end, 1048576); };
+    CHECK_EQ(rq::rows_reach(rq::kRowsReach, 5000, 8192), 8192u);
+    CHECK_EQ(step(rq::kRowsReach), 0u);
+    CHECK_EQ(step(300000), 524288u);
+    list = {524288, 0};
+    CHECK_EQ(step(140000), 0u);   // half of it is needed
+    for (uint32_t i = 0; i + 1 < rq::kShallowSteps; ++i) CHECK_EQ(step(9000), 0u);
+    CHECK_EQ(step(500000), 0u);   // the long request again: the count starts over
+    for (uint32_t i = 0; i + 1 < rq::kShallowSteps; ++i) CHECK_EQ(step(9000), 0u);
+    CHECK_EQ(step(9000), rq::kRowsReach);
   }
   const Qwen4ExpDesc& ours = model::qwen4exp();
   const std::array<size_t, model::kQ4TpCards> caps = {kCard, kCard};
@@ -584,6 +844,15 @@ int main(int argc, char** argv) {
                  qsa = 2 * hc + 26 + 2 + 3 + 1 + 6 + moe, ple = 1 + 1 + 26 + 3;
     const size_t gdn_short = gdn + 2 * (hc_short - hc) - (calls - calls_short) * rq::gdn_chunk_q4_launches(),
                  qsa_short = qsa + 2 * (hc_short - hc);
+    // at most kPfShortRows rows each int4 mixer linear is one pf_gemm_q4 launch: qkv||z 32 -> 1, q||gate||k||v
+    // 26 -> 1, the out linears 6 -> 1
+    CHECK(rq::pf_q4_direct(ours, model::Q4LinearId::GdnQkvz, 192) && !rq::pf_q4_direct(ours, model::Q4LinearId::GdnQkvz, 193));
+    // and the hyper-connections on their resident bf16 slabs: each block's down slab and the up's 10 slab + GEMM pairs
+    // become the down's GEMM and one up GEMM (20 launches fewer a block), none past kPfShortRows
+    CHECK_EQ(rq::hc_resident_launches(ours, 0, 4, false, false, true), size_t(4 * 2 * 20));
+    CHECK_EQ(rq::hc_resident_launches(ours, 0, 4, false, false, false), size_t(0));
+    CHECK_EQ(rq::prefill_chunk_launches(ours, Q4Placement::one(ours), 4096, 192),
+             rq::prefill_chunk_launches(ours, Q4Placement::one(ours), 4096, 193) - 36 * (31 + 5) - 12 * (25 + 5));
     CHECK_EQ(rq::gdn_chunk_q4_launches(), size_t(6));
     CHECK_EQ(rq::gdn_call_rows(48), 256u);
     CHECK_EQ(gdn, size_t(62) + calls * rq::gdn_chunk_q4_launches());
@@ -763,7 +1032,7 @@ int main(int argc, char** argv) {
       CHECK_EQ(2 * h.experts(), o.experts());
       CHECK_EQ(2 * h.shared(), o.shared());
       CHECK_EQ(2 * (h.gdn_qkvz + h.gdn_out + h.qsa_qkvg + h.qsa_o), o.gdn_qkvz + o.gdn_out + o.qsa_qkvg + o.qsa_o);
-      CHECK_EQ(h.gdn_ab, o.gdn_ab);   // a||b: the card's 48 real columns of 128, as one card's 96
+      CHECK_EQ(h.gdn_ab, o.gdn_ab);   // a||b: both cards' 96 real columns of 128, as one card
     }
     CHECK(dies([&] { rq::tp_plan(ours, Q4Placement::one(ours), 16384, true, false); }));   // not the tp form
     const rq::ExpertBudget one = rq::expert_budget(ours, Q4Placement::one(ours), 16384, true, false, true, caps, kReserve);
@@ -803,8 +1072,28 @@ int main(int argc, char** argv) {
       }
     }
   }
+  // l0-int8's split chunks: where a card's a||b rows land in the chunk's x rows (tp_ab_at: [C][kPfAbPitch] fp32, the GEMM's
+  // rows padded to 256) is inside the peer's rows of the fin's fp32 x, at every chunk length of every width (with the
+  // mixer's operands from bf16 - B70_FP32_OPS - x itself crosses)
+  for (const uint32_t hidden : {ours.hidden, 2048u}) {   // Flash-Next's, Qwen4-35B-A3B's
+    Qwen4ExpDesc d = ours;
+    d.pf_int8 = true;
+    d.hidden = hidden;
+    if (!rq::pf_fp32(d, runtime::prefill::kQ4MixerX)) continue;
+    for (const uint32_t R : {rq::kPfC, rq::kPfCWide, rq::kPfCLong, rq::kPfCMax}) {
+      const size_t xf = rq::pf_x_rows(d, R).xf, row = size_t(hidden) * 4;
+      for (uint32_t C = runtime::prefill::kPfSmallMaxRows + 1; C <= R; ++C) {
+        const uint32_t cut = rq::tp_rows_cut(C);
+        for (uint32_t r = 0; r < 2; ++r) {
+          const size_t at = rq::tp_ab_at(d, R, C, r) - xf;
+          const size_t end = at + size_t(runtime::prefill::pad256(C)) * kernels::qwen4exp::kPfAbPitch * 4;
+          CHECK(at >= (r == 0 ? cut : 0) * row && end <= (r == 0 ? R : cut) * row);
+        }
+      }
+    }
+  }
   // --- 9. The prompt pass's chunk rows (pf_chunk_choice) ----------------------------------------------------
-  // The 4096-row scratch against the 2048-row one at the default settings (the int8 head, the MTP head, the 1.5 GB
+  // The 4096-row scratch against the 2048-row one at the default settings (the int8 head, the MTP head, the default
   // reserve, 32.53 GB cards) - the whole model one card and tp (the embedding in host RAM):
   // what it adds to each card's plan (the prompt pass's experts), what of that decode keeps out of the experts' reach,
   // the projected decode either way and the rule's pick, with the routes uniform (no profile here: the test machine's profile,
@@ -1058,28 +1347,30 @@ int main(int argc, char** argv) {
   }
 
   // --- 12b. An int3 export (routed experts int3, every layer or the first half: a partial export) under tp --------------
-  // l0 / l0-int8, kv bf16 / int8, MTP, at the default context and at --max-len auto (the longest the planner takes):
-  // b70-serve's planner (cli::qwen4exp::settle) starts, and every expert half of an int3 layer is on the cards (the CPU
-  // route computes int4 only, so the fill takes the int3 layers whole first; a partial export's int4 layers may keep
-  // some of theirs in host memory). An explicit context past auto's, where the int3 halves no longer fit, is refused.
+  // l0 / l0-int8, kv bf16 / int8, MTP, at the default context, at --max-len auto and at the trained context (262144):
+  // b70-serve's planner (cli::qwen4exp::settle) starts at each. The fill takes the int3 layers whole first; where the
+  // context or a wider prompt chunk leaves some int3 expert halves in host memory, the cards read them through the
+  // table (the CPU route computes int4 only) and the idle prefill scratch is lent to them as to int4 ones.
   {
     size_t cases = 0;
     for (const bool partial : {false, true})
       for (const bool pf_int8 : {false, true})
         for (const bool kv8 : {false, true})
-          for (const cli::MaxLenArg len : {cli::MaxLenArg{false, 65536}, cli::MaxLenArg{true, 0}}) {
+          for (const cli::MaxLenArg len :
+               {cli::MaxLenArg{false, 65536}, cli::MaxLenArg{true, 0}, cli::MaxLenArg{false, 262144}}) {
             Qwen4ExpDesc d = ours;
             d.forms.routed_bits.assign(d.layers, 3);
             if (partial) std::fill(d.forms.routed_bits.begin() + d.layers / 2, d.forms.routed_bits.end(), 4);
             d.pf_int8 = pf_int8;
             d.kv8 = kv8;
+            const std::string ls = len.is_auto ? "auto" : std::to_string(len.value);
             const cli::qwen4exp::DecodeArgs a = serve_args(d, true, false, len, true, nullptr);
             cli::qwen4exp::Settled st;
             try {
               st = settle_quiet(d, a, snapshot);
             } catch (const std::exception& e) {
               std::fprintf(stderr, "int3 tp (%s, %s, %s, --max-len %s) refused: %s\n", partial ? "first half int3" : "every layer int3",
-                           pf_int8 ? "l0-int8" : "l0", kv8 ? "kv int8" : "kv bf16", len.is_auto ? "auto" : "65536", e.what());
+                           pf_int8 ? "l0-int8" : "l0", kv8 ? "kv int8" : "kv bf16", ls.c_str(), e.what());
               CHECK(false);
               continue;
             }
@@ -1092,10 +1383,11 @@ int main(int argc, char** argv) {
               }
             std::printf("int3 tp (%s, %s, %s, --max-len %s): max_len %u, %u rows, routed experts %.2f GB, int3 halves "
                         "off the cards %u, int4 halves on them %u\n", partial ? "first half int3" : "every layer int3",
-                        pf_int8 ? "l0-int8" : "l0", kv8 ? "kv int8" : "kv bf16", len.is_auto ? "auto" : "65536",
-                        st.max_len, st.pf_rows, loader::q4_routed_bytes(d) / 1e9, int3_off, int4_kept);
-            CHECK_EQ(int3_off, 0u);
-            if (!len.is_auto) CHECK_EQ(st.max_len, 65536u);
+                        pf_int8 ? "l0-int8" : "l0", kv8 ? "kv int8" : "kv bf16", ls.c_str(), st.max_len,
+                        st.pf_rows, loader::q4_routed_bytes(d) / 1e9, int3_off, int4_kept);
+            if (len.is_auto) CHECK(st.max_len >= 65536u);
+            else CHECK_EQ(st.max_len, len.value);
+            if (!partial && !len.is_auto && len.value == 262144) CHECK(int3_off > 0u);   // the context takes VRAM from experts
             ++cases;
           }
     std::printf("int3 tp planning: %zu configurations\n", cases);
@@ -1146,6 +1438,8 @@ int main(int argc, char** argv) {
     g2.moe_inter = g2.shared_inter = 512;
     g2.ple_dim = 128;
     CHECK(kq::shapes_of(g2) == &kq::kQwen4Moe);
+    check_i8_sums(fn);
+    check_i8_sums(g2);
     CHECK_EQ(widest(g2, false, names_at(g2, false, {2048})), rq::kPfC);
     CHECK_EQ(widest(g2, false, names_at(g2, false, {2048, 4096})), rq::kPfCWide);
     std::set<std::string> gap = names_at(g2, false, {2048, 4096, 8192});   // one 4096-row binary missing: 2048
@@ -1168,7 +1462,7 @@ int main(int argc, char** argv) {
   {
     // the pool on each device: one request's K / V, scales and keys at the cap, shared page by page
     for (const bool kv8 : {false, true})
-      for (const uint32_t n : {2u, 4u, 8u}) {
+      for (const uint32_t n : {2u, 4u, 8u, 16u}) {
         Qwen4ExpDesc one = ours, pooled = ours;
         one.kv8 = pooled.kv8 = kv8;
         pooled.seqs = n;
@@ -1205,9 +1499,9 @@ int main(int argc, char** argv) {
           CHECK_EQ(b.scratch, n * a.scratch);
           CHECK_EQ(b.kv, n * own.kv_total() + gs_kv(pn));
         }
-        throws_naming("at most 8", [&] {
+        throws_naming("at most " + std::to_string(rq::kMaxSeqs), [&] {
           Qwen4ExpDesc five = pooled;
-          five.seqs = 9;
+          five.seqs = rq::kMaxSeqs + 1;
           (void)rq::pool_sizes(five, p1, L);
         });
       }
@@ -1237,21 +1531,24 @@ int main(int argc, char** argv) {
         }
       }
     }
-    // every mode, pass, KV form and proposer at 2 and 4 requests: the default and the longest auto keeps
+    // every mode, pass, KV form and proposer at 2, 4, 8 and 16 requests, the int4 export and the int3 one (every routed
+    // expert int3; one request is 12b's): the default and the longest auto keeps
     const model::DFlashDesc dd = flash_next_drafter(ours);
     const loader::DraftFormat i4 = loader::DraftFormat::Int4G64;
     size_t cases = 0;
+    for (const bool int3 : {false, true})
     for (const char* mode : {"one card", "tp"})
       for (const bool pf_int8 : {false, true})
         for (const bool kv8 : {false, true})
           for (const bool dflash : {false, true})
-            for (const uint32_t n : {2u, 4u, 8u}) {
+            for (const uint32_t n : {2u, 4u, 8u, 16u}) {
               Qwen4ExpDesc d = ours;
+              if (int3) d.forms.routed_bits.assign(d.layers, 3);
               d.pf_int8 = pf_int8;
               d.kv8 = kv8;
               d.seqs = n;
               const bool tp = std::strcmp(mode, "tp") == 0, one = !tp;
-              if (n > rq::max_seqs(one ? 1 : 2)) continue;   // 4 a card
+              if (n > rq::max_seqs(one ? 1 : 2)) continue;   // 8 a card
               const bool mtp = !dflash;
               const model::DFlashDesc* df = dflash ? &dd : nullptr;
               const auto place = [&](uint32_t) {
@@ -1269,7 +1566,7 @@ int main(int argc, char** argv) {
                 longest = L;
               }
               for (const uint32_t L : {65536u, longest}) {
-                const std::string what = std::format("{} requests, {}, {}, kv {}, {} at {}", n, mode,
+                const std::string what = std::format("{}{} requests, {}, {}, kv {}, {} at {}", int3 ? "int3, " : "", n, mode,
                                                      pf_int8 ? "l0-int8" : "l0", kv8 ? "int8" : "bf16",
                                                      dflash ? "DFlash" : "MTP", L);
                 try {
@@ -1304,6 +1601,15 @@ int main(int argc, char** argv) {
                            : rq::plan(d1, pl, L, true, false, false, true, rq::kPfC, df, i4);
                     const size_t more = rq::dflash_seqs_bytes(dd, d.hidden, d.vocab, L, i4, n);
                     CHECK(more > rq::dflash_seqs_bytes(dd, d.hidden, d.vocab, L, i4, n - 1));
+                    if (n > 8) {   // the tables: the draft's at sixteen blocks, the rows projection's two at eight each
+                      const runtime::dflash::DFlashSizes one1 =
+                          runtime::dflash::sizes(dd, d.hidden, d.vocab, L, i4, true);
+                      const runtime::dflash::RowsSizes r = runtime::dflash::rows_sizes(one1, n);
+                      CHECK_EQ(r.seqs, size_t(768));
+                      CHECK_EQ(r.proj_seqs, size_t(1024));
+                      CHECK_EQ(rq::dflash_seqs_bytes(dd, d.hidden, d.vocab, L, i4, n),
+                               (n - 1) * one1.SessionSizes::total() + r.seqs + r.proj_seqs + r.rows_taps);
+                    }
                     size_t got = 0, alone = 0;
                     for (uint32_t dev = 0; dev < pd.size(); ++dev) {
                       CHECK(pd[dev].drafter >= p1[dev].drafter);   // no card's share shrinks
@@ -1315,9 +1621,36 @@ int main(int argc, char** argv) {
                         rq::df_staging_bytes(d.hidden, taps,
                                              rq::df_staging_rows(w, n, (tp ? rq::kTpPfChunks : 1) * rq::kPfC)) -
                         rq::df_staging_bytes(d.hidden, taps, w);
-                    CHECK_EQ(got, alone + more + staged);
+                    // the draft scratch at the batched pass's rows (four blocks, eight past four requests)
+                    const uint32_t rows = rq::df_draft_rows(d, i4);
+                    CHECK_EQ(rows, n > 4 ? 64u : 32u);
+                    const size_t wide = rq::dflash_plan_bytes(dd, d.hidden, d.vocab, L, i4, rows) -
+                                        rq::dflash_plan_bytes(dd, d.hidden, d.vocab, L, i4, 8);
+                    // (under tp the head side's buffers grow with the rows too: tp_drafter_halves_bytes)
+                    CHECK(got >= alone + more + staged + wide);
+                    if (rows == 8) CHECK_EQ(got, alone + more + staged);
                     // the sessions beside the layers on card 0, the staging on card 1
-                    if (tp) CHECK_EQ(pd[1].drafter, p1[1].drafter + staged);
+                    if (tp) CHECK(pd[1].drafter >= p1[1].drafter + staged);
+                    if (tp && rows == 8) CHECK_EQ(pd[1].drafter, p1[1].drafter + staged);
+                    // tp: a group's row card at 16 rows (past 4 requests two groups and the 32-row list's card; past
+                    // 8 the 64-row list's card and one row card at 16 rows for the steps of 2..4 requests) beside
+                    // every request's
+                    if (tp)
+                      for (const rq::DevicePlan& p : pd) {
+                        const Qwen4ExpDesc c = model::q4_tp_card(d, p.device);
+                        const size_t s16 = rq::scratch_sizes(c, L, rq::kWideRows).total(),
+                                     s32 = rq::scratch_sizes(c, L, rq::kTpRows).total(),
+                                     s64 = rq::scratch_sizes(c, L, rq::kTpRows64).total();
+                        CHECK(p.scratch >=
+                              (n > 8 ? (n + 1) * s16 + s64 : (n + (n > 4 ? 2 : 1)) * s16 + (n > 4 ? s32 : 0)));
+                      }
+                    if (tp && n > 8) {   // the 16-row row card's bytes
+                      const auto row = tp_card_bytes(d, pl, L, df, i4, pd);
+                      for (uint32_t r = 0; r < 2; ++r)
+                        CHECK(row[r] >= rq::scratch_sizes(model::q4_tp_card(d, r), L, rq::kWideRows).total());
+                      std::printf("pool: %s - the 16-row row card %.3f / %.3f GB (card 0 / 1)\n", what.c_str(),
+                                  row[0] / 1e9, row[1] / 1e9);
+                    }
                   }
                   if (tp) {   // with the tier the plan fits both cards
                     const rq::ExpertBudget b = at(pl, L, rq::kPfC);
@@ -1338,8 +1671,8 @@ int main(int argc, char** argv) {
                 }
               }
             }
-    std::printf("pool: %zu configurations (one card, tp; l0 / l0-int8; kv bf16 / int8; MTP / DFlash; 2 and 4 "
-                "requests; 65536 and the longest auto) planned\n", cases);
+    std::printf("pool: %zu configurations (int4 / int3 experts; one card, tp; l0 / l0-int8; kv bf16 / int8; MTP / "
+                "DFlash; 2, 4, 8 and 16 requests; 65536 and the longest auto) planned\n", cases);
   }
   // --- 15. A model without a PLE layer (the dense Qwen4: q4d's widths) - every pass and mode, no PLE bytes -----------
   {
@@ -1382,9 +1715,9 @@ int main(int argc, char** argv) {
     uint32_t plans = 0;
     for (const bool kv8 : {false, true})
       for (const bool i8 : {false, true})
-        for (const uint32_t n : {1u, 4u, 8u})
+        for (const uint32_t n : {1u, 4u, 8u, 16u})
           for (const int mode : {0, 2}) {   // one card, tp
-            if (n > rq::max_seqs(mode == 0 ? 1 : 2)) continue;   // 4 a card
+            if (n > rq::max_seqs(mode == 0 ? 1 : 2)) continue;   // 8 a card
             Qwen4ExpDesc d = q;
             d.kv8 = kv8;
             d.pf_int8 = i8;
@@ -1416,7 +1749,7 @@ int main(int argc, char** argv) {
             }
           }
     std::printf("no PLE layer (q4d's widths, 64 layers, HC low rank 640): %u plans (one card / tp x bf16 / int8 KV x "
-                "l0 / l0-int8 x 1 / 4 / 8 requests x 65536 / auto's longest / 1048576) with no PLE bytes\n", plans);
+                "l0 / l0-int8 x 1 / 4 / 8 / 16 requests x 65536 / auto's longest / 1048576) with no PLE bytes\n", plans);
   }
   // --- 16. Qwen4-35B-A3B (q4m's widths, from its config) - every mode, pass and KV form, 1 / 2 / 4 requests -----------
   // at the auto floor (65536) and the longest context that keeps every card an expert cache, up to the trained 1M: the
@@ -1444,8 +1777,8 @@ int main(int argc, char** argv) {
     for (const int mode : {0, 2})   // one card, tp
       for (const bool pf_int8 : {false, true})
         for (const bool kv8 : {false, true})
-          for (const uint32_t n : {1u, 2u, 4u, 8u}) {
-            if (n > rq::max_seqs(mode == 0 ? 1 : 2)) continue;   // 4 a card
+          for (const uint32_t n : {1u, 2u, 4u, 8u, 16u}) {
+            if (n > rq::max_seqs(mode == 0 ? 1 : 2)) continue;   // 8 a card
             Qwen4ExpDesc d = m;
             d.pf_int8 = pf_int8;
             d.kv8 = kv8;
@@ -1476,8 +1809,7 @@ int main(int argc, char** argv) {
                 return mode == 2 ? rq::tp_expert_budget(d, place(L), L, true, true, true, caps, kReserve, rows)
                                  : rq::expert_budget(d, place(L), L, true, true, true, caps, kReserve, rows);
               };
-              const uint32_t R = rq::auto_resident_len(d, 65536, d.trained_max_len,
-                                                       [&](uint32_t L) { return at_rows(L, rq::kPfCWide); }, mode == 2);
+              const uint32_t R = rq::auto_resident_len(d, 65536, d.trained_max_len, rq::kPfCWide, at_rows, mode == 2);
               CHECK(R >= 65536u);
               const rq::PfChunkChoice ch =
                   mode == 2 ? rq::tp_chunk_choice(d, R, [&](uint32_t rows) { return at_rows(R, rows); },
@@ -1528,7 +1860,7 @@ int main(int argc, char** argv) {
                   Qwen4ExpDesc d1 = d;
                   d1.seqs = 1;
                   CHECK_EQ(pd[0].scratch, n * rq::plan(d1, pl, L, true, true, false, true)[0].scratch +
-                                              rq::scratch_sizes(d, L, rq::kWideRows).total());
+                                              (n > 4 ? 2 : 1) * rq::scratch_sizes(d, L, rq::kWideRows).total());
                 }
                 const rq::ExpertBudget b = budget(pl, L);
                 std::vector<rq::DevicePlan> fit;
@@ -1589,18 +1921,18 @@ int main(int argc, char** argv) {
               }
             }
           }
-    std::printf("Qwen4-35B-A3B: %zu configurations (one card, tp; l0 / l0-int8; kv bf16 / int8; 1, 2, 4 and 8 "
+    std::printf("Qwen4-35B-A3B: %zu configurations (one card, tp; l0 / l0-int8; kv bf16 / int8; 1, 2, 4, 8 and 16 "
                 "requests; 65536 and the longest auto, up to %u) planned and fit\n", cases, longest_seen);
     // four cards (--parallel replica-tp): N requests as two pairs, a pair planned as tp for ceil(N / 2) - the 1, 2,
-    // 4 and 8 above, so every N in {1, 2, 4, 8, 16} is a planned configuration; N = 1 keeps the second pair idle and
-    // 17 are refused
+    // 4, 8 and 16 above, so every N in {1, 2, 4, 8, 16, 32} is a planned configuration; N = 1 keeps the second pair idle
+    // and 33 are refused (cli::qwen4exp::check_seqs, b70-serve's limit for this family)
     {
       cli::PipelineArgs args;
       cli::parse_parallel("replica-tp", args);
-      for (const uint32_t total : {1u, 2u, 4u, 8u, 2 * rq::kMaxSeqs}) {
-        CHECK_EQ(cli::check_max_num_seqs(args, total, true), total);
+      for (const uint32_t total : {1u, 2u, 4u, 8u, 16u, 2 * rq::kMaxSeqs}) {
+        cli::qwen4exp::check_seqs(args, total, "Qwen4-35B-A3B");
         const uint32_t per_pair = cli::per_pair_requests(total, cli::pair_count(4));
-        CHECK(per_pair == 1 || per_pair == 2 || per_pair == 4 || per_pair == 8);
+        CHECK(per_pair == 1 || per_pair == 2 || per_pair == 4 || per_pair == 8 || per_pair == 16);
         CHECK(per_pair <= rq::max_seqs(2));
       }
     }
@@ -1609,13 +1941,35 @@ int main(int argc, char** argv) {
       cli::parse_parallel("replica-tp", args);
       bool refused = false;
       try {
-        cli::check_slot_limit(args, 2 * rq::kMaxSeqs + 1, 4);
+        cli::qwen4exp::check_seqs(args, 2 * rq::kMaxSeqs + 1, "Qwen4-35B-A3B");
       } catch (const std::runtime_error&) {
         refused = true;
       }
       CHECK(refused);
     }
-    // Both drafter formats on one card and tp, with 1 to 8 requests. Each prefill backend and KV format
+    // --parallel replica --max-num-seqs 16: 8 requests on each card's one-card engine, planned as one card at 8 above
+    // (the drafter's cases below); the requests are accepted, --spec auto takes the drafter, and --spec dflash
+    // serves them; tp too (16 requests on tp: the 64-row list beside the drafter).
+    {
+      cli::PipelineArgs args;
+      cli::parse_parallel("replica", args);
+      cli::qwen4exp::check_seqs(args, 16, "Qwen4-35B-A3B");
+      const uint32_t slots = cli::qwen4exp::dflash_slots("Qwen4-35B-A3B", cli::Parallel::Replica,
+                                                         cli::dflash::kDflashSlots);
+      CHECK_EQ(slots, rq::kMaxSeqsCard);
+      CHECK(cli::qwen4exp::auto_keeps_head("drafter", cli::Parallel::Replica, 8, slots, "Qwen4-35B-A3B").empty());
+      CHECK(cli::qwen4exp::auto_keeps_head("drafter", cli::Parallel::One, 8,
+                                           cli::qwen4exp::dflash_slots("Qwen4-35B-A3B", cli::Parallel::One,
+                                                                       cli::dflash::kDflashSlots),
+                                           "Qwen4-35B-A3B")
+                .empty());
+      for (const char* m : {"Qwen4-35B-A3B", "Qwen3.8-Flash-Next"})
+        CHECK(cli::qwen4exp::auto_keeps_head(
+                  "drafter", cli::Parallel::Tp, 8,
+                  cli::qwen4exp::dflash_slots(m, cli::Parallel::Tp, cli::dflash::kDflashSlots), m)
+                  .empty());
+    }
+    // Both drafter formats on one card and tp, with 1 to 16 requests. Each prefill backend and KV format
     // fits at 65536 and the longest context the planner finds, including the drafter's session allocations.
     model::DFlashDesc qd;
     qd.version = 2;
@@ -1644,8 +1998,8 @@ int main(int argc, char** argv) {
       for (const int mode : {0, 2})   // one card, tp
         for (const bool pf_int8 : {false, true})
           for (const bool kv8 : {false, true})
-            for (const uint32_t n : {1u, 2u, 4u, 8u}) {
-              if (n > rq::max_seqs(mode == 0 ? 1 : 2)) continue;   // 4 a card
+            for (const uint32_t n : {1u, 2u, 4u, 8u, 16u}) {
+              if (n > rq::max_seqs(mode == 0 ? 1 : 2)) continue;   // 8 a card
               Qwen4ExpDesc d = m;
               d.pf_int8 = pf_int8;
               d.kv8 = kv8;
@@ -1688,23 +2042,45 @@ int main(int argc, char** argv) {
                   // the draft scratch at the batched pass's rows: the int4 drafter's four blocks beside several,
                   // eight past four requests
                   const uint32_t rows = rq::df_draft_rows(d, format);
-                  CHECK_EQ(rows, n > 4 && format == loader::DraftFormat::Int4G64   ? 64u
+                  CHECK_EQ(rows, n > 4 && format == loader::DraftFormat::Int4G64 ? 64u
                                  : n > 1 && format == loader::DraftFormat::Int4G64 ? 32u
                                                                                    : 8u);
                   CHECK(drafter >= rq::dflash_plan_bytes(qd, d.hidden, d.vocab, L, format, rows) +
                                        (n > 1 ? rq::dflash_seqs_bytes(qd, d.hidden, d.vocab, L, format, n) : 0));
+                  if (n > 8) {   // the tables: the draft's at sixteen blocks, the rows projection's two at eight each
+                    const runtime::dflash::DFlashSizes one1 =
+                        runtime::dflash::sizes(qd, d.hidden, d.vocab, L, format, true);
+                    const runtime::dflash::RowsSizes r = runtime::dflash::rows_sizes(one1, n);
+                    CHECK_EQ(r.seqs, size_t(768));
+                    CHECK_EQ(r.proj_seqs, size_t(1024));
+                    CHECK_EQ(rq::dflash_seqs_bytes(qd, d.hidden, d.vocab, L, format, n),
+                             (n - 1) * one1.SessionSizes::total() + r.seqs + r.proj_seqs + r.rows_taps);
+                  }
                   if (n > 1 && !tp)   // one card: a group's shared 16 rows' stage beside every request's 8 rows
+                                      // (past 4 requests two groups and the 32-row list's stage)
                     for (const rq::DevicePlan& p : pd)
                       CHECK(p.scratch >= n * rq::scratch_sizes(d, L, rq::kDfRows).total() +
-                                             (n > 4 ? 2 : 1) * rq::scratch_sizes(d, L, rq::kWideRows).total());
-                  // tp: a group's row card at 16 rows (past 4 requests two groups and the 32-row list's card) beside
-                  // every request's
+                                             (n > 4 ? 2 : 1) * rq::scratch_sizes(d, L, rq::kWideRows).total() +
+                                             (n > 4 ? rq::scratch_sizes(d, L, rq::kTpRows).total() : 0));
+                  // tp: a group's row card at 16 rows (past 4 requests two groups and the 32-row list's card; past 8
+                  // the 64-row list's card and one row card at 16 rows for the steps of 2..4 requests) beside every
+                  // request's
                   if (n > 1 && tp)
                     for (const rq::DevicePlan& p : pd) {
                       const Qwen4ExpDesc c = model::q4_tp_card(d, p.device);
-                      CHECK(p.scratch >= (n + (n > 4 ? 2 : 1)) * rq::scratch_sizes(c, L, rq::kWideRows).total() +
-                                             (n > 4 ? rq::scratch_sizes(c, L, rq::kTpRows).total() : 0));
+                      const size_t s16 = rq::scratch_sizes(c, L, rq::kWideRows).total(),
+                                   s32 = rq::scratch_sizes(c, L, rq::kTpRows).total(),
+                                   s64 = rq::scratch_sizes(c, L, rq::kTpRows64).total();
+                      CHECK(p.scratch >=
+                            (n > 8 ? (n + 1) * s16 + s64 : (n + (n > 4 ? 2 : 1)) * s16 + (n > 4 ? s32 : 0)));
                     }
+                  if (tp && n > 8) {   // the 16-row row card's bytes
+                    const auto row = tp_card_bytes(d, pl, L, &qd, format, pd);
+                    for (uint32_t r = 0; r < 2; ++r)
+                      CHECK(row[r] >= rq::scratch_sizes(model::q4_tp_card(d, r), L, rq::kWideRows).total());
+                    std::printf("%s: the 16-row row card %.3f / %.3f GB (card 0 / 1)\n", what.c_str(), row[0] / 1e9,
+                                row[1] / 1e9);
+                  }
                   const rq::ExpertBudget b = budget(pl, L);
                   std::vector<rq::DevicePlan> fit;
                   if (tp) {
@@ -1728,8 +2104,184 @@ int main(int argc, char** argv) {
             }
     }
     std::printf("Qwen4-35B-A3B with its DFlash 2 drafter: %zu configurations (one card, tp; l0 / l0-int8; kv bf16 / "
-                "int8; int8 and int4 drafters; 1, 2, 4 and 8 requests; 65536 and the longest auto) planned and fit\n",
+                "int8; int8 and int4 drafters; 1, 2, 4, 8 and 16 requests; 65536 and the longest auto) planned and fit\n",
                 df_cases);
+    // the pool's growth into the expert cache (elastic_case), every mode, pass and KV form
+    ElasticStat es;
+    for (const bool tp : {false, true})
+      for (const bool i8 : {false, true})
+        for (const bool kv8 : {false, true})
+          for (const uint32_t n : {1u, 4u, 8u, 16u}) {
+            if (n > rq::max_seqs(tp ? 2 : 1)) continue;
+            for (const cli::MaxLenArg len : {cli::MaxLenArg{true, 0}, cli::MaxLenArg{false, 65536}})
+              elastic_case(es, m, tp, i8, kv8, n, len, snapshot);
+          }
+    std::printf("Qwen4-35B-A3B's KV pool growing into the expert cache: %zu plans (one card, tp; l0 / l0-int8; kv bf16 "
+                "/ int8; 1, 4, 8 and 16 requests; --max-len auto and 65536), %zu of them may borrow, up to %u segments\n",
+                es.cases, es.growing, es.most);
+    // the prompt pass's resident slabs (slab_case): every mode, pass and KV form, 1 and the most requests (and tp's 8,
+    // the most with the drafter's row cards), the MTP head and the DFlash 2 drafter, at --max-len auto (the default)
+    // and the trained 1M (the largest): on two 32.53 GB cards auto keeps them resident everywhere; at 1M they stay
+    // resident only where every routed expert still fits
+    SlabStat ss;
+    for (const bool tp : {false, true})
+      for (const bool i8 : {false, true})
+        for (const bool kv8 : {false, true})
+          for (const uint32_t n : {1u, rq::kMaxSeqsCard, rq::kMaxSeqs})
+            for (const bool drafter : {false, true}) {
+              if (n > rq::max_seqs(tp ? 2 : 1)) continue;
+
+              Qwen4ExpDesc d = m;
+              d.pf_int8 = i8;
+              d.kv8 = kv8;
+              d.seqs = n;
+              const cli::qwen4exp::Settled at = slab_case(ss, d, tp, cli::MaxLenArg{true, 0}, !drafter,
+                                                          drafter ? &qd : nullptr, snapshot);
+              CHECK(at.slabs_held[0] != 0);
+              // one card past 4 requests at the trained 1M with bf16 KV leaves the card short of every routed expert
+              // (MTP: 32.008 GB of the card's 32.53 before the default reserve; the drafter: experts to host memory):
+              // refused with a line that names --kv-cache int8, the MTP head and the drafter alike; with int8 KV every
+              // case starts (any other refusal stops the test)
+              const bool bf16_bound = !tp && n > 4 && !kv8;
+              std::string refused;
+              const cli::qwen4exp::Settled top =
+                  slab_case(ss, d, tp, cli::MaxLenArg{false, d.trained_max_len}, !drafter, drafter ? &qd : nullptr,
+                            snapshot, {kCard, kCard}, bf16_bound ? &refused : nullptr);
+              CHECK_EQ(!refused.empty(), bf16_bound);
+              // and the context auto settled at, asked for: every expert stays resident, so it starts
+              if (bf16_bound)
+                slab_case(ss, d, tp, cli::MaxLenArg{false, at.max_len}, !drafter, drafter ? &qd : nullptr, snapshot);
+              if (!refused.empty()) {
+                CHECK(refused.find("does not fit with the bf16 KV cache: add --kv-cache int8, or lower "
+                                   "--max-num-seqs") != std::string::npos);
+                std::printf("one card past 4 requests: Qwen4-35B-A3B %s, kv bf16, %u requests, %s at %u refused: "
+                            "%.120s\n", i8 ? "l0-int8" : "l0", n, drafter ? "DFlash" : "MTP", d.trained_max_len,
+                            refused.c_str());
+              }
+              std::printf("resident slabs: Qwen4-35B-A3B %s, %s, kv %s, %u request(s), %s: --max-len auto -> %u with "
+                          "%.3f GB a card held; at %u %s\n", tp ? "tp" : "one card", i8 ? "l0-int8" : "l0",
+                          kv8 ? "int8" : "bf16", n, drafter ? "DFlash" : "MTP", at.max_len, at.slabs_held[0] / 1e9,
+                          d.trained_max_len, !refused.empty() ? "refused" : top.slabs_held[0] ? "held" : "dequantised a call");
+            }
+    // both sides of the rule on smaller cards: the smallest card (64 MB steps) on which auto keeps the slabs holds
+    // them at 65536 with every expert resident; 64 MB less, every expert stays resident without them, auto still
+    // settles at 65536 or more, and the slabs are not held (only what the plan leaves room for)
+    for (const bool tp : {false, true})
+      for (const bool i8 : {false, true}) {
+        Qwen4ExpDesc d = m;
+        d.pf_int8 = i8;
+        const cli::MaxLenArg automatic{true, 0};
+        const auto kept_on = [&](size_t card) {
+          return slab_case(ss, d, tp, automatic, true, nullptr, snapshot, {card, card}).slabs_held[0] != 0;
+        };
+        constexpr size_t kStep = size_t(64) << 20;
+        size_t lo = tp ? 14000000000ull : 24000000000ull, hi = kCard;   // not kept at lo, kept at hi
+        CHECK(!kept_on(lo) && kept_on(hi));
+        while (hi - lo > kStep) {
+          const size_t mid = lo + (hi - lo) / 2;
+          (kept_on(mid) ? hi : lo) = mid;
+        }
+        const cli::qwen4exp::Settled yes = slab_case(ss, d, tp, automatic, true, nullptr, snapshot, {hi, hi});
+        const cli::qwen4exp::Settled no = slab_case(ss, d, tp, automatic, true, nullptr, snapshot, {hi - kStep, hi - kStep});
+        CHECK(yes.slabs_held[0] != 0 && yes.max_len == 65536u);
+        CHECK(no.slabs_held[0] == 0 && no.max_len >= 65536u);
+        CHECK_EQ(no.tier->host_bytes(tp ? model::q4_tp_card(no.desc, 0) : no.desc), size_t(0));
+        std::printf("resident slabs: Qwen4-35B-A3B %s, %s: held from %.3f GB cards (auto -> %u); on %.3f GB cards "
+                    "dequantised a call (auto -> %u, %.3f GB of them resident where the plan leaves room)\n",
+                    tp ? "tp" : "one card", i8 ? "l0-int8" : "l0", hi / 1e9, yes.max_len, (hi - kStep) / 1e9,
+                    no.max_len, (no.mixer_slab_bytes[0] + no.hc_slab_bytes[0]) / 1e9);
+      }
+    std::printf("Qwen4-35B-A3B's resident prompt-pass slabs: %zu plans settled, %zu of them hold the slabs\n", ss.cases,
+                ss.kept);
+
+    // The W8A16 export (every quantised linear int8 g64): tp only (one pair, or each pair of --parallel replica-tp,
+    // planned as tp for its share above) - l0 / l0-int8 x kv bf16 / int8 x 1, 2, 4, 8 and 16 requests x the MTP head or
+    // the int4 DFlash drafter, at the auto floor and at --max-len auto's longest all-resident context: every routed
+    // expert half on the cards there (b70-decode / b70-serve refuse an int8 export that leaves one in host memory: the
+    // CPU route and the host table compute int4 blocks), the plan at the rows startup picks fits; the card's lists name
+    // the layout-4 linears and the _X8 experts; one card does not hold the weights
+    {
+      model::Q4Forms f8 = ours.forms;
+      f8.bits = 8;
+      const Qwen4ExpDesc m8 = model::qwen4exp_desc(common::json::parse(cfg), f8);
+      CHECK(m8.linear(model::Q4LinearId::GdnQkvz).shape.layout == 4);
+      CHECK(model::q4_tp_card(m8, 1).linear(model::Q4LinearId::QsaO).shape.layout == 4);
+      CHECK(!rq::pf_q4_direct(m8, model::Q4LinearId::GdnQkvz, 103));   // int8 words: the slab walk at every row count
+      const size_t w8 = loader::q4_device_weight_bytes(m8, Q4Placement::one(m8), 0, true, false);
+      std::printf("W8A16: %.2f GB of weights on one card (int4 export %.2f GB), routed experts %.2f GB\n", w8 / 1e9,
+                  loader::q4_device_weight_bytes(m, Q4Placement::one(m), 0, true, false) / 1e9,
+                  loader::q4_routed_bytes(m8) / 1e9);
+      CHECK(w8 > kCard);
+      {
+        namespace kq = kernels::qwen4exp;
+        const std::vector<std::string> dec = kq::tp_decode_variants(m8, 0, false, 1, false),
+                                       ver = kq::tp_decode_variants(m8, 1, false, 4, true),
+                                       wide = kq::tp_wide_variants(model::q4_tp_card(m8, 0), 0, false, kq::kWideRows, kq::kQwen4Moe),
+                                       deep = kq::tp_wide_variants(model::q4_tp_card(m8, 0), 0, false, kq::kTpRows64, kq::kQwen4Moe),
+                                       pf = kq::tp_prefill_variants(m8),
+                                       p8 = kq::pf_int8_variants(model::q4_tp_card(m8, 0), kq::shapes(m8));
+        const auto has = [](const std::vector<std::string>& v, const std::string& n) {
+          return std::find(v.begin(), v.end(), n) != v.end();
+        };
+        const auto any_with = [](const std::vector<std::string>& v, const char* part) {
+          return std::any_of(v.begin(), v.end(), [&](const std::string& n) { return n.find(part) != std::string::npos; });
+        };
+        CHECK(has(dec, "gemm_sm_M1_K2048_N6144_S1_L4_g256") && has(dec, "gemm_sm_M1_K2048_N2048_S1_L4_wg_tp"));
+        CHECK(has(ver, "gemm_sm_M4_K2048_N4608_S2_L4_g256"));
+        for (const auto* v : {&dec, &ver, &wide, &deep, &pf})
+          for (const std::string& n : *v) {
+            if (n.starts_with("q4_moe_M") || n.starts_with("pf_moe_q4gemm_")) CHECK(n.ends_with("_X8"));
+            // the int8 head (gemm_sm_i8w) is the int4 export's too
+            if ((n.starts_with("gemv_M") || (n.starts_with("gemm_sm") && !n.starts_with("gemm_sm_i8w"))) &&
+                n.find("_L4") == std::string::npos) {
+              std::fprintf(stderr, "W8A16 tp card: %s is not a layout-4 build\n", n.c_str());
+              CHECK(false);
+            }
+          }
+        CHECK(any_with(dec, "_X8") && any_with(wide, "_X8") && any_with(deep, "_X8") && any_with(pf, "_X8"));
+        CHECK(has(deep, "gemm_sm_wide_M64_K2048_N6144_S1_L4_rc32_pf1_g256"));
+        CHECK(has(wide, "gemm_sm_M16_K2048_N6144_S1_L4_g256") && has(wide, "gemm_sm_M16_K2048_N2048_S1_L4_wg_tp"));
+        CHECK(has(p8, "pf_requant_rot_L4") && any_with(p8, "pf_moe_i8gu_") && !any_with(p8, "pf_requant_rot_L0"));
+        for (const std::string& n : p8)
+          if (n.starts_with("pf_moe_i8gu_") || n.starts_with("pf_moe_i8dn_")) CHECK(n.ends_with("_X8"));
+      }
+      model::DFlashDesc qd4 = qd;
+      size_t w8_cases = 0;
+      for (const bool dflash : {false, true})
+        for (const bool pf_int8 : {false, true})
+          for (const bool kv8 : {false, true})
+            for (const uint32_t n : {1u, 2u, 4u, 8u, 16u}) {
+              Qwen4ExpDesc d = m8;
+              d.pf_int8 = pf_int8;
+              d.kv8 = kv8;
+              d.seqs = n;
+              const model::DFlashDesc* df = dflash ? &qd4 : nullptr;
+              const loader::DraftFormat format = loader::DraftFormat::Int4G64;
+              const auto at_rows = [&](uint32_t L, uint32_t rows) {
+                return rq::tp_expert_budget(d, Q4Placement::tp2(d, model::Q4TpEnds::Split), L, true, !dflash, true,
+                                            caps, kReserve, rows, df, format);
+              };
+              const uint32_t R = rq::auto_resident_len(d, 65536, d.trained_max_len, rq::kPfCWide, at_rows, true);
+              CHECK(R >= 65536u);
+              for (const uint32_t L : {65536u, R}) {
+                const std::string what = std::format("Qwen4-35B-A3B W8A16 tp {} request(s), {}, kv {}, {} at {}", n,
+                                                     pf_int8 ? "l0-int8" : "l0", kv8 ? "int8" : "bf16",
+                                                     dflash ? "int4 DFlash drafter" : "MTP", L);
+                try {
+                  const uint32_t rows = tp_rows_fit(d, L, !dflash, df, format);
+                  const bool resident = rq::all_resident(d, at_rows(L, rows), true);
+                  std::printf("%s: chunk %u, %s\n", what.c_str(), rows, resident ? "all resident" : "NOT all resident");
+                  CHECK(resident);
+                  ++w8_cases;
+                } catch (const std::exception& e) {
+                  std::fprintf(stderr, "planning refused (%s): %s\n", what.c_str(), e.what());
+                  CHECK(false);
+                }
+              }
+            }
+      std::printf("Qwen4-35B-A3B W8A16: %zu tp configurations (l0 / l0-int8; kv bf16 / int8; MTP / int4 DFlash; 1, 2, "
+                  "4, 8 and 16 requests; 65536 and the longest all-resident auto) planned and fit\n", w8_cases);
+    }
   }
   // --- 17. The vision tower's bytes on device 0 (Qwen4-35B-A3B's images) - every mode, pass and KV form ---------------
   // 1.2 GB (the tower's weights + scratch) come off device 0 (runtime::less_vision) before the KV, the expert cache and
@@ -1768,8 +2320,8 @@ int main(int argc, char** argv) {
     for (const bool tp : {false, true})
       for (const bool pf_int8 : {false, true})
         for (const bool kv8 : {false, true})
-          for (const uint32_t n : {1u, 2u, 4u, 8u}) {
-            if (!tp && n == 8) continue;
+          for (const uint32_t n : {1u, 2u, 4u, 8u, 16u}) {
+            if (n > rq::max_seqs(tp ? 2 : 1)) continue;
             Qwen4ExpDesc d = m;
             d.pf_int8 = pf_int8;
             d.kv8 = kv8;
@@ -1845,8 +2397,21 @@ int main(int argc, char** argv) {
               auto_cut += a1 < a0;
               auto_lost = std::max(auto_lost, a0 - a1);
             }
-            for (const uint32_t L : {0u, 65536u, with})   // 0: --max-len auto
+            for (const uint32_t L : {0u, 65536u, with}) {   // 0: --max-len auto
+              // one card past 4 requests with the bf16 KV cache: a --max-len that moves experts to host memory is
+              // refused, naming --kv-cache int8
+              if (!tp && n > 4 && !kv8 && L != 0) {
+                cli::qwen4exp::DecodeArgs a = serve_args(d, false, false, cli::MaxLenArg{false, L}, true, nullptr);
+                a.vision_bytes = kVision;
+                try {
+                  settle_quiet(d, a, snapshot, {kCard, kCard});
+                } catch (const std::exception& e) {
+                  CHECK(std::string(e.what()).find("add --kv-cache int8") != std::string::npos);
+                  continue;
+                }
+              }
               cli_tower(served, d, tp, false, cli::MaxLenArg{L == 0, L}, true, nullptr, kVision, snapshot);
+            }
             if (!pf_int8 && n <= 2) {   // the flags above left at b70-serve's defaults (tower_flags)
               tower_flags(served, d, tp, true, nullptr, kVision, snapshot);
               ++flag_cases;
@@ -1891,12 +2456,13 @@ int main(int argc, char** argv) {
     std::printf("  b70-serve's planner (cli::qwen4exp::settle, one card and tp, --max-len auto, 65536 and the longest "
                 "above): %zu plans fit with the tower off device 0; %zu of the plans settled without it would not fit "
                 "there\n", served.plans, served.moved);
-    std::printf("  tp, card 0 20 GB smaller: the longest explicit --max-len settled without the tower is refused beside "
+    std::printf("  tp, card 0 19.5 GB smaller: the longest explicit --max-len settled without the tower is refused beside "
                 "it in %zu combinations\n", refused);
     std::printf("  at --max-len 262144, cards 4 GB apart, --prefill-chunk 2048 / 4096 and towers of 0.6 / 3 GB (%zu "
                 "combinations): every plan fits beside the tower, 262144 refused naming it in %zu; %zu plans keep no "
-                "routed expert on a card; %zu refused without the tower too\n", flag_cases, served.refused,
-                served.zero_cache, served.refused_without);
+                "routed expert on a card; %zu refused without the tower too; %zu --prefill-chunk asks past the "
+                "widest built binaries refused naming it\n", flag_cases, served.refused, served.zero_cache,
+                served.refused_without, served.unbuilt);
     CHECK(served.moved > 0 && refused > 0 && flag_cases > 0);
   }
   // --- 18. The vision tower's bytes on device 0 (Flash-Next's images) - every mode, pass, KV form, proposer ----------
@@ -1935,7 +2501,7 @@ int main(int argc, char** argv) {
       for (const bool pf_int8 : {false, true})
         for (const bool kv8 : {false, true})
           for (const bool dflash : {false, true})
-            for (const uint32_t n : {1u, 2u, 4u}) {
+            for (const uint32_t n : {1u, 2u, 4u, 8u, rq::kMaxSeqs}) {
               if (mode == 0 && n > 1) continue;   // --max-num-seqs above 1 is tp
               Qwen4ExpDesc d = ours;
               d.pf_int8 = pf_int8;
@@ -2121,13 +2687,150 @@ int main(int argc, char** argv) {
     std::printf("  b70-serve's planner (cli::qwen4exp::settle; one card's whole model and --layers auto, tp; --max-len "
                 "auto and 65536): %zu plans fit with the tower off device 0; %zu of the plans settled without it would "
                 "not fit there\n", served.plans, served.moved);
-    std::printf("  tp, card 0 20 GB smaller: the longest explicit --max-len settled without the tower is refused beside "
+    std::printf("  tp, card 0 19.5 GB smaller: the longest explicit --max-len settled without the tower is refused beside "
                 "it in %zu combinations\n", refused);
     std::printf("  at --max-len 262144, cards 4 GB apart, --prefill-chunk 2048 / 4096 and towers of 0.6 / 3 GB (%zu "
                 "combinations): every plan fits beside the tower, 262144 refused naming it in %zu; %zu plans keep no "
-                "routed expert on a card; %zu refused without the tower too\n", flag_cases, served.refused,
-                served.zero_cache, served.refused_without);
+                "routed expert on a card; %zu refused without the tower too; %zu --prefill-chunk asks past the "
+                "widest built binaries refused naming it\n", flag_cases, served.refused, served.zero_cache,
+                served.refused_without, served.unbuilt);
     CHECK(served.moved > 0 && refused > 0 && flag_cases > 0);
+  }
+  // --- 19. Several requests' prompt runs in one tp call: the passes cut on the 64-position grid -----------------------
+  {
+    // every part on the grid (or at its run's end), each run covered in order, each pass filled from row 0
+    const auto check_parts = [](std::span<const rq::TpPassRun> runs, const std::vector<std::vector<rq::TpPassPart>>& pp,
+                                uint32_t cap) {
+      std::vector<uint32_t> at(runs.size());
+      for (size_t k = 0; k < runs.size(); ++k) at[k] = runs[k].pos;
+      for (const std::vector<rq::TpPassPart>& pass : pp) {
+        uint32_t row = 0;
+        for (const rq::TpPassPart& t : pass) {
+          const rq::TpPassRun& r = runs[t.k];
+          CHECK(t.rows > 0 && t.row0 == row && t.pos == at[t.k]);
+          CHECK_EQ(t.pos % rq::kGdnChunk, 0U);
+          CHECK((t.pos + t.rows) % rq::kGdnChunk == 0 || t.pos + t.rows == r.pos + r.n);
+          row += t.rows;
+          at[t.k] += t.rows;
+        }
+        CHECK(row <= cap);
+      }
+      for (size_t k = 0; k < runs.size(); ++k) CHECK_EQ(at[k], runs[k].pos + runs[k].n);
+    };
+    {   // eight prompts as a served burst sends them: short completions and long tool-call conversations
+      const std::vector<rq::TpPassRun> runs{{0, 45, 0},    {0, 2100, 0}, {0, 60, 0},   {0, 1700, 0},
+                                            {0, 2500, 0},  {0, 50, 0},   {0, 1300, 0}, {0, 2300, 0}};
+      const auto pp = rq::tp_pass_parts(runs, 4096, rq::kTpPfChunks);
+      CHECK_EQ(pp.size(), size_t(3));
+      check_parts(runs, pp, 4096);
+      size_t split = 0;
+      for (const auto& pass : pp)
+        for (const rq::TpPassPart& t : pass) split += t.rows != runs[t.k].n;
+      CHECK(split > 0);
+    }
+    {   // the crossing: 1088 of the second run's rows in the first pass (the last grid point inside its 1096), 1912 in
+        // the next
+      const std::vector<rq::TpPassRun> runs{{0, 3000, 0}, {0, 3000, 0}};
+      const auto pp = rq::tp_pass_parts(runs, 4096, rq::kTpPfChunks);
+      CHECK_EQ(pp.size(), size_t(2));
+      CHECK(pp[0].size() == 2 && pp[0][1].k == 1 && pp[0][1].pos == 0 && pp[0][1].rows == 1088 && pp[0][1].row0 == 3000);
+      CHECK(pp[1].size() == 1 && pp[1][0].k == 1 && pp[1][0].pos == 1088 && pp[1][0].rows == 1912 && pp[1][0].row0 == 0);
+      check_parts(runs, pp, 4096);
+      // a run deeper in its prompt crosses on its positions' grid: from position 2048, 1088 rows, then from 3136
+      const std::vector<rq::TpPassRun> deep{{0, 3000, 0}, {2048, 3000, 0}};
+      const auto pd = rq::tp_pass_parts(deep, 4096, rq::kTpPfChunks);
+      CHECK(pd.size() == 2 && pd[0][1].pos == 2048 && pd[0][1].rows == 1088 && pd[1][0].pos == 3136);
+      check_parts(deep, pd, 4096);
+    }
+    {   // a snapshot point inside a pass: two parts there, the pass not cut
+      const std::vector<rq::TpPassRun> runs{{0, 500, 0}, {0, 3000, 2944}};
+      const auto pp = rq::tp_pass_parts(runs, 4096, rq::kTpPfChunks);
+      CHECK(pp.size() == 1 && pp[0].size() == 3 && pp[0][1].rows == 2944 && pp[0][2].pos == 2944 && pp[0][2].row0 == 3444);
+      check_parts(runs, pp, 4096);
+    }
+    {   // 8192 rows in two 4096-row passes, the crossing off the grid: the 64-row rounding leaves no room, refused
+      const std::vector<rq::TpPassRun> runs{{0, 4000, 0}, {0, 4192, 0}};
+      CHECK(rq::tp_pass_parts(runs, 4096, 2).empty());
+      CHECK_EQ(rq::tp_pass_parts(runs, 4096, 3).size(), size_t(3));
+    }
+    // the scheduler's room (passes x rows less kGdnChunk a crossing): every call of 2-8 runs at grid starts fits
+    uint64_t x = 0x9E3779B97F4A7C15ull;
+    const auto next = [&x](uint32_t n) {
+      x ^= x << 13;
+      x ^= x >> 7;
+      x ^= x << 17;
+      return uint32_t(x % n);
+    };
+    for (uint32_t trial = 0; trial < 2000; ++trial) {
+      const uint32_t cap = trial % 2 ? 4096 : 8192, K = 2 + next(7);
+      const uint32_t room = rq::kTpPfChunks * cap - (rq::kTpPfChunks - 1) * rq::kGdnChunk;
+      std::vector<rq::TpPassRun> runs(K);
+      uint32_t total = 0;
+      for (rq::TpPassRun& r : runs) {
+        r = {next(512) * rq::kGdnChunk, 1 + next(room / K), 0};
+        total += r.n;
+      }
+      CHECK(total <= room);
+      const auto pp = rq::tp_pass_parts(runs, cap, rq::kTpPfChunks);
+      CHECK(!pp.empty() && pp.size() <= rq::kTpPfChunks);
+      check_parts(runs, pp, cap);
+    }
+    std::printf("tp passes of several prompt runs: every part on the 64-position grid or at its run's end; a crossing "
+                "at the last grid point that fits (1088 of 1096 rows), a snapshot point split inside its pass, 8192 "
+                "rows that need a third pass refused at two; 2000 calls within the scheduler's room all fit\n");
+  }
+  // --- 20. Flash-Next's KV pool growing into the expert cache (elastic_case) under tp, every pass and KV form, 1, 2
+  // and 8 requests, at --max-len auto and 65536 ---------------------------------------------------------------------
+  {
+    ElasticStat es;
+    for (const bool i8 : {false, true})
+      for (const bool kv8 : {false, true})
+        for (const uint32_t n : {1u, 2u, 8u})
+          for (const cli::MaxLenArg len : {cli::MaxLenArg{true, 0}, cli::MaxLenArg{false, 65536}})
+            elastic_case(es, ours, true, i8, kv8, n, len, snapshot);
+    CHECK(es.growing > 0);   // the tier's cache leaves room past its floor
+    std::printf("Flash-Next's KV pool growing into the expert cache under tp: %zu plans, %zu of them may borrow, up to "
+                "%u segments\n", es.cases, es.growing, es.most);
+  }
+  // --- 21. Flash-Next with int3 experts and its DFlash 2 drafter under tp, one request: --max-len auto keeps
+  // every routed expert on the cards - 64k with the bf16 KV cache, where the default pass takes its 4096-row chunk ------
+  {
+    constexpr size_t kB70 = 33557000000ull;   // what Level Zero reports for an Arc Pro B70
+    SlabStat st;
+    Qwen4ExpDesc d = ours;
+    d.forms.routed_bits.assign(d.layers, 3);
+    const model::DFlashDesc drafter = flash_next_drafter(d);
+    // the length and the chunk are those of a build with the 4096-row prompt binaries (none in a B70_DEVICE_KERNELS=OFF one)
+    const bool wide = rq::pf_widest_built(d, true, false, [](const std::string& v) {
+      return std::ifstream(kernels::path(v)).good();
+    }) >= rq::kPfCWide;
+    for (const bool i8 : {false, true})
+      for (const bool kv8 : {false, true}) {
+        d.pf_int8 = i8;
+        d.kv8 = kv8;
+        const cli::qwen4exp::Settled s =
+            slab_case(st, d, true, cli::MaxLenArg{true, 0}, false, &drafter, snapshot, {kB70, kB70});
+        CHECK(s.tier->all() && s.tier1->all());
+        if (wide && !kv8) CHECK_EQ(s.max_len, 65536u);
+        if (wide && !kv8 && !i8) CHECK_EQ(s.pf_rows, rq::kPfCWide);
+      }
+    std::printf("Flash-Next, int3 experts, tp, --max-len auto: every expert resident in %zu plans\n", st.cases);
+    // where only the 2048-row chunk leaves the experts there at 64k, that bounds one request's context alone: several
+    // requests share a pool that grows into the expert cache instead
+    d.pf_int8 = d.kv8 = false;
+    constexpr size_t kLess = kB70 - 250000000ull;   // short of the 4096-row chunk's scratch at 64k
+    for (const uint32_t n : {1u, 2u, 4u, 8u, 16u}) {
+      d.seqs = n;
+      const auto at = [&](uint32_t len, uint32_t rows) {
+        return rq::tp_expert_budget(d, Q4Placement::tp2(d, model::Q4TpEnds::Split), len, true, false, true,
+                                    {kLess, kLess}, kReserve, rows, &drafter, loader::DraftFormat::Int4G64);
+      };
+      const uint32_t R = rq::auto_resident_len(d, 65536, d.trained_max_len, rq::kPfCWide, at, true);
+      const bool wide_fits = rq::all_resident(d, at(65536, rq::kPfCWide), true);
+      std::printf("Flash-Next, int3 experts, tp, %u request(s): bounded to %u by the experts\n", n, R);
+      if (n == 1) CHECK(!wide_fits && R == 65536u);
+      CHECK(n == 1 || wide_fits || R == 0);
+    }
   }
   std::filesystem::remove_all(snapshot);
   std::printf("qwen4exp_plan_test OK: N at 32768 = %u on one card; the host PLE table "

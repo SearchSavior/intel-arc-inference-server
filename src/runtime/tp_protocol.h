@@ -1,6 +1,6 @@
 #pragma once
 // the tensor-parallel crossing as host code - the mirror of src/kernels/tp.cl's tp_send / tp_res_fold, line
-// for line (a change to one is a change to both; tools/probe/tp_protocol.h, promoted with the slices form,
+// for line (a change to one is a change to both; tools/probe/tp_protocol.h with the slices form,
 // the per-row counters and the skip-after-failure rule). tests/runtime/tp_protocol_test.cc runs it on two host
 // threads; runtime::TpEngine sizes the landing buffers and reads the state words with it.
 //

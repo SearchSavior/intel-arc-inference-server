@@ -45,6 +45,7 @@ server::Options options(Mode m) {
     o.mtp_adaptive.cost = server::MtpCost::dflash(true, true);
   }
   o.spec_dflash_lookup = m == Mode::DFlashLookup;
+  o.spec_dflash_first_match = server::LookupInDFlash::kFirstMatch;
   return o;
 }
 
@@ -100,6 +101,7 @@ void check_proposals(const MockEngine& e) {
   server::LookupInDFlashOptions o;
   o.window = kWindow;
   o.max_k = kK;
+  o.first_match = server::LookupInDFlash::kFirstMatch;
   server::LookupInDFlash ref(o);
   size_t at = 0;
   for (size_t it = 0; it < e.proposals.size(); ++it) {

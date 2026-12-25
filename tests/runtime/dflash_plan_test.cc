@@ -12,11 +12,11 @@
 //   4. rope_table == the host twin's (bitwise) at positions 0..300 and 131000..131071; the lists' launch formulas
 //      (87 for DFlash 2, 66 for v1, 8 for the projection).
 //   DSpine's block of 16 on one card: its sizes at 16 rows, its drafter term and --max-len auto at bf16 / int8 KV.
-//   Every one-card combination with a drafter starts (l0 / l0-int8, bf16 / int8 KV, DFlash 2 / DSpine, 1..4 requests,
+//   Every one-card combination with a drafter starts (l0 / l0-int8, bf16 / int8 KV, DFlash 2 / DSpine, 1..8 requests,
 //   auto / 32768), one request planning a snapshot's staging in place of 7 GDN slots; auto's gain printed.
 //   5. The KV page pool with the drafter (--spec dflash, MTP off) on the 32.53 GB card -
 //      every further sequence's drafter session at the per-request cap instead of a short slot's 32768; printed
-//      against the fixed slots at 2 / 3 / 4 requests, bf16 and int8.
+//      against the fixed slots at 2 .. 8 requests, bf16 and int8.
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -156,7 +156,7 @@ int main() {
                                        runtime::KvCache::Int8, hp).total() + reserve > card);
     std::printf("DFlash int8 KV + candidate64 --max-len auto on 32.530 GB: %u (target %zu B, reserve %zu B)\n",
                 len, target, reserve);
-    // The packed int4 drafter (the default since 2026-11-14): 0.84 GB fewer drafter bytes, so as long or longer.
+    // The packed int4 drafter (the default): 0.84 GB fewer drafter bytes, so as long or longer.
     const auto hp4 = rd::drafter_plan(d, 5120, V, loader::DraftFormat::Int4G64, true);
     for (runtime::KvCache kv : {runtime::KvCache::Bf16, runtime::KvCache::Int8}) {
       const uint32_t l4 = runtime::max_len_that_fits(q, false, target, card, reserve, 262144, {}, kv, hp4),
@@ -168,7 +168,7 @@ int main() {
   }
 
   // several sequences with the drafter (pool): every further sequence adds its drafter
-  // session (ring, taps, control, readback) and its GDN state; --max-len auto at 2 and 4 sequences.
+  // session (ring, taps, control, readback) and its GDN state; --max-len auto at 2, 4 and 8 sequences.
   {
     constexpr size_t target = 16'812'371'968ull, card = 32'530'000'000ull;
     const size_t reserve = size_t(runtime::kDefaultReserveGb * 1e9);
@@ -194,6 +194,20 @@ int main() {
       CHECK_EQ(w4.taps, s4.taps);
       CHECK_EQ(w4.logits, s4.logits / 7 * 31);
       CHECK_EQ(hp4.rows, size_t{2} * (32 + 8 * 4) * 4 + s4.taps * 4 + (w4.total() - s4.total()));
+      // past four sequences both tables at eight blocks ([64 + 8 x 8] u32)
+      CHECK_EQ(hp4.rows_eight, size_t{2} * ((64 + 8 * 8) - (32 + 8 * 4)) * 4);
+      // past eight (tp's 9 to 16 requests) the draft's table at sixteen blocks ([64 + 8 x 16] u32), the rows projection's
+      // two at eight each, the taps of 64 rows; nothing else moves
+      for (const uint32_t n : {8u, 9u, 16u}) {
+        const rd::RowsSizes r = rd::rows_sizes(s4, n);
+        CHECK_EQ(r.seqs, size_t(n > 8 ? 768 : 512));
+        CHECK_EQ(r.proj_seqs, size_t(n > 8 ? 1024 : 512));
+        CHECK_EQ(r.rows_taps, s4.taps * (n > 8 ? 8 : 4));
+      }
+      const runtime::PoolShape p8{8, 64, 65536};
+      CHECK_EQ(runtime::plan_pool(q, p8, false, target, {}, kv, hp4).slot_state,
+               runtime::SlotDims::sizes(q, 8, false, runtime::pool_table_pages(p8)).total() +
+                   7 * hp4.session(65536) + hp4.rows + hp4.rows_eight);
       std::printf("the batched pass's scratch at 32 rows: %.1f MB more than the block's 8\n",
                   double(w4.total() - s4.total()) / 1e6);
       CHECK_EQ(runtime::SlotDims::sizes(q, 3, false, 0).states, states);
@@ -202,7 +216,7 @@ int main() {
       CHECK_EQ(three.deep, runtime::EngineDims::sizes(q, kv, 3, false, true).gdn_pend);   // three sequences' rows
       CHECK_EQ(one.drafter_slots, runtime::PersistentDims::sizes(0, q).gdn_state +
                                       runtime::PersistentDims::sizes(0, q).conv_ring + hp4.ring(65536));   // staging
-      for (uint32_t seqs : {2u, 4u}) {
+      for (uint32_t seqs : {2u, 4u, 8u}) {
         const runtime::PoolShape s0 = runtime::pool_that_fits(q, seqs, false, target, card, reserve, 262144, {}, kv, hp4);
         const runtime::PoolShape m0 = runtime::pool_that_fits(q, seqs, false, target, card, reserve, 262144, {}, kv);
         CHECK(s0.pages <= m0.pages);

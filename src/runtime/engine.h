@@ -63,7 +63,7 @@ class Engine {
   // fresh Engine starts from an explicitly zeroed state.
   //
   // `kv` (`--kv-cache`): the KV cache's form for the session's lifetime - bf16
-  // (today's engine, bit for bit) or int8 (rotkv: int8 rows + fp16 scales, the writers
+  // or int8 (rotkv: int8 rows + fp16 scales, the writers
   // and readers of src/kernels/kv8.cl). The default is runtime::default_kv_cache()
   // (B70_KV_CACHE, unset = bf16), which is how the gate tests run over the int8 cache.
   // int8 needs decode attention v2 and, for prefill(), the L0 backends' flash attention;
@@ -77,7 +77,7 @@ class Engine {
   // generate() and commit() keep the drafter's ring filled. Not with the MTP head (one proposer per engine): throws.
   //
   // `slot_lens` and `pool_pages` (the KV page pool): empty and 0 (the default) - or one length,
-  // max_len - is one sequence of max_len: today's engine, allocation for allocation and list for list. Several
+  // max_len - is one sequence of max_len. Several
   // sequences share a KV page pool: `pool_pages` pages of kKvPage positions (max_len = pool_pages x kKvPage) that they
   // take as they grow, and `slot_lens` names every sequence's cap, all equal (2..SlotDims::kMaxSeqs of them).
   // Several sequences without a pool throw.
@@ -222,6 +222,11 @@ class Engine {
   // keys its entries by the engine's form as well (server/prefix_cache.h).
   void save_kv(uint32_t begin, uint32_t end, void* host) const
     pre(begin <= end && end <= (pool_ ? pages_held(cur_) * kKvPage : max_len()));
+  // Between snap_beside(true) and snap_beside(false) save_state and save_kv return with their device-to-host copies
+  // still running on the copy engine, beside whatever the engine is asked to run next; snap_beside_wait() waits for
+  // all of them. Until then the caller leaves the session they read (and the host memory) alone.
+  void snap_beside(bool on) { snap_beside_ = on; }
+  void snap_beside_wait() const;
   void load_kv(uint32_t begin, uint32_t end, const void* host)
     pre(begin <= end && end <= max_len());
 
@@ -236,10 +241,13 @@ class Engine {
   // (runtime/prefill_chunks.h) - kBlock itself up to 2048 rows, 4096 at a 4096-row chunk
   // (the hook then fires at every second block end) to the prompt's end. S follows the call's
   // `chunk`, not the cap: prefill(ids, 1024) at cap 4096 still hooks every 2048. Without one (an empty function, the
-  // default), chunking is exactly as before. If the hook throws, the exception propagates
+  // default), chunking follows the cap alone. If the hook throws, the exception propagates
   // with pos == end_pos: the state holds exactly the chunks written.
   using BlockHook = std::function<void(uint32_t end_pos, bool is_block_end)>;
   void set_block_hook(BlockHook hook) { block_hook_ = std::move(hook); }
+  // The next prefill() calls end at a snapshot point inside a prompt, not at a prompt's end: with a hook they cut their
+  // chunks at the hook's stride alone, not also near their end (runtime::prefill_grid_point).
+  void set_prefill_part(bool on) { prefill_part_ = on; }
 
   // The selected slot's request's images (runtime/prompt_media.h; a model with a vision tower: Qwen3.8-27B),
   // held for every later prefill, ingest and step of the slot until the next set_media - reset(), load_state()
@@ -270,7 +278,7 @@ class Engine {
   // included). 0 before the first call.
   double last_tok_per_s() const { return last_tok_per_s_; }
   // The same call, split for breakdown: wall time, and the part of it
-  // spent inside execute+fence.wait(). Both milliseconds, both measured.
+  // spent inside execute+fence.wait(). Both in milliseconds.
   double last_gen_ms() const { return last_gen_ms_; }
   double last_fence_ms() const { return last_fence_ms_; }
 
@@ -372,6 +380,9 @@ class Engine {
   // `rows` fp32 [kVocab] logits rows of this card at `device` as candidates, the same layout: a plain step's row (the
   // decode replay's or the prompt pass's head row), a row draft's (rows_logits_device() row m). No proposer needed.
   void read_top_logits_at(const float* device, uint32_t rows, uint32_t* ids, float* logits);
+  // The candidate rows of the last verify_rows' rows [r0, r0 + n) (rows_logits_device()), one read; false (nothing
+  // read) where they do not fit the scratch - the caller reads each request's own.
+  bool read_rows_top_logits_into(uint32_t* ids, float* logits, uint32_t r0, uint32_t n);
   void commit(uint32_t j, uint32_t next_token, bool defer_projection = false)
     pre(next_token < model::Qwen35::kVocab);
   // A draft tree in the 16-row tap list, where the drafter holds its saved states (TapDrafter::tree_scratch: DSpine,
@@ -393,7 +404,7 @@ class Engine {
   bool gdn_rows_pending() const { return seq().pend && (control_->gdn_pend & 0xFFu) != 0; }
   const void* gdn_state_now() const { return live_gdn_slot(); }
   uint32_t max_verify_k() const;
-  // Tests and the record: the MTP buffers and lists (null / throw when MTP is off).
+  // For tests: the MTP buffers and lists (null / throw when MTP is off).
   MtpBuffers* mtp_buffers() { return mtp_.get(); }
   // The last prefill chunk's main hidden rows: bf16 [chunk_cap + 1][hidden], row 1 + r = position
   // (last chunk base + r) post-final-norm (step_mtp_kv). Null before an MTP prefill.
@@ -401,7 +412,7 @@ class Engine {
   const CapturedStep& verify_step(uint32_t M) const;
   const CapturedStep& draft_step(uint32_t i) const;
   // tests and probes only (no engine flag, no environment variable): capture the verify lists again under
-  // `opt` (CaptureOptions::force_attn: the verify attention v2 or DPAS at every M >= 2 instead of the measured
+  // `opt` (CaptureOptions::force_attn: the verify attention v2 or DPAS at every M >= 2 instead of the table's
   // rule) - the MTP head's or the drafter's, whichever this Engine has. Session state is untouched.
   void recapture_verify(const CaptureOptions& opt);
   // the verify lists captured twice (by depth) and their capture time - printed at engine start.
@@ -452,11 +463,11 @@ class Engine {
 
   // --- sequence slots - several requests on one card ------------------------------------------------
   //
-  // `slot_lens` (the constructor's): the engine's sequence slots (one: today's engine). Slot q is up to slot_len(q)
+  // `slot_lens` (the constructor's): the engine's sequence slots. Slot q is up to slot_len(q)
   // positions of the KV caches (the main one and the MTP head's), with its own GDN states (gdn_slots() of them: the
   // live one and, with MTP off the pending rows, three speculative), conv ring, Control, head Control and hh rows, and
-  // its own copy of every captured list (plain, verify and draft) bound to them - so a slot alone runs exactly today's
-  // arithmetic over its own state: bitwise what a one-slot engine computes for that session.
+  // its own copy of every captured list (plain, verify and draft) bound to them - so a slot alone runs the one-slot
+  // engine's arithmetic over its own state: bitwise what it computes for that session.
   //
   // with several slots those positions are KV pages of the pool (runtime/buffer_sizes.h, kKvPage):
   // slot q's page p is the cache's page kv_page_table()[slot_base(q) / kKvPage + p] of every FA
@@ -483,9 +494,7 @@ class Engine {
   static constexpr uint32_t kMaxWideRows = DecodeScratchDims::kWideRowsM;   // 32
   uint32_t max_rows() const { return rows_wide_[1] ? kMaxWideRows : kMaxRows; }
   // the row lists' attention at the pool's one form's 8 key blocks a run (BatchRowsBind::attn_blocks, kPoolAttnBlocks:
-  // the same blocks as every other list of the pool, so a row's bits do not depend on its list) - the 32-row step
-  // 67.9 / 74.4 / 86.4 ms at 32 blocks, 59.6 / 64.7 / 76.4 at 8, 55.8 / 60.8 / 72.4 at 4 (depth 4k / 12k / 30k, 4
-  // sequences, int8 KV, interleaved; 64 and 128 blocks slower still).
+  // the same blocks as every other list of the pool, so a row's bits do not depend on its list).
   static constexpr uint32_t kRowsAttnBlocks = kPoolAttnBlocks;
   // Tests and probes: every step of m..8 rows on the 16-row list (0: a step on the narrowest list that holds it).
   void probe_rows_wide_from(uint32_t m) { rows_wide_from_ = m; }
@@ -541,8 +550,9 @@ class Engine {
   // every slot room for max(k). Each run drafts max(k) ids and keeps its first k: they land in its cur_token[1..k] and
   // its draft_ids(), as draft(k) with the slot selected leaves them. `pick(r, i, argmax)` (sampled drafting): called
   // after draft index i, per run, with the device idle and run r's draft logits in rows_logits_device() row r; its
-  // return replaces the row's argmax as d_{i+1} (draft()'s `pick`).
-  static constexpr uint32_t kMaxDraftRows = 4;
+  // return replaces the row's argmax as d_{i+1} (draft()'s `pick`). Up to every slot of a card (SlotDims::kMaxSeqs),
+  // the 5..8-row lists on the binaries a tensor-parallel card's row draft lists bind at the head's one-card shapes.
+  static constexpr uint32_t kMaxDraftRows = DecodeScratchDims::kM;
   void draft_rows(const std::vector<Run>& runs,
                   std::optional<std::function_ref<uint32_t(size_t r, uint32_t i, uint32_t argmax)>> pick = {});
   const uint32_t* rows_ids() const            // [rows] the argmax of every row, run order
@@ -620,8 +630,7 @@ class Engine {
   // The two owned groups, then the view over them. Declaration order is the
   // construction order and `buffers_` binds references into the two above it,
   // so this order is load-bearing, not stylistic. `pf_` stays null until the
-  // first prefill(): a decode-only Engine allocates exactly what
-  // it allocated before the split, byte for byte.
+  // first prefill(): a decode-only Engine allocates no prefill buffer.
   PersistentBuffers persist_;
   DecodeScratch decode_scratch_;
   DecodeBuffers buffers_;
@@ -634,6 +643,7 @@ class Engine {
   size_t pf_resident_budget_ = 0, pf_resident_bytes_ = 0;
   bool pf_resident_made_ = false;
   BlockHook block_hook_;
+  bool prefill_part_ = false;   // set_prefill_part
   // the prompt walk's staging of a chunk's images: its rotary positions and the rows that replace image tokens' (made
   // by prepare_prefill)
   [[=gs::Outside("host memory: a chunk's rotary positions and image rows")]]
@@ -645,13 +655,13 @@ class Engine {
   // exists when the lists are captured (constructor body).
   std::unique_ptr<MtpBuffers> mtp_;
   std::string top_variant_;          // read_top_logits_into's binary ("": none built at the model's vocabulary)
-  std::unique_ptr<TopLogits> top_;   // its kernels (made at the first call)
+  std::unique_ptr<TopLogits> top_;   // its kernels (made and warmed at load)
   // the further sequence slots' state (null with one slot).
   std::unique_ptr<SlotBuffers> slot_bufs_;
   CapturedStep step_;   // slot 0's plain list (the other slots' are Seq::plain)
 
   // one sequence slot - its region of the KV page table, the device addresses of its state, its Control blocks
-  // and every list captured for it (slot 0's: the buffers' own state, today's lists; Seq::bind all null).
+  // and every list captured for it (slot 0's: the buffers' own state; Seq::bind all null).
   static constexpr uint32_t kNoVerify = 0xFFFFFFFFu;
   struct Seq {
     std::shared_ptr<const PromptMedia> media;   // its images (set_media), or null
@@ -675,8 +685,8 @@ class Engine {
     std::vector<CapturedStep> draft_steps;    // [kMaxDraft], MTP on only
     std::vector<CapturedStep> draft_prob_steps;   // the same ending in draft_prob (every slot)
     std::vector<CapturedStep> verify_steps;   // [M - 1] for M = 1..kSlots
-    // decided 2026-10-31: two lists per M are acceptable: where the measured
-    // verify-attention table switches an M to DPAS at a depth (runtime/verify_attn.h, a finite dpas_from > 1), the
+    // two lists per M where the
+    // verify-attention table switches an M to DPAS at a depth (runtime/verify_attn.h, a finite dpas_from > 1): the
     // list at M is captured twice - verify_steps by the rule at row 0's key count 1 (v2) and verify_deep with DPAS
     // bound - and verify() submits the deep one when row 0's keys (pos + 1) reach verify_deep_from. Null / never
     // where one list serves every depth.
@@ -788,6 +798,10 @@ class Engine {
   // the copy engine's list for a mid-prompt hook's snapshot copies (null until the first), `snap_async_` set
   // while such a hook runs, `snap_pending_` while copies may be in flight.
   mutable std::unique_ptr<l0::CmdList> snap_bcs_;
+  // the snapshots' copies outside such a hook, on a copy-engine list of their own (lazy); snap_beside_: snap_beside
+  mutable std::unique_ptr<l0::CmdList> snap_end_;
+  l0::CmdList& snap_end() const;
+  bool snap_beside_ = false;
   bool snap_async_ = false;
   mutable bool snap_pending_ = false;
   Control* control_;               // shared memory: the selected slot's (slot 0's is buffers_.control)

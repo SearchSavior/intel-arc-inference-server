@@ -8,9 +8,8 @@ namespace server {
 
 MtpCost MtpCost::bf16_head() { return MtpCost{}; }
 
-// The int8 head, in units of the int8 plain step. Verify: gemm_sm rows, measured 2026-11-01 by
-// probe_mtp_steps' interleaved pairs at depth 4096 (1.037 / 1.086 / 1.131; before the verify rebind 1.18 / 1.56 / 1.79, derived); GDN step at M >= 2 (2026-11-13, the same probe, busy machine): 1.039 / 1.073 / 1.100. Drafts: (34 % cheaper than bf16's),
-// which the same run measured at 0.133 / 0.256 / 0.369.
+// The int8 head, in units of the int8 plain step at depth 4096: the verify rows on gemm_sm, the drafts on the int8
+// head.
 MtpCost MtpCost::int8_head() {
   MtpCost c;
   c.verify = {1.00, 1.04, 1.07, 1.10};
@@ -18,12 +17,9 @@ MtpCost MtpCost::int8_head() {
   return c;
 }
 
-// tensor parallel (`--parallel tp`), in units of the K = 0 iteration (verify(0) + commit: 18.93 ms at depth
-// 4096). Measured 2026-11-10 by tp_mtp_test `cost` (medians of 5 interleaved rounds of 16, machine shared with a CPU
-// job): verify M = 1..4 18.93 / 20.60 / 21.43 / 22.66 ms, drafts k = 1..3 3.01 / 6.02 / 9.00 ms at 4096 (at 32768:
-// 1.010 / 1.070 / 1.128 and 0.151 a draft). The M-row crossings make TP's verify rows dearer than one card's
-// (1.04 / 1.09 / 1.13); the draft (the whole head's layer plus the card's half of the int8 head) is 0.16 of a TP step
-// against one card's 0.13.
+// tensor parallel (`--parallel tp`), in units of the K = 0 iteration (verify(0) + commit) at depth 4096. The M-row
+// crossings make TP's verify rows dearer than one card's; the draft (the whole head's layer plus the card's half of
+// the int8 head) is 0.16 of a TP step against one card's 0.13.
 MtpCost MtpCost::tp_int8_head() {
   MtpCost c;
   c.verify = {1.00, 1.09, 1.13, 1.20};
@@ -31,12 +27,10 @@ MtpCost MtpCost::tp_int8_head() {
   return c;
 }
 
-// Qwen3.8-Flash-Next with the expert tier, its layers over two cards: served 2026-11-16 at a fixed K, medians
-// of 3 rounds on 6 real-text prompts and 5 tool calls, one iteration against a plain step of the same prompt: K = 1
-// 1.4-2.1, K = 3 2.0-2.8 (median 2.4) on real text, 3.6 on a short story (h 0.75: each verify row reads its own missed
-// experts from host memory). The table sits in the upper part of the real-text range, so a request whose drafts are
-// accepted below ~0.7 runs plain steps (on that story K = 3 was 13.4 t/s against 23.7 plain), while code (~0.88) and
-// tool calls (~0.97) keep K = 3.
+// Qwen3.8-Flash-Next with the expert tier, its layers over two cards, one served iteration against a plain step of the
+// same prompt. Each verify row reads its own missed experts from host memory, so the cost varies with the text; the
+// table sits in the upper part of the real-text range, so a request whose drafts are accepted below ~0.7 runs plain
+// steps, while code (~0.88) and tool calls (~0.97) keep K = 3.
 MtpCost MtpCost::flash_next() {
   MtpCost c;
   c.verify = {1.00, 1.80, 2.10, 2.30};
@@ -44,11 +38,9 @@ MtpCost MtpCost::flash_next() {
   return c;
 }
 
-// Qwen3.8-Flash-Next, --parallel tp with the expert tier and the read ahead: served 2026-11-17 at a fixed K,
-// one session a K on 5 text prompts (C++ source, code-writing, golden code / prose, docs prose),
-// an iteration against a plain step of the same prompt, medians: K = 1 / 2 / 3 1.58 / 2.16 / 2.55 (prose 1.75 / 2.48 /
-// 3.0). A draft step is the head alone on card 1: 1.45 ms (qwen4exp_tp_mtp_test cost) of a ~21 ms plain step = 0.07.
-// The verify rows take the rest.
+// Qwen3.8-Flash-Next, --parallel tp with the expert tier and the read ahead: a served iteration against a plain step of
+// the same prompt, medians over text prompts. A draft step is the head alone on card 1 (0.07 of a plain step); the
+// verify rows take the rest.
 MtpCost MtpCost::tp_flash_next() {
   MtpCost c;
   c.verify = {1.00, 1.51, 2.02, 2.34};
@@ -56,9 +48,8 @@ MtpCost MtpCost::tp_flash_next() {
   return c;
 }
 
-// Qwen4-35B-A3B on one card, the MTP head: what the server's timed costs (LiveCost) settled at over served golden,
-// tool-call and depth prompts (2026-12-05, card 0, 2.3k to 125k positions) - flat in depth: a verify of 2 / 3 / 4 rows
-// 1.00-1.03 / 1.16-1.18 / 1.29-1.33 plain steps, a draft 0.10-0.115 (the load-time seed's 0.157 was its high end).
+// Qwen4-35B-A3B on one card, the MTP head: served round costs in plain steps, flat in depth from 2.3k to 125k
+// positions.
 MtpCost MtpCost::qwen4_35b_one_card() {
   MtpCost c;
   c.verify = {1.00, 1.01, 1.17, 1.30};
@@ -66,15 +57,13 @@ MtpCost MtpCost::qwen4_35b_one_card() {
   return c;
 }
 
-// Qwen4-35B-A3B on one card, several requests' rows in one verify (2026-12-05, card 1, 4 requests over served golden,
-// tool-call and prompt-set requests): the 16-row step 28.78 ms against the 7.40 ms plain step (3.89); 8 rows 1.86 as
-// the load measures them (served 8-row steps carry the requests' prompt pieces); 32 rows on the line through 8 and 16;
-// a draft step over the rows 0.13.
+// Qwen4-35B-A3B on one card, several requests' rows in one verify, in plain steps: 8 rows as the load measures them
+// (served 8-row steps carry the requests' prompt pieces), the served 16-row step, 32 rows on the line through 8 and
+// 16; mtp_draft: a draft step over the rows.
 RowCost RowCost::qwen4_35b_one_card() { return {.mtp_draft = 0.13, .v8 = 1.86, .v16 = 3.89, .v32 = 7.95}; }
 
-// Qwen4-35B-A3B on --parallel tp: the server's timed costs over served golden, tool-call and depth prompts (2026-12-05,
-// 4.5k rounds at 4096 positions): a verify of 2 / 3 / 4 rows 8.83 / 11.63 / 12.15 ms, a
-// draft 0.57 ms, in the plain step of 9.46 ms the load measured (no served round runs it: tp always drafts).
+// Qwen4-35B-A3B on --parallel tp: served round costs at depth 4096, in the plain step the load measures (no served
+// round runs it: tp always drafts).
 MtpCost MtpCost::qwen4_35b_tp() {
   MtpCost c;
   c.verify = {1.00, 0.93, 1.23, 1.28};
@@ -82,8 +71,8 @@ MtpCost MtpCost::qwen4_35b_tp() {
   return c;
 }
 
-// Qwen3.8-Flash-Next with the DFlash 2 drafter, its layers over two cards: b70-serve's load-time measurement (depth 4096, 2026-11-29,
-// a 23.1 ms plain step): 2..4 rows in the 4-row lists, 5..8 in the 8-row lists, the draft pass 0.087.
+// Qwen3.8-Flash-Next with the DFlash 2 drafter, its layers over two cards: b70-serve's load-time measurement (depth
+// 4096): 2..4 rows in the 4-row lists, 5..8 in the 8-row lists, the draft pass 0.087.
 MtpCost MtpCost::flash_next_dflash() {
   MtpCost c;
   c.verify = {1.00, 0.85, 0.99, 1.16, 1.38, 1.40, 1.76, 1.92};
@@ -92,8 +81,7 @@ MtpCost MtpCost::flash_next_dflash() {
 }
 
 // Qwen3.8-Flash-Next with the DFlash 2 drafter under tp: b70-serve's load-time measurement (depth 4096, the medians of
-// seven loads 2026-12-08..09, a 12.6..14.0 ms plain step; one load's 8-row verify read 1.96 to 2.48 plain steps). The
-// draft pass scaled by the faster drafter head's top-64 and rescore (qwen4_dflash_rounds, 4k: 1.655 -> 1.573 ms).
+// several loads).
 MtpCost MtpCost::tp_flash_next_dflash() {
   MtpCost c;
   c.verify = {1.000, 1.175, 1.429, 1.608, 1.664, 1.797, 1.975, 2.089};
@@ -101,9 +89,8 @@ MtpCost MtpCost::tp_flash_next_dflash() {
   return c;
 }
 
-// Qwen4-35B-A3B with the DFlash 2 drafter: b70-serve's load-time measurement (depth 4096, the medians of six loads on
-// one card, a 7.4 ms plain step, and of twelve under tp, 5.8 ms, 2026-12-09). The draft pass scaled by the faster
-// drafter head (qwen4_dflash_rounds, 4k: one card 1.362 -> 1.186 ms, tp 1.166 -> 1.059).
+// Qwen4-35B-A3B with the DFlash 2 drafter, one card and tp: b70-serve's load-time measurement (depth 4096, the medians
+// of several loads), in the mode's plain steps.
 MtpCost MtpCost::qwen4_35b_dflash_one_card() {
   MtpCost c;
   c.verify = {1.000, 1.136, 1.284, 1.335, 1.433, 1.533, 1.622, 1.702};
@@ -120,9 +107,8 @@ MtpCost MtpCost::qwen4_35b_dflash_tp() {
 
 MtpCost MtpCost::tp_dflash() {
   MtpCost c;
-  // tp_dflash_test cost 4096, 2026-11-14 (both cards held, the CPU reference job running; medians of 5 interleaved
-  // rounds of 16): verify(k) + commit at M = k + 1 in K = 0 iterations (19.083 ms), and the draft (the deferred
-  // projection, both cards' draft lists, the host merge) 3.697 ms whatever K - the block runs whole.
+  // tp_dflash_test cost at depth 4096: verify(k) + commit at M = k + 1 in K = 0 iterations, and the draft (the deferred
+  // projection, both cards' draft lists, the host merge), the same whatever K - the block runs whole.
   c.verify = {1.000, 1.081, 1.104, 1.156, 1.238, 1.311, 1.367, 1.417};
   c.draft.assign(7, 3.697 / 19.083);
   return c;
@@ -130,9 +116,8 @@ MtpCost MtpCost::tp_dflash() {
 
 MtpCost MtpCost::dflash(bool i8_head, unsigned drafter_format, bool candidate_head) {
   MtpCost c;
-  // H1/B4 paired medians at depth4096, busy machine, 2026-11-12 (the benchmark record); the candidate head's rows re-measured
-  // with final form (2026-11-14, BENCHMARKS "Round cost").
-  // The bf16 verify rows use the int8 measurements.
+  // H1/B4 paired medians at depth 4096, in plain steps; the second table is the candidate head's. The bf16 verify rows
+  // use the int8 table.
   c.verify = {1.000091, 1.048509, 1.102680, 1.123232, 1.170806, 1.199997, 1.228823, 1.246703};
   if (candidate_head)
     c.verify = {1.000230, 1.041410, 1.073907, 1.105789, 1.151472, 1.180781, 1.205189, 1.221471};
@@ -200,6 +185,37 @@ MtpCost MtpCost::inkling_dspark_tp() {
   c.verify = {1.000, 1.102, 1.226, 1.328, 1.454, 1.535, 1.640, 1.835};
   c.draft.assign(7, 0.310);
   return c;
+}
+
+namespace {
+MtpCost muse_stepped_cost(double r2, double r4, double r8, double r16, double rd) {
+  MtpCost c;
+  c.verify = {1.000, r2, r4, r4, r8, r8, r8, r8, r16, r16, r16, r16, r16, r16, r16, r16};
+  c.draft.assign(MtpCost::kMaxRows - 1, rd);
+  return c;
+}
+}  // namespace
+
+// Muse Glimmer 1.5 with its packed int4 DFlash 2 drafter (verify_spec_greedy(M) + commit_spec and propose(15) in units
+// of the plain step, interleaved medians across depths 4096 / 32768 / 131072 / 474496 with shared-KV M = 4 / 8 / 16
+// global attention). At deep contexts (131k 1-card, 474k both) shared-KV M = 4 beats per-row M = 2, so M = 4 is
+// strictly preferred over M = 2.
+MtpCost MtpCost::muse_dflash() { return muse_stepped_cost(1.020, 1.034, 1.079, 1.201, 0.202); }
+MtpCost MtpCost::muse_dflash_tp() { return muse_stepped_cost(1.036, 1.086, 1.182, 1.430, 0.235); }
+
+std::vector<std::pair<uint32_t, MtpCost>> MtpCost::muse_dflash_by_depth(bool tp) {
+  if (tp) {
+    // TP=2 plain steps: 16.56 / 17.02 / 17.69 / 19.45 ms; draft pass: 3.88 / 3.91 / 3.99 / 3.99 ms.
+    return {{4096u, muse_stepped_cost(1.036, 1.086, 1.182, 1.430, 0.235)},
+            {32768u, muse_stepped_cost(1.048, 1.081, 1.178, 1.434, 0.230)},
+            {131072u, muse_stepped_cost(1.091, 1.092, 1.208, 1.510, 0.225)},
+            {474496u, muse_stepped_cost(1.175, 1.131, 1.319, 1.771, 0.205)}};
+  }
+  // 1-card plain steps: 27.86 / 28.30 / 29.40 / 33.14 ms; draft pass: 5.62 / 5.63 / 5.66 / 5.65 ms.
+  return {{4096u, muse_stepped_cost(1.020, 1.034, 1.079, 1.201, 0.202)},
+          {32768u, muse_stepped_cost(1.032, 1.039, 1.092, 1.232, 0.199)},
+          {131072u, muse_stepped_cost(1.066, 1.060, 1.142, 1.348, 0.193)},
+          {474496u, muse_stepped_cost(1.171, 1.124, 1.294, 1.696, 0.171)}};
 }
 
 MtpCost MtpCost::with_free_drafts() const {
@@ -270,16 +286,16 @@ std::vector<uint32_t> deal_by_cost(const std::vector<double>& alpha, const std::
 std::vector<uint32_t> deal_by_cost(const std::vector<std::vector<double>>& kept, const std::vector<uint32_t>& want,
                                    uint32_t budget, std::function_ref<double(const std::vector<uint32_t>&)> cost) {
   std::vector<uint32_t> k(kept.size(), 0);
-  const auto rate = [&] {
+  const auto expected = [&] {
     double e = 0;
     for (size_t n = 0; n < k.size(); ++n) {
       e += 1.0;
       for (uint32_t j = 0; j < k[n]; ++j) e += kept[n][j];
     }
-    return e / cost(k);
+    return e;
   };
   std::vector<uint32_t> best = k, cap = want;
-  double best_rate = rate();
+  double best_rate = expected() / cost(k);
   for (size_t rows = k.size(); rows < budget;) {
     size_t pick = k.size();
     double gain = -1;
@@ -290,13 +306,14 @@ std::vector<uint32_t> deal_by_cost(const std::vector<std::vector<double>>& kept,
       }
     if (pick == k.size()) break;
     ++k[pick];
-    if (std::isinf(cost(k))) {   // no list of the engine's takes this draft: the row stays at its drafts
+    const double c = cost(k);
+    if (std::isinf(c)) {   // no list of the engine's takes this draft: the row stays at its drafts
       --k[pick];
       cap[pick] = k[pick];
       continue;
     }
     ++rows;
-    if (const double r = rate(); r > best_rate) {
+    if (const double r = expected() / c; r > best_rate) {
       best_rate = r;
       best = k;
     }

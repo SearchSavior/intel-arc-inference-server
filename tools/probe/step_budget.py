@@ -24,6 +24,7 @@ may pass 100 %). Kernels whose names this file does not know are counted under
 "other" at their activations' bytes.
 
 usage: step_budget.py <profile.out> [--model qwen4-35b-a3b] [--device 0] [--wall ms] [--experts n] [--gbs 600] [--rows M]
+                      [--requests N]   (several requests' row list, one per file: each request's own K, V and GDN state)
 
 --prompt: the prompt pass instead, from b70-decode --bench --prefill-length 4096,32768 run with B70_PREFILL_PROFILE=2
 (one card: the per-launch trace after each "pp:" line or before it; a qwen4_exp tp pair: the "tp prompt profile" table
@@ -41,7 +42,7 @@ move nothing a fused MoE would). The int8 pass (--int8) runs the dense
 linears, Inkling's experts and the full attention's scores at the int8 rate. Host gaps are the wall less the kernels'
 sum, against launches x --launch-us. The profiled run's wall carries its phase waits and events: pass the unprofiled
 run's rate (--tps 4096=10235,32768=9521, from a plain --bench) for the wall. A profile of "-" prints only the whole
-floor against --tps (Qwen3.8-27B's tp pass has no profile).
+floor against --tps.
 
 usage: step_budget.py --prompt <bench.log> --model qwen4-35b-a3b [--tp] [--int8] [--tps N=t/s,...] [--ghz 2.8]
 
@@ -50,14 +51,25 @@ B70_PREFILL_PROFILE=2 prints each length's launches by stage (one pass, one chun
 group, the int8 pass's rotation + quantisation of the linears no norm or conv feeds another, the norms as fused
 sandwiches.
 
+--audio (with --prompt, d1-Omni-2B): the audio encoder instead, from b70-decode <d1> --bench --audio-seconds 10,60,600
+with B70_PREFILL_PROFILE=2 (each length's encode trace before its "audio:" line; the passes' traces are read as
+--prompt reads them). Per encoder group (AUDIO_STAGES) the work of a clip of n rows (T = 8 n frames): the downsampler's
+3x3 stride-2 convolutions (one input channel to 256, then two depthwise; their maps written and read once, bf16), its
+1x1 linears and lin_out (bf16 weights once, the maps in, fp32 sums out and read by the bias + SiLU epilogue, bf16
+out), the 17 LFM2 layers' linears (weights once a clip, rows in, fp32 sums out; gate||up's SiLU epilogue writes its
+bf16 half), the short conv, the attention prep, the window-32 attention, the residual folds and norms, and the
+projector; the encode's wall is the unprofiled "encode ms" of the bench table, the host gaps its rest against
+launches x --launch-us.
+
 --draft: the DFlash drafter's lists instead, from qwen4_dflash_rounds --launches ("launch draft <list> <us> us <layer>
 <entry> <variant>" and each list's "draft <list>: <ms> ms wall"): per list and kernel group its launches, bytes, floor
 at --gbs and measured ms. The widths come from the variant names: gemm_sm LAYOUT 1 int4 g64 (K N / 2 + an f16 scale a
 64-k group), LAYOUT 3 the 2-bit candidate head (288-byte tiles a 16 x 64 block), the rows in and fp32 out; the
 candidates' top 64 reads the rows' logits; the rescore reads each candidate's int8 column in whole 256-byte
-[16 k][16 n] tiles (K x 16 bytes a candidate); the attention its window's bf16 K and V (R positions); DSpine's bridge
-linears (gemv_bf16) their bf16 weights; a tp card's all-reduces (tp_send / tp_sum) --cross-us a crossing plus its rows'
-fp32 sums at --link-gbs. Qwen3.8-27B's tp drafter: tp_dflash_test <model> <drafter> cost <depth> with B70_TP_LAUNCHES.
+[16 k][16 n] tiles (K x 16 bytes a candidate); the attention each request's window of bf16 K and V (R positions;
+a list named "N requests" reads N rings, else the variant's) and its partials, written by the part and read again by
+the reduce; DSpine's bridge linears (gemv_bf16) their bf16 weights; a tp card's all-reduces (tp_send / tp_sum)
+--cross-us a crossing plus its rows' fp32 sums at --link-gbs. Qwen3.8-27B's tp drafter: tp_dflash_test <model> <drafter> cost <depth> with B70_TP_LAUNCHES.
 
 usage: step_budget.py --draft <rounds.out> [--gbs 600]
 """
@@ -79,6 +91,7 @@ MODELS = {
                            vocab=200064, group=32),
 }
 HIDDEN = HC = LOW = INTER = HEAD_DIM = IDX_DIM = IDX_HEADS = TOPB = VOCAB = GROUP = 0
+REQUESTS = 0  # --requests: the requests a several-requests row list steps (0: one list's own count, from the names)
 LIST = 2048   # the positions a QSA row attends (the 4k prompt: kernels::qwen4exp::kListMax's 2048 at most)
 DEPTH = 4096  # the positions the indexer scores (the prompt's length)
 
@@ -93,6 +106,10 @@ def use_model(name):
 
 def i4(k, n):
     return k * n / 2 + k / GROUP * n * 2
+
+
+def i3(k, n):   # int3 g64 (an _X3 binary's routed experts): 3 bits a weight and an fp16 scale a 64-k group
+    return k * n * 3 / 8 + k / 64 * n * 2
 
 
 def i8(k, n, group_scales=True):
@@ -118,7 +135,12 @@ def launch_bytes(entry, v, rows, tp, experts):
     if entry in ("q4_moe_gate_up", "q4_moe_down"):
         inter = num(r"_I(\d+)", v, INTER)
         per = i4(HIDDEN, 2 * inter) if entry == "q4_moe_gate_up" else i4(inter, HIDDEN)
-        return "MoE (routed + shared)", (experts + 1) * per + M * HIDDEN * 2 * (9 if entry == "q4_moe_down" else 1)
+        routed = per
+        if "_X3" in v:   # an int3 layer: the routed experts int3, the shared one int4
+            routed = i3(HIDDEN, 2 * inter) if entry == "q4_moe_gate_up" else i3(inter, HIDDEN)
+        return "MoE (routed + shared)", experts * routed + per + M * HIDDEN * 2 * (9 if entry == "q4_moe_down" else 1)
+    if entry.startswith("q4_rot_"):   # an int3 layer's input rotations: the rows in and out (x, or the SwiGLU rows)
+        return "MoE (routed + shared)", M * (HIDDEN if entry.startswith("q4_rot_x") else 2 * INTER) * 2 * 2
     if entry in ("q4_moe_plan", "q4_route", "q4_moe_finish"):
         return "MoE (routed + shared)", M * 1024
     if entry in ("q4_moe_finish_mail", "tp_sum"):
@@ -146,6 +168,8 @@ def launch_bytes(entry, v, rows, tp, experts):
     # steps r requests in one launch, each its own state and its M rows
     if entry in ("gdn_step",):
         gv, runs = num(r"V(\d+)", v, 48), num(r"_RUNS(\d+)", v, 1)
+        if REQUESTS and ("_RUNS" in v or "_rows_" in v):   # the requests' states, not the list's room for them
+            return "GDN core", REQUESTS * gv * 128 * 128 * 4 * 2 + rows * gv * 128 * 2 * 4
         return "GDN core", runs * (gv * 128 * 128 * 4 * 2 + M * gv * 128 * 2 * 4)
     if entry in ("prep_gated_head", "gdn_rows_prep"):
         gv = num(r"V(\d+)", v, 48)
@@ -154,7 +178,8 @@ def launch_bytes(entry, v, rows, tp, experts):
     # (--list: the positions), the prep and reduce the rows' q, k, v and partials
     if entry in ("attn_decode_v2", "attn_verify_dpas"):
         q, kv = num(r"Q(\d+)", v, 24), num(r"KV(\d+)", v, 4)
-        return "attention core", LIST * kv * HEAD_DIM * 2 * 2 + M * q * HEAD_DIM * 2 * 2
+        reqs = REQUESTS if REQUESTS and "_ROWS" in v else 1   # a row list reads each request's own K and V
+        return "attention core", reqs * LIST * kv * HEAD_DIM * 2 * 2 + M * q * HEAD_DIM * 2 * 2
     if entry in ("attn_prep", "attn_reduce_v2"):
         return "attention core", M * num(r"Q(\d+)", v, 24) * HEAD_DIM * 2 * 2
     if entry == "attn_verify_slice_merge":   # a tp card's split walk: the partial and two slices read, the partial written
@@ -173,7 +198,7 @@ def launch_bytes(entry, v, rows, tp, experts):
             return "QSA core", M * LIST * kv * (HEAD_DIM * 2 + 4) + M * 16 * HEAD_DIM * 2 * 2
         if entry == "q4_qsa_score":   # each request's int4 index keys of the depth once (a block of 4 positions: the
             # nibbles and an fp32 scale a 64-dim group); a RUNS build scores every request of the list (runs of 4 rows)
-            reqs = rows // 4 if "_RUNS" in v else 1
+            reqs = (REQUESTS or rows // 4) if "_RUNS" in v else 1
             return "QSA core", reqs * DEPTH // 4 * (IDX_DIM // 2 + IDX_DIM // 64 * 4)
         return "QSA core", M * 16 * HEAD_DIM * 2 * 2
     if "argmax" in entry:
@@ -189,20 +214,24 @@ def inkling(a):
     lines = open(a.profile).read().splitlines()
     hd, q, kv, dh, layers = 2304, 24, 8, 128, 24
     for i, l in enumerate(lines):
-        m = re.match(r"Inkling decode profile: (\d+)-row target at (\d+), (\d+) launches, ([\d.]+) ms wall", l)
-        if not m or int(m.group(1)) != (a.rows or 8):
+        m = re.match(r"Inkling (?:decode profile: |row step profile: (\d+) requests, )(\d+)-row target at (\d+), "
+                     r"(\d+) launches, ([\d.]+) ms wall", l)
+        if not m or int(m.group(2)) != (a.rows or 8) or int(m.group(1) or 0) != (a.requests or 0):
             continue
-        rows, depth, nl, wall = int(m.group(1)), int(m.group(2)), int(m.group(3)), float(m.group(4))
+        reqs = int(m.group(1) or 1)
+        rows, depth, nl, wall = int(m.group(2)), int(m.group(3)), int(m.group(4)), float(m.group(5))
         us, by, n = defaultdict(float), defaultdict(float), defaultdict(int)
         moe_mb = 0.0
-        for l2 in lines[i + 1:]:
-            e = re.match(r"Inkling %d-row experts fp[48]: .* ([\d.]+) MB of weights read" % rows, l2)
+        # one request's step prints its experts after the profile, a several-requests one just before it
+        for l2 in (lines[max(i - 2, 0):i] if a.requests else []) + lines[i + 1:]:
+            e = re.match(r"(?:Inkling|  ) ?%d-row (?:step )?experts fp[48]: .* ([\d.]+) MB (?:of weights )?read" % rows, l2)
             if e:
                 moe_mb += float(e.group(1))
                 continue
-            t = re.match(r"^\s+([\d.]+) ms\s+(\d+) launches\s+(.+)$", l2)
+            t = re.match(r"^\s+([\d.]+) ms\s+(\d+) launches\s+(?:[\d.]+ ms idle before\s+)?(.+)$", l2)
             if not t:
-                if l2.startswith("Inkling decode profile") or l2.startswith("Inkling draft profile"):
+                if l2.startswith(("Inkling decode profile", "Inkling draft profile", "Inkling row step profile",
+                                  "Inkling batched draft profile")):
                     break
                 continue
             ms, cnt, what = float(t.group(1)), int(t.group(2)), t.group(3)
@@ -213,9 +242,9 @@ def inkling(a):
             elif what.startswith("o_proj gemm"):
                 g, b = "attention linears", cnt * (q * dh * hd * 1.03 + rows * hd * 2)
             elif what.startswith("attention window kol_attn_decode"):
-                g, b = "attention core", cnt * min(depth, 1024) * kv * dh * 2 * 2
+                g, b = "attention core", cnt * reqs * min(depth, 1024) * kv * dh * 2 * 2
             elif what.startswith("attention full kol_attn_decode"):
-                g, b = "attention core", cnt * depth * kv * dh * 2 * 2
+                g, b = "attention core", cnt * reqs * depth * kv * dh * 2 * 2
             elif what.startswith("attention"):
                 g, b = "attention core", 0.0
             else:
@@ -228,7 +257,7 @@ def inkling(a):
             for g in by:
                 by[g] /= 2
         total = sum(us.values()) / 1000
-        print(f"{a.profile} (inkling-2-mini): {rows}-row target at depth {depth}, {'tp card' if a.tp else 'one card'}, floor at {a.gbs:g} GB/s "
+        print(f"{a.profile} (inkling-2-mini): {f'{reqs} requests, ' if a.requests else ''}{rows}-row target at depth {depth}, {'tp card' if a.tp else 'one card'}, floor at {a.gbs:g} GB/s "
               f"(attention: bf16 K and V of the window / the full depth)")
         print("| group | launches | MB | floor ms | measured ms | floor / measured |")
         print("|---|---|---|---|---|---|")
@@ -285,9 +314,10 @@ def span(n, cap):
     return cap * (cap + 1) / 2 + (n - cap) * cap
 
 
-def prompt_work(name, n, chunk, tp, int8):
+def prompt_work(name, n, chunk, tp, int8, routed_bits=4):
     """group -> ({dtype: FLOPs}, bytes) of an n-row prompt pass in chunks of `chunk` rows on one card (tp: a card's
-    half of the heads, experts and linears' columns; the hyper-connections, router, indexer and PLE stay whole)"""
+    half of the heads, experts and linears' columns, and half of the rows of the gated residuals, whose weights stay
+    whole; the router, indexer and PLE stay whole)"""
     m = PROMPT[name]
     t = 2 if tp else 1
     H, L, A = m["H"], m["layers"], m["attn"]
@@ -300,9 +330,10 @@ def prompt_work(name, n, chunk, tp, int8):
         f[dt] = f.get(dt, 0.0) + flops
         w[g] = (f, b + by)
 
-    def linears(g, shapes, dt, wbytes):   # shapes: (K, N, count) a row; weights once a chunk, activations in and out
-        add(g, n * sum(2 * k * c * cnt for k, c, cnt in shapes), dt,
-            chunks * sum(k * c * cnt * wbytes for k, c, cnt in shapes) + n * sum((k + c) * 2 * cnt for k, c, cnt in shapes))
+    # shapes: (K, N, count) a row; the weights once a chunk, the activations in and out
+    def linears(g, shapes, dt, wbytes, rows=n):
+        add(g, rows * sum(2 * k * c * cnt for k, c, cnt in shapes), dt,
+            chunks * sum(k * c * cnt * wbytes for k, c, cnt in shapes) + rows * sum((k + c) * 2 * cnt for k, c, cnt in shapes))
 
     def gdn(g, layers):   # a fused chunked delta rule (64-row sub-chunks): QK^T, A, the output's two terms and the state update
         gk, gv, dh = m["gk"] // t, m["gv"] // t, m["dh"]
@@ -333,16 +364,18 @@ def prompt_work(name, n, chunk, tp, int8):
         linears(g, [(H, (2 * gk * dh + 2 * gv * dh + 2 * gv) // t, G), (gv * dh // t, H, G),
                     (H, (2 * q * hd + 2 * kv * hd) // t, A), (q * hd // t, H, A)], lin, 1 if int8 else 0.5)
         linears(g, [(H, m["idxh"] * m["idxd"] + m["idxd"] + m["idxh"], A)], "bf16", 2)
-        linears(g, [(hcn, low + 16, 2 * L), (2 * low, hcn, 2 * L)], "bf16", 1)   # the HC down||inject and up GEMMs, int8 weights
+        # the HC down||inject and up GEMMs, int8 weights
+        linears(g, [(hcn, low + 16, 2 * L), (2 * low, hcn, 2 * L)], "bf16", 1, n / t)
+        wb = 3.25 / 8 if routed_bits == 3 else 0.53   # a routed weight's bytes: int3 g64, or int4 g64
         add("experts", n * L * (k + 1) * 6 * H * I / t, lin,   # the int8 pass's expert GEMMs (pf_moe_i8_*) at the int8 rate
-            chunks * L * (E + 1) * 3 * H * I * 0.53 / t + n * L * H * 2 * 2)
+            chunks * L * (E * wb + 0.53) * 3 * H * I / t + n * L * H * 2 * 2)
         add("MoE glue", n * L * 2 * H * E, "bf16", n * L * (H * 2 + E * 4 * 2))
         gdn("GDN core", G)
         prep(A)
         attention("attention core", A, m["budget"], 2, False)
         add("QSA indexer + select", 2 * m["idxh"] * m["idxd"] * span(n, n) / m["comp"] * A, "bf16",
             A * (span(n, n) / m["comp"] * 4 * 2 + n * m["budget"] * 4))
-        add("HC combine + norm", 0.0, "bf16", n * 2 * L * (2 * hcn * 2 + 2 * H * 2))
+        add("HC combine + norm", 0.0, "bf16", n / t * 2 * L * (2 * hcn * 2 + 2 * H * 2))
         add("PLE, embed", 0.0, "bf16", n * H * 2 * 4)
         add("head", 2 * H * m["vocab"] / t, "bf16", H * m["vocab"] / t)
     elif m["kind"] == "dense":
@@ -398,7 +431,7 @@ def prompt_work(name, n, chunk, tp, int8):
             n * (L * (qh * hd * 8 + qh * 16 * 8 + 2 * kvh * hd * 4) + (L - A) * 2 * kvh * hd * 2 + A * full))
         attention("attention core", L - A, m["window"], 2, False)
         attention("attention core", A, n, 1 if int8 else 2, int8)
-        add("glue (mixes, controllers, norms)", 0.0, "bf16", n * L * H * 2 * 8)
+        add("glue (mixes, controllers, norms)", 0.0, "bf16", n / t * L * H * 2 * 8)
         add("PLE, embed", 0.0, "bf16", n * H * 2)
         add("head", 2 * H * m["vocab"] / t, "bf16", H * m["vocab"] / t)
     return w
@@ -430,7 +463,7 @@ def prompt_group(model, stage, entry):
         return "glue (mixes, controllers, norms)"
     if "argmax" in entry or stage == "head" or entry in ("gemv_i8w", "gemv_bf16", "q4_hc_down_i8", "q4_hc_up_mix"):
         return "head"
-    if entry.startswith(("pf_moe_q4gemm", "pf_moe_w4a8", "pf_moe_i8_gu", "pf_moe_i8_dn")):
+    if entry.startswith(("pf_moe_q4gemm", "pf_moe_w4a8", "pf_moe_i8_gu", "pf_moe_i8_dn", "q4_rot_")):   # q4_rot_: int3 layers
         return "experts"
     if stage in ("moe_route", "moe_sort", "moe_gather", "moe_combine") or entry.startswith(
             ("q4_route", "pf_moe_", "q4_pf_gather_routed", "q4_pf_moe_combine", "pf_quant_g64")):
@@ -439,7 +472,7 @@ def prompt_group(model, stage, entry):
         return "GDN core"
     if entry.startswith("q4_qsa_"):
         return "QSA indexer + select"
-    if entry in ("attn_prep_kv8", "pf_attn_prep"):
+    if entry in ("attn_prep_kv8", "pf_attn_prep", "kv8_widen"):
         return "attention prep"
     if entry.startswith(("pf_flash_attn", "q4_pf_sparse_attn", "pf_attn", "attn_prep", "pf_softmax")):
         return "attention core"
@@ -447,7 +480,7 @@ def prompt_group(model, stage, entry):
         return "HC combine + norm"
     if entry.startswith(("pf_embed_gather", "q4_pf_ple", "q4_ple")):
         return "PLE, embed"
-    if entry.startswith(("pf_res_fold", "pf_res_norm", "pf_norm_finish", "pf_silu", "pf_rms")):
+    if entry.startswith(("pf_res_fold", "pf_tp_res_fold", "pf_res_norm", "pf_norm_finish", "pf_silu", "pf_rms")):
         return "norms, residual, SiLU"
     if entry.startswith(("pf_gemm", "pf_dequant", "pf_int4_slab", "kol_pf_bf16_slab", "q4_hc_slab_i8",
                          "q4_hc_up_slab_i8", "pf_quant_had", "pf_requant_rot", "pf_route_slab")):
@@ -479,7 +512,8 @@ def prompt_blocks(path):
                     break
                 each[(t.group(1), t.group(2))] = [int(t.group(3)), float(t.group(4))]
                 i += 1
-            traces.append(each)
+            if not (i < len(lines) and lines[i].startswith("audio: ")):   # an encode's trace is audio_blocks'
+                traces.append(each)
             continue
         m = re.match(r"^tp prompt profile: (\d+) ids in ([\d.]+) ms; card 0 kernels [\d.]+ ms in (\d+) launches", l)
         if m:
@@ -504,7 +538,7 @@ def prompt_blocks(path):
             each = {}
             i += 1
             while i < len(lines):
-                t = re.match(r"^\s+([\d.]+) ms\s+(\d+) launches\s+(.+)$", lines[i])
+                t = re.match(r"^\s+([\d.]+) ms\s+(\d+) launches\s+(?:[\d.]+ ms idle before\s+)?(.+)$", lines[i])
                 if not t:
                     break
                 parts = t.group(3).rsplit(" ", 1)
@@ -528,13 +562,122 @@ def prompt_blocks(path):
     return [out[k] for k in sorted(out)]
 
 
+AUDIO_STAGES = {"ds_conv": "downsampler convs (3x3 s2)", "ds_lin": "downsampler 1x1 + lin_out",
+                "conv_in": "conv in_proj (768 -> 2304)", "qkv": "q||k||v (768 -> 1536)",
+                "conv_out": "out_proj + o_proj (768 -> 768)", "o_proj": "out_proj + o_proj (768 -> 768)",
+                "w13": "gate||up (768 -> 3584)", "w2": "down (1792 -> 768)", "conv": "short conv (3 taps)",
+                "attn_prep": "attention prep", "flash": "attention core (window 32)", "fold": "residual + norms",
+                "proj": "projector (LayerNorm, 768 -> 2048 -> 2048)"}
+
+
+def audio_work(n):
+    """group -> ({"bf16": FLOPs}, bytes) of one encode of an n-row clip (8 n frames; spec of the encoder: 128 mel bins,
+    256 channels, 17 LFM2 layers of 768 - 10 conv, 7 attention, 8 / 4 heads of 96, window 32 - gate||up 2 x 1792, the
+    projector 768 -> 2048 -> 2048)"""
+    H, C, M, L, LC, LA, I, P = 768, 256, 128, 17, 10, 7, 1792, 2048
+    T, t1, t2 = 8 * n, 4 * n, 2 * n
+    w = {}
+
+    def add(g, flops, by):
+        f, b = w.setdefault(AUDIO_STAGES[g], ({}, 0.0))
+        f["bf16"] = f.get("bf16", 0.0) + flops
+        w[AUDIO_STAGES[g]] = (f, b + by)
+
+    # conv_in: the mel map in, its 64 x 256 map out; conv_mid and conv_end: each map in, the next out (bf16)
+    add("ds_conv", 2 * 9 * C * (64 * t1 + 32 * t2 + 16 * n),
+        T * M * 2 + 64 * C * t1 * 2 + (64 * C * t1 + 32 * C * t2) * 2 + (32 * C * t2 + 16 * C * n) * 2)
+    for k, nout, rows in ((C, C, 32 * t2), (C, C, 16 * n), (16 * C, H, n)):   # lin_mid, lin_end, lin_out
+        add("ds_lin", 2 * rows * k * nout, k * nout * 2 + rows * (k * 2 + nout * 4) + rows * nout * (4 + 2))
+    for g, k, c, cnt, silu in (("conv_in", H, 3 * H, LC, False), ("qkv", H, 2 * H, LA, False),
+                               ("conv_out", H, H, LC, False), ("o_proj", H, H, LA, False),
+                               ("w13", H, 2 * I, L, True), ("w2", I, H, L, False)):
+        add(g, 2 * n * k * c * cnt, cnt * (k * c * 2 + n * k * 2 + n * (c if silu else c * 4)))
+    add("conv", 0.0, LC * n * (3 * H * 4 + H * 2))
+    add("attn_prep", 0.0, LA * n * (2 * H * 4 + H * 2 + 2 * (H // 2) * 2))
+    add("flash", 4 * 8 * 96 * span(n, 32) * LA, LA * n * (H * 2 + 2 * (H // 2) * 2 + H * 2))
+    add("fold", 0.0, 2 * L * n * H * (4 + 2 + 2 + 2 + 2))   # partial in, residual in and out, the norm's in and out
+    add("proj", 2 * n * (H * P + P * P),
+        n * H * 4 + (H * P + P * P) * 2 + n * (H * 2 + P * 4 + P * 4 + P * 2 + P * 2 + P * 4 + P * 4 + P * 2))
+    return w
+
+
+def audio_blocks(path):
+    """[{seconds, rows, wall (the unprofiled encode ms), launches, trace}], one an encoded clip length"""
+    lines = open(path).read().splitlines()
+    walls, out, i = {}, [], 0
+    while i < len(lines):
+        t = re.match(r"^\| (\d+) \| (\d+) \| [\d.]+ \| ([\d.]+) \|", lines[i])
+        if t:
+            walls[int(t.group(1))] = float(t.group(3))
+        if lines[i].startswith("  per-launch trace"):
+            each = {}
+            i += 1
+            while i < len(lines):
+                t = re.match(r"^\s{4}(\S+)\s+(\S+)\s+(\d+)\s+([\d.]+)$", lines[i])
+                if not t:
+                    break
+                each[(t.group(1), t.group(2))] = [int(t.group(3)), float(t.group(4))]
+                i += 1
+            m = re.match(r"^audio: (\d+) s, (\d+) rows in ([\d.]+) ms .*?(\d+) L0 launches", lines[i]) \
+                if i < len(lines) else None
+            if m:
+                s_ = int(m.group(1))
+                out.append(dict(seconds=s_, rows=int(m.group(2)), wall=walls.get(s_, float(m.group(3))),
+                                profiled=s_ not in walls, launches=int(m.group(4)), trace=each))
+            continue
+        i += 1
+    return out
+
+
+def audio(a):
+    peak = 32 * 2048 * a.ghz * 1e9
+    for blk in audio_blocks(a.profile):
+        n, wall = blk["rows"], blk["wall"]
+        w = audio_work(n)
+        us, cnt = defaultdict(float), defaultdict(int)
+        for (stage, entry), (nl, ms) in blk["trace"].items():
+            g = AUDIO_STAGES.get(stage, "other")
+            us[g] += ms
+            cnt[g] += nl
+        total = sum(us.values())
+        print(f"\n{a.profile} (d1-Omni-2B audio encoder, one card, bf16): a {blk['seconds']} s clip, {n} rows, encode "
+              f"wall {wall:.2f} ms ({'PROFILED' if blk['profiled'] else 'unprofiled'}); peaks bf16 {peak / 1e12:.1f} "
+              f"TFLOP/s, {a.gbs:g} GB/s")
+        print("| group | launches | GFLOP (dtype) | GB | compute floor ms | byte floor ms | floor ms | measured ms "
+              "| % of floor | share of wall |")
+        print("|---|---|---|---|---|---|---|---|---|---|")
+        fl_sum = 0.0
+        for g in list(dict.fromkeys(AUDIO_STAGES.values())) + sorted(set(us) - set(AUDIO_STAGES.values())):
+            if g not in us and g not in w:
+                continue
+            fs, by = w.get(g, ({}, 0.0))
+            cf = sum(fs.values()) / peak * 1000
+            bf = by / (a.gbs * 1e6)
+            floor = max(cf, bf)
+            fl_sum += floor
+            ms = us.get(g, 0.0)
+            gf = f"{sum(fs.values()) / 1e9:,.2f} bf16" if sum(fs.values()) else "-"
+            share = f"{floor / ms * 100:.0f} %" if ms else "-"
+            mark = " **under 30 %**" if ms and floor / ms < 0.3 else ""
+            print(f"| {g} | {cnt.get(g, 0)} | {gf} | {by / 1e9:.3f} | {cf:.3f} | {bf:.3f} | {floor:.3f} | {ms:.3f} "
+                  f"| {share}{mark} | {ms / wall * 100:.1f} % |")
+        nl = sum(cnt.values())
+        gap_floor, gaps = nl * a.launch_us / 1000, wall - total
+        print(f"| kernels (sum) | {nl} | | | | | {fl_sum:.3f} | {total:.3f} | {fl_sum / total * 100:.0f} % | "
+              f"{total / wall * 100:.1f} % |")
+        print(f"| launches, host gaps (wall - sum) | {nl} | | | | | {gap_floor:.3f} | {gaps:.3f} | "
+              f"{gap_floor / gaps * 100 if gaps > 0 else 100:.0f} % | {gaps / wall * 100:.1f} % |")
+        print(f"| wall | | | | | | {fl_sum + gap_floor:.3f} | {wall:.3f} | {(fl_sum + gap_floor) / wall * 100:.0f} % "
+              f"| {blk['seconds'] / (fl_sum + gap_floor) * 1000:,.0f} s of audio a second at the floor |")
+
+
 def prompt(a):
     peak = {"bf16": 32 * 2048 * a.ghz * 1e9, "int8": 2 * 32 * 2048 * a.ghz * 1e9}
     tps = {int(k): float(v) for k, v in (x.split("=") for x in a.tps.split(","))} if a.tps else {}
     mode = f"{'tp card' if a.tp else 'one card'}, {'l0-int8' if a.int8 else 'l0 (bf16)'}"
     if a.profile == "-":
         for n, r in sorted(tps.items()):
-            w = prompt_work(a.model, n, a.chunk, a.tp, a.int8)
+            w = prompt_work(a.model, n, a.chunk, a.tp, a.int8, a.routed_bits)
             fl = sum(max(sum(f / peak[d] for d, f in fs.items()), b / (a.gbs * 1e9)) for fs, b in w.values()) * 1000
             wall = n / r * 1000
             print(f"{a.model} {mode}, {n} ids: floor {fl:.1f} ms ({n / fl * 1000:,.0f} t/s) against {wall:.1f} ms "
@@ -543,7 +686,7 @@ def prompt(a):
     for blk in prompt_blocks(a.profile):
         n, chunk = blk["ids"], blk["chunk"]
         wall = n / tps[n] * 1000 if n in tps else blk["wall"]
-        w = prompt_work(a.model, n, chunk, a.tp, a.int8)
+        w = prompt_work(a.model, n, chunk, a.tp, a.int8, a.routed_bits)
         for ci, each in enumerate(blk["cards"]):
             if ci != a.device_n:
                 continue
@@ -585,11 +728,15 @@ def prompt(a):
                   f"| {n / (fl_sum + gap_floor) * 1000:,.0f} t/s at the floor |")
 
 
-def draft_bytes(entry, v):
-    """(group, bytes) of one drafter launch."""
+def draft_bytes(entry, v, reqs=None):
+    """(group, bytes) of one drafter launch; reqs: the requests the list drafts (its name's "N requests"), else the
+    variant's rings."""
     M = num(r"_M(\d+)", v) or num(r"_R(\d+)", v, 8)
     H = num(r"_H(\d+)", v, 2048)
-    if entry == "gemm_sm":
+    if entry == "gemm_sm_rowsum":   # the 2-bit head past 8 rows: its rows' sums a 64-k group, read before the pass
+        k = num(r"_K(\d+)", v)
+        return "candidate pass (2-bit head)", M * k * 2 + M * k // 64 * 4
+    if entry in ("gemm_sm", "gemm_sm_wide"):
         k, n, lay = num(r"_K(\d+)", v), num(r"_N(\d+)", v), num(r"_L(\d+)", v, 1)
         w = k * n * 288 / (16 * 64) if lay == 3 else k * n / 2 + k / 64 * n * 2
         b = w + M * k * 2 + M * n * 4
@@ -609,9 +756,18 @@ def draft_bytes(entry, v):
         return "rescore, top-16, selector", M * 16 * 8 * 2
     if entry in ("df_attn_part", "df_attn_reduce"):
         q, kv, d, r = num(r"Q(\d+)", v), num(r"KV(\d+)", v), num(r"_D(\d+)", v), num(r"_R(\d+)", v)
+        # the partials {m, l, acc[D]} fp32 a q head, ring block of P positions and row: written by the part, read again
+        # by the reduce
+        parts = q * (r // num(r"_P(\d+)", v, 64)) * M * (d + 2) * 4
         if entry == "df_attn_part":
-            return "attention + reduce", r * kv * d * 2 * 2 + M * (q + 2 * kv) * d * 4
-        return "attention + reduce", M * q * d * 4 * 2
+            # a request's own ring (its K and V, bf16): the batched forms (SEQS) bind four rings, eight at SEQS8 and M 64,
+            # sixteen at SEQS16
+            rings = 1
+            if "_SEQS" in v:
+                rings = 16 if v.endswith("_SEQS16") else 8 if v.endswith("_SEQS8") or M >= 64 else 4
+                rings = min(reqs, rings) if reqs else rings
+            return "attention + reduce", rings * r * kv * d * 2 * 2 + M * (q + 2 * kv) * d * 4 + parts
+        return "attention + reduce", M * q * d * 4 * 2 + parts
     if entry == "df_norm":
         return "norms", M * H * (4 + 4 + 2)
     if entry == "gemv_bf16":   # DSpine's code bridge (a ROWG build's M is its group's rows; the weights read once)
@@ -647,8 +803,9 @@ def draft(a):
     print("|---|---|---|---|---|---|---|")
     for name, ls in lists.items():
         us, by, n = defaultdict(float), defaultdict(float), defaultdict(int)
+        reqs = num(r"^(\d+) requests", name)
         for t, _, entry, v in ls:
-            g, b = draft_bytes(entry, v)
+            g, b = draft_bytes(entry, v, reqs)
             us[g] += float(t)
             by[g] += b
             n[g] += 1
@@ -689,24 +846,28 @@ def main():
                     help="a replayed list's launch with no work (measured 0.434-0.464 us)")
     ap.add_argument("--tp", action="store_true", help="Inkling: the profile is a tp card's (half the bytes)")
     ap.add_argument("--rows", type=int, help="the list size to read when the file holds several (default: the first)")
+    ap.add_argument("--requests", type=int, help="a several-requests row list: its requests (each its own K, V and state)")
     ap.add_argument("--prompt", action="store_true", help="the prompt pass's profile (B70_PREFILL_PROFILE=2)")
     ap.add_argument("--int8", action="store_true", help="--prompt: the run's --prefill-backend l0-int8")
     ap.add_argument("--tps", help="--prompt: the unprofiled run's rate a length, 4096=10235,32768=9521")
+    ap.add_argument("--routed-bits", type=int, default=4, choices=(3, 4),
+                    help="--prompt, qwen4_exp: the routed experts' bits (3: Flash-Next's int3 export)")
     ap.add_argument("--ghz", type=float, default=2.8, help="--prompt: the clock the matrix peak is taken at")
     ap.add_argument("--chunk", type=int, default=4096, help="--prompt with no profile: the chunk rows")
     ap.add_argument("--draft", action="store_true", help="the DFlash drafter's lists (qwen4_dflash_rounds --launches)")
+    ap.add_argument("--audio", action="store_true", help="--prompt: d1-Omni-2B's audio encoder (--audio-seconds runs)")
     a = ap.parse_args()
     if a.draft:
         return draft(a)
     if a.prompt:
         a.model = a.model if a.model in PROMPT else sys.exit(f"--prompt knows {sorted(PROMPT)}")
         a.device_n = int(a.device)
-        return prompt(a)
+        return audio(a) if a.audio else prompt(a)
     if a.model == "inkling-2-mini":
         return inkling(a)
     model = use_model(a.model)
-    global LIST, DEPTH
-    LIST, DEPTH = a.list, a.depth
+    global LIST, DEPTH, REQUESTS
+    LIST, DEPTH, REQUESTS = a.list, a.depth, a.requests or 0
     lines = open(a.profile).read().splitlines()
     rx = re.compile(r"^launch (\d+)-row\s+([\d.]+) us\s+d(\d+) (\S+) (\S+) (\S+)")
     launches = [m.groups() for m in map(rx.match, lines) if m]
@@ -732,12 +893,14 @@ def main():
     qsa_layers = {l[3] for l in mine if l[4] == "q4_qsa_attn"}
     attn_layers = {l[3] for l in mine if l[4] in ("attn_decode_v2", "attn_verify_dpas")}
     us, by, n = defaultdict(float), defaultdict(float), defaultdict(int)
-    link = 0.0   # the bytes that cross to the peer: the MoE's routed and shared halves, the mixer's sum
+    link = 0.0   # the bytes that cross to the peer: the MoE's routed and shared halves, the mixer's sum, a send's rows
     for _, t, _, layer, entry, v in mine:
         if entry == "q4_moe_finish_mail":
             link += rows * 2 * HIDDEN * a.moe_wire_bytes
         elif entry == "tp_sum":
             link += rows * HIDDEN * 4
+        elif entry == "tp_send":   # Qwen3.8-27B's send, a launch of its own: the rows' sums, bf16 on a _BF16 wire
+            link += rows * HIDDEN * (2 if v.endswith("_BF16") else 4)
         g, b = launch_bytes(entry, v, rows, tp, experts)
         if g == "linear":
             if layer == "--":

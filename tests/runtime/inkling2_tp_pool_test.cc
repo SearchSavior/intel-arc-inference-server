@@ -1,7 +1,8 @@
 // Several requests on the two tp cards' KV page pools: runtime::inkling2::TpEngine's pool form (4 requests sharing 16
 // pages a card, a request up to 16,384 positions), the golden prompts (code, chat, agentic):
 //   inkling2_tp_pool_test <snapshot> <golden dir> [kv8] [dflash=<DFlash 2 drafter>]
-//   T1  a request alone is today's tp engine: the code prompt and 24 plain steps in a one-request tp engine (loaded,
+//   T1  a request alone is the one-request tp engine: the code prompt and 24 plain steps in a one-request tp engine
+//   (loaded,
 //       run and freed first) and in request 2 of the pool's give the same ids; with the drafter, 6 one-submission
 //       rounds at K 3 the same.
 //   T2  the cards' page tables stay equal: after a prompt (pages taken), a shared page (share_page), a write into the
@@ -24,8 +25,17 @@
 //       0's next lone rounds its ids alone, then both in row steps with the batched draft (both cards' drafts equal).
 //   T5  a row step the pool cannot cover (one request's run takes the last free page, the next run needs one more):
 //       refused, both cards' pools and tables alike and every card on the request selected before.
-//   T4  a crossing that fails (one card's list left out) with several requests: every step fails until every
-//       request is reset, then a request runs the same ids as before.
+//   T4  a crossing that fails (one card's list left out) with several requests: every request is refused until its own
+//       reset, and one that was reset runs the same ids as before beside those still to reset.
+//   T10 request 0's prompt pass stopped by its hook at the first snapshot point, stored there (a cancelled request),
+//       beside request 1: request 1's ids stay its own, request 0 is refused until the restore, which needs no reset,
+//       and then gives the cold run's ids.
+//   inkling2_tp_pool_test <snapshot> <golden dir> [kv8] dflash8=<DFlash 2 drafter>: eight requests, the drafter's
+//   two groups of four -
+//   T9  the batched draft of all eight (a pass a group, both cards' drafts equal) against each request's own draft:
+//       its first draft its own, the candidates' logits within 1; then 8 rounds of all eight at K 1 (the 16-row step,
+//       a commit over both groups' rings), each request's ids against its rounds alone printed, and the draft check
+//       again from the state they left.
 // T2 also restores a snapshot into a shared page from below the restored position: the page becomes the request's own.
 // Two cards; no snapshot or golden prompts: SKIP (77).
 #include <algorithm>
@@ -41,6 +51,7 @@
 #include <vector>
 
 #include "check.h"
+#include "runtime/refuse_submit.h"
 #include "cli/slots_engine.h"
 #include "l0/context.h"
 #include "runtime/inkling2/inkling2_tp_engine.h"
@@ -72,11 +83,93 @@ void same_tables(Tp& e, const char* after) {
     CHECK(false);
   }
 }
+// T9: eight requests beside the drafter (its two groups)
+int eight(l0::Context& card0, l0::Context& card1, const loader::Inkling2Checkpoint& checkpoint,
+          const std::vector<std::vector<uint32_t>>& prompts, bool kv8) {
+  constexpr uint32_t kN = 8, chunk = 2048;
+  Tp e(card0, card1, checkpoint, runtime::PoolShape{kN, 32, kCap}, true, chunk, kv8);
+  CHECK(e.slots() == kN && e.batched_draft());
+  std::vector<uint32_t> next(kN);
+  for (uint32_t s = 0; s < kN; ++s) {
+    e.select(s);
+    e.reset();
+    next[s] = e.prefill(prompts[s], chunk);
+  }
+  const auto check_drafts = [&](const char* when) {
+    std::vector<Tp::DraftRun> runs;
+    for (const uint32_t s : {5u, 0u, 7u, 2u, 1u, 6u, 3u, 4u}) runs.push_back({s, next[s]});
+    e.draft_rows(runs);   // both cards' drafts equal, or it throws
+    constexpr size_t n = (ri::kRows - 1) * runtime::dflash::DFlashDraftOut::kTopK;
+    for (uint32_t s = 0; s < kN; ++s) {
+      e.select(s);
+      const auto& o = e.draft_out();
+      const std::vector<uint32_t> batched(o.ids, o.ids + ri::kRows - 1);
+      const auto* u = reinterpret_cast<const float*>(o.unary);
+      const std::vector<float> logits(u, u + n);
+      const auto own = e.propose(next[s], ri::kRows - 1);
+      uint32_t same = 0;
+      for (uint32_t j = 0; j < ri::kRows - 1; ++j) same += own[j] == batched[j];
+      const auto* w = reinterpret_cast<const float*>(e.draft_out().unary);
+      float worst = 0.f;
+      for (size_t i = 0; i < n; ++i) worst = std::max(worst, std::fabs(w[i] - logits[i]));
+      std::printf("T9 (%s): request %u: %u of 7 drafts its own draft's, the candidates' logits within %g\n", when, s,
+                  same, worst);
+      CHECK(own[0] == batched[0] && worst < 1.f);
+    }
+  };
+  check_drafts("after the prompts");
+  std::vector<std::vector<uint32_t>> together(kN);
+  for (uint32_t i = 0; i < 8; ++i) {
+    std::vector<Tp::DraftRun> draft;
+    for (uint32_t s = 0; s < kN; ++s) draft.push_back({s, next[s]});
+    e.draft_rows(draft);
+    std::vector<Tp::RowRun> runs;
+    for (uint32_t s = 0; s < kN; ++s) {
+      e.select(s);
+      runs.push_back(Tp::RowRun{s, {next[s], e.draft_out().ids[0]}});
+    }
+    const auto pred = e.verify_rows(runs);
+    for (uint32_t s = 0; s < kN; ++s) {
+      const uint32_t acc = runs[s].ids[1] == pred[2 * s] ? 2 : 1;
+      together[s].insert(together[s].end(), runs[s].ids.begin(), runs[s].ids.begin() + acc);
+      next[s] = pred[2 * s + acc - 1];
+      e.select(s);
+      e.commit(acc);
+    }
+  }
+  check_drafts("after the rounds");
+  for (uint32_t s = 0; s < kN; ++s) {
+    e.select(s);
+    e.reset();
+    uint32_t x = e.prefill(prompts[s], chunk);
+    std::vector<uint32_t> own;
+    while (own.size() < together[s].size()) {
+      const auto d = e.propose(x, 1);
+      const std::vector<uint32_t> rows{x, d[0]};
+      const auto pred = e.verify(rows);
+      const uint32_t acc = d[0] == pred[0] ? 2 : 1;
+      own.insert(own.end(), rows.begin(), rows.begin() + acc);
+      x = pred[acc - 1];
+      e.commit(acc);
+    }
+    size_t i = 0;
+    while (i < own.size() && i < together[s].size() && own[i] == together[s][i]) ++i;
+    std::printf("T9: 8 requests at K 1, request %u: %zu of %zu ids equal its rounds alone\n", s, i, own.size());
+  }
+  std::printf("inkling2_tp_pool_test OK (DFlash 2, eight requests, %s cache)\n", kv8 ? "int8" : "bf16");
+  return 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
   std::string drafter;
-  if (argc >= 4 && std::string_view(argv[argc - 1]).starts_with("dflash=")) drafter = argv[--argc] + 7;
+  bool eight_requests = false;
+  if (argc >= 4 && std::string_view(argv[argc - 1]).starts_with("dflash8=")) {
+    eight_requests = true;
+    drafter = argv[--argc] + 8;
+  } else if (argc >= 4 && std::string_view(argv[argc - 1]).starts_with("dflash=")) {
+    drafter = argv[--argc] + 7;
+  }
   CHECK(argc == 3 || (argc == 4 && std::string_view(argv[3]) == "kv8"));
   const bool kv8 = argc == 4;
   if (!std::filesystem::exists(argv[1]) || !std::filesystem::exists(std::string(argv[2]) + "/code.ids") ||
@@ -98,6 +191,15 @@ int main(int argc, char** argv) {
                                                    std::vector<uint32_t>(agentic.end() - 200, agentic.end())};
   l0::Context card0(0);
   l0::Context card1(card0, 1);
+  if (eight_requests) {   // eight distinct prompts: the golden ones and cuts of the agentic one
+    std::vector<std::vector<uint32_t>> p8;
+    for (uint32_t s = 0; s < 8; ++s) {
+      const auto& src = s % 3 == 0 ? code : s % 3 == 1 ? chat : agentic;
+      const size_t n = std::min<size_t>(src.size(), 600 + 150 * s);
+      p8.emplace_back(src.end() - n, src.end());
+    }
+    return eight(card0, card1, checkpoint, p8, kv8);
+  }
   const uint32_t chunk = 2048;   // the tp chunk below 8k prompts (TpEngine::chunk_rows)
   // T1: a request alone
   const auto plain = [](Tp& e, uint32_t next) {
@@ -164,6 +266,17 @@ int main(int argc, char** argv) {
     const uint32_t cap_pages = runtime::kv_pages(kCap);
     CHECK(t[2 * cap_pages] != t[0]);
     same_tables(e, "a restore into a shared page");
+    // request 0's snapshot with its copies beside a step of request 2 (TpEngine::snap_beside): the same bytes
+    std::vector<std::byte> s(state.size()), k(kv.size());
+    e.select(0);
+    e.snap_beside(true);
+    e.save_state(s.data());
+    e.save_kv(0, 3000, k.data());
+    e.snap_beside(false);
+    e.select(2);
+    (void)e.append(prompts[2][0]);
+    e.snap_beside_wait();
+    CHECK(s == state && k == kv);
     e.reset();
   }
   e.select(0);
@@ -461,16 +574,89 @@ int main(int argc, char** argv) {
     return false;
   };
   CHECK(throws([&] { (void)e.append(first); }));
-  e.reset();   // request 0 alone: request 1's state is lost too, the engine stays failed
-  CHECK(throws([&] { (void)e.prefill(code, chunk); }));
+  CHECK(throws([&] { (void)e.append(first); }));
+  e.reset();   // request 0 alone: it runs again, request 1's state is lost until its own reset
+  CHECK(clean_run() == clean);
   e.select(1);
+  CHECK(throws([&] { (void)e.append(first); }));
+  e.reset();
+  e.select(0);
   e.reset();
   for (uint32_t s = 2; s < 4; ++s) {
     e.select(s);
     e.reset();
   }
   CHECK(clean_run() == clean);
-  std::puts("T4: a failed crossing fails every step until every request is reset; then the same ids as before");
+  for (int r = 0; r < 2; ++r) {   // the same after one card's submit is refused by the driver
+    for (uint32_t s = 0; s < 4; ++s) {
+      e.select(s);
+      e.reset();
+    }
+    e.select(0);
+    const uint32_t x = e.prefill(code, chunk);
+    CHECK(submit_refused(r ? "a step on card 1" : "a step on card 0", r == 0, r == 1, [&] { (void)e.append(x); }));
+    CHECK(throws([&] { (void)e.append(x); }));
+    for (uint32_t s = 0; s < 4; ++s) {
+      e.select(s);
+      e.reset();
+    }
+    CHECK(clean_run() == clean);
+  }
+  std::puts("T4: a failed crossing refuses every request until its own reset; then the same ids as before");
+
+  // T10: a prompt pass its hook stopped: a restore goes on with no reset between
+  for (uint32_t s = 0; s < 4; ++s) {
+    e.select(s);
+    e.reset();
+  }
+  {
+    const std::vector<uint32_t> p(agentic.begin(), agentic.begin() + 5000);
+    const auto steps = [&](uint32_t id) {   // the selected request's next ids from `id`
+      std::vector<uint32_t> out{id};
+      for (uint32_t i = 0; i < 8; ++i) out.push_back(e.append(out.back()));
+      return out;
+    };
+    e.select(1);
+    const uint32_t x1 = e.prefill(chat, chunk);
+    std::vector<std::byte> state1(e.state_bytes());
+    e.save_state(state1.data());
+    const auto want1 = steps(x1);
+    const auto rewind1 = [&] {   // request 1 at its prompt's end again: its state alone, its KV rows are on the cards
+      e.select(1);
+      e.load_state(state1.data(), uint32_t(chat.size()));
+    };
+    e.select(0);
+    const uint32_t x0 = e.prefill(p, chunk);
+    const auto want0 = steps(x0);
+    e.reset();
+    rewind1();
+    uint32_t at = 0;
+    std::vector<std::byte> state0(e.state_bytes()), kv0;
+    e.select(0);
+    e.set_block_hook([&](uint32_t end, bool) {
+      at = end;
+      e.save_state(state0.data());
+      kv0.resize(e.kv_bytes(end));
+      e.save_kv(0, end, kv0.data());
+      throw std::runtime_error("cancelled");
+    });
+    CHECK(throws([&] { (void)e.prefill(p, chunk); }));
+    e.set_block_hook({});
+    CHECK(at > 0 && at < p.size());
+    const auto retry0 = [&] {
+      e.select(0);
+      e.load_state(state0.data(), at);
+      e.load_kv(0, at, kv0.data());
+      CHECK(e.prefill(std::vector<uint32_t>(p.begin() + at, p.end()), chunk) == x0);
+      CHECK(steps(x0) == want0);
+    };
+    CHECK(throws([&] { (void)e.append(x0); }));
+    e.select(1);
+    CHECK(steps(x1) == want1);
+    retry0();
+    same_tables(e, "the restore after a stopped prompt pass");
+  }
+  std::puts("T10: a prompt pass its hook stopped: its restore gives the same ids, the request beside it keeps its own");
   std::puts("inkling2_tp_pool_test OK");
   return 0;
 }

@@ -25,23 +25,41 @@ inline constexpr uint32_t kPfQ4MaxRows = 384, kPfQ4SiluMaxRows = 320;
 // work-groups up to 1024 rows, each walking a whole tile, so a short chunk paid a full chunk's
 // GEMM time; the small tiles spread the rows that exist over every core. Bit-identical output
 // (the same DPAS chain per accumulator), so the choice is speed only - tools/probe/
-// probe_small_chunk.cc's measurement on Qwen3.8's linears.
+// probe_small_chunk.cc's measurement on Qwen3.8's linears. `max_rows` lowers the cut for a caller whose
+// pf_gemm wins sooner (LFM3's bf16 linears over their whole N).
 struct PfSmallTile {
   uint32_t na, nb, sn;
   uint32_t rows() const { return 8 * na; }         // the rows a sub-group (and a work-group) owns
   uint32_t cols() const { return 16 * nb * sn; }   // the columns a work-group owns
 };
-const PfSmallTile* pf_small_tile(uint32_t M);
+const PfSmallTile* pf_small_tile(uint32_t M, uint32_t max_rows = kPfSmallMaxRows)
+  pre(max_rows <= kPfSmallMaxRows);
 
 // The pf_gemm_q4 tile (src/kernels/prefill/pf_gemm_q4.cl) an int4 linear of M rows
 // runs as - pf_gemm_small reading the int4 words and converting them in registers, one launch over
 // the weight's whole N, no bf16 slab - or null: the slab walk (pf_dequant_slab, then gemm_l0, per
 // 1024 columns). `silu`: gate||up's fused epilogue (paired atoms, NB even, or paired NB1
-// sub-groups exchanging gate bf16 through SLM at 193-320 rows). The slab's dequant is ~110 ms
-// a Qwen3.8 chunk whatever the rows; the fused kernel converts each weight once per row tile,
+// sub-groups exchanging gate bf16 through SLM at 193-320 rows). The slab's dequant costs the same
+// whatever the rows; the fused kernel converts each weight once per row tile,
 // so it wins for few rows only. Bit-identical to the slab walk (the same conversion, the same
 // DPAS chain per accumulator), so the choice is speed only - tools/probe/probe_fused_small.cc.
-const PfSmallTile* pf_q4_tile(uint32_t M, bool silu);
+inline const PfSmallTile* pf_q4_tile(uint32_t M, bool silu) {
+  // The plain linears take A4_B1_S1 to 32 rows and A8_B1_S2 to 384 (a 64-row
+  // tile a sub-group: the conversion repeats once per 64 rows),
+  // gate||up's SiLU form A1_B2_S4 to 8 rows and A4_B2_S1 to 192.
+  static constexpr PfSmallTile kPlainTo32{4, 1, 1}, kPlain{8, 1, 2}, kSiluTo8{1, 2, 4}, kSilu{4, 2, 1};
+  // 193-320 rows: paired A8_B1_S4 sub-groups exchange gate bf16 in
+  // SLM, then up folds SiLU into the output, all in one launch, bitwise.
+  static constexpr PfSmallTile kSiluSlm{8, 1, 4};
+  if (M == 0) return nullptr;
+  if (silu) {
+    if (M > kPfQ4SiluMaxRows) return nullptr;
+    if (M > 192) return &kSiluSlm;
+    return M <= 8 ? &kSiluTo8 : &kSilu;
+  }
+  if (M > kPfQ4MaxRows) return nullptr;
+  return M <= 32 ? &kPlainTo32 : &kPlain;
+}
 
 // One int4 linear through pf_gemm_q4 at tile `t`: C [pad(M, 8 NA)][N] (fp32 at pitch ldc, or
 // with `silu` bf16 x [..][N / 2] at pitch ldc = ldx) = A [M][K] (pitch lda) x the weight
@@ -73,8 +91,10 @@ void gemm_q4(Context& cx, KernelCache& kc, const PfSmallTile& t, uint32_t layout
 // the same tiles, bit-identical; linear_l0's walk takes it for chunks wider than 2048 rows.
 // `bf16_c`: C holds bf16 (rne of each fp32 sum; `ldc` in bf16 elements) - pf_gemm_T0_B16, an untransposed
 // L = 1 problem of more than kPfSmallMaxRows rows only (Qwen3.8's qkv||z, linear_l0's `bf16_out`).
+// `small_max`: pf_small_tile's `max_rows`.
 void gemm_l0(Context& cx, KernelCache& kc, const GemmBatch& b, const uint16_t* A,
-             const uint16_t* B, float* C, bool transB, bool raster = false, bool bf16_c = false)
+             const uint16_t* B, float* C, bool transB, bool raster = false, bool bf16_c = false,
+             uint32_t small_max = kPfSmallMaxRows)
   pre(b.M > 0 && b.N > 0 && b.L > 0)
   pre(!bf16_c || (!transB && b.L == 1 && b.M > kPfSmallMaxRows))
   pre(!(raster && transB))   // the N-fastest order is built untransposed only
@@ -82,15 +102,17 @@ void gemm_l0(Context& cx, KernelCache& kc, const GemmBatch& b, const uint16_t* A
   pre(b.lda >= b.K)
   pre((b.lda * 2) % 16 == 0 && (b.ldb * 2) % 16 == 0 && (b.ldc * (bf16_c ? 2 : 4)) % 16 == 0);   // 16-byte pitches
 
-// Parity program S2(a): the same GEMM with `pf_silu_mul`'s chain fused into the
+// The same GEMM with `pf_silu_mul`'s chain fused into the
 // epilogue. `b` describes ONE 1024-column slab of gate||up (L = 1, B is [K][N]),
 // `X` is the x row base for that slab -- x + n0/2, since a 32-column gate||up
 // block becomes 16 x columns -- and `ldx` is the whole x row pitch (17408), NOT
 // the slab's. `b.ldc` is ignored: no fp32 C exists. The slab's GLOBAL column
 // base must be a multiple of 32 or the gate/up parity the kernel assumes flips;
-// `linear_l0_silu` is the only caller and walks 1024-column slabs. `raster` as gemm_l0's.
+// `linear_l0_silu` walks 1024-column slabs; LFM3 passes gate||up's whole N in one. `raster` and `small_max` as
+// gemm_l0's.
 void gemm_l0_silu(Context& cx, KernelCache& kc, const GemmBatch& b, const uint16_t* A,
-                  const uint16_t* B, uint16_t* X, uint32_t ldx, bool raster = false)
+                  const uint16_t* B, uint16_t* X, uint32_t ldx, bool raster = false,
+                  uint32_t small_max = kPfSmallMaxRows)
   pre(b.M > 0 && b.N > 0)
   pre(b.L == 1)   // one gate||up slab
   pre(b.K >= 32 && b.K % 32 == 0)

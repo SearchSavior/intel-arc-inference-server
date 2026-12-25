@@ -45,7 +45,7 @@ struct DFlashBuffers {
   DFlashSizes sz;
   // shared memory; `host_copies`: device memory, and the host reads and writes dctl_host / out_host - every list the
   // capture builds copies the host's control block in before its first launch and both blocks back after its last,
-  // so no page the host touches migrates between lists (Flash-Next tp: ~0.6 ms a step for the target's Control).
+  // so no page the host touches migrates between lists.
   l0::Mem dctl, out;
   bool host_copies = false;
   [[=gs::Outside("host memory: the host's copies of the control block and readback")]] std::unique_ptr<l0::Mem> dctl_host;
@@ -55,8 +55,7 @@ struct DFlashBuffers {
   std::unique_ptr<l0::Mem> rowsum;               // the candidate head past 8 head rows
   std::unique_ptr<l0::Mem> ds_raw, ds_packed, ds_rms, ds_base, ds_tree;   // DSpine only
   // host_candidates: cand, unary and ds_base stay in device memory; a TP half's draft list copies them here after its
-  // last launch and its tail copies them back before its first, so the host's merge touches no shared page (in shared
-  // memory the merge's reads and writes migrated them: 0.31 ms a round, Qwen3.8 tp DSpine at K 15)
+  // last launch and its tail copies them back before its first, so the host's merge touches no shared page
   [[=gs::Outside("host memory: the host's copies of the candidates the TP merge reads and writes")]]
   std::unique_ptr<l0::Mem> cand_host, unary_host, ds_base_host;
 
@@ -72,13 +71,17 @@ struct DFlashBuffers {
   };
   Session session(uint32_t s);
   void zero_session(l0::CmdList& imm, uint32_t s);
-  // the batched draft's row table (shared, uint [M + 8 kSeqs] for the list's M rows, room for kSeqsRows:
+  // the batched draft's row table (uint [M + 8 blocks] for the list's M rows, room for the widest list: rows_sizes;
   // per row its slot or 0xFFFFFFFF, then per slot row0, rows, pos, K, anchor, temperature bits, seed lo, seed hi -
   // df_prep.cl's SEQS) - with sessions only.
   std::unique_ptr<l0::Mem> seqs;
   // the row lists' taps (every row's, [kM][taps][hidden] bf16 as `taps`) and the rows projection's table
   // (`seqs`' layout: per slot row0, its committed rows, its first position) - with sessions only.
   std::unique_ptr<l0::Mem> rows_taps, proj_seqs;
+  // The host writes the two tables here and every list that reads one copies it in before its first launch, so no
+  // shared page migrates between the host's write and the card's read (90 us a table).
+  [[=gs::Outside("host memory: the host's images of the batched lists' row tables")]]
+  std::unique_ptr<l0::Mem> seqs_host, proj_seqs_host;
 
   DFlashCtl* ctl() const { return (dctl_host ? *dctl_host : dctl).as<DFlashCtl>(); }
   const DFlashDraftOut* readback() const { return (out_host ? *out_host : out).as<DFlashDraftOut>(); }

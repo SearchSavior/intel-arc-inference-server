@@ -1,7 +1,7 @@
 THIRD-PARTY NOTICES
 
-The engine's own code is under AGPL-3.0-only OR LicenseRef-Commercial (see LICENSING.md). The components below
-come from other projects and keep their own licenses. This list is what the released Docker image and Linux
+The engine's own code is under AGPL-3.0-only OR LicenseRef-Commercial (see LICENSING.md); the official builds also
+hold additional proprietary components (section 6). The components in sections 1 to 4 come from other projects and keep their own licenses. This list is what the released Docker image and Linux
 tarball (version 1.2.3) bundle or load, as inspected on the build machine. It is not legal advice.
 
 Where a license is marked "unverified", the author has not checked it against the shipped package.
@@ -56,12 +56,24 @@ Where a license is marked "unverified", the author has not checked it against th
    nlohmann/json MIT   https://github.com/nlohmann/json
    minja         MIT   https://github.com/google/minja (with local patches, listed in third_party/VERSIONS)
    stb_image     MIT or public domain (the user's choice)   https://github.com/nothings/stb (with two local fixes, listed in third_party/VERSIONS)
+   dr_mp3, dr_flac   public domain or MIT No Attribution (the user's choice)   https://github.com/mackron/dr_libs
 
    Each keeps its copyright and license notice in its source header under third_party/.
 
+   SLEEF         BSL-1.0   https://github.com/shibatch/sleef
+     Copyright Naoki Shibata and contributors 2010 - 2025.
+     Not in third_party/: the function exp_torch, in the programs and the device kernels, follows SLEEF's single
+     precision exp (xexpf). The license text is LICENSES/BSL-1.0.txt in the repository.
+
 5. The project's own code
 
-   The compiled device kernels in kernels/ are built from this project's own OpenCL C sources and carry the
-   project's license, not a third-party one.
+   The programs and the compiled files built from this project's public sources carry the project's license, not a
+   third-party one.
+
+6. Additional proprietary components (official Docker image and tarball)
+
+   Compiled components of the copyright holder whose source is not published. Free to use as part of an official
+   build: LICENSES/LicenseRef-Proprietary-Components.txt, shipped as LicenseRef-Proprietary-Components.txt beside
+   this file.
 
 Model weights are not part of the image or the tarball and carry the licenses of their publishers.

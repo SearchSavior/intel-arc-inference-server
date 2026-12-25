@@ -223,7 +223,7 @@ def text_config(snapshot: str, layers: int | None = None, experts: str = DEFAULT
         tc.num_experts, tc.num_experts_per_tok, tc.moe_intermediate_size, tc.norm_topk_prob = 0, 0, 0, True
     if tc.tie_word_embeddings:
         die("tie_word_embeddings is true; the family ships a separate lm_head")
-    tc._attn_implementation = "eager"          # fp32 softmax over the masked row: the contract (doc 03)
+    tc._attn_implementation = "eager"          # fp32 softmax over the masked row: the contract
     # the dense model has no experts: transformers refuses an experts implementation on its class (None: its default)
     tc._experts_implementation = None if tc.q4_dense else experts
     tc.dtype = dtype
@@ -268,7 +268,7 @@ def expected_names(tc, form: str, mtp: bool = True, head_q: bool = False, mtp_q:
               per-expert `.weight` experts (open)
       "tiny"  qikp/tiny-random-...: `model.layers.*` prefix, per-expert `.weight` experts
     `mtp` adds the head's `mtp.*` (the original's and ours; the tiny has none). export
-    (tools/quantize/quantize_qwen4exp.sh): "ours" with `head_q` (`lm_head` int4) and `mtp_q` (the MTP head's
+    (the quantizer repo's tools/quantize/quantize_qwen4exp.sh): "ours" with `head_q` (`lm_head` int4) and `mtp_q` (the MTP head's
     routed experts int4, the rest of the head bf16)."""
     if form not in ("bf16", "ours", "tiny"):
         raise ValueError(form)
@@ -386,8 +386,8 @@ class Ckpt:
         e, s = self._hdr[fn][k], self._hdr[fn]["__start__"]
         dt = {"BF16": np.uint16, "F16": np.float16, "F32": np.float32, "I8": np.int8, "I64": np.int64}[e["dtype"]]
         a, b = e["data_offsets"]
-        # One map per FILE, the tensor a view into it: mmap.mmap dups the descriptor, so a map per tensor held one
-        # open file per PLE shard and the test process ran out (r30.host: EMFILE after a few port models).
+        # One map per FILE, the tensor a view into it: mmap.mmap dups the descriptor, so a map per tensor would hold one
+        # open file per PLE shard and run the process out of descriptors.
         if fn not in self._maps:
             self._maps[fn] = np.memmap(os.path.join(self.dir, fn), dtype=np.uint8, mode="r")
         return self._maps[fn][s + a:s + b].view(dt).reshape(tuple(e["shape"])), e["dtype"]
@@ -408,11 +408,17 @@ def _cast(t: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
 def _dequant(ck: Ckpt, base: str, checked: set, dtype=torch.bfloat16, device=None) -> torch.Tensor:
     """`base`.{qweight, scales, qzeros} -> the nn.Linear weight [N][K] bf16: bf16(float(q - 8) x float(scale)),
     the group size from the scales' shape (64). qzeros must be the sym constant. fp32 on `device`: the int4 bytes are
-    moved and widened there (the product is exact in fp32, so every device computes the same weight)."""
+    moved and widened there (the product is exact in fp32, so every device computes the same weight). An int8 linear
+    (the W8A16 export: qzeros four codes a word, 0x7F7F7F7F) is (q - 128) x scale through _dequant_bits."""
     qw, sc = ck.get(base + ".qweight"), ck.get(base + ".scales")
+    qz = ck.get(base + ".qzeros")
+    if qz.shape[1] * 4 == sc.shape[1]:
+        if base not in checked and not bool((qz == 0x7F7F7F7F).all()):
+            die(f"{base}.qzeros is not 0x7F7F7F7F: not symmetric int8 (the engine's rule is (q - 128) x scale)")
+        checked.add(base)
+        return _cast(_dequant_bits(ck, base, 8, torch.float32, device), dtype)
     g = qw.shape[0] * 8 // sc.shape[0]
     if base not in checked:
-        qz = ck.get(base + ".qzeros")
         if not bool((qz == 0x77777777).all()):
             die(f"{base}.qzeros is not 0x77777777: not symmetric int4 (the engine's rule is (q - 8) x scale)")
     if dtype == torch.float32:
@@ -561,7 +567,7 @@ class LazyExperts:
             else:
                 rot = (self.qc.get("expert_rotation") or {})
                 block = rot.get("block", 128) if rot.get("type") == "hadamard" else 0
-                if bits != 4 and rot.get("type") != "hadamard":
+                if bits == 3 and rot.get("type") != "hadamard":
                     die(f"{base}: bits {bits} without an expert_rotation the reference reads")
                 def wq(s):
                     W = _dequant_bits(ck, f"{b}{e}.{s}", bits, torch.float32, self.device)
@@ -1500,6 +1506,26 @@ def cmd_run(a) -> None:
     print(f"wall {time.time() - t0:.1f}s, peak RSS {rss:.1f} GiB{peak}, prefetch wait {pf.seconds:.1f}s")
 
 
+def attention_in_row_groups(rows: int):
+    """transformers' eager attention with its query rows taken `rows` at a time: each row's scores, softmax and
+    output are the same ops over the same keys, but the [heads][q][kv] weights never exceed `rows` rows (at 131k
+    positions a 1024-row chunk's are 8.6 GB a tensor and run the card out of memory past ~61k)."""
+    m = mq()
+
+    def attn(module, query, key, value, attention_mask, scaling, dropout=0.0, **kw):
+        k = m.repeat_kv(key, module.num_key_value_groups).transpose(2, 3)
+        v = m.repeat_kv(value, module.num_key_value_groups)
+        out = []
+        for r in range(0, query.shape[2], rows):
+            w = torch.matmul(query[:, :, r:r + rows], k) * scaling
+            if attention_mask is not None:
+                w = w + (attention_mask[:, :, r:r + rows] if attention_mask.shape[2] > 1 else attention_mask)
+            w = F.softmax(w, dim=-1, dtype=torch.float32).to(query.dtype)
+            out.append(torch.matmul(w, v))
+        return torch.cat(out, 2).transpose(1, 2).contiguous(), None
+    return attn
+
+
 def cmd_forced(a) -> None:
     """Every forced context <k>.prompt.ids + <k>.force.ids of --dir without <k>.golden.safetensors in --out, in ONE
     layer-major pass (layer_major: each layer's weights are read and materialised once for all the contexts; a
@@ -1547,6 +1573,8 @@ def cmd_forced(a) -> None:
         print(f"bf16 from the original: {' '.join(a.bf16)}")
     model, pf, lazy = build_streamed(a.snapshot, tc, ple, expert_override=a.expert_override, device=dev,
                                      bf16_from=a.bf16_from, bf16_groups=groups, hc8=a.hc == "int8")
+    if a.attn_rows:
+        mq().eager_attention_forward = attention_in_row_groups(a.attn_rows)
     if a.lm_head == "int8":
         with torch.no_grad():
             model.lm_head.weight = torch.nn.Parameter(
@@ -1554,7 +1582,7 @@ def cmd_forced(a) -> None:
     seqs = {k: ids + force for k, ids, force in jobs}
     T = {k: len(ids) for k, ids, _ in jobs}
     chunk = {k: auto_chunk(len(q), a.chunk) or len(q) for k, q in seqs.items()}
-    rec = Recorder(model, tc, act_from=dict(T), want_scores=True)
+    rec = Recorder(model, tc, act_from=dict(T), want_scores=not a.no_scores)
     step_many = layer_major(model, pf, rec)
     state = {k: {} for k in seqs}
     rows = {k: [] for k in seqs}
@@ -1586,8 +1614,15 @@ def cmd_forced(a) -> None:
                         nll[k][lo:hi] = -torch.log_softmax(lf[: hi - lo], -1).gather(-1, ids_t[lo + 1:hi + 1, None])[:, 0]
                     if ra + lf.shape[0] > T[k] - 1:
                         rows[k].append(lf[max(0, T[k] - 1 - ra):].clone())
+        mem = ""
+        if dev.type == "xpu":
+            # the caches grow by a chunk each pass, so the allocator's freed blocks never fit the next, larger
+            # tensors: kept, they fill the card by ~58k positions and a driver allocation fails (error 40)
+            mem = (f", device {torch.xpu.memory_allocated(dev) / 2**30:.1f} GiB in use, "
+                   f"{torch.xpu.memory_reserved(dev) / 2**30:.1f} reserved")
+            torch.xpu.empty_cache()
         print(f"pass {n + 1}/{passes}: {len(items)} contexts, {sum(len(i[0]) for i in items)} ids, "
-              f"{time.time() - t1:.1f}s ({lazy.filled - filled} expert dequants)", flush=True)
+              f"{time.time() - t1:.1f}s ({lazy.filled - filled} expert dequants){mem}", flush=True)
     rec.remove()
     os.makedirs(a.out, exist_ok=True)
     for k, ids, force in jobs:
@@ -1810,7 +1845,7 @@ def cmd_ppl(a) -> None:
 
 # ------------------------------------------------------------------------------------------------
 # kv8: the int8 KV cache's error on this model - Qwen3.8's method
-# (docs/probes/probe-int8-kv-qwen38-2026-10-06.md, kv_int8_probe.py): one teacher-forced forward per arm over the same
+# (kv_int8_probe.py): one teacher-forced forward per arm over the same
 # ids, every arm's logits against the bf16-KV arm's, row by row. Arms (the QSA layers' attention, eager_attention_forward
 # patched; the indexer's compressed keys are untouched in every arm):
 #   bf16     the reference's own eager attention (the reference arm)
@@ -2232,6 +2267,10 @@ def build_parser() -> argparse.ArgumentParser:
     fo.add_argument("--bf16", action="append", default=[], metavar="GROUP[:A-B]",
                     help="an int4 export's group (shared, routed, qsa, gdn, all) in layers A..B read bf16 from --bf16-from")
     fo.add_argument("--bf16-from", help="the bf16 original snapshot for --bf16")
+    fo.add_argument("--attn-rows", type=int, default=0,
+                    help="the QSA layers' eager attention this many query rows at a time (0: the whole chunk)")
+    fo.add_argument("--no-scores", action="store_true",
+                    help="no qsa.score / route.top rows: their host copy grows with the square of the context (~86 GB at 131k, 44 GB at 55k)")
     im = sub.add_parser("image")
     common(im)
     im.add_argument("--image", action="append", required=True, help="an image file; every one is in the one request")

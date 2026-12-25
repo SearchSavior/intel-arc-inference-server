@@ -436,8 +436,13 @@ uint32_t prefill_int8_max_k(const model::ModelDesc& desc) {
   return int8_padded_k(desc.intermediate);
 }
 
+bool prefill_gdn_bundle(const model::ModelDesc& desc) {
+  const bool one = desc.gdn_k_heads == kernels::kRefGdnKHeads && desc.gdn_v_heads == kernels::kRefGdnVHeads;
+  return one || (desc.gdn_k_heads * 2 == kernels::kRefGdnKHeads && desc.gdn_v_heads * 2 == kernels::kRefGdnVHeads);
+}
+
 bool prefill_ab_on_gemm(const model::ModelDesc& desc) {
-  return desc.gdn_k_heads == kernels::kRefGdnKHeads && desc.gdn_v_heads == kernels::kRefGdnVHeads;
+  return prefill_gdn_bundle(desc);
 }
 
 size_t route_slab_bytes(const model::ModelDesc& desc, uint32_t first, uint32_t last) {

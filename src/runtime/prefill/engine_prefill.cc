@@ -96,8 +96,7 @@ std::string Engine::memory_line() const {
 }
 
 void Engine::prepare_prefill() {
-  // Both allocations are lazy, so a decode-only Engine's device
-  // residency is byte-identical to what it was before the buffer split.
+  // Both allocations are lazy: a decode-only Engine holds neither.
   // every per-chunk buffer at the session's chunk cap (checked against the model).
   const uint32_t cap = prefill_chunk_cap();
   check_prefill_chunk_cap(*model_.desc, cap);
@@ -272,7 +271,8 @@ void Engine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     }
   } snap_drain{*this};
   uint32_t C = 0;
-  const bool grid = prefill::prefill_grid(backend);   // the grid point only where its tail rounds as a cold run
+  // the grid point only where its tail rounds as a cold run, and only near a prompt's end
+  const bool grid = prefill::prefill_grid(backend) && !prefill_part_;
   for (size_t off = 0; off < ids.size(); off += C) {
     C = prefill_chunk_rows(base + uint32_t(off), ids.size() - off, chunk, hooked, kBlock, /*wide_stride=*/true,
                            /*tail=*/0, grid);

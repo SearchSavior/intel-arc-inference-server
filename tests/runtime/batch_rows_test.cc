@@ -27,7 +27,7 @@ using runtime::SlotSpec;
 constexpr size_t kLmBf16 = 2542796800ull, kLmInt8 = 1271398400ull + 993280ull;
 constexpr size_t kQwenInt8Weights = 18086971392ull - 4194304ull - kLmBf16 + kLmInt8;   // 16,812,371,968
 constexpr size_t kMtpWeights = 424673280ull * 2 + 5ull * 5120 * 4 + 2048;               // 849,451,008
-// 32.53 GB, the 1 GB reserve.
+// 32.53 GB less the default reserve.
 constexpr size_t kBudget = 32530000000ull - size_t(runtime::kDefaultReserveGb * 1e9);
 constexpr double kGB = 1e9;
 
@@ -139,27 +139,30 @@ void check_memory() {
   const auto mk = runtime::main_and_short;
   const runtime::BatchMemory qd = runtime::batch_memory(q, mk(4, 131072, 32768, true), KvCache::Int8, kQwenInt8Weights, kMtpWeights);
   print("Qwen3.8 1 x 131072 + 3 x 32768, MTP (decided)", qd);
-  // 2026-10-27: the prefill default is l0 (the rows were priced for l0-int8): the shared scratch loses
-  // Int8State and keeps the slab, 0.087 GB less on Qwen3.8 than those rows.
-  // The first int8 prefill sizing adds one layer's unscaled bf16 K/V temporary at the longest slot's capacity.
+  // The prefill default is l0: the shared scratch holds the slab and no Int8State.
+  // The int8 prefill sizing holds one layer's unscaled bf16 K/V temporary at the longest slot's capacity.
   // MTP buffers on one sequence (MtpDims::sizes: gdn_pend_'s two parities, 2 x 51.5 MB, and hh at 65
   // rows, +0.5 MB) and the a||b dense GEMM's B slabs (route_slab_bytes: 48 x 5120 x 256 bf16, 125.8 MB) with its
   // pitch-256 output rows (+1 MB) add 0.230 GB to 0.808.
-  // Every MTP slot then held 4 GDN states; it holds one (its lists keep the rows pending: 12 states less at 4 slots),
+  // An MTP slot holds one GDN state (its lists keep the rows pending: 12 states less than 4 a slot at 4 slots),
   // and the shared scratch one snapshot staging (EngineSizes::snap_stage, 0.182 GB).
   const double raw128 = gb(size_t{131072} * 4 * 256 * 2 * 2);
   const double states12 = gb(size_t{12} * 150994944);
   const double stage = gb(runtime::EngineDims::sizes(q, KvCache::Int8, 1, true, false).snap_stage);
+  // The split flash's partials at the longest slot (PrefillScratchSizes::pf_split): every 2048-key span of the slot,
+  // 24 q-heads x 128 rows x 258 floats each - 0.203 GB at 131072, 0.101 GB at 65536.
+  const auto split = [](uint32_t len) { return gb(size_t{(len - 1) / 2048 + 1} * 24 * 128 * 258 * 4); };
   CHECK_NEAR(gb(qd.weights), 17.70, 0.015);
-  CHECK_NEAR(gb(qd.scratch), 1.038 + stage + raw128, 0.015);   // the decode scratch at 16 rows
-  CHECK_NEAR(gb(qd.total()), 29.323 - states12 + stage + raw128, 0.015);
-  // The spare rows are priced against the 1 GB reserve (runtime::kDefaultReserveGb, 1.5 GB before): 0.5 GB more
-  // spare than at the 1.5 GB reserve's 1.707 and 0.574; the layouts themselves are unchanged.
-  CHECK_NEAR((double(kBudget) - double(qd.total())) / kGB, 2.207 + states12 - stage - raw128, 0.015);
+  CHECK_NEAR(gb(qd.scratch), 1.038 + stage + raw128 + split(131072), 0.015);   // the decode scratch at 16 rows
+  CHECK_NEAR(gb(qd.total()), 29.323 - states12 + stage + raw128 + split(131072), 0.015);
+  // The spare rows: what the layouts leave of the card, less the reserve.
+  CHECK_NEAR((double(kBudget) - double(qd.total())) / kGB,
+             3.207 - runtime::kDefaultReserveGb + states12 - stage - raw128 - split(131072), 0.015);
   const runtime::BatchMemory q4 = runtime::batch_memory(q, mk(4, 65536, 65536, true), KvCache::Int8, kQwenInt8Weights, kMtpWeights);
   print("Qwen3.8 4 x 65536, MTP", q4);
   CHECK_NEAR((double(kBudget) - double(q4.total())) / kGB,
-             1.074 + states12 - stage - gb(size_t{65536} * 4 * 256 * 2 * 2), 0.015);
+             2.074 - runtime::kDefaultReserveGb + states12 - stage - gb(size_t{65536} * 4 * 256 * 2 * 2) -
+                 split(65536), 0.015);
   print("Qwen3.8 1 x 131072 + 3 x 32768, MTP, bf16 KV",
         runtime::batch_memory(q, mk(4, 131072, 32768, true), KvCache::Bf16, kQwenInt8Weights, kMtpWeights));
   print("Qwen3.8 1 x 131072 (today's engine), MTP",

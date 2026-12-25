@@ -80,7 +80,7 @@ struct Qwen4ExpTpEngine::Card {
   mutable l0::CmdList imm;
   // The Control the host reads and writes: host memory, copied into buffers.control (device memory) at the start of
   // every list this card runs and back at its end (run()) - the host never touches a page the device holds, so no
-  // Shared page migrates between a step's lists (0.24 ms of host reads and ~0.37 ms of executes a tp step).
+  // Shared page migrates between a step's lists.
   [[=gs::Outside("host memory: the host's copy of the card's Control")]] l0::Mem ctl_host;
   Control* ctl;
   tp::Layout lo, lm;   // out_proj / o_proj's crossing, the MoE's (a dense model: its down's, out_proj's layout)
@@ -103,7 +103,16 @@ struct Qwen4ExpTpEngine::Card {
   std::optional<CapturedStep> step_cpu;
   std::vector<CapturedStep> verify_cpu;
   std::optional<CapturedStep> flush;   // the GDN flush list (the committed rows into the state)
-  std::unique_ptr<TopLogits> top;      // read_top_logits_into's kernels (made at the first call)
+  std::unique_ptr<TopLogits> top;      // read_top_logits_into's kernels (make_top, at load)
+  // the verify rows' candidate reads, asynchronous: both cards' started before either is waited on
+  std::optional<l0::CmdList> top_list;
+  // the candidate kernels for logits rows of `n` built and launched once on each list they run on (TopLogits::warm)
+  void make_top(const std::string& variant, uint32_t n) {
+    top = std::make_unique<TopLogits>(ctx, variant, n);
+    top_list.emplace(l0::CmdList::immediate_async(ctx));
+    top->warm(imm, buffers.logits.ptr(), buffers.attn_part.ptr(), buffers.attn_part.size());
+    top->warm(*top_list, buffers.logits.ptr(), buffers.attn_part.ptr(), buffers.attn_part.size());
+  }
   std::unique_ptr<l0::Mem> dctl;   // runtime::Control, shared: the card without the head's draft winner
   // the 16-row list, the 8-row ones (M = 5..8: eight[M - 5]) and their commit list, and the host Controls the commit
   // list reads (the main model's; the head's on its card)

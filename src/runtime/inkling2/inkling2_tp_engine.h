@@ -25,11 +25,13 @@ namespace runtime::inkling2 {
 //
 // **Decode, verify, the drafted round.** Each card's list is the one-card list form (Engine's verify / plain step /
 // drafted round, one submission) at its widths, with the all-reduce after o_proj and after the experts' down
-// projection (Engine::record_all_reduce: tp.cl's tp_send into the other card's landing, tp_sum waiting in its own,
-// card 0's part first, so both cards sum the same bits). The host submits card 0's list then card 1's and waits on
+// projection (Engine::record_all_reduce: one launch of tp.cl's tp_mail, this card's part into the other card's landing,
+// then both parts summed from its own, card 0's first, so both cards sum the same bits). The host submits card 0's list
+// then card 1's and waits on
 // both fences with a bound; then it reads both cards' crossing state words (a wait that ran out its bound, or a
 // stale chunk, throws naming the card) and holds both cards' ids equal (a difference throws: the cards diverged).
-// After any failure the engine stays failed until reset().
+// After any failure no request's state is valid: each is refused until its own reset() or load_state(), the first of
+// which restarts the crossings on both cards.
 //
 // **The prompt pass** (prefill, inkling2_tp_prefill.cc): two chunks in flight, the crossings on the copy engine.
 //
@@ -70,9 +72,11 @@ class TpEngine {
       pre(chunk > 0 && chunk <= prefill_rows_);
   // Several requests' prompt rows in one call of two chunks in flight (Engine::prefill_runs' contract on both cards):
   // the runs fill the first chunk (at most chunk_rows(prefill_rows()) rows; the run that does not fit splits on the
-  // 64-grid, its rest first in the second), then the second. One run is prefill() of its ids.
+  // 64-grid, its rest first in the second), then the second. One run is prefill() of its ids. `pass_cap` (a call the
+  // stall budget cut, BatchEngineIface::set_pass_cap): the first chunk holds at most that many rows, one run's chunks
+  // too.
   using PrefillRunIn = Engine::PrefillRunIn;
-  void prefill_runs(std::span<const PrefillRunIn> runs);
+  void prefill_runs(std::span<const PrefillRunIn> runs, uint32_t pass_cap = 0);
   uint32_t prefill_head(uint32_t slot);
   void read_prefill_logits(std::span<float> out) pre(prefill_logits_ && out.size() == model::Inkling2Desc::vocab_used);
   std::span<const uint32_t> verify(std::span<const uint32_t> tokens);
@@ -103,12 +107,22 @@ class TpEngine {
 
   static constexpr uint32_t kBlock = Engine::kBlock;
   using BlockHook = Engine::BlockHook;
+  // A mid-prompt hook may throw (a cancelled request): prefill() rethrows once both cards are idle, and the request is
+  // refused until its reset() or load_state().
   void set_block_hook(BlockHook hook) { block_hook_ = std::move(hook); }
+  // The next prefill() calls end at a snapshot point inside a prompt, not at a prompt's end: with a hook they cut their
+  // chunks at the hook's stride alone, not also near their end (runtime::prefill_grid_point).
+  void set_prefill_part(bool on) { prefill_part_ = on; }
   size_t state_bytes() const;
   size_t kv_bytes(uint32_t positions) const;
   void save_state(void* host) pre(pending() == 0);
   void load_state(const void* host, uint32_t pos) pre(pos <= max_len());
   void save_kv(uint32_t begin, uint32_t end, void* host) pre(pending() == 0 && begin <= end && end <= max_len());
+  // Between snap_beside(true) and snap_beside(false) save_state and save_kv return with their device-to-host copies
+  // still running on the copy engine, beside whatever the engine is asked to run next; snap_beside_wait() waits for
+  // all of them. Until then the caller leaves the session they read (and the host memory) alone.
+  void snap_beside(bool on) { snap_beside_ = on; }
+  void snap_beside_wait();
   void load_kv(uint32_t begin, uint32_t end, const void* host) pre(pending() == 0 && begin <= end && end <= max_len());
 
   uint32_t position() const { return lead().committed_; }
@@ -145,8 +159,7 @@ class TpEngine {
   // that never comes (a failed crossing).
   void drop_next(uint32_t card) pre(card < 2) { drop_ = int(card); }
   // The prompt pass's chunk: two chunks in flight need several a prompt, so 2,048 rows, and 4,096 (or the wider
-  // chunk the scratch holds) from 8k on, where the wider chunk's own speed wins (measured at 16k: 5,896 -> 6,384
-  // t/s). prefill() takes at most this.
+  // chunk the scratch holds) from 8k on, where the wider chunk's own speed wins. prefill() takes at most this.
   uint32_t chunk_rows(size_t prompt) const {
     return prompt >= 2 * size_t(kPrefillRows) ? std::max(kPrefillRows, prefill_rows_) : 2048;
   }
@@ -155,6 +168,12 @@ class TpEngine {
 
  private:
   Engine& lead() const { return *cards_[0]; }
+  // The prompt pass's partial sums: rows of a card's part packed, sent and added (inkling2_tp_prefill.cc).
+  void pack_part(Engine& e, l0::CmdList& list, const PrefillBuffers& s, const void* part, uint32_t first, uint32_t rows);
+  void add_parts(uint32_t r, Engine& e, l0::CmdList& list, const PrefillBuffers& s, uint32_t slot, void* sum,
+                 uint32_t first, uint32_t rows);
+  void send_part(l0::CmdList& copy, const PrefillBuffers& s, const PrefillBuffers& theirs, uint32_t slot, uint32_t first,
+                 uint32_t rows);
   // Both cards' lists (card 1's submitted on side_ beside card 0's), each with its fence; bounded; the state words
   // the lists copied to the host (close()) checked.
   void run(std::array<l0::CmdList*, 2> lists, const char* what);
@@ -166,9 +185,15 @@ class TpEngine {
   void pull_state();
   void check_crossings(const char* what);
   [[noreturn]] void fail(const std::string& what);
+  // Throws when request `slot`'s state is not valid (lost_).
+  void need_state(uint32_t slot) const;
+  // After a failed crossing: waits for every list of the failed call, then both cards' crossings start from zero. Every
+  // request's buffers and pages stay as they are.
+  void restart_crossings();
   void set_position(uint32_t committed, uint32_t pending);
-  // Several requests: every card's last row step committed and the selected request's pages up to `upto` taken, the
-  // same on both cards (their pools are driven alike); throws with nothing written when the pool cannot cover them.
+  // The selected request's state valid, else it throws. Several requests: every card's last row step committed and the
+  // selected request's pages up to `upto` taken, the same on both cards (their pools are driven alike); throws with
+  // nothing written when the pool cannot cover them.
   void prepare(uint32_t upto, const char* what, uint32_t from);
   void prepare(uint32_t upto, const char* what) { prepare(upto, what, position()); }
   // both cards' list slots for the selected request (Engine's, swapped by select)
@@ -176,7 +201,7 @@ class TpEngine {
   std::unique_ptr<l0::CmdList>& commit_list(uint32_t r, uint32_t m, uint32_t rows) {
     return cards_[r]->commits_[m - 1][rows - 1];
   }
-  // the pool form's constructor and today's: max_len, or the pool (seqs 0: one request)
+  // the pool form's constructor and the one-request form's: max_len, or the pool (seqs 0: one request)
   TpEngine(l0::Context& card0, l0::Context& card1, const loader::Inkling2Checkpoint& checkpoint, uint32_t max_len,
            const PoolShape& pool, bool draft, uint32_t prefill_rows, bool kv8, bool int8_pass, uint32_t timeout_ms,
            uint32_t prefill_timeout_ms);
@@ -188,14 +213,16 @@ class TpEngine {
   std::array<std::unique_ptr<TpWeights>, 2> split_;
   std::array<std::unique_ptr<Engine>, 2> cards_;
   const uint32_t prefill_rows_;
+  const bool i8_sums_;   // the prompt pass's partial sums cross and are added as int8 rows (prefill/tp_i8_sums.h)
   const uint64_t timeout_ns_, prefill_timeout_ns_;
   std::array<std::unique_ptr<l0::Fence>, 2> fences_;
   // each card's crossing state words in host memory, copied there at the end of every list run() submits (the host
-  // reading Shared state words cost ~0.15 ms a step in page migrations)
+  // reading Shared state words migrates their page every step)
   std::array<std::unique_ptr<l0::Mem>, 2> state_host_;
   SideThread side_;   // card 1's submits
   const PoolShape pool_;
-  bool prefill_logits_ = false, broken_ = false;
+  bool prefill_logits_ = false;
+  bool broken_ = false;   // a crossing failed: no list runs before restart_crossings()
   // prefill_runs' ending runs, for prefill_head: each slot's prompt end, its chunk and row (walked: the single run's
   // head ran in its walk, `first` its id)
   struct PassHead {
@@ -204,10 +231,11 @@ class TpEngine {
   };
   std::vector<PassHead> pass_heads_;
   int drop_ = -1;
-  // Several requests: after a failed crossing every request is reset before the cards' crossing state restarts
-  // (the requests still to reset); each card's state is invalid until then.
+  // The requests whose state is not valid until their own reset() or load_state(): every one after a failed crossing,
+  // the one whose prompt pass its hook stopped.
   std::vector<bool> lost_;
   BlockHook block_hook_;
+  bool prefill_part_ = false;   // set_prefill_part
   // the other requests' prefill_logits_ / block_hook_ while one is selected
   struct Seq {
     bool prefill_logits = false;
@@ -223,6 +251,7 @@ class TpEngine {
   int shadow_ = -1;
   uint32_t shadow_pos_ = 0;
   bool overlap_kv_ = false;
+  bool snap_beside_ = false;
 };
 
 }  // namespace runtime::inkling2

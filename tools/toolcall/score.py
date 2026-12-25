@@ -1,6 +1,6 @@
 """Score tool calls: the first tool call of each output against a reference run.
 
-    score.py [--format qwen|hermes|inkling] [--min N] <out dir> <reference run> <candidate run>...
+    score.py [--format qwen|hermes|inkling|muse] [--min N] <out dir> <reference run> <candidate run>...
 
 Reads <out dir>/<scenario>.<run>.txt (the generated text, special tokens kept) and compares
 each candidate's first call - its name and raw argument strings - with the reference's.
@@ -8,7 +8,7 @@ each candidate's first call - its name and raw argument strings - with the refer
 Validity: every first call is also checked against the scenario's
 files - tests/golden/toolcall/tree.json, the repository the 36 conversations were made from (its file
 list and the full text of the six files they read; revision in the file, the one whose lines every
-prompt's read results show; Agnes's and Flash-Next's sets re-render the same
+prompt's read results show; Flash-Next's set re-renders the same
 conversations, and so does Inkling 2 Mini's). Not for `--format hermes`: Kolibri-1's German set was made from a later tree. A call is
 'invalid' when it does not parse ('incomplete') or when its
 arguments would not work there:
@@ -138,13 +138,49 @@ def parse_first_call_inkling(text: str):
     return ("call", got[0], got[1], len(calls))
 
 
+MUSE_CALLS = re.compile(r"<atem:function_calls>(.*?)</atem:function_calls>", re.S)
+MUSE_INVOKE = re.compile(r'<atem:invoke\s+name="([^"]+)">(.*?)</atem:invoke>', re.S)
+MUSE_PARAM = re.compile(r'<atem:parameter\s+name="([^"]+)">(.*?)</atem:parameter>', re.S)
+
+
+def _muse_val(raw: str):
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return raw
+
+
+def parse_first_call_muse(text: str):
+    """-> (kind, name, arguments, n_calls) for Muse Glimmer 1.5's <atem:function_calls> output."""
+    blocks = MUSE_CALLS.findall(text)
+    if not blocks:
+        if "<atem:function_calls>" in text:
+            return ("incomplete", None, {}, 0)
+        if "to=self<|message|>" in text and "<|eom|>" not in text.split("to=self<|message|>")[-1] \
+                and "<|eot|>" not in text.split("to=self<|message|>")[-1]:
+            return ("reasoning", None, {}, 0)
+        return ("no call", None, {}, 0)
+    invokes = MUSE_INVOKE.findall(blocks[0])
+    if not invokes:
+        return ("incomplete", None, {}, len(blocks))
+    name, body = invokes[0]
+    name = name.strip()
+    if not name or any(c.isspace() for c in name):
+        return ("incomplete", None, {}, len(blocks))
+    args = {k.strip(): _muse_val(v) for k, v in MUSE_PARAM.findall(body)}
+    return ("call", name, args, len(blocks))
+
+
 def parse_first_call(text: str, fmt: str = "auto"):
-    """-> (kind, name, params, n_calls); kind is 'call', 'no call', 'incomplete' or (hermes)
-    'reasoning'. fmt 'hermes' reads Kolibri-1's calls, 'inkling' Inkling 2 Mini's; 'auto' (and 'qwen') Qwen XML."""
+    """-> (kind, name, params, n_calls); kind is 'call', 'no call', 'incomplete' or (hermes/inkling/muse)
+    'reasoning'. fmt 'hermes' reads Kolibri-1's calls, 'inkling' Inkling 2 Mini's, 'muse' Muse Glimmer 1.5's;
+    'auto' (and 'qwen') Qwen XML."""
     if fmt == "hermes":
         return parse_first_call_hermes(text)
     if fmt == "inkling":
         return parse_first_call_inkling(text)
+    if fmt == "muse":
+        return parse_first_call_muse(text)
     calls = CALL.findall(text)
     if not calls:
         return ("incomplete" if "<tool_call>" in text else "no call", None, {}, 0)
@@ -231,8 +267,8 @@ def main() -> None:
     args = sys.argv[1:]
     fmt = "auto"
     if args[:1] == ["--format"]:
-        if len(args) < 2 or args[1] not in ("qwen", "hermes", "inkling"):
-            sys.exit("--format expects qwen, hermes or inkling")
+        if len(args) < 2 or args[1] not in ("qwen", "hermes", "inkling", "muse"):
+            sys.exit("--format expects qwen, hermes, inkling or muse")
         fmt, args = args[1], args[2:]
     need = None
     if args[:1] == ["--min"]:
@@ -273,7 +309,7 @@ def main() -> None:
         print(f"{c}: {matches[c]} / {len(names)} match {ref}")
     for c in cands:
         print(f"{c}: {len(invalid[c])} invalid call(s)" + (": " + "; ".join(invalid[c]) if invalid[c] else ""))
-    if fmt in ("hermes", "inkling"):   # KL4's bar: every reference call parses
+    if fmt in ("hermes", "inkling", "muse"):   # every reference call parses
         bad = [n for n in names if parse_first_call(
             open(os.path.join(out, f"{n}.{ref}.txt"), encoding="utf-8").read(), fmt)[0] == "incomplete"]
         print(f"{ref}: {len(bad)} parse failure(s)" + (f": {', '.join(bad)}" if bad else ""))

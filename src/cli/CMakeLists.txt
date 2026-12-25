@@ -14,7 +14,7 @@
 # changes runtime::build's 774 launches or its 19 modules.
 add_executable(b70-decode b70_decode.cc)
 target_include_directories(b70-decode PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(b70-decode PRIVATE b70_runtime b70_loader b70_model b70_l0 b70_prefill_host b70_inkling2_runtime b70_lfm3_runtime)
+target_link_libraries(b70-decode PRIVATE b70_runtime b70_loader b70_model b70_l0 b70_prefill_host b70_inkling2_runtime b70_lfm3_runtime b70_muse_runtime)
 b70_target_kernel_dir(b70-decode)
 get_property(ALL_KERNELS DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels PROPERTY BUILDSYSTEM_TARGETS)
 # BUILDSYSTEM_TARGETS is per-directory and does not recurse, so the prefill
@@ -23,6 +23,19 @@ get_property(ALL_KERNELS DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels PROPERTY BUIL
 get_property(PF_KERNELS DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels/prefill
              PROPERTY BUILDSYSTEM_TARGETS)
 add_dependencies(b70-decode ${ALL_KERNELS} ${PF_KERNELS})
+# the same binaries' names, one a line: scratch_size_test's list
+list(TRANSFORM ALL_KERNELS REPLACE "^kernel_" "" OUTPUT_VARIABLE _engine_kernels)
+list(TRANSFORM PF_KERNELS REPLACE "^kernel_" "" OUTPUT_VARIABLE _pf_kernels)
+list(JOIN _engine_kernels "\n" _engine_kernels)
+list(JOIN _pf_kernels "\n" _pf_kernels)
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/engine_kernels.txt" CONTENT "${_engine_kernels}\n${_pf_kernels}\n")
+
+# b70-visiond: the vision sidecar daemon (docs/20-vision-sidecar.md). No tokenizer: it is the socket,
+# the handshake and - with --model - the tower and preprocess the text process deliberately does not run.
+add_executable(b70-visiond b70_visiond.cc)
+target_include_directories(b70-visiond PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(b70-visiond PRIVATE b70_sidecar b70_sidecar_tower)
+add_dependencies(b70-visiond ${B70_VISION_KERNELS})
 
 if(B70_TOKENIZER_ENABLED)
   add_executable(b70-serve b70_serve.cc)
@@ -60,13 +73,13 @@ endif()
 
 # b70-serve serves Inkling 2 Mini (src/cli/inkling2_serve.h over runtime::inkling2::Engine).
 if(TARGET b70-serve)
-  target_link_libraries(b70-serve PRIVATE b70_inkling2_runtime)
+  target_link_libraries(b70-serve PRIVATE b70_inkling2_runtime b70_muse_runtime)
 endif()
 
 # and image input (src/cli/vision_side.h, inkling_vision_side.h): the host preprocess (b70_vision) and the tower on
-# card 0.
+# card 0; --vision-sidecar (docs/20-vision-sidecar.md) adds the client and the spawn rules around the daemon.
 if(TARGET b70-serve)
-  target_link_libraries(b70-serve PRIVATE b70_vision b70_vision_tower)
+  target_link_libraries(b70-serve PRIVATE b70_vision b70_vision_tower b70_sidecar)
   add_dependencies(b70-serve ${B70_VISION_KERNELS})
 endif()
 

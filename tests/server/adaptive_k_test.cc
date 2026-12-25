@@ -84,8 +84,7 @@ void test_model() {
   CHECK_NEAR(bf.rate(0.8, 0), 1.0, 1e-12);
   CHECK_NEAR(bf.rate(0.8, 1), 1.8 / (1.04 + 0.19), 1e-12);
   CHECK_NEAR(bf.rate(0.97, 3), AdaptiveK::expected_ids(0.97, 3) / (1.13 + 0.55), 1e-12);
-  // The boundaries on measured verify rows (flat: 1.04 / 1.09 / 1.13): bf16 0 | 0.231 | 1 | 0.536 | 2 |
-  // 0.689 | 3 (the earlier ones, on the old rows, were 0 | 0.36 | 1 | 0.83 | 3 with K = 2 never the best).
+  // The boundaries on the bf16 verify rows (flat: 1.04 / 1.09 / 1.13): 0 | 0.231 | 1 | 0.536 | 2 | 0.689 | 3.
   CHECK_EQ(bf.best(0.20), 0U);
   CHECK_EQ(bf.best(0.24), 1U);
   CHECK_EQ(bf.best(0.44), 1U);   // prose
@@ -95,8 +94,7 @@ void test_model() {
   CHECK_EQ(bf.best(0.70), 3U);
   CHECK_EQ(bf.best(0.97), 3U);   // tool-call output
   o.cost = MtpCost::int8_head();
-  // int8 on rows (1.04 / 1.07 / 1.10): 0 | 0.170 | 1 | 0.445 | 2 | 0.607 | 3 (with the earlier head: 1.04 / 1.09 /
-  // 1.13: 0 | 0.171 | 1 | 0.477 | 2 | 0.620 | 3)
+  // int8 rows (1.04 / 1.07 / 1.10): 0 | 0.170 | 1 | 0.445 | 2 | 0.607 | 3
   const AdaptiveK i8(o);
   CHECK_EQ(i8.best(0.16), 0U);
   CHECK_EQ(i8.best(0.18), 1U);
@@ -144,7 +142,7 @@ void test_flash_next_cost() {
   CHECK_EQ(t.best(0.88), 3U);
 }
 
-// Inkling's served policy (b70-serve's options) at its measured table - an untimed request's rejected
+// Inkling's served policy (b70-serve's options) at its cost table - an untimed request's rejected
 // probes spread out toward the cap at low acceptance, and high acceptance still takes K up.
 void test_inkling_policy() {
   AdaptiveKOptions o;
@@ -172,7 +170,7 @@ void test_inkling_policy() {
   std::print("Inkling: acceptance 0.16 plain with {} probes in 254 iterations; at 0.9 K {}\n", probes, high.current());
 }
 
-// b70-serve's Inkling table and b70-decode's draft window read the same measured costs (written in both places).
+// b70-serve's Inkling table and b70-decode's draft window read the same costs (written in both places).
 void test_inkling_tables_equal() {
   // DSpark's and the DFlash 2 drafter's
   for (const auto& [c, w] : {std::pair{MtpCost::inkling_dspark(), runtime::inkling2::kOneCardCost},
@@ -359,6 +357,15 @@ void test_deal_by_cost() {
   // four requests at high acceptance, K 7 asked: the 32-row step, K 7 each
   CHECK((server::deal_by_cost({0.85, 0.85, 0.85, 0.85}, {7, 7, 7, 7}, 32, cost(df)) == std::vector<uint32_t>{7, 7, 7, 7}));
   // one at high acceptance keeps 7 while three at low get fewer - a 16-row step; every row low: plain rows
+  {   // each split priced once: no drafts, then one draft more a time
+    size_t calls = 0;
+    const auto counted = [&](const std::vector<uint32_t>& k) {
+      ++calls;
+      return df.step(k);
+    };
+    (void)server::deal_by_cost({0.85, 0.85, 0.85, 0.85}, {7, 7, 7, 7}, 32, counted);
+    CHECK_EQ(calls, size_t(1 + 4 * 7));
+  }
   const std::vector<uint32_t> low = server::deal_by_cost({0.85, 0.2, 0.2, 0.2}, {7, 7, 7, 7}, 32, cost(df));
   CHECK(low[0] == 7 && low[1] < 7 && low[2] < 7 && low[3] < 7 && rows(low) <= 16);
   CHECK((server::deal_by_cost({0.3, 0.3, 0.3, 0.3}, {7, 7, 7, 7}, 32, cost(df)) == std::vector<uint32_t>{0, 0, 0, 0}));
@@ -408,6 +415,16 @@ void test_qwen4_rows_price() {
   namespace rq = runtime::qwen4exp;
   const rq::RowsPrice& one = rq::kRowsPriceOneCard;
   const rq::RowsPrice& tp = rq::kRowsPriceTp;
+  // Qwen3.8-Flash-Next's tp engine prices by its own table
+  model::Qwen4ExpDesc named{};
+  named.name = "qwen3.8-flash-next";
+  CHECK(&rq::rows_price_tp(named) == &rq::kRowsPriceFlashNextTp);
+  // its 32-row list priced at two .. eight requests (a step over both groups), rising with the requests
+  const rq::RowsPrice& fn = rq::kRowsPriceFlashNextTp;
+  CHECK(fn.list32[0] > fn.list16[2] && std::ranges::is_sorted(fn.list32));
+  CHECK_NEAR(rq::rows_list32_price(fn, {3, 3, 3, 3, 3}, 32), fn.list32[3] + fn.pass32, 1e-12);
+  named.name = "qwen4-35b-a3b";
+  CHECK(&rq::rows_price_tp(named) == &rq::kRowsPriceTp);
   constexpr uint32_t cap = rq::kDfRows;   // the drafter's 8-row passes
   constexpr double inf = std::numeric_limits<double>::infinity();
   // the static depth by a row group's requests, every list built: alone K 7 (its own 8-row lists), two 7 each, three
@@ -435,11 +452,16 @@ void test_qwen4_rows_price() {
   CHECK_NEAR(price1({1, 1, 1, 1}), one.list16[2] + one.pass, 1e-12);
   CHECK_NEAR(price1({0, 0, 0, 0}), one.list16[2], 1e-12);
   CHECK(price1({7, 3, 3, 3}) == inf);
-  // the int4 drafter's pass of four blocks (32 rows): every run in one pass, priced pass32 past 8 rows
+  // the int4 drafter's passes up to four blocks (32 rows): every run in one pass, priced by the 8-row blocks the runs'
+  // blocks pack into - one the 8-row pass, two pass16, more pass32
   const auto pass32 = [&](const std::vector<uint32_t>& k) { return rq::rows_group_price(one, k, true, true, 32); };
-  CHECK_NEAR(pass32({3, 3, 3, 3}), one.list16[2] + one.pass32, 1e-12);
-  CHECK_NEAR(pass32({7, 3}), one.list16[0] + one.pass32, 1e-12);
+  CHECK_NEAR(pass32({3, 3, 3, 3}), one.list16[2] + one.pass16, 1e-12);
+  CHECK_NEAR(pass32({7, 3}), one.list16[0] + one.pass16, 1e-12);
   CHECK_NEAR(pass32({1, 1, 1}), one.list16[1] + one.pass, 1e-12);
+  // (a group's 16 verify rows hold at most two 8-row blocks of drafts; tp's 32-row list over five requests three)
+  CHECK_NEAR(rq::rows_list32_price(rq::kRowsPriceTp, {3, 3, 3, 3, 3}, 32),
+             rq::kRowsPriceTp.list32[3] + rq::kRowsPriceTp.pass32, 1e-12);
+  CHECK_NEAR(pass32({2, 4, 1}), one.list84 + one.pass16, 1e-12);   // 3 + 5 in one block, 2 in the next
   // the deal: two at 0.7 keep the 8-row list, at 0.8 pay for the 16; three give the 8 rows to the likeliest; four K 3
   CHECK((server::deal_by_cost({0.7, 0.7}, {7, 7}, 16, price1) == std::vector<uint32_t>{3, 3}));
   CHECK((server::deal_by_cost({0.8, 0.8}, {7, 7}, 16, price1) == std::vector<uint32_t>{7, 7}));
@@ -524,6 +546,136 @@ void test_qwen4_rows_price() {
   CHECK((server::deal_by_cost(std::vector<double>(8, 0.95), std::vector<uint32_t>(8, 3), 32, price32) == k3));
   std::print("Qwen4 row lists: depth by requests one card 1..4 and tp 1..8, the 8-, 16-row lists, tp's second group "
              "and its 32-row list priced, one request its own round OK\n");
+}
+
+// tp past 8 requests beside the drafter (runtime::qwen4exp::TpRowsRoute as Qwen4ExpTpEngine::build_rows lays the lists
+// out at --max-num-seqs 16): a step of 2..4 requests, whichever of the 16, verifies on the one 16-row row card at the
+// 8-request server's depth and price; 5..8 take the 32-row list, 9..16 the 64-row list; without the row card every
+// step of several the 32- or 64-row list at K 3.
+void test_tp_rows_route() {
+  namespace rq = runtime::qwen4exp;
+  constexpr uint32_t cap = 32;   // the int4 drafter's passes beside several requests
+  const rq::TpRowsRoute eight{rq::rows_group1(8), rq::kTpRows, false, false, true, {true, true}, {true, true}};
+  const rq::TpRowsRoute deep{rq::rows_group1(16), rq::kTpRows64, true, true, true, {true, true}, {true, true}};
+  rq::TpRowsRoute wide_only = deep;   // the 64-row list's card alone
+  wide_only.few = false;
+  CHECK_EQ(deep.group_of(12), 1u);   // the drafter's session groups stay
+  CHECK_EQ(deep.verify_of(12), 0u);
+  for (const rq::RowsPrice* p : {&rq::kRowsPriceTp, &rq::kRowsPriceFlashNextTp}) {
+    // the same step on the 8-request server: requests 0 .. n - 1 of its first group
+    const auto same = [&](const std::vector<uint32_t>& slots, const std::vector<uint32_t>& ks) {
+      std::vector<uint32_t> low(slots.size());
+      for (uint32_t i = 0; i < low.size(); ++i) low[i] = i;
+      CHECK(!deep.spans(slots));
+      for (uint32_t i = 0; i < slots.size(); ++i) CHECK_EQ(deep.run_max_k(slots, slots[i]), eight.run_max_k(low, low[i]));
+      CHECK_NEAR(deep.price(*p, slots, ks, cap), eight.price(*p, low, ks, cap), 1e-12);
+      return deep.price(*p, slots, ks, cap);
+    };
+    CHECK_NEAR(same({3, 12}, {7, 7}), p->list16[0] + rq::rows_passes_price(*p, {7, 7}, cap), 1e-12);
+    CHECK_NEAR(same({3, 12}, {3, 3}), p->list8 + rq::rows_passes_price(*p, {3, 3}, cap), 1e-12);
+    CHECK_NEAR(same({3, 9, 12}, {7, 3, 3}), p->list84 + rq::rows_passes_price(*p, {7, 3, 3}, cap), 1e-12);
+    CHECK_NEAR(same({0, 5, 9, 15}, {3, 3, 3, 3}), p->list16[2] + rq::rows_passes_price(*p, {3, 3, 3, 3}, cap), 1e-12);
+    CHECK(deep.price(*p, {3, 9, 12}, {7, 7, 3}, cap) == std::numeric_limits<double>::infinity());   // no list
+    // five: the 32-row list (requests 0..7, or the lowest others idle beside them); nine: the 64-row list; K 3 each
+    for (const std::vector<uint32_t>& slots :
+         {std::vector<uint32_t>{0, 1, 2, 3, 4}, std::vector<uint32_t>{1, 4, 9, 12, 15}}) {
+      CHECK(deep.spans(slots) && deep.all_width(slots) == rq::kTpRows &&
+            deep.run_max_k(slots, slots[0]) == rq::kMaxDraft);
+      CHECK_NEAR(deep.price(*p, slots, std::vector<uint32_t>(5, 3), cap),
+                 rq::rows_list32_price(*p, std::vector<uint32_t>(5, 3), cap), 1e-12);
+    }
+    const std::vector<uint32_t> nine{0, 2, 4, 6, 8, 10, 12, 14, 15};
+    CHECK(deep.spans(nine) && deep.all_width(nine) == rq::kTpRows64 && deep.run_max_k(nine, 15) == rq::kMaxDraft);
+    CHECK_NEAR(deep.price(*p, nine, std::vector<uint32_t>(9, 3), cap),
+               rq::rows_list64_price(*p, std::vector<uint32_t>(9, 3), cap), 1e-12);
+  }
+  // one request alone: its own verify (K 7 on its 8-row lists)
+  CHECK(!deep.spans({12}) && deep.run_max_k({12}, 12) == 7u);
+  // without the row card: two requests on the 32-row list at K 3
+  CHECK(wide_only.spans({3, 12}) && wide_only.all_width({3, 12}) == rq::kTpRows && wide_only.run_max_k({3, 12}, 3) == 3u);
+  std::print("tp at 16 requests: 2..4 on the 16-row row card at the 8-request server's depth and price, 5 on the "
+             "32-row list, 9 on the 64-row list OK\n");
+}
+
+// The narrow lists beside the 32- and 64-row ones (runtime::qwen4exp::narrow_stride): a spanning step whose deepest K
+// is 0 prices on the list at 1 row a request, K <= 1 at 2, any deeper the 4-row list - tp past 8 requests (the 64
+// family where a request past slot 7 steps, else the 32), tp's 8-request server and one card (the 32 family). The deal
+// over tp's table at 16 requests: K 0 at low acceptance, K 3 at high.
+void test_narrow_rows_route() {
+  namespace rq = runtime::qwen4exp;
+  constexpr uint32_t cap = 32;
+  rq::TpRowsRoute deep{rq::rows_group1(16), rq::kTpRows64, true, true, true, {true, true}, {true, true}};
+  rq::TpRowsRoute eight{rq::rows_group1(8), rq::kTpRows, false, false, true, {true, true}, {true, true}};
+  const auto first = [](uint32_t n) {
+    std::vector<uint32_t> s(n);
+    for (uint32_t i = 0; i < n; ++i) s[i] = i;
+    return s;
+  };
+  const auto at = [](uint32_t n, uint32_t k, uint32_t deeper) {   // n requests at K k, the last at `deeper`
+    std::vector<uint32_t> ks(n, k);
+    ks.back() = deeper;
+    return ks;
+  };
+  for (const rq::RowsPrice* p : {&rq::kRowsPriceTp, &rq::kRowsPriceFlashNextTp}) {
+    for (bool narrow : {false, true}) {
+      deep.narrow = eight.narrow = narrow;
+      // sixteen requests: the 64 family
+      const std::vector<uint32_t> s16 = first(16);
+      CHECK(deep.narrow_deep(s16) && deep.spans(s16));
+      CHECK_NEAR(deep.price(*p, s16, at(16, 0, 0), cap),
+                 (narrow ? p->list64x1[14] : p->list64[14]) + rq::rows_passes_price(*p, at(16, 0, 0), cap), 1e-12);
+      CHECK_NEAR(deep.price(*p, s16, at(16, 0, 1), cap),
+                 (narrow ? p->list64x2[14] : p->list64[14]) + rq::rows_passes_price(*p, at(16, 0, 1), cap), 1e-12);
+      CHECK_NEAR(deep.price(*p, s16, at(16, 1, 1), cap),
+                 (narrow ? p->list64x2[14] : p->list64[14]) + rq::rows_passes_price(*p, at(16, 1, 1), cap), 1e-12);
+      CHECK_NEAR(deep.price(*p, s16, at(16, 0, 3), cap),
+                 p->list64[14] + rq::rows_passes_price(*p, at(16, 0, 3), cap), 1e-12);
+      // six requests in slots 0..7: the 32 family, on the deep server and the 8-request one
+      for (const rq::TpRowsRoute* r : {&deep, &eight}) {
+        const std::vector<uint32_t> s6 = first(6);
+        CHECK(!r->narrow_deep(s6) && r->spans(s6));
+        CHECK_NEAR(r->price(*p, s6, at(6, 0, 0), cap), narrow ? p->list32x1[4] : p->list32[4], 1e-12);
+        CHECK_NEAR(r->price(*p, s6, at(6, 1, 1), cap),
+                   (narrow ? p->list32x2[4] : p->list32[4]) + rq::rows_passes_price(*p, at(6, 1, 1), cap), 1e-12);
+        CHECK_NEAR(r->price(*p, s6, at(6, 0, 3), cap),
+                   p->list32[4] + rq::rows_passes_price(*p, at(6, 0, 3), cap), 1e-12);
+      }
+      // a request past slot 7 among six: the 64 family's narrow list (over every request)
+      CHECK(deep.narrow_deep({0, 1, 2, 3, 4, 12}));
+    }
+    // the stride the price and verify_rows take
+    CHECK_EQ(deep.stride(at(16, 0, 0)), 1u);
+    CHECK_EQ(deep.stride(at(16, 0, 1)), 2u);
+    CHECK_EQ(deep.stride(at(16, 1, 2)), rq::kVerifyRows);
+  }
+  // the narrow lists' rows: 8 up to 8 requests at 1 row, 16 at 2 (or 16 at 1 past 8), 32 past 8 at 2
+  CHECK_EQ(rq::narrow_width(8, 1), 8u);
+  CHECK_EQ(rq::narrow_width(8, 2), 16u);
+  CHECK_EQ(rq::narrow_width(16, 1), 16u);
+  CHECK_EQ(rq::narrow_width(16, 2), 32u);
+  CHECK_EQ(rq::narrow_width(5, 1), 8u);
+  // one card (Qwen4ExpEngine::rows_price): eight requests on the 32 family
+  const rq::RowsPrice& one = rq::kRowsPriceOneCard;
+  const auto price1 = [&](const std::vector<uint32_t>& ks) {
+    return rq::rows_list32_price(one, ks, cap, rq::narrow_stride(ks, true));
+  };
+  CHECK_NEAR(price1(at(8, 0, 0)), one.list32x1[6], 1e-12);
+  CHECK_NEAR(price1(at(8, 0, 1)), one.list32x2[6] + rq::rows_passes_price(one, at(8, 0, 1), cap), 1e-12);
+  CHECK_NEAR(price1(at(8, 0, 3)), one.list32[6] + rq::rows_passes_price(one, at(8, 0, 3), cap), 1e-12);
+  CHECK_NEAR(rq::rows_list32_price(one, at(8, 0, 0), cap, rq::narrow_stride(at(8, 0, 0), false)), one.list32[6],
+             1e-12);
+  // the deal over tp's table at 16 requests on the deep server's narrow lists: every request at K 0 at acceptance 0.3,
+  // K 3 at 0.9 - by the table's prices, whatever they hold
+  deep.narrow = true;
+  const std::vector<uint32_t> s16 = first(16);
+  const auto deal = [&](double a) {
+    return server::deal_by_cost(std::vector<double>(16, a), std::vector<uint32_t>(16, rq::kMaxDraft), 64,
+                                [&](const std::vector<uint32_t>& k) { return deep.price(rq::kRowsPriceTp, s16, k, cap); });
+  };
+  CHECK((deal(0.3) == std::vector<uint32_t>(16, 0)));
+  CHECK((deal(0.9) == std::vector<uint32_t>(16, rq::kMaxDraft)));
+  std::print("narrow lists: 16 requests at K 0 / K <= 1 / K 3 on the 64 family's 1- / 2- / 4-row lists, six on the 32 "
+             "family's, one card's eight; the deal at 16 K 0 at 0.3, K 3 at 0.9 OK\n");
 }
 
 // The round costs the server measures (LiveCost): the prior until a round is timed, a load-time seed in plain steps of
@@ -684,12 +836,32 @@ void test_dspine_block16() {
   CHECK(chosen(1) <= 7u);   // the 8-row lists pay: K 7's 2.46 ids at 1.25 plain steps, K 15's 2.50 at 1.41
   std::print("a block of 16: K 1..15 priced (8-row lists, then the 16-row list), the live prior of 16 rows, the policy "
              "to 15 at high acceptance and inside the 8-row lists at low and at a prose request's 0.6\n");
+
+  // Muse Glimmer 1.5 depth-indexed tables (1-card and TP=2): 16-row LiveCost interpolates across 4k..474k, drops to
+  // K = 3 at deep low-acceptance reasoning (alpha 0.50), and keeps K = 15 on high acceptance (alpha 0.95).
+  for (const bool tp : {false, true}) {
+    const auto table = MtpCost::muse_dflash_by_depth(tp);
+    LiveCost mlive(table);
+    CHECK_EQ(mlive.at(4096).verify.size(), size_t(16));
+    CHECK(mlive.at(474496).verify[15] > mlive.at(4096).verify[15]);
+    CHECK(mlive.at(474496).verify[3] < mlive.at(474496).verify[1]);   // shared-KV M=4 beats per-row M=2 at 474k
+    AdaptiveKOptions mo;
+    mo.max_k = 15;
+    mo.cost = tp ? MtpCost::muse_dflash_tp() : MtpCost::muse_dflash();
+    mo.live = [&](uint32_t pos) { return mlive.at(pos); };
+    AdaptiveK mk(mo);
+    (void)mk.next(474496);
+    CHECK_EQ(mk.best(0.95), 15u);
+    CHECK_EQ(mk.best(0.50), 3u);
+  }
 }
 
 int main() {
   test_dspine_block16();
   test_deal_by_cost();
   test_qwen4_rows_price();
+  test_tp_rows_route();
+  test_narrow_rows_route();
   test_model();
   test_dflash_measured_cost();
   test_flash_next_cost();

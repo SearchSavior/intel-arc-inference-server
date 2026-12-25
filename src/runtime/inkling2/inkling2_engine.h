@@ -181,11 +181,11 @@ class Engine {
   uint32_t position() const { return committed_; }
   // A verify of `rows` rows at `pos` takes the deep lists: its full visits' attention on the prompt
   // flash's split form over kVerifySpans key spans (DPAS, every span's work-group busy) in place of kol_attn's rows,
-  // whose cost grows with the rows (one fma chain a (head, row) pair). Measured, 4 full visits, int8 cache: the split
-  // form 0.95 / 5.4 / 20.5 ms at 16k / 128k / 512k keys for 2 to 8 rows; kol_attn 2 rows 0.76 / 4.5 / 18.2, 3 rows
-  // 0.98 / 5.9 / 24.0, 8 rows 2.3 / 15.1 / 61.1. Not bitwise the plain step's attention (q rounded to bf16 for the
+  // whose cost grows with the rows (one fma chain a (head, row) pair). Not bitwise the plain step's attention (q
+  // rounded to bf16 for the
   // DPAS, the spans merged): the f32 judge. `b70-serve --deterministic` turns them off (set_deep_lists): a request's
   // rows beside other requests take kol_attn's rows, so alone its verify keeps them too and holds the plain step's bits.
+  // On the page pool its full visits then take the row step's form (lone_rows): the same bits as the one-request build.
   static constexpr uint32_t kVerifySpans = 32, kDeepVerify = 16384;
   static void set_deep_lists(bool on) { deep_lists_ = on; }
   static inline bool deep_lists_ = true;
@@ -221,11 +221,19 @@ class Engine {
     block_hook_ = std::move(hook);
     store_only_hook_ = store_only;
   }
+  // The next prefill() calls end at a snapshot point inside a prompt, not at a prompt's end: with a hook they cut their
+  // chunks at the hook's stride alone, not also near their end (runtime::prefill_grid_point).
+  void set_prefill_part(bool on) { prefill_part_ = on; }
   size_t state_bytes() const;
   size_t kv_bytes(uint32_t positions) const;
   void save_state(void* host) pre(pending_ == 0);
   void load_state(const void* host, uint32_t pos) pre(pos <= max_len_);
   void save_kv(uint32_t begin, uint32_t end, void* host) pre(pending_ == 0 && begin <= end && end <= max_len_);
+  // Between snap_beside(true) and snap_beside(false) save_state and save_kv return with their device-to-host copies
+  // still running on the copy engine, beside whatever the engine is asked to run next; snap_beside_wait() waits for
+  // all of them. Until then the caller leaves the session they read (and the host memory) alone.
+  void snap_beside(bool on) { snap_beside_ = on; }
+  void snap_beside_wait();
   void load_kv(uint32_t begin, uint32_t end, const void* host) pre(pending_ == 0 && begin <= end && end <= max_len_);
 
  private:
@@ -270,6 +278,12 @@ class Engine {
     auto& event = profile_events_.emplace_back(*profile_pool_, uint32_t(profile_events_.size()));
     list.launch(k, gx, gy, gz, &event);
   }
+  // A verify list of 2 rows and more and its commit (one card's and tp's, a row step's): a regular list whose
+  // independent launches run side by side (l0::CmdList::group), as the plain step's do. The one-row verify lists, the
+  // drafted rounds and the drafter's own lists stay in-order lists.
+  static l0::CmdList verify_list(l0::Context& ctx, uint32_t rows) {
+    return rows >= 2 ? l0::CmdList::regular_grouped(ctx) : l0::CmdList::regular(ctx);
+  }
   using Modules = std::map<std::string, std::unique_ptr<l0::Module>>;
   Modules::iterator add_module(const std::string& name);
   // candidates: the greedy head (record_candidate_head) - the plain and drafted steps and a greedy verify; the full
@@ -299,8 +313,15 @@ class Engine {
   // A step of more than kRows rows reads and writes its ids in Control::wide_cur / wide_out.
   void record_rows_target(l0::CmdList& list, uint32_t rows);
   void record_rows_commit(l0::CmdList& list, uint32_t rows);
-  // The batched draft's pass over kDraftSeqsRows rows (record_dflash_draft's walk in the SEQS forms).
-  void record_dflash_draft_seqs(l0::CmdList& list);
+  // The batched draft's pass over kDraftSeqsRows rows (record_dflash_draft's walk in the SEQS forms) for group `g`'s
+  // requests (draft_group).
+  void record_dflash_draft_seqs(l0::CmdList& list, uint32_t g);
+  // Past kDraftSeqs requests the drafter's two groups: request `slot`'s group, a group's first request and its count.
+  uint32_t draft_group(uint32_t slot) const { return group1_ && slot >= group1_; }
+  uint32_t group_first(uint32_t g) const { return g ? group1_ : 0; }
+  uint32_t group_size(uint32_t g) const { return group1_ ? (g ? slots() - group1_ : group1_) : slots(); }
+  // group `g`'s table words: the batched draft's (`commit` false) or the rows commit's, at draft_table_ and in d.seqs
+  static size_t table_at(uint32_t g, bool commit) { return (commit * kDraftGroups + g) * kSeqsTableBytes; }
   // The 2-bit head's `scales` argument at `rows` rows of x: past 8 rows its rows' sums by the binary's gemm_sm_rowsum
   // into `table` ([hidden / 64][rows rounded up to 8] fp32, spent before the head's candidates write it), otherwise
   // `head` (layout 3 reads no scales).
@@ -308,6 +329,11 @@ class Engine {
                           const void* x, void* table);
   // The last row step's commit, every run's count set (or its request reset): before anything else reads or writes.
   void flush_rows();
+  // Under `--deterministic` (no deep lists) on the page pool, a request's own verify of 2+ rows runs its full visits'
+  // attention on the row step's form (attn_rows) over a one-run row table, which its list copies from rows_host_ -
+  // lone_rows writes that table for the selected request's `m` rows from `pos`, after flush_rows, before the replay.
+  bool lone_rows_attn(uint32_t m) const { return pool_ && !deep_lists_ && m > 1; }
+  void lone_rows(uint32_t pos, uint32_t m);
   // A row step's checks, pages, row table and pending runs, and its list (recorded once a row count, ended by
   // `close`): verify_rows submits it; TpEngine both cards' together.
   l0::CmdList& rows_step(std::span<const RowRun> runs, std::function_ref<void(l0::CmdList&)> close);
@@ -383,6 +409,8 @@ class Engine {
     size_t visit = 0;
     uint32_t phase = 0;   // the visit's next part: 0 its attention, 1 its experts, 2 the rest of the visit
     bool gathered = false;   // tp, a split chunk: the part's glue ran and its rows crossed (the part's linears next)
+    bool sent_first = false;   // tp, a split chunk: the other card's rows of the experts' sum are recorded
+    ze_event_handle_t late = nullptr;   // tp: the k and v linears' rows arrive with this event (Crossing::late)
     void *current = nullptr, *next = nullptr, *midpoint = nullptr, *prev_midpoint = nullptr;
     uint32_t finished = 0;
     const void* quantized = nullptr;
@@ -403,7 +431,19 @@ class Engine {
     // route rows
     std::array<std::pair<const void*, size_t>, 10> gather{};
     uint32_t ranges = 0;
+    // The ranges from here on are read only by the k and v linears: they cross last and are waited for there.
+    uint32_t late = 0;
+    bool has_late() const { return late && late < ranges; }
+    // The all-reduce of the experts: `part` holds the rows the other card sums; recording the walk again adds the rest
+    // while they cross.
+    bool more = false;
   };
+  // The rows of a split chunk's all-reduce (first, count) that card `rank` sums: the ones its glue and commit read
+  // (`half`). The other card sends it those.
+  static std::array<std::pair<uint32_t, uint32_t>, 2> tp_sum_rows(uint32_t rows, uint32_t half, uint32_t rank) {
+    if (rank == 0) return {{{0, half}, {rows - 3, 3}}};
+    return {{{half - 3, rows - half + 3}, {0, 0}}};
+  }
   // tp: the first row of a prompt chunk's glue that card 1 runs (card 0 the rows before it), 0 when the chunk is
   // too short to split: whole 8-row groups (ink_prefill_controller's), at least 64 rows.
   static uint32_t tp_split_rows(uint32_t rows) { return rows >= 64 ? rows / 2 / 8 * 8 : 0; }
@@ -430,7 +470,7 @@ class Engine {
   void rotate_int8_linears();
   void make_s4_experts();
   void copy_logits(uint32_t row, std::span<float> out);
-  std::unique_ptr<TopLogits> top_;   // read_top_logits' kernels (made at the first call)
+  std::unique_ptr<TopLogits> top_;   // read_top_logits' kernels (made and warmed at load)
   void report_profile(const std::string& what, double wall);
   void profile_list(const std::string& what, std::function_ref<void(l0::CmdList&)> record);
   void linear(l0::CmdList& list, const std::string& name, uint32_t rows, const void* input, void* output);
@@ -486,6 +526,7 @@ class Engine {
   // all of them before the first reset (the allocation's contents are unknown).
   uint32_t written_ = UINT32_MAX;
   BlockHook block_hook_;
+  bool prefill_part_ = false;   // set_prefill_part
   std::shared_ptr<const PromptMedia> media_;   // the selected request's images (set_media), or null
   // The prompt pass's image rows, fp32 back to back in host memory: a pass records all its chunks before it waits, so
   // each chunk's rows stay until the pass ends. One allocation, grown to the largest pass's image rows and kept.
@@ -495,6 +536,10 @@ class Engine {
   // the next chunks (the positions they read are final) and are joined before prefill() returns.
   bool overlap_kv_ = false;
   std::unique_ptr<l0::CmdList> kv_store_;
+  // the snapshots' copies outside such a hook (the copy engine, lazy; tp: each card's); snap_beside_: snap_beside
+  std::unique_ptr<l0::CmdList> snap_end_;
+  l0::CmdList& snap_end();
+  bool snap_beside_ = false;
   // one card, inside a store-only mid-prompt hook: save_state reads the shadow image (record_state_shadow), which
   // shadowed_ signals written.
   bool store_only_hook_ = true, shadow_ = false;
@@ -546,8 +591,9 @@ class Engine {
   // image, the 16-row step's ids (wide_cur's then wide_out's image), the last step's runs awaiting their commit
   // (slot, first row, rows, accepted - 0 until committed or reset).
   std::array<std::unique_ptr<l0::CmdList>, kStepRows> rows_target_, rows_commit_;
-  std::unique_ptr<l0::CmdList> draft_seqs_;
-  uint32_t* draft_table_ = nullptr;   // the batched draft's row table's host image, then the rows commit's
+  std::array<std::unique_ptr<l0::CmdList>, kDraftGroups> draft_seqs_;   // a group's batched draft (draft_group)
+  uint32_t* draft_table_ = nullptr;   // the batched draft's row tables' host image, then the rows commit's (table_at)
+  uint32_t group1_ = 0;   // past kDraftSeqs requests the second group's first request, else 0 (one group)
   Control* rows_ctrl_ = nullptr;
   StepIo* rows_io_ = nullptr;
   BatchRow* rows_host_ = nullptr;

@@ -27,8 +27,9 @@ std::string with_slash(const std::string& d) { return d.empty() || d.back() == '
 std::vector<uint64_t> i64s(const SafetensorsSet& set, const std::string& dir, const std::string& name) {
   auto it = set.tensors().find(name);
   if (it == set.tensors().end())
-    throw std::runtime_error("n-gram table file " + dir + ": no tensor '" + name + "' (tools/quantize/qwen4exp/ple_int8.py "
-                             "writes it)");
+    throw std::runtime_error("n-gram table file " + dir + ": no tensor '" + name + "' (the quantizer repo's "
+                             "tools/quantize/qwen4exp/ple_int8.py writes it, "
+                             "https://github.com/urakozz/intel-arc-inference-server-quantizer)");
   const TensorInfo t = it->second;   // a copy (loader.cc's -Wdangling-reference note)
   if (t.dtype != "I64" || t.shape.size() != 1)
     throw std::runtime_error("n-gram table file " + dir + ": '" + name + "' is " + t.dtype + " rank " +
@@ -52,7 +53,7 @@ std::string show(const A& v, const B& w) {
   return s + (w.size() > 4 ? ", ...]" : "]");
 }
 
-uint64_t fnv1a(const std::string& s) {   // FNV-1a 64, the record's name hash
+uint64_t fnv1a(const std::string& s) {   // FNV-1a 64, the file's name hash
   uint64_t x = 0xcbf29ce484222325ull;
   for (unsigned char c : s) x = (x ^ c) * 0x100000001b3ull;
   return x;
@@ -234,14 +235,26 @@ void check_q4_ple(const model::Qwen4ExpDesc& d, const Q4PleHost& h) {
                                " rows, head " + std::to_string(i) + "'s vocabulary is " + std::to_string(sizes[i]));
 }
 
+size_t q4_host_margin_bytes() {
+  const char* v = std::getenv("B70_HOST_MARGIN_GB");
+  if (v == nullptr || *v == '\0') return kQ4PleHostMargin;
+  char* end = nullptr;
+  const long long gb = std::strtoll(v, &end, 10);
+  if (end == v || *end != '\0' || gb < 1 || gb > 64)
+    throw std::runtime_error("B70_HOST_MARGIN_GB=" + std::string(v) + ": integer 1..64 (GiB) or unset");
+  return size_t(gb) << 30;
+}
+
 void check_q4_ple_host_fit(size_t table_bytes, size_t mem_available) {
   if (mem_available == 0) return;
-  if (table_bytes + kQ4PleHostMargin > mem_available)
+  const size_t margin = q4_host_margin_bytes();
+  if (table_bytes + margin > mem_available)
     throw std::runtime_error("the n-gram table is " + std::to_string(table_bytes) + " B (" +
                              std::to_string(table_bytes / 1000000000.0).substr(0, 6) + " GB) of pinned host memory, "
                              "but MemAvailable is " + std::to_string(mem_available) + " B (" +
                              std::to_string(mem_available / 1000000000.0).substr(0, 6) +
-                             " GB) and the rule keeps a 16 GiB margin (the measured pinned cap) - free host memory first");
+                             " GB) and the rule keeps a " + std::to_string(margin >> 30) +
+                             " GiB margin (the measured pinned cap) - free host memory first");
 }
 
 size_t q4_ple_pinned_bytes(const Q4PleHost& h, bool ssd) {
@@ -249,7 +262,7 @@ size_t q4_ple_pinned_bytes(const Q4PleHost& h, bool ssd) {
 }
 
 bool q4_host_fits(size_t pinned_bytes, size_t mem_available) {
-  return mem_available == 0 || pinned_bytes + kQ4PleHostMargin <= mem_available;
+  return mem_available == 0 || pinned_bytes + q4_host_margin_bytes() <= mem_available;
 }
 
 void check_q4_host_fit(size_t ple_bytes, size_t mirror_bytes, size_t prefix_bytes, size_t mem_available) {
@@ -259,7 +272,8 @@ void check_q4_host_fit(size_t ple_bytes, size_t mirror_bytes, size_t prefix_byte
   throw std::runtime_error("pinned host memory does not fit: the n-gram table " + gb(ple_bytes) +
                            " + the experts that do not fit the cards " + gb(mirror_bytes) + " + the prefix cache " +
                            gb(prefix_bytes) + " = " + gb(sum) + ", but MemAvailable is " + gb(mem_available) +
-                           " and a 16 GiB margin is kept - free host memory first (other jobs), or ask for a smaller "
+                           " and a " + std::to_string(q4_host_margin_bytes() >> 30) +
+                           " GiB margin is kept - free host memory first (other jobs), or ask for a smaller "
                            "--prefix-cache-gb or a shorter --max-len (a shorter context leaves more VRAM for experts)");
 }
 
@@ -282,9 +296,11 @@ std::string q4_ple_dir(const std::string& snapshot_dir) {
   const std::string dir = s + "-ple-int8/";
   if (::stat((dir + "model.safetensors.index.json").c_str(), &st) != 0)
     throw std::runtime_error("no int8 n-gram table at " + inside + " or " + dir + ": the engine reads the n-gram "
-                             "table as int8 rows - it ships as ple-int8/ in "
-                             "urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ (download that folder too), or make it "
-                             "from a checkpoint's bf16 table with: python3 tools/quantize/qwen4exp/ple_int8.py " +
+                             "table as int8 rows - it ships as ple-int8/ in urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ "
+                             "and urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ (download that folder too), or make it "
+                             "from a checkpoint's bf16 table with the quantizer repo's tools/quantize/qwen4exp/ple_int8.py "
+                             "(https://github.com/urakozz/intel-arc-inference-server-quantizer), run from that repo's root: "
+                             "python3 tools/quantize/qwen4exp/ple_int8.py " +
                              snapshot_dir + " " + dir);
   return dir;
 }

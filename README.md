@@ -2,17 +2,24 @@
 
 # intel-arc-inference-server
 
-**A fast LLM server for Intel Arc Pro B70 cards, written from scratch.**
+**A fast LLM server for Intel Arc Pro B70, B65 and B60 cards, written from scratch.**
 
 Hand-written Level Zero kernels for every model it runs, no PyTorch or vLLM underneath, and an OpenAI-compatible
 API built for long coding-agent sessions.
 
 <a href="https://hub.docker.com/r/urakozz/intel-arc-inference-server"><img src="https://img.shields.io/docker/v/urakozz/intel-arc-inference-server?sort=semver&label=docker&style=for-the-badge&logo=docker&logoColor=white&color=2496ED" alt="Docker"></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue?style=for-the-badge" alt="License"></a>
-<img src="https://img.shields.io/badge/hardware-Arc%20Pro%20B70-0071C5?style=for-the-badge&logo=intel&logoColor=white" alt="Arc Pro B70">
+<img src="https://img.shields.io/badge/hardware-Arc%20Pro%20B70%20%7C%20B65%20%7C%20B60-0071C5?style=for-the-badge&logo=intel&logoColor=white" alt="Arc Pro B70, B65 and B60">
 <a href="https://discord.gg/dNWkGB9fvJ"><img src="https://img.shields.io/badge/discord-OpenArc-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord"></a>
 
 [Performance](#performance) · [Models](#models) · [Install](#install) · [Run](#run) · [Docs](#docs)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://github.com/urakozz/intel-arc-inference-server/releases/latest/download/speeds-dark.png">
+  <img src="https://github.com/urakozz/intel-arc-inference-server/releases/latest/download/speeds-light.png" width="900" alt="Writing and prompt speeds of Qwen4-35B-A3B and Qwen3.8-Flash-Next on two Arc Pro B70">
+</picture>
+
+<sub>Speeds of the latest release, [how they are measured](#performance)</sub>
 
 </div>
 
@@ -20,13 +27,15 @@ API built for long coding-agent sessions.
 
 ## Highlights
 
-- **Fast writing, on by default.** Every model drafts ahead with its MTP head or a DFlash 2 drafter. Qwen4-35B-A3B
-  writes code at **380 t/s** on a single card. Qwen3.8-27B can also take Tencent's DSpine drafter, which guesses up to
+- **Fast writing, on by default.** Every generating model drafts ahead with its MTP head or a DFlash 2 drafter. Qwen4-35B-A3B
+  writes code at **378 t/s** on a single card. Qwen3.8-27B can also take Tencent's DSpine drafter, which guesses up to
   15 tokens at a time: JSON at **230 t/s** and file edits at 212 t/s on one card.
-- **Fast prompts.** Qwen4-35B-A3B reads a 32k prompt at **17,431 t/s** on two cards, a 4k prompt at 11,537 t/s on one card.
+  Qwen3.8-Flash-Next writes code at **321 t/s** on two cards.
+- **Fast prompts.** Qwen4-35B-A3B reads a 32k prompt at **18,911 t/s** on two cards, a 4k prompt at 11,944 t/s on one card.
 - **Long context on modest hardware.** Qwen3.8-27B's full 262k tokens on one 32 GB card, Qwen4-35B-A3B's 524k, and
   1M tokens on two cards.
-- **Several requests at once.** A coding agent and its subagents share the cards, up to 4 requests a card.
+- **Several requests at once.** A coding agent and its subagents share the cards: 16 requests on Qwen4-35B-A3B write
+  **785 t/s** in total on two cards, 8 write 616 t/s on one card, and 16 on Qwen3.8-Flash-Next write 450 t/s on two cards.
 - **One choice to make.** You pick how many requests run at once; the engine sizes context, cards and caches from
   that, and tells you at startup if something does not fit.
 
@@ -42,26 +51,40 @@ fast a prompt is read: 4k / 32k.
 
 | Setup | Score | Code | File edits | JSON | Reasoning | Summaries | Prose | Chat | Math | Prompt |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **One card** | **323** | **380** | 342 | 479 | 230 | 297 | 184 | 294 | 414 | 11,537 (4k, int8) |
-| Two cards, `tp` | 372 | 433 | 394 | 571 | 277 | 313 | 205 | 370 | 501 | 17,431 (32k, int8) |
+| **One card** | **337** | **378** | 354 | 555 | 238 | 288 | 188 | 313 | 435 | 11,944 (4k, int8) |
+| Two cards, `tp` | 400 | 457 | 431 | 658 | 286 | 330 | 209 | 381 | 530 | 18,911 (32k, int8) |
+| Two cards, `tp`, high precision (W8A16) | 311 | 347 | 337 | 478 | 240 | 282 | 168 | 279 | 407 | 16,746 (32k, int8) |
+
+The high-precision row runs [Qwen4-35B-A3B-W8A16](https://huggingface.co/urakozz/Qwen4-35B-A3B-W8A16-g64-AutoRound-GPTQ)
+(61 GB, every quantised weight int8, two cards only). It stays closer to the bf16 original than the int4 export: KL
+divergence 0.020 against 0.083, and the same top token 97.0 % of the time against 93.7 %.
 
 ### Qwen3.8-Flash-Next
 
 | Setup | Score | Code | File edits | JSON | Reasoning | Summaries | Prose | Chat | Math | Prompt |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Two cards, `tp`** | **160** | **215** | 192 | 185 | 109 | 112 | 105 | 108 | 206 | 7,578 (32k, int8) |
+| **Two cards, `tp`** | **275** | **321** | 316 | 393 | 207 | 238 | 149 | 219 | 328 | 7,568 (32k, int8) |
 
 <details>
 <summary><b>Several requests at once</b></summary>
 <br>
 
-Total tokens per second across all requests, Qwen4-35B-A3B. One request is the same server alone, for scale.
+Total tokens per second across all requests, greedy (BetterBench's concurrency sweep). One request is the same server
+alone, for scale.
 
-| Setup | 1 request | 2 requests | 4 requests | 8 requests |
-|---|---:|---:|---:|---:|
-| One card | 278 | 338 | 426 | |
-| Two cards, `tp` | 319 | 399 | 485 | 577 |
-| Two cards, `replica` (a model copy per card) | | 506 | | 750 |
+| Model | Setup | 1 request | 8 requests | 16 requests |
+|---|---|---:|---:|---:|
+| Qwen4-35B-A3B | One card | 309 | 616 | - |
+| Qwen4-35B-A3B | Two cards, `tp` | 358 | 692 | 785 |
+| Qwen4-35B-A3B | Two cards, `replica` (a model copy per card) | 277 | 802 | - |
+| Qwen4-35B-A3B, high precision (W8A16) | Two cards, `tp` | 276 | 520 | - |
+| Qwen3.8-Flash-Next | Two cards, `tp` | 217 | 421 | 450 |
+| Qwen3.8-27B | One card | 121 | 302 | - |
+| Qwen3.8-27B | Two cards, `tp` | 179 | 402 | - |
+| Qwen3.8-27B | Two cards, `replica` (a model copy per card) | - | - | 452 |
+| Inkling 2 Mini | One card | 164 | 236 | - |
+| Inkling 2 Mini | Two cards, `tp` | 205 | 329 | - |
+| Inkling 2 Mini | Two cards, `replica` (a model copy per card) | - | - | 395 |
 
 </details>
 
@@ -69,13 +92,13 @@ Total tokens per second across all requests, Qwen4-35B-A3B. One request is the s
 
 | Model | Setup | Score | Code | Prose | Prompt |
 |---|---|---:|---:|---:|---:|
-| Inkling 2 Mini | one card | 191 | 216 | 131 | 5,417 (4k, int8) |
-| Inkling 2 Mini | two cards, `tp` | 249 | 276 | 171 | 8,514 (4k, int8) |
-| Inkling 2 Mini | one card, DSpark drafter | 141 | 152 | 93 | 5,417 (4k, int8) |
-| Inkling 2 Mini | two cards, `tp`, DSpark drafter | 187 | 207 | 115 | 8,514 (4k, int8) |
-| Qwen3.8-27B | one card | 136 | 169 | 71 | 3,329 (4k, int8) |
-| Qwen3.8-27B | one card, DSpine drafter | 142 | 168 | 58 | 3,329 (4k, int8) |
-| Qwen3.8-27B | two cards, `tp` | 180 | 216 | 106 | 5,146 (4k, int8) |
+| Inkling 2 Mini | one card | 191 | 216 | 131 | 5,742 (4k, int8) |
+| Inkling 2 Mini | two cards, `tp` | 249 | 276 | 171 | 9,687 (4k, int8) |
+| Inkling 2 Mini | one card, DSpark drafter | 141 | 152 | 93 | 5,742 (4k, int8) |
+| Inkling 2 Mini | two cards, `tp`, DSpark drafter | 187 | 207 | 115 | 9,687 (4k, int8) |
+| Qwen3.8-27B | one card | 136 | 169 | 71 | 3,321 (4k, int8) |
+| Qwen3.8-27B | one card, DSpine drafter | 142 | 168 | 58 | 3,321 (4k, int8) |
+| Qwen3.8-27B | two cards, `tp` | 187 | 224 | 104 | 6,196 (4k, int8) |
 
 Inkling 2 Mini's own DSpark drafter (`--spec mtp`) is slower than DFlash 2 in every category, so DFlash 2 is the
 default when it is downloaded.
@@ -83,7 +106,8 @@ default when it is downloaded.
 DSpine pays off on structured output: on one card Qwen3.8-27B writes JSON at 230 t/s with it against 185 with DFlash 2,
 and file edits at 212 against 163, but plain prose is slower with it, so DFlash 2 stays the default.
 
-Prompt speeds use the faster int8 prompt pass (`--prefill-backend l0-int8`) at `--max-len 33280`. More numbers: [docs/benchmarks.md](docs/benchmarks.md).
+Prompt speeds use the faster int8 prompt pass (`--prefill-backend l0-int8`). More numbers:
+[docs/benchmarks.md](docs/benchmarks.md)
 
 ### d1-Omni-2B
 
@@ -99,15 +123,15 @@ Milliseconds for one pass:
 
 ## Models
 
-We run our own int4 quantisations (AutoRound, group 64, GPTQ format); Inkling 2 Mini runs its own release, and
-d1-Omni-2B its own release or our W8A8 export for the faster pass.
+The Qwen models run our own quantised exports (group 64, GPTQ format), Inkling 2 Mini its own release, and d1-Omni-2B
+its own release or our W8A8 export for the faster pass.
 
 | Model | Type | Cards | Context | Drafter |
 |---|---|---|---|---|
 | [**Qwen4-35B-A3B**](https://huggingface.co/urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ) | MoE, 256 experts | 1 or 2 | 262k, 524k with int8 KV, 1M on two cards | [DFlash 2](https://huggingface.co/urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound) |
-| [**Qwen3.8-Flash-Next**](https://huggingface.co/urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ) | MoE, 512 experts | 2 | 64k, up to 262k | [DFlash 2](https://huggingface.co/urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound) |
+| [**Qwen3.8-Flash-Next**](https://huggingface.co/urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ) | MoE, 512 experts | 2 | 64k, up to 262k | [DFlash 2](https://huggingface.co/urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound) |
 | [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | looped MoE | 1 or 2 | 1M on two cards | [DFlash 2](https://huggingface.co/urakozz/Inkling-2-Mini-DFlash2-W4A16-g64-AutoRound) |
-| [Qwen3.8-27B](https://huggingface.co/urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ) | dense | 1 or 2 | 262k | [DFlash 2](https://huggingface.co/urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound), or [DSpine](https://huggingface.co/urakozz/Qwen3.8-27B-DSpine-b16-W4A16-g64-AutoRound) on one card |
+| [Qwen3.8-27B](https://huggingface.co/urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ) | dense | 1 or 2 | 262k | [DFlash 2](https://huggingface.co/urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound), or [DSpine](https://huggingface.co/urakozz/Qwen3.8-27B-DSpine-b16-W4A16-g64-AutoRound) |
 | [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B) | dense, answers in one pass, no generation | 1 | 64k | none |
 | [d1-2B](https://huggingface.co/LiquidAI/d1-2B) | the same text model, bf16 pass only | 1 | 64k | none |
 
@@ -123,31 +147,40 @@ Qwen4-35B-A3B, Qwen3.8-Flash-Next, Inkling 2 Mini and Qwen3.8-27B read images in
 ## Install
 
 You need Linux with the `xe` kernel driver. Two cards also need peer-to-peer between them (native from kernel 7.4)
-and the cards' GuC firmware 70.83.0 or newer: older versions hang a card now and then
-([how to check and update](docs/guc-firmware.md)).
+and GuC firmware 70.83.0 or newer on the cards ([how to check and update](docs/guc-firmware.md)).
 
 ```sh
-docker pull urakozz/intel-arc-inference-server:1.10.0
+docker pull urakozz/intel-arc-inference-server:1.13.0
 ```
+
+The image runs on the Arc Pro B70 and B65. The Arc Pro B60 is another die and takes its own build: the image
+`urakozz/intel-arc-inference-server:<version>-bmg-g21` or the tarball
+`intel-inference-server-<version>-bmg-g21-linux-x86_64.tar.gz` ([the B60](docs/01-hardware.md#arc-pro-b60))
+
+**Intel D270 (Crescent Island): experimental support.** Intel's data center GPU takes its own build: the image
+`urakozz/intel-arc-inference-server:<version>-cri` or the tarball `intel-inference-server-<version>-cri-linux-x86_64.tar.gz`
+([the D270](docs/01-hardware.md#intel-d270))
 
 The engine never downloads models. Fetch the one you want into the Hugging Face cache once:
 
 ```sh
-# Qwen4-35B-A3B (41 GB) and its drafter
+# Qwen4-35B-A3B (43 GB) and its drafter
 hf download urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ
 hf download urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound
 
-# Qwen3.8-Flash-Next (133 GB; skips the bf16 n-gram table only other engines read) and its drafter
-hf download urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ \
-  --exclude "model-0000[4-9]-*" --exclude "model-0001?-*" --exclude "model-0002[0-3]-*"
+# Qwen4-35B-A3B high precision (61 GB, two cards), with the same drafter
+hf download urakozz/Qwen4-35B-A3B-W8A16-g64-AutoRound-GPTQ
+
+# Qwen3.8-Flash-Next (111 GB) and its drafter
+hf download urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ
 hf download urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound
 
 # Inkling 2 Mini (20 GB) and its drafter
 hf download thinkingmachines/Inkling-2-Mini
 hf download urakozz/Inkling-2-Mini-DFlash2-W4A16-g64-AutoRound
 
-# Qwen3.8-27B and its drafter
-hf download urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ
+# Qwen3.8-27B (20 GB) and its drafter
+hf download urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ --exclude "*-of-00004.safetensors"
 hf download urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound
 # optional: the DSpine drafter for JSON and file edits on one card
 hf download urakozz/Qwen3.8-27B-DSpine-b16-W4A16-g64-AutoRound
@@ -158,11 +191,61 @@ hf download urakozz/d1-Omni-2B-W8A8-AutoRound
 ```
 
 <details>
+<summary><b>Verify the image</b></summary>
+<br>
+
+Every image is signed with [cosign](https://docs.sigstore.dev/cosign/) by its digest, and carries an SBOM (the list
+of packages in it) and its build provenance. The public key is [cosign.pub](cosign.pub) at the root of this
+repository and on every GitHub release:
+
+```sh
+curl -LO https://raw.githubusercontent.com/urakozz/intel-arc-inference-server/main/cosign.pub
+cosign verify --key cosign.pub urakozz/intel-arc-inference-server:1.13.0
+```
+
+`cosign verify` lists the checks it made and exits non-zero when no valid signature matches the key. To read the SBOM
+or the provenance:
+
+```sh
+docker buildx imagetools inspect urakozz/intel-arc-inference-server:1.13.0 --format '{{ json .SBOM.SPDX }}'
+docker buildx imagetools inspect urakozz/intel-arc-inference-server:1.13.0 --format '{{ json .Provenance.SLSA }}'
+```
+
+</details>
+
+<details>
+<summary><b>Offline install: a USB stick</b></summary>
+<br>
+
+On a machine with internet access, pull and verify the image as above, fetch the models with `hf download`, then save
+both to a stick formatted exFAT or ext4 (FAT32 stops at 4 GB a file). A tar file keeps the Hugging Face cache's
+links, which exFAT cannot hold:
+
+```sh
+docker save urakozz/intel-arc-inference-server:1.13.0 | gzip > /media/usb/b70-serve-1.13.0.tar.gz
+tar -C ~/.cache/huggingface -cf /media/usb/hf-models.tar hub/models--urakozz--Qwen4-35B-A3B-*
+```
+
+On the offline machine:
+
+```sh
+docker load -i /media/usb/b70-serve-1.13.0.tar.gz
+mkdir -p ~/.cache/huggingface && tar -C ~/.cache/huggingface -xf /media/usb/hf-models.tar
+```
+
+The engine never downloads anything, so it starts from these as it would online. The tarball below travels the same
+way. Its GPU packages are fetched on a connected machine with the same Ubuntu release that does not have them yet:
+`apt-get install --download-only` puts each package and every dependency that machine lacks into its apt cache
+(`/var/cache/apt/archives`), and the stick's copy of those files is installed with `sudo apt install ./*.deb`
+
+</details>
+
+<details>
 <summary><b>Without Docker: the tarball</b></summary>
 <br>
 
-`intel-inference-server-<version>-linux-x86_64.tar.gz` holds `bin/b70-serve`, `bin/b70-decode` and the compiled
-kernels. The host also needs the GPU packages the Docker image and the kernels are built with - compute runtime
+`intel-inference-server-<version>-linux-x86_64.tar.gz` holds `bin/b70-serve`, `bin/b70-decode`, `bin/b70-visiond` and
+the compiled kernels. The host also needs the GPU packages the Docker image and the kernels are built with - compute runtime
 26.44.40734.11, IGC 2.43.10, gmmlib 22.10.2 and the Level Zero loader 1.34.0, from Intel's graphics PPA (the
 command below) - and glibc 2.43 or newer; libwebp 7 (`libwebp7`) for WebP image input (without it b70-serve starts,
 says so, and refuses WebP images).
@@ -174,8 +257,8 @@ sudo apt install libze1=1.34.0-1~26.04~ppa1 libze-intel-gpu1=26.44.40734.11-1~26
 ```
 
 ```sh
-tar -xzf intel-inference-server-1.10.0-linux-x86_64.tar.gz
-./intel-inference-server-1.10.0/bin/b70-serve urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ
+tar -xzf intel-inference-server-1.13.0-linux-x86_64.tar.gz
+./intel-inference-server-1.13.0/bin/b70-serve urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ
 ```
 
 </details>
@@ -201,13 +284,16 @@ ctest --test-dir build
 
 ```sh
 B70="docker run --rm --device /dev/dri --group-add $(getent group render | cut -d: -f3) \
-    -v $HOME/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 urakozz/intel-arc-inference-server:1.10.0"
+    -v $HOME/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 urakozz/intel-arc-inference-server:1.13.0"
 
 $B70 urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ --prefix-split-last
 ```
 
-That serves an OpenAI-compatible API on port 8000. `GET /health` answers 503 while the model loads and 200 once it
-serves. The drafter, the prefix cache and the model's own sampling settings are on by default.
+That serves an OpenAI-compatible API on port 8000, and Anthropic's Messages API for
+[Claude Code](docs/17-running-models.md#claude-code-and-other-anthropic-api-clients). `GET /health` answers 503 while
+the model loads and 200 once it serves; `GET /ready` also answers 503 while the request queue is full. For Kubernetes
+there is a [Helm chart](docs/kubernetes.md). The drafter, the prefix cache and the model's own sampling settings are on
+by default.
 `--prefix-split-last` is for coding agents such as opencode that drop the model's reasoning from the history: the next
 turn then hits the prefix cache exactly where it changed. Leave it off for benchmarks.
 
@@ -223,7 +309,7 @@ $B70 urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ --parallel 1 --prefix-split-
 #   --parallel tp              two cards
 
 # Qwen3.8-Flash-Next on two cards, 64k context (--max-len 131072 or 262144 for more)
-$B70 urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ --prefix-split-last
+$B70 urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ --prefix-split-last
 
 # Inkling 2 Mini on one card
 $B70 thinkingmachines/Inkling-2-Mini --prefix-split-last
@@ -236,7 +322,7 @@ $B70 urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ --prefix-split-last \
 # Qwen3.8-27B, full 262k context on one 32 GB card
 $B70 urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ --spec mtp --kv-cache int8 --prefix-split-last
 
-# d1-Omni-2B on one card, the W8A8 pass; it answers d1's requests on POST /v1/decisions (docs/17-running-models.md)
+# d1-Omni-2B on one card, the W8A8 pass; it answers d1's requests on POST /v1/decisions
 $B70 LiquidAI/d1-Omni-2B --prefill-backend l0-int8
 ```
 
@@ -248,17 +334,15 @@ The one setting to choose is `--max-num-seqs N`. The engine sizes everything els
 
 | N | What you get |
 |---|---|
-| **1** (default) | One session with the largest context that fits. On two cards every layer is split over both (`tp`), the fastest single session. |
-| **2 to 4** on one card | A coding agent with subagents. The requests share the card's KV cache: the main session uses most of it while subagents run short, and a paused session resumes from the prefix cache in about a second. |
-| **up to 8** on two cards | A model copy per card by default (`replica`), or one copy split over both (`--parallel tp`) for about twice the KV room. |
-
-Qwen3.8-Flash-Next takes 2 to 4 requests under `tp`, but the total is not higher than one at a time: the
-experts that do not fit on the cards are read over PCIe for each request.
+| **1** (default) | One session with the largest context that fits. On two cards Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B split every layer over both (`tp`), the fastest single session; Inkling 2 Mini does with `--parallel tp` |
+| **8** | A coding agent with subagents. The requests share the KV cache: the main session uses most of it while subagents run short, and a paused session resumes from the prefix cache in about a second. Qwen4-35B-A3B on one card, or on two (split over both by default, or a model copy per card with `--parallel replica` for the highest total); Qwen3.8-Flash-Next on two cards; Qwen3.8-27B and Inkling 2 Mini on one card, or on two (split over both). d1-Omni-2B and d1-2B put up to 8 waiting sequences in one pass on their own |
+| **16** | Qwen4-35B-A3B and Qwen3.8-Flash-Next on two cards, split over both; Qwen4-35B-A3B, Qwen3.8-27B and Inkling 2 Mini on two cards with `--parallel replica`, 8 a card |
 
 Each request can set its reasoning effort (`reasoning_effort`: `xhigh`, `high`, `low` or `off`). The drafter can be
 switched on a running server without a reload:
-`curl localhost:8000/v1/control/reconfigure -d '{"spec": "off"}'`. Every flag and recipe:
-[docs/17-running-models.md](docs/17-running-models.md).
+`curl localhost:8000/v1/control/reconfigure -d '{"spec": "off"}'`
+
+Every flag and recipe: [docs/17-running-models.md](docs/17-running-models.md)
 
 ---
 
@@ -270,6 +354,8 @@ switched on a running server without a reload:
 ## Licence
 
 AGPL-3.0-only ([LICENSE](LICENSE)), with a commercial licence for companies that cannot work under the AGPL:
-[LICENSING.md](LICENSING.md) explains which applies to you.
+[LICENSING.md](LICENSING.md) explains which applies to you. The official Docker image and tarball are free to use, for
+companies too; they also hold proprietary components under
+[their own license](LICENSES/LicenseRef-Proprietary-Components.txt).
 
 Written by Jürgen Kozyrev. Join us on the [OpenArc Discord](https://discord.gg/dNWkGB9fvJ).

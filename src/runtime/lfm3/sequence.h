@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -11,6 +12,13 @@ namespace runtime::lfm3 {
 
 inline constexpr uint32_t kPassRows = 65536;   // a sequence's most tokens (the norms' compiled row stride)
 
+// The bf16 rows [n][hidden] that replace the embedding of tokens [at, at + n): a clip's, on the card as the audio encoder
+// left them, held by every sequence that reads the clip.
+struct MediaRows {
+  uint32_t at = 0, n = 0;
+  std::shared_ptr<const void> bf16;
+};
+
 struct Sequence {
   std::vector<uint32_t> ids;
   uint32_t state_len = 0;
@@ -19,6 +27,7 @@ struct Sequence {
   std::vector<uint32_t> head_rows;    // rows projected through the head (bf16 logits over the vocabulary)
   std::vector<std::vector<uint32_t>> head_ids;   // each head row's asked ids (only their logits), or none: the vocabulary
   uint32_t state_rows = 0;            // rows [0, state_rows) returned as well (pointer reads)
+  std::vector<MediaRows> media;   // each <|audio|> run's encoder rows in place of the table's
 };
 
 struct Answer {

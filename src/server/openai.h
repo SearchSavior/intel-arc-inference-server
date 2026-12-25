@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -9,9 +11,12 @@
 #include <nlohmann/json.hpp>
 
 #include "server/deps.h"
+#include "server/structured_output.h"
 #include "server/toolcall.h"
 
 namespace server {
+
+class KeyUse;
 
 struct Request {
   bool chat = false;
@@ -20,6 +25,11 @@ struct Request {
   // server's ids then differ from the reference set's), and a sorted echo of the model's own call is not the ids it generated.
   nlohmann::ordered_json messages;
   nlohmann::ordered_json tools;
+  // tool_choice, both APIs': auto leaves the call to the model; none masks the format's call markers on the logits;
+  // required opens a call where the answer starts, a named tool its call up to the arguments (server/chat_format.h
+  // ToolOpener). The arguments follow no schema.
+  enum class ToolChoice { Auto, None, Required, Named } tool_choice = ToolChoice::Auto;
+  std::string tool_choice_name;
   bool enable_thinking = true;
   // chat_template_kwargs as sent (an object; enable_thinking included). Which of
   // them reach the template, and which the output parser reads, is the model's
@@ -40,7 +50,7 @@ struct Request {
   std::string model;
   // the OpenAI top-level `reasoning_effort` as sent (null when absent). Which models read it, and how, is
   // the chat format's (Kolibri-1 hands it to its template);
-  // every other model ignores it, as before.
+  // every other model ignores it.
   nlohmann::json reasoning_effort;
   // The most ids of reasoning before the server ends it (chat; 0: none at all), by llama.cpp's reasoning_budget_tokens
   // / thinking_budget_tokens or vLLM's thinking_token_budget; -1 or absent: the server's --reasoning-budget.
@@ -49,11 +59,28 @@ struct Request {
   std::string traceparent;
   // The server's system_fingerprint, not a body field: every response body and stream frame carries it (empty: none).
   std::string system_fingerprint;
+  // The request's hold on its API key (server/api_key.h), not a body field: its name goes on the request log, the
+  // metrics and the trace, and the key counts it as running while a copy lives. Null: the server checks no key.
+  std::shared_ptr<KeyUse> key;
+  // POST /v1/messages (server/anthropic.h): the reply is the Messages API's, its thinking block signed over the ids of
+  // the reasoning (Delta::reasoning_ids). thinking_omitted: thinking.display "omitted" (the blocks without their text).
+  bool messages_api = false, thinking_omitted = false;
+  // Messages API: an assistant message's reasoning restored from its exact ids, by its index in `messages`. Qwen4's
+  // encoder writes them as they are; the formats that render the prompt as one text use the message's
+  // reasoning_content.
+  std::map<size_t, std::vector<uint32_t>> reasoning_ids;
+  // response_format (the Messages API's output_config.format) and the tools declared strict: the grammar the answer
+  // and those tools' arguments follow (server/structured_output.h). any() false: none.
+  StructuredOutput structured;
 };
 
 struct BadRequest : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
+
+// Sets r.tool_choice, refusing (BadRequest) a forced call without tools and a name the tools do not hold. `r.tools`: the
+// OpenAI form ({"type": "function", "function": {"name": ...}} each).
+void set_tool_choice(Request& r, Request::ToolChoice choice, const std::string& name = "");
 
 Request parse_request(const std::string& body, bool chat);
 // with the model's sampling defaults - what a request that names no temperature / top_p /
@@ -79,7 +106,7 @@ Sampling override_generation(Sampling defaults, const nlohmann::json& overrides)
 // cancel the loop default. A greedy request gets no loop default: its ids stay the device argmax's.
 Sampling with_loop_default(const Request& r, float loop_presence, bool override_presence);
 // generation_config.json's `eos_token_id` - an integer or a non-empty list of integers (HF allows both); anything
-// else throws std::invalid_argument naming the key. (b70-serve's eos_ids, which used to hold this, calls it.)
+// else throws std::invalid_argument naming the key. b70-serve's eos_ids calls it.
 std::vector<uint32_t> generation_eos_ids(const nlohmann::json& generation_config);
 
 std::string error_body(const std::string& message, const std::string& type);

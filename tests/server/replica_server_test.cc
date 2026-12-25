@@ -1,6 +1,6 @@
-// 3, 6; B2 / B4 on the host: the server's scheduler path over HTTP -
+// The server's scheduler path over HTTP -
 // server::Server with a cli::ReplicaEngine over two mock cards (tests/server/mock.h StateMockEngine, whose ids
-// depend on its state AND its KV cache) - against today's serial server on one such card. Every response under
+// depend on its state AND its KV cache) - against the serial server on one such card. Every response under
 // the replica server must be the serial server's for the same request (content, ids, finish reason), alone and
 // with two clients at once, streamed or not, the prefix cache on (with --prefix-split-last) and off; a client that
 // disconnects frees its card; a full queue is a 503; a stop mid-request returns at once; --log-requests writes one
@@ -412,6 +412,9 @@ void test_stop(bool replica, bool in_prompt) {
 void test_pairs() {
   {
     Fixture rep(true, size_t(1) << 20, false, "", 4, /*pairs=*/2);
+    // Steps that take time, so the two requests overlap on a slow runner instead of the first ending before the second
+    // arrives and both landing on one pair.
+    rep.c0.step_us = rep.c1.step_us = 2000;
     Fixture serial(false, 0, false);
     const json ja = json::array({msg("user", words("alpha", 30))}), jb = json::array({msg("user", words("beta", 30))});
     // MockTok numbers a word at its first sight: both fixtures see the prompts in one order before the two threads race.
@@ -482,7 +485,7 @@ void test_request_log() {
 
 }  // namespace
 
-// Review: a request whose text rules throw - mid-generation (on_token) or at its end (on_done) - fails
+// A request whose text rules throw - mid-generation (on_token) or at its end (on_done) - fails
 // with a 500 instead of hanging its client; the other card's request and the next requests are served.
 void test_text_rules_throw() {
   Fixture rep(true, size_t(1) << 20, false);

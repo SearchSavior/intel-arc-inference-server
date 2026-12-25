@@ -1,5 +1,5 @@
-// host only: the server over a scripted speculative
-// engine. Every request is served at --mtp 0 (step() only, today's server), at a fixed
+// Host only: the server over a scripted speculative
+// engine. Every request is served at --mtp 0 (step() only), at a fixed
 // K = 3 and with --mtp auto, in bursts of 1..K+1 ids from step_many(); the
 // responses must be the same bytes (modulo the `created` clock), with the engine left at
 // the same position.
@@ -216,6 +216,7 @@ int main() {
     };
     json chat = {{"model", "mock-model"},
                  {"messages", json::array({{{"role", "user"}, {"content", "hi"}}})},
+                 {"tools", json::array({{{"type", "function"}, {"function", {{"name", "read"}}}}})},
                  {"stream", true}};
     const uint32_t n = static_cast<uint32_t>((text.size() + 2) / 3) + 1;   // pieces + EOS
     Fixture probe;

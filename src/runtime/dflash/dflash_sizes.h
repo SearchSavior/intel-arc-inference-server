@@ -85,9 +85,11 @@ struct DFlashSizes : SessionSizes {
   [[=gs::scratch]] size_t ds_tree = 0;
   size_t total() const { return SessionSizes::total() + gs::bytes(*this); }
 };
-// with several sequence slots only (DFlashBuffers::add_sessions): the batched draft's row table, the rows
-// projection's table (shared, [kM + 8 kSeqs] u32 each) and the row lists' taps (`taps`' rows at the 32-row lists'
-// DecodeScratchDims::kWideRowsM). The host writes the
+// with several sequence slots only (DFlashBuffers::add_sessions): the batched draft's row table ([rows + 8 blocks] u32
+// of the widest list: 32 + 8 x 4, past kSeqs slots 64 + 8 x 8, past kSeqsWide 64 + 8 x 16), the rows projection's table
+// (the same up to kSeqsWide slots; past them two of 64 + 8 x 8, one a half of the projection) and
+// the row lists' taps (`taps`' rows at the 32-row lists' DecodeScratchDims::kWideRowsM, past kSeqsWide slots the
+// 64-row list's kSeqsRowsWide). The host writes the
 // tables before each batched list and the row lists write the taps before the projection reads them.
 struct RowsSizes {
   [[=gs::scratch]] size_t seqs = 0;

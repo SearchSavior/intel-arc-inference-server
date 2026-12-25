@@ -183,14 +183,16 @@ const ojson* image_ref(const ojson& part) {
   return nullptr;
 }
 
-// Messages as OpenAI clients send them: content may be null (an assistant turn
-// holding only tool calls) or a list of text and image parts; tool-call arguments arrive as a
+// Messages as OpenAI clients send them: content may be null, or left out of an assistant turn, which reads as null (a
+// turn holding only tool calls), or a list of text and image parts; tool-call arguments arrive as a
 // JSON string and the chat template iterates them as an object (parsed in its own key order, as vLLM's json.loads).
 ojson normalize_message(const ojson& message) {
   ojson out = message;
   // OpenAI's `developer` role is the newer name for `system`; the chat templates know `system` only.
   if (out.at("role") == "developer") out["role"] = "system";
-  const ojson& content = message.at("content");
+  static const ojson kNull;
+  const ojson& content = message.contains("content") ? message.at("content") : kNull;
+  if (content.is_null()) out["content"] = nullptr;
   if (content.is_array()) {
     for (size_t i = 0; i < content.size(); ++i) {
       const ojson& part = content[i];
@@ -357,6 +359,21 @@ std::vector<uint32_t> generation_eos_ids(const json& g) {
   return ids;
 }
 
+void set_tool_choice(Request& r, Request::ToolChoice choice, const std::string& name) {
+  using C = Request::ToolChoice;
+  if ((choice == C::Required || choice == C::Named) && (!r.tools.is_array() || r.tools.empty()))
+    invalid("tool_choice " + std::string(choice == C::Named ? "names a tool" : "requires a call") + " but tools is empty");
+  if (choice == C::Named) {
+    bool held = false;
+    for (const ojson& t : r.tools)
+      held = held || (t.is_object() && t.contains("function") && t.at("function").is_object() &&
+                      t.at("function").value("name", "") == name);
+    if (!held) invalid("tool_choice names \"" + name + "\", which is not in tools");
+  }
+  r.tool_choice = choice;
+  r.tool_choice_name = name;
+}
+
 Request parse_request(const std::string& body, bool chat, const Sampling& defaults) {
   // Parsed in the body's key order; messages and tools are taken out as they are (the template prints that order).
   ojson request;
@@ -381,16 +398,33 @@ Request parse_request(const std::string& body, bool chat, const Sampling& defaul
     const ojson& messages = request.at("messages");
     if (!messages.is_array()) invalid("messages must be an array");
     if (messages.empty()) invalid("messages must not be empty");
-    for (const ojson& message : messages) {
+    for (size_t m = 0; m < messages.size(); ++m) {
+      const ojson& message = messages[m];
       if (!message.is_object()) invalid("messages entries must be objects");
       if (!message.contains("role") || !message.at("role").is_string()) {
         invalid("message role must be a string");
       }
-      if (!message.contains("content")) invalid("content must be a string");
+      if (!message.contains("content") && message.at("role") != "assistant")
+        invalid("messages[" + std::to_string(m) + "]: a message of role '" + message.at("role").get<std::string>() +
+                "' needs content (the key is missing)");
     }
     out.messages = ojson::array();
     for (const ojson& message : messages) out.messages.push_back(normalize_message(message));
     out.tools = request.contains("tools") ? std::move(request.at("tools")) : ojson(nullptr);
+    // "auto", "none", "required" or {"type": "function", "function": {"name": ...}}; null and allowed_tools are auto
+    if (const auto c = request.find("tool_choice"); c != request.end() && !c->is_null()) {
+      using C = Request::ToolChoice;
+      if (*c == "none") set_tool_choice(out, C::None);
+      else if (*c == "required") set_tool_choice(out, C::Required);
+      else if (c->is_object() && c->value("type", "") == "function") {
+        const auto f = c->find("function");
+        if (f == c->end() || !f->is_object() || !f->contains("name") || !f->at("name").is_string())
+          invalid("tool_choice.function.name must be a string");
+        set_tool_choice(out, C::Named, f->at("name").get<std::string>());
+      } else if (*c != "auto" && !(c->is_object() && c->value("type", "") == "allowed_tools")) {
+        invalid("tool_choice must be \"none\", \"auto\", \"required\" or a function");
+      }
+    }
     ChatFields fields;
     json_struct::read(request, fields, invalid);
     if (fields.chat_template_kwargs) {
@@ -427,6 +461,13 @@ Request parse_request(const std::string& body, bool chat, const Sampling& defaul
     if (!request.contains("prompt")) invalid("missing prompt");
     if (!request.at("prompt").is_string()) invalid("prompt must be a string");
     out.prompt = request.at("prompt").get<std::string>();
+  }
+  // structured output (server/structured_output.h): a strict schema the grammar cannot enforce is refused here
+  try {
+    if (const auto rf = request.find("response_format"); rf != request.end()) read_response_format(*rf, out.structured);
+    if (chat) read_strict_tools(out.tools, out.structured);
+  } catch (const SchemaError& e) {
+    invalid(e.what());
   }
 
   Tail tail;

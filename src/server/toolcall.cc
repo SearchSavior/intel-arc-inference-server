@@ -93,6 +93,46 @@ bool is_string_type(const json& type) {
   return has_string;
 }
 
+// "<tool_call>" + whitespace + "<function=" at `at`.
+bool opens_call(const std::string& s, size_t at) {
+  if (!starts_at(s, at, kCallBegin)) return false;
+  at += std::char_traits<char>::length(kCallBegin);
+  while (at < s.size() && is_ws(s[at])) ++at;
+  return starts_at(s, at, kFunction);
+}
+
+// "</tool_call>" at `at`, after "</function>" + whitespace.
+bool closes_call(const std::string& s, size_t at) {
+  if (!starts_at(s, at, kCallEnd)) return false;
+  while (at > 0 && is_ws(s[at - 1])) --at;
+  const size_t fe = std::char_traits<char>::length(kFunctionEnd);
+  return at >= fe && starts_at(s, at - fe, kFunctionEnd);
+}
+
+// A value may quote whole calls (a file about the call format): the position past the call quoted at `at`, the calls
+// inside it included; npos when no whole call starts there.
+size_t quoted_call_end(const std::string& s, size_t at) {
+  if (!opens_call(s, at)) return std::string::npos;
+  size_t depth = 0;
+  for (size_t p = at; p != std::string::npos; p = s.find('<', p + 1)) {
+    if (opens_call(s, p)) ++depth;
+    else if (closes_call(s, p) && --depth == 0) return p + std::char_traits<char>::length(kCallEnd);
+  }
+  return std::string::npos;
+}
+
+// The "</tool_call>" that closes the call whose text after "<tool_call>" is `s`: the first one outside the calls it
+// quotes. npos: still open.
+size_t call_close(const std::string& s) {
+  if (s.find(kCallEnd) == std::string::npos) return std::string::npos;
+  for (size_t p = s.find('<'); p != std::string::npos; p = s.find('<', p)) {
+    if (closes_call(s, p)) return p;
+    if (!opens_call(s, p)) ++p;
+    else if ((p = quoted_call_end(s, p)) == std::string::npos) return p;
+  }
+  return std::string::npos;
+}
+
 // A call's text after "<tool_call>" (up to "</tool_call>" or the end of generation).
 // False when the function tag is incomplete.
 bool parse_call(const std::string& body, const json& tools, ToolCall& call) {
@@ -118,10 +158,17 @@ bool parse_call(const std::string& body, const json& tools, ToolCall& call) {
     const size_t vstart = kgt + 1;
     // The value ends at the first "</parameter>" followed (after whitespace) by the
     // next parameter, the end of the function or the end of the call; any other
-    // "</parameter>" is part of the value.
+    // "</parameter>" is part of the value, as is a whole call the value quotes.
     size_t end = std::string::npos;
-    for (size_t c = body.find(kParameterEnd, vstart); c != std::string::npos;
-         c = body.find(kParameterEnd, c + 1)) {
+    for (size_t c = body.find('<', vstart); c != std::string::npos; c = body.find('<', c)) {
+      if (const size_t q = quoted_call_end(body, c); q != std::string::npos) {
+        c = q;
+        continue;
+      }
+      if (!starts_at(body, c, kParameterEnd)) {
+        ++c;
+        continue;
+      }
       size_t after = c + std::char_traits<char>::length(kParameterEnd);
       while (after < body.size() && is_ws(body[after])) ++after;
       if (after == body.size() || starts_at(body, after, kParameter) ||
@@ -129,6 +176,7 @@ bool parse_call(const std::string& body, const json& tools, ToolCall& call) {
         end = c;
         break;
       }
+      ++c;
     }
     if (end == std::string::npos) break;  // cut mid-value: dropped
     std::string value = body.substr(vstart, end - vstart);
@@ -198,7 +246,7 @@ bool escape_raw_controls(const std::string& text, std::string& out) {
 
 namespace {
 
-// ojson::parse; when that fails, once more after escape_raw_controls' repair (the 2026-11-04 tool-call item).
+// ojson::parse; when that fails, once more after escape_raw_controls' repair.
 ojson parse_repaired(const std::string& text) {
   ojson j = ojson::parse(text, nullptr, false);
   std::string fixed;
@@ -223,6 +271,39 @@ bool parse_json_call(const std::string& body, const json& tools, ToolCall& call)
   call.name = name;
   call.arguments = std::move(args);
   return true;
+}
+
+bool names_tool(const json& tools, const std::string& name, bool whole) {
+  if (!tools.is_array()) return false;
+  return std::ranges::any_of(tools, [&](const json& tool) {
+    if (!tool.is_object()) return false;
+    const json& fn = tool.contains("function") ? tool.at("function") : tool;
+    if (!fn.is_object() || !fn.contains("name") || !fn.at("name").is_string()) return false;
+    const std::string known = fn.at("name").get<std::string>();
+    return whole ? known == name : known.starts_with(name);
+  });
+}
+
+size_t OutputParser::find_run(const std::string& text, const std::string& marker, size_t end, Run& run) const {
+  if (!reads_open_calls()) return std::string::npos;
+  for (size_t at = text.find(marker); at < end; at = text.find(marker, at + 1)) {
+    if (text.size() - at > kMaxHeld) continue;
+    run = read_run(text, at);
+    if (run.kind != Run::Dead) return at;
+  }
+  return std::string::npos;
+}
+
+void OutputParser::emit_run(std::vector<Delta>& out, Run& run, uint64_t seed, uint32_t& index, size_t bytes) {
+  for (ToolCall& call : run.calls) {
+    Delta d;
+    d.kind = Delta::Call;
+    d.call = std::move(call);
+    d.call.id = make_call_id(seed, index);
+    d.index = index++;
+    d.open_bytes = bytes;
+    out.push_back(std::move(d));
+  }
 }
 
 uint64_t new_call_seed() { return next_seed(); }
@@ -272,7 +353,77 @@ bool OutputStream::close_call(std::vector<Delta>& out, const std::string& body, 
   return true;
 }
 
-void OutputStream::run(std::vector<Delta>& out, bool final) {
+// Calls exactly as the checkpoint's layout has them: between the tags only whitespace, a value up to the
+// "</parameter>" that parse_call ends it at, the calls it quotes whole.
+OutputParser::Run OutputStream::read_run(const std::string& s, size_t at) const {
+  Run run;
+  size_t p = at;
+  const auto skip_ws = [&] {
+    while (p < s.size() && is_ws(s[p])) ++p;
+  };
+  // The tag at p: Calls when it is there whole (p moves past it), Open when the text ends inside it, Dead otherwise.
+  const auto tag = [&](const char* t) {
+    const size_t n = std::char_traits<char>::length(t), have = std::min(n, s.size() - p);
+    if (s.compare(p, have, t, have) != 0) return Run::Dead;
+    if (have < n) return Run::Open;
+    p += n;
+    return Run::Calls;
+  };
+  const auto stop = [&run](Run::Kind kind) {
+    run.kind = kind;
+    return run;
+  };
+  for (;;) {
+    skip_ws();
+    if (p == s.size()) return stop(run.calls.empty() ? Run::Open : Run::Calls);
+    if (const Run::Kind k = tag(kCallBegin); k != Run::Calls) return stop(k);
+    const size_t body = p;
+    skip_ws();
+    if (const Run::Kind k = tag(kFunction); k != Run::Calls) return stop(k);
+    const size_t gt = s.find('>', p);
+    if (!names_tool(tools_, s.substr(p, gt == std::string::npos ? gt : gt - p), gt != std::string::npos))
+      return stop(Run::Dead);
+    if (gt == std::string::npos) return stop(Run::Open);
+    p = gt + 1;
+    for (;;) {   // its parameters, up to "</function>"
+      skip_ws();
+      Run::Kind k = tag(kParameter);
+      if (k == Run::Dead) {
+        if (k = tag(kFunctionEnd); k != Run::Calls) return stop(k);
+        break;
+      }
+      if (k == Run::Open) return stop(k);
+      const size_t key_end = s.find_first_of(">\n", p);
+      if (key_end == std::string::npos) return stop(Run::Open);
+      if (s[key_end] == '\n') return stop(Run::Dead);
+      size_t depth = 0;   // the calls the value quotes that are still open
+      for (size_t c = s.find('<', key_end + 1);; c = s.find('<', c + 1)) {
+        if (c == std::string::npos) return stop(Run::Open);
+        if (opens_call(s, c)) {
+          ++depth;
+        } else if (closes_call(s, c)) {
+          if (depth-- == 0) return stop(Run::Dead);
+        } else if (depth == 0 && starts_at(s, c, kParameterEnd)) {
+          p = c + std::char_traits<char>::length(kParameterEnd);
+          const size_t past = p;
+          skip_ws();
+          const Run::Kind next = tag(kParameter), end = next == Run::Dead ? tag(kFunctionEnd) : next;
+          if (end == Run::Open) return stop(Run::Open);
+          p = past;
+          if (end == Run::Calls) break;
+        }
+      }
+    }
+    skip_ws();
+    const size_t close = p;
+    if (const Run::Kind k = tag(kCallEnd); k != Run::Calls) return stop(k);
+    ToolCall call;
+    if (!parse_call(s.substr(body, close - body), tools_, call)) return stop(Run::Dead);
+    run.calls.push_back(std::move(call));
+  }
+}
+
+void OutputStream::run(std::vector<Delta>& out, bool final, bool eos) {
   const auto emit_reasoning = [&out](std::string text) {
     if (text.empty()) return;
     Delta d;
@@ -301,13 +452,25 @@ void OutputStream::run(std::vector<Delta>& out, bool final) {
           skip_ws_ = true;
           continue;
         }
+        Run calls;
+        const size_t m = find_run(buf_, kCallBegin, buf_.size(), calls);
+        if (final && eos && m != std::string::npos && calls.kind == Run::Calls) {
+          emit_reasoning(rtrim(held_ws_ + buf_.substr(0, m)));
+          held_ws_.clear();
+          emit_run(out, calls, seed_, calls_, buf_.size() - m);
+          buf_.clear();
+          state_ = State::Body;
+          return;
+        }
         if (final) {
           emit_reasoning(rtrim(held_ws_ + buf_));
           held_ws_.clear();
           buf_.clear();
           return;
         }
-        const size_t keep = tag_prefix_suffix(buf_, kThinkEnd);
+        const size_t keep = m != std::string::npos ? buf_.size() - m
+                                                   : std::max(tag_prefix_suffix(buf_, kThinkEnd),
+                                                              reads_open_calls() ? tag_prefix_suffix(buf_, kCallBegin) : 0);
         const std::string safe = buf_.substr(0, buf_.size() - keep);
         buf_.erase(0, safe.size());
         const std::string part = rtrim(safe);
@@ -320,7 +483,7 @@ void OutputStream::run(std::vector<Delta>& out, bool final) {
         return;
       }
       case State::Body: {
-        const size_t i = buf_.find(kCallBegin);
+        const size_t i = parse_calls_ ? buf_.find(kCallBegin) : std::string::npos;
         if (i != std::string::npos) {
           content(out, buf_.substr(0, i));
           held_ws_.clear();
@@ -342,29 +505,30 @@ void OutputStream::run(std::vector<Delta>& out, bool final) {
           held_ws_.clear();
           return;
         }
-        const size_t keep = tag_prefix_suffix(buf_, kCallBegin);
+        const size_t keep = parse_calls_ ? tag_prefix_suffix(buf_, kCallBegin) : 0;
         content(out, buf_.substr(0, buf_.size() - keep));
         buf_.erase(0, buf_.size() - keep);
         return;
       }
       case State::Call: {
-        // Closed by "</function>" + whitespace + "</tool_call>".
-        bool closed = false;
-        for (size_t j = buf_.find(kCallEnd); j != std::string::npos; j = buf_.find(kCallEnd, j + 1)) {
-          const std::string body = buf_.substr(0, j);
-          const std::string tail = rtrim(body);
-          const size_t fe = std::char_traits<char>::length(kFunctionEnd);
-          if (tail.size() >= fe && tail.compare(tail.size() - fe, fe, kFunctionEnd) == 0) {
-            if (!close_call(out, body, true)) content(out, std::string(kCallBegin) + buf_.substr(0, j + 12));
-            buf_.erase(0, j + std::char_traits<char>::length(kCallEnd));
-            state_ = State::Body;
-            skip_ws_ = true;
-            seg_started_ = false;
-            closed = true;
-            break;
-          }
+        // Closed by "</function>" + whitespace + "</tool_call>" outside a quoted call.
+        size_t j = call_close(buf_);
+        // A value that quotes only a call's opening took the real close for the quoted call's: the text ends on a
+        // close, and the first one is the call's.
+        if (final && j == std::string::npos) {
+          const std::string all = rtrim(buf_);
+          if (all.ends_with(kCallEnd) && closes_call(all, all.rfind(kCallEnd)))
+            for (j = buf_.find(kCallEnd); !closes_call(buf_, j);) j = buf_.find(kCallEnd, j + 1);
         }
-        if (closed) continue;
+        if (j != std::string::npos) {
+          const size_t past = j + std::char_traits<char>::length(kCallEnd);
+          if (!close_call(out, buf_.substr(0, j), true)) content(out, std::string(kCallBegin) + buf_.substr(0, past));
+          buf_.erase(0, past);
+          state_ = State::Body;
+          skip_ws_ = true;
+          seg_started_ = false;
+          continue;
+        }
         if (final) {
           if (drop_cut_calls_) {
             // only a call whose </function> closed is complete; a cut one is dropped and stripped. A closed block
@@ -392,13 +556,13 @@ void OutputStream::run(std::vector<Delta>& out, bool final) {
 std::vector<Delta> OutputStream::push(const std::string& piece) {
   std::vector<Delta> out;
   buf_ += piece;
-  run(out, false);
+  run(out, false, false);
   return out;
 }
 
-std::vector<Delta> OutputStream::finish() {
+std::vector<Delta> OutputStream::finish(bool eos) {
   std::vector<Delta> out;
-  run(out, true);
+  run(out, true, eos);
   return out;
 }
 

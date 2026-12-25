@@ -592,6 +592,17 @@ void check_call(const json& call, uint32_t index, bool streamed) {
            json({{"filePath", "/w/x.cc"}}));
 }
 
+const json kReadTool = {{"type", "function"},
+                        {"function", {{"name", "read"},
+                                      {"parameters", {{"type", "object"},
+                                                      {"properties", {{"filePath", {{"type", "string"}}}}}}}}}};
+
+json tool_body() {
+  json b = chat_body();
+  b["tools"] = json::array({kReadTool});
+  return b;
+}
+
 void case_tool_calls() {
   Fixture fixture;
   fixture.tmpl.think_tag = true;
@@ -601,7 +612,7 @@ void case_tool_calls() {
   auto client = fixture.client();
 
   // Thinking on, non-streaming.
-  auto response = client.Post("/v1/chat/completions", chat_body().dump(), "application/json");
+  auto response = client.Post("/v1/chat/completions", tool_body().dump(), "application/json");
   CHECK(response);
   CHECK_EQ(response->status, 200);
   json body = json::parse(response->body);
@@ -615,7 +626,7 @@ void case_tool_calls() {
   CHECK_EQ(body.at("usage").at("prompt_tokens_details").at("cached_tokens"), 0);
 
   // Thinking off: no reasoning split, the call still parsed.
-  json off = chat_body();
+  json off = tool_body();
   off["chat_template_kwargs"] = {{"enable_thinking", false}};
   response = client.Post("/v1/chat/completions", off.dump(), "application/json");
   CHECK(response);
@@ -626,7 +637,7 @@ void case_tool_calls() {
   CHECK_EQ(choice.at("finish_reason"), std::string("tool_calls"));
 
   // Streaming, thinking on.
-  json streamed = chat_body();
+  json streamed = tool_body();
   streamed["stream"] = true;
   const StreamReply reply = stream(client, "/v1/chat/completions", streamed);
   CHECK_EQ(reply.status, 200);
@@ -650,6 +661,35 @@ void case_tool_calls() {
   check_call(calls[0], 0, true);
   CHECK_EQ(finish, std::string("tool_calls"));
 
+  // No tools (absent, null, []), as an agent client's compaction call sends: the call markup is content and
+  // finish_reason stop, body and stream - vLLM parses calls only for a request with tools. The reasoning still splits.
+  const std::string call_text = std::string(kToolText).substr(std::string(kToolText).find("I'll"));
+  for (int form = 0; form < 3; ++form) {   // tools absent, null, []
+    json plain = chat_body();
+    if (form == 1) plain["tools"] = nullptr;
+    if (form == 2) plain["tools"] = json::array();
+    response = client.Post("/v1/chat/completions", plain.dump(), "application/json");
+    CHECK(response);
+    choice = json::parse(response->body).at("choices").at(0);
+    CHECK_EQ(choice.at("finish_reason"), std::string("stop"));
+    CHECK_EQ(choice.at("message").at("reasoning_content"), std::string("plan it"));
+    CHECK_EQ(choice.at("message").at("content"), call_text);
+    CHECK(!choice.at("message").contains("tool_calls"));
+    plain["stream"] = true;
+    const StreamReply r = stream(client, "/v1/chat/completions", plain);
+    CHECK_EQ(r.status, 200);
+    std::string text, end;
+    for (const std::string& frame : sse_frames(r.body)) {
+      if (frame == "data: [DONE]") continue;
+      const json c = frame_json(frame).at("choices").at(0);
+      CHECK(!c.at("delta").contains("tool_calls"));
+      if (c.at("delta").contains("content")) text += c.at("delta").at("content").get<std::string>();
+      if (!c.at("finish_reason").is_null()) end = c.at("finish_reason").get<std::string>();
+    }
+    CHECK_EQ(text, call_text);
+    CHECK_EQ(end, std::string("stop"));
+  }
+
   // /v1/completions: the raw text, as before.
   const json completion = {{"model", "mock-model"}, {"prompt", "hi"}};
   response = client.Post("/v1/completions", completion.dump(), "application/json");
@@ -660,6 +700,80 @@ void case_tool_calls() {
   CHECK_EQ(choice.at("finish_reason"), std::string("stop"));
   CHECK(!choice.contains("message"));
   CHECK(!body.at("usage").contains("prompt_tokens_details"));
+}
+
+// The model ends inside its thinking on a complete call: a tool call, the thinking before it reasoning_content, the
+// finish_reason tool_calls - body and stream alike. Text after the call, a cut by max_tokens or tool_choice none: all of
+// it is reasoning.
+void case_open_thinking_call() {
+  const std::string call = "<tool_call>\n<function=read>\n<parameter=filePath>\n/w/x.cc\n</parameter>\n</function>\n</tool_call>";
+  struct Want {
+    std::string text;
+    json extra;
+    std::string reasoning, finish;
+    bool call;
+  };
+  for (const Want& w : {Want{"plan it\n\n" + call, json::object(), "plan it", "tool_calls", true},
+                        Want{"plan it\n" + call + "\nNo.", json::object(), "plan it\n" + call + "\nNo.", "stop", false},
+                        Want{"plan it\n" + call, json{{"tool_choice", "none"}}, "plan it\n" + call, "stop", false},
+                        Want{"plan it\n" + call, json{{"max_tokens", 34}}, "plan it\n" + call, "length", false}}) {
+    Fixture fixture;
+    fixture.tmpl.think_tag = true;
+    std::vector<uint32_t> script = fixture.tok.raw(w.text, 3);
+    const size_t generated = w.extra.contains("max_tokens") ? w.extra.at("max_tokens").get<size_t>() : script.size();
+    CHECK_EQ(generated, script.size());   // the length case ends right after the call too
+    script.push_back(248046);
+    fixture.engine.script = script;
+    auto client = fixture.client();
+    json request = tool_body();
+    request.update(w.extra);
+    const auto response = client.Post("/v1/chat/completions", request.dump(), "application/json");
+    CHECK(response);
+    CHECK_EQ(response->status, 200);
+    const json body = json::parse(response->body);
+    const json& choice = body.at("choices").at(0);
+    CHECK_EQ(choice.at("finish_reason"), json(w.finish));
+    CHECK_EQ(choice.at("message").at("reasoning_content"), json(w.reasoning));
+    CHECK_EQ(choice.at("message").contains("tool_calls"), w.call);
+    CHECK_EQ(choice.at("message").at("content"), w.call ? json(nullptr) : json(""));
+    if (w.call) {
+      CHECK_EQ(choice.at("message").at("tool_calls").size(), 1U);
+      check_call(choice.at("message").at("tool_calls").at(0), 0, false);
+    }
+    CHECK_EQ(body.at("usage").at("completion_tokens").get<size_t>(), generated);
+    const uint32_t counted = body.at("usage").at("completion_tokens_details").at("reasoning_tokens");
+    if (w.call) CHECK_EQ(counted, 3U);   // "plan it" in pieces of 3 bytes: the call's ids are not reasoning
+
+    request["stream"] = true;
+    request["stream_options"] = {{"include_usage", true}};
+    const StreamReply reply = stream(client, "/v1/chat/completions", request);
+    CHECK_EQ(reply.status, 200);
+    std::string reasoning, content, finish;
+    std::vector<json> calls;
+    uint32_t streamed_count = 0;
+    for (const std::string& frame : sse_frames(reply.body)) {
+      if (frame == "data: [DONE]") continue;
+      const json j = frame_json(frame);
+      if (j.contains("usage") && j.at("usage").is_object())
+        streamed_count = j.at("usage").at("completion_tokens_details").at("reasoning_tokens");
+      if (j.at("choices").empty()) continue;
+      const json& c = j.at("choices").at(0);
+      const json& delta = c.at("delta");
+      if (delta.contains("reasoning_content")) {
+        CHECK(calls.empty());
+        reasoning += delta.at("reasoning_content").get<std::string>();
+      }
+      if (delta.contains("content")) content += delta.at("content").get<std::string>();
+      if (delta.contains("tool_calls")) calls.push_back(delta.at("tool_calls").at(0));
+      if (!c.at("finish_reason").is_null()) finish = c.at("finish_reason").get<std::string>();
+    }
+    CHECK_EQ(reasoning, w.reasoning);
+    CHECK(content.empty());
+    CHECK_EQ(finish, w.finish);
+    CHECK_EQ(calls.size(), w.call ? size_t(1) : size_t(0));
+    if (w.call) check_call(calls[0], 0, true);
+    CHECK_EQ(streamed_count, counted);
+  }
 }
 
 // --log-requests writes each request with its ids.
@@ -715,6 +829,7 @@ int main() {
   case_fifo_and_overload();
   case_unknown_fields();
   case_tool_calls();
+  case_open_thinking_call();
   case_request_log();
   case_first_id_before_step();
   case_first_id_ends();

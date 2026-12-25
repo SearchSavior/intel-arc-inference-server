@@ -1,4 +1,4 @@
-# The loader turns a checkpoint into the canonical device buffers the measured
+# The loader turns a checkpoint into the canonical device buffers the
 # kernels expect. It links b70_model because the model description (what linears
 # exist, their fusion and shape) is the table it walks - docs/13-loader.md.
 add_library(b70_loader STATIC snapshot.cc safetensors.cc quant.cc loader.cc lm_head_int8.cc
@@ -46,3 +46,10 @@ target_link_libraries(b70_inkling2_loader PUBLIC b70_loader b70_inkling2_model b
 add_library(b70_lfm3_loader STATIC lfm3_loader.cc)
 target_include_directories(b70_lfm3_loader PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(b70_lfm3_loader PUBLIC b70_loader b70_lfm3_model)
+
+# --- Muse Glimmer 1.5 ---------------------------------------------------------------------
+# The host half: the release's packed fractional_q4 tensors into the card's layouts (muse15_layout.h), no Level Zero,
+# run on any host by tests/loader/muse15_repack_test.cc.
+add_library(b70_muse_loader STATIC muse15_repack.cc)
+target_include_directories(b70_muse_loader PUBLIC ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(b70_muse_loader PUBLIC b70_loader b70_muse_model)

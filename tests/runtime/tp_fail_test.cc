@@ -1,4 +1,4 @@
-// review: a crossing that never arrives is a clear error within the bounds, never a
+// A crossing that never arrives is a clear error within the bounds, never a
 // hang, and reset() recovers.
 //
 //   for each card r: a clean step, then drop_next(r) - the next step submits only the other card's list, so the
@@ -6,6 +6,8 @@
 //   in-list spin is bounded and every later wait on that card skips its spin), name the timeout, and leave the engine
 //   failed (the next step throws without submitting); reset() then runs the clean session again and it is bitwise the
 //   first clean run (the ids of a short generation).
+//   Then the same with card r's submit refused by the driver: the step throws that error, the engine is failed, and
+//   reset() runs the clean session again.
 //
 // argv: [1] the checkpoint. Exits 77 (SKIP) with fewer than two GPUs or without peer access both ways.
 #include <chrono>
@@ -18,6 +20,7 @@
 #include "golden_common.h"
 #include "l0/context.h"
 #include "loader/loader.h"
+#include "runtime/refuse_submit.h"
 #include "runtime/tp_engine.h"
 
 int main(int argc, char** argv) {
@@ -76,6 +79,21 @@ int main(int argc, char** argv) {
     e.ingest(prompt);
     CHECK(e.generate(8) == clean);
     std::printf("card %u dropped: reset() recovered, the clean run's 8 ids again\n", r);
+  }
+  for (int r = 0; r < 2; ++r) {
+    e.reset();
+    e.ingest(prompt);
+    CHECK(submit_refused(r ? "a step on card 1" : "a step on card 0", r == 0, r == 1, [&] { e.generate(1); }));
+    bool failed = false;
+    try {
+      e.generate(1);
+    } catch (const std::exception& ex) {
+      failed = std::string(ex.what()).find("reset() first") != std::string::npos;
+    }
+    CHECK(failed);
+    e.reset();
+    e.ingest(prompt);
+    CHECK(e.generate(8) == clean);
   }
   std::printf("tp_fail_test: OK\n");
   return 0;

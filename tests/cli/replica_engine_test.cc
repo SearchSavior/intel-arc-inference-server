@@ -4,10 +4,11 @@
 // serial server's call sequence); each card's calls run on that card's own thread, the two cards' steps at once; a
 // failure on one card ends that card's request only; a snapshot saved on card 0 restores on card 1 (one shared host
 // store); the prompt cut where one runtime::Engine::prefill call cuts it; --prefix-split-last's replay; a lookup
-// row's proposer reaches its card; cards that differ are refused. Replica x slots (2026-11-10): cards with several
+// row's proposer reaches its card; cards that differ are refused. Replica x slots: cards with several
 // slots (SlotsCard, a host stand-in for cli::SlotsEngine) - one call per card per step on its thread, ids as alone,
 // the routing (affinity, then the card with the most free slots), a card's chunk and its decoding rows alternating,
-// a card's failed row failing alone.
+// a card's failed row failing alone. A masked request's redraw (tool_choice none) reaches its card on the card's thread,
+// and the prompt's last chunk carries its mask to a card with slots.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -90,6 +91,14 @@ struct CardMock : StateMockEngine {
   void ingest(const std::vector<uint32_t>& ids) override {
     seen();
     StateMockEngine::ingest(ids);
+  }
+  // redraw_banned: the masks it was handed, on its thread
+  bool redraws = false;
+  size_t redrawn = 0;
+  bool redraws_banned() override { return redraws; }
+  void redraw_banned(const server::Sampling&) override {
+    seen();
+    ++redrawn;
   }
   // A lookup "verify": takes the proposal, keeps nothing (one plain step).
   uint32_t lookup_k = 0;
@@ -310,6 +319,24 @@ void test_prefill_cut() {
     drain(s);
     CHECK(c0.prefill_calls == std::vector<size_t>({8, 8, 4, 4, 4, 2}));
   }
+  {
+    // on the engines' block and restore grid: a chunk of the scheduler's reaches the card whole, only the prompt's own
+    // grid point (8960 of 9000 ids) is one more cut
+    CardMock c0, c1;
+    for (CardMock* c : {&c0, &c1}) {
+      setup(*c, 16384);
+      c->blk = 2048;
+      c->grid = 64;
+    }
+    cli::ReplicaEngine eng({{&c0, 4096}, {&c1, 4096}}, true, true);
+    MallocAlloc alloc;
+    server::PrefixSlots cache(eng, 1 << 20, alloc);
+    Scheduler s(eng, SchedulerOptions{}, &cache);
+    Out a;
+    CHECK(s.submit(req(P(7, 9000), 2, a)) != nullptr);
+    drain(s);
+    CHECK(c0.prefill_calls == std::vector<size_t>({4096, 4096, 768, 40}));
+  }
   std::printf("prefill cut: 8/8/8/6 hooked, a continuation from 32 cut at 40; unhooked from the call's start\n");
 }
 
@@ -350,7 +377,7 @@ void test_split_last_and_lookup() {
   std::printf("split-last: prefill 8 + 3, the last id ingested; lookup rows reach each card's step_drafts\n");
 }
 
-// Review: the cards do not wait on each other. Card 1's long prefill (8 calls of 40 ms) leaves card 0's
+// The cards do not wait on each other. Card 1's long prefill (8 calls of 40 ms) leaves card 0's
 // decode rate as it was idle; two prompts arriving together prefill on both cards at once. The scheduler's own
 // thread (start()) drives it, as in the server.
 void test_cards_do_not_wait() {
@@ -474,11 +501,20 @@ struct SlotsCard : server::BatchEngineIface {
     slot.at(s)->reset();
   }
   std::vector<bool> sampled_last;   // per prompt end: the chunk carried a sampled request's sampling
+  size_t masked_last = 0;           // prompt ends whose chunk carried the request's mask
+  bool redraws = false;
+  std::vector<uint32_t> redrawn;    // the slots redraw_banned named
+  bool redraws_banned() override { return redraws; }
+  void redraw_banned(uint32_t s, const server::Sampling&) override {
+    seen();
+    redrawn.push_back(s);
+  }
   void prefill(const std::vector<Chunk>& chunks) override {
     seen();
     log += 'p';
     for (const Chunk& c : chunks) {
       if (c.last) sampled_last.push_back(c.sampling != nullptr && !c.sampling->greedy);
+      if (c.last && c.masked != nullptr) ++masked_last;
       std::vector<uint32_t> ids(c.ids, c.ids + c.n);
       if (c.replay) slot.at(c.slot)->ingest(ids);
       else slot.at(c.slot)->prefill(ids);
@@ -569,6 +605,52 @@ void test_slots_per_card() {
   CHECK(c1.sampled_last == std::vector<bool>({true, false}));
   std::printf("slots per card: 4 requests on 2 x 2 slots as alone; one step call per card on its thread; grants "
               "0, 2, 1, 3; the first id peeked on the card's thread; the sampling reaches the prompt's last chunk\n");
+}
+
+// The redraw of a masked request's banned id: on only where every card's engine redraws; the slot's own card on its
+// thread (a single-sequence card's engine, a card's slots by their local number); the prompt's last chunk carries the
+// mask to a card with slots, on its whole path and on the replay.
+void test_redraw_forward() {
+  std::vector<uint32_t> banned{7};
+  server::Sampling mask;
+  mask.ban(banned);
+  {
+    CardMock c0, c1;
+    setup(c0);
+    setup(c1);
+    c0.redraws = true;
+    cli::ReplicaEngine off({{&c0, 8}, {&c1, 8}}, false, true);
+    CHECK(!off.redraws_banned());
+    c1.redraws = true;
+    cli::ReplicaEngine eng({{&c0, 8}, {&c1, 8}}, false, true);
+    CHECK(eng.redraws_banned());
+    eng.redraw_banned(1, mask);
+    CHECK_EQ(c0.redrawn, size_t(0));
+    CHECK_EQ(c1.redrawn, size_t(1));
+    CHECK(c1.threads.count(eng.thread_of(1)) == 1 && c1.threads.count(std::this_thread::get_id()) == 0);
+  }
+  SlotsCard c0(2), c1(2);
+  c0.redraws = c1.redraws = true;
+  cli::ReplicaEngine eng({{nullptr, 8, &c0}, {nullptr, 8, &c1}}, false, true);
+  CHECK(eng.redraws_banned());
+  eng.redraw_banned(3, mask);
+  CHECK(c0.redrawn.empty() && c1.redrawn == std::vector<uint32_t>({1}));
+  const std::vector<uint32_t> p = P(31, 9);
+  eng.reset(2);
+  server::BatchEngineIface::Chunk whole{2, p.data(), uint32_t(p.size()), true};
+  whole.masked = &mask;
+  eng.prefill({whole});
+  CHECK_EQ(c1.masked_last, size_t(1));
+  eng.reset(2);
+  server::BatchEngineIface::Chunk head{2, p.data(), uint32_t(p.size()) - 1, false};
+  server::BatchEngineIface::Chunk last{2, p.data() + p.size() - 1, 1, true, true};
+  head.masked = last.masked = &mask;
+  eng.prefill({head});
+  eng.prefill({last});
+  CHECK_EQ(c1.masked_last, size_t(2));
+  CHECK_EQ(c0.masked_last, size_t(0));
+  std::printf("redraw forward: on only where every card redraws; the slot's card on its thread, by its local slot; the "
+              "mask on the prompt's last chunk\n");
 }
 
 // Lookup inside the drafter on cards of several slots: the cards' window is the engine's.
@@ -930,6 +1012,7 @@ int main() {
   test_slots_affinity();
   test_slots_chunk_step_alternate();
   test_slots_row_failure();
+  test_redraw_forward();
   std::printf("replica_engine_test: all cases passed\n");
   return 0;
 }

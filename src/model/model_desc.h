@@ -26,8 +26,7 @@
 //   max_len           any multiple of 256 up to config.json's max_position_embeddings
 //                     (262144) that the memory plan fits on the card
 //
-// (Agnes 3.0 Flash, second dense descriptor, was dropped on 2026-11-07; the Qwen3.5 MoE
-// architecture is no longer supported. desc_for_architecture refuses both by name.)
+// (desc_for_architecture refuses any other architecture, some with a message of their own.)
 //
 // Descriptors are process-lifetime singletons: hold them by reference/pointer.
 namespace model {
@@ -64,13 +63,13 @@ struct ModelDesc {
   FusedLinear ab_int4{};
   // `W` with a bf16 lm_head: the bytes a decode step streams (int4 qweight +
   // scales + bf16 per-layer tensors + lm_head), the loader's 2% cross-check
-  // (docs/13). Qwen3.8: 15.519 GB, measured (docs/03).
+  // (docs/13-loader.md). Qwen3.8: 15.519 GB (docs/03-models.md).
   double doc_w = 0;
   // The ids the tokenizer defines - the greedy argmax masks every lm_head row at or
   // above it (argmax.cl's VOCAB_USED). Qwen3.8: 248077 (Qwen35::kVocabUsed).
   uint32_t vocab_used = 0;
   // The per-layer non-GEMV tensors of each layer kind, in engine names - the
-  // loader's single source of truth (fix I3). Element counts and offsets follow
+  // loader's single source of truth. Element counts and offsets follow
   // this descriptor's shapes (`small_layout()`); built with the descriptor.
   std::vector<SmallTensor> small_gdn, small_fa;
 
@@ -107,7 +106,7 @@ struct ModelDesc {
   }
   // The MTP head's bf16 checkpoint bytes, from the shapes: fc [hidden][2 hidden],
   // q/k/v/o, the MLP at mtp_intermediate, five hidden-wide norms and q_norm / k_norm
-  // (Qwen3.8: 15 tensors, 849,398,784 B, docs/03). The loader checks this figure only
+  // (Qwen3.8: 15 tensors, 849,398,784 B, docs/03-models.md). The loader checks this figure only
   // when every head tensor is bf16.
   size_t mtp_checkpoint_bytes() const;
   // The head's checkpoint tensor count when every tensor is bf16: 15 (0 without a head).
@@ -139,7 +138,7 @@ struct ModelDesc {
 
 const ModelDesc& qwen38();
 // tensor parallel over two cards (`--parallel tp`). How the two cards add their halves of a row-parallel
-// linear (out_proj, o_proj, down) into the residual - review:
+// linear (out_proj, o_proj, down) into the residual:
 //   Slices  each card runs the linear at the one-card S / 2 over the one-card slice boundaries (card 0 slices
 //           0 .. S/2 - 1, card 1 the rest) and sends its raw slices; both cards fold all S in one-card order, so
 //           every output is BITWISE one card's;
@@ -154,7 +153,7 @@ const char* tp_crossing_name(TpCrossing c);
 // Qwen3.8 only; anything else throws naming the model.
 const ModelDesc& tp_card_desc(const ModelDesc& one, TpCrossing c);
 // The descriptor for config.json's `architectures[0]`; throws std::runtime_error
-// naming the architecture and the supported ones (a dropped model - Agnes 3.0 Flash's
+// naming the architecture and the supported ones (an unsupported model with a message of its own - Agnes 3.0 Flash's
 // AgnesForConditionalGeneration, the Qwen3.5 MoE's Qwen3_5MoeForConditionalGeneration - by name).
 // kQwen35MoeRefusal is the one line that refusal carries (b70-serve / b70-decode print it at startup).
 extern const char* const kQwen35MoeRefusal;

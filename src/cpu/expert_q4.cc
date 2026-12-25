@@ -174,9 +174,9 @@ void down_unit(const uint32_t* dn, uint32_t nt, const float* h, float* const* ou
     }
 }
 
-// A phase's units go out from a shared counter (the box's cores are shared: no static split), over every expert of the
+// A phase's units go out from a shared counter (the cores may be shared: no static split), over every expert of the
 // batch (expert-major). A thread copies an expert's activations into its own buffer when it takes a unit of another
-// expert than its last (expert_int4.cc's lesson: reading lines another core wrote cost 2-4x at 22 threads).
+// expert than its last (reading lines another core wrote is several times slower).
 constexpr uint32_t kChunk = 4;   // down n-tiles a unit
 struct Phase {
   const Q4Job* jobs;

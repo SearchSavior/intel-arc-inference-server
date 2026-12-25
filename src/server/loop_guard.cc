@@ -23,6 +23,11 @@ GuardTags guard_tags(const ChatFormat& format, const std::string& prompt) {
                     {GuardSection::Call, "<|content_invoke_tool_json|>", "<|end_message|>"}};
       t.close_text = "<|end_message|>";
       return t;
+    case ChatFormat::Kind::Muse:
+      t.sections = {{GuardSection::Think, "to=self<|message|>", "<|eom|>"},
+                    {GuardSection::Call, "<atem:function_calls>", "</atem:function_calls>"}};
+      t.close_text = "<|eom|><|start|>assistant to=user<|message|>";
+      return t;
     case ChatFormat::Kind::Qwen4:
       t.starts_thinking = ends_with(prompt, "<think>");
       break;

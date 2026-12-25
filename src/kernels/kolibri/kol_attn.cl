@@ -1,7 +1,6 @@
 // kol_attn.cl - Kolibri-1's decode attention, v2 (src/kernels/attn_v2.cl)
 // carried to head_dim 128, here at GQA 12 without a gate, over a SLIDING window through
-// the ring (WINDOW 513, RING 4096) or a FULL (NoPE) layer's growing cache (WINDOW 0). attn_v2.cl is
-// untouched.
+// the ring (WINDOW 513, RING 4096) or a FULL (NoPE) layer's growing cache (WINDOW 0).
 //
 //   kol_attn_decode(ctrl, attn_q, kv_k, kv_v, attn_part)    grid (KV_HEADS, TGT), WG 128
 //   kol_attn_reduce(ctrl, attn_part, attn_out)              grid (Q_HEADS, M),    WG 128
@@ -10,7 +9,7 @@
 //     attn_part  fp32 [Q_HEADS][TGT][M][130]   {mx, sm, acc[128]} per block
 //     attn_out   bf16 [M][Q_HEADS x 128]    o_proj's input
 //
-// **What is v2's at head_dim 128, unchanged:** a work-group of 128 = 8 sub-groups x 16 lanes, work-item d
+// **What is v2's at head_dim 128:** a work-group of 128 = 8 sub-groups x 16 lanes, work-item d
 // owning dim d of every q head of the kv head; waves of 16 positions, sub-group s owning two; a K row
 // one sub-group block read; the score dot 8 fmas per lane then the 16-lane shuffle tree; the online
 // softmax in fp32 with `exp`; the ascending orders of the sums and of the block merge; the V 2D block
@@ -65,12 +64,14 @@
 #error "kol_attn: REL_DIM must accompany the relative bias extent"
 #endif
 #define SLIDING (WINDOW != 0)
-// ATTN_SPLIT (Inkling's verify rows, M > 1): a pair's wave weights (the bias, the max, the exps, their sum) computed by
-// one sub-group - pair pr by sub-group pr % NSG - into local memory, not by all eight; each sub-group then takes its
-// dims' P V from them. The same values in the same order: bitwise the unsplit form.
-// ATTN_SPLIT=2 (Inkling's row steps and a lone request's deep lists): the split with one barrier a wave and two
-// local-memory messages a pair and sub-group. Who computes what, and when, changes; no value or order does - bitwise
-// the forms above:
+// ATTN_SPLIT (Inkling at M > 1: the one-request builds' window and full visits, and the row steps' window visits): a
+// pair's wave weights (the bias, the max, the exps, their sum) computed by one sub-group - pair pr by sub-group pr %
+// NSG - into local memory, not by all eight; each sub-group then takes its dims' P V from them. The same values in the
+// same order: bitwise the unsplit form.
+// ATTN_SPLIT=2 (the full visits of Inkling's row steps, and under --deterministic a lone request's full-visit verify;
+// the window visits keep ATTN_SPLIT 1, and a lone request's deep lists by default the split DPAS flash): the split
+// with one barrier a wave and two local-memory messages a pair and sub-group. Who computes what, and when, changes;
+// no value or order does - bitwise the forms above:
 //   scores   a sub-group's two positions' dots of every pair collected a lane a pair and written as one block a
 //            position (sc_p [position][pair]) - not a store a pair; the next wave's scores are computed before the
 //            barrier that ends this wave's weights (both double buffered), so a wave costs one barrier, not two.
@@ -106,7 +107,7 @@
 // request x ring_stride elements (SLIDING), its pages from pages + kv_base / KV_PAGED (FULL). A row sees the blocks,
 // waves and orders of its request's step alone: bitwise per row. Grid z is the step's runs: work-group z takes the z-th
 // run (a request's rows, at most RUN_ROWS) alone - its pairs' registers a run's, not the step's (at 16 rows the step's
-// 48 pairs a lane spilled: four requests' 4 rows took 14.2 ms a step against 4.8 for their 2 rows at 8) - and a
+// 48 pairs a lane would spill) - and a
 // work-group past the step's runs returns. Every run's work is the one-work-group form's: bitwise.
 #if defined(KV_PAGED) && (SLIDING || KV_PAGED % 32 != 0)
 #error "kol_attn KV_PAGED: the full layers, a page of whole 32-key wave pairs"
@@ -313,8 +314,7 @@ __kernel void kol_attn_decode(__global const uint* restrict ctrl, __global const
   uint nr = 1;
   while (nr < RUN_ROWS && m0 + nr < n_act && rows[(m0 + nr) * BROW_WORDS + BROW_SLOT] == req) ++nr;
   // A run's rows sit at consecutive positions (runtime::inkling2::Engine::rows_step), row m at its first's + m: the
-  // positions as the one-request form's pos + m, no array indexed by the group bounds (one request's 8 rows over the
-  // window visits 1.87 -> 1.66 ms a step).
+  // positions as the one-request form's pos + m, no array indexed by the group bounds.
   const uint rpos = rows[m0 * BROW_WORDS + BROW_POS];
 #define RP(m) (rpos + (m))
   bool live = false;

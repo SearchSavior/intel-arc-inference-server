@@ -9,6 +9,7 @@
 
 #include "kernels/dflash_dims.h"
 #include "model/qwen35.h"
+#include "runtime/dflash/dflash_rows.h"
 #include "runtime/dflash/dflash_sizes.h"
 
 namespace runtime::dflash {
@@ -37,8 +38,8 @@ DFlashTarget card_target(const TpEngine& e, uint32_t r) {
 }  // namespace
 
 // Each half's control block and readback in device memory with the host's copies (DFlashBuffers' host_copies, as the
-// one-card drafter): the host's writes between lists (a commit's projection rows, the draft's parameters) no longer
-// migrate a shared page - Qwen3.8 tp's commit 0.20 -> 0.01 ms a round, ~82 us a card in the projection's two writes.
+// one-card drafter): the host's writes between lists (a commit's projection rows, the draft's parameters) migrate no
+// shared page.
 TpDFlashDrafter::Half::Half(l0::Context& c, loader::DFlashWeights wt, uint32_t max_len, uint32_t max_k,
                             const CaptureOptions& opt, uint32_t seqs)
     : ctx(c),
@@ -88,9 +89,9 @@ TpDFlashDrafter::TpDFlashDrafter(std::array<l0::Context*, 2> ctx, std::array<loa
   for (uint32_t r = 0; r < 2; ++r) {
     const loader::DFlashWeights& w = halves[r];
     require(ctx[r] != nullptr && (w.desc.v2() || w.desc.dspine()) && w.candidate_head &&
-                w.format != loader::DraftFormat::Bf16 && (!w.desc.dspine() || seqs == 1),
+                w.format != loader::DraftFormat::Bf16,
             "card " + std::to_string(r) + "'s half is not a DFlash 2 drafter with the candidate head in int8 or int4, "
-            "or DSpine's int4 export on one sequence (the TP lists are built for those)");
+            "or DSpine's int4 export (the TP lists are built for those)");
     require(max_k >= 1 && max_k <= w.desc.max_k() && (w.desc.dspine() || max_k <= kernels::dflash::kR),
             "max_k " + std::to_string(max_k) + " is outside 1.." + std::to_string(w.desc.max_k()));
   }
@@ -116,7 +117,23 @@ void TpDFlashDrafter::add_sessions(uint32_t n) {
     h.b.add_sessions(h.ctx, n);
     for (uint32_t s = uint32_t(h.project.size()); s < n; ++s)
       h.project.push_back(std::make_unique<CapturedStep>(build_dflash_project(h.ctx, h.w, h.b, opt_, s)));
+    // the rows projection at the row lists' 32 rows (a half's SEQS store is built at kSeqsRows only; DSpine has
+    // none: each slot's committed rows go into its session's taps and its own projection)
+    if (n > 1 && h.b.draft_rows == kernels::dflash::kSeqsRows && h.w.format == loader::DraftFormat::Int4G64 &&
+        !h.w.desc.dspine())
+      h.rows_project = std::make_unique<CapturedStep>(
+          build_dflash_project_rows(h.ctx, h.w, h.b, n, opt_, kernels::dflash::kSeqsRows));
   }
+}
+
+std::array<l0::CmdList*, 2> TpDFlashDrafter::rows_projection(const std::vector<TapDrafter::RowsCommit>& commits) {
+  require(half_[0]->rows_project != nullptr, "rows_projection without the rows projection (several slots, int4)");
+  std::vector<ProjBlock> blocks;
+  for (const TapDrafter::RowsCommit& c : commits) blocks.push_back({c.slot, c.row0, c.n, c.pos});
+  for (uint32_t r = 0; r < 2; ++r)   // the same table on both halves
+    fill_proj_table(half_[r]->b.proj_seqs_host->as<uint32_t>(), kernels::dflash::kSeqsRows,
+                    proj_blocks(uint32_t(half_[r]->project.size())), blocks);
+  return {&half_[0]->rows_project->list, &half_[1]->rows_project->list};
 }
 
 void TpDFlashDrafter::select(uint32_t slot) {
@@ -137,7 +154,7 @@ void TpDFlashDrafter::attach(TpEngine& e) {
     Half& h = *half_[r];
     require(e.max_len() <= h.b.max_len, "the engine's positions are past the drafter's buffers'");
     const DFlashTarget t = card_target(e, r);
-    // one session: today's lists over the card's Control; several: each slot's over its own Control on this card
+    // one session: its lists over the card's Control; several: each slot's over its own Control on this card
     if (e.slots() == 1) {
       h.draft.push_back(std::make_unique<CapturedStep>(
           build_dflash_draft_tp(h.ctx, h.w, t, h.b, e.buffers(r).control, e.link(r, h.w.desc.dspine()), opt_)));
@@ -152,12 +169,22 @@ void TpDFlashDrafter::attach(TpEngine& e) {
           build_dflash_draft_tp(h.ctx, h.w, t, h.b, control, s, e.link(r), opt_)));
       h.tail.push_back(std::make_unique<CapturedStep>(build_dflash_tail(h.ctx, h.w, h.b, control, s, opt_)));
     }
-    // the batched draft at four blocks where the scratch is (the int4 drafter beside several slots) and the engine has
-    // the 32-row landing its all-reduces cross on
-    if (h.b.draft_rows == kernels::dflash::kSeqsRows && e.max_rows() == TpEngine::kMaxWideRows) {
-      h.seqs_draft = std::make_unique<CapturedStep>(
-          build_dflash_draft_tp_seqs(h.ctx, h.w, t, h.b, ctrls, e.link(r, true), opt_));
-      h.seqs_tail = std::make_unique<CapturedStep>(build_dflash_tail_seqs(h.ctx, h.w, h.b, ctrls, opt_));
+    // the batched draft at 16 and 32 rows where the scratch is (the int4 drafter beside several slots) and the engine
+    // has the 32-row landing its all-reduces cross on; past four slots a list pair each of two groups (four blocks a
+    // list), the slots split as DFlashDrafter's
+    if (h.b.draft_rows != kernels::dflash::kSeqsRows || e.max_rows() != TpEngine::kMaxWideRows || h.w.desc.dspine())
+      continue;   // DSpine: each slot drafts on its own lists (TpEngine::draft_tap_rows)
+    group1_ = e.slots() > kernels::dflash::kSeqs ? (e.slots() + 1) / 2 : 0;
+    for (uint32_t g = 0; g < (group1_ ? 2u : 1u); ++g) {
+      const uint32_t z0 = g ? group1_ : 0, end = group1_ && !g ? group1_ : e.slots();
+      const std::vector<const void*> gc(ctrls.begin() + z0, ctrls.begin() + end);
+      for (uint32_t i = 0; i < 2; ++i) {
+        const uint32_t rows = i ? kernels::dflash::kSeqsRows : kernels::dflash::kSeqsRowsHalf;
+        h.seqs_draft[2 * g + i] = std::make_unique<CapturedStep>(
+            build_dflash_draft_tp_seqs(h.ctx, h.w, t, h.b, gc, e.link(r, true), opt_, rows, z0));
+        h.seqs_tail[2 * g + i] =
+            std::make_unique<CapturedStep>(build_dflash_tail_seqs(h.ctx, h.w, h.b, gc, opt_, rows, z0));
+      }
     }
   }
 }
@@ -181,39 +208,32 @@ std::array<l0::CmdList*, 2> TpDFlashDrafter::draft_seqs(const std::vector<SeqsRu
   require(batched() && !runs.empty() && runs.size() <= kd::kSeqs,
           "draft_seqs: " + std::to_string(runs.size()) + " runs (1.." + std::to_string(kd::kSeqs) +
               " beside the batched draft)");
-  // DFlashDrafter::draft_rows' table, every run its own block of the 32-row list (block i at rows kM i ..)
-  constexpr uint32_t M = kd::kSeqsRows;
-  for (uint32_t r = 0; r < 2; ++r) {
-    uint32_t* t = half_[r]->b.seqs->as<uint32_t>();
-    std::fill(t, t + M + 8 * kd::kSeqs, 0u);
-    std::fill(t, t + M, 0xFFFFFFFFu);
-    uint32_t row = 0;
-    for (const SeqsRun& x : runs) {
-      require(x.slot < half_[r]->project.size() && t[M + 8 * x.slot + 1] == 0 && x.k >= 1 && x.k <= half_[r]->k_max,
-              "draft_seqs: slot " + std::to_string(x.slot) + " at k " + std::to_string(x.k) +
-                  " (outside the sessions, twice, or past the drafter's K)");
-      DFlashCtl c{};
-      set_draft_params(c, half_[r]->w.desc, x.k, x.temperature, x.seed);
-      for (uint32_t i = 0; i <= x.k; ++i) t[row + i] = x.slot;
-      uint32_t* f = t + M + 8 * x.slot;
-      f[0] = row;
-      f[1] = x.k + 1;
-      f[2] = x.pos;
-      f[3] = c.k;
-      f[4] = x.anchor;
-      std::memcpy(&f[5], &c.temperature, 4);
-      f[6] = c.seed_lo;
-      f[7] = c.seed_hi;
-      row += kd::kM;
-    }
+  const uint32_t g = seqs_group(runs[0].slot), z0 = g ? group1_ : 0;
+  // DFlashDrafter::draft_rows' table: the blocks packed into the 16-row list where they fit, else the 32-row one
+  std::vector<uint32_t> need;
+  for (const SeqsRun& x : runs) need.push_back(x.k + 1);
+  constexpr SeqsList kLists[] = {{kd::kSeqsRowsHalf, kd::kSeqs}, {kd::kSeqsRows, kd::kSeqs}};
+  const RowsPack p = pack_rows(need, kLists);
+  std::vector<SeqsBlock> blocks;
+  for (size_t i = 0; i < runs.size(); ++i) {
+    const SeqsRun& x = runs[i];
+    require(x.slot < half_[0]->project.size() && seqs_group(x.slot) == g && x.k >= 1 && x.k <= half_[0]->k_max,
+            "draft_seqs: slot " + std::to_string(x.slot) + " at k " + std::to_string(x.k) +
+                " (outside the sessions or the first run's group, or past the drafter's K)");
+    DFlashCtl c{};
+    set_draft_params(c, half_[0]->w.desc, x.k, x.temperature, x.seed);
+    blocks.push_back({x.slot - z0, p.row0[i], x.k + 1, x.pos, c.k, x.anchor, c.temperature, c.seed_lo, c.seed_hi});
   }
-  return {&half_[0]->seqs_draft->list, &half_[1]->seqs_draft->list};
+  for (uint32_t r = 0; r < 2; ++r) fill_seqs_table(half_[r]->b.seqs_host->as<uint32_t>(), p.rows, kd::kSeqs, blocks);
+  seqs_rows_ = p.rows;
+  seqs_list_ = 2 * g + (p.rows == kd::kSeqsRows);
+  return {&half_[0]->seqs_draft[seqs_list_]->list, &half_[1]->seqs_draft[seqs_list_]->list};
 }
 
 std::array<l0::CmdList*, 2> TpDFlashDrafter::merge_seqs() {
-  require(batched(), "merge_seqs without the batched draft");
-  for (uint32_t j = 0; j + 1 < kernels::dflash::kSeqsRows; ++j) merge_row(j);
-  return {&half_[0]->seqs_tail->list, &half_[1]->seqs_tail->list};
+  require(batched() && seqs_rows_ != 0, "merge_seqs without the batched draft");
+  for (uint32_t j = 0; j + 1 < seqs_rows_; ++j) merge_row(j);
+  return {&half_[0]->seqs_tail[seqs_list_]->list, &half_[1]->seqs_tail[seqs_list_]->list};
 }
 
 TapSink& TpDFlashDrafter::card(uint32_t r) {
@@ -270,16 +290,19 @@ void TpDFlashDrafter::merge_row(uint32_t j) {
 size_t TpDFlashDrafter::ring_bytes() const { return half_[0]->ring_bytes() + half_[1]->ring_bytes(); }
 
 // One card's ring layout: [layers][slots][kv heads][head_dim] bf16, K then V - card 0's heads first in every slot.
-void TpDFlashDrafter::save_ring(void* host) const {
-  const size_t half = half_[0]->ring_bytes(), head_run = size_t(half_[0]->w.desc.kv_n()) * 2;
-  std::vector<uint8_t> h[2] = {std::vector<uint8_t>(half), std::vector<uint8_t>(half)};
-  for (uint32_t r = 0; r < 2; ++r) half_[r]->save_ring(half_[r]->imm, h[r].data());
+void TpDFlashDrafter::save_ring(std::array<l0::CmdList*, 2> lists, void* host) const {
+  const uint32_t run = half_[0]->w.desc.kv_n() * 2;   // a slot's heads on one card
   auto* out = static_cast<uint8_t*>(host);
-  for (size_t run = 0; run < half / head_run; ++run)
-    for (uint32_t r = 0; r < 2; ++r) {
-      std::memcpy(out, h[r].data() + run * head_run, head_run);
-      out += head_run;
+  for (uint32_t r = 0; r < 2; ++r) {
+    const DFlashBuffers::Session x = half_[r]->b.session(half_[r]->cur);
+    size_t at = 0;   // in the card's half, K then V
+    for (const l0::Mem* m : {x.ring_k, x.ring_v}) {   // card r's runs, every other one of the host's
+      const ze_copy_region_t region{0, 0, 0, run, uint32_t(m->size() / run), 0};
+      ZE_CHECK(zeCommandListAppendMemoryCopyRegion(lists[r]->handle(), out + 2 * at + r * run, &region, 2 * run, 0,
+                                                   m->ptr(), &region, run, 0, nullptr, 0, nullptr));
+      at += m->size();
     }
+  }
 }
 
 void TpDFlashDrafter::load_ring(const void* host) {

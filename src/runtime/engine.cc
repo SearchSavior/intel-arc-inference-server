@@ -9,6 +9,7 @@
 #include <string>
 #include <utility>
 
+#include "common/round_parts.h"
 #include "kernels/kernels.h"
 #include "model/qwen35.h"
 #include "runtime/qwen4exp/qwen4exp_media.h"
@@ -218,8 +219,7 @@ Engine::Engine(l0::Context& ctx, loader::LoadedModel model, uint32_t max_len, bo
   if (slots() > 1) {
     BatchRowsBind nb = rows_bind_;
     // the 2..8-row lists' attention on the DPAS row build at the pool's one form (verify_attn.h, pool_attn): attn_v2's
-    // row build read a run's keys once a row - 8.00 of the 8-row step's 41.15 ms (2 sequences x 4 rows, depth 4096,
-    // DFlash) - and rounded apart from the slots' own lists.
+    // row build reads a run's keys once a row and rounds apart from the slots' own lists.
     if (pool_attn(kMaxRows, model_.desc->fa_q_heads, model_.desc->fa_kv_heads)) {
       nb.dpas = true;
       nb.attn_blocks = kRowsAttnBlocks;
@@ -230,6 +230,10 @@ Engine::Engine(l0::Context& ctx, loader::LoadedModel model, uint32_t max_len, bo
   if (slots() > 1 && mtp_)
     for (uint32_t M = 2; M <= std::min(slots(), kMaxDraftRows); ++M)
       draft_rows_steps_.push_back(build_draft_rows(ctx, model_, buffers_, *mtp_, draft_bind_, M));
+  if (!top_variant_.empty()) {   // the candidate kernels built and launched once here (TopLogits::warm)
+    top_ = std::make_unique<TopLogits>(ctx_, top_variant_, uint32_t(model::Qwen35::kVocab));
+    top_->warm(imm_, buffers_.logits.ptr(), buffers_.attn_part.ptr(), buffers_.attn_part.size());
+  }
   for (uint32_t q = slots(); q-- > 0;) {
     select(q);
     reset();
@@ -266,7 +270,7 @@ void Engine::setup_slots(const std::vector<uint32_t>& lens, uint32_t pool_pages)
     s.states = mtp_slots ? MtpBuffers::kSlots : slot_build ? TapVerifyDims::kSlots : 1;
     s.first = q == 0 ? 0 : seqs_[q - 1].first + seqs_[q - 1].states;
   }
-  Seq& z = seqs_[0];   // slot 0: the buffers' own state, today's binding (bind all null but, of several, its pages)
+  Seq& z = seqs_[0];   // slot 0: the buffers' own state (bind all null but, of several, its pages)
   z.control = control_;
   z.state0 = persist_.gdn_state.as<uint8_t>();
   z.ring = persist_.conv_ring.as<uint8_t>();
@@ -508,13 +512,14 @@ void Engine::need_pages(uint32_t slot, uint32_t from, uint32_t upto, const char*
 }
 
 void Engine::verify_rows(const std::vector<Run>& runs) {
+  common::round_verify();
   flush_projection();   // the rows' tap buffer is rewritten below
   RowRuns rr;
   // The list's width first (below).
   uint32_t M = 0;
   for (const Run& r : runs) M += r.k + 1;
   // an 8-row step stays on its own list at any depth: its attention is the 16-row list's DPAS row build (beside the
-  // wide lists), its linears narrower - 36.3 against 43.0 ms at depth 8000 (2 sequences x 4 rows, DFlash).
+  // wide lists), its linears narrower.
   const bool on16 = rows_wide_[0] && rows_wide_from_ && M >= rows_wide_from_;
   const uint32_t W = M <= kMaxRows && !on16 ? M : M <= 16 ? 16 : kMaxWideRows;
   const bool defer = rows_bind_.pend != nullptr;
@@ -788,8 +793,11 @@ void Engine::capture_wide(const CaptureOptions& opt) {
 uint32_t Engine::max_wide_k() const {
   const uint32_t pos = control_->pos;
   if (!seq().wide || pos == 0) return 0;
+  // with a pool, no further than the pages the sequence holds and the free ones (max_verify_k's bound)
+  const uint64_t room = pool_ ? std::min<uint64_t>(max_len(), (uint64_t(pages_held(cur_)) + pages_free()) * kKvPage)
+                              : max_len();
   for (const uint32_t k : {kDeepK64, kDeepK32, kWideK})   // 64 rows up to kDeep64MaxKeys (verify_attn.h)
-    if ((k == kWideK || deep_built(k)) && k + 1 <= deep_rows_ && size_t(pos) + k + 1 <= max_len() &&
+    if ((k == kWideK || deep_built(k)) && k + 1 <= deep_rows_ && size_t(pos) + k + 1 <= room &&
         (k != kDeepK64 || pos + 1 <= kDeep64MaxKeys))
       return k;
   return 0;
@@ -858,6 +866,7 @@ void Engine::reset() {
 }
 
 void Engine::replay() {
+  common::round_verify();
   const size_t pos = control_->pos, n = control_->n_active;
   if (pos + n > size_t(max_len()))
     throw std::runtime_error(
@@ -967,6 +976,7 @@ void Engine::replay_aux(l0::CmdList& list) {
 }
 
 void Engine::flush_projection() const {
+  const common::RoundCommit commit_part;
   for (const Seq& s : seqs_) {   // every slot's - each reads only its own session
     if (!s.pending) continue;
     queue_.execute(*s.pending, &fence_);
@@ -974,7 +984,9 @@ void Engine::flush_projection() const {
     s.pending = nullptr;
   }
   if (!rows_commits_.empty()) {   // every committed run of the row steps, one replay
-    queue_.execute(drafter_->rows_projection(rows_commits_), &fence_);
+    std::vector<ze_command_list_handle_t> h;
+    for (l0::CmdList* l : drafter_->rows_projection(rows_commits_)) h.push_back(l->handle());
+    queue_.execute(uint32_t(h.size()), h.data(), &fence_);
     fence_.wait();
     rows_commits_.clear();
   }
@@ -1018,12 +1030,20 @@ void Engine::read_draft_top_logits_into(uint32_t* ids, float* logits, uint32_t i
   read_top_logits_at(mtp_->logits.as<float>() + size_t(i) * model::Qwen35::kVocab, 1, ids, logits);
 }
 
+bool Engine::read_rows_top_logits_into(uint32_t* ids, float* logits, uint32_t r0, uint32_t n) {
+  constexpr size_t V = model::Qwen35::kVocab;
+  if (top_variant_.empty() || n == 0 || TopLogits::scratch_bytes(V, n) > buffers_.attn_part.size()) return false;
+  if ((r0 + n) * V * 4 > buffers_.logits.size())
+    throw std::out_of_range("read_rows_top_logits_into: rows " + std::to_string(r0) + " + " + std::to_string(n));
+  read_top_logits_at(rows_logits_device() + size_t(r0) * V, n, ids, logits);
+  return true;
+}
+
 void Engine::read_top_logits_at(const float* device, uint32_t rows, uint32_t* ids, float* logits) {
   if (top_variant_.empty()) throw std::logic_error("read_top_logits_at: no candidate binary at this vocabulary");
   constexpr size_t V = model::Qwen35::kVocab;
   if (rows == 0 || TopLogits::scratch_bytes(V, rows) > buffers_.attn_part.size())
     throw std::out_of_range("read_top_logits_at: " + std::to_string(rows) + " rows");
-  if (!top_) top_ = std::make_unique<TopLogits>(ctx_, top_variant_, uint32_t(V));
   top_->read(imm_, device, rows, buffers_.attn_part.ptr(), 0, ids, logits, kTopLogits);
 }
 
@@ -1079,6 +1099,7 @@ void Engine::draft(uint32_t k, std::optional<std::function_ref<uint32_t(uint32_t
 bool Engine::draft_probs() const { return mtp_ && !seq().draft_prob_steps.empty(); }
 
 void Engine::verify(uint32_t k, l0::CmdList* draft) {
+  common::round_verify();
   require_spec("verify");
   if (!draft || !rows_commits_.empty()) flush_projection();
   Seq& s = seq();
@@ -1195,6 +1216,7 @@ void Engine::build_tree_move() {
 }
 
 void Engine::verify_tree() {
+  common::round_verify();
   require_spec("verify_tree");
   Seq& s = seq();
   if (!s.tree) throw std::runtime_error("runtime::Engine::verify_tree: no draft tree list (tree_built())");
@@ -1289,10 +1311,17 @@ void Engine::commit(uint32_t j, uint32_t next_token, bool defer_projection) {
   // projection list reads only the taps and its own control block, so Control's new pos / cur_token above do not
   // reach it; it runs before anything can rewrite the taps (the next verify).
   if (drafter_) {
-    if (s.from_rows)   // its rows' taps are in the row lists' buffer - the rows projection
+    if (s.from_rows && s.rows_row0 + j + 1 <= drafter_->rows_projection_rows()) {
+      // its rows' taps are in the row lists' buffer - the rows projection
       rows_commits_.push_back({cur_, s.rows_row0, j + 1, s.verify_pos});
-    else
+    } else {
+      if (s.from_rows) {   // past the rows projection's rows (DSpine: none built): its rows into its session's taps
+        const size_t row = drafter_->tap_layers().size() * hid_bytes(*model_.desc);
+        imm_.copy(drafter_->taps().ptr(), drafter_->rows_taps().as<uint8_t>() + s.rows_row0 * row,
+                  (size_t(j) + 1) * row);
+      }
       s.pending = &drafter_->projection(s.verify_pos, j + 1);
+    }
     if (!defer_projection) flush_projection();
   }
 }
@@ -1316,6 +1345,7 @@ void Engine::mtp_step1() {
 }
 
 void Engine::flush_gdn(const Seq& s) const {
+  const common::RoundCommit commit_part;
   if (!s.pend || (s.control->gdn_pend & 0xFFu) == 0) return;
   const uint32_t n = s.control->n_active;
   s.control->n_active = 0;
@@ -1367,6 +1397,15 @@ void Engine::snap_wait() const {
   snap_pending_ = false;
 }
 
+l0::CmdList& Engine::snap_end() const {
+  if (!snap_end_) snap_end_ = std::make_unique<l0::CmdList>(l0::CmdList::immediate_copy(ctx_));
+  return *snap_end_;
+}
+
+void Engine::snap_beside_wait() const {
+  if (snap_end_) snap_end_->host_synchronize();
+}
+
 void Engine::save_state(void* host) const {
   flush_projection();
   auto* h = static_cast<uint8_t*>(host);
@@ -1375,9 +1414,8 @@ void Engine::save_state(void* host) const {
   // and hh row 0 or the drafter's ring, so they are copied in the host layout into a staging - the MTP head's
   // (EngineSizes::snap_stage, one for every sequence: a hook waits for the last one's copies first), else the
   // sequence's verify slots (from state 1 on; a prefill keeps slot 0 live, mtp_normalise_live), or the drafter's
-  // (EngineSizes::df_slots) - and go to the host from there on the copy engine, beside the next chunk. Qwen3.8 +
-  // DFlash one card, 32k cold served: the synchronous copies cost ~100 ms to the first id (the cards wait for each
-  // hook's ~150 MB device-to-host copy).
+  // (EngineSizes::df_slots) - and go to the host from there on the copy engine, beside the next chunk. With
+  // synchronous copies the cards wait for each hook's device-to-host copy (~150 MB on Qwen3.8 + DFlash).
   if (snap_async_ && (mtp_ || (drafter_ && own_.df_slots && state_bytes() <= own_.df_slots->size()))) {
     const size_t gdn = persist_.gdn_state.size(), ring = persist_.conv_ring.size();
     uint8_t* const stage = own_.snap_stage ? own_.snap_stage->as<uint8_t>()
@@ -1390,17 +1428,17 @@ void Engine::save_state(void* host) const {
     snap_copy(h, stage, state_bytes());
     return;
   }
-  // The LIVE GDN slot (after a commit it may be one of gdn_spec's; of the
-  // drafter's slots). (as ruled there): with a drafter its whole ring
+  // The LIVE GDN slot (after a commit it may be one of gdn_spec's, or of the
+  // drafter's slots). With a drafter its whole ring
   // follows, so a restore resumes the drafter bitwise where this snapshot found it.
   // on the copy engine, as Inkling's (the device-to-host runs at ~2/3 of the compute list's time) - its own
   // list, so the wait is for these copies only, not for a hook's still in flight on snap_bcs_.
-  l0::CmdList list = l0::CmdList::immediate_copy(ctx_);
+  l0::CmdList& list = snap_end();
   list.copy(h, live_gdn_slot(), persist_.gdn_state.size());
   list.copy(h + persist_.gdn_state.size(), s.ring, persist_.conv_ring.size());
   if (mtp_) list.copy(h + persist_.gdn_state.size() + persist_.conv_ring.size(), s.hh, hid_bytes(*model_.desc));
   if (drafter_) drafter_->save_ring(list, h + persist_.gdn_state.size() + persist_.conv_ring.size());
-  list.host_synchronize();
+  if (!snap_beside_) list.host_synchronize();
 }
 
 void Engine::load_state(const void* host, uint32_t pos) {
@@ -1473,10 +1511,12 @@ void Engine::save_kv(uint32_t begin, uint32_t end, void* host) const {
   auto* h = static_cast<uint8_t*>(host);
   const std::vector<KvRun> runs = kv_runs(persist_, mtp_.get(), kv_rows(seq(), begin, end));
   if (!snap_async_) {
+    l0::CmdList& list = snap_end();
     for (const KvRun& r : runs) {
-      imm_.copy(h, r.dev, r.bytes);
+      list.copy(h, r.dev, r.bytes);
       h += r.bytes;
     }
+    if (!snap_beside_) list.host_synchronize();
     return;
   }
   // inside a mid-prompt hook: later chunks write rows from the hook's end on, so the runs go to the host on

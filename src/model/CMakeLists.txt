@@ -29,9 +29,14 @@ target_link_libraries(b70_dflash_model PUBLIC b70_model)
 add_library(b70_inkling2_model STATIC inkling2.cc)
 target_link_libraries(b70_inkling2_model PUBLIC b70_model)
 
-# Static reflection (P2996, common/json_reflect.h): Qwen3.8, Kolibri, Flash-Next and Inkling 2 Mini hold config.json to
-# their descriptors, the DFlash drafter reads its widths into its own.
-foreach(_t b70_model b70_kolibri_model b70_qwen4exp_model b70_inkling2_model b70_dflash_model)
+# --- Muse Glimmer 1.5 ------------------------------------------------------------
+# The text model as data (model/muse15.h): the release's config.json and qat_quantization_spec.json held to it. Host only.
+add_library(b70_muse_model STATIC muse15.cc)
+target_include_directories(b70_muse_model PUBLIC ${CMAKE_SOURCE_DIR}/src)
+
+# Static reflection (P2996, common/json_reflect.h): Qwen3.8, Kolibri, Flash-Next, Inkling 2 Mini and Muse Glimmer 1.5
+# hold config.json to their descriptors, the DFlash drafter reads its widths into its own.
+foreach(_t b70_model b70_kolibri_model b70_qwen4exp_model b70_inkling2_model b70_muse_model b70_dflash_model)
   target_compile_options(${_t} PRIVATE -freflection)
 endforeach()
 

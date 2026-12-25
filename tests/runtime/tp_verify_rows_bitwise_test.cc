@@ -20,6 +20,7 @@
 // Without --deterministic the default lists are walked (their parts are printed; the exit is 1 where one parts).
 // SKIP (77) when a checkpoint is missing or two cards with peer access are not visible.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -38,6 +39,7 @@
 #include "model/model_desc.h"
 #include "model/qwen35.h"
 #include "runtime/buffer_sizes.h"
+#include "runtime/memory_plan.h"
 #include "runtime/tp_engine.h"
 
 namespace {
@@ -195,7 +197,7 @@ int main(int argc, char** argv) {
   }
   if (a.snapshot_dir.back() != '/') a.snapshot_dir += '/';
   a.max_len_arg = {false, 8192};
-  a.mem_reserve = size_t(1.5e9);
+  a.mem_reserve = size_t(runtime::kDefaultReserveGb * 1e9);
   a.trained = loader::trained_context(a.snapshot_dir);
   a.backend = runtime::PrefillBackend::L0;
   if (a.dflash.on) cli::dflash::resolve_format(a.dflash);
@@ -240,9 +242,11 @@ int main(int argc, char** argv) {
 
   bool ok = true;
   std::vector<float> buf;
+  const auto t0 = std::chrono::steady_clock::now();   // each line's time since here: where a long run spends it
   const auto report = [&](const std::string& p, const std::string& list, const Walk& w) {
     const bool same = w.bad_h == 0 && w.bad_id == 0;
-    std::printf("  %-6s %-14s %4u rows: ", p.c_str(), list.c_str(), w.rows);
+    std::printf("  %7.1f s %-6s %-14s %4u rows: ", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+                p.c_str(), list.c_str(), w.rows);
     if (same)
       std::printf("bitwise the plain steps\n");
     else

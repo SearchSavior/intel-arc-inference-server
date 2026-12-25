@@ -1,5 +1,5 @@
 #pragma once
-// b70-serve --parallel replica - two of today's single-sequence engines, one
+// b70-serve --parallel replica - two single-sequence engines, one
 // per card, behind server::BatchEngineIface: a two-slot batched engine with no new kernels. Slot i IS card i's
 // engine (a server::EngineIface: EngineAdapter over a runtime::Engine on the GPU machine, a mock in the host test).
 //
@@ -26,9 +26,9 @@
 // the one-card server makes for the same slot schedule (R1 per card), and a card that throws fails its rows only
 // (its own SlotsFailed is mapped to those rows). The scheduler keeps one chunk in flight per card and leaves a busy
 // card alone (BatchEngineIface::card_of); each card's step has its own row budget (card_row_budget). A card with one
-// slot is today's EngineIface path, call for call.
+// slot runs the EngineIface path, call for call.
 //
-// Host only: this header includes no device code (tests/cli/replica_engine_test.cc runs it on the Mac).
+// Host only: this header includes no device code (tests/cli/replica_engine_test.cc runs it).
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -47,6 +47,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/round_parts.h"
 #include "runtime/prefill_chunks.h"
 #include "server/batch_engine.h"
 #include "server/deps.h"
@@ -103,7 +104,7 @@ class CardWorker {
 
 class ReplicaEngine : public server::BatchEngineIface {
  public:
-  // Exactly one of `engine` (one slot: today's single-sequence engine) and `slots` (several: the card's batched
+  // Exactly one of `engine` (one slot: the single-sequence engine) and `slots` (several: the card's batched
   // engine, cli::SlotsEngine) is set.
   struct Card {
     server::EngineIface* engine = nullptr;
@@ -120,11 +121,16 @@ class ReplicaEngine : public server::BatchEngineIface {
   // `free` and `held` (a card's request) are read from any thread; `take` (the card's request's pages up to a position,
   // false - nothing taken - when the free pages do not cover them) runs on the card's own thread. Several pools (one
   // engine a physical card under --parallel replica): each card names its own (Card::pool), the scheduler sees each
-  // pool as one group of cards (pool_group).
+  // pool as one group of cards (pool_group). A pool that grows into the expert cache (BatchEngineIface::borrow_pages)
+  // has the rest: `borrow` and `give_back` run on the asking card's thread, `borrowed`, `ceiling` and `in_last` (a
+  // card's request's pages in the last segment borrowed) from any; empty: the pool never grows.
   struct SharedPool {
     std::function<uint32_t()> pages, free;
     std::function<uint32_t(uint32_t card)> held;
     std::function<bool(uint32_t upto)> take;
+    std::function<bool()> borrow = {}, give_back = {};
+    std::function<uint32_t()> borrowed = {}, ceiling = {};
+    std::function<uint32_t(uint32_t card)> in_last = {};
   };
   // `hooked`: the prefix cache is on (the serial server then hooks its engine, which cuts every chunk at a stride
   // end); `wide_stride`: the model's prefill passes it to runtime::prefill_chunk_rows (Qwen3.8: yes).
@@ -136,6 +142,7 @@ class ReplicaEngine : public server::BatchEngineIface {
   ReplicaEngine(std::vector<Card> cards, bool hooked, bool wide_stride, std::vector<SharedPool> pools,
                 uint32_t pairs = 1)
       : cards_(std::move(cards)), hooked_(hooked), wide_(wide_stride), pools_(std::move(pools)), pairs_(pairs) {
+    pass_cap_.assign(cards_.size(), 0);
     if (cards_.size() < 2) throw std::invalid_argument("ReplicaEngine: two cards or more");
     for (const Card& c : cards_)
       if ((c.engine == nullptr) == (c.slots == nullptr))
@@ -171,6 +178,7 @@ class ReplicaEngine : public server::BatchEngineIface {
       on_card(c, [&] {
         pass_rows_ = cards_[c].slots->pass_rows();
         passes_ = cards_[c].slots->passes();
+        min_pass_rows_ = cards_[c].slots->min_pass_rows();
       });
       pass_ = pass_ && pass_rows_ != 0;
     }
@@ -247,6 +255,11 @@ class ReplicaEngine : public server::BatchEngineIface {
   // prefill_begin starts as ONE call of that card's engine.
   uint32_t pass_rows() override { return pass_ ? pass_rows_ : 0; }
   uint32_t passes() override { return pass_ ? passes_ : 1; }
+  uint32_t min_pass_rows() override { return pass_ ? min_pass_rows_ : 0; }
+  // the scheduler's card is a card here (overlaps_prefill): each card's next pass call gets its own
+  void set_pass_cap(uint32_t card, uint32_t rows) override {
+    if (card < pass_cap_.size()) pass_cap_[card] = rows;
+  }
   // Synchronous: every chunk's card started, then each joined (a failure names its chunk only).
   void prefill(const std::vector<Chunk>& chunks) override {
     prefill_begin(chunks);
@@ -288,9 +301,11 @@ class ReplicaEngine : public server::BatchEngineIface {
       }
       for (uint32_t k = 0; k < cards_.size(); ++k) {
         if (per[k].empty()) continue;
+        const uint32_t cap = std::exchange(pass_cap_[k], 0u);
         std::shared_future<void> done =
-            workers_[k]->post([this, k, call = std::move(per[k]), ids = std::move(keep[k])]() mutable {
+            workers_[k]->post([this, k, cap, call = std::move(per[k]), ids = std::move(keep[k])]() mutable {
               for (size_t i = 0; i < call.size(); ++i) call[i].ids = ids[i].data();   // the lambda's own copies
+              cards_[k].slots->set_pass_cap(0, cap);
               cards_[k].slots->prefill(call);
             }).share();
         for (const Chunk& c : chunks)
@@ -303,18 +318,19 @@ class ReplicaEngine : public server::BatchEngineIface {
       std::vector<uint32_t> ids(c.ids, c.ids + c.n);
       const bool replay = c.replay, last = c.last;
       const server::Sampling* sampling = c.sampling;
+      const server::Sampling* masked = c.masked;
       if (!single(slot)) {   // the card's batched engine, its own slot number, cut as the card's one call cuts it
-        inflight_[slot] = worker(slot).post([this, slot, ids = std::move(ids), replay, last, sampling] {
+        inflight_[slot] = worker(slot).post([this, slot, ids = std::move(ids), replay, last, sampling, masked] {
           server::BatchEngineIface& b = batch(slot);
           const uint32_t l = local(slot);
           if (replay) {
-            b.prefill({{l, ids.data(), static_cast<uint32_t>(ids.size()), last, true, sampling}});
+            b.prefill({{l, ids.data(), static_cast<uint32_t>(ids.size()), last, true, sampling, 0, masked}});
             return;
           }
           size_t at = 0;
           while (at < ids.size()) {
-            const uint32_t n = cut(slot, b.pos(l), static_cast<uint32_t>(ids.size() - at), 0);
-            b.prefill({{l, ids.data() + at, n, last && at + n == ids.size(), false, sampling}});
+            const uint32_t n = cut(slot, b.pos(l), static_cast<uint32_t>(ids.size() - at), 0, /*grid=*/false);
+            b.prefill({{l, ids.data() + at, n, last && at + n == ids.size(), false, sampling, 0, masked}});
             at += n;
           }
         });
@@ -329,7 +345,7 @@ class ReplicaEngine : public server::BatchEngineIface {
         // One Engine::prefill call per card chunk: the cut the serial server's one call makes (bitwise, R1).
         size_t at = 0;
         while (at < ids.size()) {
-          const uint32_t n = cut(slot, e.pos(), static_cast<uint32_t>(ids.size() - at), 0);
+          const uint32_t n = cut(slot, e.pos(), static_cast<uint32_t>(ids.size() - at), 0, /*grid=*/false);
           e.prefill(std::vector<uint32_t>(ids.begin() + long(at), ids.begin() + long(at + n)));
           at += n;
         }
@@ -360,19 +376,25 @@ class ReplicaEngine : public server::BatchEngineIface {
     std::vector<std::vector<uint32_t>> runs(rows.size());
     std::vector<std::string> errors(rows.size());
     const std::vector<std::vector<size_t>> groups = batched_rows(rows);   // every slot checked before any post
+    common::RoundParts* const round = round_of(rows, groups);
     std::vector<Post> done;
     for (size_t r = 0; r < rows.size(); ++r) {
       const Row row = rows[r];
       if (!single(row.slot)) continue;
-      done.push_back({worker(row.slot).post([this, row, &runs, r] { runs[r] = {card(row.slot).step(*row.sampling)}; }),
+      done.push_back({worker(row.slot).post([this, row, &runs, r, round] {
+                        const common::RoundTimed timed(round);
+                        runs[r] = {card(row.slot).step(*row.sampling)};
+                      }),
                       {r}});
     }
     for (const std::vector<size_t>& mine : groups)   // one call per card with slots
-      done.push_back(post_card(rows, mine, runs, errors, [](server::BatchEngineIface& b, const std::vector<Row>& own) {
-        std::vector<std::vector<uint32_t>> got;
-        for (uint32_t id : b.step_batch(own)) got.push_back({id});
-        return got;
-      }));
+      done.push_back(post_card(rows, mine, runs, errors, round,
+                               [](server::BatchEngineIface& b, const std::vector<Row>& own) {
+                                 std::vector<std::vector<uint32_t>> got;
+                                 for (uint32_t id : b.step_batch(own)) got.push_back({id});
+                                 return got;
+                               }));
+    if (round == nullptr) common::round_part(common::RoundPart::VerifyWait);
     join(done, errors, &runs);
     std::vector<uint32_t> ids;
     for (const auto& run : runs) ids.push_back(run.at(0));
@@ -404,7 +426,7 @@ class ReplicaEngine : public server::BatchEngineIface {
       if (!f.chooses) return false;
     return true;
   }
-  // Replica x slots: each card's own budget for its rows (a single-sequence card: none, as before).
+  // Replica x slots: each card's own budget for its rows (a single-sequence card: none).
   uint32_t card_row_budget(uint32_t c, uint32_t active) override {
     return cards_.at(c).slots != nullptr ? cards_[c].slots->row_budget(active) : 0;
   }
@@ -412,17 +434,23 @@ class ReplicaEngine : public server::BatchEngineIface {
     std::vector<std::vector<uint32_t>> runs(rows.size());
     std::vector<std::string> errors(rows.size());
     const std::vector<std::vector<size_t>> groups = batched_rows(rows);   // every slot checked before any post
+    common::RoundParts* const round = round_of(rows, groups);
     std::vector<Post> done;
     for (size_t r = 0; r < rows.size(); ++r) {
       const SpecRow row = rows[r];
       if (!single(row.slot)) continue;
-      done.push_back({worker(row.slot).post([this, row, &runs, r] { runs[r] = step_single(row); }), {r}});
+      done.push_back({worker(row.slot).post([this, row, &runs, r, round] {
+                        const common::RoundTimed timed(round);
+                        runs[r] = step_single(row);
+                      }),
+                      {r}});
     }
     for (const std::vector<size_t>& mine : groups)   // one call per card with slots
-      done.push_back(post_card(rows, mine, runs, errors,
+      done.push_back(post_card(rows, mine, runs, errors, round,
                                [](server::BatchEngineIface& b, const std::vector<SpecRow>& own) {
                                  return b.step_spec(own);
                                }));
+    if (round == nullptr) common::round_part(common::RoundPart::VerifyWait);
     join(done, errors, &runs);
     return runs;
   }
@@ -439,9 +467,12 @@ class ReplicaEngine : public server::BatchEngineIface {
     if (rows.size() == 1 && single(rows[0].slot)) {   // straight onto the card's thread: no helper thread, no hop
       auto out = std::make_shared<std::promise<std::vector<std::vector<uint32_t>>>>();
       steps_[c] = out->get_future();
-      worker(rows[0].slot).post([this, row = rows[0], out] {
+      worker(rows[0].slot).post([this, row = rows[0], out, round = common::round_parts] {
+        const common::RoundTimed timed(round);
         try {
-          out->set_value({step_single(row)});
+          std::vector<uint32_t> run = step_single(row);
+          common::round_part(common::RoundPart::Rest);   // until the scheduler joins the step
+          out->set_value({std::move(run)});
         } catch (const std::exception& e) {   // step_spec's form: the row named
           out->set_exception(std::make_exception_ptr(
               server::SlotsFailed({*e.what() ? std::string(e.what()) : std::string("a card failed")}, {{}})));
@@ -450,12 +481,15 @@ class ReplicaEngine : public server::BatchEngineIface {
       });
       return;
     }
-    steps_[c] = std::async(std::launch::async, [this, rows] {
+    steps_[c] = std::async(std::launch::async, [this, rows, round = common::round_parts] {
+      const common::RoundTimed timed(round);
       struct Done {
         ReplicaEngine* e;
         ~Done() { e->step_done(); }
       } done{this};
-      return step_spec(rows);
+      std::vector<std::vector<uint32_t>> runs = step_spec(rows);
+      common::round_part(common::RoundPart::Rest);   // until the scheduler joins the step
+      return runs;
     });
   }
   void set_step_done(std::function<void()> fn) override {
@@ -473,6 +507,18 @@ class ReplicaEngine : public server::BatchEngineIface {
     on(slot, [&] {
       if (single(slot)) card(slot).truncate_to(p);
       else batch(slot).truncate_to(local(slot), p);
+    });
+  }
+  // the slot's card redraws its banned pending id (every card's engine redraws, or none here)
+  bool redraws_banned() override {
+    for (const Facts& f : facts_)
+      if (!f.redraws) return false;
+    return true;
+  }
+  void redraw_banned(uint32_t slot, const server::Sampling& masked) override {
+    on(slot, [&] {
+      if (single(slot)) card(slot).redraw_banned(masked);
+      else batch(slot).redraw_banned(local(slot), masked);
     });
   }
 
@@ -550,6 +596,53 @@ class ReplicaEngine : public server::BatchEngineIface {
     if (!single(slot)) on(slot, [&] { ok = batch(slot).take_pages(local(slot), upto); });
     return ok;
   }
+  bool borrow_pages(uint32_t c) override {
+    bool ok = false;
+    if (!pools_.empty()) {
+      SharedPool& p = pools_[cards_.at(c).pool];
+      if (p.borrow) on_card(c, [&] { ok = p.borrow(); });
+    } else if (cards_.at(c).slots != nullptr) {
+      on_card(c, [&] { ok = cards_[c].slots->borrow_pages(0); });
+    }
+    return ok;
+  }
+  bool give_back_pages(uint32_t c) override {
+    bool ok = false;
+    if (!pools_.empty()) {
+      SharedPool& p = pools_[cards_.at(c).pool];
+      if (p.give_back) on_card(c, [&] { ok = p.give_back(); });
+    } else if (cards_.at(c).slots != nullptr) {
+      on_card(c, [&] { ok = cards_[c].slots->give_back_pages(0); });
+    }
+    return ok;
+  }
+  uint32_t pages_borrowed(uint32_t c) override {
+    if (!pools_.empty()) {
+      const SharedPool& p = pools_[cards_.at(c).pool];
+      return p.borrowed ? p.borrowed() : 0;
+    }
+    uint32_t n = 0;
+    if (cards_.at(c).slots != nullptr) on_card(c, [&] { n = cards_[c].slots->pages_borrowed(0); });
+    return n;
+  }
+  uint32_t kv_pool_ceiling(uint32_t c) override {
+    if (!pools_.empty()) {
+      const SharedPool& p = pools_[cards_.at(c).pool];
+      return p.ceiling ? p.ceiling() : p.pages();
+    }
+    uint32_t n = 0;
+    if (cards_.at(c).slots != nullptr) on_card(c, [&] { n = cards_[c].slots->kv_pool_ceiling(0); });
+    return n;
+  }
+  uint32_t pages_in_last(uint32_t slot) override {
+    if (!pools_.empty()) {
+      const SharedPool& p = pools_[cards_.at(slot_card_.at(slot)).pool];
+      return p.in_last ? p.in_last(slot_card_.at(slot)) : 0;
+    }
+    uint32_t n = 0;
+    if (!single(slot)) on(slot, [&] { n = batch(slot).pages_in_last(local(slot)); });
+    return n;
+  }
   bool share_page(uint32_t slot, uint32_t index, uint32_t from) override {
     if (single(slot) || slot_card_.at(from) != slot_card_.at(slot)) return false;
     bool ok = false;
@@ -590,6 +683,7 @@ class ReplicaEngine : public server::BatchEngineIface {
     uint32_t wide_k = 0;
     uint32_t dflash_window = 0;                 // the card's tap drafter's window (single-sequence cards)
     uint32_t deep_k = 0;                        // its deepest lookup verify
+    bool redraws = false;                       // redraws_banned
   };
   // A posted call and the rows (of the multi-slot call) it serves.
   struct Post {
@@ -634,6 +728,7 @@ class ReplicaEngine : public server::BatchEngineIface {
       f.chooses = e->chooses_drafts();
       f.dflash_window = e->dflash_window();
       f.deep_k = e->lookup_deep_k();
+      f.redraws = e->redraws_banned();
     } else {
       server::BatchEngineIface& b = *cards_[c].slots;
       f.max_len = b.slot_max_len(l);
@@ -647,6 +742,7 @@ class ReplicaEngine : public server::BatchEngineIface {
       f.wide_k = b.lookup_wide_k(l);
       f.chooses = b.chooses_drafts();
       f.dflash_window = b.dflash_window();   // and inside the drafter (Inkling's)
+      f.redraws = b.redraws_banned();
     }
     return f;
   }
@@ -655,9 +751,11 @@ class ReplicaEngine : public server::BatchEngineIface {
   server::EngineIface& card(uint32_t slot) { return *cards_.at(slot_card_.at(slot)).engine; }
   server::BatchEngineIface& batch(uint32_t slot) { return *cards_.at(slot_card_.at(slot)).slots; }
   CardWorker& worker(uint32_t slot) { return *workers_.at(slot_card_.at(slot)); }
-  uint32_t cut(uint32_t slot, uint32_t pos, uint32_t remaining, uint32_t tail) const {
+  // `grid`: whether pos + remaining is the prompt's end, whose grid point ends a chunk too. A card's own loop over one
+  // chunk of the scheduler's passes false: that chunk's end is not the prompt's, or its grid point was cut already.
+  uint32_t cut(uint32_t slot, uint32_t pos, uint32_t remaining, uint32_t tail, bool grid = true) const {
     return runtime::prefill_chunk_rows(pos, remaining, cards_.at(slot_card_.at(slot)).chunk_cap, hooked_,
-                                       facts_.at(slot).block, wide_, tail, facts_.at(slot).grid > 1);
+                                       facts_.at(slot).block, wide_, tail, grid && facts_.at(slot).grid > 1);
   }
   // Runs fn on slot `slot`'s card's thread (card `c`'s) and waits; rethrows what it threw.
   void on(uint32_t slot, std::function<void()> fn) { worker(slot).post(std::move(fn)).get(); }
@@ -676,18 +774,26 @@ class ReplicaEngine : public server::BatchEngineIface {
       if (!p.empty()) out.push_back(std::move(p));
     return out;
   }
+  // The calling thread's round (common::round_parts), handed to the card that runs all of the call's rows; null when
+  // several cards run at once: their parts overlap, and the caller's wait for them is the one part.
+  template <class R>
+  common::RoundParts* round_of(const std::vector<R>& rows, const std::vector<std::vector<size_t>>& groups) const {
+    const bool one = groups.empty() ? rows.size() == 1 : groups[0].size() == rows.size();
+    return one ? common::round_parts : nullptr;
+  }
   // One call of a card's batched engine over the call's rows `mine` (all on that card, in the call's order), posted
   // to its thread: the rows with the card's own slot numbers; its runs, or a SlotsFailed of its, onto those rows.
   template <class R, class Call>
   Post post_card(const std::vector<R>& rows, const std::vector<size_t>& mine, std::vector<std::vector<uint32_t>>& runs,
-                 std::vector<std::string>& errors, Call call) {
+                 std::vector<std::string>& errors, common::RoundParts* round, Call call) {
     const uint32_t c = slot_card_[rows[mine[0]].slot];
     std::vector<R> own;
     for (size_t r : mine) {
       own.push_back(rows[r]);
       own.back().slot = local(rows[r].slot);
     }
-    std::future<void> done = workers_[c]->post([this, c, own = std::move(own), mine, &runs, &errors, call] {
+    std::future<void> done = workers_[c]->post([this, c, own = std::move(own), mine, &runs, &errors, round, call] {
+      const common::RoundTimed timed(round);
       try {
         std::vector<std::vector<uint32_t>> got = call(*cards_[c].slots, own);
         if (got.size() != mine.size())
@@ -754,7 +860,8 @@ class ReplicaEngine : public server::BatchEngineIface {
   std::vector<uint32_t> slot_card_, slot_local_;      // per slot: its card, its number on the card
   std::vector<std::shared_future<void>> inflight_;   // a card's pass is one future for its slots
   bool pass_ = false;   // every card's batched engine runs a call's chunks as one pass
-  uint32_t pass_rows_ = 0, passes_ = 1;
+  uint32_t pass_rows_ = 0, passes_ = 1, min_pass_rows_ = 0;
+  std::vector<uint32_t> pass_cap_;   // set_pass_cap, a card each
   std::vector<std::future<std::vector<std::vector<uint32_t>>>> steps_;   // each card's step in flight          // per slot: the prefill started, not yet joined
   std::vector<std::unique_ptr<CardWorker>> workers_;   // one thread per card
 };

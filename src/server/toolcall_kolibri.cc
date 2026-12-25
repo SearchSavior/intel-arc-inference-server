@@ -66,7 +66,34 @@ void KolibriOutputStream::content(std::vector<Delta>& out, const std::string& in
   content_seen_ = true;
 }
 
-void KolibriOutputStream::run(std::vector<Delta>& out, bool final) {
+OutputParser::Run KolibriOutputStream::read_run(const std::string& s, size_t at) const {
+  Run run;
+  const auto dead = [&run] {
+    run.kind = Run::Dead;
+    return run;
+  };
+  for (size_t p = at;;) {
+    while (p < s.size() && is_ws(s[p])) ++p;
+    if (p == s.size()) {
+      if (!run.calls.empty()) run.kind = Run::Calls;
+      return run;
+    }
+    if (prefix_of(s, p, kCall)) return run;
+    if (!starts_at(s, p, kCall)) return dead();
+    p += kCall.size();
+    size_t b = p;
+    while (b < s.size() && is_ws(s[b])) ++b;
+    if (b < s.size() && s[b] != '{') return dead();
+    const size_t j = s.find(kCallEnd, p);
+    if (j == std::string::npos) return run;
+    ToolCall c;
+    if (!parse_json_call(s.substr(p, j - p), tools_, c) || !names_tool(tools_, c.name)) return dead();
+    run.calls.push_back(std::move(c));
+    p = j + kCallEnd.size();
+  }
+}
+
+void KolibriOutputStream::run(std::vector<Delta>& out, bool final, bool eos) {
   for (;;) {
     switch (state_) {
       case State::Start: {
@@ -108,6 +135,17 @@ void KolibriOutputStream::run(std::vector<Delta>& out, bool final) {
           skip_ws_ = true;
           continue;
         }
+        Run calls;
+        const size_t m = find_run(buf_, kCall, buf_.size(), calls);
+        if (final && eos && m != std::string::npos && calls.kind == Run::Calls) {
+          const size_t e = rtrim_end(buf_.substr(0, m));
+          if (e > 0) emit(out, Delta::Reasoning, held_ + buf_.substr(0, e));
+          held_.clear();
+          emit_run(out, calls, seed_, calls_, buf_.size() - m);
+          buf_.clear();
+          state_ = State::Body;
+          return;
+        }
         if (final) {
           const size_t e = rtrim_end(buf_);
           if (e > 0) emit(out, Delta::Reasoning, held_ + buf_.substr(0, e));
@@ -115,7 +153,9 @@ void KolibriOutputStream::run(std::vector<Delta>& out, bool final) {
           buf_.clear();
           return;
         }
-        const size_t keep = tag_prefix_suffix(buf_, kThinkEnd);
+        const size_t keep = m != std::string::npos ? buf_.size() - m
+                                                   : std::max(tag_prefix_suffix(buf_, kThinkEnd),
+                                                              reads_open_calls() ? tag_prefix_suffix(buf_, kCall) : 0);
         const std::string safe = buf_.substr(0, buf_.size() - keep);
         buf_.erase(0, safe.size());
         const size_t e = rtrim_end(safe);
@@ -128,7 +168,7 @@ void KolibriOutputStream::run(std::vector<Delta>& out, bool final) {
         return;
       }
       case State::Body: {
-        const size_t i = buf_.find(kCall);
+        const size_t i = parse_calls_ ? buf_.find(kCall) : std::string::npos;
         if (i != std::string::npos) {
           // The whitespace before the call stays held: dropped if the call parses, content if not.
           content(out, buf_.substr(0, i));
@@ -143,7 +183,7 @@ void KolibriOutputStream::run(std::vector<Delta>& out, bool final) {
           held_.clear();
           return;
         }
-        const size_t keep = tag_prefix_suffix(buf_, kCall);
+        const size_t keep = parse_calls_ ? tag_prefix_suffix(buf_, kCall) : 0;
         content(out, buf_.substr(0, buf_.size() - keep));
         buf_.erase(0, buf_.size() - keep);
         return;
@@ -183,13 +223,13 @@ void KolibriOutputStream::run(std::vector<Delta>& out, bool final) {
 std::vector<Delta> KolibriOutputStream::push(const std::string& piece) {
   std::vector<Delta> out;
   buf_ += piece;
-  run(out, false);
+  run(out, false, false);
   return out;
 }
 
-std::vector<Delta> KolibriOutputStream::finish() {
+std::vector<Delta> KolibriOutputStream::finish(bool eos) {
   std::vector<Delta> out;
-  run(out, true);
+  run(out, true, eos);
   return out;
 }
 

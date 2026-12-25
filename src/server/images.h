@@ -77,13 +77,16 @@ class VisionIface {
   Image encode(const std::string& url, const Probe& probe, const std::function<bool()>& gone);
   virtual uint32_t pad_id() const = 0;   // config.json's image_token_id: the one pad the chat format writes an image
   virtual uint32_t merge() const = 0;    // the spatial merge: an image's tokens are t * h * w / merge^2
+  // Optional wrapper tokens inserted around each image's expanded pad tokens ({start_id, end_id}; {0, 0} when none).
+  // Muse Glimmer 1.5 expands <|patch|> to <|image_start|> + <|patch|> * N + <|image_end|>.
+  virtual std::pair<uint32_t, uint32_t> wrap_ids() const { return {0, 0}; }
 
  protected:
   // A side's steps, on the request's thread; each throws std::invalid_argument for what is wrong with the image.
   // header(): the image's tokens, the host memory its decode and preprocess hold at their peak (vision::ImageInfo::
   // peak_bytes and the preprocess's) and its pixels, from its header alone. decode(): the image decoded
-  // and preprocessed - the Image's grid and digest (features null) and the patches the tower takes. run(): the tower
-  // over them, its features (encode() holds the tower for it).
+  // and preprocessed - the Image's grid and digest (features null) and the patches the in-process tower takes.
+  // The sidecar instead carries its rows in features. run() returns the rows to encode(), which holds the tower for it.
   struct Header {
     uint32_t tokens = 0;
     uint64_t bytes = 0;
@@ -92,10 +95,12 @@ class VisionIface {
   struct Decoded {
     Image image;
     std::vector<uint16_t> patches;
+    std::vector<uint16_t> features;  // sidecar rows; empty for the in-process tower
+    bool timed = false;   // image.decode_s and tower_s are the side's own times (the daemon's), not encode()'s clock
   };
   virtual Header header(const std::string& url) = 0;
   virtual Decoded decode(const std::string& url) = 0;
-  virtual std::vector<uint16_t> run(const Decoded& d) = 0;
+  virtual std::vector<uint16_t> run(Decoded& d) = 0;
   uint64_t live_limit_ = kLiveBytes;   // (a test sets it lower)
 
  private:
@@ -137,10 +142,12 @@ ImagePrompt expand_images(const std::vector<uint32_t>& ids, const std::vector<Vi
 // media has no positions (pos empty, shift 0), only the rows; the keys are expand_images'. Throws
 // std::invalid_argument when the prompt's pads are not one an image.
 ImagePrompt expand_inkling_images(const std::vector<uint32_t>& ids, const std::vector<VisionIface::Image>& images,
-                                  uint32_t pad, uint32_t merge);
+                                  uint32_t pad, uint32_t merge, std::pair<uint32_t, uint32_t> wrap = {0, 0});
 
-// `ids` with each image's one pad expanded to its `tokens` pads: the prompt's ids from the images' headers, nothing
-// decoded (/tokenize). Throws std::invalid_argument as expand_images does when the prompt's pads are not one an image.
-std::vector<uint32_t> expand_pads(const std::vector<uint32_t>& ids, const std::vector<uint32_t>& tokens, uint32_t pad);
+// `ids` with each image's one pad expanded to its `tokens` pads (wrapped in `wrap` when non-zero): the prompt's ids
+// from the images' headers, nothing decoded (/tokenize). Throws std::invalid_argument as expand_images does when the
+// prompt's pads are not one an image.
+std::vector<uint32_t> expand_pads(const std::vector<uint32_t>& ids, const std::vector<uint32_t>& tokens, uint32_t pad,
+                                  std::pair<uint32_t, uint32_t> wrap = {0, 0});
 
 }  // namespace server

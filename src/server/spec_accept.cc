@@ -1,7 +1,14 @@
 #include "server/spec_accept.h"
 
+#include "common/round_parts.h"
+#include "server/grammar.h"
+
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <functional>
+#include <limits>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -16,27 +23,29 @@ double FilteredProbs::prob(uint32_t id) const {
 }
 
 namespace {
+// The model's logit transform (Sampling's multiplier and softcap, fp32): monotone, so an order by the raw logits is the
+// transformed order. Unset (1, 0): the raw logit.
+float shaped(float z, const Sampling& s) {
+  if (s.softcap <= 0.0f && s.logit_mult == 1.0f) return z;
+  const float x = z * s.logit_mult;
+  return s.softcap > 0.0f ? s.softcap * std::tanh(x / s.softcap) : x;
+}
+
+// HF's repetition penalty on one logit: the whole row's and the candidates' operation.
+float repeated(float l, float penalty) { return l < 0 ? l * penalty : l / penalty; }
+
 // filter_probs' part after the top-k: `z_raw` are the logits of f.ids (k of them, in order); the softmax at the
 // temperature, min_p and the top-p cut into f.probs and f.mass, f.ids cut with them.
 void weigh(FilteredProbs& f, const std::vector<float>& z_raw, const Sampling& s) {
   std::vector<uint32_t>& idx = f.ids;
   const uint32_t k = static_cast<uint32_t>(idx.size());
   const float temperature = s.temperature > 0.0f ? s.temperature : 1.0f;
-  // the model's logit transform (Sampling's multiplier and softcap, fp32) on the k candidates only - it
-  // is monotone, so the top-k / top-p order by the raw logits is the transformed order. Unset (1, 0): the raw logits,
-  // exactly as before.
-  const bool shaped = s.softcap > 0.0f || s.logit_mult != 1.0f;
-  const auto shape = [&s](float z) {
-    const float x = z * s.logit_mult;
-    return s.softcap > 0.0f ? s.softcap * std::tanh(x / s.softcap) : x;
-  };
-  const float top_logit = shaped ? shape(z_raw[0]) : z_raw[0];
+  const float top_logit = shaped(z_raw[0], s);
   std::vector<double>& probs = f.probs;
   probs.resize(k);
   double sum = 0.0;
   for (uint32_t i = 0; i < k; ++i) {
-    const float z = shaped ? shape(z_raw[i]) : z_raw[i];
-    probs[i] = std::exp(static_cast<double>((z - top_logit) / temperature));
+    probs[i] = std::exp(static_cast<double>((shaped(z_raw[i], s) - top_logit) / temperature));
     sum += probs[i];
   }
   for (double& p : probs) p /= sum;
@@ -74,11 +83,27 @@ void weigh(FilteredProbs& f, const std::vector<float>& z_raw, const Sampling& s)
 }
 }  // namespace
 
+namespace {
+// The request's grammar at a row after `tail`; nullopt: none, or one that refuses nothing there.
+std::optional<grammar::Row> grammar_row(const Sampling& s, std::span<const uint32_t> tail) {
+  if (!s.grammar) return std::nullopt;
+  grammar::Row row = s.grammar->row(tail);
+  if (row.all()) return std::nullopt;
+  return row;
+}
+}  // namespace
+
 FilteredProbs filter_probs(const float* logits, uint32_t vocab_used, const Sampling& s,
                            std::span<const uint32_t> tail) {
   std::vector<float> penalised;
-  if (s.penalised() && (s.seen || !tail.empty())) {
-    penalised.assign(logits, logits + vocab_used);
+  const bool penalty = s.penalised() && (s.seen || !tail.empty());
+  if (penalty || s.banning()) penalised.assign(logits, logits + vocab_used);
+  if (s.banning()) {
+    for (uint32_t id : *s.banned)
+      if (id < vocab_used) penalised[id] = -std::numeric_limits<float>::infinity();
+    logits = penalised.data();
+  }
+  if (penalty) {
     if (s.repetition_penalty != 1.0f) {
       std::vector<uint32_t> ids;
       if (s.seen) ids = s.seen->distinct();
@@ -94,80 +119,71 @@ FilteredProbs filter_probs(const float* logits, uint32_t vocab_used, const Sampl
   std::vector<uint32_t>& idx = f.ids;
   // descending logit, equal logits by id: one order whatever the pass
   const auto before = [logits](uint32_t a, uint32_t b) { return logits[a] > logits[b] || (logits[a] == logits[b] && a < b); };
-  if (uint64_t(k) * 64 <= vocab_used) {
-    // a small k (the models' 20-50 of 248k): one pass keeping the best 4k seen, cut to k whenever full - an id at or
-    // below the k-th kept logit cannot enter (a later id loses the tie), so nearly every id costs one compare
-    idx.reserve(4 * size_t(k));
-    bool cut = false;
-    float worst = 0.0f;
-    for (uint32_t i = 0; i < vocab_used; ++i) {
-      if (cut && !(logits[i] > worst)) continue;
-      idx.push_back(i);
-      if (idx.size() == 4 * size_t(k)) {
-        std::nth_element(idx.begin(), idx.begin() + (k - 1), idx.end(), before);
-        idx.resize(k);
-        worst = logits[*std::min_element(idx.begin(), idx.end(), [&](uint32_t a, uint32_t b) { return before(b, a); })];
-        cut = true;
+  // the grammar's mask: an id it refuses is never a candidate
+  std::optional<grammar::Row> mask = grammar_row(s, tail);
+  const auto select = [&] {
+    idx.clear();
+    if (uint64_t(k) * 64 <= vocab_used) {
+      // a small k (the models' 20-50 of 248k): one pass keeping the best 4k seen, cut to k whenever full - an id at or
+      // below the k-th kept logit cannot enter (a later id loses the tie), so nearly every id costs one compare (and
+      // the grammar is asked only of the ids that would enter)
+      idx.reserve(4 * size_t(k));
+      bool cut = false;
+      float worst = 0.0f;
+      // a grammar that allows few ids never fills the 4k: past 8192 asks its whole mask is read instead
+      const std::vector<uint64_t>* bits = nullptr;
+      uint32_t asked = 0;
+      for (uint32_t i = 0; i < vocab_used; ++i) {
+        if (cut && !(logits[i] > worst)) continue;
+        if (mask) {
+          if (!bits && ++asked > 8192) bits = &mask->bits();
+          if (bits ? ((*bits)[i / 64] >> (i % 64) & 1) == 0 : !mask->allows(i)) continue;
+        }
+        idx.push_back(i);
+        if (idx.size() == 4 * size_t(k)) {
+          std::nth_element(idx.begin(), idx.begin() + (k - 1), idx.end(), before);
+          idx.resize(k);
+          worst = logits[*std::min_element(idx.begin(), idx.end(), [&](uint32_t a, uint32_t b) { return before(b, a); })];
+          cut = true;
+        }
       }
+      std::sort(idx.begin(), idx.end(), before);
+      if (idx.size() > k) idx.resize(k);
+    } else {
+      idx.reserve(vocab_used);
+      const std::vector<uint64_t>* bits = mask ? &mask->bits() : nullptr;
+      for (uint32_t i = 0; i < vocab_used; ++i)
+        if (!bits || ((*bits)[i / 64] >> (i % 64) & 1)) idx.push_back(i);
+      const size_t kept = std::min<size_t>(k, idx.size());
+      std::partial_sort(idx.begin(), idx.begin() + kept, idx.end(), before);
+      idx.resize(kept);
     }
-    std::sort(idx.begin(), idx.end(), before);
-    if (idx.size() > k) idx.resize(k);
-  } else {
-    idx.resize(vocab_used);
-    for (uint32_t i = 0; i < vocab_used; ++i) idx[i] = i;
-    std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), before);
-    idx.resize(k);
+  };
+  select();
+  if (idx.empty() && mask) {   // a grammar that allows none of the row's ids (cannot happen): the row unmasked
+    mask.reset();
+    select();
   }
-  std::vector<float> z(k);
-  for (uint32_t i = 0; i < k; ++i) z[i] = logits[idx[i]];
+  // banned ids sort last: they leave the candidates before the logit transform (a softcap would make them finite)
+  while (s.banning() && idx.size() > 1 && logits[idx.back()] == -std::numeric_limits<float>::infinity()) idx.pop_back();
+  std::vector<float> z(idx.size());
+  for (size_t i = 0; i < idx.size(); ++i) z[i] = logits[idx[i]];
   weigh(f, z, s);
   return f;
 }
 
-FilteredProbs filter_top(const uint32_t* ids, const float* logits, uint32_t c, uint32_t vocab_used,
-                         const Sampling& s) {
-  const uint32_t k = std::min(s.top_k == 0 ? vocab_used : s.top_k, vocab_used);
-  std::vector<uint32_t> at;   // the candidates' places, in filter_probs' order (descending logit, equal logits by id)
-  at.reserve(c);
-  for (uint32_t i = 0; i < c; ++i)
-    if (ids[i] < vocab_used) at.push_back(i);
-  if (at.size() < k)
-    throw std::logic_error("server::filter_top: " + std::to_string(at.size()) + " candidates for top-k " +
-                           std::to_string(k));
-  std::partial_sort(at.begin(), at.begin() + k, at.end(), [&](uint32_t a, uint32_t b) {
-    return logits[a] > logits[b] || (logits[a] == logits[b] && ids[a] < ids[b]);
-  });
-  FilteredProbs f;
-  f.ids.resize(k);
-  std::vector<float> z(k);
-  for (uint32_t i = 0; i < k; ++i) {
-    f.ids[i] = ids[at[i]];
-    z[i] = logits[at[i]];
-  }
-  weigh(f, z, s);
-  return f;
-}
-
-void apply_repetition_penalty(float* logits, uint32_t vocab_used, const std::vector<uint32_t>& ids, float penalty) {
-  if (penalty == 1.0f) return;
-  std::vector<float> scores;
-  scores.reserve(ids.size());
-  for (uint32_t id : ids) {
-    const float l = id < vocab_used ? logits[id] : 0.0f;
-    scores.push_back(l < 0 ? l * penalty : l / penalty);
-  }
-  for (size_t i = 0; i < ids.size(); ++i)
-    if (ids[i] < vocab_used) logits[ids[i]] = scores[i];
-}
-
-void apply_additive_penalties(float* logits, uint32_t vocab_used, const SeenIds* seen, std::span<const uint32_t> tail,
-                              float presence, float frequency, bool presence_exempt, bool frequency_exempt) {
+namespace {
+// logit[id] -= delta for every id apply_additive_penalties penalises, through `sub(id, delta)`: the whole row's or the
+// candidates' copy, the same float subtractions in the same order either way.
+template <class Sub>
+void additive_penalties(Sub&& sub, const SeenIds* seen, std::span<const uint32_t> tail, float presence,
+                        float frequency, bool presence_exempt, bool frequency_exempt) {
   using Counts = std::unordered_map<uint32_t, uint32_t>;
   // logit -= p * (count > 0) + f * count over `counts` (null: none) plus the tail's `in_tail`
   const auto penalise = [&](const Counts* counts, const Counts& in_tail, float p, float f) {
     if (p == 0.0f && f == 0.0f) return;
     const auto apply = [&](uint32_t id, uint32_t count) {
-      if (id < vocab_used) logits[id] -= p * (count > 0 ? 1.0f : 0.0f) + f * static_cast<float>(count);
+      sub(id, p * (count > 0 ? 1.0f : 0.0f) + f * static_cast<float>(count));
     };
     if (counts)
       for (const auto& [id, count] : *counts) {
@@ -190,6 +206,99 @@ void apply_additive_penalties(float* logits, uint32_t vocab_used, const SeenIds*
   for (uint32_t id : tail)
     if (!seen->call_step(id, in_call)) ++outside[id];
   if (!in_call) penalise(&seen->outside_counts(), outside, pe, fe);
+}
+
+// One candidate row's logits with the request's penalties (filter_probs' rule: the repetition penalty over s.seen's
+// ids and `tail`, then the presence / frequency penalty over s.seen's counts and `tail`), into `out` (c values, the
+// candidates' places); false when no penalty applies (the row as read).
+bool penalise_top(const uint32_t* ids, const float* logits, uint32_t c, const Sampling& s,
+                  std::span<const uint32_t> tail, std::vector<float>& out) {
+  if (!s.penalised() || (!s.seen && tail.empty())) return false;
+  out.assign(logits, logits + c);
+  if (s.repetition_penalty != 1.0f)   // each listed id once, from its value as read (apply_repetition_penalty's gather)
+    for (uint32_t i = 0; i < c; ++i)
+      if ((s.seen && s.seen->contains(ids[i])) || std::ranges::find(tail, ids[i]) != tail.end())
+        out[i] = repeated(out[i], s.repetition_penalty);
+  std::unordered_map<uint32_t, uint32_t> place;
+  for (uint32_t i = 0; i < c; ++i) place.emplace(ids[i], i);
+  additive_penalties(
+      [&](uint32_t id, float delta) {
+        if (const auto it = place.find(id); it != place.end()) out[it->second] -= delta;
+      },
+      s.seen, tail, s.presence_penalty, s.frequency_penalty, s.presence_exempt, s.frequency_exempt);
+  return true;
+}
+
+// filter_top's part after the penalty: `logits` the candidates' values as filtered
+// `fewer`: the candidates are every id the row allows (a grammar's), so top-k may hold fewer
+FilteredProbs filter_values(const uint32_t* ids, const float* logits, uint32_t c, uint32_t vocab_used,
+                            const Sampling& s, bool fewer = false) {
+  uint32_t k = std::min(s.top_k == 0 ? vocab_used : s.top_k, vocab_used);
+  std::vector<uint32_t> at;   // the candidates' places, in filter_probs' order (descending logit, equal logits by id)
+  at.reserve(c);
+  for (uint32_t i = 0; i < c; ++i)
+    if (ids[i] < vocab_used) at.push_back(i);
+  if (fewer) k = std::min<uint32_t>(k, static_cast<uint32_t>(at.size()));
+  if (at.size() < k)
+    throw std::logic_error("server::filter_top: " + std::to_string(at.size()) + " candidates for top-k " +
+                           std::to_string(k));
+  std::partial_sort(at.begin(), at.begin() + k, at.end(), [&](uint32_t a, uint32_t b) {
+    return logits[a] > logits[b] || (logits[a] == logits[b] && ids[a] < ids[b]);
+  });
+  FilteredProbs f;
+  f.ids.resize(k);
+  std::vector<float> z(k);
+  for (uint32_t i = 0; i < k; ++i) {
+    f.ids[i] = ids[at[i]];
+    z[i] = logits[at[i]];
+  }
+  weigh(f, z, s);
+  return f;
+}
+
+// The row from the `ids` above `bound` alone, fewer than its top-k, where top-p's cut is certain: each of the `missing`
+// ids has a logit at most `bound`, so together they add at most missing x exp((bound - top) / temperature) to the
+// softmax's sum (nothing once min_p drops an id at the bound), and the cut stands at the same id with that much more.
+// The kept ids are filter_probs', their probabilities up to one factor (FilteredProbs::scaled). std::nullopt: the
+// missing ids could move the cut.
+std::optional<FilteredProbs> certain_cut(const std::vector<uint32_t>& ids, const std::vector<float>& logits,
+                                         float bound, uint32_t missing, uint32_t vocab_used, const Sampling& s) {
+  if (ids.empty()) return std::nullopt;
+  const float temperature = s.temperature > 0.0f ? s.temperature : 1.0f;
+  const float top = shaped(*std::ranges::max_element(logits), s);
+  const double at_bound = std::exp(static_cast<double>((shaped(bound, s) - top) / temperature));
+  const double rest = at_bound < static_cast<double>(s.min_p) ? 0.0 : missing * at_bound;
+  FilteredProbs f = filter_values(ids.data(), logits.data(), static_cast<uint32_t>(ids.size()), vocab_used, s, true);
+  // probs[0] = 1 / the sum of the known weights, the top's being 1; the slack is far above the sums' rounding
+  if (f.mass < static_cast<double>(s.top_p) * (1.0 + rest * f.probs[0]) + 1e-9) return std::nullopt;
+  f.scaled = true;
+  return f;
+}
+}  // namespace
+
+FilteredProbs filter_top(const uint32_t* ids, const float* logits, uint32_t c, uint32_t vocab_used,
+                         const Sampling& s, std::span<const uint32_t> tail) {
+  std::vector<float> penalised;
+  if (penalise_top(ids, logits, c, s, tail, penalised)) logits = penalised.data();
+  return filter_values(ids, logits, c, vocab_used, s);
+}
+
+void apply_repetition_penalty(float* logits, uint32_t vocab_used, const std::vector<uint32_t>& ids, float penalty) {
+  if (penalty == 1.0f) return;
+  std::vector<float> scores;
+  scores.reserve(ids.size());
+  for (uint32_t id : ids) scores.push_back(repeated(id < vocab_used ? logits[id] : 0.0f, penalty));
+  for (size_t i = 0; i < ids.size(); ++i)
+    if (ids[i] < vocab_used) logits[ids[i]] = scores[i];
+}
+
+void apply_additive_penalties(float* logits, uint32_t vocab_used, const SeenIds* seen, std::span<const uint32_t> tail,
+                              float presence, float frequency, bool presence_exempt, bool frequency_exempt) {
+  additive_penalties(
+      [&](uint32_t id, float delta) {
+        if (id < vocab_used) logits[id] -= delta;
+      },
+      seen, tail, presence, frequency, presence_exempt, frequency_exempt);
 }
 
 namespace {
@@ -248,6 +357,7 @@ std::span<const uint32_t> row_tail(std::span<const uint32_t> history, uint32_t i
 }  // namespace
 
 AcceptResult accept_greedy(const uint32_t* verify_argmax, const uint32_t* drafts, uint32_t k) {
+  common::round_accept();
   uint32_t j = 0;
   while (j < k && drafts[j] == verify_argmax[j]) ++j;
   return {j, verify_argmax[j]};
@@ -288,24 +398,122 @@ auto top_rows(const TopRows& p, uint32_t vocab_used, const Sampling& s) {
 }
 }  // namespace
 
-bool top_rows_exact(const Sampling& s, uint32_t cover) { return !s.penalised() && s.top_k > 0 && s.top_k <= cover; }
+bool top_rows_exact(const Sampling& s, uint32_t cover) {
+  return !s.penalised() && !s.banning() && !s.grammar && s.top_k > 0 && s.top_k <= cover;
+}
+
+bool top_rows_usable(const Sampling& s, uint32_t cover) {
+  return s.repetition_penalty >= 1.0f && s.presence_penalty >= 0.0f && s.frequency_penalty >= 0.0f && !s.banning() &&
+         s.top_k > 0 && s.top_k <= cover;
+}
+
+std::optional<FilteredProbs> filter_top_penalised(const TopRows& p, uint32_t i, uint32_t vocab_used,
+                                                  const Sampling& s, std::span<const uint32_t> tail) {
+  if (!top_rows_usable(s, p.cover))
+    throw std::logic_error("server::filter_top_penalised: a penalty that can raise a logit, banned ids, or top-k " +
+                           std::to_string(s.top_k) + " past " + std::to_string(p.cover) + " candidates");
+  const uint32_t* ids = p.ids + size_t(i) * p.c;
+  const float* logits = p.logits + size_t(i) * p.c;
+  std::vector<float> pen;
+  const bool penalised = penalise_top(ids, logits, p.c, s, tail, pen);
+  const std::optional<grammar::Row> mask = grammar_row(s, tail);
+  if (!penalised && !mask) return filter_values(ids, logits, p.c, vocab_used, s);
+  const float* values = penalised ? pen.data() : logits;
+  std::vector<float> raw;
+  for (uint32_t c = 0; c < p.c; ++c)
+    if (ids[c] < vocab_used) raw.push_back(logits[c]);
+  const bool every = raw.size() < p.cover;   // every id below vocab_used is a candidate
+  // an id past the candidates has a logit at most the cover-th best's, and a penalty only lowers it: the top-k of the
+  // candidates above it (the ones the grammar allows, with a grammar) are the row's
+  float bound = -std::numeric_limits<float>::infinity();
+  if (!every) {
+    std::nth_element(raw.begin(), raw.begin() + (p.cover - 1), raw.end(), std::greater<float>());
+    bound = raw[p.cover - 1];
+  }
+  const uint32_t k = std::min(s.top_k, vocab_used);
+  if (!mask) {
+    std::vector<uint32_t> above_ids;
+    std::vector<float> above;
+    for (uint32_t c = 0; c < p.c; ++c)
+      if (ids[c] < vocab_used && pen[c] > bound) above_ids.push_back(ids[c]), above.push_back(pen[c]);
+    if (!every && above.size() < k)
+      return certain_cut(above_ids, above, bound, k - static_cast<uint32_t>(above.size()), vocab_used, s);
+    return filter_values(ids, pen.data(), p.c, vocab_used, s);
+  }
+  std::vector<uint32_t> kept_ids, above_ids;
+  std::vector<float> kept, above;
+  for (uint32_t c = 0; c < p.c; ++c) {
+    if (ids[c] >= vocab_used || !mask->allows(ids[c])) continue;
+    kept_ids.push_back(ids[c]);
+    kept.push_back(values[c]);
+    if (values[c] > bound) above_ids.push_back(ids[c]), above.push_back(values[c]);
+  }
+  bool fewer = every;
+  if (!every && above.size() < k) {
+    // fewer than top-k allowed above the bound: the candidates still decide the row when top-p cuts among them whatever
+    // the others are, or when they hold every id the grammar allows (a key's or an enum's few)
+    if (auto f = certain_cut(above_ids, above, bound, k - static_cast<uint32_t>(above.size()), vocab_used, s)) return f;
+    const std::vector<uint64_t>& bits = mask->bits();
+    uint32_t outside = 0;
+    for (size_t w = 0; w < bits.size() && outside == 0; ++w)
+      for (uint64_t b = bits[w]; b != 0 && outside == 0; b &= b - 1) {
+        const uint32_t id = static_cast<uint32_t>(w * 64 + static_cast<size_t>(std::countr_zero(b)));
+        if (id < vocab_used && std::ranges::find(kept_ids, id) == kept_ids.end()) ++outside;
+      }
+    if (outside != 0) return std::nullopt;
+    fewer = true;
+  }
+  if (kept_ids.empty()) return std::nullopt;
+  return filter_values(kept_ids.data(), kept.data(), static_cast<uint32_t>(kept_ids.size()), vocab_used, s, fewer);
+}
+
+namespace {
+// row i of the candidate rows under top_rows_usable, its penalty over `tail`: filter_top_penalised, else the row read
+// whole
+FilteredProbs top_row(const TopRows& p, uint32_t i, uint32_t vocab_used, const Sampling& s,
+                      std::span<const uint32_t> tail, WholeRow whole) {
+  if (top_rows_exact(s, p.cover))
+    return filter_top(p.ids + size_t(i) * p.c, p.logits + size_t(i) * p.c, p.c, vocab_used, s);
+  if (std::optional<FilteredProbs> f = filter_top_penalised(p, i, vocab_used, s, tail)) return *std::move(f);
+  return filter_probs(whole(i), vocab_used, s, tail);
+}
+}  // namespace
 
 AcceptResult accept_sampled(const float* p_rows, const uint32_t* drafts, uint32_t k, uint32_t vocab_used,
                             size_t row_stride, const Sampling& s, Noise n, std::span<const uint32_t> history) {
+  common::round_accept();
   return sampled_rule(full_rows(p_rows, vocab_used, row_stride, s, history), drafts, k, n);
 }
 
 AcceptResult accept_sampled(const TopRows& p, const uint32_t* drafts, uint32_t k, uint32_t vocab_used,
                             const Sampling& s, Noise n) {
+  common::round_accept();
   return sampled_rule(top_rows(p, vocab_used, s), drafts, k, n);
+}
+
+AcceptResult accept_sampled(const TopRows& p, const uint32_t* drafts, uint32_t k, uint32_t vocab_used,
+                            const Sampling& s, Noise n, std::span<const uint32_t> history, WholeRow whole) {
+  common::round_accept();
+  return sampled_rule([&](uint32_t i) { return top_row(p, i, vocab_used, s, row_tail(history, i), whole); }, drafts,
+                      k, n);
 }
 
 uint32_t draw(const TopRows& p, uint32_t i, uint32_t vocab_used, const Sampling& s, Noise n) {
   return draw(top_rows(p, vocab_used, s)(i), n.at(i));
 }
 
+uint32_t draw(const TopRows& p, uint32_t i, uint32_t vocab_used, const Sampling& s, Noise n,
+              std::span<const uint32_t> tail, WholeRow whole) {
+  return draw(top_row(p, i, vocab_used, s, tail, whole), n.at(i));
+}
+
 uint32_t sample_draft(const TopRows& q, uint32_t i, uint32_t vocab_used, const Sampling& s, Noise n) {
   return draw(q, i, vocab_used, s, n);
+}
+
+uint32_t sample_draft(const TopRows& q, uint32_t i, uint32_t vocab_used, const Sampling& s, Noise n,
+                      std::span<const uint32_t> tail, WholeRow whole) {
+  return draw(q, i, vocab_used, s, n, tail, whole);
 }
 
 double SparseQ::prob(uint32_t id) const {
@@ -363,21 +571,36 @@ TreeAcceptResult sampled_tree_rule(const P& p_row, uint32_t rows, const uint8_t*
 
 TreeAcceptResult accept_sampled_tree(const float* p_rows, uint32_t rows, const uint8_t* parent, const uint32_t* id,
                                      uint32_t vocab_used, size_t row_stride, const Sampling& s, Noise n, uint32_t x) {
+  common::round_accept();
   return sampled_tree_rule(
       [&](uint32_t r, const std::vector<uint8_t>& path) {
+        const bool tailed = s.penalised() || s.grammar;
         std::vector<uint32_t> tail{x};
-        if (s.penalised())
+        if (tailed)
           for (size_t d = 1; d < path.size(); ++d) tail.push_back(id[path[d]]);
-        return filter_probs(p_rows + r * row_stride, vocab_used, s, s.penalised() ? std::span<const uint32_t>(tail)
-                                                                                  : std::span<const uint32_t>{});
+        return filter_probs(p_rows + r * row_stride, vocab_used, s, tailed ? std::span<const uint32_t>(tail)
+                                                                           : std::span<const uint32_t>{});
       },
       rows, parent, id, n);
 }
 
 TreeAcceptResult accept_sampled_tree(const TopRows& p, uint32_t rows, const uint8_t* parent, const uint32_t* id,
                                      uint32_t vocab_used, const Sampling& s, Noise n) {
+  common::round_accept();
   const auto row = top_rows(p, vocab_used, s);
   return sampled_tree_rule([&](uint32_t r, const std::vector<uint8_t>&) { return row(r); }, rows, parent, id, n);
+}
+
+TreeAcceptResult accept_sampled_tree(const TopRows& p, uint32_t rows, const uint8_t* parent, const uint32_t* id,
+                                     uint32_t vocab_used, const Sampling& s, Noise n, uint32_t x, WholeRow whole) {
+  common::round_accept();
+  return sampled_tree_rule(
+      [&](uint32_t r, const std::vector<uint8_t>& path) {
+        std::vector<uint32_t> tail{x};
+        for (size_t d = 1; d < path.size(); ++d) tail.push_back(id[path[d]]);
+        return top_row(p, r, vocab_used, s, tail, whole);
+      },
+      rows, parent, id, n);
 }
 
 }  // namespace server

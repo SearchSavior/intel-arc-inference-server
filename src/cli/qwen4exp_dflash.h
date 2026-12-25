@@ -60,12 +60,13 @@ struct Q4Drafter {
   // the card the drafter's weights load on: the last (tp: card 0, beside its layers)
   static l0::Context& card(const std::vector<l0::Context*>& ctx, bool tp) { return tp ? *ctx.front() : *ctx.back(); }
   // `w`: the drafter's weights, loaded on card(ctx, tp). Beside several requests of the batched draft (rows_drafter)
-  // the scratch takes its widest pass (dflash::seqs_rows: the int4 drafter's four blocks).
+  // the scratch takes its widest pass (dflash::seqs_rows: the int4 drafter's four blocks, past four requests eight on
+  // one card and tp alike: the one pass over both groups).
   Q4Drafter(const std::vector<l0::Context*>& ctx, const loader::Q4LoadedModel& m, bool tp, loader::DFlashWeights w,
             uint32_t max_len, uint32_t max_k)
       : head(tp ? whole_int8_head(*ctx.back(), *m.parts[0].lm_head, *m.parts[1].lm_head) : nullptr),
         d(card(ctx, tp), with_candidates(card(ctx, tp), std::move(w), head ? *head : *m.parts.back().lm_head),
-          m.desc.vocab, max_len, max_k, rows_drafter(m.desc) ? m.desc.seqs : 1, tp) {}
+          m.desc.vocab, max_len, max_k, rows_drafter(m.desc) ? m.desc.seqs : 1, true) {}
 
   // its draft list over the target's embedding (tp: in host RAM) and the int8 head (tp: card 1's whole copy)
   runtime::dflash::DFlashTarget target(const loader::Q4LoadedModel& m) const {
@@ -94,8 +95,7 @@ struct Q4Drafter {
       }
     }
   }
-  // whether the batched draft (and with it the row lists, build_rows) serves several requests: Qwen4-35B-A3B's
-  // drafter only (Qwen3.8-Flash-Next's keeps a request a thread; its batched draft is not built)
+  // whether the batched draft (and with it the row lists, build_rows) serves several requests
   template <class E>
   static bool rows_drafter(const E& e) {
     return rows_drafter(e.model().desc);
@@ -112,8 +112,7 @@ struct Q4Drafter {
     e.select(0);
     d.attach_split(*ctx[0], *ctx[1], target(e.model()), layers, heads, max_len,
                    {e.model().parts[0].lm_head.get(), e.model().parts[1].lm_head.get()});
-    // the batched draft: built for Qwen4-35B-A3B's drafter at a TP card's shapes (dflash_capture.cc's draft_seqs);
-    // Qwen3.8-Flash-Next's requests each draft their own block
+    // the batched draft (dflash_capture.cc's draft_seqs at the drafter's one-card shapes, its layers on card 0)
     if (e.seqs() > 1 && rows_drafter(e)) d.attach_split_rows(*ctx[0], *ctx[1], target(e.model()), layers, heads);
   }
 

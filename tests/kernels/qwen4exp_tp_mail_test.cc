@@ -16,6 +16,7 @@
 // (q4_rot_h_M1_I640 over the whole 640) - the decode lists' form at M 1, 4 and 16 (rows (m, slot), the shared slot
 // untouched) and the prompt pass's (_P: rows [0, hdr[1]), the rows past it untouched); the boxes empty and the state
 // clear, twice on the same boxes.
+// `--bench-own M`: the 32- or 64-row list's q4_moe_finish_mail, its own binary against the loaded one (bench_own).
 // Needs two B70s with peer access; exit 77 otherwise.
 #include <algorithm>
 #include <chrono>
@@ -90,15 +91,17 @@ struct Card {
 
 // one card's buffers at shape `sh`, M rows
 struct Bufs {
+  uint32_t rows;   // a box half's rows: kRows, or M past it (the 32- and 64-row lists)
   l0::Mem part, route, sums, land, sctr, fctr, box, state, y_old, y_new;
   Bufs(Card& c, const qk::Q4Shapes& sh, uint32_t M, std::mt19937& rng)
-      : part(c.up(rand_part(sh, M, rng))),
+      : rows(std::max(M, kRows)),
+        part(c.up(rand_part(sh, M, rng))),
         route(c.up(rand_route(sh, M))),
         sums(c.zeros(size_t(M) * 2 * sh.hidden * 4)),
         land(c.zeros(layout(sh).total_bytes())),
         sctr(c.zeros(layout(sh).counter_bytes())),
         fctr(c.zeros(layout(sh).counter_bytes())),
-        box(c.zeros(size_t(2) * kRows * 2 * sh.hidden * 4)),
+        box(c.zeros(size_t(2) * std::max(M, kRows) * 2 * sh.hidden * 4)),
         state(c.zeros(tp::kStateWords * 4, l0::MemKind::Shared)),
         y_old(c.zeros(size_t(M) * sh.hidden * 2)),
         y_new(c.zeros(size_t(M) * sh.hidden * 2)) {}
@@ -167,7 +170,7 @@ void old_path(l0::CmdList& l, const Paths& p, const qk::Q4Shapes& sh, uint32_t M
 // the one launch into box half `half`
 void new_path(l0::CmdList& l, const Paths& p, const qk::Q4Shapes& sh, uint32_t M, Bufs& me, Bufs& peer, uint32_t rank,
               uint32_t half) {
-  const size_t off = size_t(half) * kRows * 2 * sh.hidden * 4;
+  const size_t off = size_t(half) * me.rows * 2 * sh.hidden * 4;
   p.mail->arg_ptr(0, me.route.ptr());
   p.mail->arg_ptr(1, me.part.ptr());
   p.mail->arg_ptr(2, static_cast<uint8_t*>(peer.box.ptr()) + off);
@@ -271,7 +274,7 @@ void tail_paths(l0::CmdList& la, l0::CmdList& lb, const qk::Q4Shapes& sh, uint32
   comb.arg_ptr(4, ta.w.ptr());
   comb.arg_ptr(5, ta.xn.ptr());
   la.launch(comb, sh.hc, M);
-  const size_t off = size_t(half) * kRows * 2 * sh.hidden * 4;
+  const size_t off = size_t(half) * me.rows * 2 * sh.hidden * 4;
   tail.arg_ptr(0, me.route.ptr());
   tail.arg_ptr(1, me.part.ptr());
   tail.arg_ptr(2, static_cast<uint8_t*>(peer.box.ptr()) + off);
@@ -694,6 +697,65 @@ void stress(Card* c[2], const qk::Q4Shapes& sh, double seconds) {
               (unsigned long long)lists, kLayers);
   if (bad) ++failures;
 }
+// `--bench-own M` (M 32 or 64, the rows form's _U_PLR binary of the 32- and 64-row lists): q4_moe_finish_mail of the
+// variant's own binary (the kernel directory's) against the one the engine loads (kernels::path: a form where one is
+// built) - each card's y bitwise between the two and the state clear, then a 40-crossing list a card, both cards
+// together, 4 warm-up pairs and 30 interleaved, medians and B / A (with B70_EXTRA_KERNELS=0 both arms are one binary).
+void bench_own(Card* c[2], const qk::Q4Shapes& sh, uint32_t M) {
+  const std::string v = qk::tp_rows_moe_variant(M, false, sh), own = kernels::kernel_dir() + "/" + v + ".bin";
+  if (!std::ifstream(own).good()) {
+    std::printf("%s M %u: %s not built, skipped\n", sh.name, M, v.c_str());
+    return;
+  }
+  std::mt19937 rng(4321 + M);
+  std::unique_ptr<Bufs> b[2] = {std::make_unique<Bufs>(*c[0], sh, M, rng), std::make_unique<Bufs>(*c[1], sh, M, rng)};
+  Paths pa[2], pb[2];
+  for (uint32_t r = 0; r < 2; ++r) {
+    c[r]->mods.push_back(std::make_unique<l0::Module>(c[r]->ctx, own));
+    c[r]->ks.push_back(std::make_unique<l0::Kernel>(*c[r]->mods.back(), "q4_moe_finish_mail"));
+    c[r]->ks.back()->group_size(qk::kWideMoeFinishWg);
+    pa[r].mail = c[r]->ks.back().get();
+    pb[r].mail = &c[r]->kernel(v, "q4_moe_finish_mail", qk::kWideMoeFinishWg);
+  }
+  const auto lists = [&](Paths p[2], uint32_t n) {
+    std::vector<l0::CmdList> l;
+    for (uint32_t r = 0; r < 2; ++r) {
+      l.push_back(l0::CmdList::regular(c[r]->ctx));
+      for (uint32_t i = 0; i < n; ++i) new_path(l.back(), p[r], sh, M, *b[r], *b[1 - r], r, i & 1u);
+      l.back().close();
+    }
+    return l;
+  };
+  std::vector<l0::CmdList> a1 = lists(pa, 1), b1 = lists(pb, 1), an = lists(pa, kLayers), bn = lists(pb, kLayers);
+  l0::CmdList* a1p[2] = {&a1[0], &a1[1]};
+  l0::CmdList* b1p[2] = {&b1[0], &b1[1]};
+  l0::CmdList* anp[2] = {&an[0], &an[1]};
+  l0::CmdList* bnp[2] = {&bn[0], &bn[1]};
+  std::printf("%s M %u: %s, its own binary against the loaded one\n", sh.name, M, v.c_str());
+  report("the own binary's call finished", run_both(c, a1p));
+  std::vector<uint16_t> ya[2];
+  for (uint32_t r = 0; r < 2; ++r) ya[r] = c[r]->read<uint16_t>(b[r]->y_new);
+  report("the loaded binary's call finished", run_both(c, b1p));
+  for (uint32_t r = 0; r < 2; ++r) {
+    report("card " + std::to_string(r) + ": y bitwise", c[r]->read<uint16_t>(b[r]->y_new) == ya[r]);
+    report("card " + std::to_string(r) + ": state clear", b[r]->state.as<uint32_t>()[tp::kStatus] == 0u);
+  }
+  const auto time = [&](l0::CmdList* l[2]) {
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!run_both(c, l)) ++failures;
+    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kLayers;
+  };
+  for (int w = 0; w < 4; ++w) time(anp), time(bnp);
+  std::vector<double> ta, tb;
+  for (int i = 0; i < 30; ++i) {
+    if (i % 2) tb.push_back(time(bnp)), ta.push_back(time(anp));
+    else ta.push_back(time(anp)), tb.push_back(time(bnp));
+  }
+  std::sort(ta.begin(), ta.end());
+  std::sort(tb.begin(), tb.end());
+  std::printf("BENCH-OWN %s M %u: a crossing (%u in a list, both cards) own %.2f us, loaded %.2f us (B / A %.3f)\n",
+              sh.name, M, kLayers, ta[15], tb[15], tb[15] / ta[15]);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -710,6 +772,11 @@ int main(int argc, char** argv) {
   Card c0(d0, 0), c1(d1, 1);
   Card* c[2] = {&c0, &c1};
   const bool do_bench = argc > 1 && std::string(argv[1]) == "--bench";
+  if (argc > 2 && std::string(argv[1]) == "--bench-own") {
+    for (const qk::Q4Shapes* sh : {&qk::kQwen4Moe, &qk::kFlashNext}) bench_own(c, *sh, uint32_t(std::atoi(argv[2])));
+    std::printf("qwen4exp_tp_mail_test: %s\n", failures ? "FAIL" : "PASS");
+    return failures ? 1 : 0;
+  }
   if (argc > 2 && std::string(argv[1]) == "--stress") {
     stress(c, qk::kQwen4Moe, std::atof(argv[2]));
     std::printf("qwen4exp_tp_mail_test: %s\n", failures ? "FAIL" : "PASS");

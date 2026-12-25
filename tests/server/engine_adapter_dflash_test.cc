@@ -22,6 +22,9 @@
 //      the same prompt again after a side request is restored whole (the prompt-end snapshot's head image,
 //      nothing prefilled) and drafts exactly as its first run;
 //   4. the adapter's refusals: --spec dflash without a drafter, --spec-max past the drafter's block, with lookup.
+//   5. prompt lookup inside the drafter (an engine with drafter_window), one request on an answer that repeats itself:
+//      the plain ids, the draft pass skipped where the lookup answers, the ring true afterwards; refused on an engine
+//      without the window.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -42,7 +45,9 @@
 #include "runtime/buffer_sizes.h"
 #include "runtime/dflash/dflash_control.h"
 #include "server/adaptive_k.h"
+#include "server/lookup_in_dflash.h"
 #include "server/prefix_cache.h"
+#include "server/prompt_lookup.h"
 
 namespace {
 
@@ -69,6 +74,7 @@ struct FakeTapPipe {
     reset();
   }
   uint32_t maxlen, dk;
+  uint32_t echo = 0;   // > 0: the next id repeats the one `echo` positions back
   bool drafter = true;
   Ids words, kv;
   uint32_t p = 0, cur = 0;
@@ -88,6 +94,7 @@ struct FakeTapPipe {
   }
   float score(uint64_t h, uint32_t w) const { return float(mix(h, w) % 1000) / 250.0f; }
   uint32_t argmax_after(uint32_t n) const {   // the next id after positions [0, n)
+    if (echo != 0 && n >= echo) return kv[n - echo];
     const uint64_t h = prefix_hash(n);
     uint32_t best = words[0];
     float bv = -1;
@@ -469,6 +476,65 @@ void test_refusals() {
   std::printf("4. refused: no drafter, --spec-max past the block, with lookup OK\n");
 }
 
+// An engine that names its drafter's window (runtime::TpEngine's and both Qwen4 engines' form).
+struct WindowPipe : FakeTapPipe {
+  using FakeTapPipe::FakeTapPipe;
+  uint32_t drafter_window() const { return drafter ? kW : 0; }
+};
+
+void test_lookup_inside() {
+  using WindowAdapter = cli::pp::PipelineEngineAdapterT<WindowPipe>;
+  const Ids pr = prompt_of(4, 60);
+  const server::Sampling greedy;
+  WindowPipe p(1024, true), e(1024, true);
+  p.echo = e.echo = 40;
+  WindowAdapter plain(p, kV, kV, 7, false, true), a(e, kV, kV, 7, false, true, /*dflash_lookup=*/true);
+  CHECK_EQ(plain.dflash_window(), 0u);
+  CHECK_EQ(a.dflash_window(), kW);
+  plain.prefill(pr);
+  Ids want;
+  while (want.size() < 240) want.push_back(plain.step(greedy));
+
+  a.prefill(pr);
+  server::LookupInDFlashOptions o;
+  o.window = a.dflash_window();
+  o.max_k = a.mtp_k();
+  server::LookupInDFlash policy(o);
+  server::PromptLookup m;
+  m.append(pr);
+  Ids ids;
+  size_t looked = 0, drafted = 0;
+  while (ids.size() < 200) {   // server.cc's next_lookup_inside
+    uint32_t proposed = 0;
+    const size_t passes = e.log.size();
+    const Ids burst = a.step_drafts_or_many(greedy, 7, [&](uint32_t x) {
+      m.append(x);
+      const Ids d = policy.propose(m);
+      proposed = uint32_t(d.size());
+      return d;
+    });
+    if (proposed > 0) policy.observe(proposed, uint32_t(burst.size() - 1));
+    CHECK_EQ(e.log.size() - passes, size_t(proposed > 0 ? 0 : 1));   // the lookup's round runs no draft pass
+    ++(proposed > 0 ? looked : drafted);
+    for (size_t i = 1; i < burst.size(); ++i) m.append(burst[i]);
+    ids.insert(ids.end(), burst.begin(), burst.end());
+  }
+  CHECK(ids.size() <= want.size() && std::equal(ids.begin(), ids.end(), want.begin()));
+  CHECK(looked > 10);
+  (void)a.step(greedy);   // the last run's deferred commit made
+  CHECK(e.ring_true(e.p));
+  bool refused = false;
+  FakeTapPipe none(64, true);
+  try {
+    Adapter b(none, kV, kV, 7, false, true, true);
+  } catch (const std::runtime_error&) {
+    refused = true;
+  }
+  CHECK(refused);
+  std::printf("5. lookup inside the drafter: %zu lookup rounds and %zu drafter rounds give the plain ids, the ring true "
+              "OK\n", looked, drafted);
+}
+
 }  // namespace
 
 int main() {
@@ -477,6 +543,7 @@ int main() {
   test_prefix();
   test_exact_repeat();
   test_refusals();
+  test_lookup_inside();
   std::printf("engine_adapter_dflash_test OK\n");
   return 0;
 }

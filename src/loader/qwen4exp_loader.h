@@ -23,9 +23,11 @@
 // are untouched; the public pieces are reused - resolve_snapshot, QuantConfig::parse, SafetensorsSet,
 // assert_quant_invariants, check_quant_scan, LinearSrc::classify, the int8 lm_head quantiser, rtn_int4_g64.
 //
-// **The checkpoint the engine accepts:** urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ (our AutoRound int4
-// g64 sym - the routed experts, the dense projections and the shared experts; the MTP head's layer bf16 dense and
-// shared). The forms are read from the names (loader::q4_forms).
+// **The checkpoints the engine accepts:** urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ (every routed expert int3
+// g64, GPTQ on Hadamard-128-rotated inputs; every other tensor the int4 export's) and
+// urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ (our AutoRound int4 g64 sym - the routed experts, the dense
+// projections and the shared experts; the MTP head's layer bf16 dense and shared). The forms are read from the names
+// and the quantization_config (loader::q4_forms).
 //
 // **Placement at load.** Each layer is repacked from the shards and uploaded straight onto its device (no
 // load-then-place). The last device holds the final mixer, lm_head and (mtp) the MTP head, every device with a QSA
@@ -120,14 +122,14 @@ model::Qwen4ExpDesc qwen4exp_checkpoint_desc(const std::string& snapshot_or_repo
 // count, max_len within the trained 262144, the quantisation invariants (assert_quant_invariants +
 // check_quant_scan; quantization_config.group_size 64, the experts' scales g64), the forms from
 // the names, every name accounted for both ways, the plan (runtime::qwen4exp::plan + require_fits at the
-// default 1 GB reserve - the full model is refused when it does not fit). `layers_limit` > 0 loads only layers
+// default reserve - the full model is refused when it does not fit). `layers_limit` > 0 loads only layers
 // [0, layers_limit) (development mode; the later layers' tensors consumed by design, one note line). `mtp`
 // loads the MTP head (its bf16 experts RTN-quantised to int4 g64). The PLE table: q4_ple_dir(snapshot).
 // After: zero unconsumed tensors and each part's bytes equal to q4_device_weight_bytes. One report line per
 // device plus one for the host table.
 // `tier` (null: every expert resident): the plan less the experts in host memory, each layer's
 // VRAM arena of its resident experts, its pinned host mirror of the rest (refused before the PLE table's pin when the
-// table, the mirrors and a 16 GiB margin exceed MemAvailable, naming the bytes: check_q4_host_fit), each device's
+// table, the mirrors and the host margin exceed MemAvailable, naming the bytes: check_q4_host_fit), each device's
 // table of block addresses read back equal, and the load check's samples (Q4DevicePart::check_*; the engine reads
 // them through the table). The layers always bind the table form. `pf_rows`: the prefill scratch's chunk rows the caller planned (runtime::qwen4exp::kPfC or kPfCWide:
 // pf_chunk_choice), kept for the engine; a B70_Q4_RESIDENT tier is filled from the budget at those rows.
@@ -136,7 +138,7 @@ model::Qwen4ExpDesc qwen4exp_checkpoint_desc(const std::string& snapshot_or_repo
 // through tp_fill_tier, else every expert resident); the final mixer and lm_head's vocabulary half (rows [124160 r,
 // + 124160), quantised per row: one card's rows' bytes) on both cards, the embedding in host RAM, the
 // PLE table pinned once with a pointer table on each card. Each part's bytes are the card plan's (runtime::qwen4exp::
-// tp_plan). The MTP head under tp is not built yet (refused by name). `kv8` (`--kv-cache int8`): the
+// tp_plan). The MTP head under tp is whole on one card. `kv8` (`--kv-cache int8`): the
 // descriptor's KV form (Qwen4ExpDesc::kv8), which every KV byte of the plan counts. `ple_ssd` (`--n-gram-location ssd`): the
 // PLE table's scales pinned, its q rows left in the snapshot's int8 folder and read on demand (ple_reader, opened
 // and probed here; a rotational disk refused) - the host fit counts the scales and the reader's row cache. `pf_int8`

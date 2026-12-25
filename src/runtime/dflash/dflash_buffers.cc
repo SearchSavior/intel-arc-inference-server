@@ -92,12 +92,16 @@ void DFlashBuffers::add_sessions(l0::Context& ctx, uint32_t n) {
   while (sessions.size() + 1 < n) sessions.push_back(std::make_unique<DFlashSession>(ctx, sz, host_copies));
   if (n > 1 && !seqs) {
     const RowsSizes r = rows_sizes(sz, n);
-    seqs = std::make_unique<l0::Mem>(ctx, l0::MemKind::Shared, r.seqs);
-    proj_seqs = std::make_unique<l0::Mem>(ctx, l0::MemKind::Shared, r.proj_seqs);
+    seqs = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, r.seqs);
+    proj_seqs = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, r.proj_seqs);
+    seqs_host = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, r.seqs);
+    proj_seqs_host = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, r.proj_seqs);
     rows_taps = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, r.rows_taps);
-    std::memset(seqs->ptr(), 0, r.seqs);
-    std::memset(proj_seqs->ptr(), 0, r.proj_seqs);
+    std::memset(seqs_host->ptr(), 0, r.seqs);
+    std::memset(proj_seqs_host->ptr(), 0, r.proj_seqs);
     l0::CmdList imm = l0::CmdList::immediate(ctx);
+    imm.fill(seqs->ptr(), 0u, seqs->size());
+    imm.fill(proj_seqs->ptr(), 0u, proj_seqs->size());
     imm.fill(rows_taps->ptr(), 0u, rows_taps->size());
   }
 }

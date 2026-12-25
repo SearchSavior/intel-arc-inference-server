@@ -186,9 +186,9 @@ struct FakeVision : server::VisionIface {
     if (name.starts_with("sleep")) std::this_thread::sleep_for(std::chrono::milliseconds(250));
     if (name.starts_with("late bad")) throw std::invalid_argument("cannot decode '" + name + "'");
     if (name.starts_with("oom")) throw std::bad_alloc();
-    return {grid(name), std::vector<uint16_t>(name.begin(), name.end())};   // the run reads the name back
+    return {grid(name), std::vector<uint16_t>(name.begin(), name.end()), {}};   // the run reads the name back
   }
-  std::vector<uint16_t> run(const Decoded& d) override {
+  std::vector<uint16_t> run(Decoded& d) override {
     const std::string name(d.patches.begin(), d.patches.end());
     ++runs;
     if (name.starts_with("hold")) {
@@ -263,6 +263,10 @@ struct Fixture {
     tok.index["<|unused_200054|>"] = kInkPad;
     tok.index["<|content_image|>"] = kInkImage;
     tok.index["<|end_message|>"] = kInkEnd;
+    // the markers a server with the cache on looks up: the mock numbers words as they come, so every server knows them
+    for (const char* w : {"system", "<|im_start|>", "<|message_system|>", "<|message_user|>", "<|message_model|>",
+                          "<|message_tool|>"})
+      tok.id_of(w);
     for (int i = 0; i < 24; ++i) engine.words.push_back(tok.id_of("w" + std::to_string(i)));
     options.host = "127.0.0.1";
     options.port = 0;

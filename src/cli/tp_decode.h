@@ -141,7 +141,7 @@ int run_tp_decode(const TpDecodeArgs& a) {
     notice_int8_prefill(eng.prefill_backend(), card);
   }
   for (uint32_t r = 0; r < 2; ++r) std::print(stderr, "{}\n", eng.memory_line(r).c_str());
-  if (!a.ids_first.empty()) ids_before_bench(eng, a.ids_first, a.n, a.ids_first_prefill, a.chunk);
+  if (!a.ids_first.empty()) ids_before_bench(eng, a.ids_first, a.n, a.ids_first_prefill, a.bench_prefill, a.chunk);
 
   // the run's own prompt: prefilled under --prefill (--ids) or --prefill-length (--bench)
   const bool prefill = a.bench ? a.bench_prefill : a.prefill;

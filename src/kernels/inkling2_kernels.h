@@ -24,7 +24,7 @@ inline constexpr unsigned wfmt(common::ExpertFpFormat format) { return format ==
 inline constexpr unsigned kPartitions = 32;
 // tp's verify rows' attention: a (kv head, block)'s rows over this many work-groups (kol_attn.cl
 // ATTN_RSPLIT, the `_RS2` builds at 2..8 rows; grid z), so its half heads keep one card's work-group count. One card
-// splits from 4 rows (the attention at 4k: 4 / 8 rows 1.598 / 2.688 -> 1.478 / 2.566 ms; 2 rows 1.024 -> 1.108, kept).
+// splits from 4 rows (2 rows are faster whole).
 inline constexpr unsigned kTpAttnRowSplit = 2, kOneCardAttnRowSplitFrom = 4;
 inline constexpr unsigned kWindowRing = 4096, kDraftRing = 2048;
 inline constexpr std::array<std::pair<unsigned, unsigned>, 6> kInt8Linears{{
@@ -78,8 +78,9 @@ inline std::string moe(unsigned m, common::ExpertFpFormat format) { return name(
 inline std::string prefill_expert(common::ExpertFpFormat format, bool gate_up) {
   return prefill_name("prefill_expert", {wfmt(format), gate_up});
 }
-// Two cards' int8 prompt pass: the NVFP4 gate||up on the s4 g64 copy (pf_moe_w4a8.cl INK_S4, n its columns: `pp`'s
-// 2,304, `tp`'s 1,152), with that binary's int8 row quantiser and gather; the copy from ink_int8_K2304's ink_s4_weight.
+// Two cards' int8 prompt pass: the NVFP4 gate||up on the s4 g64 copy (pf_moe_w4a8.cl INK_S4, n its columns: a whole
+// expert's 2,304, `tp`'s 1,152), with that binary's int8 row quantiser and gather; the copy from ink_int8_K2304's
+// ink_s4_weight.
 inline std::string prefill_expert_s4(unsigned n) { return prefill_name("prefill_expert_s4", {n}); }
 inline constexpr unsigned kPrefillExpertS4WgN = 64;    // its columns a work-group (NB 2 x 16 x WGN 2)
 inline constexpr unsigned kPrefillExpertS4Step = 256;  // the s4 copy's k a step (its S4_GK)
@@ -92,7 +93,8 @@ inline std::string attn(unsigned m, bool local) { return name("attn", {m, local,
 // is attn_rows below.
 inline std::string moe_rows(unsigned m, common::ExpertFpFormat format) { return name("moe_rows", {m, wfmt(format)}); }
 // A row step's decode attention over the row table (kol_attn.cl BATCH_ROWS, M 2..16; kv8: the full visits' int8
-// cache): each row's bits the one-request attn(m, local) gives it.
+// cache): each row's bits the one-request attn(m, local) gives it. Under --deterministic a request's own verify takes
+// the full visits' form too (runtime::inkling2::Engine::lone_rows_attn).
 inline std::string attn_rows(unsigned m, bool local, bool kv8) { return name("attn_rows", {m, local, kv8}); }
 // The 16-row step's embedding (ink_embed_norm): its ids in Control::wide_cur (argmax(16) writes wide_out).
 inline constexpr std::string_view kWideGlue = variant(kVariants, "wide_glue");
@@ -142,6 +144,10 @@ inline constexpr std::string_view kTpGlue = variant(kVariants, "tp_glue");
 // The tp prompt pass's: the glue (with the all-reduce's ink_tp_sum), prep and flash, the experts at 576 columns.
 inline constexpr std::string_view kTpPrefillGlue = variant(kPrefillVariants, "tp_prefill_glue");
 inline constexpr std::string_view kTpPrefillPrep = variant(kPrefillVariants, "tp_prefill_prep");
+// The prompt pass's partial sums as int8 rows (pf_tp_i8.cl: pf_tp_pack_i8 of fp32 rows, pf_tp_sum_i8 to fp32), in
+// work-groups of kTpSumsI8Group lanes, kPfTpI8Rows (prefill/pf_kernels.h) rows each.
+inline constexpr std::string_view kTpPrefillSumsI8 = variant(kPrefillVariants, "tp_prefill_sums_i8");
+inline constexpr uint32_t kTpSumsI8Group = 64, kTpSumsI8Rows = 4;
 // The flash's stem: only its forms are built (the engine binds `+ "_PAIR"`).
 inline std::string tp_prefill_attn(bool local) {
   return std::string("kol_pf_flash_attn_Q12KV4_REL16_SINK_GATE_") + (local ? "W1024_R4096" : "F");

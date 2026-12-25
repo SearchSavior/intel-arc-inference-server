@@ -167,7 +167,7 @@ def edit_call(old: str, new: str, path: str = LL) -> str:
             f"{old}\n</parameter>\n<parameter=newString>\n{new}\n</parameter>\n</function>\n</tool_call><|im_end|>")
 
 
-# r11.a4's t3_rename-linear_l0 under l0-int8 prefill + int8 KV on 2026-11-10 (uint32_t copied as uint3_t),
+# A t3_rename-linear_l0 answer with a wrong digit (uint32_t copied as uint3_t),
 # and the bf16 reference's call: the same edit with the right digit.
 T3_OLD = ("  const void* scales = sh.layout == 0 ? w.scales->ptr() : nullptr;\n  float* out = s.partials.as<float>();\n"
           "  for (uint32_t n0 = 0; n0 < sh.N; n0 += kNs) {\n    cx.launch(dq, kNs / 16, sh.K / 64, 1,\n"

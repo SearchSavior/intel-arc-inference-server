@@ -145,6 +145,41 @@ const json kTools = json::parse(R"([
   {"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"a":{"type":"integer"}}}}}
 ])");
 
+// --- calls the open reasoning ends in ---------------------------------------------
+void case_open_thinking() {
+  const std::string call = "<tool_call>\n{\"name\": \"f\", \"arguments\": {\"a\": 1}}\n</tool_call>";
+  const std::string read = "<tool_call>{\"name\": \"read\", \"arguments\": {\"filePath\": \"/x\"}}</tool_call>";
+  const json f = json::array({"f", {{"a", 1}}}), r = json::array({"read", {{"filePath", "/x"}}});
+  const json none = json::array();
+  expect("<think>\nplan\n\n" + call, kTools, "plan", "", json::array({f}));
+  expect("<think>\nplan\n" + call + "\n" + read + "\n", kTools, "plan", "", json::array({f, r}));
+  expect("<think>" + call, kTools, "", "", json::array({f}));
+  // a mention before the ending stays reasoning
+  expect("<think>\nI use <tool_call> here.\n" + call, kTools, "I use <tool_call> here.", "", json::array({f}));
+  expect("<think>\n" + read + " or\n" + call, kTools, read + " or", "", json::array({f}));
+  // text after it, a tool the request does not have, a body that is no call, no tools: reasoning, verbatim
+  expect("<think>\nplan\n" + call + "\nNo.", kTools, "plan\n" + call + "\nNo.", "", none);
+  const std::string unknown = "<tool_call>\n{\"name\": \"g\", \"arguments\": {}}\n</tool_call>";
+  const std::string broken = "<tool_call>\n{\"name\": \"f\", \"arguments\": {\"a\": }\n</tool_call>";
+  for (const std::string& t : {unknown, call + unknown, broken})
+    expect("<think>\nplan\n" + t, kTools, "plan\n" + t, "", none);
+  expect("<think>\nplan\n" + call, nullptr, "plan\n" + call, "", none);
+  for (size_t n = 1; n < call.size(); ++n) {   // cut anywhere
+    std::string want = "plan\n" + call.substr(0, n);
+    while (want.back() == '\n' || want.back() == ' ') want.pop_back();
+    expect("<think>\nplan\n" + call.substr(0, n), kTools, want, "", none);
+  }
+  // not ended by the model
+  KolibriOutputStream s(kTools);
+  std::vector<Delta> all = s.push("<think>\nplan\n" + call);
+  CHECK_EQ(collect(all).reasoning, std::string("plan"));   // the call is held
+  const std::vector<Delta> d = s.finish(false);
+  all.insert(all.end(), d.begin(), d.end());
+  CHECK_EQ(collect(all).reasoning, "plan\n" + call);
+  CHECK(collect(all).tool_calls.empty());
+  std::printf("open thinking: calls the reasoning ends in are calls; mentioned, cut, unknown or followed by text: reasoning\n");
+}
+
 // --- the round trip through the HF renders --------------------------------------------------------
 std::string strip_nl(const std::string& s) {
   size_t b = 0, e = s.size();
@@ -449,6 +484,40 @@ json random_args(std::mt19937& rng) {
   return a;
 }
 
+// A request that names no tools (null, []): the hermes call stays in the content, no call; whole and byte by byte, a cut
+// call kept as text too. With tools the same text is a call.
+void case_request_without_tools() {
+  const server::ChatFormat f = server::ChatFormat::kolibri();
+  const auto run = [&f](const json& tools, const std::string& text, size_t piece) {
+    auto parser = server::make_output_parser(f, "<|im_start|>assistant\n", json::object(), tools);
+    std::vector<Delta> all;
+    for (size_t at = 0; at < text.size(); at += piece) {
+      const std::vector<Delta> d = parser->push(text.substr(at, piece));
+      all.insert(all.end(), d.begin(), d.end());
+    }
+    const std::vector<Delta> d = parser->finish();
+    all.insert(all.end(), d.begin(), d.end());
+    return collect(all);
+  };
+  const std::string body = "I'll read.\n<tool_call>\n{\"name\": \"read\", \"arguments\": {\"filePath\": \"/w/x.cc\"}}\n</tool_call>";
+  const std::string text = "<think>\nplan\n</think>\n\n" + body;
+  for (size_t piece : {text.size(), size_t(1)}) {
+    for (const json& none : {json(nullptr), json::array()}) {
+      const ParsedOutput p = run(none, text, piece);
+      CHECK_EQ(p.reasoning, std::string("plan"));
+      CHECK_EQ(p.content, body);
+      CHECK(p.tool_calls.empty());
+      CHECK_EQ(run(none, body.substr(0, 30), piece).content, body.substr(0, 30));
+    }
+    const ParsedOutput with = run(kTools, text, piece);
+    CHECK_EQ(with.reasoning, std::string("plan"));
+    CHECK_EQ(with.content, std::string("I'll read."));
+    CHECK_EQ(with.tool_calls.size(), 1U);
+    CHECK_EQ(with.tool_calls.at(0).name, std::string("read"));
+  }
+  std::printf("no tools: the call markup is content, no call (whole and byte by byte); with tools a call\n");
+}
+
 void case_fuzz() {
   std::mt19937 rng(20251006);
   size_t calls = 0, cut = 0;
@@ -501,11 +570,13 @@ int main(int argc, char** argv) {
   const std::string dir = argc > 1 ? argv[1] : "tests/tokenizer";
   case_round_trip(dir);
   case_reasoning();
+  case_open_thinking();
   case_calls();
   case_raw_controls();
   case_german();
   case_parse_json_call();
   case_format();
+  case_request_without_tools();
   case_fuzz();
   std::printf("toolcall_kolibri_test OK: %zu parses, each whole = byte stream = random pieces\n", g_parses);
   return 0;

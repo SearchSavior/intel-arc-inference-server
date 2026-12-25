@@ -1,7 +1,7 @@
 // the request path with the prefix cache, over HTTP, on a
 // mock engine whose output depends on its state AND its KV cache (tests/server/mock.h,
 // StateMockEngine). Every sequence runs against two servers, the cache on and the cache
-// off (--prefix-cache-gb 0, today's reset() + full prefill); the responses must be equal,
+// off (--prefix-cache-gb 0: reset() + full prefill); the responses must be equal,
 // and the cached run's `cached_tokens` must be what the plan says.
 #include <algorithm>
 #include <atomic>
@@ -19,6 +19,7 @@
 
 #include "check.h"
 #include "runtime/prefill_chunks.h"
+#include "server/chat_format.h"
 #include "server/mock.h"
 #include "server/prefix_cache.h"
 #include "server/server.h"
@@ -484,9 +485,111 @@ void test_disk_restart(bool late_kv) {
               "cache-off server's\n", late_kv ? " (KV copies landing as the prefill returns)" : "", r2.cached);
 }
 
+// The end of the system prompt and tools in a prompt's ids (server::SystemEnd), each format's markers one id each.
+void test_system_end() {
+  using server::ChatFormat, server::SystemEnd;
+  MockTok tok;
+  const auto end = [&](const ChatFormat& f, const std::string& prompt) -> uint32_t {
+    if (!SystemEnd::opens(f, prompt)) return 0;
+    const std::vector<uint32_t> ids = tok.encode(prompt);
+    return SystemEnd(f, tok)(ids);
+  };
+  const ChatFormat qwen, qwen4 = ChatFormat::qwen4(), inkling = ChatFormat::inkling();
+  const std::string sys = "<|im_start|> system \n a b c <|im_end|> \n ";
+  const std::string user = "<|im_start|> user \n hi <|im_end|> \n ";
+  CHECK_EQ(end(qwen, sys + user), 8u);
+  CHECK_EQ(end(qwen4, sys + sys + user), 16u);   // Qwen4's effort turn, then the request's system turn
+  CHECK_EQ(end(qwen, user + sys + user), 0u);    // the prompt opens with a user turn
+  CHECK_EQ(end(ChatFormat::kolibri(), sys + user), 0u);
+  CHECK_EQ(end(qwen, "user: hi"), 0u);           // another template
+  const std::string effort = "<|message_system|> effort <|end_message|> ", ask = "<|message_user|> hi <|end_message|> ";
+  const std::string tools = "<|message_system|> tools <|end_message|> <|message_system|> a b <|end_message|> ";
+  CHECK_EQ(end(inkling, tools + effort + ask), 7u);   // before the effort
+  CHECK_EQ(end(inkling, effort + ask), 0u);
+  std::printf("system end: each format's markers OK\n");
+}
+
+// Chats with the same system prompt and tools and different user texts: the first takes no snapshot of its own for them,
+// the second stores one at their end (on the engine's grid), the third starts there - by either API - and all answer as
+// the server without a cache. Other tools start cold. A system prompt under a quarter of a block gets no point, and a chat's
+// next turn, which restores past the point, takes none.
+void test_system_prompt() {
+  constexpr uint32_t kGrid = 8;
+  // `recompute`: a next turn restores prompt-pass state alone, what the server without a cache computes (the mock's decode
+  // writes an answer's ids without their place in a call's grid)
+  Fixture on(size_t(1) << 20, false, "", kGrid, /*recompute=*/true), off(0, false, "", kGrid, /*recompute=*/true);
+  on.tmpl.chatml = off.tmpl.chatml = true;
+  const auto both = [&](const json& conv, const json& extra) {
+    const auto a = on.chat(conv, 6, extra), b = off.chat(conv, 6, extra);
+    CHECK(a.status == 200 && b.status == 200);
+    CHECK(a.prompt_ids == b.prompt_ids);
+    CHECK(a.out_ids == b.out_ids);
+    return a;
+  };
+  const auto tool = [](const std::string& name) {
+    return json::parse(R"({"tools": [{"type": "function", "function": {"name": ")" + name +
+                       R"(", "parameters": {"type": "object"}}}]})");
+  };
+  const std::string system = words("sys", 100);
+  // user texts long enough that a prompt's own grid point lies inside them
+  const auto chat = [&](const std::string& user) {
+    return json::array({msg("system", system), msg("user", words(user, 12))});
+  };
+  const auto a = both(chat("alpha"), tool("read"));
+  CHECK_EQ(a.cached, 0u);
+  const uint32_t open = on.tok.id_of("<|im_start|>");
+  const uint32_t end = uint32_t(std::find(a.prompt_ids.begin() + 1, a.prompt_ids.end(), open) - a.prompt_ids.begin());
+  const uint32_t at = end / kGrid * kGrid;
+  CHECK(at % on.engine.blk != 0);   // no block end: the point is its own
+  CHECK(on.engine.parts.empty());   // the first chat with them pays nothing
+  json turn = chat("alpha");
+  turn.push_back(msg("assistant", a.content));
+  turn.push_back(msg("user", words("more", 12)));
+  CHECK(both(turn, tool("read")).cached > at);
+  CHECK(on.engine.parts.empty());
+  const auto second = both(chat("omega"), tool("read"));
+  CHECK(second.cached < at);
+  CHECK(on.engine.parts == std::vector<uint32_t>{at});
+  const auto b = both(chat("beta"), tool("read"));
+  CHECK_EQ(b.cached, at);
+  CHECK_EQ(on.engine.parts.size(), size_t(1));   // stored already
+  const auto c = both(chat("alpha"), tool("write"));
+  CHECK_EQ(c.cached, 0u);
+  CHECK_EQ(on.engine.parts.size(), size_t(1));
+
+  // the Messages API: the same system text, no tools, after two chat completions with it
+  CHECK_EQ(both(chat("gamma"), json::object()).cached, 0u);
+  CHECK_EQ(on.engine.parts.size(), size_t(1));
+  both(chat("epsilon"), json::object());
+  CHECK_EQ(on.engine.parts.size(), size_t(2));
+  httplib::Client client("127.0.0.1", on.server->bound_port());
+  const json body = {{"model", "m"}, {"max_tokens", 6}, {"system", system},
+                     {"messages", json::array({msg("user", words("delta", 12))})}};
+  const auto response = client.Post("/v1/messages", body.dump(), "application/json");
+  CHECK(response);
+  CHECK_EQ(response->status, 200);
+  // to the other server too: the mock tokenizers number words in the order they meet them
+  CHECK(httplib::Client("127.0.0.1", off.server->bound_port()).Post("/v1/messages", body.dump(), "application/json"));
+  const json usage = json::parse(response->body).at("usage");
+  CHECK_EQ(usage.at("cache_read_input_tokens").get<uint32_t>(), on.engine.parts.back());
+  CHECK_EQ(on.engine.parts.size(), size_t(2));
+
+  const auto small = [&](const std::string& user) {
+    return json::array({msg("system", words("few", 10)), msg("user", words(user, 12))});
+  };
+  both(small("alpha"), json::object());
+  both(small("omega"), json::object());
+  CHECK_EQ(both(small("beta"), json::object()).cached, 0u);
+  CHECK_EQ(on.engine.parts.size(), size_t(2));
+  std::printf("system prompt: a new chat with the same system prompt and tools restores at %u of %u, by either API; "
+              "other tools and a short system prompt start cold OK\n", at, uint32_t(b.prompt_ids.size()));
+}
+
 }  // namespace
 
 int main() {
+  test_system_end();
+  test_system_prompt();
   test_conversation();
   test_failure();
   test_hang_up_mid_prompt();

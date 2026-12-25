@@ -139,10 +139,9 @@ uint32_t tp_chunk_cap_that_fits(const model::ModelDesc& card, model::TpCrossing 
 // pool_table_pages and every further sequence's one GDN state (with a proposer too: the lists keep the rows pending), with
 // a proposer the 16- and 32-row lists' terms (tp_wide_rows_bytes), with MTP every sequence's hidden rows
 // (MtpDims::tp_sizes' `seqs`), with a drafter every further sequence's drafter session (DrafterPlan::session at the
-// cap) and the batched draft's rows (DrafterPlan::rows). The crossing's
+// cap) and the batched draft's rows (DrafterPlan::rows, past four sequences rows_eight too). The crossing's
 // buffers and the prefill extras do not grow with the pool. 2..SlotDims::kMaxTpSeqs sequences and a cap on the grid
-// within the pool, as plan_pool's; throws std::invalid_argument above kMaxTpDflashSeqs beside a drafter, naming
-// --spec mtp.
+// within the pool, as plan_pool's.
 MemoryPlan tp_plan_pool(const model::ModelDesc& card, model::TpCrossing c, const PoolShape& s, size_t model_bytes,
                         KvCache kv = default_kv_cache(), const PrefillPath& path = PrefillPath{false},
                         bool mtp = false, const DrafterPlan& drafter = {})
