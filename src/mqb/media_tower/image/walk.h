@@ -95,6 +95,7 @@ class Walk {
   }
   void norm(const char* build, const uint16_t* from, uint16_t* to, const uint16_t* weight, const uint16_t* bias,
             uint32_t rows);
+  void attend(const Body& b, const Segment& s);
 
   // The patches [n][dim] from host memory through their embedding `weight` (N = hidden) a chunk at a time, padded with
   // zeros to pad_k(dim); f(first, count) records what makes rows of the sums.
@@ -161,7 +162,6 @@ class Walk {
   mqb::prefill::Context cx;
 
  private:
-  void attend(const Body& b, const Segment& s);
   const uint16_t* padded(const media_tower::Input& in);
   mqb::prefill::KernelCache& kernels_;
   Scratch at_;

@@ -15,7 +15,8 @@
 //             router and experts read the streams as they are in front of the block's mixer
 //   draft     one layer more: a sparse attention with K/V in bf16 and experts of its own on one plain residual
 //
-// The vision tower's sizes are not here. tools/oracle/nemochonk_ref.py is the reference.
+// The vision tower's sizes are in model/mistral5/tower.h. tools/oracle/nemochonk_ref.py is the text reference and
+// tools/oracle/mistral5_vision_ref.py the image reference.
 #include <cstdint>
 #include <string>
 #include <string_view>

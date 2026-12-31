@@ -755,7 +755,6 @@ std::vector<uint32_t> Server::probe_images(const std::vector<uint32_t>& ids, std
     throw BadRequest(std::to_string(n) + " images in one request; this server takes at most " +
                      std::to_string(opts_.image_limit) + " (--limit-mm-per-prompt)");
   const mqb::media_tower::Info& info = *opts_.media->info(Kind::Image);
-  const uint64_t wrap_extra = (info.layout.wrap.first != 0 ? 1 : 0) + (info.layout.wrap.second != 0 ? 1 : 0);
   uint64_t len = ids.size();   // the prompt with every image's pad expanded
   uint64_t pixels = 0;
   std::vector<mqb::media_tower::Probed> files;
@@ -770,7 +769,7 @@ std::vector<uint32_t> Server::probe_images(const std::vector<uint32_t>& ids, std
     } catch (const std::bad_alloc&) {
       throw no_image_memory(k, n);
     }
-    len += uint64_t(files.back().grid.rows()) + wrap_extra - 1;
+    len += uint64_t(files.back().grid.rows()) + info.layout.extra(files.back().grid) - 1;
     pixels += files.back().size;
   }
   if (pixels > info.request_most)

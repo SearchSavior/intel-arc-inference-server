@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "check.h"
+#include "kernels/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/memory.h"
 #include "l0/ze_null.h"
@@ -71,8 +72,17 @@ int main(int argc, char** argv) {
   const mqb::media_tower::Tower::Memory plan = units->memory();
   const auto tower = units->tower(card);
   CHECK(tower->memory().weights == plan.weights && tower->memory().scratch == plan.scratch);
-  for (const auto size : {plan.weights, plan.scratch})
-    CHECK(ze_null::record().find(std::to_string(size)) != std::string::npos);
+  size_t dev_bytes = 0;
+  bool has_scratch = false;
+  std::istringstream allocs(ze_null::stream(0));
+  for (std::string l; std::getline(allocs, l);) {
+    if (!l.starts_with("alloc ")) continue;
+    const size_t bytes = std::stoull(l.substr(l.rfind(' ') + 1));
+    dev_bytes += bytes;
+    if (bytes == plan.scratch) has_scratch = true;
+  }
+  CHECK(has_scratch && dev_bytes == plan.weights + plan.scratch);
+  card.reserve_scratch(kernels::kernel_dir());
 
   // the lines of a recorded list, written down when it is closed
   size_t launches = 0;

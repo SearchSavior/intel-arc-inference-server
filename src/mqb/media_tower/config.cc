@@ -10,6 +10,7 @@
 
 #include "mqb/loader/safetensors.h"
 #include "mqb/loader/snapshot.h"
+#include "mqb/loader/snapshot_layout.h"
 #include "mqb/mnemosyne/mqb_mnemosyne.h"
 
 namespace mqb::media_tower {
@@ -22,18 +23,22 @@ std::string folder(std::string_view dir) {
   return s;
 }
 
-// --- config.json ---------------------------------------------------------------------------------------------------
+// --- config.json / params.json -------------------------------------------------------------------------------------
 
 Config Config::root(const std::string& dir) {
-  const std::string path = folder(dir) + "config.json";
+  const std::string at = folder(dir);
+  const std::string path = at + std::string(mqb::loader::layout_of(at).config);
   Value v = mqb::loader::read_json(path);
   if (!v.is_object()) throw std::runtime_error(path + ": expected a JSON object");
   return {path, "", std::move(v)};
 }
 
 Config Config::of(const std::string& dir, const char* key) {
-  std::optional<Config> v = root(dir).object(key);
-  if (!v) throw std::runtime_error(folder(dir) + "config.json has no " + key + ": this checkpoint has no such tower");
+  const std::string at = folder(dir);
+  std::optional<Config> v = root(at).object(key);
+  if (!v)
+    throw std::runtime_error(at + std::string(mqb::loader::layout_of(at).config) + " has no " + key +
+                             ": this checkpoint has no such tower");
   return *std::move(v);
 }
 
@@ -90,12 +95,14 @@ bool holds_tower(const std::string& dir, const char* key, std::string_view prefi
   const auto named = [&](const auto& names) {
     return std::ranges::any_of(names, [&](const auto& e) { return e.first.starts_with(prefix); });
   };
-  if (std::ifstream(at + "model.safetensors.index.json").good()) {
-    const Value index = mqb::loader::read_json(at + "model.safetensors.index.json");
+  const mqb::loader::SnapshotLayout& layout = mqb::loader::layout_of(at);
+  const std::string index_path = at + std::string(layout.index);
+  if (std::ifstream(index_path).good()) {
+    const Value index = mqb::loader::read_json(index_path);
     const Value* map = index.is_object() ? index.find("weight_map") : nullptr;
     return map != nullptr && map->is_object() && named(map->obj());
   }
-  return std::ifstream(at + "model.safetensors").good() && named(mqb::loader::SafetensorsSet(at, true).tensors());
+  return std::ifstream(at + std::string(layout.weights)).good() && named(mqb::loader::SafetensorsSet(at, true).tensors());
 }
 
 uint32_t config_id(const char* key, std::string_view served, std::string_view tower) {

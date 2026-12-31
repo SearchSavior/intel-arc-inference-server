@@ -4374,7 +4374,7 @@ set_tests_properties(muse15_card_test PROPERTIES SKIP_RETURN_CODE 77)
 
 add_executable(mistral5_card_test model/mistral5/mistral5_card_test.cc)
 target_include_directories(mistral5_card_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(mistral5_card_test PRIVATE ze_null b70_family_mistral5 b70_mqb_engine_sides b70_mqb_speculation_kinds)
+target_link_libraries(mistral5_card_test PRIVATE ze_null b70_family_mistral5 b70_mqb_engine_sides b70_mqb_speculation_kinds b70_mqb_media_tower)
 target_compile_definitions(mistral5_card_test PRIVATE B70_TEST_MODELS="${CMAKE_SOURCE_DIR}/tests/model")
 add_test(NAME mistral5_card_test COMMAND mistral5_card_test)
 add_executable(mistral5_checkpoints_test model/mistral5/mistral5_checkpoints_test.cc)
@@ -4400,6 +4400,17 @@ add_dependencies(muse_vision_test kernel_media_layer_norm_1536 kernel_media_flas
                  kernel_linear_prompt_bf16_short_A2_B2_S4 kernel_linear_prompt_bf16_short_A4_B2_S4)
 add_test(NAME muse_vision_test COMMAND muse_vision_test "${B70_MUSE15_SNAPSHOT}" ${B70_ORACLE}/muse-vision)
 set_tests_properties(muse_vision_test PROPERTIES LABELS "muse_gpu;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 1800)
+
+add_executable(mistral5_vision_test model/mistral5/mistral5_vision_test.cc)
+target_include_directories(mistral5_vision_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(mistral5_vision_test PRIVATE b70_mistral5_media b70_mqb_media_image b70_l0)
+b70_target_kernel_dir(mistral5_vision_test)
+add_dependencies(mistral5_vision_test kernel_media_flash_attn_hd128 kernel_media_tower_pixtral
+                 kernel_media_epilogue_bias kernel_media_epilogue_resid kernel_media_epilogue_gelu_tanh
+                 kernel_media_epilogue_gelu_erf kernel_linear_prompt_bf16_T0
+                 kernel_linear_prompt_bf16_short_A2_B2_S4 kernel_linear_prompt_bf16_short_A4_B2_S4)
+add_test(NAME mistral5_vision_test COMMAND mistral5_vision_test "${B70_MISTRAL5_INT4}" ${B70_ORACLE}/mistral5-vision)
+set_tests_properties(mistral5_vision_test PROPERTIES LABELS "vision;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 1800)
 
 # the next round's draft submitted behind the running row step
 
@@ -4571,6 +4582,12 @@ target_include_directories(muse_vision_plan_test SYSTEM PRIVATE ${CMAKE_SOURCE_D
 target_link_libraries(muse_vision_plan_test PRIVATE b70_muse15_media b70_mqb_media_image b70_l0)
 add_test(NAME muse_vision_plan_test COMMAND muse_vision_plan_test)
 set_tests_properties(muse_vision_plan_test PROPERTIES LABELS vision)
+add_executable(mistral5_vision_plan_test model/mistral5/mistral5_vision_plan_test.cc)
+target_include_directories(mistral5_vision_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_include_directories(mistral5_vision_plan_test SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/third_party/json)
+target_link_libraries(mistral5_vision_plan_test PRIVATE b70_mistral5_media b70_mqb_media_image b70_l0)
+add_test(NAME mistral5_vision_plan_test COMMAND mistral5_vision_plan_test)
+set_tests_properties(mistral5_vision_plan_test PROPERTIES LABELS vision)
 # ==== Inkling 2 Mini's vision tower ==== (end) ====
 
 # The towers in a process of their own (docs/20-vision-sidecar.md): the framing on a socketpair, the daemon's round trips and
@@ -4607,6 +4624,9 @@ foreach(_m MUSE15 INKLING QWEN4_MOE)
            ${CMAKE_SOURCE_DIR}/tests/mqb/media_tower/image/fixtures)
   set_tests_properties(family_tower_${_n}_test PROPERTIES LABELS "vision;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 600)
 endforeach()
+add_test(NAME family_tower_mistral5_test COMMAND family_tower_test "${B70_MISTRAL5_INT4}"
+         ${CMAKE_SOURCE_DIR}/tests/mqb/media_tower/image/fixtures)
+set_tests_properties(family_tower_mistral5_test PROPERTIES LABELS "vision;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 600)
 
 
 # Host tests: the tests that pass on a machine with no GPU and no B70_DATA, from a build with B70_DEVICE_KERNELS=OFF
@@ -4681,7 +4701,7 @@ set(B70_HOST_TESTS
   qwen38_tp_names_test qwen4_moe_dflash_names_test qwen4exp_mtp_names_test qwen4exp_pf_variant_names_test
   hostile_image_test hostile_image_test_no_webp parallel_for_test
   image_test images_server_test media_place_test inkling_image_test muse_image_test
-  inkling_vision_plan_test muse_vision_plan_test qwen4_vision_plan_test
+  inkling_vision_plan_test muse_vision_plan_test mistral5_vision_plan_test qwen4_vision_plan_test
   picture_units_test cli_reject_serve_d1_vision cli_reject_serve_d1_request_timeout
   cli_reject_serve_qwen4_moe_vision_missing
   cli_reject_serve_qwen4exp_vision_missing cli_reject_serve_qwen4exp_vision_no_tower
@@ -4906,7 +4926,7 @@ add_executable(computed_weights_test model/computed_weights_test.cc)
 target_include_directories(computed_weights_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
                            ${CMAKE_SOURCE_DIR}/tests/model)
 target_link_libraries(computed_weights_test PRIVATE b70_family_qwen38 b70_qwen4_weights b70_mqb_experts_plan b70_qwen_vision
-                      b70_family_muse15 b70_muse15_media b70_inkling2_family b70_mistral5_tensors)
+                      b70_family_muse15 b70_muse15_media b70_inkling2_family b70_mistral5_tensors b70_mistral5_media)
 if(B70_LFM3)
   target_compile_definitions(computed_weights_test PRIVATE B70_LFM3)
   target_link_libraries(computed_weights_test PRIVATE b70_family_d1)

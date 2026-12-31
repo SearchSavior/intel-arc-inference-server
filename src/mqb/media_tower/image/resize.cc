@@ -137,4 +137,114 @@ std::vector<uint8_t> resize_u8(const Image& image, uint32_t out_h, uint32_t out_
   return out;
 }
 
+namespace {
+
+// One axis of OpenCV's INTER_AREA resample on float32 pixels: area-weighted average on a shrinking axis (in >= out)
+// and OpenCV's two-tap area-upscale linear mapping on an enlarging axis (in < out).
+struct AreaAxis {
+  std::vector<uint32_t> offset;   // [out + 1]: range in idx/alpha for each output index
+  std::vector<uint32_t> idx;
+  std::vector<float> alpha;
+};
+
+AreaAxis area_axis(uint32_t in, uint32_t out) {
+  AreaAxis ax;
+  ax.offset.resize(size_t(out) + 1);
+  const double scale = double(in) / double(out);
+  if (in >= out) {
+    for (uint32_t dx = 0; dx < out; ++dx) {
+      ax.offset[dx] = uint32_t(ax.idx.size());
+      const double fsx1 = double(dx) * scale;
+      const double fsx2 = fsx1 + scale;
+      const double cell = std::min(scale, double(in) - fsx1);
+      int64_t sx1 = int64_t(std::ceil(fsx1));
+      int64_t sx2 = int64_t(std::floor(fsx2));
+      sx2 = std::min<int64_t>(sx2, int64_t(in) - 1);
+      sx1 = std::min<int64_t>(sx1, sx2);
+      if (sx1 - fsx1 > 1e-3) {
+        ax.idx.push_back(uint32_t(std::max<int64_t>(0, sx1 - 1)));
+        ax.alpha.push_back(float(std::min(std::min(double(sx1) - fsx1, 1.0), cell) / cell));
+      }
+      for (int64_t sx = sx1; sx < sx2; ++sx) {
+        ax.idx.push_back(uint32_t(sx));
+        ax.alpha.push_back(float(1.0 / cell));
+      }
+      if (fsx2 - double(sx2) > 1e-3) {
+        ax.idx.push_back(uint32_t(sx2));
+        ax.alpha.push_back(float(std::min(std::min(fsx2 - double(sx2), 1.0), cell) / cell));
+      }
+    }
+  } else {
+    const double inv_scale = double(out) / double(in);
+    for (uint32_t dx = 0; dx < out; ++dx) {
+      ax.offset[dx] = uint32_t(ax.idx.size());
+      int64_t sx = int64_t(std::floor(double(dx) * scale));
+      double fx = double(dx + 1) - double(sx + 1) * inv_scale;
+      fx = fx <= 0.0 ? 0.0 : fx - std::floor(fx);
+      if (sx < 0) {
+        fx = 0.0;
+        sx = 0;
+      }
+      if (sx >= int64_t(in) - 1) {
+        fx = 0.0;
+        sx = int64_t(in) - 1;
+      }
+      const uint32_t s0 = uint32_t(sx);
+      const uint32_t s1 = uint32_t(std::min<int64_t>(sx + 1, int64_t(in) - 1));
+      ax.idx.push_back(s0);
+      ax.alpha.push_back(float(1.0 - fx));
+      if (fx != 0.0) {
+        ax.idx.push_back(s1);
+        ax.alpha.push_back(float(fx));
+      }
+    }
+  }
+  ax.offset[out] = uint32_t(ax.idx.size());
+  return ax;
+}
+
+}  // namespace
+
+std::vector<float> resize_area_f32(const Image& image, uint32_t out_h, uint32_t out_w) {
+  const uint32_t in_h = image.height, in_w = image.width;
+  if (in_h == out_h && in_w == out_w) {
+    std::vector<float> out(image.rgb.size());
+    for (size_t i = 0; i < image.rgb.size(); ++i) out[i] = float(image.rgb[i]);
+    return out;
+  }
+  std::vector<float> mid(size_t(in_h) * out_w * 3);
+  if (in_w == out_w) {
+    for (size_t i = 0; i < image.rgb.size(); ++i) mid[i] = float(image.rgb[i]);
+  } else {
+    const AreaAxis ax = area_axis(in_w, out_w);
+    each_row(in_h, [&](uint32_t y) {
+      const uint8_t* row = image.rgb.data() + size_t(y) * in_w * 3;
+      float* dst = &mid[size_t(y) * out_w * 3];
+      for (uint32_t x = 0; x < out_w; ++x) {
+        float acc[3] = {0.0f, 0.0f, 0.0f};
+        for (uint32_t k = ax.offset[x]; k < ax.offset[x + 1]; ++k) {
+          const float a = ax.alpha[k];
+          const uint8_t* p = row + size_t(ax.idx[k]) * 3;
+          for (int c = 0; c < 3; ++c) acc[c] += float(p[c]) * a;
+        }
+        for (int c = 0; c < 3; ++c) dst[3 * x + c] = acc[c];
+      }
+    });
+  }
+  if (in_h == out_h) return mid;
+  const AreaAxis ay = area_axis(in_h, out_h);
+  const size_t row_vals = size_t(out_w) * 3;
+  std::vector<float> out(size_t(out_h) * row_vals);
+  each_row(out_h, [&](uint32_t y) {
+    float* dst = &out[size_t(y) * row_vals];
+    std::fill_n(dst, row_vals, 0.0f);
+    for (uint32_t k = ay.offset[y]; k < ay.offset[y + 1]; ++k) {
+      const float a = ay.alpha[k];
+      const float* p = mid.data() + size_t(ay.idx[k]) * row_vals;
+      for (size_t i = 0; i < row_vals; ++i) dst[i] += p[i] * a;
+    }
+  });
+  return out;
+}
+
 }  // namespace mqb::media_tower::image

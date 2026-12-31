@@ -44,6 +44,7 @@
 #include "mqb/blocks/kernel_set.h"
 #include "mqb/blocks/linear.h"
 #include "mqb/engine/copy.h"
+#include "mqb/media_tower/media.h"
 #include "mqb/prefill/xmx_caesar.h"
 #include "mqb/serve/family_drafter.h"
 #include "mqb/speculation/chat_pieces.h"
@@ -102,7 +103,8 @@ struct Copy {
     const std::vector<l0::Context*> at{ctx[0].get(), ctx[1].get()};
     std::vector<size_t> spare;
     for (uint32_t r = 0; r < kCards; ++r) spare.push_back(room - total(family.plan({}, ask, r, kCards)));
-    copy = std::make_unique<mqb::engine::Copy>(at, family, CheckpointFacts{}, ask, mqb::engine::Copy::prompt_of(kMistral5, kCards, ask),
+    copy = std::make_unique<mqb::engine::Copy>(at, family, CheckpointFacts{.hidden = mistral5::nano().hidden}, ask,
+                                               mqb::engine::Copy::prompt_of(kMistral5, kCards, ask),
                                                mqb::engine::BatchCards::Prices{}, spare);
     for (uint32_t r = 0; r < kCards; ++r) {
       const FamilyCard::Memory held = copy->share(r).memory(), plan = family.plan({}, ask, r, kCards);
@@ -278,6 +280,38 @@ void prompts(Copy& c) {
   if (c.ask.requests > 1) read("prompts", {600, 1500, 90}, {});
 }
 
+// A prompt holding an image in Mistral 5's [IMG] / [IMG_BREAK] / [IMG_END] layout: every card embeds the prompt ids
+// through residual_streams_plain and overlays the image rows before unit 0's streams.step, and the drafter card does
+// the same in front of the drafting layer's fusion.
+void media_prompt(Copy& c) {
+  constexpr uint32_t kImg = 10, kBreak = 12, kImgEnd = 13;
+  const uint32_t H = mistral5::nano().hidden;
+  mqb::media_tower::Rows img{.grid = {1, 3, 2}};   // 3 strips of 2 rows = 6 image rows, 2 [IMG_BREAK] between them
+  img.digest.fill(0x42);
+  img.bf16 = std::make_shared<const std::vector<uint16_t>>(size_t(6) * H, uint16_t(0x3c00));
+  const mqb::media_tower::Layout layout{.pad = kImg, .wrap = {0, kImgEnd}, .row_break = kBreak};
+  std::vector<uint32_t> raw(20, 5);
+  raw[5] = kImg;
+  const auto placed = std::make_shared<const mqb::media_tower::Placed>(
+      mqb::media_tower::place(raw, std::span<const mqb::media_tower::Rows>{&img, 1}, {layout}));
+  mqb::engine::Conductor& m = c.conductor();
+  m.reset(0);
+  for (uint32_t r = 0; r < kCards; ++r) m.card(r).media(0, placed);
+  ze_null::clear();
+  const mqb::prefill::Run run{.request = 0, .ids = placed->ids, .last = true};
+  const mqb::prefill::Read res = c.copy->read({.runs = {&run, 1}});
+  CHECK(!res.lost && res.rows == std::vector<uint32_t>{uint32_t(placed->ids.size())});
+  const auto pass = c.asked("prompt-media");
+  const bool draft = mqb::speculation::wants_head(c.ask.drafter);
+  for (uint32_t card = 0; card < kCards; ++card) {
+    CHECK_EQ(count(pass[card], "residual_streams_step"), size_t(kBlocks + kFeeds + 1));
+    // card 0: 1 plain for unit 0 image overlay; drafter card (card 1): 1 for unit 0 + 3 normal finish plains + 1 finish overlay
+    const size_t want_plain = draft && card == kCards - 1 ? 5u : 1u;
+    CHECK_EQ(count(pass[card], "residual_streams_plain"), want_plain);
+  }
+  for (uint32_t r = 0; r < kCards; ++r) m.card(r).media(0, nullptr);
+}
+
 void rounds(Copy& c) {
   using namespace mqb::speculation;
   mqb::engine::Conductor& m = c.conductor();
@@ -388,6 +422,7 @@ int main(int argc, char** argv) {
     steps(c);
     chat(c);
     prompts(c);
+    media_prompt(c);
     rounds(c);
   }
   for (const uint32_t requests : {1u, 8u}) {
@@ -401,6 +436,7 @@ int main(int argc, char** argv) {
     steps(c);
     chat(c);
     prompts(c);
+    media_prompt(c);
   }
   {
     Copy c({.max_len = 65536, .requests = 1, .pool_pages = 64}, kRoom);

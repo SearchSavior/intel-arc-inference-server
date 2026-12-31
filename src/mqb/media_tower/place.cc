@@ -65,13 +65,20 @@ Placed place(std::span<const uint32_t> ids, std::span<const Rows> files, const L
     const Rows& f = files[k];
     const Layout& l = layouts[size_t(f.kind)];
     if (l.wrap.first != 0) text(l.wrap.first);
-    out.files.push_back({uint32_t(out.ids.size()), f});
+    const uint32_t row_width = l.row_break != 0 ? f.grid.w : 0;
+    out.files.push_back({uint32_t(out.ids.size()), f, row_width});
     if (l.positions == Positions::Grid) {
       uint32_t j = 0;
       for (uint32_t t = 0; t < f.grid.t; ++t)
         for (uint32_t h = 0; h < f.grid.h; ++h)
           for (uint32_t w = 0; w < f.grid.w; ++w, ++j) row(l.pad, row_key(f.digest, j), {c + t, c + h, c + w});
       c += std::max(f.grid.h, f.grid.w);
+    } else if (l.row_break != 0) {
+      uint32_t j = 0;
+      for (uint32_t h = 0; h < f.grid.h; ++h) {
+        for (uint32_t w = 0; w < f.grid.w; ++w, ++j, ++c) row(l.pad, row_key(f.digest, j), {c, c, c});
+        if (h + 1 < f.grid.h) text(l.row_break);
+      }
     } else {
       for (uint32_t j = 0; j < f.grid.rows(); ++j, ++c) row(l.pad, row_key(f.digest, j), {c, c, c});
     }
@@ -86,8 +93,16 @@ std::vector<uint32_t> place_ids(std::span<const uint32_t> ids, std::span<const P
   std::vector<uint32_t> out;
   walk(ids, files, layouts, [&](uint32_t id) { out.push_back(id); }, [&](size_t k) {
     const Layout& l = layouts[size_t(files[k].kind)];
+    const Grid& g = files[k].grid;
     if (l.wrap.first != 0) out.push_back(l.wrap.first);
-    out.insert(out.end(), files[k].grid.rows(), l.pad);
+    if (l.row_break != 0) {
+      for (uint32_t h = 0; h < g.h; ++h) {
+        out.insert(out.end(), g.w, l.pad);
+        if (h + 1 < g.h) out.push_back(l.row_break);
+      }
+    } else {
+      out.insert(out.end(), g.rows(), l.pad);
+    }
     if (l.wrap.second != 0) out.push_back(l.wrap.second);
   });
   return out;

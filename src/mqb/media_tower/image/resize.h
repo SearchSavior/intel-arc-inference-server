@@ -15,4 +15,9 @@ enum class Filter { Bicubic, Lanczos3 };   // Keys' cubic with a = -0.5; PIL's w
 // Throws std::bad_alloc when the host memory cannot be allocated.
 std::vector<uint8_t> resize_u8(const Image& image, uint32_t out_h, uint32_t out_w, Filter filter);
 
+// Area resample in float32 (OpenCV's cv2.resize(..., INTER_AREA) on float32 pixels): exact box average on a shrinking
+// axis and OpenCV's two-tap linear mapping on an enlarging axis. Output is RGB float32 in [0, 255]. Throws
+// std::bad_alloc when the host memory cannot be allocated.
+std::vector<float> resize_area_f32(const Image& image, uint32_t out_h, uint32_t out_w);
+
 }  // namespace mqb::media_tower::image

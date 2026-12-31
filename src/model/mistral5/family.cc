@@ -10,6 +10,7 @@
 #include "model/mistral5/card.h"
 #include "model/mistral5/cpu_expert.h"
 #include "model/mistral5/limits.h"
+#include "model/mistral5/media.h"
 #include "model/mistral5/taps.h"
 #include "mqb/experts/host_room.h"
 #include "mqb/loader/load.h"
@@ -45,6 +46,7 @@ class Family final : public ModelFamily {
     info_.passes = kPasses;
     info_.limits = &kLimits;
     info_.options = kOptions;
+    info_.media = true;
   }
   const FamilyInfo& info() const override { return info_; }
   // The release's params.json names no kind of model: its sizes do.
@@ -84,6 +86,9 @@ class Family final : public ModelFamily {
               .tap_kept = ask.taps.row_bytes / cards};
     const uint32_t step = segment(m).pages, start = mqb::experts::start_pages(ask.pool_pages, step, ask.requests, ask.max_len);
     return start ? PoolGrowth{.start = start, .step = step} : PoolGrowth{};
+  }
+  std::unique_ptr<mqb::media_tower::Units> media(const mqb::media_tower::Ask& ask) const override {
+    return media_units(ask, *kMistral5.media.image);
   }
   std::vector<std::unique_ptr<FamilyCard>> cards(std::span<l0::Context* const> ctx, const CheckpointFacts& c, const CopyAsk& ask,
                                                  std::span<const CardSeat> seats) const override {

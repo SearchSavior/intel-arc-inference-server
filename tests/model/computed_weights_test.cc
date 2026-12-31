@@ -11,6 +11,7 @@
 #include "model/inkling2/tensors.h"
 #include "model/inkling2/tower.h"
 #include "model/mistral5/tensors.h"
+#include "model/mistral5/tower.h"
 #include "model/muse15/tensors.h"
 #include "model/muse15/tower.h"
 #include "model/qwen38/tensors.h"
@@ -104,6 +105,12 @@ int main(int argc, char** argv) {
     d.out = 6656;
     d.full_attn.assign(d.tower.layers, true);
     (void)model::muse::tower_memory(d, 4);
+  });
+  held("Mistral 5's image tower", [] {
+    model::mistral5::TowerDesc d;
+    d.tower = *model::kMistral5.media.image;
+    d.out = 3072;
+    (void)model::mistral5::tower_memory(d, 4);
   });
 #ifdef B70_LFM3
   for (const bool int8 : {false, true})
