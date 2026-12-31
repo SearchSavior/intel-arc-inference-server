@@ -11,21 +11,22 @@ and checks it:
   text        a text-only request works (also the baseline for the image-token count)
   digits      reads a random 4-digit code from an image, --repeat times (pass: at least 2 of 3 exact)
   grid        names the colours of the four quadrants of a 2x2 grid (pass: all four right)
-  big         a 1920x1080 image with a code (2,040 image tokens, 1,296 on Inkling 2 Mini, 2,691 on Muse Glimmer 1.5;
-              skip: --no-big)
+  big         a 1920x1080 image with a code (2,040 image tokens, 1,296 on Inkling 2 Mini, 2,691 on Muse Glimmer 1.5,
+              1,705 on Mistral 5 Nano; skip: --no-big)
   repeat      the same digits image again: the server's kept features and the prefix cache answer it sooner
   two         two images in one request, the codes in order (skip: --no-multi)
 
 Per request it prints wall time, time to the first id, decode ids/s, prompt and completion tokens, cached tokens, and
 the image tokens the server counted (prompt tokens minus the same request without the image, minus each image's
 wrapper: Qwen's 2 vision markers, Inkling 2 Mini's message header, <|content_image|> and <|end_message|>, Muse
-Glimmer 1.5's <|image_start|> and <|image_end|>) against the
+Glimmer 1.5's <|image_start|> and <|image_end|>, Mistral 5 Nano's row [IMG_BREAK] markers and [IMG_END]) against the
 count its image processor gives: for the Qwen models transformers' smart_resize at --min-pixels / --max-pixels
 (b70-serve's defaults: the checkpoint's 65,536 and 4,194,304; pass the server's --vision-min-pixels /
 --vision-max-pixels), for Inkling 2 Mini one token a 40 x 40 pixel tile, ceil(w / 40) x ceil(h / 40), for Muse
 Glimmer 1.5 its processor's grid of 28 x 28 pixel tokens nearest the picture's aspect ratio, at most 4,096 of them
-(fewer under a smaller --max-pixels). --processor picks the rule (auto: Inkling's or Muse's when the served model's
-name holds "inkling" or "muse").
+(fewer under a smaller --max-pixels), for Mistral 5 Nano mistral-common's 28 x 28 pixel grid after downscaling the
+longest side to 1,540. --processor picks the rule (auto: Inkling's, Muse's or Mistral's when the served model's
+name holds "inkling", "muse", "mistral" or "nemochonk").
 A check reads the answer's text only, never the reasoning; every request's completion is capped at --max-tokens (64,
 or 4,096 with --thinking, where the reasoning is spent from the same cap).
 Exit status: 0 every check passed, 1 a check failed, 2 the server is not reachable.
@@ -162,6 +163,16 @@ def muse_image_tokens(width, height, max_pixels, tile=28, cap=4096):
     return h * w
 
 
+def mistral_image_grid(width, height, max_image_size=1540, patch=14, merge=2):
+    """Mistral 5 Nano's processor (mistral-common ImageEncoder): downscale longest side to max_image_size, ceil to tile."""
+    tile = patch * merge
+    ratio = max(height / max_image_size, width / max_image_size)
+    if ratio > 1.0:
+        width = max(round(width / ratio), 1)
+        height = max(round(height / ratio), 1)
+    return (height - 1) // tile + 1, (width - 1) // tile + 1
+
+
 def has_code(text, code):
     """The code is one of the answer's digit groups ("The 4-digit number is 1234" reads 1234)."""
     return code in re.findall(r"\d+", text)
@@ -264,6 +275,9 @@ class Run:
         self.results = []   # (name, status, detail)
         self.inkling = args.processor == "inkling" or (args.processor == "auto" and "inkling" in model.lower())
         self.muse = args.processor == "muse" or (args.processor == "auto" and "muse" in model.lower())
+        self.mistral = args.processor == "mistral" or (
+            args.processor == "auto" and any(k in model.lower() for k in ("mistral", "nemochonk"))
+        )
 
     def payload(self, parts, question, max_tokens=None):
         content = list(parts) + [{"type": "text", "text": question}]
@@ -309,6 +323,11 @@ class Run:
                     seen = u["prompt_tokens"] - base - 2 * len(sizes)
                     exp = sum(muse_image_tokens(w, h, self.args.max_pixels) for w, h in sizes)
                     hint = ", differs: pass the server's --vision-max-pixels as --max-pixels"
+                elif self.mistral:
+                    grids = [mistral_image_grid(w, h) for w, h in sizes]
+                    seen = u["prompt_tokens"] - base - sum(r for r, _ in grids)
+                    exp = sum(r * c for r, c in grids)
+                    hint = ", differs: the served model may not be Mistral 5 Nano (--processor qwen)"
                 else:
                     seen = u["prompt_tokens"] - base - 2 * len(sizes)
                     exp = sum(expected_image_tokens(w, h, self.args.min_pixels, self.args.max_pixels) for w, h in sizes)
@@ -431,9 +450,9 @@ def main(argv=None):
                          "(predicts image tokens)")
     ap.add_argument("--max-pixels", type=int, default=4194304,
                     help="the server's largest image: its --vision-max-pixels (predicts image tokens)")
-    ap.add_argument("--processor", choices=("auto", "qwen", "inkling", "muse"), default="auto",
-                    help="the image processor whose token count is predicted (auto: inkling or muse when the served "
-                         "model's name holds it)")
+    ap.add_argument("--processor", choices=("auto", "qwen", "inkling", "muse", "mistral"), default="auto",
+                    help="the image processor whose token count is predicted (auto: inkling, muse or mistral when the "
+                         "served model's name holds it)")
     ap.add_argument("--repeat", type=int, default=3, help="digit codes to read")
     ap.add_argument("--max-tokens", type=int, default=None,
                     help="every request's completion cap (default 64; 4096 with --thinking, which spends it on "

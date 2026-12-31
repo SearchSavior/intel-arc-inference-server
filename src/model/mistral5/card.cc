@@ -226,6 +226,10 @@ uint64_t Card::kv_key() const {
   return 0x4D495354'52000000ull | uint64_t(c_.s.at.cards) << 8 | uint64_t(c_.s.tap_kept != 0) << 1 | uint64_t(c_.s.draft);
 }
 
+void Card::media(uint32_t, std::shared_ptr<const mqb::media_tower::Placed> rows) {
+  if (rows) mqb::media_tower::check_indexed(*rows, c_.s.d.hidden, "Mistral 5 Nano: the image rows: ");
+}
+
 uint32_t Card::lend_pages(uint32_t pages) {
   return pool_->lend(pages, [&](uint32_t segment) { experts_->unlend_segment(segment); }, c_.now);
 }

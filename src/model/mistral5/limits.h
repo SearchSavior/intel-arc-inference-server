@@ -3,6 +3,7 @@
 #include <array>
 
 #include "model/limits.h"
+#include "model/mistral5/tower.h"
 #include "mqb/speculation/speculation_engine.h"
 
 namespace model::mistral5 {
@@ -21,6 +22,7 @@ inline constexpr Limits kLimits = limits_of({
     .sum = Forms<Ending>(Ending::Behind, Ending::Within),
     .reads = Forms<Read>(Read::ChoiceRows, Read::ChoiceTops, Read::DeltaBlocks, Read::LaidRows),
     .drafters = kDrafters,
+    .towers = {.image = kBuilt},
     .experts = {.ahead = mqb::experts::kAheadBuffers, .cpu = true},
 });
 

@@ -75,6 +75,7 @@ class Card final : public FamilyCard {
   void placed(uint32_t request, uint32_t pos, uint32_t) override {
     if (pos == 0 && experts_) experts_->left(request);
   }
+  void media(uint32_t request, std::shared_ptr<const mqb::media_tower::Placed> rows) override;
 
   Lends lends() const override { return {pool_->most_lent(), "the expert cache"}; }
   uint32_t lend_pages(uint32_t pages) override;

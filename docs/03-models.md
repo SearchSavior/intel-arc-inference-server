@@ -13,7 +13,7 @@ drafters and what the engine is measured to run best with ([21-adding-a-model.md
 | Qwen3.8-27B | `src/model/qwen38` | one card or two | images | DFlash 2, DSpine, its MTP head |
 | Inkling 2 Mini | `src/model/inkling2` | one card or two | images | DFlash 2, its DSpark drafter |
 | Muse Glimmer 1.5 | `src/model/muse15` | one card or two | images | DFlash 2 |
-| Mistral 5 Nano | `src/model/mistral5` | two cards | nothing | its MTP layer, DFlash 2 |
+| Mistral 5 Nano | `src/model/mistral5` | two cards | images | its MTP layer, DFlash 2 |
 | d1-Omni-2B, d1-2B | `src/model/d1` | one card | sound (d1-Omni-2B) | none |
 
 The architectures:

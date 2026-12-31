@@ -159,11 +159,12 @@ releases, and d1-Omni-2B its own release or our W8A8 export for the faster pass.
 Qwen3.8-Flash-Next needs 64 GB of RAM and a fast NVMe for its n-gram table (128 GB of RAM to hold it in memory with
 `--n-gram-location ram`).
 
-Muse Glimmer 1.5, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Inkling 2 Mini and Qwen3.8-27B read images in chat requests with
-`--vision on` (their vision tower on one of the cards, see [images](docs/17-running-models.md#images),
-[Inkling 2 Mini's](docs/17-running-models.md#images-inkling-2-mini) and
-[Muse Glimmer 1.5's](docs/17-running-models.md#muse-glimmer-15)). d1-Omni-2B reads sound, and neither d1 model reads images.
-Mistral 5 Nano reads text alone.
+Mistral 5 Nano, Muse Glimmer 1.5, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Inkling 2 Mini and Qwen3.8-27B read images in
+chat requests with `--vision on` (their vision tower on one of the cards, see
+[images](docs/17-running-models.md#images), [Inkling 2 Mini's](docs/17-running-models.md#images-inkling-2-mini),
+[Muse Glimmer 1.5's](docs/17-running-models.md#muse-glimmer-15) and
+[Mistral 5 Nano's](docs/17-running-models.md#mistral-5-nano)). d1-Omni-2B reads sound, and neither d1 model reads
+images.
 
 This model also works: [Hemmingway 1.5](https://huggingface.co/michmill/Hemmingway-1.5-W4A16-g64), a fine-tune of
 Qwen3.8-27B for writing prose, quantised for this engine by [@michmill1970](https://github.com/michmill1970). It runs

@@ -12,6 +12,7 @@
 #include "mqb/blocks/linear.h"
 #include "mqb/blocks/slot_matrix.h"
 #include "mqb/prefill/cut.h"
+#include "mqb/prefill/inputs.h"
 
 namespace model::mistral5 {
 
@@ -461,8 +462,17 @@ struct Prompt::Walk {
     const NormsAt n = NormsAt::of(d);
     const Block& b = block();
     const bool moe = b.feed == Feed::Experts, here = s.sparse_here(b);
-    streams.step(c.kernels, launch, rows, at(lane.b.streams), u == 0 ? Streams::Start{c.embed, at(lane.b.ids)} : Streams::Start{},
-                 u == 0 ? Streams::Write{} : write(u - 1), read(Mix::ReadMixer, n.mixer, r.in, here ? r.fp8 : nullptr),
+    Streams::Start start{};
+    if (u == 0) {
+      start = {c.embed, at(lane.b.ids)};
+      if (!chunk.files.empty()) {
+        streams.plain(c.kernels, launch, rows, {.start = start, .sum = at(lane.b.update)});
+        mqb::prefill::files_over(list, chunk, at(lane.b.update), size_t(d.hidden) * kBf16);
+        start = {at(lane.b.update), nullptr};
+      }
+    }
+    streams.step(c.kernels, launch, rows, at(lane.b.streams), start, u == 0 ? Streams::Write{} : write(u - 1),
+                 read(Mix::ReadMixer, n.mixer, r.in, here ? r.fp8 : nullptr),
                  moe ? read(Mix::ReadExperts, n.experts, at(lane.b.experts_in), nullptr) : Streams::Read{});
     tap(unit().block, r.in);
     if (lane.ahead) lane.ahead->feed();
@@ -580,7 +590,13 @@ struct Prompt::Walk {
     const NormsAt n = NormsAt::of(d);
     const uint32_t pitch = 2 * d.hidden;
     streams.copy(c.kernels, launch, staged.start_n, at(c.state.hidden), r.hidden, table(staged.start));
-    streams.plain(c.kernels, launch, rows, {.start = {c.embed, at(lane.b.ids)}, .a = {.norm = norms, .fp8 = r.pair}, .pitch = pitch});
+    Streams::Start embed{c.embed, at(lane.b.ids)};
+    if (!chunk.files.empty()) {
+      streams.plain(c.kernels, launch, rows, {.start = embed, .sum = r.in});
+      mqb::prefill::files_over(list, chunk, r.in, row);
+      embed = {r.in, nullptr};
+    }
+    streams.plain(c.kernels, launch, rows, {.start = embed, .a = {.norm = norms, .fp8 = r.pair}, .pitch = pitch});
     streams.plain(c.kernels, launch, rows,
                   {.start = {r.hidden, table(staged.hidden)}, .a = {.norm = norms + d.hidden, .fp8 = offset(r.pair, row)}, .pitch = pitch});
     linear(w.fuse, r.pair, r.part, r.slab);

@@ -288,6 +288,80 @@ int main(int argc, char** argv) {
     CHECK((runs == std::vector<std::array<uint32_t, 2>>{{0, 3}, {5, 2}}));
     ++checked;
   }
+  // Mistral 5 Nano: one [IMG] per image expands to h strips of w [IMG] parted by [IMG_BREAK] and followed by [IMG_END];
+  // check_rows, span, rows_in across chunk cuts and key_window all account for the break tokens between strips.
+  {
+    constexpr uint32_t kImg = 10, kBreak = 12, kImgEnd = 13;
+    const mqb::media_tower::Layout layout{.pad = kImg, .wrap = {0, kImgEnd}, .row_break = kBreak};
+    CHECK_EQ(layout.extra({1, 1, 1}), 1ull);
+    CHECK_EQ(layout.extra({1, 3, 2}), 3ull);
+    const std::vector<uint32_t> ids = {1, 2, 3, 4, 5, 6, 7, 8, 9, kImg, 20, kImg, 21};
+    // 6 x 4 patches merged by 2 -> 3 x 2 = 6 tokens; 2 x 2 merged by 2 -> 1 x 1 = 1 token
+    const Files images = {image(1, 6, 4, 3), image(1, 2, 2, 5)};
+    const mqb::media_tower::Placed p = mqb::media_tower::place(ids, images, {layout});
+    const std::vector<uint32_t> want = {
+        1, 2, 3, 4, 5, 6, 7, 8, 9,
+        kImg, kImg, kBreak, kImg, kImg, kBreak, kImg, kImg, kImgEnd,
+        20, kImg, kImgEnd, 21,
+    };
+    CHECK(p.ids == want);
+    const std::vector<mqb::media_tower::Probed> headers = {{.grid = {1, 3, 2}}, {.grid = {1, 1, 1}}};
+    CHECK(p.ids == mqb::media_tower::place_ids(ids, headers, {layout}));
+    CHECK(p.pos.empty());
+    CHECK_EQ(p.shift, 0);
+    CHECK_EQ(p.files.size(), size_t(2));
+    CHECK_EQ(p.files[0].at, 9u);
+    CHECK_EQ(p.files[0].row_width, 2u);
+    CHECK_EQ(p.files[0].span(4), 8ull);   // 6 image rows + 2 [IMG_BREAK]
+    CHECK_EQ(p.files[1].at, 19u);
+    CHECK_EQ(p.files[1].row_width, 1u);
+    CHECK_EQ(p.files[1].span(4), 1ull);
+    mqb::media_tower::check_indexed(p, 4, "mistral5: ");
+    std::vector<uint32_t> keys;
+    for (size_t i = 0; i < p.ids.size(); ++i) {
+      const uint32_t n = i < 18 ? 3 : 5;
+      keys.push_back(p.ids[i] != kImg ? p.ids[i] : 0x80000000u | (n << 24 | n << 16 | n << 8 | n));
+    }
+    CHECK(p.keys == windowed(keys, {{9, images[0].digest}, {19, images[1].digest}}));
+    // a chunk from pos 10 to 16 skips the two [IMG_BREAK] positions (11 and 14) and delivers the right row slices
+    std::vector<std::array<uint32_t, 3>> runs;
+    mqb::media_tower::rows_in(&p, 10, 7, 4, [&](uint32_t first, uint32_t rows, std::span<const uint16_t> values) {
+      runs.push_back({first, rows, uint32_t(values.size())});
+      CHECK_EQ(values[0], uint16_t(3));
+    });
+    // pos 10: strip 0 row 1 (1 row); pos 11: break; pos 12..13: strip 1 (2 rows); pos 14: break; pos 15..16: strip 2 (2 rows)
+    CHECK((runs == std::vector<std::array<uint32_t, 3>>{{0, 1, 4}, {2, 2, 8}, {5, 2, 8}}));
+    // rows_in across both images
+    runs.clear();
+    mqb::media_tower::rows_in(&p, 16, 5, 4, [&](uint32_t first, uint32_t rows, std::span<const uint16_t> values) {
+      runs.push_back({first, rows, uint32_t(values[0])});
+    });
+    CHECK((runs == std::vector<std::array<uint32_t, 3>>{{0, 1, 3}, {3, 1, 5}}));
+    // check_rows refuses a malformed row_width or overlap across the strip span
+    {
+      mqb::media_tower::Placed bad = p;
+      bad.files[0].row_width = 4;   // 6 rows not divisible by 4
+      bool refused = false;
+      try {
+        (void)mqb::media_tower::check_rows(bad, 4, "mistral5: ");
+      } catch (const std::invalid_argument&) {
+        refused = true;
+      }
+      CHECK(refused);
+    }
+    {
+      mqb::media_tower::Placed overlap = p;
+      overlap.files[1].at = 16;   // inside files[0]'s span [9, 17)
+      bool refused = false;
+      try {
+        (void)mqb::media_tower::check_rows(overlap, 4, "mistral5: ");
+      } catch (const std::invalid_argument&) {
+        refused = true;
+      }
+      CHECK(refused);
+    }
+    ++checked;
+  }
   std::printf("media_place_test: %zu prompts laid out as transformers lays them out\n", checked);
   return 0;
 }

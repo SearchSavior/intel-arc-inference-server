@@ -91,7 +91,13 @@ enum class Positions : uint8_t {
 struct Layout {
   uint32_t pad = 0;   // the id the chat format writes once a file; each row stands at one (0: no file of the kind)
   std::pair<uint32_t, uint32_t> wrap{0, 0}; // ids before and behind a file's rows; 0, 0: none
+  uint32_t row_break = 0;                   // id between rows of a 2D grid (h - 1 of them); 0: none
   Positions positions = Positions::Index;
+  // Non-row marker tokens added around and between the rows of a file of `g`.
+  constexpr uint64_t extra(Grid g) const {
+    return (wrap.first != 0 ? 1u : 0u) + (wrap.second != 0 ? 1u : 0u) +
+           (row_break != 0 && g.h > 1 ? uint64_t(g.h) - 1 : 0u);
+  }
 };
 using Layouts = std::array<Layout, kKinds>;   // by Kind
 
@@ -119,6 +125,12 @@ struct Placed {
   struct At {
     uint32_t at = 0;
     Rows rows;
+    uint32_t row_width = 0;   // 0: contiguous rows; > 0: strips of `row_width` rows parted by one break token each
+    // Prompt positions spanned from `at` to the end of the file's last row.
+    uint64_t span(uint32_t width) const {
+      const uint64_t n = rows.bf16->size() / width;
+      return row_width == 0 || n == 0 ? n : n + (n / row_width - 1);
+    }
   };
   std::vector<At> files;   // their rows replace the embedding's at tokens [at, at + rows): shared, not copied
   // Positions::Grid: every token's (t, h, w), and what a token behind them adds to its index. Empty and 0: a token's
@@ -140,8 +152,12 @@ inline uint64_t check_rows(const Placed& placed, uint32_t width, const std::stri
     const size_t values = file.rows.bf16->size();
     if (values == 0 || values % width != 0)
       throw std::invalid_argument(who + "a row block of " + std::to_string(values) + " values is not whole rows of " + std::to_string(width));
+    const size_t n = values / width;
+    if (file.row_width != 0 && n % file.row_width != 0)
+      throw std::invalid_argument(who + "a row block of " + std::to_string(n) + " rows is not whole strips of " +
+                                  std::to_string(file.row_width));
     if (file.at < end) throw std::invalid_argument(who + "the row blocks overlap or are not ascending");
-    end = uint64_t(file.at) + values / width;
+    end = uint64_t(file.at) + file.span(width);
   }
   return end;
 }
@@ -160,9 +176,21 @@ void rows_in(const Placed* placed, uint32_t pos, uint32_t rows, uint32_t width, 
   if (!placed) return;
   for (const Placed::At& file : placed->files) {
     const std::span<const uint16_t> bf16 = *file.rows.bf16;
-    const uint32_t first = std::max(file.at, pos);
-    const uint32_t end = std::min(file.at + uint32_t(bf16.size() / width), pos + rows);
-    if (first < end) f(first - pos, end - first, bf16.subspan(size_t(first - file.at) * width, size_t(end - first) * width));
+    const uint32_t total = uint32_t(bf16.size() / width);
+    if (file.row_width == 0) {
+      const uint32_t first = std::max(file.at, pos);
+      const uint32_t end = std::min(file.at + total, pos + rows);
+      if (first < end) f(first - pos, end - first, bf16.subspan(size_t(first - file.at) * width, size_t(end - first) * width));
+      continue;
+    }
+    const uint32_t rw = file.row_width, strips = total / rw;
+    for (uint32_t s = 0; s < strips; ++s) {
+      const uint32_t start = file.at + s * (rw + 1);
+      const uint32_t first = std::max(start, pos);
+      const uint32_t end = std::min(start + rw, pos + rows);
+      if (first < end)
+        f(first - pos, end - first, bf16.subspan((size_t(s) * rw + (first - start)) * width, size_t(end - first) * width));
+    }
   }
 }
 

@@ -11,6 +11,12 @@
   // The requests at once a card.
   "requests_a_card": 8,
 
+  // The image tower: a Pixtral vision transformer over patches of 14 pixels, 2 x 2 patch merge and a two-layer adapter.
+  "media": {
+    "image": { "patch": 14, "temporal": 1, "merge": 2, "layers": 30, "width": 2048, "heads": 16, "mlp": 6144,
+               "positions": 110, "projector": 3072, "norm": 0.00001, "theta": 10000 }
+  },
+
   // The experts that do not fit the cards lie in host memory. `lend`: the card memory that holds some of them while nobody
   // else uses it; a request has no buffers of its own to lend. `ahead`: the buffers a prompt's next layers are read into.
   // `host`: where no --host-experts says it, the CPU or the card computes them, by a measurement at the start (auto).

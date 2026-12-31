@@ -19,7 +19,7 @@ std::string refused(std::span<const uint32_t> ids, uint32_t pos, bool last, cons
   bool text = true;
   for (const media_tower::Placed::At& r : media->files) {
     if (embedding.hidden == 0) throw std::logic_error("xmx: image rows, and nobody said how many values one has");
-    if (r.at < end && end <= r.at + r.rows.bf16->size() / embedding.hidden) text = false;
+    if (r.at < end && end <= r.at + r.span(embedding.hidden)) text = false;
   }
   for (uint32_t t = end / kGroup * kGroup; t < std::min<size_t>(end, media->pos.size()); ++t) {
     const uint32_t p = t + uint32_t(media->shift);

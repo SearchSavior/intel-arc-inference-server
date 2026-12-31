@@ -26,6 +26,8 @@ add_ocloc_kernel(media_epilogue_bias_silu SOURCE ${B70_KERNEL_SRC_DIR}/media/epi
 add_ocloc_kernel(media_layer_norm_1536 SOURCE ${B70_KERNEL_SRC_DIR}/media/layer_norm.cl DEFINES HIDDEN=1536 EPS=1e-5f)
 add_ocloc_kernel(media_flash_attn_hd96 SOURCE ${B70_KERNEL_SRC_DIR}/media/flash_attn.cl DEFINES HD=96 RB=1 KT=64 OPTIONS -cl-intel-256-GRF-per-thread)
 add_ocloc_kernel(media_tower_int4_int8 SOURCE ${B70_KERNEL_SRC_DIR}/media/tower_int4_int8.cl)
+add_ocloc_kernel(media_flash_attn_hd128 SOURCE ${B70_KERNEL_SRC_DIR}/media/flash_attn.cl DEFINES HD=128 RB=1 KT=64 OPTIONS -cl-intel-256-GRF-per-thread)
+add_ocloc_kernel(media_tower_pixtral SOURCE ${B70_KERNEL_SRC_DIR}/media/tower_pixtral.cl)
 set_property(GLOBAL APPEND PROPERTY B70_VISION_KERNELS kernel_media_layer_norm kernel_media_embed kernel_media_qkv
                                                        kernel_media_attn kernel_media_flash_attn
                                                        kernel_media_epilogue_bias kernel_media_epilogue_resid
@@ -34,7 +36,8 @@ set_property(GLOBAL APPEND PROPERTY B70_VISION_KERNELS kernel_media_layer_norm k
                                                        kernel_media_qkv_pairs kernel_media_attn_hd64
                                                        kernel_media_flash_attn_hd64 kernel_media_epilogue_resid_scaled
                                                        kernel_media_epilogue_bias_silu kernel_media_layer_norm_1536
-                                                       kernel_media_flash_attn_hd96 kernel_media_tower_int4_int8)
+                                                       kernel_media_flash_attn_hd96 kernel_media_tower_int4_int8
+                                                       kernel_media_flash_attn_hd128 kernel_media_tower_pixtral)
 b70_variant(media SET lfm3 ROLE audio_conv 0 NAME media_audio_conv_in_C256 BUILD_IF B70_LFM3
             SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/media/audio_conv.cl DEFINES CH=256 IN_CH=1 SILU=1)
 b70_variant(media SET lfm3 ROLE audio_conv 1 NAME media_audio_conv_dw_C256 BUILD_IF B70_LFM3
